@@ -364,24 +364,24 @@
     "sha256": "9436b9d3d79d07f3216a8c78b175ddebb4943e17215d30ea74218a1d94f8c1ea"
   },
   "planning/requirements_gather/adaptive": {
-    "bytes": 42099,
-    "sha256": "2ec6f3671f28d4707172527f65bc18abc2bc466b121b0ee84c320b4c766dc37e"
+    "bytes": 42647,
+    "sha256": "d76d127d5f9f160c39ed8035ce1efe10fe6333dac8c2afb865874130eb877d14"
   },
   "planning/requirements_gather/design": {
-    "bytes": 43211,
-    "sha256": "c16a6405164127ccc098de4bcc384e5aebeac50ab7ad80a7f622ad342eb2f2d4"
+    "bytes": 43759,
+    "sha256": "e5fe0ff6db77a6cdd31c565909a9db306b8e68c2d53eee269311e424dce5339d"
   },
   "planning/requirements_gather/figma": {
-    "bytes": 42987,
-    "sha256": "f48f76c5ab2be434e107a34432721e1d289f47041b3b021135fdc599846c75f6"
+    "bytes": 43535,
+    "sha256": "c70298cab625b8c818e3d8fec7cfab45b949a546fc353aaf67f8605db0b55544"
   },
   "planning/requirements_gather/investigation": {
-    "bytes": 43015,
-    "sha256": "1252c3a85e6bb8573a4b6c13a691e0fdb2466ef1546dc740ee0a936c468bc9fb"
+    "bytes": 43563,
+    "sha256": "5104fe0c072779161dd6b510184e43aa27eb8d5893cd6f2695ee7b91cbfab9f7"
   },
   "planning/requirements_gather/ordinary": {
-    "bytes": 42099,
-    "sha256": "2ec6f3671f28d4707172527f65bc18abc2bc466b121b0ee84c320b4c766dc37e"
+    "bytes": 42647,
+    "sha256": "d76d127d5f9f160c39ed8035ce1efe10fe6333dac8c2afb865874130eb877d14"
   },
   "planning/review_plan/adaptive": {
     "bytes": 62352,
@@ -572,12 +572,12 @@
     "sha256": "c41533aa11c59e369e71b775ec1edd4c59fa33cf236de6573ae2bd63670b4b30"
   },
   "requirements-final/batch": {
-    "bytes": 51524,
-    "sha256": "9664afe9703e654363eab49be794640a90d5fc2cd73402c8b97ffd3eef96c13f"
+    "bytes": 52082,
+    "sha256": "b8b2c5d55d04b84f25d223ebf38fb977d7ef187ce2dcb011f5b07b54b1fa054f"
   },
   "requirements-final/conversational": {
-    "bytes": 53076,
-    "sha256": "510c5d8e8523cc069dcc208e7fbd0c411d5050f16c63cf0dbfc9971392555a60"
+    "bytes": 53642,
+    "sha256": "8e1cff9bd2dc38455d16a3cee29f8d8940bc250d34ecb6feae9528ef297c1d60"
   },
   "resolver/diagnose": {
     "bytes": 18031,

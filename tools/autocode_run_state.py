@@ -261,6 +261,7 @@ KEYS: frozenset[str] = frozenset(
         "project_worked_in_place",
         "project_workspace",
         "prompts_hash",
+        "pull_request_request",
         "reasoning_escalations",
         "reasoning_exhaustion_recoveries",
         "reconciliation_notes",
@@ -296,6 +297,7 @@ KEYS: frozenset[str] = frozenset(
         "review",
         "review_only",
         "run_dir",
+        "runner_readiness",
         "session_rotations",
         "sessions",
         "settings",
@@ -498,6 +500,9 @@ class RunState(TypedDict, total=False):
     active_runner_check: dict | None  # an in-flight runner-owned check
     evidence_export: dict | None  # written only by evidence_export.record; read by public view/TaskRun
     finished_at: str | None  # legacy completion time read by evidence_export; no new writer
+    # publish_turn.finish writes it when Requirements names publish; pull_request.deliver_requested adds the
+    # outcome; chat_history reads it for the turn's result (autocode_publish_turn)
+    pull_request_request: dict | None
 
     _authorized_bound_change: Any
     # Test-only fixture hooks live in ``_fixture`` (owned by autocode_fixture_state, #3468).
@@ -690,6 +695,9 @@ class RunState(TypedDict, total=False):
     # A Review only run's Builder attempts that changed a file outside review/ and were put back, and the latest
     # Builder's summary of review/findings.json; written and read by autocode_review_only, shown by the chat history.
     review_only: dict
+    # The isolated test runner's readiness before the first Builder (#4238): status READY or BLOCKED, the
+    # runner identity it was observed on, its errors and receipt. Written and read by autocode_runner_readiness.
+    runner_readiness: dict
     session_rotations: list[dict]
     # Person-authorized exact rewords of authenticated peer exclusions (#2467):
     # appended only by autocode_scope_question.record_installed_corrections through

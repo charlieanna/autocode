@@ -1581,8 +1581,11 @@ class JointFlow(unittest.TestCase):
                 # The unproven change goes back to the Builder once before any Tester.
                 "builder",
                 "regression_proof",
-                "tester",
+                # Its second failing proof goes to the Investigator, which names no cause here, so the Tester
+                # reviews it after one fresh proof (autocode_proof_investigation).
+                "investigate_stuck",
                 "regression_proof",
+                "tester",
                 "review_completion",
                 "resolve",
                 "orchestrator",

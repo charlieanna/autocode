@@ -51,16 +51,28 @@ into `master`. Once a batch is integrated, each Builder's checkout and
 `autocode/builder-*` branch are removed; its run records stay at the same path
 (`.autocode/builders/<batch>/<n>/.autocode/`) for inspection.
 
-Failed workers, stale baselines, or overlapping worker changes pause the run and
-retain worktrees and logs for inspection. After inspecting a failed Builder, explicitly
-retry it once all workers have stopped (from the project or task worktree; add
-`--run-dir RUN` when there are several unfinished runs):
+A Builder that stops on AutoCode's own machinery or its environment (its provider
+exited without a report, it hit its capacity, it asked for a decision after changing
+its checkout, it wrote outside its paths) does not pause the run
+(`tools/autocode_member_failure.py`). The members that built are integrated, and that
+milestone is built next by the run's own Builder, serially, where the whole recovery
+applies: the retry ladder, the Investigator and the Resolver. Its partial work is saved
+as `failed-attempt.patch` with its records, and its batch row records the stop
+(`status` `SERIAL_AFTER_FAILURE`, `stopped`, `failed_attempt`). A milestone left this
+way is never put in a parallel batch again.
+
+Stale baselines, overlapping worker changes, a checkout that changed outside its
+member's attempt, a member whose process cleanup or ownership is not verified, a member
+the person stopped, and a member whose own Investigator sent its failure to a step other
+than another Builder (a changed plan, the Resolver) pause the run and retain worktrees and
+logs for inspection. Explicitly retry such a member once all workers have stopped (from the
+project or task worktree; add `--run-dir RUN` when there are several unfinished runs):
 
 ```sh
 autocode --resume-paused --retry-builder M2
 ```
 
-Repeat `--retry-builder` to select additional failed milestones. Successful siblings
+Repeat `--retry-builder` to select additional stopped milestones. Successful siblings
 are retained rather than rerun. Other settings can accompany an accepted retry and apply to
 the continuing run; a refused retry saves none of that invocation's settings. A parallel member
 reruns on the Builder route saved in its own run, so a Builder model, provider or reasoning

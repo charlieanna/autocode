@@ -22,7 +22,6 @@ import autocode_support as s
 from goal_fixtures import body, envelope
 
 from . import test_goals, test_subprocess
-from .operational_fixtures import assert_operational_block
 
 
 class TaskForTests(unittest.TestCase):
@@ -425,27 +424,64 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual("a.txt", os.readlink(self.root / "new.link"))
         self.assertFalse((self.root / "old.remove").exists())
 
-    def test_failed_worker_retains_success_without_relaunch_or_integration(self):
+    def test_a_stopped_member_is_left_to_a_serial_builder_and_its_sibling_integrates(self):
         self.prepare()
         with patch.dict(os.environ, {"AUTOCODE_BUILDER_FAIL": "M2"}):
-            with self.assertRaisesRegex(s.Paused, "Builder M2"):
-                self.build()
-        self.assertFalse((self.root / "a.txt").exists())
-        before = copy.deepcopy(self.state["stages"])
-        with patch.object(d, "run_workers"):
-            with self.assertRaisesRegex(s.Paused, "Builder M2"):
-                self.build()
-        self.assertEqual(before, self.state["stages"])
+            self.build()
+        # M1 is integrated for review; nothing of M2's attempt is.
+        self.assertEqual(("tester", ["M1"]), (self.state["next_stage"], self.state["current_task"]["milestone_ids"]))
+        self.assertEqual("M1\n", (self.root / "a.txt").read_text())
+        self.assertFalse((self.root / "b.txt").exists())
+        row = self.state["orchestration_history"][-1]["workers"][1]
+        self.assertEqual(("M2", "SERIAL_AFTER_FAILURE"), (row["milestone_id"], row["status"]))
+        self.assertEqual("PAUSED_PROVIDER_UNCERTAIN", row["stopped"]["status"])
+        self.assertIn("builder exited 9", row["stopped"]["reason"])
+        # Its partial work stays with its records; its checkout is retired.
+        self.assertEqual(Path(row["run_dir"]) / "failed-attempt.patch", Path(row["failed_attempt"]["patch"]))
+        self.assertTrue(Path(row["failed_attempt"]["patch"]).is_file())
+        self.assertFalse((Path(row["workspace"]) / ".git").exists())
+        # Its attempt is charged, and M2 is never put in a parallel batch again: a serial Builder takes it.
+        self.assertIn("M2", [r.get("worker_milestone") for r in self.state["stages"]])
         self.assertGreater(self.state["active_seconds"], 0)
+        self.assertTrue(d.member_failure.deferred(self.state, "M2"))
+        self.assertFalse(d.member_failure.deferred(self.state, "M1"))
+
+    def test_every_member_stopping_builds_the_milestones_serially(self):
+        self.prepare()
+        # Both members stop: nothing integrates, and the run's own Builder takes the current milestone.
+        with patch.dict(os.environ, {"AUTOCODE_BUILDER_FAIL": "M1", "AUTOCODE_BUILDER_ESCAPE": "M2"}):
+            record = self.build()
+        self.assertEqual("builder", self.state["next_stage"])
+        self.assertEqual("DEFERRED", self.state["orchestration_history"][-1]["status"])
+        self.assertIn("No Builder finished in parallel; building serially", record["summary"])
+        self.assertFalse((self.root / "a.txt").exists())
+        self.assertEqual([], d.select(self.state), "neither milestone is built in parallel again")
+
+    def test_a_member_stop_that_is_the_person_s_keeps_its_pause(self):
+        self.prepare()
+        batch = d.prepare(self.state, self.root, self.run, d.select(self.state))
+        d.run_workers(self.state, self.run, batch)
+        result = Path(batch["workers"][1]["run_dir"]) / "result.json"
+        for status in ("PAUSED_INTERRUPTED", "PAUSED_PROCESS_CLEANUP", "PAUSED_REQUESTED", "PAUSED_MILESTONE_BUDGET"):
+            with self.subTest(status):
+                result.write_text(json.dumps({"status": status, "reason": "stopped"}))
+                with self.assertRaises(s.Paused) as raised:
+                    d.collect(self.state, self.root, self.run, batch)
+                self.assertEqual("PAUSED_ORCHESTRATOR_WORKER", raised.exception.status)
+                self.assertEqual("BUILDING", batch["status"])
+                self.assertFalse(d.member_failure.deferred(self.state, "M2"))
 
     def test_scope_violation_blocks_integration(self):
         self.prepare()
         with patch.dict(os.environ, {"AUTOCODE_BUILDER_ESCAPE": "M2"}):
-            # The worker's own assignment gate rejects the escape before integration.
-            with self.assertRaisesRegex(s.Paused, "outside the assigned paths"):
-                self.build()
+            # The worker's own assignment gate rejects the escape before integration; the member is left to a
+            # serial Builder, and only its sibling integrates.
+            self.build()
+        row = self.state["orchestration_history"][-1]["workers"][1]
+        self.assertEqual("SERIAL_AFTER_FAILURE", row["status"])
+        self.assertIn("outside the assigned paths", row["stopped"]["reason"])
         self.assertFalse((self.root / "outside.txt").exists())
-        self.assertFalse((self.root / "a.txt").exists())
+        self.assertEqual("M1\n", (self.root / "a.txt").read_text())
 
     def test_complete_patch_ownership_includes_changes_before_builder(self):
         self.prepare()
@@ -639,7 +675,11 @@ class DispatchTests(unittest.TestCase):
 
     def test_explicit_retry_only_restarts_failed_member_and_counts_once(self):
         self.prepare()
-        with patch.dict(os.environ, {"AUTOCODE_BUILDER_FAIL": "M2"}):
+        # A member stop that keeps its pause (autocode_member_failure.KEPT) is retried only explicitly.
+        with (
+            patch.dict(os.environ, {"AUTOCODE_BUILDER_FAIL": "M2"}),
+            patch.object(d.member_failure, "applies", return_value=False),
+        ):
             with self.assertRaises(s.Paused):
                 self.build()
         first = (self.root / ".autocode/barrier/M1").read_bytes()
@@ -680,7 +720,11 @@ class DispatchTests(unittest.TestCase):
             with self.assertRaisesRegex(s.Paused, "After worktree"):
                 self.build()
         self.state = s.read(self.run / "state.json")
-        with patch.dict(os.environ, {"AUTOCODE_BUILDER_FAIL": "M1"}):
+        # A member stop that keeps its pause (autocode_member_failure.KEPT) is retried only explicitly.
+        with (
+            patch.dict(os.environ, {"AUTOCODE_BUILDER_FAIL": "M1"}),
+            patch.object(d.member_failure, "applies", return_value=False),
+        ):
             with self.assertRaisesRegex(s.Paused, "Builder M1"):
                 self.build()
         self.state = s.read(self.run / "state.json")
@@ -967,17 +1011,49 @@ class DispatchCliTests(unittest.TestCase):
         self.launch(["--run-dir", str(run)], 0)
         self.assertEqual(unchanged, (run / "state.json").read_bytes())
 
-    def test_cli_retry_preserves_successful_builder(self):
+    def test_a_member_that_stops_is_built_serially_without_asking_the_person(self):
+        # M2's provider exits without a report in its own checkout. The run used to stop at
+        # PAUSED_ORCHESTRATOR_WORKER until a person typed --resume-paused --retry-builder M2.
         self.fixture()
-        self.env["AUTOCODE_BUILDER_FAIL"] = "M2"
-        self.launch(["Produce two outputs and combine", "--max-parallel-builders", "2", "--chat"], 2, answers="yes\n")
+        self.env["AUTOCODE_BUILDER_FAIL_ISOLATED"] = "M2"
+        self.launch(["Produce two outputs and combine", "--max-parallel-builders", "2", "--chat"], 0, answers="yes\n")
         run, state = self.saved()
-        assert_operational_block(self, state, "PAUSED_ORCHESTRATOR_WORKER")
-        first = (self.root / "barrier/M1").read_bytes()
-        self.env.pop("AUTOCODE_BUILDER_FAIL")
-        self.launch(["--run-dir", str(run), "--resume-paused", "--retry-builder", "M2", "--no-chat"], 0)
-        self.assertEqual("TASK_COMPLETE", self.saved()[1]["status"])
-        self.assertEqual(first, (self.root / "barrier/M1").read_bytes())
+        self.assertEqual("TASK_COMPLETE", state["status"])
+        self.assertEqual({"M1", "M2", "M3"}, m.accepted_ids(state))
+        self.assertEqual("M2\n", (self.project / "b.txt").read_text())
+        batch = state["orchestration_history"][0]
+        rows = {row["milestone_id"]: row for row in batch["workers"]}
+        self.assertEqual(("BUILT", "SERIAL_AFTER_FAILURE"), (rows["M1"]["status"], rows["M2"]["status"]))
+        self.assertEqual("PAUSED_PROVIDER_UNCERTAIN", rows["M2"]["stopped"]["status"])
+        self.assertTrue(Path(rows["M2"]["failed_attempt"]["patch"]).is_file())
+        orchestrator = next(r for r in state["stages"] if r["stage"] == "orchestrator" and r.get("batch_id"))
+        self.assertIn(
+            "Builder M2 stopped (PAUSED_PROVIDER_UNCERTAIN) and is built next on its own", orchestrator["summary"]
+        )
+        # M1 integrates and is reviewed; then the run itself builds M2 serially, then M3. Nothing was asked of the
+        # person, and M1 was never built again.
+        self.assertEqual(
+            [
+                ("builder", "M1"),
+                ("builder", "M2"),
+                ("orchestrator", None),
+                ("tester", None),
+                ("review_completion", None),
+                ("orchestrator", None),
+                ("builder", None),
+                ("tester", None),
+                ("review_completion", None),
+                ("orchestrator", None),
+                ("builder", None),
+                ("tester", None),
+                ("review_completion", None),
+            ],
+            [(r["stage"], r.get("worker_milestone")) for r in state["stages"]][2:],
+        )
+        self.assertFalse(
+            [event for event in state.get("user_events") or [] if "retry-builder" in json.dumps(event)],
+            "no Builder retry was asked of the person",
+        )
 
 
 class StrayWriteTests(unittest.TestCase):
