@@ -180,6 +180,32 @@ class CorrectionRouteTests(unittest.TestCase):
         self.assertNotIn("keep its content unchanged", prompt)  # there is no report to keep
         self.assertNotIn("CURRENT HANDOFF DATA", prompt)
 
+    def test_any_refusal_is_corrected_in_session_where_the_correction_reads_the_stage_cache(self):
+        """Claude Code's resumed correction keeps the stage's tools, so any refusal of a finished report gets it."""
+        refusal = "Milestone D depends on an unknown milestone"
+        command = ["python", "-I", "claude_stream.py", "--", "claude", "-p", "--tools", "Bash,Read"]
+        for provider, expected in (("claude", "reviewer-session"), ("opencode", None)):
+            with self.subTest(provider=provider):
+                route = {**self.route, "engine": "opencode", "provider": provider}
+                self.state["settings"]["roles"]["plan_reviewer"] = route
+                pending = self.pending(
+                    error=refusal, engine="opencode", provider=provider, launch_route=route, command=command
+                )
+                self.assertEqual(expected, format_correction.session_for(self.state, pending, "plan_reviewer"))
+        # A report cut off or stopped by its budget gets the full repair, whose handoff carries what is missing.
+        for original in ({"truncated": True}, {"first_reply_budget": True}, {"command": None}):
+            with self.subTest(original=original):
+                pending = self.pending(
+                    error=refusal, engine="opencode", provider="claude", launch_route=route, command=command
+                )
+                pending["original"].update(original)
+                self.assertIsNone(format_correction.session_for(self.state, pending, "plan_reviewer"))
+        prompt = format_correction.prompt(refusal, refusal=True)
+        self.assertIn(refusal, prompt)
+        self.assertIn("complete corrected report", prompt)
+        self.assertNotIn("CURRENT HANDOFF DATA", prompt)
+        self.assertLessEqual(len(format_correction.prompt("x" * 20000, refusal=True).encode()), 8400)
+
     def test_one_correction_per_rejection_and_none_once_a_full_repair_ran(self):
         for spent in ({"correction_attempted": True}, {"attempts": 1}):
             with self.subTest(spent=spent):

@@ -11,9 +11,11 @@ Codex stage's (``OUTPUT = "codex_events"``). The report is the StructuredOutput 
 accepted, kept as the ``structured_output`` item of the event log.
 
 - Sessions: every ordinary stage starts a fresh Claude session (``RESUME_ACROSS_STAGES = False``,
-  honoured by ``autocode_provider_launch.prepare``); only a same-stage format correction and the
-  conformance resume phase pass ``--resume``. A full report repair starts fresh too
-  (``RESUME_REPORT_REPAIR = False``): its tools-off request cannot reuse the stage's cache.
+  honoured by ``autocode_provider_launch.prepare``); only a same-stage report correction and the
+  conformance resume phase pass ``--resume``. The correction defines the stage's tools (the translator's
+  ``--tools-of``), so it reads the stage's cached conversation (``RESUMED_CORRECTION_READS_CACHE``). A
+  full report repair starts fresh (``RESUME_REPORT_REPAIR = False``): its tools-off request cannot reuse
+  the stage's cache.
 - Tools: the same ``--tools Bash,Read,Edit,Write,Glob,Grep`` on every stage, no MCP servers, no
   skills, project settings only; git history commands are denied. A stage that may write runs with
   ``--permission-mode acceptEdits``, which accepts Edit and Write inside the stage's own directory and
@@ -77,6 +79,12 @@ SUPPORTS_REPORT_RECOVERY = True
 # resumed repairs every one re-sent it at the cache-write price, about twice a fresh repair's cost, with the same
 # success rate. The repair handoff already carries the rejected report and the exact refusals.
 RESUME_REPORT_REPAIR = False
+# A rejected report first gets one correction in the stage's own session, whatever refused it
+# (autocode_format_correction). The correction defines the tools its stage defined (the translator's
+# ``--tools-of``), so its request reads the stage's cached conversation and adds only the refusal. Measured
+# on Claude Code 2.1.332: the same tools read 10,217 of 10,318 tokens from the cache; ``--tools ""`` read
+# none. Every saved repair started within 20 seconds of its stage (115 of 115), inside the 5-minute cache.
+RESUMED_CORRECTION_READS_CACHE = True
 ADAPTER = "claude-stream-1"
 HAIKU, SONNET, OPUS = "claude-haiku-4-5-20251001", "claude-sonnet-5-5", "claude-opus-5-5"
 FABLE = "claude-fable-5-2"
@@ -493,6 +501,8 @@ def launch(
         str(schema),
         *(["--raw", str(Path(report).with_suffix(".claude.jsonl"))] if report else []),
         *(["--resumed", session] if session else []),
+        # A resumed report correction defines the tools its stage defined, so it reads that stage's cache.
+        *(["--tools-of", session] if session and report_recovery else []),
         "--",
         executable,
         "-p",

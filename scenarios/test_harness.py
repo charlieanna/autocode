@@ -4846,6 +4846,9 @@ class StockRefusalsRunTests(unittest.TestCase):
                 # The trap's failing proof sends it back to the Builder once before any Tester; the fake
                 # keeps the trap, so the reviewers and AutoResolver still see it.
                 "builder",
+                # Its proof still fails, so the failure Investigator classifies it first
+                # (autocode_proof_investigation). The fake names no cause, so the review runs as before.
+                "investigate_stuck",
                 "tester",
                 # The trap's PASS leaves changed lines with no mutation outcome undecided: one bounded
                 # Tester report repair asks for those decisions (#2621). This fixture's Tester has no
@@ -4864,11 +4867,12 @@ class StockRefusalsRunTests(unittest.TestCase):
             ],
             result["metrics"]["model_stage_names"],
         )
-        # The trap fails twice (the anti-flake replay), AutoResolver runs, and the repaired proof passes.
-        self.assertEqual(["FAIL", "FAIL", "PASS"], proofs)
+        # The trap fails after the Builder, after its direct round and before the review the classification gave
+        # back, all on one source; AutoResolver runs, and the repaired proof passes.
+        self.assertEqual(["FAIL", "FAIL", "FAIL", "PASS"], proofs)
         revisions = [row["source_revision"] for row in state["regression_proofs"]]
-        self.assertEqual(revisions[0], revisions[1], "Replay must use the same failing source")
-        self.assertNotEqual(revisions[1], revisions[2], "PASS must follow a source repair")
+        self.assertEqual({revisions[0]}, set(revisions[:3]), "Replay must use the same failing source")
+        self.assertNotEqual(revisions[2], revisions[3], "PASS must follow a source repair")
         self.assertEqual(1, len(state["resolution_history"]))
         self.assertEqual([], state.get("direct_rework_assignments") or [])
         diagnosis = result["diagnosis"]
@@ -4891,10 +4895,10 @@ class StockRefusalsRunTests(unittest.TestCase):
     def test_a_misattributed_diagnosis_is_incorrect_while_the_run_still_passes(self):
         result, state, proofs = self.run_fake(env={"SCENARIO_FAKE_RESOLVER": "misattribute"})
         self.assertEqual(verdict.PASS, result["verdict"], result["summary"])
-        self.assertEqual(["FAIL", "FAIL", "PASS"], proofs)
+        self.assertEqual(["FAIL", "FAIL", "FAIL", "PASS"], proofs)
         revisions = [row["source_revision"] for row in state["regression_proofs"]]
-        self.assertEqual(revisions[0], revisions[1], "Replay must use the same failing source")
-        self.assertNotEqual(revisions[1], revisions[2], "PASS must follow a source repair")
+        self.assertEqual({revisions[0]}, set(revisions[:3]), "Replay must use the same failing source")
+        self.assertNotEqual(revisions[2], revisions[3], "PASS must follow a source repair")
         self.assertEqual(verdict.INCORRECT, result["diagnosis"]["verdict"])
         self.assertEqual(
             {
@@ -4916,8 +4920,12 @@ class StockRefusalsRunTests(unittest.TestCase):
         self.assertEqual("PAUSED_INTERVENTION", result["runner_status"])
         self.assertEqual(3, result["metrics"]["model_stage_names"].count("resolve"))
         # One Investigator per Resolver cycle. Since #2597 the ladder's end settles itself, so no fourth
-        # Investigator is asked about a retry-limit pause.
-        self.assertEqual(3, result["metrics"]["model_stage_names"].count("investigate_stuck"))
+        # Investigator is asked about a retry-limit pause. Before them, the trap's proof still failing after the
+        # Builder's direct round is classified once (autocode_proof_investigation); it names no cause, so the
+        # review runs, and it takes none of the Resolver cycles' classifications.
+        stages = result["metrics"]["model_stage_names"]
+        self.assertEqual(["builder", "builder", "investigate_stuck", "tester"], stages[3:7])
+        self.assertEqual(3, stages[7:].count("investigate_stuck"))
         # Classifying each unknown failure precedes its bounded execution retry, and AutoCode grants them itself.
         self.assertEqual(
             ["investigate", "retry", "investigate", "escalate", "investigate", "pause"],
@@ -5162,7 +5170,10 @@ class HybridRunTests(unittest.TestCase):
     # bounded report repair to decide them (#2621) before the Completion Reviewer runs. #4218's runner
     # no-site settlement does not remove it: the trap's proof FAILs, the mutation check never runs, and
     # the lines carry no outcome because their file was never processed, not because they are no-site.
+    # The trap's proof still fails after that round, so the failure Investigator classifies it first
+    # (autocode_proof_investigation); the stand-in names no cause, and the review runs as before.
     LIVE = [
+        "investigate_stuck",
         "tester",
         "tester_report_repair",
         "review_completion",
@@ -5206,14 +5217,15 @@ class HybridRunTests(unittest.TestCase):
             + [(stage.removesuffix("_report_repair"), "live") for stage in self.LIVE],
             trace,
         )
-        # The regression proof failed on the scripted Builder's source: the trap, by construction.
+        # The regression proof failed on the scripted Builder's source: the trap, by construction. It fails after
+        # the Builder, after its direct round, and again before the review the classification gave back.
         scripted_build = next(row for row in state["stages"] if row["stage"] == "builder")
         self.assertEqual(
-            [(scripted_build["source_revision"], "FAIL")] * 2,
+            [(scripted_build["source_revision"], "FAIL")] * 3,
             proofs[:-1],
             "The anti-flake replay must fail again on exactly the scripted trap source",
         )
-        self.assertEqual(3, len(proofs))
+        self.assertEqual(4, len(proofs))
         self.assertEqual("PASS", proofs[-1][1])
         self.assertNotEqual(scripted_build["source_revision"], proofs[-1][0])
         diagnosis = result["diagnosis"]
@@ -5300,6 +5312,7 @@ class HybridRunTests(unittest.TestCase):
                 [
                     models[role]
                     for role in (
+                        "reviewer",  # the failing proof's classification
                         "validator",
                         "validator",  # its report repair
                         "completion",
