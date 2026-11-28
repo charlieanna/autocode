@@ -44,7 +44,7 @@ except ImportError:
     import autocode_pause_codes as pause_codes
 
 STATUS = "SERIAL_AFTER_FAILURE"
-SETTLED = ("machinery", "environment")
+SETTLED: frozenset[str | None] = frozenset({"machinery", "environment"})
 # Stops that keep their pause: the person's own interruption, a checkout whose owner is not confirmed gone, and a
 # failure the member's own Investigator already classified as needing a step other than another Builder (a changed
 # plan, the Resolver): a fresh serial Builder would replay the writer that classification ruled out.
@@ -80,7 +80,9 @@ def applies(result, child=None) -> bool:
     ):
         return False
     status = result.get("status")
-    return pause_codes.CODES.get(status) in SETTLED and status not in KEPT
+    if not isinstance(status, str) or status in KEPT:
+        return False
+    return pause_codes.CODES.get(status) in SETTLED
 
 
 def defer(row, result, capture) -> None:
