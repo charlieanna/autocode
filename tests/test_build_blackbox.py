@@ -457,6 +457,24 @@ class BuildBlackbox(unittest.TestCase):
         self.assertEqual(state["implementation"]["source_revision"], candidate["source_revision"])
         return candidate
 
+    def left_to_serial(self, stopped):
+        """M1's member stopped on ``stopped`` (a pattern of its status and reason). Its siblings integrate into a
+        candidate, and M1 is left to the parent's serial Builder, with no pause (autocode_member_failure)."""
+        self.build()
+        state = self.state()
+        [batch] = state["orchestration_history"]
+        rows = {row["milestone_id"]: row for row in batch["workers"]}
+        self.assertEqual(
+            {"M1": "SERIAL_AFTER_FAILURE", "M2": "BUILT", "M3": "BUILT"},
+            {mid: row["status"] for mid, row in rows.items()},
+        )
+        self.assertEqual(["M1"], batch["deferred"])
+        self.assertRegex(" ".join((rows["M1"]["stopped"]["status"], rows["M1"]["stopped"]["reason"])), stopped)
+        self.assertTrue(Path(rows["M1"]["failed_attempt"]["patch"]).is_file())
+        self.assertEqual(["M2", "M3"], sorted(state["current_task"]["milestone_ids"]))
+        self.candidate()
+        return rows["M1"]
+
     def test_02_three_workers_parallel_isolated_candidate_34(self):
         # Each fake Builder waits until all three have started, so the overlap check below does not
         # depend on how busy the machine is; if the Builders ran one at a time the run would stall and fail.
@@ -624,9 +642,8 @@ class BuildBlackbox(unittest.TestCase):
     def test_06_hidden_ownership_escape_rejected(self):
         self.seed()
         self.env["BUILD_AUDIT_FAULT"] = "escape"
-        self.build(2)
+        self.left_to_serial("PAUSED_")
         self.assertFalse((self.project / "unauthorized.txt").exists())
-        self.assertNotIn("autocode", self.state()["unit_handoffs"])
 
     def test_final_validator_gets_own_repairs_on_unchanged_source(self):
         spec = notes()
@@ -654,12 +671,14 @@ class BuildBlackbox(unittest.TestCase):
             for name, content in files.items():
                 self.assertEqual(content, (self.project / name).read_text())
 
-    def test_07_failed_worker_retries_without_successful_siblings(self):
+    def test_07_failed_worker_is_built_serially_without_successful_siblings(self):
         self.seed()
         self.env["BUILD_AUDIT_FAULT"] = "crash"
-        self.build(2)
+        self.left_to_serial("PAUSED_")
         self.env.pop("BUILD_AUDIT_FAULT")
-        self.build(extra=["--resume-paused", "--retry-builder", "M1"])
+        self.invoke("autoreview", ["--run-dir", str(self.run), "--no-chat"])
+        self.build()
+        self.assertEqual("M1", self.state()["current_task"]["milestone_id"])
         self.candidate()
         mids = [e["milestone"] for e in self.events()]
         self.assertEqual(2, mids.count("M1"))
@@ -760,8 +779,7 @@ class BuildBlackbox(unittest.TestCase):
     def test_17_changed_contract_identity_rejected(self):
         self.seed()
         self.env["BUILD_AUDIT_FAULT"] = "contract_change"
-        self.build(2)
-        self.assertNotIn("autocode", self.state()["unit_handoffs"])
+        self.left_to_serial("PAUSED_")
 
     def test_16_missing_checks_not_fabricated(self):
         self.seed()

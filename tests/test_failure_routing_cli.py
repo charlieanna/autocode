@@ -466,14 +466,19 @@ class FailureRoutingCLI(unittest.TestCase):
     def test_parallel_provider_failure_keeps_cause_and_does_not_classify_or_escalate(self):
         self.seed_parallel()
         self.env["BUILD_AUDIT_FAULT"] = "crash"
-        self.call("autocode_build", ["--run-dir", str(self.run), "--no-chat"], (2,))
+        # The member's provider failure is AutoCode's to settle: its sibling integrates and is reviewed, and the
+        # parent builds M1 serially on the same route, without asking the person (autocode_member_failure).
+        self.call("autocode_build", ["--run-dir", str(self.run), "--no-chat"])
+        self.assertEqual("preserved sibling\n", (self.project / "sibling.txt").read_text())
+        self.drive(codes=(2,))
         status = self.status()
-        self.assertNotEqual("TASK_COMPLETE", status["status"])
+        self.assertEqual("PAUSED_PROVIDER_UNCERTAIN", status["status"])
         self.assertIn("builder exited 9", operational_fixtures.kept_cause(self.run))
-        self.assertEqual(2, len(self.trace("builder")))
+        builders = [(row["handoff"]["current_task"]["milestone_id"], row["workspace"]) for row in self.trace("builder")]
+        self.assertEqual(["M1", "M1", "M2"], sorted(mid for mid, _ in builders))
+        self.assertEqual(("M1", str(self.project)), builders[-1], "The retry is the parent's serial Builder")
         self.assertEqual([], self.trace("investigate_stuck"))
         self.assert_no_strong()
-        self.assert_retained_sibling()
         before = self.call_order()
         self.call("autocode_build", ["--run-dir", str(self.run), "--resume-paused", "--no-chat"], (2,))
         self.assertEqual(before, self.call_order())
