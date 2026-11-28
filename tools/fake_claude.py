@@ -18,6 +18,8 @@ Knobs (a stage is the handoff's ``stage``):
                                        from the live 2.1.299 length-stop shape)
   AUTOCODE_FIXTURE_CLAUDE_NO_REPORT_STAGE  the stage whose first call ends without a report
   AUTOCODE_FIXTURE_CLAUDE_CUT_STAGE    the stage whose stream is cut mid-row by a kill
+  AUTOCODE_FIXTURE_CLAUDE_CORRECTION_FIELDS  a JSON object an in-session correction of a refused report sets
+                                       on the report it wrote; without it, the correction re-emits that report
 """
 
 import contextlib
@@ -35,6 +37,7 @@ LIMIT_TEXT = (
     "set the CLAUDE_CODE_MAX_OUTPUT_TOKENS environment variable."
 )
 CORRECTION = "Your previous final message could not be parsed"
+REFUSAL = "The runner refused your report for this reason:"
 USAGE = {
     "input_tokens": 70,
     "cache_creation_input_tokens": 10,
@@ -153,6 +156,19 @@ if stdin_prompt.startswith(CORRECTION):
     assert resumed, "a format correction resumes its stage's session"
     saved = session_state(resumed)
     saved["calls"] += 1
+    save(resumed, saved)
+    emit({"type": "system", "subtype": "init", "session_id": resumed, "model": model})
+    deliver(resumed, saved["report"], saved["calls"])
+    raise SystemExit(0)
+
+if stdin_prompt.startswith(REFUSAL):
+    # The same-session correction of a refused report: Claude corrects the report it already wrote.
+    assert resumed, "a refusal correction resumes its stage's session"
+    saved = session_state(resumed)
+    saved["calls"] += 1
+    report = json.loads(saved["report"])
+    report.update(json.loads(os.environ.get("AUTOCODE_FIXTURE_CLAUDE_CORRECTION_FIELDS") or "{}"))
+    saved["report"] = json.dumps(report, separators=(",", ":"))
     save(resumed, saved)
     emit({"type": "system", "subtype": "init", "session_id": resumed, "model": model})
     deliver(resumed, saved["report"], saved["calls"])

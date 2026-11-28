@@ -2,7 +2,8 @@
 
 The built-in claude provider (``providers/claude.py``) launches every stage as::
 
-    python -I claude_stream.py --ledger DIR --schema PATH [--raw PATH] [--resumed SESSION] -- CLAUDE -p ...
+    python -I claude_stream.py --ledger DIR --schema PATH [--raw PATH] [--resumed SESSION]
+        [--tools-of SESSION] -- CLAUDE -p ...
 
 This program runs Claude Code with the stage prompt on its inherited standard input, inserts
 ``--json-schema <schema>`` right after ``-p`` (so the schema never lands in a stage record), and
@@ -19,6 +20,11 @@ watchdog) then apply unchanged.
   ``structured_output`` item; ``providers.claude.final_report`` reads it.
 - ``total_cost_usd`` is cumulative per Claude session, so a resumed call reports only its own
   share through a small ledger of session totals in ``--ledger``.
+- The ledger also keeps which tools a fresh stage defined (``tool_definitions``). ``--tools-of SESSION``
+  makes a resumed report correction define those same tools in place of its own ``--tools ""``: the
+  definitions come first in each request, so only then does the correction read the stage's cached
+  conversation. It stays read-only: the correction runs in Claude Code's default permission mode, which
+  refuses an Edit or Write it was not granted. A session the ledger has no record of keeps no tools.
 - An init row naming an API key source (``apiKeySource`` other than ``none``) stops Claude Code at
   once and ends the stage ``turn.failed{code: "billing_route"}`` (``PAUSED_BILLING_ROUTE``).
 - A ``compact_boundary`` system row (Claude Code summarized the conversation) ends the stage
@@ -1056,7 +1062,7 @@ def _parse(arguments: list[str]) -> tuple[dict[str, str], list[str]]:
     index = 0
     while index < len(head):
         name = head[index]
-        if name not in ("--ledger", "--schema", "--raw", "--resumed") or index + 1 >= len(head):
+        if name not in ("--ledger", "--schema", "--raw", "--resumed", "--tools-of") or index + 1 >= len(head):
             raise _ArgumentError(f"unexpected argument {name!r}")
         options[name] = head[index + 1]
         index += 2
@@ -1067,16 +1073,44 @@ def _parse(arguments: list[str]) -> tuple[dict[str, str], list[str]]:
     return options, claude
 
 
-def _ledger_total(ledger: Path, session: str) -> float | None:
+def _ledger_record(ledger: Path, session: str) -> dict:
     if not _SESSION_NAME.fullmatch(session):
-        return None
+        return {}
     try:
         value = json.loads((ledger / f"{session}.json").read_text())
     except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) and value.get("session_id") == session else {}
+
+
+def _ledger_total(ledger: Path, session: str) -> float | None:
+    return _money(_ledger_record(ledger, session).get("total_cost_usd"))
+
+
+def tool_definitions(command: list[str]) -> dict | None:
+    """The flags that decide which tools a request defines: ``--tools`` and the tools ``--disallowedTools``
+    removes (a name with no rule in parentheses). The definitions come first in a request, so a resumed request
+    that defines other tools reads none of the session's cache; permission flags do not change the request."""
+    if "--tools" not in command or command.index("--tools") + 1 >= len(command):
         return None
-    if not isinstance(value, dict) or value.get("session_id") != session:
-        return None
-    return _money(value.get("total_cost_usd"))
+    removed: list[str] = []
+    if "--disallowedTools" in command:
+        for value in command[command.index("--disallowedTools") + 1 :]:
+            if value.startswith("--"):
+                break
+            if "(" not in value:
+                removed.append(value)
+    return {"tools": command[command.index("--tools") + 1], "removed": removed}
+
+
+def _define_tools(command: list[str], definitions) -> list[str]:
+    """``command`` defining ``definitions``' tools (a ledger's record of the session's stage) in place of its own."""
+    if not isinstance(definitions, dict) or not isinstance(definitions.get("tools"), str) or "--tools" not in command:
+        return command
+    removed = [value for value in definitions.get("removed") or () if isinstance(value, str) and "(" not in value]
+    command = list(command)
+    command[command.index("--tools") + 1] = definitions["tools"]
+    return [*command, "--disallowedTools", *removed] if removed else command
 
 
 _NATIVE_LINE_LIMIT = 1 << 20  # a cost-state record is small; a larger line is never one
@@ -1122,11 +1156,13 @@ def _native_projects() -> list[Path]:
     return list(dict.fromkeys(roots))
 
 
-def _write_ledger(ledger: Path, translator: Translator) -> None:
+def _write_ledger(ledger: Path, translator: Translator, definitions=None) -> None:
     session, total = translator.session_id, translator.total_cost_usd
     if translator._mixed or session is None or total is None or not _SESSION_NAME.fullmatch(session):
         return
     record = {"session_id": session, "total_cost_usd": total, "updated_at": time.time()}
+    if definitions:
+        record["tool_definitions"] = definitions  # what a resumed correction defines (--tools-of)
     temporary = None
     try:
         with tempfile.NamedTemporaryFile("w", dir=ledger, prefix=".tmp-", suffix=".json", delete=False) as handle:
@@ -1190,6 +1226,13 @@ def _run(arguments: list[str]) -> int:
     ledger.mkdir(mode=0o700, parents=True, exist_ok=True)
     resumed = options.get("--resumed")
     previous = 0.0 if resumed is None else _ledger_total(ledger, resumed)
+    # A fresh stage records the tools it defines; a correction that resumes it defines the same (--tools-of).
+    definitions = (
+        tool_definitions(command) if resumed is None else _ledger_record(ledger, resumed).get("tool_definitions")
+    )
+    if "--tools-of" in options:
+        definitions = _ledger_record(ledger, options["--tools-of"]).get("tool_definitions")
+        command = _define_tools(command, definitions)
     translator = Translator(resumed=resumed, previous_cost=previous, native_projects=_native_projects())
     raw = _Sidecar(options.get("--raw"))
     try:
@@ -1216,12 +1259,12 @@ def _run(arguments: list[str]) -> int:
                 _emit(translator.start_failure(claude[0], error))
                 raw.write({"type": "exit", "code": None, "error": str(error)[:500]})
                 return 127 if isinstance(error, FileNotFoundError) else 126
-            return _supervise(child, translator, raw, ledger)
+            return _supervise(child, translator, raw, ledger, definitions)
     finally:
         raw.close()
 
 
-def _supervise(child: subprocess.Popen, translator: Translator, raw: _Sidecar, ledger: Path) -> int:
+def _supervise(child: subprocess.Popen, translator: Translator, raw: _Sidecar, ledger: Path, definitions=None) -> int:
     tail = bytearray()
     terminated: list[int] = []
     stopped: list[bool] = []
@@ -1279,7 +1322,7 @@ def _supervise(child: subprocess.Popen, translator: Translator, raw: _Sidecar, l
         _emit(event)
     raw.write({"type": "stderr", "text": stderr_text})
     raw.write({"type": "exit", "code": code})
-    _write_ledger(ledger, translator)
+    _write_ledger(ledger, translator, definitions)
     return 143 if terminated else exit_code
 
 

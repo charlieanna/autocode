@@ -26,6 +26,7 @@ OPTIONS = ("--engine", "claude")  # repeated on every advance; the rest only sta
 START = ("--workflow", "build", "--joint-planning", "--evidence-provenance", "fake")
 CANARIES = ("ANTHROPIC_API_KEY", "CLAUDE_CODE_SESSION_ID")
 REPAIR_PROMPT = "Return exactly one JSON object matching the saved stage schema"  # the report repair stage
+REFUSAL_PROMPT = "The runner refused your report for this reason:"  # the in-session correction
 
 
 class ClaudeProviderCliTests(unittest.TestCase):
@@ -209,21 +210,66 @@ class ClaudeProviderCliTests(unittest.TestCase):
         self.assertEqual("ok", checks["engine"]["status"], started.stdout)
         self.assertIn("chosen from your connected accounts", checks["engine"]["detail"])
 
+    def builder_calls(self):
+        """The Builder's stage call, then every report correction and repair that followed it."""
+        prints = self.prints()
+        stage = [call for call in prints if call["prompt_head"].startswith("You are the Builder")]
+        corrections = [call for call in prints if call["stdin_head"].startswith(REFUSAL_PROMPT)]
+        repairs = [call for call in prints if call["prompt_head"].startswith(REPAIR_PROMPT)]
+        return stage, corrections, repairs
+
+    @staticmethod
+    def tool_definitions(argv):
+        """What decides the tools a request defines, which come first in it: the tool list and the removed tools."""
+        removed = argv[argv.index("--disallowedTools") + 1 :] if "--disallowedTools" in argv else []
+        removed = [value for value in removed[: next((i for i, v in enumerate(removed) if v.startswith("--")), None)]]
+        return argv[argv.index("--tools") + 1], [value for value in removed if "(" not in value], argv[2]
+
+    def test_a_refused_report_is_corrected_in_the_stage_session(self):
+        """The refusal goes back to the Builder's own session with the Builder's tools, so it reads its cache."""
+        self.env["AUTOCODE_FIXTURE_REPORT_REPAIR_STAGE"] = "builder"
+        self.env["AUTOCODE_FIXTURE_CLAUDE_CORRECTION_FIELDS"] = json.dumps({"summary": "Wrote greet.py"})
+        run = self.start()
+        view = self.finish(run, run.status())
+        self.assertEqual("TASK_COMPLETE", view["status"], view)
+        stage, corrections, repairs = self.builder_calls()
+        self.assertEqual((1, 1, 0), (len(stage), len(corrections), len(repairs)))
+        argv = corrections[0]["argv"]
+        first = self.events(self.attempts(view, "builder")[0])[0]["thread_id"]
+        self.assertEqual(first, argv[argv.index("--resume") + 1])
+        # The same tool definitions and report schema as the stage: the request starts with the stage's cache.
+        self.assertEqual(self.tool_definitions(stage[0]["argv"]), self.tool_definitions(argv))
+        self.assertEqual("default", argv[argv.index("--permission-mode") + 1])
+        self.assertNotIn("--allowedTools", argv)  # nothing is pre-approved: an Edit or Write is refused
+        state = json.loads((run.run_dir / "state.json").read_text())
+        (record,) = [row for row in state["stages"] if row["stage"] == "builder_report_repair"]
+        self.assertEqual("resumed", record["repair_session_mode"])
+        prompt = Path(record["prompt"]).read_text()
+        self.assertTrue(prompt.startswith(REFUSAL_PROMPT), prompt[:200])
+        self.assertIn(
+            state["stages"][[r["stage"] for r in state["stages"]].index("builder")]["rejection_reason"], prompt
+        )
+        self.assertLess(len(prompt.encode()), 2000)
+
     def test_full_report_repair_starts_a_fresh_session(self):
-        """A tools-off repair cannot reuse the stage's prompt cache, so it does not resend the stage conversation."""
+        """A correction that is refused again leaves the full repair, which starts fresh with no tools."""
         self.env["AUTOCODE_FIXTURE_REPORT_REPAIR_STAGE"] = "builder"
         run = self.start()
         view = self.finish(run, run.status())
         self.assertEqual("TASK_COMPLETE", view["status"], view)
-        repairs = [call for call in self.prints() if call["prompt_head"].startswith(REPAIR_PROMPT)]
-        self.assertEqual(1, len(repairs), [call["prompt_head"] for call in self.prints()])
+        stage, corrections, repairs = self.builder_calls()
+        self.assertEqual((1, 1, 1), (len(stage), len(corrections), len(repairs)))
         argv = repairs[0]["argv"]
         self.assertNotIn("--resume", argv)
         self.assertEqual("", argv[argv.index("--tools") + 1])
         state = json.loads((run.run_dir / "state.json").read_text())
-        (record,) = [row for row in state["stages"] if row["stage"] == "builder_report_repair"]
+        records = [row for row in state["stages"] if row["stage"] == "builder_report_repair"]
+        first = self.events(self.attempts(view, "builder")[0])[0]["thread_id"]
+        correction, repair = records
+        # The correction resumed the stage's session and was refused for the same reason; the repair then ran fresh.
+        self.assertEqual((True, first), (correction["rejected"], correction["expected_session"]))
         self.assertEqual(
-            ("fresh", "uncached_repair_resume"), (record["repair_session_mode"], record["repair_fresh_reason"])
+            ("fresh", "uncached_repair_resume"), (repair["repair_session_mode"], repair["repair_fresh_reason"])
         )
 
     def test_format_correction_resumes_the_stage_session_and_bills_it_once(self):
