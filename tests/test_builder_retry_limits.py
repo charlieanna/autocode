@@ -1,4 +1,7 @@
-"""A selected parallel Builder retry adopts saved operator deadlines and budgets."""
+"""A selected parallel Builder retry adopts saved operator deadlines and budgets.
+
+The member stops on its quota, a stop that keeps its pause for --retry-builder (#458); a member that fails on
+AutoCode's own machinery is built serially instead (autocode_member_failure)."""
 
 import json
 import unittest
@@ -21,7 +24,7 @@ class BuilderRetryLimitsTests(unittest.TestCase):
         return {mid: Path(row["run_dir"]) / "state.json" for mid, row in self.workers(parent).items()}
 
     def test_a_selected_retry_uses_separately_saved_tool_and_stage_limits(self):
-        run, parent = self.paused("AUTOCODE_BUILDER_FAIL", members="M2")
+        run, parent = self.paused(members="M2")
         goal = parent["goal_contract"]
         paths = self.checkpoints(parent)
         sibling = paths["M1"].read_bytes()
@@ -32,7 +35,6 @@ class BuilderRetryLimitsTests(unittest.TestCase):
         self.resume_with(run, "--retry-builder", "M1")
         self.assertEqual(previous, json.loads(paths["M2"].read_text()))
         self.assertEqual(sibling, paths["M1"].read_bytes())
-        del self.env["AUTOCODE_BUILDER_FAIL"]
         self.resume_with(run, "--retry-builder", "M2", "--pause-after-stage")
         parent = self.saved()[1]
         child = json.loads(paths["M2"].read_text())
@@ -46,7 +48,7 @@ class BuilderRetryLimitsTests(unittest.TestCase):
         self.assertEqual(goal, parent["goal_contract"])
 
     def test_an_exhausted_member_uses_the_saved_milestone_raise_without_resetting_spend(self):
-        run, parent = self.paused("AUTOCODE_BUILDER_FAIL", members="M2")
+        run, parent = self.paused(members="M2")
         goal = parent["goal_contract"]
         paths = self.checkpoints(parent)
         sibling = paths["M1"].read_bytes()
@@ -57,7 +59,6 @@ class BuilderRetryLimitsTests(unittest.TestCase):
         paths["M2"].write_text(json.dumps(child))
         self.resume_with(run, "--max-milestone-seconds", "21600")
         self.assertEqual(child, json.loads(paths["M2"].read_text()))
-        del self.env["AUTOCODE_BUILDER_FAIL"]
         self.resume_with(run, "--retry-builder", "M2", expected=0)
         parent = self.saved()[1]
         continued = json.loads(paths["M2"].read_text())

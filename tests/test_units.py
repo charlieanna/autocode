@@ -129,8 +129,11 @@ class ResolverFlow(unittest.TestCase):
                 # The unproven change goes back to the Builder once before any Tester.
                 "builder",
                 "regression_proof",
-                "tester",
+                # Its second failing proof goes to the Investigator, which names no cause here, so the Tester
+                # reviews it after one fresh proof (autocode_proof_investigation).
+                "investigate_stuck",
                 "regression_proof",
+                "tester",
                 "review_completion",
                 "resolve",
                 "builder",
@@ -161,8 +164,18 @@ class ResolverFlow(unittest.TestCase):
         self.launch(args, 0)
         self.select("autoreview")
         self.launch(args, 0)
+        self.investigate_then_review(args)
         self.assertEqual("resolve", self.saved()[1]["next_stage"])
         return run, args
+
+    def investigate_then_review(self, args):
+        # The second failing proof goes to the Investigator first; it names no cause, so the Tester reviews it.
+        self.assertEqual("investigate_stuck", self.saved()[1]["next_stage"])
+        self.select("autoresolver")
+        self.launch(args, 0)
+        self.assertEqual("tester", self.saved()[1]["next_stage"])
+        self.select("autoreview")
+        self.launch(args, 0)
 
     def test_resolution_is_read_only_and_hands_back_to_build_and_independent_review(self):
         run, args = self.rejected_build()
@@ -222,6 +235,7 @@ class ResolverFlow(unittest.TestCase):
             self.launch(args, 0)
             self.select("autoreview")
             self.launch(args, 0)
+        self.investigate_then_review(args)
         _, state = self.saved()
         self.assertEqual("resolve", state["next_stage"])
         revision = support.snapshot(self.project)["revision"]

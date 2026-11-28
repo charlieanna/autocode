@@ -160,7 +160,10 @@ def report(data):
             ]
         return value
     done = Path("combined.txt").exists() and bool(data.get("validation"))
-    mid = "M3" if data.get("validation") else "M1"
+    # After the parallel wave, the next milestone not yet built: one a member left to a serial Builder, then M3.
+    paths = {"M1": "a.txt", "M2": "b.txt", "M3": "combined.txt"}
+    unbuilt = [mid for mid in ("M1", "M2") if not Path(paths[mid]).exists()]
+    mid = (unbuilt[0] if unbuilt else "M3") if data.get("validation") else "M1"
     value = {
         **common,
         "status": "COMPLETE" if done else "CONTINUE",
@@ -173,13 +176,13 @@ def report(data):
             "kind": "none" if done else "implement",
             "milestone_id": "" if done else mid,
             "requirements": [] if done else ["Produce output"],
-            "acceptance_criteria": [] if done else ["C3" if mid == "M3" else "C1"],
+            "acceptance_criteria": [] if done else ["C" + mid[1:] if mid != "M1" else "C1"],
             "validation_plan": [] if done else ["Read all outputs"],
             "findings": [],
         },
         "findings": [],
         "plan": ["Build outputs"],
-        "affected_paths": [] if done else ["combined.txt" if mid == "M3" else "a.txt"],
+        "affected_paths": [] if done else [paths[mid]],
         "evidence": ["event:check"],
         "blocker": "",
         "agreed_limitations": [],
@@ -289,6 +292,11 @@ def main():
         print(json.dumps({"type": "error", "error": {"message": "Selected model is at capacity"}}), flush=True)
         raise SystemExit(2)
     if os.environ.get("AUTOCODE_BUILDER_FAIL") == task["milestone_id"]:
+        raise SystemExit(9)
+    # Only in a parallel member's own checkout (under .autocode/builders/): the same milestone built serially works.
+    if os.environ.get("AUTOCODE_BUILDER_FAIL_ISOLATED") == task["milestone_id"] and "/.autocode/builders/" in str(
+        Path.cwd()
+    ):
         raise SystemExit(9)
     paths = task["affected_paths"]
     for name in paths:

@@ -49,6 +49,7 @@ try:
     from . import autocode_checkout_lock as checkout_lock
     from . import autocode_goals as goals
     from . import autocode_interventions as interventions
+    from . import autocode_member_failure as member_failure
     from . import autocode_milestones as milestones
     from . import autocode_parallel_retry_admission as parallel_retry_admission
     from . import autocode_process as processes
@@ -66,6 +67,7 @@ except ImportError:
     import autocode_checkout_lock as checkout_lock
     import autocode_goals as goals
     import autocode_interventions as interventions
+    import autocode_member_failure as member_failure
     import autocode_milestones as milestones
     import autocode_parallel_retry_admission as parallel_retry_admission
     import autocode_process as processes
@@ -154,6 +156,7 @@ def select(state: RunState):
             and not previous.get("reviews")
             and not previous.get("replans")
             and not builder_policy.failed_before(state, row["id"])
+            and not member_failure.deferred(state, row["id"])
             and all(valid_path(p) for p in row["affected_paths"])
         )
 
@@ -712,6 +715,21 @@ def account_workers(state: RunState, run_dir, batch, *, defer_denials=False):
     return refused
 
 
+def read_child(directory):
+    """A member's own saved state, or None when it cannot be read."""
+    try:
+        return s.read(Path(directory) / "state.json")
+    except (OSError, ValueError):
+        return None
+
+
+def attempt_patch(state: RunState, batch, row) -> bytes:
+    """A stopped member's partial work against the batch's base, untracked files included."""
+    tree, directory = Path(row["workspace"]), Path(row["run_dir"])
+    commit = snapshot_commit(tree, directory, source_paths=source_scope.paths(state))
+    return git(tree, "diff", "--binary", batch["base_commit"], commit)
+
+
 def check_deferred_checkout(batch, row):
     current = source_snapshot.snapshot(Path(row["workspace"]), paths=batch["baseline"].get("source_paths", ()))
     if current["head"] != batch["base_commit"] or current["files"] != {
@@ -751,7 +769,8 @@ def deferred_user_request_worker(batch, row):
 def retire_deferred(batch, workspace):
     # A crash can leave live checkouts alongside relocated records; validate source without child state.
     for row in batch["workers"]:
-        if (Path(row["workspace"]) / ".git").exists():
+        # A member that stopped left its partial work saved as a patch (autocode_member_failure).
+        if (Path(row["workspace"]) / ".git").exists() and row.get("status") != member_failure.STATUS:
             check_deferred_checkout(batch, row)
     worktrees.retire_builders(batch, workspace)
 
@@ -786,6 +805,11 @@ def collect(state: RunState, workspace, run_dir, batch):
             raise s.Paused(
                 run_spend.STATUS, f"Builder {row['milestone_id']}: {result.get('reason', 'cost cap reached')}"
             )
+        if member_failure.applies(result, read_child(directory)) and not unverified(row):
+            # AutoCode's own stop: the parent builds this milestone serially, with its whole recovery.
+            member_failure.defer(row, result, lambda row=row: attempt_patch(state, batch, row))
+            deferred.append((row, None, member_failure.STATUS))
+            continue
         if result.get("status") != "BUILT":
             raise s.Paused(
                 "PAUSED_ORCHESTRATOR_WORKER",
@@ -1044,11 +1068,15 @@ def dispatch(state: RunState, workspace, run_dir):
         "summary": (
             "No tasks can be built in parallel now; one Builder takes the next task"
             if not batch
+            else "No Builder finished in parallel; building serially"
+            if batch["status"] == "DEFERRED" and member_failure.summary(batch)
             else "Every Builder deferred its stronger attempt; building serially"
             if batch["status"] == "DEFERRED"
             else "Integrated independent Builders; awaiting validation"
         ),
     }
+    if batch and (stopped := member_failure.summary(batch)):
+        record["summary"] += ". " + stopped
     output = run_dir / "orchestration" / ("dispatch-" + uuid.uuid4().hex[:12] + ".json")
     record["output"] = str(output)
     s.atomic_json(output, record)
