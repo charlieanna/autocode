@@ -169,7 +169,8 @@ def classification_limit(state: RunState):
     """Builder failures one milestone may have classified (#686): as many as its lane takes, the
     one it pauses on included. That is the ordinary retries, the stronger attempt (or one more
     ordinary retry in its place), then the pause, plus each failure that did not count toward them
-    (progress, #611; or non-execution plan/operational routing), so classifying never stops a
+    (progress, #611; non-execution plan/operational routing; or a failing proof's classification that
+    gave the run back to its review, autocode_proof_investigation), so classifying never stops a
     milestone sooner."""
     count = ((state.get("settings") or {}).get("builder_retry") or {}).get("ordinary_retries")
     count = count if type(count) is int and 0 <= count <= 3 else cast(int, DEFAULTS["ordinary_retries"])
@@ -185,7 +186,15 @@ def classification_limit(state: RunState):
         and row.get("outcome") == "classified"
         and row.get("failure_class") in ("plan", "operational")
     )
-    return count + 2 + uncounted + min(non_execution, 4)
+    returned = sum(
+        1
+        for row in state.get("stuck_investigations") or ()
+        if isinstance(row, dict)
+        and row.get("trigger") == "builder_failure"
+        and row.get("milestone_key") == ident
+        and row.get("proof_finding")
+    )
+    return count + 2 + uncounted + returned + min(non_execution, 4)
 
 
 def same_unretried_builder_round(state: RunState, current: dict | None, evidence) -> bool:

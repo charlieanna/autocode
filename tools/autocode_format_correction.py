@@ -19,6 +19,11 @@ instruction, on any session-capable transport (OpenCode events or Codex) and for
 planning stages too, whose Plan Reviewer is where it was seen. A session is resumed
 only on the route that started it. Kilo restricted launches always start fresh, so
 they skip this reminder and receive the complete report/schema repair handoff.
+
+On a provider whose resumed correction keeps the stage's tools (``RESUMED_CORRECTION_READS_CACHE``, Claude
+Code), any refusal of a completed report gets this one correction, planning stages included: the request reads
+the stage's cached conversation and adds only the refusal, bounded to ``REFUSAL_BYTES``. A fresh full repair on
+Claude re-sent 58k to 81k tokens at the cache-write price; across 113 saved repairs that was $39.98 of $311.
 Runtime services are passed in; this module
 imports nothing from the runner.
 """
@@ -73,6 +78,18 @@ def session_for(state: RunState, pending, route_role=None) -> str | None:
     if cmd_only.matches(error) or leaked_markup.matches(error):
         if original.get("engine") not in ("opencode", "codex"):
             return None
+    elif refusal_correction(state, original, route_role):
+        # Only a completed report the model can correct in place: a cut-off, budget-stopped or empty answer
+        # gets the full repair, whose handoff carries what is missing.
+        if (
+            not error.strip()
+            or not stage_completed(state, original)
+            or original.get("truncated")
+            or original.get("truncated_output")
+            or original.get("first_reply_budget")
+            or pending.get("first_reply_budget")
+        ):
+            return None
     elif original.get("engine") != "opencode" or not error.startswith(FORMAT_ERROR) or original.get("planning"):
         return None
     if not stage_supports_sessions(state, original) or not same_route(state, original, route_role):
@@ -94,6 +111,24 @@ def session_for(state: RunState, pending, route_role=None) -> str | None:
         # same bound instead of growing the conversation once more.
         return None
     return thread
+
+
+def refusal_correction(state: RunState, original, route_role=None) -> bool:
+    """Whether any refusal of this attempt's report gets the one same-session correction: its provider's
+    resumed correction keeps the stage's tools and so reads the stage's cached conversation
+    (``RESUMED_CORRECTION_READS_CACHE``, Claude Code). The correction then costs the refusal and the corrected
+    report, where a full repair sends the whole handoff again with no cache."""
+    if original.get("engine") != "opencode" or not original.get("command"):
+        return False
+    settings = state.get("settings") or {}
+    role = route_role or original.get("route_role") or original.get("role")
+    route = (settings.get("roles") or {}).get(role) or {}
+    provider = original.get("provider") or route.get("provider") or settings.get("provider")
+    try:
+        adapter = providers.resolve(provider) if provider else None
+    except Exception:
+        adapter = None
+    return bool(getattr(adapter, "RESUMED_CORRECTION_READS_CACHE", False))
 
 
 def same_route(state: RunState, original, route_role=None) -> bool:
@@ -200,11 +235,22 @@ def record_repair_session(record, session: str | None, fresh_reason: str | None)
         record["repair_fresh_reason"] = fresh_reason or record.get("fresh_session_reason") or "fresh_session"
 
 
-def prompt(error: str) -> str:
+REFUSAL_BYTES = 8000
+
+
+def prompt(error: str, *, refusal: bool = False) -> str:
     if cmd_only.matches(error):
         return cmd_only.CORRECTION
     if leaked_markup.matches(error):
         return leaked_markup.CORRECTION
+    if refusal and not error.startswith(FORMAT_ERROR):
+        # The whole reason, bounded: a refusal names fields, ids and lines the correction must change.
+        reason = error.encode("utf-8")[:REFUSAL_BYTES].decode("utf-8", "ignore")
+        return (
+            prompts.get("fragments/format-correction/refusal.md")
+            + reason
+            + prompts.get("fragments/format-correction/refusal-02.md")
+        )
     return (
         prompts.get("fragments/format-correction/prompt-02.md")
         + error[:200]
@@ -228,7 +274,7 @@ def execute(runtime, state: RunState, run_dir, workspace) -> bool:
     try:
         value, record = runtime.run_role(
             role=role,
-            prompt=prompt(pending.get("error") or ""),
+            prompt=prompt(pending.get("error") or "", refusal=refusal_correction(state, original, route_role)),
             sandbox="read-only",
             workspace=workspace,
             run_dir=run_dir,

@@ -1789,11 +1789,15 @@ def report_for(stage: str, data: dict) -> dict:
                 },
             }
             return runner_rework(stage, data, common)
-        if CONFIG.get("fault") == "vacuous_refusal_tests" and data.get("builder_failure"):
+        # The stock and refund fixtures classify the Completion REWORK their traps lead to. A proof still failing
+        # after the Builder's direct round reaches the Investigator first (autocode_proof_investigation); these
+        # fixtures name no cause for it, so the review runs and each trap still reaches AutoResolver.
+        proof_classification = ((data.get("builder_failure") or {}).get("diagnosis") or {}).get("regression_proof")
+        if CONFIG.get("fault") == "vacuous_refusal_tests" and data.get("builder_failure") and not proof_classification:
             return builder_failure_investigation(data)
         if CONFIG.get("fault") == "progressive_scoped_permission" and data.get("builder_failure"):
             return scoped_permission_investigation(data)
-        if CONFIG.get("fault") == "refund_store_clock" and data.get("builder_failure"):
+        if CONFIG.get("fault") == "refund_store_clock" and data.get("builder_failure") and not proof_classification:
             return scripted_fault(FAULT_PROVIDERS["refund_store_clock"])["classify"](data)
         if CONFIG.get("fault") == "vacuous_refusal_tests" and os.environ.get("SCENARIO_FAKE_SCOPE_SLIP") == "retry":
             return scripted_fault("vacuous_refusal_provider.py")["investigate"](data)
