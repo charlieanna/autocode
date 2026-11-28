@@ -38,6 +38,10 @@ the logs of every step. A difference is one of:
 - **the repository's environment** (a registry outage, a toolchain the runner image changed): rerun
   the group, or fix the entry's `prepare`. A pin never moves to make a difference go away.
 
+The JVM group fetches Maven Central through Google's mirror of it (Maven's global settings and a Gradle
+init script on the runner, outside every checkout): Central answers the shared runner range with HTTP 429,
+which on 2026-11-27 and 2026-11-28 failed every JVM entry's base before it downloaded anything (#4212).
+
 ## Run it
 
 ```sh

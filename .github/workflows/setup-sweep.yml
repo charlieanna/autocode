@@ -93,6 +93,41 @@ jobs:
           restore-keys: |
             setup-sweep-jvm-${{ hashFiles('tools/setup_sweep_repos.json') }}-
             setup-sweep-jvm-
+      # The cache alone never filled: on 2026-11-28 Central refused the very first parent POM of every
+      # entry, so the night saved an empty cache. Google's mirror of Maven Central serves the same
+      # artifacts to the runner instead. It goes in Maven's global settings and in a Gradle init script,
+      # outside the checkouts, so no pinned repository changes; Gradle keeps the plugin portal after it.
+      - name: Fetch Maven Central through its Google mirror
+        if: matrix.group.name == 'jvm'
+        run: |
+          mirror=https://maven-central.storage-download.googleapis.com/maven2/
+          maven_home=$(mvn -v | sed -n 's/^Maven home: //p')
+          sudo tee "$maven_home/conf/settings.xml" >/dev/null <<EOF
+          <settings>
+            <mirrors>
+              <mirror>
+                <id>google-maven-central</id>
+                <mirrorOf>central</mirrorOf>
+                <url>$mirror</url>
+              </mirror>
+            </mirrors>
+          </settings>
+          EOF
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/maven-central-mirror.gradle <<EOF
+          def mirror = '$mirror'
+          def toMirror = { repo ->
+            if (repo instanceof MavenArtifactRepository && repo.url.toString().startsWith('https://repo.maven.apache.org/')) {
+              repo.url = mirror
+            }
+          }
+          beforeSettings { settings ->
+            settings.pluginManagement.repositories { maven { url = mirror }; gradlePluginPortal() }
+            settings.pluginManagement.repositories.configureEach(toMirror)
+            settings.dependencyResolutionManagement.repositories.configureEach(toMirror)
+          }
+          allprojects { buildscript.repositories.configureEach(toMirror); repositories.configureEach(toMirror) }
+          EOF
       - name: Record the toolchains
         run: |
           # A base outcome that flips with no change to its pin is read against these (#4212).
