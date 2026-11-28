@@ -47,6 +47,7 @@ try:
     from . import autocode_resolve_repair_job as resolve_repair_job
     from . import autocode_resolver_runtime as resolver_runtime
     from . import autocode_run_spend as run_spend
+    from . import autocode_runner_readiness as runner_readiness
     from . import autocode_setup_check_retry as setup_check_retry
     from . import autocode_skip_requirements as skip_requirements
     from . import autocode_storage_budget as storage_budget
@@ -85,6 +86,7 @@ except ImportError:
     import autocode_resolve_repair_job as resolve_repair_job
     import autocode_resolver_runtime as resolver_runtime
     import autocode_run_spend as run_spend
+    import autocode_runner_readiness as runner_readiness
     import autocode_setup_check_retry as setup_check_retry
     import autocode_skip_requirements as skip_requirements
     import autocode_storage_budget as storage_budget
@@ -393,6 +395,9 @@ def run(runner, args, state: RunState, state_path, run_dir, workspace, *, checko
         autopilot.builder_failure.dispatch_guard(current, stage, workspace)
         # Admission parity with autopilot.dispatch_unit: a paused Builder
         # retry lane blocks the serial writer launch here as well.
+        if native is None and not current.get("pending_report_repair"):
+            # The isolated runner the proof uses, once per run before the first Builder (#4238).
+            runner_readiness.check(current, workspace, run_dir, stage, runner.write_json)
         if stage in ("plan_task", "builder"):
             if stage == "builder":
                 autopilot.builder_policy.guard(current)

@@ -4,6 +4,22 @@ Start a run with `--task-preflight MANIFEST.json` to check operator-declared
 prerequisites before planning, building or validation. This is an opt-in gate
 for ordinary runs. Existing runs without a manifest retain their behavior.
 
+## The test runner check before the first Builder
+
+Every run, with or without a manifest, checks once that its isolated test runner works before the
+first Builder starts (#4238). The regression proof, the check replay and the early baseline all run in
+a source copy beneath the run directory; when that runner cannot start a nested process, a run would
+otherwise learn it only after a paid Builder round. AutoCode runs one trivial nested Python command
+there (`autocode_runner_readiness`), records the result as the run's `runner_readiness` with its
+receipt under `runner-readiness/`, and pauses `PAUSED_TASK_PREFLIGHT` with that receipt when the
+command did not complete.
+
+The check runs once per run and runner. Later Builder rounds, parallel Builders and a resumed run reuse
+a passing result while the AutoCode runtime, its interpreter and the host are the
+same; a failed result is never reused, so the resume after a repair checks again. It launches no model,
+gives no test credit or regression evidence, and says nothing about a provider's own sandbox. It is
+skipped under a native check owner, whose checks do not run in this runner.
+
 A prerequisite runs in both the project workspace and a source copy beneath
 the actual run's `.autocode/runs/.../preflight/.../scratch/candidate` directory.
 The copy, linked dependencies, scrubbed environment, interpreter selection and
