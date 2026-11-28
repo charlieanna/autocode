@@ -29,8 +29,16 @@ if mode and root and Path(sys.argv[0]).name == "autocode_build.py":
             crash()
         return child
 
+    scratch: set[str] = set()  # detached verification copies (the runner check before the Builder, #4238), not Builders
+    retired: list[str] = []
+
     def execute(command, *args, **kwargs):
         applies = isinstance(command, list) and command[0] == "git" and "apply" in command
+        if isinstance(command, list) and command[:1] == ["git"] and "worktree" in command:
+            if "add" in command and "--detach" in command:
+                scratch.add(str(Path(command[command.index("--detach") + 1]).resolve()))
+            if "remove" in command and str(Path(command[-1]).resolve()) not in scratch:
+                retired.append(command[-1])
         if (
             isinstance(command, list)
             and command[0] == "git"
@@ -66,8 +74,9 @@ if mode and root and Path(sys.argv[0]).name == "autocode_build.py":
             and "worktree" in command
             and not marker.exists()
             and result.returncode == 0
+            and retired
             and (
-                (mode == "during_retirement" and "remove" in command)
+                (mode == "during_retirement" and "remove" in command and retired[-1] == command[-1])
                 or (mode == "after_retirement" and "prune" in command)
             )
         ):

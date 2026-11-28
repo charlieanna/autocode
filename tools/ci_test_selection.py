@@ -788,6 +788,10 @@ RESOURCE_CONSUMERS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("tools/providers/configs/kilocode.toml", ("tests.test_planning",)),
     ("tests/resolver_recommendation_provider.py", ("tests.test_resolver_recommendation_cli",)),
     ("tests/failure_routing_provider.py", ("tests.test_failure_routing_cli", "tests.test_investigator_route")),
+    # Copied into a crashed build CLI's sitecustomize; the runner check before the Builder runs under them (#4238).
+    ("tools/build_audit_fault_hooks.py", ("tests.test_build_recovery_blackbox",)),
+    ("tests/build_timeout_fault_fixture.py", ("tests.test_build_recovery_blackbox",)),
+    ("tools/autocode_runner_readiness.py", ("tests.test_build_recovery_blackbox", "tests.test_runner_readiness")),
     (
         "tools/blackbox_build_provider.py",
         (
