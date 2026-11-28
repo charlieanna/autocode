@@ -1621,7 +1621,12 @@ def scratch_run(
                 command = command.replace(root, str(tree))
             framework = command_framework(command) or package_scope.recognize(command, command_framework)
             if framework is None and check_kind in ("full_suite", "named_regression", "named_guard"):
-                framework = detect_framework(tree, python=python or python_for(workspace))
+                # The project's runner holds the check to per-test results only when, run this way, it
+                # reports them. Maven, Gradle, make and the other runners that name no test are judged by
+                # their exit code, as the regression proof judges them (autocode_runner_reports).
+                detected = detect_framework(tree, python=python or python_for(workspace))
+                if detected is not None and expects_results(detected, command, tree, scripts=native_execution is None):
+                    framework = detected
             framework = toolchain_suite.with_project_build(
                 framework, lambda root: detect_framework(root, python=python or python_for(workspace)), tree
             )
