@@ -1002,6 +1002,123 @@ class OutcomeReportAggregationTests(unittest.TestCase):
             self.assertIn("Stage prompts (1 runs):", text)
             self.assertIn("Field budget overages: regression_proof=1, validation=1", text)
 
+    def test_cache_share_is_reads_over_input_for_providers_that_report_no_writes(self):
+        """OpenAI behind Kilo reports cache reads but writes 0; reads over reads plus writes made it 100%.
+
+        Saved shapes from a 2026-11-28 run: a Kilo Tester whose first request read nothing and whose
+        attempt read 92% of its input, and a Claude Code Builder whose first request wrote its whole
+        prompt and whose attempt read 91%. A stage reporting no cached input counts in neither share.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp) / "project"
+            run_dir = project / ".autocode" / "runs" / "20261128-064401"
+            run_dir.mkdir(parents=True)
+
+            def stage(name, engine, model, *, first, session):
+                return {
+                    "stage": name,
+                    "engine": engine,
+                    "model": model,
+                    "reasoning_effort": "high",
+                    "prompt_bytes": 190000,
+                    "duration_seconds": 60.0,
+                    "exit_code": 0,
+                    "metrics": {
+                        "provider_tokens": session,
+                        "request_context": {
+                            "accounting": {"requests": [{"identity": [engine, model, name + "-1"], "tokens": first}]}
+                        }
+                        if first
+                        else {},
+                    },
+                }
+
+            state = {
+                "status": "TASK_COMPLETE",
+                "workflow": {"kind": "build"},
+                "settings": {"engine": "kilocode", "evidence_provenance": {"kind": "live"}},
+                "stages": [
+                    stage(
+                        "tester",
+                        "kilocode",
+                        "openai/gpt-6-sol",
+                        first={"input_tokens": 50000, "cached_input_tokens": 2000, "cache_write_tokens": 0},
+                        session={"input_tokens": 1000000, "cached_input_tokens": 920000, "output_tokens": 9000},
+                    ),
+                    stage(
+                        "tester",
+                        "kilocode",
+                        "openai/gpt-6-sol",
+                        first={"input_tokens": 50000, "cached_input_tokens": 0, "cache_write_tokens": 0},
+                        session={"input_tokens": 1000000, "cached_input_tokens": 940000, "output_tokens": 9000},
+                    ),
+                    stage(
+                        "builder",
+                        "claude",
+                        "claude-sonnet-5-5",
+                        first=None,
+                        session={"input_tokens": 3412087, "cached_input_tokens": 3113289, "output_tokens": 37398},
+                    ),
+                    # A provider that reports no cached input: counted in neither share, never as zero.
+                    stage(
+                        "builder",
+                        "kilocode",
+                        "zai-coding-plan/glm-5.3",
+                        first={"input_tokens": 40000},
+                        session={"input_tokens": 800000, "output_tokens": 5000},
+                    ),
+                ],
+            }
+            state["stages"][2]["metrics"]["first_request_tokens"] = {
+                "input_tokens": 60160,
+                "cached_input_tokens": 0,
+                "cache_write_tokens": 60158,
+                "fresh_input_tokens": 2,
+            }
+            usage.record(run_dir / "state.json", state)
+            entries = usage_report.read_ledger(project / ".autocode" / "usage.jsonl")[0]["stage_prompts"]
+            self.assertEqual(50000, entries[0]["first_request_input_tokens"])
+            self.assertEqual(
+                (1000000, 920000), (entries[0]["session_input_tokens"], entries[0]["session_cached_input_tokens"])
+            )
+            self.assertEqual(60160, entries[2]["first_request_input_tokens"])
+            self.assertIsNone(entries[3]["session_cached_input_tokens"])
+
+            by_job = {
+                item["job"]: item
+                for item in usage_report.build_report(project)["by_provenance"]["live"]["stage_prompts"]["by_job"]
+            }
+            tester, builder = by_job["Tester"], by_job["Builder"]
+            self.assertAlmostEqual(0.02, tester["first_request_cache_hit_share"], places=4)
+            self.assertAlmostEqual(0.93, tester["session_cache_read_share"], places=4)
+            self.assertEqual(0.0, builder["first_request_cache_hit_share"])
+            self.assertAlmostEqual(round(3113289 / 3412087, 4), builder["session_cache_read_share"], places=4)
+            self.assertEqual(1, builder["first_request_cache_recorded_attempts"])
+            self.assertEqual(
+                {"recorded_attempts": 1, "total": 3412087, "cached": 3113289}, builder["session_input_tokens"]
+            )
+
+            text = usage_report.format_report(usage_report.build_report(project))
+            self.assertIn("cache first_request=2.0% whole_attempt=93.0% (input recorded on 2/2)", text)
+            self.assertIn("cache first_request=0.0% whole_attempt=91.2% (input recorded on 1/2)", text)
+
+    def test_cache_share_is_unknown_for_ledger_rows_without_input_counts(self):
+        """A row saved before input counts were recorded has no share; reads alone never make a hit rate."""
+        row = _make_live_row("r-legacy", accepted_s=10.0, accepted_n=1)
+        row["stage_prompts"] = [
+            {
+                "stage": "tester",
+                "job": "Tester",
+                "first_request_cache_read_tokens": 2176,
+                "first_request_cache_write_tokens": 0,
+            }
+        ]
+        summary = usage_report._aggregate_stage_prompts([row])
+        tester = summary["by_job"][0]
+        self.assertIsNone(tester["first_request_cache_hit_share"])
+        self.assertIsNone(tester["session_cache_read_share"])
+        self.assertEqual(0, tester["session_input_tokens"]["recorded_attempts"])
+
 
 class UsageReportCliEndToEndTests(unittest.TestCase):
     def test_real_cli_run_writes_outcomes_and_report_reads_only_ledger(self):
