@@ -23,7 +23,7 @@ State key written here:
 from __future__ import annotations
 
 import datetime as dt
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 if TYPE_CHECKING:
     from .autocode_run_state import RunState
@@ -36,7 +36,7 @@ except ImportError:
     import autocode_workflows as workflows
 
 JOB = "publish"
-KEY = "pull_request_request"
+KEY: Final = "pull_request_request"
 
 
 def named(report) -> bool:

@@ -176,7 +176,7 @@ def _title(report: dict, subject: str, run_dir) -> str:
     return title or f"AutoCode run {Path(run_dir).name}"
 
 
-def body(markdown: str, diffstat: str, run_dir, base_commit: str) -> str:
+def body(markdown: object, diffstat: str, run_dir, base_commit: str) -> str:
     """The pull request's body: the exact canonical evidence report, then what changed."""
     if not isinstance(markdown, str) or not markdown:
         raise PullRequestError("the run's evidence report is missing; complete or revalidate the run first")
