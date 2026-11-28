@@ -153,6 +153,54 @@ class LaunchTests(FakeClaude, unittest.TestCase):
         self.assertEqual("1", child["DISABLE_AUTOUPDATER"])
         self.assertEqual("1", child["FORCE_PROMPT_CACHING_5M"])
 
+    def test_a_resumed_correction_defines_the_tools_of_the_stage_it_continues(self):
+        """Tool definitions come first in a request, so the correction keeps the stage's to read its cache."""
+        stages = {
+            "builder": self.launch(allow_write=True)[0],
+            "planner": self.launch(allow_write=False, planning=True)[0],
+        }
+        ledger = self.root / "ledger"
+        ledger.mkdir()
+        for name, stage in stages.items():
+            with self.subTest(stage=name):
+                claude_part = stage[stage.index("--") + 1 :]
+                definitions = claude_stream.tool_definitions(claude_part)
+                (ledger / f"{name}.json").write_text(
+                    json.dumps({"session_id": name, "total_cost_usd": 0.01, "tool_definitions": definitions})
+                )
+                argv, _child, _facts = claude.launch(
+                    "tester",
+                    self.workspace,
+                    self.root / "run",
+                    name,
+                    "claude-haiku-4-5-20251001",
+                    "medium",
+                    False,
+                    planning=True,
+                    schema=self.root / "schema.json",
+                    sandbox="read-only",
+                    env=self.env(),
+                    report_recovery=True,
+                )
+                self.assertEqual(name, self.after(argv, "--tools-of"))
+                self.assertLess(argv.index("--tools-of"), argv.index("--"))
+                correction = argv[argv.index("--") + 1 :]
+                self.assertEqual("", self.after(correction, "--tools"))
+                defined = claude_stream._define_tools(
+                    correction, claude_stream._ledger_record(ledger, name).get("tool_definitions")
+                )
+                self.assertEqual(definitions, claude_stream.tool_definitions(defined))
+                self.assertEqual("default", self.after(defined, "--permission-mode"))
+                self.assertNotIn("--settings", defined)  # no Edit/Write scope hook: nothing may be written
+        self.assertEqual({"tools": claude.TOOLS, "removed": []}, claude_stream.tool_definitions(stages["builder"]))
+        self.assertEqual(
+            {"tools": claude.TOOLS, "removed": list(claude.READ_DISALLOWED)},
+            claude_stream.tool_definitions(stages["planner"]),
+        )
+        # A session the ledger has no record of keeps the tools-off correction.
+        correction = ["claude", "-p", "--tools", ""]
+        self.assertEqual(correction, claude_stream._define_tools(correction, None))
+
     def test_report_recovery_disables_all_tools_and_keeps_policy_hash(self):
         before_policy = copy.deepcopy(claude.POLICY)
         argv, _child, _facts = claude.launch(

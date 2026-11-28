@@ -554,11 +554,19 @@ left out) are kept beside the log as `<stage>.claude.jsonl`.
 - **Sessions.** Every stage starts a fresh Claude session: its stage record has
   `expected_session: null` and its command no `--resume`. When a role's earlier session is set aside
   for this, the record says so (`fresh_session_reason`); a role's first stage and every
-  joint-planning stage have no earlier session to set aside. Only a same-stage correction (a report
-  that did not parse, or a shell command returned as the report) resumes the stage's own session.
+  joint-planning stage have no earlier session to set aside. Only a same-stage correction of the
+  stage's report resumes the stage's own session.
 - **Reports.** The report is the JSON object Claude Code's StructuredOutput tool accepted. A stage
   that ends without one gets the same-session format correction, then the bounded report repair.
   A report Claude Code rejected is never used.
+- **A refused report is corrected in its own session first.** When the runner refuses a finished
+  report (a check failed, an id is unknown, evidence is missing), the stage's session gets one short
+  message with the refusal and returns the corrected report. The correction defines the same tools as
+  the stage, so it reads the stage's cached conversation and pays only for the refusal and the new
+  report; it runs read-only. If the corrected report is refused too, the full report repair follows,
+  in a fresh session, with its whole budget. A cut-off or budget-stopped report goes straight to the
+  full repair. Before, every refusal started a fresh repair that sent 58k to 81k tokens again with
+  no cache: $39.98 of $311 across 113 saved repairs.
 - **Evidence.** Every Bash call is a `command_execution` event with Claude Code's real exit code,
   cited as `event:item_N`; capture receipts work too. A command whose exit code Claude Code did not
   report (moved to the background, interrupted, timed out, denied, or an unrecognized result) has
