@@ -175,6 +175,26 @@ class AssignmentScenarios(unittest.TestCase):
     # the orchestrator's ownership check on the integrated delta.
     REJECTED = "outside the assigned paths|exceed declared"
 
+    def left_to_serial(self, stopped):
+        """M1's member stopped on ``stopped`` (a pattern of its status and reason): its work never reached the
+        parent, its sibling integrated, and M1 is left to the parent's serial Builder, with no pause for the
+        person (autocode_member_failure)."""
+        self.build()
+        self.parent_untouched()
+        self.assertEqual("independent note\n", (self.root / "docs/other.txt").read_text())
+        self.assertEqual(["M2"], self.state["current_task"]["milestone_ids"])
+        self.assertEqual(("RUNNING", "tester"), (self.state["status"], self.state["next_stage"]))
+        batch = self.state["orchestration_history"][-1]
+        self.assertEqual(("INTEGRATED", ["M1"]), (batch["status"], batch["deferred"]))
+        rows = {row["milestone_id"]: row for row in batch["workers"]}
+        self.assertEqual("BUILT", rows["M2"]["status"])
+        greeting = rows["M1"]
+        self.assertEqual("SERIAL_AFTER_FAILURE", greeting["status"])
+        self.assertRegex(" ".join((greeting["stopped"]["status"], greeting["stopped"]["reason"])), stopped)
+        self.assertTrue(greeting["worktree_removed"])
+        # The isolated attempt is kept as evidence; the next serial Builder starts from the parent's tree.
+        return greeting, Path(greeting["failed_attempt"]["patch"]).read_text()
+
     def worker_trees(self):
         batch = self.state.get("orchestration_batch") or self.state["orchestration_history"][-1]
         return [Path(row["workspace"]) for row in batch["workers"]]
@@ -229,33 +249,25 @@ class AssignmentScenarios(unittest.TestCase):
         self.seed()
         self.greeting_contract(self.partner())
         self.install_builder("escape_tests")
-        with self.assertRaisesRegex(s.Paused, self.REJECTED):
-            self.build()
-        self.parent_untouched()
-        self.assertTrue(
-            all((tree / "tests/test_greeting.py").read_text() == TEST_SOURCE for tree in self.worker_trees())
-        )
+        self.left_to_serial(self.REJECTED)
 
     def test_config_edits_outside_allowed_paths_are_rejected(self):
         self.seed()
         self.greeting_contract(self.partner())
         self.install_builder("escape_config")
-        with self.assertRaisesRegex(s.Paused, self.REJECTED):
-            self.build()
-        self.parent_untouched()
+        self.left_to_serial(self.REJECTED)
 
     def test_deleting_an_unrelated_file_is_rejected(self):
         self.seed()
         self.greeting_contract(self.partner())
         self.install_builder("delete_unrelated")
-        with self.assertRaisesRegex(s.Paused, self.REJECTED):
-            self.build()
-        self.parent_untouched()
+        self.left_to_serial(self.REJECTED)
 
     def test_no_source_changes_are_recorded_as_no_progress(self):
         self.seed()
         self.greeting_contract(self.partner())
         self.install_builder("no_change")
+        # The member's own Investigator classified this failure, so it keeps its hold (autocode_member_failure.KEPT).
         with self.assertRaisesRegex(s.Paused, "without source changes"):
             self.build()
         self.assertEqual(HELLO, (self.root / "src/greeting.py").read_text())
@@ -373,15 +385,12 @@ class AssignmentScenarios(unittest.TestCase):
         )
         self.claim_complete()
 
-    def test_crash_after_writing_files_keeps_the_worktree(self):
+    def test_crash_after_writing_files_keeps_the_attempt_as_a_patch(self):
         self.seed()
         self.greeting_contract(self.partner())
         self.install_builder("crash")
-        with self.assertRaises(s.Paused):
-            self.build()
-        self.parent_untouched()
-        trees = self.worker_trees()
-        self.assertTrue(any((tree / "src/greeting.py").read_text() == WELCOME for tree in trees))
+        _, patch_text = self.left_to_serial("PAUSED_")
+        self.assertIn("+" + WELCOME, patch_text, "the crashed attempt's edit is kept as its patch")
 
     def test_malformed_report_is_repaired_without_replaying_the_edit(self):
         self.seed()
@@ -402,15 +411,7 @@ class AssignmentScenarios(unittest.TestCase):
         self.seed()
         self.greeting_contract(self.partner())
         self.install_builder("hang")
-        with self.assertRaises(s.Paused):
-            self.build()
-        self.parent_untouched()
-        self.assertFalse(
-            any(
-                row.get("status") == "BUILT" and row["milestone_id"] == "M1"
-                for row in self.state["orchestration_batch"]["workers"]
-            )
-        )
+        self.left_to_serial("PAUSED_")
 
     def assert_user_request_deferred(self, kind):
         self.build()

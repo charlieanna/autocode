@@ -183,12 +183,20 @@ class BuilderWorkerLifelineTests(unittest.TestCase):
         # The keeper interrupted the worker first, so it saved its own pause before anything was killed.
         self.assertEqual("PAUSED_INTERRUPTED", (self.result("M1") or {}).get("status"), self.result("M1"))
         self.assertIsNone(sentinel.poll(), "Cleanup touched an unrelated process")
-        # The stopped Builder's partial attempt is neither adopted nor replayed without an explicit retry.
-        self.build(2, extra=["--resume-paused"])
+        # The stopped Builder's partial attempt is neither adopted nor replayed: its siblings integrate, and the
+        # parent builds M1 serially afterwards, without asking the person (autocode_member_failure).
+        self.build(extra=["--resume-paused"])
         self.assertEqual({"M1": 1, "M2": 1, "M3": 1}, self.starts())
-        self.assertNotIn("autocode", self.state().get("unit_handoffs", {}))
+        stopped = next(
+            row for row in self.state()["orchestration_history"][-1]["workers"] if row["milestone_id"] == "M1"
+        )
+        self.assertEqual(
+            ("SERIAL_AFTER_FAILURE", "PAUSED_UNCERTAIN_STAGE"), (stopped["status"], stopped["stopped"]["status"])
+        )
+        self.assertEqual(["M2", "M3"], sorted(self.candidate() and self.state()["current_task"]["milestone_ids"]))
         (self.root / "release").touch()
-        self.build(extra=["--resume-paused", "--retry-builder", "M1"])
+        self.invoke("autoreview", ["--run-dir", str(self.run), "--no-chat"])
+        self.build()
         self.candidate()
         self.assertEqual({"M1": 2, "M2": 1, "M3": 1}, self.starts())
 

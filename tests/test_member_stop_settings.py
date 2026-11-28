@@ -11,12 +11,10 @@ import json
 import unittest
 from pathlib import Path
 
-from autocode_operational_disposition import MESSAGE
 from goal_fixtures import assert_operational_wait
 
 from . import test_quota_worker as quota_worker
 from . import test_subprocess
-from .operational_fixtures import assert_operational_block
 
 QUOTA, REFUSAL, GLM, MIMO = quota_worker.QUOTA, quota_worker.REFUSAL, quota_worker.GLM, quota_worker.MIMO
 LUNA = "openai/gpt-6-luna"
@@ -122,19 +120,26 @@ class MemberStopSettingsTests(unittest.TestCase):
         self.assertEqual("TASK_COMPLETE", state["status"])
         self.assertEqual([[GLM, MIMO], [GLM]], [self.attempts(self.workers(state)[mid]) for mid in ("M1", "M2")])
 
-    def test_a_settings_flag_retains_failed_member_evidence_without_republishing_a_question(self):
-        run, state = self.paused("AUTOCODE_BUILDER_FAIL")
-        assert_operational_block(self, state, "PAUSED_ORCHESTRATOR_WORKER")
-        self.assertEqual(1, state["stop_reason"].count(MESSAGE), state["stop_reason"])
-        self.resume_with(run, "--tester-model", LUNA)
+    def test_a_failed_member_stops_nothing_and_asks_no_question(self):
+        # Before, a member that failed on AutoCode's own machinery held the run at PAUSED_ORCHESTRATOR_WORKER, where
+        # settings flags and --retry-builder were the person's controls. It is built serially now
+        # (autocode_member_failure), so the run finishes on its own; a quota stop keeps those controls (above).
+        self.fixture("AUTOCODE_BUILDER_FAIL_ISOLATED", QUOTA, "M1")
+        self.launch(
+            ["Produce two outputs and combine", "--max-parallel-builders", "2", "--chat", "--no-auto-select"],
+            0,
+            answers="yes\n",
+        )
         state = self.saved()[1]
-        self.assertEqual(LUNA, state["settings"]["roles"]["tester"]["model"])
-        assert_operational_block(self, state, "PAUSED_ORCHESTRATOR_WORKER")
-        self.assertFalse([q for q in state.get("pending_questions", []) if q["id"] == "route-builder"])
-        self.assertEqual(1, state["stop_reason"].count(MESSAGE), state["stop_reason"])
-        del self.env["AUTOCODE_BUILDER_FAIL"]  # the cause was fixed
-        self.resume_with(run, "--retry-builder", "M1", expected=0)
-        self.assertEqual("TASK_COMPLETE", self.saved()[1]["status"])
+        self.assertEqual("TASK_COMPLETE", state["status"])
+        self.assertEqual(
+            ("SERIAL_AFTER_FAILURE", "BUILT"), tuple(self.workers(state)[mid]["status"] for mid in ("M1", "M2"))
+        )
+        self.assertFalse(state.get("resolver_human_request"))
+        self.assertEqual(
+            ["M1", "M2", "M3"],
+            [(self.project / name).read_text().strip() for name in ("a.txt", "b.txt", "combined.txt")],
+        )
 
     # --- #543: a settings flag with --retry-builder ------------------------------------------------------
 
@@ -201,28 +206,6 @@ class MemberStopSettingsTests(unittest.TestCase):
         self.assertEqual([[GLM], [GLM, MIMO]], [self.attempts(self.workers(state)[mid]) for mid in ("M1", "M2")])
         self.assertEqual(approved_goal, state["goal_contract"])
 
-    def test_a_failed_members_saved_route_is_retried_only_after_the_parent_route_is_restored(self):
-        run, state = self.paused("AUTOCODE_BUILDER_FAIL", members="M2")
-        assert_operational_block(self, state, "PAUSED_ORCHESTRATOR_WORKER")
-        self.resume_with(run, "--builder-model", MIMO)
-        state = self.saved()[1]
-        assert_operational_block(self, state, "PAUSED_ORCHESTRATOR_WORKER")
-        self.assertFalse([q for q in state.get("pending_questions", []) if q["id"] == "route-builder"])
-        child = Path(self.workers(state)["M2"]["run_dir"]) / "state.json"
-        before = child.read_bytes()
-
-        result = self.resume_with(run, "--retry-builder", "M2")
-        self.assertIn("saved route differs", result.stderr)
-        self.assertIn("separate settings command", result.stderr)
-        self.assertNotIn(ADVICE, result.stderr)
-        self.assertEqual(before, child.read_bytes())
-        self.resume_with(run, "--builder-model", GLM)
-        del self.env["AUTOCODE_BUILDER_FAIL"]
-        self.resume_with(run, "--retry-builder", "M2", expected=0)
-        state = self.saved()[1]
-        self.assertEqual("TASK_COMPLETE", state["status"])
-        self.assertEqual([[GLM], [GLM, GLM]], [self.attempts(self.workers(state)[mid]) for mid in ("M1", "M2")])
-
     def test_a_consumed_refusal_reasks_its_model_question_with_new_settings_without_launching(self):
         run, state = self.paused(error=REFUSAL)
         self.asks_route(state, "PAUSED_CONTENT_FILTER")
@@ -256,27 +239,6 @@ class MemberStopSettingsTests(unittest.TestCase):
         state = self.resume(run)
         self.assertEqual("TASK_COMPLETE", state["status"])
         self.assertEqual([GLM, MIMO], self.attempts(self.workers(state)["M1"]))
-
-    def test_a_failed_member_gets_its_second_attempt_under_the_new_settings(self):
-        run, state = self.paused("AUTOCODE_BUILDER_FAIL")
-        assert_operational_block(self, state, "PAUSED_ORCHESTRATOR_WORKER")
-        del self.env["AUTOCODE_BUILDER_FAIL"]  # the cause was fixed
-        # A Builder model would not reach the member's retry, and a failed member has no model question.
-        before = (run / "state.json").read_bytes()
-        result = self.resume_with(run, "--retry-builder", "M1", "--builder-model", MIMO)
-        self.assertIn(f"Builder M1's retry runs on the Builder route its batch started it with ({GLM})", result.stderr)
-        self.assertNotIn("route-builder", result.stderr)
-        self.assertIn("Nothing was saved", result.stderr)
-        self.assertEqual(before, (run / "state.json").read_bytes())
-        self.resume_with(run, "--retry-builder", "M1", "--tester-model", LUNA, expected=0)
-        state = self.saved()[1]
-        self.assertEqual("TASK_COMPLETE", state["status"])
-        self.assertEqual(LUNA, state["settings"]["roles"]["tester"]["model"])
-        self.assertEqual([GLM, GLM], self.attempts(self.workers(state)["M1"]))
-        self.assertEqual(
-            ["M1", "M2", "M3"],
-            [(self.project / name).read_text().strip() for name in ("a.txt", "b.txt", "combined.txt")],
-        )
 
     def test_a_refused_members_retry_with_a_settings_flag_is_refused_and_saves_nothing(self):
         run, _ = self.paused(error=REFUSAL)

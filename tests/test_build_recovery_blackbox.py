@@ -536,12 +536,15 @@ class RecoveryBlackbox(unittest.TestCase):
     def test_31_late_failed_attempt_result_cannot_replace_integrated_retry(self):
         self.seed()
         self.env["BUILD_AUDIT_FAULT"] = "crash"
-        self.build(2)
-        worker = next(w for w in self.state()["orchestration_batch"]["workers"] if w["milestone_id"] == "M1")
+        # The crashed member is left to the parent's serial Builder, which builds M1 after its siblings' review.
+        self.build()
+        worker = next(w for w in self.state()["orchestration_history"][-1]["workers"] if w["milestone_id"] == "M1")
+        self.assertEqual("SERIAL_AFTER_FAILURE", worker["status"])
         receipt = Path(worker["run_dir"]) / "result.json"
         old_receipt = receipt.read_bytes()
         self.env.pop("BUILD_AUDIT_FAULT")
-        self.build(extra=["--resume-paused", "--retry-builder", "M1"])
+        self.invoke("autoreview", ["--run-dir", str(self.run), "--no-chat"])
+        self.build()
         candidate = self.candidate()
         source = (self.project / "server/health.py").read_bytes()
         receipt.write_bytes(old_receipt)

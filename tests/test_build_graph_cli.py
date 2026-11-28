@@ -82,17 +82,26 @@ class JoinedGraphCLI(unittest.TestCase):
         completed = 0
         for wave_number, wave in enumerate(waves):
             with self.subTest(wave=wave_number):
-                before = len(self.events())
+                before, reviewed = len(self.events()), 0
                 if len(wave) > 1:
                     self.env["BUILD_AUDIT_OVERLAP"] = str(completed + len(wave))
                 if wave_number == 0:
+                    # M1's Builder crashes in its own checkout. Its siblings integrate and are reviewed, and the
+                    # parent then builds M1 serially, with no pause for the person (autocode_member_failure).
                     self.env["BUILD_AUDIT_FAULT"] = "crash"
-                    self.build(2)
+                    self.build()
                     self.env.pop("BUILD_AUDIT_FAULT")
                     self.env.pop("BUILD_AUDIT_OVERLAP")
-                    self.assertEqual(0, self.status()["view"]["progress"]["tasks"]["done"])
                     self.assertEqual(wave, {row["milestone"] for row in self.events()})
-                    self.build(extra=["--resume-paused", "--retry-builder", "M1"])
+                    batch = self.state()["orchestration_history"][-1]
+                    self.assertEqual(
+                        {mid: "SERIAL_AFTER_FAILURE" if mid == "M1" else "BUILT" for mid in wave},
+                        {row["milestone_id"]: row["status"] for row in batch["workers"]},
+                    )
+                    self.invoke("autoreview", ["--run-dir", str(self.run), "--no-chat"])
+                    reviewed = len(wave) - 1
+                    self.assertEqual(reviewed, self.status()["view"]["progress"]["tasks"]["done"])
+                    self.build()
                 else:
                     self.build()
                 self.env.pop("BUILD_AUDIT_OVERLAP", None)
@@ -111,7 +120,7 @@ class JoinedGraphCLI(unittest.TestCase):
                 all_starts = self.events()
                 self.build()
                 self.assertEqual(all_starts, self.events(), "Repeated build must retain successful sibling work")
-                self.assertEqual(completed, self.status()["view"]["progress"]["tasks"]["done"])
+                self.assertEqual(completed + reviewed, self.status()["view"]["progress"]["tasks"]["done"])
                 # The last review also proves the complete 21-node product, so its bound is
                 # the module's recorded one (tests.cli_budget), not a fixed 300 s (#4196).
                 self.invoke("autoreview", ["--run-dir", str(self.run), "--no-chat"])
@@ -125,7 +134,8 @@ class JoinedGraphCLI(unittest.TestCase):
         self.assertEqual(22, len(self.events()), "Only the crashed worker may have a second invocation")
         repairs = self.events("batch_repair", stage="tester_report_repair")
         self.assertEqual(5, len(repairs))
-        self.assertEqual(waves[:-1], [set(row["scope"]["milestone_ids"]) for row in repairs])
+        # M1 is reviewed alone after its serial build, so the first batch the Tester reviews is its siblings.
+        self.assertEqual([waves[0] - {"M1"}, *waves[1:-1]], [set(row["scope"]["milestone_ids"]) for row in repairs])
         check = subprocess.run(
             [sys.executable, "-c", f"from graph_nodes.node_21 import value; assert value() == {values[21]}"],
             cwd=self.project,
