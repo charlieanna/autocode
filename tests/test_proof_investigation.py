@@ -184,11 +184,14 @@ class ProofInvestigationTests(unittest.TestCase):
 
     def test_no_cause_named_gives_the_run_back_to_the_review_it_stood_in_for(self):
         state, revision = self.state()
+        limit = builder_policy.classification_limit(state)
         self.assertTrue(proof_investigation.route(state, revision))
         self.assertIsNone(self.classify(state, failure_class="unknown", recommendation="pause"))
         self.assertEqual(("RUNNING", "tester"), (state["status"], state["next_stage"]))
         self.assertNotIn("builder_failure_hold", state)
         self.assertEqual("reviewed", state["stuck_investigations"][-1]["outcome"])
+        # It charged no retry, so it leaves the milestone every classification its ladder takes.
+        self.assertEqual(limit + 1, builder_policy.classification_limit(state))
         # And the Tester then launches: this source was investigated once.
         self.assertFalse(completion._builder_first(state, revision, "tester"))
         # A later source failing the same finding is not classified again: the review route keeps it.
@@ -202,6 +205,7 @@ class ProofInvestigationTests(unittest.TestCase):
 
     def test_an_investigator_that_cannot_finish_gives_the_run_back_to_the_review_too(self):
         state, revision = self.state()
+        limit = builder_policy.classification_limit(state)
         self.assertTrue(proof_investigation.route(state, revision))
         status, reason = stuck_job.abandon(state, "provider exited 1 without a terminal report")
         self.assertEqual("", status, "nothing paused")
@@ -210,6 +214,19 @@ class ProofInvestigationTests(unittest.TestCase):
         self.assertNotIn("builder_failure_hold", state)
         self.assertNotIn("stop_reason", state)
         self.assertFalse(proof_investigation.route(state, revision))
+        self.assertEqual(limit + 1, builder_policy.classification_limit(state))
+
+    def test_an_investigator_job_that_stops_after_its_retry_is_abandoned_not_paused_for_the_person(self):
+        # Its provider exited without a report twice: the job runner paused for an exact retry of the Investigator
+        # (autocode_job_failure). For a failing proof that is a question about machinery, so the run abandons the
+        # classification and the review runs, where a Builder failure of its own keeps the Investigator's retry.
+        state, revision = self.state()
+        self.assertTrue(proof_investigation.route(state, revision))
+        failed = {"stage": stuck_job.STAGE, "kind": "exit", "reason": "Investigator: provider exited 1"}
+        state.update(status="PAUSED_JOB_FAILURE", next_stage=stuck_job.STAGE, job_failure=failed)
+        self.assertTrue(stuck_job.timed_out(state))
+        state["stuck_investigation"]["failure_evidence"]["diagnosis"].pop("regression_proof")
+        self.assertFalse(stuck_job.timed_out(state), "a Builder failure's own classification keeps its retry")
 
 
 if __name__ == "__main__":

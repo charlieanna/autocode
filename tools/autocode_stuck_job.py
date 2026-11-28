@@ -1079,13 +1079,14 @@ def timed_out(state: RunState) -> bool:
     question about AutoCode's machinery; a live run (2026-11-06) stopped on "Continue?" that way.
     The investigation is abandoned instead, so the stuck stage's own pause comes back with its own
     action. A model stop (quota, refusal, output) keeps its model question, and a Builder failure
-    classification keeps its exact retry: that classification still needs an Investigator."""
+    classification keeps its exact retry: that classification still needs an Investigator. A failing
+    proof's classification does not: the review it stood in for runs instead (autocode_proof_investigation)."""
     current = state.get("stuck_investigation") or {}
     failure = state.get("job_failure") or {}
     return (
         bool(current)
         and not current.get("in_force")
-        and current.get("mode") != "builder_failure"
+        and (current.get("mode") != "builder_failure" or bool(_proof_review(current)))
         and state.get("status") == "PAUSED_JOB_FAILURE"
         and state.get("next_stage") == STAGE
         and failure.get("stage") == STAGE

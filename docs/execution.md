@@ -1213,8 +1213,11 @@ classifies it before any Tester launches (`tools/autocode_proof_investigation.py
 read-only call that names the cause and the guidance the Builder takes next, or sends a
 plan defect back to planning, as it does for a changed-code gap after its direct
 repairs. A failing proof is AutoCode's own machinery, so that classification cannot ask
-the person; one that names no cause gives the run back to the Tester, which runs as
-before, and that finding is not classified again. It is taken once for each source, and only when it can start at once (the
+the person; one that names no cause, or whose Investigator cannot finish (its provider
+stopping again after AutoCode's own retry included), gives the run back to the Tester,
+which runs as before, and that finding is not classified again. Such a classification
+charged no Builder retry, so it does not use up one of the milestone's classifications.
+It is taken once for each source, and only when it can start at once (the
 Investigator is enabled, nothing else is running or being repaired, and the milestone's
 classification budget is not spent); otherwise the Tester runs as before. The finding's
 `investigated_revisions` records it. Tests the Tester wrote (spec-first) and a
