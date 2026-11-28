@@ -29,8 +29,8 @@ if mode and root and Path(sys.argv[0]).name == "autocode_build.py":
             crash()
         return child
 
-    scratch = set()  # detached verification copies (the runner check before the Builder, #4238), not Builders
-    retired = []
+    scratch: set[str] = set()  # detached verification copies (the runner check before the Builder, #4238), not Builders
+    retired: list[str] = []
 
     def execute(command, *args, **kwargs):
         applies = isinstance(command, list) and command[0] == "git" and "apply" in command
