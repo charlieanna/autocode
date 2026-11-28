@@ -595,6 +595,33 @@ class TaskRun:
                 raise TaskRunError(f"no progress at {view['status']} (next stage {view['next_stage']})")
         raise TaskRunError(f"still not stopped after {max_calls} relaunches")
 
+    def request_pause(self, request_id: str, *, now: bool = False) -> dict:
+        """Take the pause this working run's view offers (``view.pause``, or ``stop_now`` with ``now``).
+
+        The command is the view's own, checked by the rules every client shares (autocode_client_actions);
+        the run pauses at the boundary it names, and ``resume_paused`` continues it afterwards.
+        """
+        try:
+            from . import autocode_client_actions as actions
+        except ImportError:
+            import autocode_client_actions as actions
+        try:
+            words = actions.pause(self.status(), request_id, self.workspace, self.run_dir, now=now)
+        except actions.ClientGap as error:
+            raise TaskRunError(str(error)) from None
+        name = "stop now" if now else "pause"
+        cmd = [*self.command, *words]
+        where = {"cwd": self.cwd} if self.cwd is not None else {}
+        try:
+            proc = run_process(cmd, env={**os.environ, **(self.env or {})}, timeout=self.timeout or 120, **where)
+        except subprocess.TimeoutExpired:
+            raise TaskRunError(f"{name} did not answer within {self.timeout or 120} s") from None
+        except (ProcessError, OSError) as error:
+            raise TaskRunError(f"{name} could not run: {error}") from error
+        if proc.returncode != 0:
+            raise TaskRunError(f"{name} exited {proc.returncode}: {_detail(proc)}", proc)
+        return self.status()
+
     def resume_paused(self) -> dict:
         """Acknowledge a pause after its cause is resolved, and continue."""
         self._invoke("resume", "--resume-paused", "--no-chat", *self.options, advancing=True)

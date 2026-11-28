@@ -10,9 +10,10 @@ integrations do this, with the same four operations:
 
 | Operation | Claude Code plugin (`autocode agent-step`) | MCP server (`autocode mcp`) |
 | --- | --- | --- |
-| Start a run; it works until it needs you or completes | `start "REQUEST" [--workflow KIND] [-- FLAGS]` | `autocode_start` |
+| Start a run; it works until it needs you or completes | `start "REQUEST" [--workflow KIND] [--mode ID] [-- FLAGS]` | `autocode_start` |
 | Where the run stands (reads only), waiting up to a limit for its next stop | `status [--full] [--wait SECONDS]` | `autocode_status` |
 | Pass on your decision, or continue | `answer`, `approve`, `revise`, `continue`, `follow-up` | `autocode_respond` |
+| Pause a working run, or resume one you paused | `pause [--now]`, `resume` | `autocode_respond` (`pause`, `stop_now`, `resume`) |
 | The completed run's evidence report | `evidence [--markdown]` | `autocode_evidence` |
 
 Both reach a run only through the [task-run interface](task-run.md) (`TaskRun`
@@ -24,8 +25,9 @@ dependency.
 
 Your decisions stay yours. Every operation returns the status view's own fields
 that say what happens next, unchanged: `status`, `done`, `pause_category`,
-`pause_category_label`, `needs`, `next_command`, `workflow` and `stop_reason`,
-with the `progress` line, the `explanation`, the `run_dir`, and, while a plan
+`pause_category_label`, `needs`, `next_command`, `workflow`, `stop_reason`,
+`worktree` (where the run changes files) and `pause` (the pause a working run
+offers), with the `progress` line, the `explanation`, the `run_dir`, and, while a plan
 waits for approval, the `plan` as `autocode --show-goal` prints it. The agent
 shows you these at each stop.
 
@@ -39,11 +41,30 @@ shows you these at each stop.
   token. When none are left, the run continues on its own.
 - **Continue** works only when `needs.kind` is `continue`: the run needs nothing
   from anyone.
+- **Pause** (`pause`, or `stop_now` to end the running step at once) works only
+  while the run works, and only when you ask: it takes the pause the status view
+  offers (`pause.next_command`, or its `stop_now`), as the VS Code client's pause
+  does. The current step finishes and is saved (or, with `stop_now`, ends now), then
+  the run stops at `PAUSED_INTERVENTION`.
+- **Resume** (`resume`) works only at a pause you asked for (`needs.kind` `resume`
+  with `confirmation_required` false), when you say so. A pause whose cause you
+  must settle first (a budget, a recovery) is refused with its command.
 - **A follow-up** (`follow_up`) works only once the run has finished: your next
   request is planned and approved like the first, on the same branch.
-- **Every other stop** (a human review, a pause, a recovery, a budget, an
-  operational request from the Resolver) is refused with the command you run
-  yourself: `next_command`.
+- **Every other stop** (a human review, a recovery, a budget, an operational
+  request from the Resolver) is refused with the command you run yourself:
+  `next_command`.
+
+A new run starts the way a new chat in the VS Code client does, from the core's own
+lists, passed unchanged: with the start flags of the run mode you chose (`--mode`,
+MCP `mode`, an id from `autocode modes list`: `full`, the Slow lane and the default;
+`fast`, the Fast lane; `plan`, Plan only; `review`, Review only), and of the default
+place a new chat in the folder works (`autocode worktrees list`): in a Git checkout,
+a worktree and branch of its own. So a run in the default mode first confirms what
+Requirements understood, and its change is on its own branch, never in your folder.
+A review (`--workflow review` or the `review` mode) works in the folder itself: it
+judges the folder as it is, uncommitted changes included, and writes only its
+findings.
 
 A refused call changes nothing. Engine, model and budget flags are set when a run
 starts (the skill's `start -- FLAGS`, the MCP server's own command line); later
@@ -110,6 +131,8 @@ AUTOCODE_RESOLVER_TOKEN=TOKEN $STEP answer QUESTION_ID "Use snake_case keys" --t
 $STEP revise "Keep the old text output as the default"
 AUTOCODE_APPROVE_GOAL_TOKEN=TOKEN $STEP approve -
 $STEP continue
+$STEP pause
+$STEP resume
 $STEP evidence --markdown
 $STEP follow-up "Also document the flag in the README"
 ```
@@ -121,8 +144,10 @@ of the process list. Engine and model flags for a new run follow `--` on `start`
 (`$STEP start "..." -- --engine codex`). `python -m autocode_cli.autocode_agent_step`
 runs the same command line.
 
-A run started this way works in the repository itself, not in a worktree of its own: the
-change is left as uncommitted edits for you to review and commit.
+A run started this way works in a worktree and branch of its own, named in the summary's
+`worktree` (`path`, `branch`): Requirements reads your folder as it is, and from the
+Planner on the run works in the worktree, so your folder is not changed. Review the
+branch and merge it when it is done.
 
 `revise` passes the person's requested changes to a plan that waits for approval;
 AutoCode drafts a revised plan, which comes back for approval under a new token.
@@ -163,7 +188,8 @@ The tools return the summary as JSON text and as `structuredContent`. A refusal 
 a tool result with `isError` and the reason, so the agent can read it. Tool
 arguments are checked against each tool's schema, and an argument it does not
 name, such as `options`, is refused. `autocode_respond` takes the same decisions as
-the steps above: `approve_plan`, `revise_plan`, `answer`, `continue` and `follow_up`.
+the steps above: `approve_plan`, `revise_plan`, `answer`, `continue`, `follow_up`,
+`pause`, `stop_now` and `resume`; `autocode_start` takes the run `mode` the person chose.
 
 ### Every project's runs
 

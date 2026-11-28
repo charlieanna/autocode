@@ -27,7 +27,8 @@ instead.
 
 Each step prints one JSON summary of the run: `run_dir`, `working`, `status`,
 `done`, `pause_category_label`, `needs`, `next_command`, `progress`,
-`explanation`, and `plan` while a plan waits for approval. A step that is
+`explanation`, `worktree` (where the run changes files), `pause` (the pause a
+working run offers), and `plan` while a plan waits for approval. A step that is
 refused exits 1 and says why on stderr. Run steps from the repository root, or
 add `--workspace PATH`. When the workspace has more than one run, add
 `--run-dir RUN` with the `run_dir` the start printed.
@@ -42,6 +43,13 @@ and models the person chose in `autocode setup`. Add engine or model flags after
 ```sh
 $STEP start "THE PERSON'S REQUEST, IN THEIR WORDS"
 ```
+
+The run starts in the person's default run mode (the Slow lane). Add `--mode ID`
+only when the person chose another: `fast` (Fast lane), `plan` (Plan only: it ends
+at the accepted plan) or `review` (Review only: it changes nothing). `autocode modes
+list` describes each. A run works in a worktree and branch of its own (`worktree`
+says where), so the person's folder is not changed; a review works in the folder,
+since it judges the folder's uncommitted changes and writes only its findings.
 
 If the start is refused, show the person the reason and suggest `autocode doctor`,
 which names the fix for each problem.
@@ -60,6 +68,15 @@ While you wait, report `progress` only when it changes (for example
 `revise`, `answer`, `continue`, `follow-up`) also returns at once and takes the
 same `--wait SECONDS`. While `working` is true there is nothing to decide yet,
 and a step that would advance the run is refused.
+
+If the person asks you to pause the working run, take the pause `pause` offers:
+the current step finishes and is saved, then the run stops. `--now` ends the
+running step at once instead (its `pause.stop_now`). Resume it later with
+`$STEP resume` when they say so.
+
+```sh
+$STEP pause
+```
 
 ## At every stop
 
@@ -97,7 +114,14 @@ A stop is a summary with `working` false. Say in plain words what AutoCode needs
   $STEP continue
   ```
 
-- Anything else (a review, a pause, a recovery, a budget): it is the person's.
+- `resume` after a pause the person asked for (`status` `PAUSED_INTERVENTION`):
+  resume only when the person says to. Any other `resume` is the person's, below.
+
+  ```sh
+  $STEP resume
+  ```
+
+- Anything else (a review, a recovery, a budget): it is the person's.
   Explain it in plain words, show them `next_command` as the command they can
   run in a terminal, and stop.
 
@@ -113,10 +137,10 @@ $STEP evidence --markdown
 ```
 
 Summarize in a few lines: what was built, each acceptance criterion and how it
-was checked, any findings, and anything not verified. The change is left in this
-workspace as uncommitted edits (`git status` shows them; `.autocode/` holds the
-run's records and is not part of the change). Tell the person to read the diff
-before committing: the evidence is not proof.
+was checked, any findings, and anything not verified. The change is on the run's
+own branch, in the worktree `worktree.path` names (`worktree.branch`); the
+person's folder is not changed. Tell the person to read the branch's diff before
+merging it: the evidence is not proof.
 
 If the person then asks for another change to the same work, send it as a
 follow-up; it is planned and approved like the first request, on the same branch:
@@ -139,8 +163,8 @@ like any other. Report `$STEP evidence --markdown` when it completes.
 
 ## Never
 
-- approve, revise, answer, continue or follow up on your own judgment, or pick an
-  option for the person;
+- approve, revise, answer, continue, pause, resume or follow up on your own
+  judgment, or pick an option or a run mode for the person;
 - edit files in the workspace while a run is working in it;
 - run `autocode` commands that make the person's decisions (`--approve-goal`,
   `--answer`, `--resume-paused`, ...) unless the person asked you to run that exact command.

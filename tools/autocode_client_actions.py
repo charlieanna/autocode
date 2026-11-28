@@ -632,12 +632,17 @@ def message(
     return NamedCommand([flag, text], {})
 
 
-def pause(view: dict, request_id: str, workspace: Path, run_dir: Path) -> list[str]:
-    """The pause the view offers for a working run (#1598), as arguments after ``autocode``, or a gap."""
+def pause(view: dict, request_id: str, workspace: Path, run_dir: Path, *, now: bool = False) -> list[str]:
+    """The pause the view offers for a working run (#1598), as arguments after ``autocode``, or a gap.
+
+    ``now`` takes the offer's ``stop_now`` instead (#3263): the same pause, also ending the running step.
+    """
     offer = view.get("pause") or {}
+    if now:
+        offer = offer.get("stop_now") or {}
     command = offer.get("next_command")
     if not offer or offer.get("requested") or not isinstance(command, list):
-        raise ClientGap("AutoCode offers no pause for this run right now")
+        raise ClientGap("AutoCode offers no " + ("stop now" if now else "pause") + " for this run right now")
     workspace, run_dir = own(view, workspace, run_dir)
     expected = [
         "intervention",
@@ -650,6 +655,7 @@ def pause(view: dict, request_id: str, workspace: Path, run_dir: Path) -> list[s
         "REQUEST_ID",
         "--kind",
         "pause",
+        *(["--now"] if now else []),
         "--json",
     ]
     if command != expected:

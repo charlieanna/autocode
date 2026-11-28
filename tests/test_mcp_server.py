@@ -16,7 +16,7 @@ import autocode_agent_step as agent_step
 import autocode_mcp as mcp
 import autocode_subcommands as subcommands
 
-from tests.test_agent_step import callers, fixture_workspace, hold_the_provider
+from tests.test_agent_step import callers, fixture_workspace, hold_the_provider, in_own_worktree, understanding
 from tests.test_taskrun import BRIEF, FIXTURE_OPTIONS
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -117,6 +117,13 @@ class ProtocolTests(unittest.TestCase):
             list(agent_step.ACTIONS), tools["autocode_respond"]["inputSchema"]["properties"]["action"]["enum"]
         )
         self.assertEqual(list(agent_step.SHOWN), tools["autocode_runs"]["inputSchema"]["properties"]["show"]["enum"])
+        # The run modes an agent may pass on are the core's (autocode modes list): each is named in the schema.
+        import autocode_run_modes as run_modes
+
+        described = tools["autocode_start"]["inputSchema"]["properties"]["mode"]["description"]
+        for row in run_modes.view()["modes"]:
+            with self.subTest(mode=row["id"]):
+                self.assertIn(f"{row['id']} ({row['label']}", described)
 
     def test_runs_lists_every_projects_runs_from_a_server_on_another_workspace(self):
         """An agent asked "what is running?" could read one run of its own workspace and no other."""
@@ -320,7 +327,17 @@ class StdioServerTests(unittest.TestCase):
         self.assertTrue(all(notice["params"]["message"] for notice in notices), notices)
         self.assertIn("still working", self.refusal("autocode_respond", action="continue"))
         self.hold.unlink()
-        planned = self.view("autocode_status", wait_seconds=250)
+        asked = self.view("autocode_status", wait_seconds=250)
+        # The core's default mode first confirms what Requirements understood (--spec-first), as in every client.
+        question = understanding(self, asked)
+        planned = self.view(
+            "autocode_respond",
+            action="answer",
+            question_id=question["id"],
+            text=question["proposed_default"],
+            token=asked["needs"]["resolver_token"],
+            wait_seconds=250,
+        )
         self.assertEqual(started["run_dir"], planned["run_dir"])
         self.assertEqual((False, "approve_plan"), (planned["working"], planned["needs"]["kind"]), planned)
         self.assertEqual(
@@ -333,12 +350,14 @@ class StdioServerTests(unittest.TestCase):
         self.assertIn("approve plan exited", self.refusal("autocode_respond", action="approve_plan", token="stale"))
         self.assertIn("person's to decide", self.refusal("autocode_respond", action="continue"))
         self.assertIn("not current", self.refusal("autocode_evidence"))
-        self.assertFalse((self.workspace / "greet.py").exists(), "nothing is built before the person approves")
+        worktree = in_own_worktree(self, planned, self.workspace)
+        self.assertFalse((worktree / "greet.py").exists(), "nothing is built before the person approves")
 
         done = self.view("autocode_respond", action="approve_plan", token=planned["needs"]["token"], wait_seconds=250)
         self.assertEqual(("TASK_COMPLETE", True, None), (done["status"], done["done"], done["next_command"]), done)
         self.assertEqual(planned["run_dir"], done["run_dir"])
-        self.assertTrue((self.workspace / "greet.py").is_file())
+        self.assertTrue((worktree / "greet.py").is_file())
+        self.assertFalse((self.workspace / "greet.py").exists(), "the person's folder is not changed")
         report = self.view("autocode_evidence")
         self.assertEqual("current", report["availability"])
         self.assertTrue(report["markdown"].startswith("## AutoCode evidence"))
