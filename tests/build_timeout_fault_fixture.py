@@ -103,7 +103,8 @@ def install(root, tools, *, keeper=False):
     original_stop, original_atomic = processes.ProcessTree.stop, util.atomic_json
 
     def stop(tree, child):
-        while not release.exists():
+        # Only the held Builder's cleanup waits for the test. A runner check before it (#4238) is not held.
+        while not release.exists() and (root / "provider-ready").exists():
             threading.Event().wait(0.01)
         return original_stop(tree, child)
 
