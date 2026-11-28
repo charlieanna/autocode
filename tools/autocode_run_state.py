@@ -297,6 +297,7 @@ KEYS: frozenset[str] = frozenset(
         "review",
         "review_only",
         "run_dir",
+        "runner_readiness",
         "session_rotations",
         "sessions",
         "settings",
@@ -694,6 +695,9 @@ class RunState(TypedDict, total=False):
     # A Review only run's Builder attempts that changed a file outside review/ and were put back, and the latest
     # Builder's summary of review/findings.json; written and read by autocode_review_only, shown by the chat history.
     review_only: dict
+    # The isolated test runner's readiness before the first Builder (#4238): status READY or BLOCKED, the
+    # runner identity it was observed on, its errors and receipt. Written and read by autocode_runner_readiness.
+    runner_readiness: dict
     session_rotations: list[dict]
     # Person-authorized exact rewords of authenticated peer exclusions (#2467):
     # appended only by autocode_scope_question.record_installed_corrections through
