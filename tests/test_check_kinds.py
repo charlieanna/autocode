@@ -159,3 +159,33 @@ class CompileReplayTests(unittest.TestCase):
                 verify.scratch_run(
                     self.workspace, self.run_dir, command="go test -run '^$'", check_kind="compile", **options
                 )
+
+    def test_the_projects_exit_code_suite_is_judged_by_its_exit_code(self):
+        # The project's own test command (Maven here; Gradle, make and other runners that name no test
+        # the same) is a suite check. Detecting the project's Maven build must not hold it to per-test
+        # results its runner, run this way, never reports (the nightly junit scenario, #4254).
+        (self.workspace / "pom.xml").write_text("<project><modelVersion>4.0.0</modelVersion></project>\n")
+        wrapper = self.workspace / "mvnw"
+        wrapper.write_text('#!/bin/sh\n[ -f app.txt ] || exit 1\necho "BUILD SUCCESS"\n')
+        wrapper.chmod(0o755)
+        command = "./mvnw -B -q test"
+        state = {**state_for(command, "suite"), "settings": {"regression": {"test_command": command}}}
+        self.assertEqual("full_suite", plan.command_kind(state, command))
+        self.assertEqual("maven", verify.detect_framework(self.workspace).name)
+        result = replay.replay(
+            [{"command": command, "exit_code": 0, "evidence_ref": "event:check"}],
+            self.workspace,
+            self.run_dir,
+            {"output": "tester.json", "source_revision": "r"},
+            verify.scratch_run,
+            approved_state=state,
+            timeout=60,
+        )
+        self.assertEqual("PASS", result["verdict"])
+        [check] = result["checks"]
+        self.assertEqual(("full_suite", 0, None), (check["check_kind"], check["exit_code"], check["results"]))
+        self.assertFalse(check.get("error"))
+        # Its exit code is still the whole requirement.
+        (self.workspace / "app.txt").unlink()
+        with self.assertRaisesRegex(ValueError, "exited 1"):
+            self.replay(command, "suite")
