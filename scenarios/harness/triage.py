@@ -45,6 +45,7 @@ ENV = "SCENARIO_TRIAGE"  # the profile's triage entry as JSON, set by driver.liv
 FILE = "triage.json"  # in the evidence directory
 PAUSE = "--pause-after-stage"
 FIRST_DRAFTS = ("planner_draft", "draft_plan")
+REQUIREMENTS_REVIEW = "requirements-review-"  # Requirements' own confirmation, as driver.REQUIREMENTS_REVIEW
 
 # Claude Code models, weakest first; a checker's model must come later in this list than its producer's.
 MODELS = {
@@ -237,7 +238,11 @@ class Triage:
         if self.done or moment != self.at or view.get("done"):
             return False
         if moment == "requirements":
-            return view.get("next_stage") in FIRST_DRAFTS and view.get("status") != "RUNNING"
+            return (
+                view.get("next_stage") in FIRST_DRAFTS
+                and view.get("status") != "RUNNING"
+                and not open_questions(view.get("needs"))
+            )
         return True
 
     def run(self, driver, view: dict, context: str) -> None:
@@ -309,6 +314,21 @@ class Triage:
 
     def write(self) -> None:
         (self.root / FILE).write_text(json.dumps(self.record, indent=2) + "\n", encoding="utf-8")
+
+
+def open_questions(need: dict | None) -> list[str]:
+    """The questions ``need`` still asks of the person, leaving out Requirements' own "does this match" check.
+
+    Requirements can name the first draft as its next stage while its question waits; the triage then
+    reads a request the answer may still change, so it waits for the answer and Requirements' next pass.
+    """
+    if not need or need.get("kind") != "answer":
+        return []
+    return [
+        str(question.get("id"))
+        for question in need.get("questions") or []
+        if not str(question.get("id") or "").startswith(REQUIREMENTS_REVIEW)
+    ]
 
 
 def _set(flags: list[str], given: list[str]) -> list[str]:

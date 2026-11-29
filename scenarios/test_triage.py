@@ -53,6 +53,19 @@ class RuleTests(unittest.TestCase):
         )
 
 
+class MomentTests(unittest.TestCase):
+    def test_triage_after_requirements_waits_for_an_open_question(self):
+        at = triage.Triage({"at": "requirements"}, Path("."))
+        asking = {"next_stage": "draft_plan", "status": "WAITING_FOR_USER", "done": False}
+        question = {"kind": "answer", "questions": [{"id": "Q1"}, {"id": "requirements-review-ab12"}]}
+        self.assertFalse(at.due({**asking, "needs": question}, "requirements"))
+        review = {"kind": "answer", "questions": [{"id": "requirements-review-ab12"}]}
+        self.assertTrue(at.due({**asking, "needs": review}, "requirements"))
+        self.assertTrue(at.due({**asking, "status": "PAUSED_REQUESTED", "needs": {"kind": "resume"}}, "requirements"))
+        self.assertFalse(at.due({**asking, "status": "RUNNING", "needs": None}, "requirements"))
+        self.assertEqual(driver.REQUIREMENTS_REVIEW, triage.REQUIREMENTS_REVIEW)
+
+
 class ApplyTests(unittest.TestCase):
     def test_a_change_refused_until_its_checker_moves_is_tried_again_and_the_flags_follow(self):
         flags, _ = driver.live_setup("claude-tiers")
