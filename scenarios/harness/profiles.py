@@ -354,6 +354,11 @@ PROFILES = {
         "extra": ["--max-stage-seconds", "1200", "--investigator-model", "claude-opus-5-5", "--fast-lane"],
     },
 }
+# The claude-tiers routes with a triage model (Sonnet) picking every later stage's model and level, right after
+# Requirements or at the plan approval (scenarios/harness/triage.py). Paired with claude-tiers to measure whether a
+# triage model beats fixed routes before AutoCode chooses models that way (owner request 2026-11-29).
+for _name, _at in (("claude-tiers-triage-requirements", "requirements"), ("claude-tiers-triage-plan", "plan")):
+    PROFILES[_name] = {**PROFILES["claude-tiers"], "triage": {"at": _at, "model": "claude-sonnet-5-5"}}
 
 # AutoCode's CLI still names these flags after the internal stage names (see docs/models.md).
 MODEL_FLAGS = {
