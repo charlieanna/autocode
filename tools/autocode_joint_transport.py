@@ -9,8 +9,10 @@ if TYPE_CHECKING:
 
 try:
     from . import autocode_role_transport as role_transport
+    from . import autocode_transport_difference as difference
 except ImportError:
     import autocode_role_transport as role_transport
+    import autocode_transport_difference as difference
 
 
 def check(state: RunState, workspace, *, engine_for, support, opencode, check_subscription):
@@ -28,24 +30,27 @@ def check(state: RunState, workspace, *, engine_for, support, opencode, check_su
         for role, config in state["settings"]["roles"].items()
         if engine_for(state["settings"], role) == "codex"
     }
-    codex_changed = False
+    changes = []
     if roles:
         codex = support.local_settings()
         check_subscription(codex)
-        codex_changed = support.transport_drift(codex, identities["codex"], roles)
+        if support.transport_drift(codex, identities["codex"], roles):
+            changes.append(difference.describe(codex, identities["codex"]))
     opencode_roles = {
         role: config
         for role, config in state["settings"]["roles"].items()
         if engine_for(state["settings"], role) == "opencode"
     }
-    opencode_changed = False
     if opencode_roles:
         for facade, routed, saved in role_transport.groups(state["settings"], opencode, workspace):
             try:
                 facade.check_subscription_routes(routed, workspace)
             except RuntimeError as error:
                 raise support.Paused("PAUSED_BILLING_ROUTE", str(error)) from error
-            changed = facade.transport_drift(facade.local_settings(workspace), saved)
-            opencode_changed = changed or opencode_changed
-    if codex_changed or opencode_changed:
-        raise support.Paused("PAUSED_TRANSPORT_CHANGED", "A joint-planning CLI/auth/provider configuration changed")
+            current = facade.local_settings(workspace)
+            if facade.transport_drift(current, saved):
+                changes.append(difference.describe(current, saved))
+    if changes:
+        base = "A joint-planning CLI/auth/provider configuration changed"
+        detail = "; ".join(change for change in changes if change)
+        raise support.Paused("PAUSED_TRANSPORT_CHANGED", f"{base}: {detail}" if detail else base)

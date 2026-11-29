@@ -75,7 +75,11 @@ class JointTransportTests(unittest.TestCase):
                     with self.assertRaises(Paused) as caught:
                         self.check(("codex", "opencode"), changed=changed)
                     self.assertEqual("PAUSED_TRANSPORT_CHANGED", caught.exception.status)
-                    self.assertEqual("A joint-planning CLI/auth/provider configuration changed", str(caught.exception))
+                    self.assertEqual(
+                        "A joint-planning CLI/auth/provider configuration changed: "
+                        f"identity was 'saved-{changed}' when the run started and is 'current-{changed}' now",
+                        str(caught.exception),
+                    )
                 else:
                     self.check(("codex", "opencode"))
                 self.assertEqual(expected, self.events)

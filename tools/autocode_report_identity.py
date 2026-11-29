@@ -24,6 +24,11 @@ except ImportError:
 
 FIELDS = ("contract_hash", "contract_revision", "task_id")
 STAGES = ("tester", "review_completion", "review_checkpoint")
+# A Builder's schema does not pin its identity (a pinned value would turn a stale echo into a report repair
+# instead of the stale-goal stop), so its launch binding alone shows the report was written for today's contract.
+# A one-character copy of the contract hash threw away 479 s of Builder work, a rejection and an Investigator
+# call (live GLM-5.3 run on Kilo, 2026-11-28).
+UNPINNED_STAGES = ("builder",)
 
 
 def current_identity(state: RunState):
@@ -57,12 +62,13 @@ def bind(value, schema, record, state: RunState | None):
     """Return the report with its identity from the launch binding, and the corrections made.
 
     Corrects only the active, admitted attempt of a review stage whose recorded
-    launch identity and bound schema both name today's contract and task. An
+    launch identity and bound schema both name today's contract and task, or of a
+    Builder whose recorded launch identity does (its schema binds none). An
     echo of an identity this run used before is a stale report and is left for
     validation to refuse; older records without a launch identity are unchanged.
     """
     stage = record.get("original_stage") or str(record.get("stage", "")).removesuffix("_report_repair")
-    if stage not in STAGES or not state or not isinstance(value, dict):
+    if stage not in (*STAGES, *UNPINNED_STAGES) or not state or not isinstance(value, dict):
         return value, []
     active = state.get("active_stage") or {}
     if not record.get("output") or any(active.get(key) != record.get(key) for key in ("output", "events")):
@@ -78,7 +84,8 @@ def bind(value, schema, record, state: RunState | None):
     for field in FIELDS:
         if field not in value or value[field] == current[field]:
             continue
-        if properties.get(field, {}).get("enum") != [current[field]]:
+        pinned = properties.get(field, {}).get("enum")
+        if pinned != [current[field]] and not (stage in UNPINNED_STAGES and pinned is None):
             return value, []
         if any(value[field] == old for old in prior[field]):
             return value, []
