@@ -6,7 +6,7 @@ Most people already work in Claude Code, Codex or Cursor. AutoCode can run as on
 step inside that agent instead of replacing it: the agent starts an AutoCode run
 in the repository, tells you where it stands at each stop, passes on your plan
 approval or answer, and reports the evidence when the run completes. Two
-integrations do this, with the same four operations:
+integrations do this, with the same operations:
 
 | Operation | Claude Code plugin (`autocode agent-step`) | MCP server (`autocode mcp`) |
 | --- | --- | --- |
@@ -14,6 +14,8 @@ integrations do this, with the same four operations:
 | Where the run stands (reads only), waiting up to a limit for its next stop | `status [--full] [--wait SECONDS]` | `autocode_status` |
 | Pass on your decision, or continue | `answer`, `approve`, `revise`, `continue`, `follow-up` | `autocode_respond` |
 | Pause a working run, or resume one you paused | `pause [--now]`, `resume` | `autocode_respond` (`pause`, `stop_now`, `resume`) |
+| What the run has changed so far, as a diff (reads only) | `changes [--working]` | `autocode_changes` |
+| Open or update a finished run's pull request | `pr` | `autocode_respond` (`open_pr`) |
 | The completed run's evidence report | `evidence [--markdown]` | `autocode_evidence` |
 
 Both reach a run only through the [task-run interface](task-run.md) (`TaskRun`
@@ -26,8 +28,8 @@ dependency.
 Your decisions stay yours. Every operation returns the status view's own fields
 that say what happens next, unchanged: `status`, `done`, `pause_category`,
 `pause_category_label`, `needs`, `next_command`, `workflow`, `stop_reason`,
-`worktree` (where the run changes files) and `pause` (the pause a working run
-offers), with the `progress` line, the `explanation`, the `run_dir`, and, while a plan
+`worktree` (where the run changes files), `pause` (the pause a working run
+offers) and `pull_request` (a finished run's pull request step), with the `progress` line, the `explanation`, the `run_dir`, and, while a plan
 waits for approval, the `plan` as `autocode --show-goal` prints it. The agent
 shows you these at each stop.
 
@@ -37,8 +39,10 @@ shows you these at each stop.
 - **Plan changes** (`revise_plan`, also at `approve_plan`) take your words for what to
   change; AutoCode drafts a revised plan for a new approval.
 - **A question** (`answer`) takes your answer and `needs.resolver_token` from the
-  view you answered. One answer per call; the questions left return under a new
-  token. When none are left, the run continues on its own.
+  view you answered. Several answers to questions of the same request go in one
+  call (`answer ID TEXT --and ID TEXT`, MCP `answers`), under that one token; the
+  questions left return under a new token. When none are left, the run continues on
+  its own.
 - **Continue** works only when `needs.kind` is `continue`: the run needs nothing
   from anyone.
 - **Pause** (`pause`, or `stop_now` to end the running step at once) works only
@@ -51,6 +55,17 @@ shows you these at each stop.
   must settle first (a budget, a recovery) is refused with its command.
 - **A follow-up** (`follow_up`) works only once the run has finished: your next
   request is planned and approved like the first, on the same branch.
+- **A pull request** (`open_pr`) works only for a finished run whose view offers
+  `pull_request` (one that worked on its own branch, in a project whose remote is on
+  GitHub), and only when you ask: it takes that step's `next_command`, as the VS Code
+  client's button does, which pushes the run's branch and opens, or updates, its draft
+  pull request with the run's evidence. The step refuses unless the branch holds what
+  the run's validation checked, and nothing is merged.
+- **The run's changes** (`changes`) read only, so they work while the run works too:
+  the view's `code_checkpoints.all_changes` diff of everything the run changed, from
+  the code it saved, or with `--working` (MCP `working`) its `code_checkpoints.working`
+  diff of what the running Builder has changed. Each is offered only once there is
+  something to show.
 - **Every other stop** (a human review, a recovery, a budget, an operational
   request from the Resolver) is refused with the command you run yourself:
   `next_command`.
@@ -160,9 +175,12 @@ Requirements and the plan on the same branch, like the first request.
 autocode mcp --workspace /path/to/project -- --engine claude
 ```
 
-The server speaks MCP over standard input and output. It serves one workspace,
-fixed when it starts, and everything after `--` is the engine, model and budget
-flags for runs it starts: the agent cannot change them. With no flags, runs use the
+The server speaks MCP over standard input and output. It serves the workspace it
+starts on and, when a call names one as `workspace`, any other project you have run
+AutoCode in (a folder `autocode_runs` lists runs of); a folder you have not used
+AutoCode in is refused, so an agent never starts a run somewhere you did not.
+Everything after `--` is the engine, model and budget flags for runs it starts, in
+every project: the agent cannot change them. With no flags, runs use the
 account and models `autocode setup` saved.
 
 For Codex, add it once:
@@ -188,21 +206,23 @@ The tools return the summary as JSON text and as `structuredContent`. A refusal 
 a tool result with `isError` and the reason, so the agent can read it. Tool
 arguments are checked against each tool's schema, and an argument it does not
 name, such as `options`, is refused. `autocode_respond` takes the same decisions as
-the steps above: `approve_plan`, `revise_plan`, `answer`, `continue`, `follow_up`,
-`pause`, `stop_now` and `resume`; `autocode_start` takes the run `mode` the person chose.
+the steps above: `approve_plan`, `revise_plan`, `answer` (one `question_id` and `text`,
+or several `answers`), `continue`, `follow_up`, `pause`, `stop_now`, `resume` and
+`open_pr`; `autocode_start` takes the run `mode` the person chose, and `autocode_changes`
+the run's diff.
 
 ### Every project's runs
 
-The server has a fifth tool, `autocode_runs`, so you can ask the agent "what is AutoCode
+The server has a sixth tool, `autocode_runs`, so you can ask the agent "what is AutoCode
 running?" from any project. It returns what `autocode runs --all --json` prints: `counts`
 of every run by bucket (`needs you`, `working`, `settled`, `unreadable`) and one row per
 run with its `workspace`, `title`, `status`, `pause_category_label`, `phase`, `updated_at`
 and `next_command`. `show` selects the rows: `active` (the default: runs that need you or
 are still working), `needs` (only runs that need you) or `all` (finished runs too).
 
-It reads only. The other four tools act on the server's own workspace, so a run of another
-project is yours to act on there, with the `next_command` its row names. With the skill,
-the agent runs `autocode runs --all --active --json` for the same rows.
+It reads only. The other tools act on the server's own workspace unless a call names a
+listed project as `workspace`. With the skill, the agent runs `autocode runs --all
+--active --json` for the same rows, and `--workspace PATH` on a step acts in that project.
 
 ## Verify a change you made
 

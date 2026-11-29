@@ -28,7 +28,8 @@ instead.
 Each step prints one JSON summary of the run: `run_dir`, `working`, `status`,
 `done`, `pause_category_label`, `needs`, `next_command`, `progress`,
 `explanation`, `worktree` (where the run changes files), `pause` (the pause a
-working run offers), and `plan` while a plan waits for approval. A step that is
+working run offers), `pull_request` (a finished run's pull request step), and `plan`
+while a plan waits for approval. A step that is
 refused exits 1 and says why on stderr. Run steps from the repository root, or
 add `--workspace PATH`. When the workspace has more than one run, add
 `--run-dir RUN` with the `run_dir` the start printed.
@@ -78,6 +79,13 @@ running step at once instead (its `pause.stop_now`). Resume it later with
 $STEP pause
 ```
 
+If the person asks what the run has changed, show them the diff (it reads only, so it
+works while the run works too; `--working` shows what the running Builder has changed):
+
+```sh
+$STEP changes
+```
+
 ## At every stop
 
 A stop is a summary with `working` false. Say in plain words what AutoCode needs
@@ -92,7 +100,9 @@ A stop is a summary with `working` false. Say in plain words what AutoCode needs
   AUTOCODE_RESOLVER_TOKEN=TOKEN $STEP answer QUESTION_ID "THEIR ANSWER" --token -
   ```
 
-  The questions left come back under a new token; show them the same way.
+  When the person answers several questions of the same list, pass them in one step,
+  under the same token: `answer ID "ANSWER" --and ID2 "ANSWER2" --token -`. The
+  questions left come back under a new token; show them the same way.
 - `approve_plan`: show the person `plan` as it is (it is already written for
   them), then ask: approve it, or say what to change. Approve only when the
   person says to approve this plan, with `needs.token` from the summary they read:
@@ -139,8 +149,17 @@ $STEP evidence --markdown
 Summarize in a few lines: what was built, each acceptance criterion and how it
 was checked, any findings, and anything not verified. The change is on the run's
 own branch, in the worktree `worktree.path` names (`worktree.branch`); the
-person's folder is not changed. Tell the person to read the branch's diff before
-merging it: the evidence is not proof.
+person's folder is not changed. Tell the person to read the branch's diff
+(`$STEP changes`) before merging it: the evidence is not proof.
+
+When `pull_request` is offered (the project's remote is on GitHub) and the person asks
+for a pull request, open it: the step pushes the run's branch and opens a draft pull
+request with the run's evidence, or updates the one it opened, and merges nothing.
+Give them the `url` it prints:
+
+```sh
+$STEP pr
+```
 
 If the person then asks for another change to the same work, send it as a
 follow-up; it is planned and approved like the first request, on the same branch:
@@ -163,8 +182,8 @@ like any other. Report `$STEP evidence --markdown` when it completes.
 
 ## Never
 
-- approve, revise, answer, continue, pause, resume or follow up on your own
-  judgment, or pick an option or a run mode for the person;
+- approve, revise, answer, continue, pause, resume, follow up or open a pull request
+  on your own judgment, or pick an option or a run mode for the person;
 - edit files in the workspace while a run is working in it;
 - run `autocode` commands that make the person's decisions (`--approve-goal`,
   `--answer`, `--resume-paused`, ...) unless the person asked you to run that exact command.

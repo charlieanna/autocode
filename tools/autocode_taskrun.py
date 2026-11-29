@@ -47,6 +47,8 @@ except ImportError:
     from autocode_control_tokens import private_command
 
 AUTOCODE = (sys.executable, str(Path(__file__).resolve().parent / "autocode.py"))
+# How long the pull-request step (`autocode pr --open`: a push and GitHub calls) may take.
+PUBLISH_TIMEOUT_SECONDS = 300
 
 
 def run_process(argv, *, env=None, cwd=None, timeout=None, advancing=False) -> subprocess.CompletedProcess:
@@ -609,18 +611,74 @@ class TaskRun:
             words = actions.pause(self.status(), request_id, self.workspace, self.run_dir, now=now)
         except actions.ClientGap as error:
             raise TaskRunError(str(error)) from None
-        name = "stop now" if now else "pause"
+        self._named_step("stop now" if now else "pause", words)
+        return self.status()
+
+    def changes(self, *, working: bool = False) -> dict:
+        """The run's changes so far, display only: the view's ``code_checkpoints.all_changes`` diff of everything
+        the run changed, or with ``working`` its ``working`` diff of what the running Builder has changed.
+
+        Each is the view's own named command, checked by the rules every client shares; it carries no token
+        and restores nothing (docs/task-run.md#saved-code-checkpoints).
+        """
+        try:
+            from . import autocode_client_actions as actions
+        except ImportError:
+            import autocode_client_actions as actions
+        view = self.status()
+        try:
+            words = (actions.live_diff if working else actions.all_changes)(view, self.workspace, self.run_dir)
+        except actions.ClientGap as error:
+            raise TaskRunError(str(error)) from None
+        proc = self._named_step("the live diff" if working else "the run's diff", words)
+        try:
+            shown = json.loads(proc.stdout)
+        except ValueError:
+            shown = None
+        if not isinstance(shown, dict):
+            raise TaskRunError("the diff printed no JSON object", proc)
+        return shown
+
+    def open_pull_request(self) -> dict:
+        """Take the done run's named ``pull_request`` step: push its branch and open, or update, its draft pull request.
+
+        The person asks for it; the step checks that the branch holds what the run's validation checked and
+        merges nothing (docs/task-run.md#pull-request-from-a-finished-run). Returns its JSON answer
+        (``url``, ``opened``, ``branch``...).
+        """
+        try:
+            from . import autocode_client_actions as actions
+        except ImportError:
+            import autocode_client_actions as actions
+        try:
+            words = actions.pull_request(self.status(), self.workspace, self.run_dir)
+        except actions.ClientGap as error:
+            raise TaskRunError(str(error)) from None
+        proc = self._named_step("the pull request", words, timeout=PUBLISH_TIMEOUT_SECONDS, check=False)
+        lines = proc.stdout.strip().splitlines()
+        try:
+            answer = json.loads(lines[-1]) if lines else {}
+        except ValueError:
+            answer = {}
+        if proc.returncode != 0 or not isinstance(answer, dict) or not isinstance(answer.get("url"), str):
+            reason = answer.get("error") if isinstance(answer, dict) and answer.get("error") else _detail(proc)
+            raise TaskRunError(f"no pull request was opened: {reason}", proc)
+        return answer
+
+    def _named_step(self, name: str, words: list[str], *, timeout: float | None = None, check: bool = True):
+        """Run one of the view's named commands (``words``, after ``autocode``) that advances nothing."""
+        limit = timeout or self.timeout or 120
         cmd = [*self.command, *words]
         where = {"cwd": self.cwd} if self.cwd is not None else {}
         try:
-            proc = run_process(cmd, env={**os.environ, **(self.env or {})}, timeout=self.timeout or 120, **where)
+            proc = run_process(cmd, env={**os.environ, **(self.env or {})}, timeout=limit, **where)
         except subprocess.TimeoutExpired:
-            raise TaskRunError(f"{name} did not answer within {self.timeout or 120} s") from None
+            raise TaskRunError(f"{name} did not answer within {limit} s") from None
         except (ProcessError, OSError) as error:
             raise TaskRunError(f"{name} could not run: {error}") from error
-        if proc.returncode != 0:
+        if check and proc.returncode != 0:
             raise TaskRunError(f"{name} exited {proc.returncode}: {_detail(proc)}", proc)
-        return self.status()
+        return proc
 
     def resume_paused(self) -> dict:
         """Acknowledge a pause after its cause is resolved, and continue."""
