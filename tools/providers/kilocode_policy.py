@@ -18,12 +18,14 @@ from . import env_prep, kilocode_probe
 try:
     from .. import autocode_captured_process as captured
     from .. import autocode_publish_guard as publish_guard
+    from .. import autocode_shell_rule as shell_rule
     from .. import autocode_tool_containment as containment
     from .. import autocode_tool_handoff as tool_handoff
     from .. import autocode_workspace_links as workspace_links
 except ImportError:
     import autocode_captured_process as captured
     import autocode_publish_guard as publish_guard
+    import autocode_shell_rule as shell_rule
     import autocode_tool_containment as containment
     import autocode_tool_handoff as tool_handoff
     import autocode_workspace_links as workspace_links
@@ -135,22 +137,16 @@ def effective_agent(argv, child, workspace, *, cache=None):
 
 
 def _permission_match(value, pattern):
-    """Native Wildcard.match semantics, as in autocode_preflight_worker.permission_match."""
-    escaped = re.escape(pattern.replace("\\", "/")).replace(r"\*", ".*").replace(r"\?", ".").replace(r"\ ", " ")
-    if escaped.endswith(" .*"):
-        escaped = escaped[:-3] + "( .*)?"
-    return re.fullmatch(escaped, value.replace("\\", "/"), re.DOTALL) is not None
+    """Native Wildcard.match semantics (autocode_shell_rule.matches)."""
+    return shell_rule.matches(value, pattern)
 
 
 def require_capture(policy, *, role, capture_command):
     """Check only the required capture prefix; this grants no future shell-command permission."""
     if not isinstance(capture_command, str) or not capture_command.strip():
         raise ValueError("Kilo tool readiness requires the runner's capture command")
-    selected = "deny"
-    for pattern, action in policy["bash"].items():
-        if _permission_match(capture_command, pattern):
-            selected = action
-    if selected != "allow":
+    rule = shell_rule.deciding(capture_command, policy["bash"])
+    if rule is None or rule[1] != "allow":
         raise containment.NativePermissionDenied(
             f"Kilo {role}: Native tool permissions deny the required capture command; "
             "configure the selected Kilo agent to allow AutoCode capture in its bash permissions. "

@@ -33,6 +33,7 @@ try:
     from . import autocode_linux_copy_view as copy_view
     from . import autocode_native_conformance as native_conformance
     from . import autocode_person_text as person_text
+    from . import autocode_shell_rule as shell_rule
     from . import autocode_tool_shell as tool_shell
     from . import autocode_util as util
     from .autocode_process import interruption_handler
@@ -43,6 +44,7 @@ except ImportError:
     import autocode_linux_copy_view as copy_view
     import autocode_native_conformance as native_conformance
     import autocode_person_text as person_text
+    import autocode_shell_rule as shell_rule
     import autocode_tool_shell as tool_shell
     import autocode_util as util
     from autocode_process import interruption_handler
@@ -1381,10 +1383,12 @@ def _native_debug(prefix, workspace, child, *, supervised=False):
             if "The user has specified a rule which prevents you from using this specific tool call" in result.stderr:
                 # Native diagnostics can include private config/rules. Classify the known
                 # refusal without copying stderr, changing grants, or blaming the sandbox.
+                command = shell_rule.probe_command(args)
+                rules = shell_rule.agent_bash_rules(child, prefix[-1]) if command else None
                 raise NativePermissionDenied(
-                    "Native tool permissions deny the model-free conformance probe. "
-                    "Review the provider's effective shell permissions; ask/deny rules remain enforced. "
-                    "No provider launched"
+                    "Native tool permissions deny the model-free conformance probe."
+                    + (shell_rule.refusal(command, rules) or " Review the provider's effective shell permissions")
+                    + "; ask/deny rules remain enforced. No provider launched"
                 )
             raise RuntimeError(
                 "Strict native tool conformance failed before provider launch (exit " + str(result.returncode) + ")"

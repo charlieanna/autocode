@@ -170,6 +170,8 @@ class TransportAcceptanceCLITests(unittest.TestCase):
         launches = len(self.operations("launch"))
         held = attached.advance()
         self.assertEqual("PAUSED_TRANSPORT_CHANGED", held["status"])
+        # The pause names the variable that differs from where the run started (live run, 2026-11-28).
+        self.assertIn("OPENCODE_PERMISSION is set now but was not set when the run started", held["stop_reason"])
         self.assertNotIn("--accept-transport-change", held["next_command"])
         with self.assertRaisesRegex(taskrun.TaskRunError, "Mixed-role tool identities are immutable"):
             attached.accept_transport_change()
