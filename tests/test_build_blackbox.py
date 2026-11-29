@@ -776,10 +776,25 @@ class BuildBlackbox(unittest.TestCase):
         self.candidate()
         self.assertEqual(3, len(self.events()))
 
-    def test_17_changed_contract_identity_rejected(self):
+    def test_17_miscopied_contract_identity_is_corrected(self):
+        # A Builder report from today's launch that echoes the contract hash wrongly takes it from its launch
+        # binding (#4275, autocode_report_identity), so M1 builds with its siblings. An echo of an earlier
+        # contract, another attempt or another launch is still refused (tests.test_report_identity).
         self.seed()
         self.env["BUILD_AUDIT_FAULT"] = "contract_change"
-        self.left_to_serial("PAUSED_")
+        self.build()
+        [batch] = self.state()["orchestration_history"]
+        self.assertEqual(
+            {"M1": "BUILT", "M2": "BUILT", "M3": "BUILT"},
+            {row["milestone_id"]: row["status"] for row in batch["workers"]},
+        )
+        corrected = [
+            path
+            for path in self.run.rglob("state.json")
+            if '"identity_corrections"' in path.read_text(errors="replace")
+        ]
+        self.assertTrue(corrected, "the correction is recorded with the receipt")
+        self.candidate()
 
     def test_16_missing_checks_not_fabricated(self):
         self.seed()
