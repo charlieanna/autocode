@@ -706,6 +706,36 @@ def live_diff(view: dict, workspace: Path, run_dir: Path) -> list[str]:
     return expected
 
 
+def all_changes(view: dict, workspace: Path, run_dir: Path) -> list[str]:
+    """The view's named, display-only diff of everything the run changed (``code_checkpoints.all_changes``), or a gap."""
+    action = ((view.get("code_checkpoints") or {}).get("all_changes")) or {}
+    workspace, run_dir = own(view, workspace, run_dir)
+    expected = ["checkpoint", "--workspace", str(workspace), "--run-dir", str(run_dir), "--all"]
+    if not action:
+        raise ClientGap("AutoCode offers no diff of this run yet. It is offered once a code change is saved")
+    if action.get("next_command") != expected:
+        raise ClientGap("Unsupported all-changes action from AutoCode")
+    return expected
+
+
+def pull_request(view: dict, workspace: Path, run_dir: Path) -> list[str]:
+    """The view's named ``pull_request`` step (push the run's branch, open or update its draft pull request), or a gap.
+
+    It is offered only for a done run on its own branch in a project GitHub can name; the step itself checks
+    the evidence and the branch's bytes (autocode_pull_request)."""
+    action = view.get("pull_request") or {}
+    if not action:
+        raise ClientGap(
+            "AutoCode offers no pull request for this run now. It is offered once a run that worked on its own "
+            "branch is done, in a project whose remote is on GitHub"
+        )
+    workspace, run_dir = own(view, workspace, run_dir)
+    expected = ["pr", "--workspace", str(workspace), "--run-dir", str(run_dir), "--open", "--json"]
+    if action.get("next_command") != expected:
+        raise ClientGap("Unsupported pull-request action from AutoCode")
+    return expected
+
+
 def changeset_status(view: dict, workspace: Path, run_dir: Path) -> list[str] | None:
     """``changeset status --json`` for a run whose view lists linked runs (``scope.linked``), as
     arguments after ``autocode``; None when the run is in no change set (owner decision 2026-10-25, #2066)."""

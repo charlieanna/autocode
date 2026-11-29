@@ -247,6 +247,13 @@ class SkillCommandLineTests(StepCommandLine):
         self.assertTrue((worktree / "greet.py").is_file())
         self.assertFalse((self.workspace / "greet.py").exists())
         self.assertTrue(self.step("evidence", "--markdown").stdout.startswith("## AutoCode evidence"))
+        # The run's whole change, from the code it saved: what the person reads before merging the branch.
+        changes = self.summary("changes")
+        self.assertIn("greet.py", changes["changed_files"], changes)
+        self.assertIn("+++ step/greet.py", changes["patch"])
+        # This project has no GitHub remote, so the view offers no pull request and the step opens none.
+        self.assertIsNone(done["pull_request"])
+        self.assertIn("offers no pull request", self.step("pr", code=1).stderr)
         self.assertEqual({"agent-step"}, callers(done["run_dir"]))
 
     def test_no_step_waits_for_the_runs_work_unless_it_asks_to(self):
@@ -517,6 +524,88 @@ class AgentStepTests(unittest.TestCase):
             with self.assertRaisesRegex(agent_step.StepError, "offers no stop now"):
                 self.step.respond("stop_now")
 
+    def test_several_answers_go_in_one_call_under_the_token_the_person_saw(self):
+        # Before, the agent passed one answer per call, and each call took the run a new token to answer by.
+        view = {
+            "status": "PAUSED_RESOLVER",
+            "done": False,
+            "needs": {"kind": "answer", "resolver_token": "t", "questions": [{"id": "a"}, {"id": "b"}]},
+        }
+        left = {**view, "needs": {**view["needs"], "resolver_token": "t2", "questions": [{"id": "c"}]}}
+        with (
+            mock.patch.object(taskrun.TaskRun, "status", return_value=view),
+            mock.patch.object(taskrun.TaskRun, "answer_many", return_value=left) as answered,
+        ):
+            summary = self.step.respond("answer", token="t", question_id="a", text="yes", answers={"b": "no"})
+            answered.assert_called_once_with({"a": "yes", "b": "no"}, resolver_token="t")
+            self.assertEqual("t2", summary["needs"]["resolver_token"])
+            self.step.respond("answer", token="t", answers={"b": "no"})
+            self.assertEqual(({"b": "no"},), answered.call_args.args)
+            for given in ({"answers": {"a": "no"}}, {"answers": {}}, {"answers": {"b": " "}}, {}):
+                with self.subTest(given=given), self.assertRaisesRegex(agent_step.StepError, "answer needs"):
+                    self.step.respond("answer", token="t", question_id="a", text="yes" if given else None, **given)
+
+    def test_a_finished_run_opens_its_pull_request_only_by_the_views_own_step(self):
+        command = ["pr", "--workspace", str(self.workspace), "--run-dir", str(self.run_dir), "--open", "--json"]
+        offer = {"branch": "autocode/x", "repository": "o/r", "url": None, "label": "Open pull request"}
+        done = {
+            "status": "TASK_COMPLETE",
+            "done": True,
+            "needs": None,
+            "pull_request": {**offer, "next_command": command},
+        }
+        answer = {"url": "https://github.com/o/r/pull/7", "opened": True, "branch": "autocode/x", "number": 7}
+        ran = subprocess.CompletedProcess(command, 0, stdout=json.dumps(answer) + "\n", stderr="")
+        with (
+            mock.patch.object(taskrun.TaskRun, "status", return_value=done),
+            mock.patch.object(taskrun, "run_process", return_value=ran) as run,
+        ):
+            summary = self.step.respond("open_pr")
+        self.assertEqual([*taskrun.AUTOCODE, *command], run.call_args.args[0])
+        self.assertEqual(taskrun.PUBLISH_TIMEOUT_SECONDS, run.call_args.kwargs["timeout"])
+        self.assertEqual(
+            ("https://github.com/o/r/pull/7", True), (summary["opened"]["url"], summary["opened"]["opened"])
+        )
+        refused = subprocess.CompletedProcess(command, 1, stdout=json.dumps({"error": "evidence is stale"}), stderr="")
+        for view, reply, reason in (
+            ({**done, "pull_request": None}, ran, "offers no pull request"),
+            ({**done, "pull_request": {**offer, "next_command": [*command, "--force"]}}, ran, "Unsupported pull"),
+            ({**done, "done": False, "status": "PAUSED_RESOLVER"}, ran, "open_pr is for a finished run"),
+            (done, refused, "no pull request was opened: evidence is stale"),
+        ):
+            with (
+                self.subTest(reason=reason),
+                mock.patch.object(taskrun.TaskRun, "status", return_value=view),
+                mock.patch.object(taskrun, "run_process", return_value=reply),
+            ):
+                with self.assertRaisesRegex(agent_step.StepError, reason):
+                    self.step.respond("open_pr")
+
+    def test_the_runs_changes_are_the_views_own_display_only_diffs(self):
+        base = ["checkpoint", "--workspace", str(self.workspace), "--run-dir", str(self.run_dir)]
+        diffs = {"all_changes": {"next_command": [*base, "--all"]}, "working": {"next_command": [*base, "--working"]}}
+        view = {"status": "RUNNING", "done": False, "needs": None, "code_checkpoints": diffs}
+        shown = {"changed_files": ["greet.py"], "patch": "+++ b/greet.py", "truncated": False}
+        ran = subprocess.CompletedProcess([], 0, stdout=json.dumps(shown), stderr="")
+        for working, flag in ((False, "--all"), (True, "--working")):
+            with (
+                self.subTest(working=working),
+                mock.patch.object(taskrun.TaskRun, "status", return_value=view),
+                mock.patch.object(taskrun, "run_process", return_value=ran) as run,
+            ):
+                self.assertEqual(["greet.py"], self.step.changes(working=working)["changed_files"])
+                self.assertEqual([*taskrun.AUTOCODE, *base, flag], run.call_args.args[0])
+        for checkpoints, reason in (
+            (None, "offers no diff of this run yet"),
+            ({"all_changes": {"next_command": [*base, "--all", "--restore"]}}, "Unsupported all-changes"),
+        ):
+            with (
+                self.subTest(reason=reason),
+                mock.patch.object(taskrun.TaskRun, "status", return_value={**view, "code_checkpoints": checkpoints}),
+            ):
+                with self.assertRaisesRegex(agent_step.StepError, reason):
+                    self.step.changes()
+
     def test_an_operational_request_is_the_persons_although_it_is_an_answer(self):
         view = {
             "status": "PAUSED_RESOLVER",
@@ -535,7 +624,7 @@ class AgentStepTests(unittest.TestCase):
 
     def test_a_finished_run_takes_no_decision(self):
         view = {"status": "TASK_COMPLETE", "done": True, "needs": None}
-        for action in set(agent_step.ACTIONS) - {"follow_up"}:
+        for action in set(agent_step.ACTIONS) - {"follow_up", "open_pr"}:
             with self.subTest(action=action), mock.patch.object(taskrun.TaskRun, "status", return_value=view):
                 with self.assertRaisesRegex(agent_step.StepError, r"finished \(TASK_COMPLETE\); read its evidence"):
                     self.step.respond(action, token="t", question_id="q", text="yes")
