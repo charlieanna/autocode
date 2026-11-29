@@ -690,5 +690,47 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual("astra-02.json", next(row["not_rechecked_in"] for row in open_rows if row["id"] == existing))
 
 
+class CheckpointRoutingTests(unittest.TestCase):
+    """findings.route_checkpoint_dispositions: a combined review's rows go to the report that can close them."""
+
+    def setUp(self):
+        self.state = {
+            "findings_ledger": [
+                {"id": "F-t", "source": "tester", "status": "open"},
+                {"id": "F-p", "source": "task_planner", "status": "open"},
+                {"id": "F-closed", "source": "tester", "status": "resolved"},
+            ]
+        }
+
+    @staticmethod
+    def row(fid, evidence="passes"):
+        return {"id": fid, "disposition": "resolved", "evidence": evidence}
+
+    def test_each_row_moves_to_its_owner_and_a_duplicate_keeps_the_owner_s_copy(self):
+        value = {
+            "validation": {"finding_dispositions": [self.row("F-p", "other"), self.row("F-closed")]},
+            "decision": {"finding_dispositions": [self.row("F-t"), self.row("F-p")]},
+        }
+        routed, record = findings.route_checkpoint_dispositions(self.state, value, {"stage": "review_checkpoint"})
+        self.assertEqual([self.row("F-closed"), self.row("F-t")], routed["validation"]["finding_dispositions"])
+        self.assertEqual([self.row("F-p")], routed["decision"]["finding_dispositions"])
+        self.assertEqual({"stage": "review_checkpoint"}, record)
+        self.assertEqual([self.row("F-p", "other"), self.row("F-closed")], value["validation"]["finding_dispositions"])
+
+    def test_a_repair_may_keep_a_row_the_original_wrote_in_either_report(self):
+        value = {"validation": {"finding_dispositions": []}, "decision": {"finding_dispositions": [self.row("F-t")]}}
+        record = {"preserved_finding_dispositions": {"task_planner": [self.row("F-t")]}}
+        routed, record = findings.route_checkpoint_dispositions(self.state, value, record)
+        self.assertEqual([self.row("F-t")], routed["validation"]["finding_dispositions"])
+        self.assertEqual([self.row("F-t")], record["preserved_finding_dispositions"]["tester"])
+
+    def test_rows_already_in_place_or_malformed_reports_are_left_alone(self):
+        value = {"validation": {"finding_dispositions": [self.row("F-t")]}, "decision": {"finding_dispositions": []}}
+        record = {"preserved_finding_dispositions": {}}
+        self.assertEqual((value, record), findings.route_checkpoint_dispositions(self.state, value, record))
+        broken = {"validation": {"finding_dispositions": "no"}, "decision": {}}
+        self.assertIs(broken, findings.route_checkpoint_dispositions(self.state, broken, record)[0])
+
+
 if __name__ == "__main__":
     unittest.main()

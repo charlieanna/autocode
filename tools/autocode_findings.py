@@ -491,6 +491,54 @@ def record_decision(state: RunState, decision, record):
     )
 
 
+# The two halves one combined review writes (autocode_workflow.apply_checkpoint) and the source each records.
+CHECKPOINT_HALVES = {"tester": "validation", "task_planner": "decision"}
+
+
+def route_checkpoint_dispositions(state: RunState, value: dict, record: dict) -> tuple[dict, dict]:
+    """Give each finding disposition of a combined review to the half whose ledger holds the finding.
+
+    One call (``review_checkpoint``) writes a validation, recorded as the Tester's, and a decision, recorded as
+    the Completion Reviewer's, so the same reviewer owns open findings in both ledgers. Each half closes only its
+    own source's rows (_apply_dispositions), so a resolution written in the other half was a no-op: in a live
+    fast-lane run (2026-11-29) the reviewer resolved both defects in each half, under the decision's ids, the
+    validation's copies of them stayed open, and completion paused for the person. The runner moves each row to
+    the half that owns its id, read from the ledger, never from the model; a row for an id no open finding has
+    stays where it was. A report repair may keep a row the original review wrote verbatim in either half.
+    """
+    halves = {half: value.get(half) for half in CHECKPOINT_HALVES.values()}
+    if not all(isinstance(report, dict) for report in halves.values()):
+        return value, record
+    rows = {half: report.get("finding_dispositions", []) for half, report in halves.items()}
+    if not all(isinstance(found, list) for found in rows.values()):
+        return value, record
+    owner = {row["id"]: CHECKPOINT_HALVES.get(row.get("source")) for row in open_entries(state)}
+    routed = {half: [] for half in rows}
+    placed: set = set()
+    # Rows already in their owner's half first, so a duplicate written in the other half never replaces one.
+    ordered = sorted(
+        ((half, raw) for half, found in rows.items() for raw in found),
+        key=lambda item: not (isinstance(item[1], dict) and owner.get(item[1].get("id")) == item[0]),
+    )
+    for half, raw in ordered:
+        target = owner.get(raw.get("id")) if isinstance(raw, dict) else None
+        if target is None:
+            routed[half].append(raw)
+            continue
+        if raw["id"] in placed:
+            continue
+        placed.add(raw["id"])
+        routed[target].append(raw)
+    if routed == rows:
+        return value, record
+    value = {**value, **{half: {**halves[half], "finding_dispositions": routed[half]} for half in routed}}
+    preserved = record.get("preserved_finding_dispositions")
+    if isinstance(preserved, dict):
+        union = [row for source in CHECKPOINT_HALVES for row in preserved.get(source) or []]
+        record = {**record, "preserved_finding_dispositions": {**preserved, **dict.fromkeys(CHECKPOINT_HALVES, union)}}
+    return value, record
+
+
 def batch_limit(state: RunState):
     value = state.get("settings", {}).get("limits", {}).get("max_findings_per_task")
     if value is None:
