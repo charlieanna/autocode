@@ -197,7 +197,7 @@ def fake_setup(scenario, root: Path, solution: Path) -> tuple[list[str], dict]:
             }
         )
     )
-    flags = [*FAKE_FLAGS, *scenario.fake_flags]
+    flags = named_lane([*FAKE_FLAGS, *scenario.fake_flags])
     flags[flags.index("--evidence-provenance") + 1] = "mixed" if scenario.fake_live_calls else "fake"
     # Isolate Codex identity from the host ~/.codex (a gocode model_provider or
     # base URL there pauses joint planning even when API keys are absent).
@@ -266,12 +266,27 @@ def with_flag_values(flags: list[str], given: list[str]) -> list[str]:
     return updated
 
 
+# Flags that choose how a run's plan is reviewed. AutoCode picks the lane for a new run that names none
+# (autocode_auto_lane), which would skip the Plan Reviewer the catalog's oracles expect on a small, clear task;
+# a harness run therefore names its lane, the slow one unless its scenario or profile names another.
+LANE_FLAGS = ("--auto-lane", "--no-auto-lane", "--fast-lane", "--no-fast-lane", "--review-routing")
+
+
+def named_lane(flags: list[str]) -> list[str]:
+    """``flags``, with ``--no-auto-lane`` added when they choose no lane."""
+    if any(flag == name or flag.startswith(name + "=") for flag in flags for name in LANE_FLAGS):
+        return flags
+    return [*flags, "--no-auto-lane"]
+
+
 def live_setup(profile_name: str, provider: str | None = None) -> tuple[list[str], dict]:
-    return [
-        *profiles.flags(profiles.with_provider(profiles.resolve(profile_name), provider)),
-        "--evidence-provenance",
-        "live",
-    ], {}
+    return named_lane(
+        [
+            *profiles.flags(profiles.with_provider(profiles.resolve(profile_name), provider)),
+            "--evidence-provenance",
+            "live",
+        ]
+    ), {}
 
 
 class Driver:

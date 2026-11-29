@@ -841,6 +841,7 @@ def _new_review_settings(settings, args):
             fast_requested=getattr(args, "fast_lane", None),
             review_requested=getattr(args, "review_routing", None),
             checkpoints=bool(getattr(args, "milestone_checkpoints", False)),
+            other_mode=bool(getattr(args, "plan_only", None) or getattr(args, "review_only", None)),
         )
     )
 

@@ -186,7 +186,9 @@ class PlanOnlyModeTests(unittest.TestCase):
         self.assertEqual("auto", run_modes.view()["default"])
         mode = modes["plan"]
         self.assertEqual("Plan only", mode["label"])
-        self.assertEqual([*modes["full"]["start_args"], "--plan-only"], mode["start_args"])
+        # The full planning flow; the Slow lane's own --no-auto-lane is no flag of Plan only, which keeps its lane.
+        full = [flag for flag in modes["full"]["start_args"] if flag != "--no-auto-lane"]
+        self.assertEqual([*full, "--plan-only"], mode["start_args"])
         self.assertEqual("planning", mode["spend_confirmation"])
 
 
