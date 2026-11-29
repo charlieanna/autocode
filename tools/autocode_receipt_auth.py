@@ -1,6 +1,7 @@
 """Authenticate a captured check against a runner-owned attempt or executed event."""
 
 import contextlib
+import glob
 import json
 import os
 import re
@@ -184,6 +185,19 @@ def _batch_location(plan, path, workspace, receipt):
     }
 
 
+def _command_matches(invocation_args: list[str], receipt_command: object, cwd: Path) -> bool:
+    """True when ``invocation_args`` equals ``receipt_command`` or expands to it via shell globs in ``cwd``."""
+    if invocation_args == receipt_command:
+        return True
+    if not isinstance(receipt_command, list) or not any(glob.has_magic(word) for word in invocation_args):
+        return False
+    expanded: list[str] = []
+    for word in invocation_args:
+        matches = sorted(glob.glob(word, root_dir=cwd)) if glob.has_magic(word) else []
+        expanded.extend(matches or [word])
+    return expanded == receipt_command
+
+
 def _run(words, cwd, names, path, workspace, receipt, *, allow_batch, output):
     """Whether one capture run, with output-only filters, wrote this receipt; None when it is not one run."""
     words = _without_redirects(words)
@@ -243,7 +257,7 @@ def _run(words, cwd, names, path, workspace, receipt, *, allow_batch, output):
     outputs += [word.split("=", 1)[1] for word in options if word.startswith("--output=")]
     if len(outputs) != 1:
         return None
-    if args[end + 1 :] != receipt.get("command"):
+    if not _command_matches(args[end + 1 :], receipt.get("command"), cwd):
         return False
     if "sphinx_reference_control" in receipt:
         proof = receipt["sphinx_reference_control"]

@@ -205,14 +205,32 @@ def cli(argv=None, *, formatter=filters.compact_output):
     return _publish(path, receipt, root, data, mode, compact, returncode)
 
 
+_MAX_DISPLAY_BYTES = 32_000
+
+
+def _bounded_display(receipt: dict, path: Path) -> str:
+    """Keep stdout under native bash truncation limits while leaving the full receipt at ``path``."""
+    display = json.dumps(receipt) + "\n"
+    if len(display.encode("utf-8")) <= _MAX_DISPLAY_BYTES:
+        return display
+    compact = receipt.get("summary")
+    if isinstance(compact, dict) and isinstance(compact.get("content"), str) and len(compact["content"]) > 4000:
+        content = compact["content"]
+        trimmed = f"{content[:2000]}\n... (full receipt written to {path}) ...\n{content[-2000:]}"
+        shown = {**receipt, "summary": {**compact, "content": trimmed, "display_truncated": True}}
+        return json.dumps(shown) + "\n"
+    return json.dumps({k: v for k, v in receipt.items() if k != "summary"}) + "\n"
+
+
 def _publish(path, receipt, root, data, mode, compact, returncode):
     atomic_json(path, receipt)
     # Native tools may retain only the beginning of a large combined response. Keep the same
-    # exact-byte attestation at both boundaries; stdout remains the complete receipt object.
+    # exact-byte attestation at both boundaries; stdout stays bounded so native bash truncation
+    # never discards those attestations while ``path`` keeps the complete receipt object.
     attestation = receipts.attestation_line(path.read_bytes())
     sys.stderr.write(attestation)
     sys.stderr.flush()
-    display = json.dumps(receipt) + "\n"
+    display = _bounded_display(receipt, path)
     print(display, end="", flush=True)
     # On stderr after stdout is flushed: it survives a stdout filter or redirect, and a merged
     # ``2>&1 | tail`` keeps it as the last line (autocode_receipts.attestation_line).
