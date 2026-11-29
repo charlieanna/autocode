@@ -50,10 +50,9 @@ class NodeAndJsChainTests(unittest.TestCase):
                 "package.json": json.dumps(
                     {
                         "name": "pkg",
-                        "scripts": {"test": "node --test test/*.test.cjs && node check-typings.cjs"},
+                        "scripts": {"test": "node --test test/*.test.cjs && eslint ."},
                     }
                 ),
-                "check-typings.cjs": "process.exit(0);\n",
                 "test/00-units.test.cjs": (
                     "const { describe } = require('node:test');\n"
                     "describe('Units', () => { require('./units/sub.cjs'); });\n"
@@ -69,6 +68,10 @@ class NodeAndJsChainTests(unittest.TestCase):
             }
         )
         self.addCleanup(project.close)
+        eslint_bin = project.root / "node_modules/.bin/eslint"
+        eslint_bin.parent.mkdir(parents=True)
+        eslint_bin.write_text("#!/bin/sh\nexit 0\n")
+        eslint_bin.chmod(0o755)
         fw = verify.detect_framework(project.root)
         self.assertEqual("node", fw.name)
         self.assertEqual("node.jsonl", reporters.extension("npm test --silent", project.root, project.root))
@@ -310,6 +313,31 @@ class SupersededDeletedTestFileTests(unittest.TestCase):
         with mock.patch.object(verify.diff_coverage, "collect", return_value=None):
             full_proof = regression.prove(full_state, project.root, run_dir / "p-full")
         self.assertEqual(verify.PASS, full_proof["verdict"], full_proof)
+        self.assertEqual([], full_proof["changed_code_inputs"]["custody_gaps"])
+        self.assertEqual("PASS", full_proof["changed_code_evidence"]["status"], full_proof["changed_code_evidence"])
+
+        import autocode_changed_code_proof as changed_code_proof
+
+        fw = verify.detect_framework(project.root)
+        _pkg, chosen_cmd, chosen_tests = changed_code_proof.selected_tests(
+            fw,
+            {
+                "framework": {"name": "node"},
+                "commands": {"regression": "node --test tests/vt.test.cjs", "suite": "node --test"},
+                "checks": {
+                    "regression_on_candidate": {"results": {"passed": ["tests/vt.test.cjs::test_ac1_strips_osc"]}},
+                    "suite_on_candidate": {"results": {"passed": ["tests/vt.test.cjs::test_ac1_strips_osc", "other"]}},
+                },
+            },
+            tree=project.root,
+        )
+        self.assertEqual("node --test tests/vt.test.cjs", chosen_cmd)
+        self.assertEqual(["tests/vt.test.cjs::test_ac1_strips_osc"], chosen_tests)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            opaque_root = Path(tmp).resolve()
+            (opaque_root / "package.json").write_text(json.dumps({"scripts": {"test": "node --test && node -e 0"}}))
+            self.assertIsNone(reporters.extension("npm test --silent", opaque_root, opaque_root))
 
         gate = protected_oracles.replay(full_state, project.root, run_dir / "gate", verify.scratch_run, timeout=30)
         self.assertEqual("PASS", gate["verdict"], gate)

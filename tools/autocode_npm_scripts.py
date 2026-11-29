@@ -208,3 +208,45 @@ def safe_root_script(command, tree) -> list[str] | None:
 def npm_exec_call(steps: list[str]) -> str:
     """Wrap composite ``&&`` script steps for deterministic exit-code-preserving ``npm exec --silent --call``."""
     return "npm exec --silent --call " + shlex.quote(" && ".join(steps))
+
+
+_STATIC_LINTERS = frozenset(
+    {"eslint", "oxlint", "oxfmt", "xo", "biome", "prettier", "standard", "stylelint", "tslint", "tsd"}
+)
+_TYPECHECKERS = frozenset({"tsc", "tsgo", "vue-tsc"})
+
+
+def _sub_script_name(items: list[str]) -> str | None:
+    first = Path(items[0]).name
+    rest = items[1:]
+    while rest and rest[0] in ("--silent", "-s"):
+        rest = rest[1:]
+    if not rest:
+        return None
+    if first in ("npm", "npm.cmd"):
+        return rest[1] if len(rest) == 2 and rest[0] in ("run", "run-script") else None
+    if first in ("pnpm", "pnpm.cmd", "yarn", "yarn.cmd"):
+        if rest[0] in ("run", "run-script"):
+            return rest[1] if len(rest) == 2 else None
+        return rest[0] if len(rest) == 1 and not rest[0].startswith("-") else None
+    return None
+
+
+def is_static_check_step(step: str, scripts: dict | None = None, *, depth: int = 0) -> bool:
+    """Whether ``step`` runs only a static linter or no-emit typecheck, never tests or build outputs."""
+    items = words(step)
+    if not items:
+        return False
+    if unwrap_js_runner(items, tuple(_STATIC_LINTERS), allow_bunx=True) is not None or (
+        Path(items[0]).name in _STATIC_LINTERS
+    ):
+        return True
+    tc_opts = unwrap_js_runner(items, tuple(_TYPECHECKERS), allow_bunx=True)
+    if tc_opts is not None and "--noEmit" in tc_opts:
+        return True
+    if depth < 2 and isinstance(scripts, dict) and (sub := _sub_script_name(items)):
+        target = scripts.get(sub)
+        if isinstance(target, str):
+            parts = split_and(target) or [target]
+            return all(is_static_check_step(part, scripts, depth=depth + 1) for part in parts)
+    return False

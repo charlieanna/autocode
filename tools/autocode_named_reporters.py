@@ -69,7 +69,16 @@ def _npm_chain(command, tree):
         for ext, runner in _CHAIN_RUNNERS:
             if _chain_step_words(runner, step, tree):
                 matches.append((ext, steps, idx, runner))
-    return matches[0] if len(matches) == 1 else None
+    if len(matches) != 1:
+        return None
+    _, _, idx, runner = matches[0]
+    if runner is node_tests and not all(
+        npm_scripts.is_static_check_step(other) for i, other in enumerate(steps) if i != idx
+    ):
+        # Arbitrary post-steps on node:test (e.g. `node --test && node -e 0`) may run unnamed checks,
+        # so they remain opaque; `BUILD && node --test` is already owned by `node_tests.npm_test`.
+        return None
+    return matches[0]
 
 
 def extension(command, tree=None, root=None) -> str | None:

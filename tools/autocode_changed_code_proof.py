@@ -219,7 +219,7 @@ def collect(
         f"{name} ({phase})"
         for phase, inputs in (("before checks", baseline), ("after checks", observed))
         for name, digest in expected.items()
-        if inputs.get(name) != digest
+        if inputs.get(name, "deleted") != digest
     ]
     if (
         source_snapshot.inventory(workspace, paths=source_paths) != expected
@@ -297,8 +297,10 @@ def selected_tests(framework, result, *, tree=None):
         tests = sorted(((checks.get(label) or {}).get("results") or {}).get("passed") or [])
         choices.append((package, command, tests))
         sub_tree = Path(tree) / package if (tree is not None and package) else tree
-        narrowed = proof_stability.narrow(name, command, tests, tree=sub_tree) if command and tests else None
-        if narrowed and python_tests.parse(narrowed, include_owned=True) is not None:
+        runner = mutation.runner_name(name, command)
+        python = runner in mutation.PYTHON_FRAMEWORKS
+        narrowed = proof_stability.narrow(runner, command, tests, tree=sub_tree) if command and tests else None
+        if narrowed and (not python or python_tests.parse(narrowed, include_owned=True) is not None):
             return package, command, tests
     return choices[-1]
 

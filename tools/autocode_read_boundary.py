@@ -196,7 +196,7 @@ def copy_of(cwd):
     return tree, others
 
 
-def for_command(cwd, *, outputs=(), platform=None):
+def for_command(cwd, *, outputs=(), platform=None, deny_writes=False):
     """The argv prefix that runs a proof command started in ``cwd`` inside the boundary, and its record.
 
     The prefix is empty, and the record says why, where there is no boundary to set up.
@@ -205,7 +205,7 @@ def for_command(cwd, *, outputs=(), platform=None):
     if found is None:
         return [], {"backend": None, "reason": "the command does not run in a proof copy"}
     tree, others = found
-    return wrap([], tree, hidden=others, outputs=outputs, platform=platform)
+    return wrap([], tree, hidden=others, outputs=outputs, platform=platform, deny_writes=deny_writes)
 
 
 def bubblewrap_arguments(rules):
@@ -215,19 +215,21 @@ def bubblewrap_arguments(rules):
     return [*arguments, "--"]
 
 
-def seatbelt_profile(rules):
+def seatbelt_profile(rules, *, deny_writes=False):
     """Reads denied under each hidden path and allowed again under each visible one, in rule order:
     Seatbelt applies the last rule that matches, so the deeper rule wins as it does with bubblewrap.
     Only file contents and listings are denied (``file-read-data``): a path through a hidden
     directory still resolves, so the copy's links into installed dependencies keep working."""
     lines = ["(version 1)", "(allow default)"]
+    if deny_writes:
+        lines.append("(deny file-write*)")
     for rule, path in rules:
         verb = "deny" if rule == HIDE else "allow"
         lines.append(f"({verb} file-read-data (subpath {json.dumps(str(path), ensure_ascii=False)}))")
     return "\n".join([*lines, ""])
 
 
-def wrap(argv, tree, *, hidden, outputs=(), platform=None):
+def wrap(argv, tree, *, hidden, outputs=(), platform=None, deny_writes=False):
     """``argv`` inside the read boundary and the record its receipt keeps.
 
     Without a boundary on this host, or with nothing to hide, ``argv`` is returned unchanged and the
@@ -247,4 +249,4 @@ def wrap(argv, tree, *, hidden, outputs=(), platform=None):
     }
     if record["backend"] == agent_sandbox.BUBBLEWRAP:
         return [*bubblewrap_arguments(rules), *argv], record
-    return [agent_sandbox.SANDBOX_EXEC, "-p", seatbelt_profile(rules), *argv], record
+    return [agent_sandbox.SANDBOX_EXEC, "-p", seatbelt_profile(rules, deny_writes=deny_writes), *argv], record

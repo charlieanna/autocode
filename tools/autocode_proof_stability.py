@@ -214,48 +214,6 @@ def record(rows, unrepeated=(), note=None) -> dict:
     }
 
 
-_LINTER_STEPS = frozenset(
-    {"eslint", "oxlint", "oxfmt", "xo", "biome", "prettier", "standard", "stylelint", "tslint", "tsd"}
-)
-_TYPECHECKERS = frozenset({"tsc", "tsgo", "vue-tsc"})
-
-
-def _sub_script_name(words: list[str]) -> str | None:
-    first = Path(words[0]).name
-    rest = words[1:]
-    while rest and rest[0] in ("--silent", "-s"):
-        rest = rest[1:]
-    if not rest:
-        return None
-    if first in ("npm", "npm.cmd"):
-        return rest[1] if len(rest) == 2 and rest[0] in ("run", "run-script") else None
-    if first in ("pnpm", "pnpm.cmd", "yarn", "yarn.cmd"):
-        if rest[0] in ("run", "run-script"):
-            return rest[1] if len(rest) == 2 else None
-        return rest[0] if len(rest) == 1 and not rest[0].startswith("-") else None
-    return None
-
-
-def _is_linter_step(step: str, scripts: dict | None = None, *, depth: int = 0) -> bool:
-    words = npm_scripts.words(step)
-    if not words:
-        return False
-    if (
-        npm_scripts.unwrap_js_runner(words, tuple(_LINTER_STEPS), allow_bunx=True) is not None
-        or Path(words[0]).name in _LINTER_STEPS
-    ):
-        return True
-    tc_opts = npm_scripts.unwrap_js_runner(words, tuple(_TYPECHECKERS), allow_bunx=True)
-    if tc_opts is not None and "--noEmit" in tc_opts:
-        return True
-    if depth < 2 and isinstance(scripts, dict) and (sub := _sub_script_name(words)):
-        target = scripts.get(sub)
-        if isinstance(target, str):
-            parts = npm_scripts.split_and(target) or [target]
-            return all(_is_linter_step(part, scripts, depth=depth + 1) for part in parts)
-    return False
-
-
 def _unwrap_npm_suite(framework_name: str, command: str, tree) -> str | None:
     """Resolve a root ``npm test`` into its underlying JS runner command when no build step precedes it."""
     if tree is None or npm_scripts.test_invocation(command) is None:
@@ -267,7 +225,9 @@ def _unwrap_npm_suite(framework_name: str, command: str, tree) -> str | None:
             return found[1]
         steps = npm_scripts.safe_root_script(command, tree) or []
         matches = [(idx, step) for idx, step in enumerate(steps) if node_tests.command_words(step, tree)]
-        if len(matches) == 1 and all(_is_linter_step(prior, scripts) for prior in steps[: matches[0][0]]):
+        if len(matches) == 1 and all(
+            npm_scripts.is_static_check_step(other) for i, other in enumerate(steps) if i != matches[0][0]
+        ):
             return matches[0][1]
         return None
     runners = {"vitest": vitest_tests, "jest": jest_tests, "mocha": mocha_tests}
@@ -293,7 +253,7 @@ def _unwrap_npm_suite(framework_name: str, command: str, tree) -> str | None:
             else runner.command_words(step, tree)
         )
     ]
-    if len(matches) == 1 and all(_is_linter_step(prior, scripts) for prior in steps[: matches[0][0]]):
+    if len(matches) == 1 and all(npm_scripts.is_static_check_step(prior, scripts) for prior in steps[: matches[0][0]]):
         return to_local(matches[0][1])
     return None
 
