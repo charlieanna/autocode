@@ -295,7 +295,9 @@ class Driver:
     ):
         self.project, self.root, self.flags, self.autocode = project, root, list(flags), autocode
         # A person who answers from a hidden specification ([person] spec, harness.person_model).
-        self.person_spec, self.person_live = person_spec, person_live
+        # A fake run answers from [person] answers when the scenario has them, so its oracle still sees them.
+        self.person_spec = person_spec if person_live or not person else ""
+        self.person_live = person_live
         self.person_cost_usd = 0.0
         # A catalog run exports each plan it approves and reads the file back first (harness.plan_round_trip).
         self.round_trip_plans = round_trip_plans
