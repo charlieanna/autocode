@@ -27,6 +27,7 @@ try:
     from . import autocode_changed_code_rework as changed_code_rework
     from . import autocode_completion as completion_gate
     from . import autocode_design_coverage as design_coverage
+    from . import autocode_findings as findings_ledger
     from . import autocode_goal_lifecycle as lifecycle
     from . import autocode_goals as goals
     from . import autocode_review_routing as review_routing
@@ -38,6 +39,7 @@ except ImportError:
     import autocode_changed_code_rework as changed_code_rework
     import autocode_completion as completion_gate
     import autocode_design_coverage as design_coverage
+    import autocode_findings as findings_ledger
     import autocode_goal_lifecycle as lifecycle
     import autocode_goals as goals
     import autocode_review_routing as review_routing
@@ -387,6 +389,9 @@ def apply_checkpoint(runner, state: RunState, value, record, workspace, run_dir)
     current = source_scope.snapshot(workspace, state, base_snapshot=support.snapshot)
     if record.get("source_revision") != current["revision"] or record.get("changed_files"):
         raise support.Paused("PAUSED_STALE_VALIDATION", "Checkpoint does not match a read-only current artifact")
+    # One reviewer owns findings in both ledgers; each disposition goes to the half that can close it.
+    value, record = findings_ledger.route_checkpoint_dispositions(state, value, record)
+    value, record = findings_ledger.correct_checkpoint_task_findings(state, value, record)
     validation, decision, consult = value["validation"], value["decision"], value["consult_sol"]
     if final_only(state):
         dispatch_guard(state, "review_checkpoint", workspace)

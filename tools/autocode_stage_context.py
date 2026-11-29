@@ -232,11 +232,21 @@ def context_packet(state: RunState, stage, state_path, *, response_schema=None):
         # Both reviewers' open findings, each with its identity and assigned fix task.
         base["open_findings"] = findings_ledger.handoff(state)
     if stage in ("tester", "review_completion", "review_checkpoint"):
-        source = "tester" if stage == "tester" else "task_planner"
+        # The combined review writes both the Tester's and the Completion Reviewer's report, so it owns both
+        # ledgers' findings (findings_ledger.route_checkpoint_dispositions).
+        sources = {"tester": ("tester",), "review_checkpoint": ("tester", "task_planner")}.get(stage, ("task_planner",))
         base["review_identity_policy"] = {
-            "own_open_finding_ids": [r["id"] for r in findings_ledger.open_entries(state, source)],
+            "own_open_finding_ids": [
+                r["id"] for r in findings_ledger.open_entries(state) if r.get("source") in sources
+            ],
             "instruction": prompts.get("fragments/stage-context/context-packet-05.md"),
         }
+        if stage == "review_checkpoint":
+            # Which report re-reports each id: a finding cited in the other report is refused (_record).
+            base["review_identity_policy"]["open_finding_ids_by_report"] = {
+                half: [r["id"] for r in findings_ledger.open_entries(state, source)]
+                for source, half in findings_ledger.CHECKPOINT_HALVES.items()
+            }
     if stage == "builder":
         base.update(
             affected_paths=state.get("affected_paths", []), actionable_findings=state.get("unresolved_findings", [])

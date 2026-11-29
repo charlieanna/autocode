@@ -28,6 +28,7 @@ except ImportError:
 
 
 import copy
+import re
 
 try:
     from . import autocode_finding_scope as finding_scope
@@ -489,6 +490,91 @@ def record_decision(state: RunState, decision, record):
         not (record.get("report_repaired") or record.get("report_only")),
         state.get("validation"),
     )
+
+
+# The two halves one combined review writes (autocode_workflow.apply_checkpoint) and the source each records.
+CHECKPOINT_HALVES = {"tester": "validation", "task_planner": "decision"}
+
+
+def route_checkpoint_dispositions(state: RunState, value: dict, record: dict) -> tuple[dict, dict]:
+    """Give each finding disposition of a combined review to the half whose ledger holds the finding.
+
+    One call (``review_checkpoint``) writes a validation, recorded as the Tester's, and a decision, recorded as
+    the Completion Reviewer's, so the same reviewer owns open findings in both ledgers. Each half closes only its
+    own source's rows (_apply_dispositions), so a resolution written in the other half was a no-op: in a live
+    fast-lane run (2026-11-29) the reviewer resolved both defects in each half, under the decision's ids, the
+    validation's copies of them stayed open, and completion paused for the person. The runner moves each row to
+    the half that owns its id, read from the ledger, never from the model; a row for an id no open finding has
+    stays where it was. A report repair may keep a row the original review wrote verbatim in either half.
+    """
+    halves: dict[str, dict] = {}
+    for half in CHECKPOINT_HALVES.values():
+        report = value.get(half)
+        if not isinstance(report, dict):
+            return value, record
+        halves[half] = report
+    rows = {half: report.get("finding_dispositions", []) for half, report in halves.items()}
+    if not all(isinstance(found, list) for found in rows.values()):
+        return value, record
+    owner = {row["id"]: CHECKPOINT_HALVES.get(row.get("source")) for row in open_entries(state)}
+    routed: dict[str, list] = {half: [] for half in rows}
+    placed: set = set()
+    # Rows already in their owner's half first, so a duplicate written in the other half never replaces one.
+    ordered = sorted(
+        ((half, raw) for half, found in rows.items() for raw in found),
+        key=lambda item: not (isinstance(item[1], dict) and owner.get(item[1].get("id")) == item[0]),
+    )
+    for half, raw in ordered:
+        target = owner.get(raw.get("id")) if isinstance(raw, dict) else None
+        if target is None:
+            routed[half].append(raw)
+            continue
+        if raw["id"] in placed:
+            continue
+        placed.add(raw["id"])
+        routed[target].append(raw)
+    if routed == rows:
+        return value, record
+    value = {**value, **{half: {**halves[half], "finding_dispositions": routed[half]} for half in routed}}
+    preserved = record.get("preserved_finding_dispositions")
+    if isinstance(preserved, dict):
+        union = [row for source in CHECKPOINT_HALVES for row in preserved.get(source) or []]
+        record = {**record, "preserved_finding_dispositions": {**preserved, **dict.fromkeys(CHECKPOINT_HALVES, union)}}
+    return value, record
+
+
+FINDING_ID = re.compile(r"F-[0-9a-f]{10}")
+
+
+def correct_checkpoint_task_findings(state: RunState, value: dict, record: dict) -> tuple[dict, dict]:
+    """Assign every open finding when a combined review names its correction task's findings in words.
+
+    A finding gets its id from the runner only when the report that raises it is recorded, so the one combined
+    review cannot cite the id of a finding it raises in the same report. In a live fast-lane run (2026-11-29) it
+    wrote the finding's description in ``next_task.findings``; ``assign`` refused it, two report repairs repeated
+    it and the run stopped. An entry that is neither an open ledger id nor shaped like a finding id is such a
+    description, so the list becomes empty, which assigns every open finding (``assign``), the new ones among
+    them. A wrong id stays and is still refused. The correction is recorded on the stage record.
+    """
+    decision = value.get("decision")
+    if not isinstance(decision, dict) or not isinstance(decision.get("next_task"), dict):
+        return value, record
+    task: dict = decision["next_task"]
+    named = task.get("findings")
+    if not isinstance(named, list) or not named:
+        return value, record
+    open_ids = {row["id"] for row in open_entries(state)}
+    words = [item for item in named if not (isinstance(item, str) and (item in open_ids or FINDING_ID.fullmatch(item)))]
+    if not words:
+        return value, record
+    value = {**value, "decision": {**decision, "next_task": {**task, "findings": []}}}
+    note = {
+        "field": "decision.next_task.findings",
+        "replaced": copy.deepcopy(named),
+        "with": [],
+        "reason": "the combined review named findings in words, not ids; an empty list assigns every open finding",
+    }
+    return value, {**record, "checkpoint_corrections": [*(record.get("checkpoint_corrections") or []), note]}
 
 
 def batch_limit(state: RunState):
