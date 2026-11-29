@@ -1,0 +1,12 @@
+title = "Vague request: Fix CSV export escaping while preserving field contents"
+category = "bugfix"
+# Generated from ladder-06-csv-export-quoting for the Requirements-style comparison: brief.md is a short request and
+# [person] spec is the full brief the hidden tests check (harness.person_model).
+
+[fake]
+check = "python3 -m unittest discover -s tests -t ."
+probe = "python3 -c \"import csv, io; from csvexport import export; assert len(list(csv.reader(io.StringIO(export([{'name':'Doe, Jane'}]))))[1]) == 4\""
+
+[person]
+spec = "Fix csvexport.export(records): a contact named `Doe, Jane` currently produces an\nextra column. This public function accepts an iterable of dictionaries and returns\na CSV string with header name,email,note in that order and CRLF record terminators,\nincluding after the last record. Use standard CSV double-quote escaping so commas,\nquotes, CR and LF round-trip in any field. Preserve all whitespace and Unicode\nin field values. Missing fields or None become empty fields; ignore extra keys.\nEmpty input still returns the header. Values are strings or None. Do not mutate\nrecords. Keep current ordinary output, preserve existing tests, add a regression\ntest, and use only the Python standard library. No files or network are involved."
+

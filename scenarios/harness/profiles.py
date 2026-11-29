@@ -336,6 +336,23 @@ PROFILES = {
         "effort": {role: "medium" for role in ROLES},
         "extra": ["--max-stage-seconds", "1200", "--investigator-model", "claude-opus-5-5"],
     },
+    # The same Claude Code tiers as a chat starts them (Slow lane: --spec-first, docs/task-run.md): Requirements
+    # talks with the person until it understands the request. Used to compare ways of gathering requirements
+    # on short briefs whose full specification only the scenario's person holds ([person] spec).
+    "claude-tiers-chat": {
+        "provider": "claude",
+        "models": {
+            "requirements": "claude-sonnet-5-5",
+            "planner": "claude-sonnet-5-5",
+            "reviewer": "claude-opus-5-5",
+            "builder": "claude-haiku-4-5-20251001",
+            "validator": "claude-sonnet-5-5",
+            "resolver": "claude-opus-5-5",
+            "completion": "claude-opus-5-5",
+        },
+        "effort": {role: "medium" for role in ROLES},
+        "extra": ["--max-stage-seconds", "1200", "--investigator-model", "claude-opus-5-5", "--spec-first"],
+    },
     # The same Claude Code tiers on the fast lane (--fast-lane, docs/adaptive-planning.md#fast-lane): no Plan
     # Reviewer on the first draft and one combined review. Paired with claude-tiers to measure what the fast lane
     # changes on the same tasks before AutoCode may take it by itself (#4251).
