@@ -176,9 +176,15 @@ def _deny_outside_links(policy, workspace):
                 rules[pattern] = "deny"
 
 
-def restrict(argv, child, workspace, *, role, request=None, report_recovery=False, write_stage=False):
+def restrict(
+    argv, child, workspace, *, role, request=None, report_recovery=False, write_stage=False, locked_boundary=None
+):
     if write_stage and report_recovery:
         raise ValueError("A writable Kilo stage cannot use a read-only tool boundary")
+    if locked_boundary is not None and (
+        write_stage or report_recovery or request is not None or "--session" not in argv
+    ):
+        raise ValueError("A locked report correction resumes the session of its own read-only contained stage")
     argv, original = effective_agent(argv, child, workspace)
     prompt = original.get("prompt")
     if prompt is not None and not isinstance(prompt, str):
@@ -191,7 +197,13 @@ def restrict(argv, child, workspace, *, role, request=None, report_recovery=Fals
     # A kernel request narrows any stage to its contained shell (#3770): a writer then edits through that shell,
     # whose writes the kernel confines to the workspace, as an OpenCode writer does.
     permitted = (
-        () if report_recovery else ("bash",) if request is not None else WRITE_TOOLS if write_stage else READ_TOOLS
+        ()
+        if report_recovery
+        else ("bash",)
+        if request is not None or locked_boundary is not None
+        else WRITE_TOOLS
+        if write_stage
+        else READ_TOOLS
     )
     policy = intersect(original.get("permission"), permitted)
     if "bash" in policy:
@@ -231,7 +243,18 @@ def restrict(argv, child, workspace, *, role, request=None, report_recovery=Fals
         del argv[index : index + 2]
     argv += ["--agent", name]
     # Session permissions can override an agent's restrictions. Never reuse a
-    # previous unrestricted session across this boundary.
+    # previous unrestricted session across this boundary. The one exception is a report correction of a
+    # contained stage: its own session, resumed with its own tools and a shell locked to run nothing.
+    if locked_boundary is not None:
+        child, _ = containment.configure_locked_report_correction(
+            argv,
+            child,
+            workspace,
+            locked_boundary=locked_boundary,
+            transport="kilocode",
+            resolved_shell_policy=policy,
+        )
+        return argv, child
     if "--session" in argv:
         index = argv.index("--session")
         del argv[index : index + 2]

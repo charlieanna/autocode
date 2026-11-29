@@ -266,6 +266,114 @@ class CorrectionRouteTests(unittest.TestCase):
         )
         self.assertIsNone(format_correction.session_for(self.state, self.pending(error="$: missing summary")))
 
+    def contained(self, provider, **original):
+        """A pending refusal whose OpenCode or Kilo stage ran in the kernel tool boundary with its own shell."""
+        route = {**self.route, "engine": "opencode", "provider": provider}
+        self.state["settings"]["roles"]["plan_reviewer"] = route
+        fields = {
+            "engine": "opencode",
+            "provider": provider,
+            "launch_route": route,
+            "command": ["opencode", "run"],
+            "tool_containment": {"tools": ["bash"], "shell": "/control/shell"},
+            **original,
+        }
+        return self.pending(error="Milestone D depends on an unknown milestone", **fields)
+
+    def test_a_contained_stage_gets_the_cached_correction_while_its_shell_can_be_locked(self):
+        lockable = "autocode_format_correction.tool_containment.can_lock_for_report_correction"
+        for provider in ("opencode", "kilocode"):
+            with self.subTest(provider=provider), mock.patch(lockable, return_value=True) as check:
+                pending = self.contained(provider)
+                self.assertEqual(
+                    "reviewer-session", format_correction.session_for(self.state, pending, "plan_reviewer")
+                )
+                self.assertTrue(format_correction.refusal_correction(self.state, pending["original"], "plan_reviewer"))
+                check.assert_called_with(pending["original"]["tool_containment"])
+        refused = {
+            "its shell cannot be locked": (False, {}),
+            "no recorded boundary": (True, {"tool_containment": None}),
+            "native role isolation": (True, {"native_role_isolation": {"backend": "kilocode"}}),
+            "uncontained tools": (True, {"uncontained_tools": True}),
+            "cut off": (True, {"truncated": True}),
+            "budget stopped": (True, {"first_reply_budget": True}),
+        }
+        for provider in ("opencode", "kilocode"):
+            for name, (can_lock, original) in refused.items():
+                with self.subTest(provider=provider, case=name), mock.patch(lockable, return_value=can_lock):
+                    pending = self.contained(provider, **original)
+                    self.assertIsNone(format_correction.session_for(self.state, pending, "plan_reviewer"))
+        with mock.patch(lockable, return_value=True):
+            pending = self.contained("kilocode")
+            self.state["settings"]["replay_recording"] = {"path": "t.json"}
+            self.assertIsNone(format_correction.session_for(self.state, pending, "plan_reviewer"))
+
+    def test_a_configured_kilo_connection_with_a_lockable_boundary_gets_the_cached_correction(self):
+        bundled = Path(format_correction.__file__).with_name("providers") / "configs" / "kilocode.toml"
+        lockable = "autocode_format_correction.tool_containment.can_lock_for_report_correction"
+        with tempfile.TemporaryDirectory() as home:
+            folder = Path(home) / "autocode" / "providers"
+            folder.mkdir(parents=True)
+            (folder / "kilo_glm_mimo.toml").write_text(
+                bundled.read_text().replace('name = "kilocode"', 'name = "kilo_glm_mimo"', 1)
+            )
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": home}), mock.patch(lockable, return_value=True):
+                pending = self.contained("kilo_glm_mimo")
+                self.assertEqual(
+                    "reviewer-session", format_correction.session_for(self.state, pending, "plan_reviewer")
+                )
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": home}), mock.patch(lockable, return_value=False):
+                pending = self.contained("kilo_glm_mimo")
+                self.assertIsNone(format_correction.session_for(self.state, pending, "plan_reviewer"))
+
+    def test_only_the_one_correction_locks_and_resumes_the_stage_boundary(self):
+        lockable = "autocode_format_correction.tool_containment.can_lock_for_report_correction"
+        with mock.patch(lockable, return_value=True):
+            pending = self.contained("kilocode")
+            self.state["pending_report_repair"] = pending
+            boundary = pending["original"]["tool_containment"]
+            args = {"report_only": True}
+            # Before the correction is spent, in a full repair and for an ordinary stage, nothing is locked.
+            self.assertIsNone(format_correction.locked_boundary(self.state, "reviewer-session", **args))
+            pending["correction_attempted"] = True
+            self.assertIs(boundary, format_correction.locked_boundary(self.state, "reviewer-session", **args))
+            for name, call in {
+                "ordinary stage": lambda: format_correction.locked_boundary(self.state, "reviewer-session"),
+                "no session": lambda: format_correction.locked_boundary(self.state, None, **args),
+                "another session": lambda: format_correction.locked_boundary(self.state, "other-session", **args),
+                "native isolation": lambda: format_correction.locked_boundary(
+                    self.state, "reviewer-session", native=object(), **args
+                ),
+            }.items():
+                with self.subTest(name):
+                    self.assertIsNone(call())
+            for spent in ({"attempts": 1}, {"correction_failed": True}):
+                with self.subTest(spent=spent):
+                    self.state["pending_report_repair"] = {**pending, **spent}
+                    self.assertIsNone(format_correction.locked_boundary(self.state, "reviewer-session", **args))
+
+    def test_controller_isolated_local_requirements_keep_every_tool_disabled(self):
+        lockable = "autocode_format_correction.tool_containment.can_lock_for_report_correction"
+        local = "autocode_format_correction.controller_isolation.local_requirements"
+        with mock.patch(lockable, return_value=True):
+            pending = self.contained("opencode")
+            pending["original"]["tool_containment"]["workspace"] = str(self.events.parent)
+            for isolated, expected in ((False, "reviewer-session"), (True, None)):
+                with self.subTest(isolated=isolated), mock.patch(local, return_value=isolated):
+                    self.assertEqual(expected, format_correction.session_for(self.state, pending, "plan_reviewer"))
+
+    def test_a_full_repair_on_kilo_still_starts_fresh(self):
+        lockable = "autocode_format_correction.tool_containment.can_lock_for_report_correction"
+        with mock.patch(lockable, return_value=True):
+            pending = self.contained("kilocode")
+            self.assertEqual(
+                (None, "kilo_restricted_stage"), format_correction.repair_session(self.state, pending, "plan_reviewer")
+            )
+
+    def test_the_correction_is_the_cheap_refusal_prompt_with_no_handoff(self):
+        refusal = "Milestone D depends on an unknown milestone"
+        self.assertIn(refusal, format_correction.prompt(refusal, refusal=True))
+
     def test_the_full_repair_is_told_the_rejected_report_is_a_command(self):
         instruction = report_source.repair_report_instruction(self.pending())
         self.assertEqual(cmd_only.REPAIR_INSTRUCTION, instruction)

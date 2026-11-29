@@ -451,6 +451,25 @@ shows the defect: if a role keeps stopping this way, run it on another model,
 and check a new tool/model pair with the
 [conformance probe](provider-conformance.md) first.
 
+### A refused report is corrected in its own session first (OpenCode and Kilo)
+
+When the runner refuses a finished report from a contained OpenCode or Kilo stage (a check failed, an id is
+unknown, evidence is missing, or the final message was not JSON), the stage's session is resumed once and asked for
+the corrected report alone. The correction spends no report-repair attempt, and if it is refused too the usual
+fresh full repair follows with its whole budget.
+
+The resumed request keeps the stage's own tool list (`bash`) and its own shell path, so the provider reads the
+stage's cached conversation and pays for the refusal and the new report only. Removing a tool or pointing at another
+shell changes the cached prefix and read 0 cached tokens on Kilo 7.8.27. The correction therefore never changes
+either; it locks the shell instead. Before launch the runner creates `report-only.lock` beside the stage's own
+runner-owned shell, a directory the contained shell cannot write. With the lock present the shell refuses every command
+with exit 126 before the sandbox starts, the pinned shell bytes are unchanged, and every other tool stays denied. The
+runner proves this with a model-free probe before the provider starts.
+
+Only a stage that ran in the kernel tool boundary with a shell that can still be locked qualifies. A stage that was
+uncontained, ran under native role isolation, was cut off or stopped by its budget, or whose recorded boundary
+no longer matches its shell bytes gets the unchanged fresh full repair, with tools disabled.
+
 ## GoCode
 
 Register GoCode as `~/.config/autocode/providers/gocode.toml` (the command wraps
