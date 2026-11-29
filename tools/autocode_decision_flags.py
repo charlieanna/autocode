@@ -108,6 +108,8 @@ START_FLAGS = (
     "--export-repair",
     "--fast-lane",
     "--no-fast-lane",
+    "--auto-lane",
+    "--no-auto-lane",
     "--figma-additional-file",
     "--figma-approved-scope",
     "--figma-approved-scope-sha256",
