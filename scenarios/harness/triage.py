@@ -266,31 +266,44 @@ class Triage:
         self.write()
 
     def apply(self, driver, picks: dict, stages: tuple[str, ...], routes: dict) -> list[dict]:
-        """Change each picked route that differs, checkers first so no step leaves a checker on its producer's
-        model, then match the driver's flags so later launches pass the routes the run now has. A change the CLI
-        refuses is recorded with its reason and leaves that stage's route and flags as they were."""
-        order = sorted(stages, key=lambda stage: 0 if stage in ("plan_reviewer", "tester", "completion") else 1)
+        """Change each picked route that differs, through the CLI, then match the driver's flags so later launches
+        pass the routes the run now has. The CLI checks each change against the routes as they stand, so a change
+        that is refused only because its producer or checker has not moved yet (a weaker Planner before a weaker
+        Plan Reviewer) is tried again after the others; one still refused when no change goes through is recorded
+        with its reason and leaves that stage's route and flags as they were."""
         where = ["--workspace", str(driver.project), "--run-dir", str(driver.run_dir)]
-        applied = []
+        applied: list[dict] = []
         given: list[str] = []
-        for stage in order:
-            pick = picks[stage]
-            model_id = MODELS[pick["model"]]
-            model_flag, level_flag = FLAGS[stage]
-            if routes.get(stage) == {"model": pick["model"], "level": pick["level"]}:
-                continue
-            if stage == "investigator":
-                applied.append({"stage": stage, "via": "flag", **pick})
-            else:
-                done = driver.call(
-                    "triage", *where, "--stage-model", stage, model_id, pick["level"], "--json", bare=True
-                )
-                row = {"stage": stage, "via": "--stage-model", "exit": done.returncode, **pick}
+        pending = [
+            stage
+            for stage in stages
+            if routes.get(stage) != {"model": picks[stage]["model"], "level": picks[stage]["level"]}
+        ]
+        refused: dict[str, dict] = {}
+        while pending:
+            progress = False
+            for stage in list(pending):
+                pick = picks[stage]
+                model_id = MODELS[pick["model"]]
+                model_flag, level_flag = FLAGS[stage]
+                if stage == "investigator":
+                    row = {"stage": stage, "via": "flag", **pick}
+                else:
+                    done = driver.call(
+                        "triage", *where, "--stage-model", stage, model_id, pick["level"], "--json", bare=True
+                    )
+                    row = {"stage": stage, "via": "--stage-model", "exit": done.returncode, **pick}
+                    if done.returncode != 0:
+                        refused[stage] = {**row, "refused": (done.stderr or done.stdout).strip()[-500:]}
+                        continue
                 applied.append(row)
-                if done.returncode != 0:
-                    row["refused"] = (done.stderr or done.stdout).strip()[-500:]
-                    continue
-            given += [model_flag, model_id, level_flag, pick["level"]]
+                refused.pop(stage, None)
+                pending.remove(stage)
+                given += [model_flag, model_id, level_flag, pick["level"]]
+                progress = True
+            if not progress:
+                break
+        applied += [refused[stage] for stage in pending]
         driver.flags = _set(driver.flags, given)
         return applied
 

@@ -54,40 +54,50 @@ class RuleTests(unittest.TestCase):
 
 
 class ApplyTests(unittest.TestCase):
-    def test_changed_routes_go_through_the_cli_checkers_first_and_the_flags_follow(self):
-        calls = []
+    def test_a_change_refused_until_its_checker_moves_is_tried_again_and_the_flags_follow(self):
         flags, _ = driver.live_setup("claude-tiers")
+        models = {stage: triage.MODELS[route["model"]] for stage, route in ROUTES.items() if route["model"]}
+        calls = []
 
         def call(*args, **kw):
-            calls.append(args[args.index("--stage-model") : args.index("--json")])
-            return SimpleNamespace(returncode=2 if "completion" in args else 0, stderr="refused", stdout="")
+            stage, model = args[args.index("--stage-model") + 1 : args.index("--stage-model") + 3]
+            calls.append((stage, model))
+            trial = {**models, stage: model}
+            # As AutoCode refuses it: a checker on its producer's model; and one refusal no order can fix.
+            shared = any(trial[made] == trial[checker] for made, checks in triage.CHECKS.items() for checker in checks)
+            if shared or stage == "completion":
+                return SimpleNamespace(returncode=2, stderr="refused", stdout="")
+            models[stage] = model
+            return SimpleNamespace(returncode=0, stderr="", stdout="")
 
         fake = SimpleNamespace(flags=flags, call=call, project="p", run_dir="r")
+        chosen = picks(
+            builder=("sonnet", "high"),
+            tester=("opus", "medium"),
+            completion=("opus", "high"),
+            investigator=("sonnet", "medium"),
+        )
         with tempfile.TemporaryDirectory() as root:
-            chosen = picks(
-                builder=("sonnet", "high"),
-                tester=("opus", "medium"),
-                completion=("opus", "high"),
-                investigator=("sonnet", "medium"),
-            )
             applied = triage.Triage({"at": "requirements"}, Path(root)).apply(
                 fake, chosen, triage.STAGES["requirements"], ROUTES
             )
+        opus, sonnet = triage.MODELS["opus"], triage.MODELS["sonnet"]
         self.assertEqual(
-            [
-                ("--stage-model", "tester", "claude-opus-5-5", "medium"),
-                ("--stage-model", "completion", "claude-opus-5-5", "high"),
-                ("--stage-model", "builder", "claude-sonnet-5-5", "high"),
-            ],
+            # Each pass retries what is left; a pass that changes nothing ends it.
+            [("builder", sonnet), ("tester", opus), ("completion", opus)]
+            + [("builder", sonnet), ("completion", opus)]
+            + [("completion", opus)],
             calls,
         )
-        self.assertEqual(["tester", "completion", "builder", "investigator"], [row["stage"] for row in applied])
-        self.assertEqual("refused", applied[1]["refused"], "a refused change is recorded and its flags kept")
+        self.assertEqual(
+            [("tester", None), ("investigator", None), ("builder", None), ("completion", "refused")],
+            [(row["stage"], row.get("refused")) for row in applied],
+        )
         after = triage.current(fake.flags)
         self.assertEqual({"model": "sonnet", "level": "high"}, after["builder"])
         self.assertEqual({"model": "sonnet", "level": "medium"}, after["investigator"])
+        self.assertEqual(ROUTES["completion"], after["completion"], "a refused change keeps its flags")
         self.assertEqual(ROUTES["planner"], after["planner"])
-        self.assertEqual(ROUTES["completion"], after["completion"])
 
     def test_only_a_triage_profile_carries_the_setting(self):
         self.assertEqual({}, driver.live_setup("claude-tiers")[1])
