@@ -391,6 +391,7 @@ def apply_checkpoint(runner, state: RunState, value, record, workspace, run_dir)
         raise support.Paused("PAUSED_STALE_VALIDATION", "Checkpoint does not match a read-only current artifact")
     # One reviewer owns findings in both ledgers; each disposition goes to the half that can close it.
     value, record = findings_ledger.route_checkpoint_dispositions(state, value, record)
+    value, record = findings_ledger.correct_checkpoint_task_findings(state, value, record)
     validation, decision, consult = value["validation"], value["decision"], value["consult_sol"]
     if final_only(state):
         dispatch_guard(state, "review_checkpoint", workspace)

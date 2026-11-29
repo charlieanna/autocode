@@ -275,6 +275,47 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertEqual("TASK_COMPLETE", self.state["status"])
 
+    def test_a_combined_review_naming_its_new_finding_in_words_assigns_every_open_finding(self):
+        # Live fast-lane run, 2026-11-29: a finding gets its id only when its report is recorded, so the combined
+        # review wrote the new finding's description in next_task.findings; it was refused three times and the
+        # run stopped. The runner assigns every open finding instead and records the correction.
+        self.enable()
+        report = self.report()
+        report["validation"].update(verdict="FAIL")
+        report["validation"]["criterion_results"][0]["status"] = "FAIL"
+        report["validation"]["end_to_end_result"]["status"] = "FAIL"
+        report["validation"]["findings"] = [
+            {
+                "severity": "high",
+                "blocking": True,
+                "finding": "The new test passes on the original code",
+                "evidence": "event:check",
+                "reproduction_steps": ["Run test"],
+                "expected": "Fails on base",
+                "actual": "Passes on base",
+                "why_it_matters": "No regression proof",
+                "suggested_correction": "Assert the reported case",
+            }
+        ]
+        report["decision"].update(status="REWORK", next_objective="Make the test fail on the original code")
+        report["decision"]["acceptance_criteria"] = [
+            {**c, "status": "unverified", "evidence": ""} for c in self.state["acceptance_criteria"]
+        ]
+        report["decision"]["affected_paths"] = ["greet.py", "test_greeting.py"]
+        report["decision"]["next_task"] = {
+            **report["decision"]["next_task"],
+            "kind": "implement",
+            "milestone_id": "M1",
+            "acceptance_criteria": [c["id"] for c in self.state["acceptance_criteria"]],
+            "requirements": ["The test fails on the original code"],
+            "validation_plan": ["true"],
+            "findings": ["The new test passes on the original code, so it proves nothing"],
+        }
+        self.apply(report)
+        opened = [row["id"] for row in self.state["findings_ledger"] if row["status"] == "open"]
+        self.assertEqual(1, len(opened))
+        self.assertEqual(opened, self.state["current_task"]["findings"])
+
     def test_the_combined_review_is_told_it_owns_both_reports_findings(self):
         self.enable()
         self.open_findings()

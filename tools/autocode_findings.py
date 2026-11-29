@@ -28,6 +28,7 @@ except ImportError:
 
 
 import copy
+import re
 
 try:
     from . import autocode_finding_scope as finding_scope
@@ -540,6 +541,40 @@ def route_checkpoint_dispositions(state: RunState, value: dict, record: dict) ->
         union = [row for source in CHECKPOINT_HALVES for row in preserved.get(source) or []]
         record = {**record, "preserved_finding_dispositions": {**preserved, **dict.fromkeys(CHECKPOINT_HALVES, union)}}
     return value, record
+
+
+FINDING_ID = re.compile(r"F-[0-9a-f]{10}")
+
+
+def correct_checkpoint_task_findings(state: RunState, value: dict, record: dict) -> tuple[dict, dict]:
+    """Assign every open finding when a combined review names its correction task's findings in words.
+
+    A finding gets its id from the runner only when the report that raises it is recorded, so the one combined
+    review cannot cite the id of a finding it raises in the same report. In a live fast-lane run (2026-11-29) it
+    wrote the finding's description in ``next_task.findings``; ``assign`` refused it, two report repairs repeated
+    it and the run stopped. An entry that is neither an open ledger id nor shaped like a finding id is such a
+    description, so the list becomes empty, which assigns every open finding (``assign``), the new ones among
+    them. A wrong id stays and is still refused. The correction is recorded on the stage record.
+    """
+    decision = value.get("decision")
+    if not isinstance(decision, dict) or not isinstance(decision.get("next_task"), dict):
+        return value, record
+    task: dict = decision["next_task"]
+    named = task.get("findings")
+    if not isinstance(named, list) or not named:
+        return value, record
+    open_ids = {row["id"] for row in open_entries(state)}
+    words = [item for item in named if not (isinstance(item, str) and (item in open_ids or FINDING_ID.fullmatch(item)))]
+    if not words:
+        return value, record
+    value = {**value, "decision": {**decision, "next_task": {**task, "findings": []}}}
+    note = {
+        "field": "decision.next_task.findings",
+        "replaced": copy.deepcopy(named),
+        "with": [],
+        "reason": "the combined review named findings in words, not ids; an empty list assigns every open finding",
+    }
+    return value, {**record, "checkpoint_corrections": [*(record.get("checkpoint_corrections") or []), note]}
 
 
 def batch_limit(state: RunState):

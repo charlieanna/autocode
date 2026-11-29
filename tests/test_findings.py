@@ -732,5 +732,28 @@ class CheckpointRoutingTests(unittest.TestCase):
         self.assertIs(broken, findings.route_checkpoint_dispositions(self.state, broken, record)[0])
 
 
+class CheckpointTaskFindingsTests(unittest.TestCase):
+    """findings.correct_checkpoint_task_findings: words in next_task.findings assign every open finding."""
+
+    state = {"findings_ledger": [{"id": "F-0123456789", "source": "tester", "status": "open"}]}
+
+    @staticmethod
+    def value(named):
+        return {"decision": {"status": "REWORK", "next_task": {"kind": "implement", "findings": named}}}
+
+    def test_words_become_every_open_finding_and_the_correction_is_recorded(self):
+        value, record = findings.correct_checkpoint_task_findings(
+            self.state, self.value(["F-0123456789", "the test passes on base"]), {"stage": "review_checkpoint"}
+        )
+        self.assertEqual([], value["decision"]["next_task"]["findings"])
+        (note,) = record["checkpoint_corrections"]
+        self.assertEqual(["F-0123456789", "the test passes on base"], note["replaced"])
+
+    def test_ids_and_an_empty_list_are_kept_and_a_wrong_id_is_left_to_be_refused(self):
+        for named in ([], ["F-0123456789"], ["F-ffffffffff"]):
+            value = self.value(named)
+            self.assertEqual((value, {}), findings.correct_checkpoint_task_findings(self.state, value, {}))
+
+
 if __name__ == "__main__":
     unittest.main()
