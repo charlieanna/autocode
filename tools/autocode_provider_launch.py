@@ -87,6 +87,7 @@ def prepare(
     report_only=False,
     readonly_boundary=False,
     source_catalog_receipt=None,
+    locked_containment=None,
 ):
     """Return (command, environment, overrides, worker) for one stage launch.
 
@@ -180,6 +181,22 @@ def prepare(
                 "PAUSED_VISUAL_EVIDENCE", "Native image preparation needs the original fresh readonly Sol owner"
             )
         native_image_preparation.require_caller(calls.PlanningCalls)
+    if locked_containment is not None and (
+        engine != "opencode"
+        or not report_only
+        or allow_write
+        or not session
+        or not enforce_tool_boundary
+        or readonly_boundary
+        or uncontained
+        or native_role_isolation is not None
+        or native_image_preparation is not None
+        or (getattr(adapter, "CONFIGURED", False) and type(adapter) is not KiloProvider)
+    ):
+        raise util.Paused(
+            "PAUSED_TOOL_CONTAINMENT",
+            "A locked report correction resumes only a contained read-only OpenCode or Kilo stage",
+        )
     if uncontained:
         enforce_tool_boundary, tool_commands = False, ()
     if native_role_isolation is not None and planning and allow_write:
@@ -210,7 +227,7 @@ def prepare(
             session = None
             fresh_reason = "This provider starts every stage in a fresh session; only a same-stage correction resumes"
         containment = None
-        if shell.kernel_shell:
+        if shell.kernel_shell and locked_containment is None:
             session = None
             runtime = Path(__file__).resolve().parent
             roots = {runtime, Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve()}
@@ -266,6 +283,11 @@ def prepare(
             launch_kwargs["report_recovery"] = True
         if native_image_preparation is not None:
             launch_kwargs["image_preparation"] = native_image_preparation
+        if locked_containment is not None:
+            # The stage's own session, tools and shell path, so the provider's cached conversation is read; its shell
+            # is locked and runs nothing (autocode_tool_containment.configure_locked_report_correction).
+            launch_kwargs.pop("report_recovery", None)
+            launch_kwargs["locked_containment"] = locked_containment
         if type(adapter) is KiloProvider:
             recorded = ((settings or {}).get(route_fit.DECLARED) or {}).get(model)
             declared = list(recorded) if isinstance(recorded, list) else route_fit.declared_for(settings, model)
@@ -300,7 +322,7 @@ def prepare(
             # A pre-launch check that only ran out of time must reach the caller as a pause it can act on,
             # never as a controller exit (#2959): a contained stage names the boundary it could not read,
             # any other stage names the check and resumes to run it again.
-            if not containment:
+            if not (containment or locked_containment is not None):
                 raise util.Paused("PAUSED_TRANSPORT_UNVERIFIED", str(error)) from error
             raise tool_admission.failure(
                 error, kilo_readonly=kilo_readonly or shell.kilo_writer, isolation=native_role_isolation
@@ -310,7 +332,7 @@ def prepare(
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             if util.source_unavailable(error):
                 raise  # A source read belongs to its own domain; it is not broken containment.
-            if not containment:
+            if not (containment or locked_containment is not None):
                 if type(adapter) is KiloProvider and (planning or not allow_write):
                     raise util.Paused(
                         "PAUSED_TOOL_CONTAINMENT", "Kilo readonly tool policy was not established: " + str(error)
@@ -401,11 +423,12 @@ def prepare(
         "provider_session": session,
     }
     if type(adapter) is KiloProvider and (planning or not allow_write) and not kilo_owner:
-        worker["provider_session"] = None
-        session = None
-        fresh_reason = "Kilo restricted stages require a fresh session without prior tool grants"
+        if locked_containment is None:
+            worker["provider_session"] = None
+            session = None
+            fresh_reason = "Kilo restricted stages require a fresh session without prior tool grants"
         worker["kilo_readonly_tools"] = True
-        worker["planning_report_recovery"] = planning_report_recovery
+        worker["planning_report_recovery"] = planning_report_recovery and locked_containment is None
     if prior_session and session is None:
         worker["fresh_session_reason"] = (
             fresh_reason or "Native tool containment requires a newly bound provider session"
@@ -544,6 +567,14 @@ def stage_record(worker):
             "tool_containment": worker.get("tool_containment"),
             "output_token_cap": worker.get("output_token_cap"),
         }
+    locked = (worker.get("tool_containment") or {}).get("report_correction_locked")
+    if locked:
+        return {
+            **record,
+            "isolation": "Locked kernel-contained shell; report-only correction in the stage's own session",
+            "tool_containment": worker.get("tool_containment"),
+            "output_token_cap": worker.get("output_token_cap"),
+        }
     if worker.get("configured"):
         if worker.get("kilo_readonly_tools"):
             return {
@@ -610,7 +641,7 @@ def containment_prompt(
     if worker.get("kilo_readonly_tools") and worker.get("planning_report_recovery"):
         return tool_handoff.before_handoff(prompt, prompts.get("fragments/provider-launch/tool-free-report-repair.md"))
     policy = worker.get("tool_containment")
-    if not policy:
+    if not policy or policy.get("report_correction_locked"):
         return prompt
     # The kernel boundary lets the stage write only its scratch, so every capture example names it:
     # the provider contract's and COMMON's alike, never a location the stage could not write. The
@@ -693,6 +724,8 @@ def verify_containment(
         try:
             if type(native_role_isolation) is native_isolation.KiloRoleIsolation:
                 native_role_isolation.verify_boundary(policy)
+            elif policy.get("report_correction_locked"):
+                autocode_tool_containment.verify_locked_report_correction(policy)
             else:
                 autocode_tool_containment.verify(policy)
             if isolated:

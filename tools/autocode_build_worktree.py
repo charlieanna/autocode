@@ -84,14 +84,19 @@ IN_PLACE_ONLY = ("launch_sources", "package_outside_at_launch")
 NAMED = 5
 
 
-def request(state: RunState, workspace, branch: str | None = None) -> bool:
+def request(state: RunState, workspace, branch: str | None = None, *, review_only: bool = False) -> bool:
     """Mark a new run to plan and build in its own worktree; False when it builds here.
 
     A folder AutoCode just made a project of, or a task worktree, is already the run's own, and a
     checkout with no commit yet has nothing to start a worktree from: these build where they are.
+    A ``review_only`` run (``--review-only``) judges the folder as it is, often an uncommitted change
+    that a worktree, started from the committed HEAD, would not hold, and writes nothing there but its
+    findings: it works where it is too, unless it names a ``branch`` to review.
     ``branch`` is an existing local branch to work on instead of a new one: ValueError says why it
     cannot be (another worktree or chat has it, or there is no such branch, or no worktree here)."""
     workspace = Path(workspace)
+    if review_only and not branch:
+        return False
     try:
         own = bool(workspaces.metadata(workspace) or state.get("workspace_bootstrap"))
         if not own and Path(workspaces.git(workspace, "rev-parse", "--show-toplevel")).resolve() != workspace.resolve():

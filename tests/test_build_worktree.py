@@ -46,6 +46,16 @@ class RequestTests(unittest.TestCase):
                 self.assertFalse(build_worktree.request(state, workspace))
                 self.assertNotIn("build_worktree", state)
 
+    def test_a_review_only_run_reviews_the_folder_unless_it_names_a_branch(self):
+        # A worktree starts from the committed HEAD, without the uncommitted change a review is asked about.
+        root = checkout(self)
+        state = {}
+        self.assertFalse(build_worktree.request(state, root, review_only=True))
+        self.assertNotIn("build_worktree", state)
+        subprocess.run(["git", "-C", str(root), "branch", "feature"], check=True)
+        self.assertTrue(build_worktree.request(state, root, "feature", review_only=True))
+        self.assertEqual({"state": "planning", "branch": "feature"}, state["build_worktree"])
+
 
 class DueTests(unittest.TestCase):
     def test_a_run_moves_before_its_planner_unless_another_run_is_linked_to_this_one(self):

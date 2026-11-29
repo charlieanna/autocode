@@ -207,6 +207,22 @@ def replay_context(state: RunState, *, stage, iteration, report_only, original_s
     return context
 
 
+def launch_extras(
+    state: RunState, session, report_only, native, native_isolation, native_environment, image_preparation
+) -> dict[str, Any]:
+    """The optional launch inputs of one stage: native image staging, native role isolation, and the contained
+    boundary a one-shot report correction locks and resumes (autocode_format_correction.locked_boundary)."""
+    extras: dict[str, Any] = {}
+    if image_preparation is not None:
+        extras["native_image_preparation"] = image_preparation
+    if native is not None:
+        extras.update(native_role_isolation=native_isolation, native_environment=native_environment)
+    locked = format_correction.locked_boundary(state, session, report_only=report_only, native=native)
+    if locked is not None:
+        extras["locked_containment"] = locked
+    return extras
+
+
 def decorate_prompt(
     state: RunState, stage, workspace, adapter, prompt, schema, events, worker_context, *, run_dir=None
 ):

@@ -106,7 +106,18 @@ class KiloProvider(command.CommandProvider):
         report_recovery=False,
         access_probe=False,
         declared_levels=None,
+        locked_containment=None,
     ):
+        if locked_containment is not None and (
+            allow_write
+            or not session
+            or containment is not None
+            or isolation is not None
+            or image_preparation is not None
+            or report_recovery
+            or access_probe
+        ):
+            raise ValueError("Kilo locked report correction resumes a read-only session of its own contained stage")
         if access_probe and (
             allow_write
             or session
@@ -186,6 +197,7 @@ class KiloProvider(command.CommandProvider):
                 request=containment,
                 report_recovery=report_recovery,
                 write_stage=allow_write and not planning,
+                locked_boundary=locked_containment,
             )
             return argv, child, saved
         try:

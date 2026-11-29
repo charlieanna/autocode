@@ -2,12 +2,14 @@
 
 It speaks the Model Context Protocol over standard input and output
 (newline-delimited JSON-RPC 2.0) with the standard library only, so it adds no
-dependency. Four of its tools are autocode_agent_step's operations on one workspace,
-fixed when the server starts, and the fifth lists the runs of every project:
+dependency. Five of its tools are autocode_agent_step's operations on a workspace: the one
+fixed when the server starts, or, by ``workspace``, another project the person has run
+AutoCode in (one `autocode runs --all --json` lists); the sixth lists the runs of every project:
 
     autocode_start     start a run; it works until it needs a person or completes
     autocode_status    where a run stands: the status view's next-step fields
-    autocode_respond   pass on the person's plan approval or answer, or continue
+    autocode_respond   pass on the person's decision (plan, answers, pause, pull request), or continue
+    autocode_changes   what the run has changed so far, as a diff (reads only)
     autocode_evidence  the completed run's canonical evidence report
     autocode_runs      every project's runs, as `autocode runs --all --json` lists them
 
@@ -52,12 +54,13 @@ INSTRUCTIONS = (
     "explanation and next_command. While needs.kind is approve_plan, show the person the plan. Approve a plan "
     "or answer a question only with the person's own decision, passing the token from the view they saw. Any "
     "other stop is the person's: give them next_command. Pause, stop or resume a run only when the person asks. "
-    "worktree says where the run changes files (its own branch, by default). The run works in the background: "
+    "worktree says where the run changes files (its own branch, by default); autocode_changes shows the diff. "
+    "When a finished run offers pull_request, open it with action open_pr only when the person asks. "
+    "The run works in the background: "
     "while working is "
     "true, nothing is needed yet; call autocode_status with wait_seconds below your tool time limit (for example "
     "50) until working is false, then act on that stop. autocode_runs lists the runs of every project on this "
-    "machine and reads only: a run of another workspace is the person's to act on there, with the next_command "
-    "its row names."
+    "machine and reads only; to act on a run of another project, pass that project's folder as workspace."
 )
 _WAIT = {
     "type": "number",
@@ -69,6 +72,11 @@ _WAIT = {
 _RUN_DIR = {
     "type": "string",
     "description": "The run to act on. Default: the run this server started, or the workspace's only run.",
+}
+_WORKSPACE = {
+    "type": "string",
+    "description": "The project to act in, by its folder. Default: the server's own workspace. Another project "
+    "must be one the person has run AutoCode in (a folder autocode_runs lists runs of).",
 }
 TOOLS: tuple[dict[str, Any], ...] = (
     {
@@ -92,6 +100,7 @@ TOOLS: tuple[dict[str, Any], ...] = (
                     "(Fast lane), plan (Plan only: ends at the accepted plan) or review (Review only: changes "
                     "nothing). Leave it out unless the person chose one.",
                 },
+                "workspace": _WORKSPACE,
                 "wait_seconds": _WAIT,
             },
             "required": ["brief"],
@@ -106,6 +115,7 @@ TOOLS: tuple[dict[str, Any], ...] = (
             "type": "object",
             "properties": {
                 "run_dir": _RUN_DIR,
+                "workspace": _WORKSPACE,
                 "full": {"type": "boolean", "description": "Add the whole status view (large)."},
                 "wait_seconds": _WAIT,
             },
@@ -118,11 +128,14 @@ TOOLS: tuple[dict[str, Any], ...] = (
         "approve_plan: only after "
         "the person approved the plan they were shown; token is needs.token. revise_plan: the changes the "
         "person asked for to that plan, as text; a revised plan comes back for approval. answer: the person's "
-        "answer to one question; token is needs.resolver_token. continue: only when needs.kind is continue. "
+        "answer to one question (question_id and text), or to several of the same request (answers); token is "
+        "needs.resolver_token. continue: only when needs.kind is continue. "
         "follow_up: the person's next request to a finished run, as text; it is planned on the same branch. "
         "pause: while the run works, when the person asks to pause it after the current step; stop_now: the "
         "same pause, also ending the running step. resume: only when the person asks to resume a run they "
-        "paused (needs.kind resume). Every other stop is refused with the command the person runs.",
+        "paused (needs.kind resume). open_pr: only when the person asks for a pull request of a finished run "
+        "that offers pull_request; it pushes the run's branch and opens or updates its draft pull request, and "
+        "merges nothing. Every other stop is refused with the command the person runs.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -134,7 +147,14 @@ TOOLS: tuple[dict[str, Any], ...] = (
                     "description": "answer: the person's answer. revise_plan: the changes they asked for. "
                     "follow_up: their next request.",
                 },
+                "answers": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"},
+                    "description": "answer: each question id of needs.questions the person answered, with their "
+                    "answer, all under the one token.",
+                },
                 "run_dir": _RUN_DIR,
+                "workspace": _WORKSPACE,
                 "wait_seconds": _WAIT,
             },
             "required": ["action"],
@@ -146,7 +166,26 @@ TOOLS: tuple[dict[str, Any], ...] = (
         "description": "The completed run's evidence report (Markdown): what was agreed, checked and found. "
         "Refused while the run is unfinished, and for a build once the workspace has changed since; a review "
         "returns the report it recorded.",
-        "inputSchema": {"type": "object", "properties": {"run_dir": _RUN_DIR}, "additionalProperties": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {"run_dir": _RUN_DIR, "workspace": _WORKSPACE},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "autocode_changes",
+        "description": "What the run has changed so far, as a unified diff (patch) with the files it names "
+        "(changed_files): its whole change from the code it saved, or with working what the running Builder has "
+        "changed. Reads only; allowed while the run works.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "run_dir": _RUN_DIR,
+                "workspace": _WORKSPACE,
+                "working": {"type": "boolean", "description": "What the running Builder has changed so far."},
+            },
+            "additionalProperties": False,
+        },
     },
     {
         "name": "autocode_runs",
@@ -193,6 +232,7 @@ def _respond(step: agent_step.AgentStep, arguments: dict) -> dict:
         token=_text(arguments, "token"),
         question_id=_text(arguments, "question_id"),
         text=_text(arguments, "text"),
+        answers=_answers(arguments),
         run_dir=_text(arguments, "run_dir"),
         wait=_seconds(arguments),
     )
@@ -200,6 +240,13 @@ def _respond(step: agent_step.AgentStep, arguments: dict) -> dict:
 
 def _evidence(step: agent_step.AgentStep, arguments: dict) -> dict:
     return step.evidence(_text(arguments, "run_dir"))
+
+
+def _changes(step: agent_step.AgentStep, arguments: dict) -> dict:
+    working = arguments.get("working", False)
+    if not isinstance(working, bool):
+        raise agent_step.StepError("working must be true or false")
+    return step.changes(_text(arguments, "run_dir"), working=working)
 
 
 def _runs(step: agent_step.AgentStep, arguments: dict) -> dict:
@@ -211,6 +258,7 @@ HANDLERS: dict[str, Callable[[agent_step.AgentStep, dict], dict]] = {
     "autocode_status": _status,
     "autocode_respond": _respond,
     "autocode_evidence": _evidence,
+    "autocode_changes": _changes,
     "autocode_runs": _runs,
 }
 
@@ -229,6 +277,13 @@ def _seconds(arguments: dict) -> float:
         raise agent_step.StepError(f"wait_seconds must be a number from 0 to {agent_step.MAX_WAIT_SECONDS}") from None
 
 
+def _answers(arguments: dict) -> dict[str, str] | None:
+    value = arguments.get("answers")
+    if value is not None and (not isinstance(value, dict) or not all(isinstance(text, str) for text in value.values())):
+        raise agent_step.StepError("answers must map each question id to the person's answer")
+    return value
+
+
 def _text(arguments: dict, name: str) -> str | None:
     value = arguments.get(name)
     if value is not None and not isinstance(value, str):
@@ -237,10 +292,14 @@ def _text(arguments: dict, name: str) -> str | None:
 
 
 class Server:
-    """One MCP session over one workspace. ``handle`` maps a message to its response, or None."""
+    """One MCP session over the server's workspace, and the person's other projects by ``workspace``.
+
+    ``handle`` maps a message to its response, or None."""
 
     def __init__(self, step: agent_step.AgentStep, version: str):
         self.step = step
+        # One step per project acted in, each remembering the run it last named; the server's own first.
+        self.steps: dict[Path, agent_step.AgentStep] = {step.workspace: step}
         self.version = version
         # Writes one message to the client between a request and its response; serve() sets it.
         self.send: Callable[[dict], None] | None = None
@@ -302,21 +361,59 @@ class Server:
 
     def call(self, name: str, arguments: dict, *, progress: Callable[[str], None] | None = None) -> dict:
         known = next(tool["inputSchema"]["properties"] for tool in TOOLS if tool["name"] == name)
-        self.step.progress = progress
+        step = self.step
         try:
             unknown = sorted(set(arguments) - set(known))
             if unknown:  # engine and budget flags in particular: they are the server's, set by the person
                 raise agent_step.StepError(f"{name} takes no {', '.join(unknown)}; it takes {', '.join(known)}")
-            value = HANDLERS[name](self.step, arguments)
+            arguments = dict(arguments)
+            step = self.project(arguments.pop("workspace", None))
+            step.progress = progress
+            value = HANDLERS[name](step, arguments)
         except agent_step.StepError as error:
             return {"content": [{"type": "text", "text": str(error)}], "isError": True}
         finally:
-            self.step.progress = None
+            step.progress = None
         return {
             "content": [{"type": "text", "text": json.dumps(value, indent=2)}],
             "structuredContent": value,
             "isError": False,
         }
+
+    def project(self, workspace: Any) -> agent_step.AgentStep:
+        """The step for the project ``workspace`` names: the server's own when None, else one the person has run
+        AutoCode in, whose folder holds a run `autocode runs --all --json` lists. A path an agent writes never
+        reaches a folder the person has not used AutoCode in."""
+        if workspace is None:
+            return self.step
+        if not isinstance(workspace, str) or not workspace.strip():
+            raise agent_step.StepError("workspace must be a project folder")
+        folder = Path(workspace).expanduser().resolve()
+        if folder in self.steps:
+            return self.steps[folder]
+        listed = self.step.runs("all")
+        known = {_project_of(row.get("run_dir")) for row in listed.get("runs") or [] if isinstance(row, dict)}
+        if folder not in known:
+            raise agent_step.StepError(
+                f"{folder} is not a project AutoCode has run in; autocode_runs lists them. Starting in a new "
+                "project is the person's: they run AutoCode there once, or configure a server for it."
+            )
+        mine = self.step
+        self.steps[folder] = agent_step.AgentStep(
+            folder, mine.options, caller=mine.caller, env=mine.env, timeout=mine.timeout, spawn=mine.spawn
+        )
+        return self.steps[folder]
+
+
+def _project_of(run_dir: Any) -> Path | None:
+    """The project folder a listed run belongs to: the folder above the first ``.autocode`` in its run directory
+    (a run of the folder, or of a task worktree under its ``.autocode/worktrees``)."""
+    if not isinstance(run_dir, str) or not run_dir:
+        return None
+    parts = Path(run_dir).parts
+    if ".autocode" not in parts:
+        return None
+    return Path(*parts[: parts.index(".autocode")]).resolve()
 
 
 def serve(server: Server, lines: Iterable[str], out: IO[str]) -> None:

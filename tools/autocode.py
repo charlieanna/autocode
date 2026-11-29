@@ -546,11 +546,8 @@ def run_role(
             )
             if engine == "opencode" and not dry_run and not (planning_stage or report_only)
             else (),
-            **({"native_image_preparation": image_preparation} if image_preparation is not None else {}),
-            **(
-                {"native_role_isolation": native_isolation, "native_environment": native_environment}
-                if native is not None
-                else {}
+            **role_launch.launch_extras(
+                state, session, report_only, native, native_isolation, native_environment, image_preparation
             ),
         )
     with phase_timing.measure(state, "prompt_preparation", stage=stage, attempt=attempt):

@@ -11,7 +11,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -24,10 +26,13 @@ import autocode_format_correction as format_correction
 import autocode_milestones as milestones
 import autocode_opencode as oc
 import autocode_planning as planning
+import autocode_provider_launch as provider_launch
 import autocode_publish_guard as publish_guard
 import autocode_run_view as run_view
 import autocode_source_log as source_log
 import autocode_support as support
+import autocode_tool_containment as tool_containment
+import autocode_util as util
 import autopilot
 import goal_fixtures
 from units import autoplanner
@@ -1251,6 +1256,177 @@ class OpenCodeFlow(unittest.TestCase):
         self.assertNotEqual("COMPLETE", state["phase"])
         self.assertFalse(state.get("pending_report_repair"))
         self.assertTrue(any("probe-write" in path.read_text() for path in run.rglob("*.jsonl")))
+
+
+@unittest.skipUnless(
+    os.environ.get("AUTOCODE_OPENCODE_LOCAL_SSE_TEST") == "1" and not tool_containment.sandbox_problem(),
+    "Opt-in installed OpenCode in the kernel boundary against a local model server; no paid models",
+)
+class LockedReportCorrectionTests(unittest.TestCase):
+    """The cached report correction of a contained OpenCode stage (same session, same tools, locked shell)."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="opencode-correction-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.workspace = self.root / "workspace"
+        self.workspace.mkdir()
+        (self.workspace / "fixture.txt").write_text("LOCAL_TOOL_RESULT_SENTINEL\n")
+        self.env = {"PATH": os.environ["PATH"], "LANG": "C.UTF-8"}
+        for key, name in (
+            ("HOME", "home"),
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_DATA_HOME", "data"),
+            ("XDG_CACHE_HOME", "cache"),
+            ("XDG_STATE_HOME", "state"),
+            ("TMPDIR", "tmp"),
+        ):
+            (self.root / name).mkdir()
+            self.env[key] = str(self.root / name)
+        self.env.update(OPENCODE_DISABLE_AUTOUPDATE="1", OPENCODE_DISABLE_MODELS_FETCH="1", DO_NOT_TRACK="1")
+        version = subprocess.run(
+            ["opencode", "--version"], env=self.env, capture_output=True, text=True, timeout=30
+        ).stdout.strip()
+        self.assertEqual(tool_containment.SUPPORTED_VERSION, version)
+
+    def test_the_correction_resumes_the_stage_session_with_the_same_prefix_and_a_locked_shell(self):
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                system = " ".join(m["content"] for m in body["messages"] if m["role"] == "system")
+                title = "title generator" in system.lower()
+                if not title:
+                    requests.append(body)
+                correcting = len(requests) > 1 and not any(m["role"] == "tool" for m in body["messages"])
+                if title:
+                    delta, finish = {"role": "assistant", "content": "Title"}, "stop"
+                elif correcting:
+                    calls = (("call_bash", "bash", {"command": "touch pwned.txt", "description": "x"}),) + (
+                        ("call_read", "read", {"filePath": "fixture.txt"}),
+                    )
+                    delta = {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "index": index,
+                                "id": call_id,
+                                "type": "function",
+                                "function": {"name": name, "arguments": json.dumps(arguments)},
+                            }
+                            for index, (call_id, name, arguments) in enumerate(calls)
+                        ],
+                    }
+                    finish = "tool_calls"
+                else:
+                    delta, finish = {"role": "assistant", "content": '{"summary":"report"}'}, "stop"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                for chunk, reason in ((delta, None), ({}, finish)):
+                    row = {
+                        "id": "local",
+                        "object": "chat.completion.chunk",
+                        "created": 1,
+                        "model": "check",
+                        "choices": [{"index": 0, "delta": chunk, "finish_reason": reason}],
+                    }
+                    self.wfile.write(("data: " + json.dumps(row) + "\n\n").encode())
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        config = {
+            "enabled_providers": ["localfixture"],
+            "model": "localfixture/check",
+            "small_model": "localfixture/check",
+            "provider": {
+                "localfixture": {
+                    "npm": "@ai-sdk/openai-compatible",
+                    "name": "Offline fixture",
+                    "options": {"baseURL": f"http://127.0.0.1:{server.server_port}/v1", "apiKey": "unused"},
+                    "models": {"check": {"name": "Offline", "limit": {"context": 262144, "output": 8192}}},
+                }
+            },
+        }
+        env = {**self.env, "OPENCODE_CONFIG_CONTENT": json.dumps(config)}
+        subprocess.run(["git", "init", "-q", str(self.workspace)], check=True)
+        subprocess.run(["git", "-C", str(self.workspace), "add", "fixture.txt"], check=True)
+        subprocess.run(
+            ["git", "-C", str(self.workspace), "-c", "user.name=F", "-c", "user.email=f@example.test"]
+            + ["commit", "-qm", "fixture"],
+            check=True,
+        )
+        run = self.workspace / ".autocode/runs/correct"
+        run.mkdir(parents=True)
+
+        def prepare(**options):
+            with patch.dict(os.environ, env, clear=True):
+                return provider_launch.prepare(
+                    engine="opencode",
+                    adapter=oc,
+                    role="tester",
+                    route_role="tester",
+                    workspace=self.workspace,
+                    run_dir=run,
+                    model="localfixture/check",
+                    effort=None,
+                    allow_write=False,
+                    report=None,
+                    schema=None,
+                    prompt_file=None,
+                    transport_args=[],
+                    chatgpt=False,
+                    provider=None,
+                    source_paths=["fixture.txt"],
+                    **options,
+                )
+
+        def run_stage(argv, child, prompt):
+            result = subprocess.run(
+                argv, input=prompt, env=child, cwd=self.workspace, capture_output=True, text=True, timeout=120
+            )
+            self.assertEqual(0, result.returncode, result.stderr)
+            return result
+
+        argv, child, _, worker = prepare(session=None, planning=False, sandbox="workspace-write")
+        first = run_stage(argv, child, "Return the report.")
+        rows = [json.loads(line) for line in first.stdout.splitlines() if line.startswith("{")]
+        session = next(row["sessionID"] for row in rows if row.get("sessionID"))
+        boundary = worker["tool_containment"]
+        before = len(requests)
+        argv2, child2, _, worker2 = prepare(
+            session=session,
+            planning=True,
+            sandbox="read-only",
+            report_only=True,
+            planning_report_recovery=True,
+            locked_containment=boundary,
+        )
+        self.assertEqual(session, argv2[argv2.index("--session") + 1])
+        self.assertIs(True, worker2["tool_containment"]["report_correction_locked"])
+        self.assertEqual(boundary["shell_sha256"], worker2["tool_containment"]["shell_sha256"])
+        provider_launch.verify_containment(worker2)
+        run_stage(argv2, child2, "Return only the corrected JSON report.")
+        first_request, correction = requests[0], requests[before]
+        prefix = lambda body: ([m for m in body["messages"] if m["role"] == "system"], body["tools"])  # noqa: E731
+        self.assertEqual(prefix(first_request), prefix(correction), "the cached conversation prefix must match")
+        self.assertEqual(["bash"], [tool["function"]["name"] for tool in correction["tools"]])
+        results = {m["tool_call_id"]: m["content"] for m in requests[-1]["messages"] if m["role"] == "tool"}
+        self.assertIn(tool_containment.REPORT_LOCK_MESSAGE, results["call_bash"])
+        self.assertNotIn("LOCAL_TOOL_RESULT_SENTINEL", results.get("call_read", ""))
+        self.assertFalse((self.workspace / "pwned.txt").exists())
+        Path(worker2["tool_containment"]["report_lock"]).unlink()
+        with self.assertRaises(util.Paused):
+            provider_launch.verify_containment(worker2)
 
 
 if __name__ == "__main__":

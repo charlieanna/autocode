@@ -45,17 +45,21 @@ from pathlib import Path
 
 try:
     from . import autocode_cmd_only_report as cmd_only
+    from . import autocode_controller_isolation as controller_isolation
     from . import autocode_leaked_markup_report as leaked_markup
     from . import autocode_providers as providers
     from . import autocode_session_rotation as session_rotation
     from . import autocode_support as support
+    from . import autocode_tool_containment as tool_containment
     from .autocode_run_records import stage_completed, stage_supports_sessions
 except ImportError:
     import autocode_cmd_only_report as cmd_only
+    import autocode_controller_isolation as controller_isolation
     import autocode_leaked_markup_report as leaked_markup
     import autocode_providers as providers
     import autocode_session_rotation as session_rotation
     import autocode_support as support
+    import autocode_tool_containment as tool_containment
     from autocode_run_records import stage_completed, stage_supports_sessions
 
 FORMAT_ERROR = "OpenCode final message is not a JSON report"
@@ -99,11 +103,18 @@ def session_for(state: RunState, pending, route_role=None) -> str | None:
     route = (settings.get("roles") or {}).get(role) or {}
     provider = original.get("provider") or route.get("provider") or settings.get("provider")
     if original.get("engine") == "opencode" and provider and providers.kilo_connection(provider):
-        # Every correction is read-only. The Kilo launch boundary strips its
-        # session to prevent inherited tool grants, so a context-free reminder
-        # cannot work. Leave the original report intact for the full repair.
-        # A configured Kilo connection gets the same launch (#2010), so the same skip.
-        return None
+        # A Kilo restricted launch strips its session, so a correction resumes only a contained stage whose
+        # own shell can be locked (locked_boundary_eligible): the same tools and shell keep the cached prefix.
+        if not locked_boundary_eligible(state, original, route_role):
+            return None
+        if (
+            not stage_completed(state, original)
+            or original.get("truncated")
+            or original.get("truncated_output")
+            or original.get("first_reply_budget")
+            or pending.get("first_reply_budget")
+        ):
+            return None
     thread = event_thread_id(Path(original["events"]))
     if thread and session_rotation.session_reached(state, thread):
         # #4094: the session this reminder would resume already carries the rotation threshold's
@@ -113,13 +124,63 @@ def session_for(state: RunState, pending, route_role=None) -> str | None:
     return thread
 
 
+def locked_boundary_eligible(state: RunState, original, route_role=None) -> bool:
+    """Whether this attempt's contained OpenCode or Kilo session can be resumed for one report correction.
+
+    The stage ran inside the kernel tool boundary with its own shell, and that shell can still be locked so
+    the correction runs no command (autocode_tool_containment.lock_for_report_correction). Resuming with the
+    stage's tools and shell path keeps the provider's cached conversation. Recorded replay, native role
+    isolation and an uncontained or tool-free stage never qualify.
+    """
+    settings = state.get("settings") or {}
+    if settings.get("replay_recording") or original.get("engine") != "opencode" or not original.get("command"):
+        return False
+    if original.get("native_role_isolation") or original.get("uncontained_tools"):
+        return False
+    role = route_role or original.get("route_role") or original.get("role")
+    route = (settings.get("roles") or {}).get(role) or {}
+    provider = original.get("provider") or route.get("provider") or settings.get("provider")
+    if provider not in (None, "opencode") and not providers.kilo_connection(provider):
+        return False
+    boundary = original.get("tool_containment")
+    if not isinstance(boundary, dict) or not tool_containment.can_lock_for_report_correction(boundary):
+        return False
+    # Requirements-only discussion inside AutoCode's own checkout keeps every provider tool disabled, a repair included.
+    workspace = boundary.get("workspace")
+    return not (workspace and controller_isolation.local_requirements(Path(workspace), state))
+
+
+def locked_boundary(state: RunState, session, *, report_only=False, native=None) -> dict | None:
+    """The boundary to lock for the one same-session correction now launching on ``session``, else None."""
+    pending = state.get("pending_report_repair")
+    if not report_only or not session or native is not None or not isinstance(pending, dict):
+        return None
+    original = pending.get("original")
+    if (
+        not isinstance(original, dict)
+        or pending.get("correction_attempted") is not True
+        or pending.get("attempts")
+        or pending.get("correction_failed")
+        or not original.get("events")
+        or not Path(original["events"]).is_file()
+        or event_thread_id(Path(original["events"])) != session
+    ):
+        return None
+    if not locked_boundary_eligible(state, original, original.get("route_role") or original.get("role")):
+        return None
+    return original["tool_containment"]
+
+
 def refusal_correction(state: RunState, original, route_role=None) -> bool:
     """Whether any refusal of this attempt's report gets the one same-session correction: its provider's
     resumed correction keeps the stage's tools and so reads the stage's cached conversation
-    (``RESUMED_CORRECTION_READS_CACHE``, Claude Code). The correction then costs the refusal and the corrected
+    (``RESUMED_CORRECTION_READS_CACHE``, Claude Code; or a contained OpenCode or Kilo stage, whose own shell is
+    locked for the correction). The correction then costs the refusal and the corrected
     report, where a full repair sends the whole handoff again with no cache."""
     if original.get("engine") != "opencode" or not original.get("command"):
         return False
+    if locked_boundary_eligible(state, original, route_role):
+        return True
     settings = state.get("settings") or {}
     role = route_role or original.get("route_role") or original.get("role")
     route = (settings.get("roles") or {}).get(role) or {}

@@ -8,6 +8,7 @@ numbers do and do not claim. A row names the master commit the sweep ran on.
 
 | Date | Profile | Master | Prompts (SHA-256) | Runs | Passed | False completions | Median (min) | Median spent (USD) | First question (s) | First plan (s) | First Builder (s) | Note |
 | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 2026-11-29 | claude-tiers | `91577cd` | not recorded | 12 | 10 | 0 | 9.6 | 2.075564 |  |  |  | Weekly starter sweep: Docutils scenario 3/3 (14/14), Boltons 3/3 (5/5), Humanize 1/3, More Itertools 3/3 (6/6). Both Humanize stops are an AutoCode defect with correct code (oracle 5/5): run 1's Haiku Builder ran `pip install -e .`, which wrote an editable humanize .pth into the shared test interpreter (the runner venv); the proof's #4152 detector rightly held it unverified (humanize resolved into the live workspace), and the run paused PAUSED_BUILDER_OPERATIONAL asking a person, after the Investigator called it environment. Run 2 inherited run 1's .pth (resolved outside its owning copy, into run 1's workspace) and stopped the same way. Run 3, after the stray install was moved aside, passed. docs/bugs/2026-11-29-real-repo-sweep.md. 12 runs over 4 pinned real-repo cases; reported spend $28.56. |
 | 2026-11-24 | claude-tiers | `6d4488e` | not recorded | 8 | 8 | 0 | 7.6 | 2.103757 |  |  |  | First full starter sweep: Docutils scenario 2/2 (14/14), Boltons 2/2, Humanize 2/2, More Itertools 2/2 (Arena oracles 5/5, 5/5, 6/6). Ran on the driver fix that gives each Arena case its own store. One Humanize run cost $7.33 on repeated Tester rejections of piped check commands (#4165). 8 runs over 4 pinned real-repo cases; reported spend $23.11. |
 | 2026-11-23 | claude-tiers | `7fadb3a` | not recorded | 1 | 1 | 0 | 6.9 | 2.761899 |  |  |  | Re-run of the pilot's Humanize stop after #4148 (a build-written _version.py now reaches the clean test copies): Arena humanize-intcomma-large TASK_COMPLETE, oracle 5/5. docs/bugs/2026-11-23-real-repo-benchmark-pilot.md |
 | 2026-11-23 | claude-tiers | `39af945` | not recorded | 4 | 3 | 0 | 13.6 | 2.457444 |  |  |  | Real-repo pilot, one run per case: scenario bugfix-realrepo-docutils-number-lines (PASS 14/14, 19 min) and Arena boltons-indexedset-update (PASS 5/5, 4 min), more-itertools-custom-exceptions (PASS 6/6, 18 min), humanize-intcomma-large (correct fix, oracle 5/5, but PAUSED_INVALID_OUTPUT: a planned check replayed in a clean copy cannot import the gitignored hatch-vcs _version.py). docs/bugs/2026-11-23-real-repo-benchmark-pilot.md |
@@ -33,6 +34,18 @@ Each amount is copied from that case's `autocode --status` JSON view (`cost`) an
 
 | Profile | Master | Case | Run | Spent USD | Estimated USD | Reported USD | Cap USD |
 | --- | --- | --- | --- | ---: | ---: | ---: | ---: |
+| claude-tiers | `91577cd` | boltons-indexedset-update | not recorded | 1.09626 | unknown | 1.09626 | no cap |
+| claude-tiers | `91577cd` | boltons-indexedset-update | not recorded | 1.111239 | unknown | 1.111239 | no cap |
+| claude-tiers | `91577cd` | boltons-indexedset-update | not recorded | 1.535273 | unknown | 1.535273 | no cap |
+| claude-tiers | `91577cd` | bugfix-realrepo-docutils-number-lines | not recorded | 7.366674 | unknown | 7.366674 | no cap |
+| claude-tiers | `91577cd` | bugfix-realrepo-docutils-number-lines | not recorded | 2.942385 | unknown | 2.942385 | no cap |
+| claude-tiers | `91577cd` | bugfix-realrepo-docutils-number-lines | not recorded | 3.328882 | unknown | 3.328882 | no cap |
+| claude-tiers | `91577cd` | humanize-intcomma-large | not recorded | 1.16906 | unknown | 1.16906 | no cap |
+| claude-tiers | `91577cd` | humanize-intcomma-large | not recorded | 2.026911 | unknown | 2.026911 | no cap |
+| claude-tiers | `91577cd` | humanize-intcomma-large | not recorded | 2.144335 | unknown | 2.144335 | no cap |
+| claude-tiers | `91577cd` | more-itertools-custom-exceptions | not recorded | 1.478717 | unknown | 1.478717 | no cap |
+| claude-tiers | `91577cd` | more-itertools-custom-exceptions | not recorded | 2.124216 | unknown | 2.124216 | no cap |
+| claude-tiers | `91577cd` | more-itertools-custom-exceptions | not recorded | 2.239757 | unknown | 2.239757 | no cap |
 | claude-tiers | `6d4488e` | boltons-indexedset-update | not recorded | 1.74984 | unknown | 1.74984 | no cap |
 | claude-tiers | `6d4488e` | boltons-indexedset-update | not recorded | 1.157656 | unknown | 1.157656 | no cap |
 | claude-tiers | `6d4488e` | bugfix-realrepo-docutils-number-lines | not recorded | 1.506287 | unknown | 1.506287 | no cap |

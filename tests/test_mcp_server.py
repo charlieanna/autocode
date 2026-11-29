@@ -21,7 +21,14 @@ from tests.test_taskrun import BRIEF, FIXTURE_OPTIONS
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVER = ROOT / "tools" / "autocode_mcp.py"
-TOOL_NAMES = ["autocode_start", "autocode_status", "autocode_respond", "autocode_evidence", "autocode_runs"]
+TOOL_NAMES = [
+    "autocode_start",
+    "autocode_status",
+    "autocode_respond",
+    "autocode_evidence",
+    "autocode_changes",
+    "autocode_runs",
+]
 
 
 def saved_run(root: Path, project: str, name: str, **state) -> tuple[Path, Path]:
@@ -157,6 +164,35 @@ class ProtocolTests(unittest.TestCase):
         self.call("autocode_runs", show="all")
         self.assertEqual(before, sorted(path.relative_to(self.workspace) for path in self.workspace.rglob("*")))
 
+    def test_a_call_acts_in_another_project_only_one_the_person_has_run_autocode_in(self):
+        # Before, a server acted only in the one workspace it was started on: a run autocode_runs listed in
+        # another project could be read there, but not answered or continued.
+        home = self.workspace / "registry"
+        with mock.patch.dict(os.environ, {"AUTOCODE_HOME": str(home)}):
+            api, waiting = saved_run(self.workspace, "api", "waiting", status="PAUSED_REQUESTED", stop_reason="paused")
+        elsewhere = self.workspace / "elsewhere"
+        elsewhere.mkdir()
+        self.server = mcp.Server(
+            agent_step.AgentStep(elsewhere, caller="mcp", env={"AUTOCODE_HOME": str(home)}), "test"
+        )
+
+        # The call reads that project's run (this saved run is too bare for a whole status, not tested here).
+        read = self.call("autocode_status", workspace=str(api))
+        self.assertNotIn("not a project", read["content"][0]["text"])
+        self.assertEqual(waiting.resolve(), self.server.steps[api.resolve()].run_dir)
+        self.assertEqual("mcp", self.server.steps[api.resolve()].caller)
+        self.assertIn(
+            "no AutoCode run yet", self.call("autocode_status")["content"][0]["text"], "the server's own stays"
+        )
+        unknown = self.workspace / "never-used"
+        unknown.mkdir()
+        for workspace in (str(unknown), str(waiting)):
+            with self.subTest(workspace=workspace):
+                refused = self.call("autocode_start", brief="Build it", workspace=workspace)
+                self.assertTrue(refused["isError"], refused)
+                self.assertIn("not a project AutoCode has run in", refused["content"][0]["text"])
+        self.assertFalse((unknown / ".autocode").exists(), "nothing starts in a folder the person has not used")
+
     def test_runs_refuses_a_filter_it_does_not_have_and_reports_a_failed_listing(self):
         refused = self.call("autocode_runs", show="mine")
         self.assertTrue(refused["isError"])
@@ -226,6 +262,9 @@ class ProtocolTests(unittest.TestCase):
             "action must be one of": self.call("autocode_respond", action="approve_everything"),
             "full must be true or false": self.call("autocode_status", full="yes"),
             "wait_seconds must be a number": self.call("autocode_status", wait_seconds=-1),
+            "working must be true or false": self.call("autocode_changes", working="yes"),
+            "answers must map each question id": self.call("autocode_respond", action="answer", answers={"a": 1}),
+            "workspace must be a project folder": self.call("autocode_status", workspace=" "),
         }
         for reason, result in refusals.items():
             with self.subTest(reason=reason):

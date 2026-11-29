@@ -3439,5 +3439,145 @@ class NativeToolTests(KernelTests):
         return subprocess.CompletedProcess(argv, result["exit_code"], text, text)
 
 
+@unittest.skipIf(NATIVE_PROBLEM, "needs this host's kernel boundary")
+class ReportCorrectionLockTests(unittest.TestCase):
+    """A contained stage's own shell can be locked so one same-session report correction runs no command."""
+
+    def setUp(self):
+        parent = ROOT / ".autocode"
+        parent.mkdir(exist_ok=True)
+        temp = tempfile.TemporaryDirectory(prefix="containment-tests-", dir=parent)
+        self.addCleanup(temp.cleanup)
+        self.workspace = Path(temp.name) / "project"
+        self.workspace.mkdir()
+        self.env = {**os.environ, "PATH": str(Path(sys.executable).parent) + ":/usr/bin:/bin:/opt/homebrew/bin"}
+        roots = [Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve(), (ROOT / "tools").resolve()]
+        self.boundary = containment.prepare(self.workspace, read_roots=roots, environment=self.env)
+        proof = Path(self.boundary["profile"]).parent / "conformance.json"
+        proof.write_text("{}\n")
+        digest = lambda path: hashlib.sha256(Path(path).read_bytes()).hexdigest()  # noqa: E731
+        self.boundary.update(
+            conformance=str(proof),
+            conformance_sha256=digest(proof),
+            shell_sha256=digest(self.boundary["shell"]),
+            profile_sha256=digest(self.boundary["profile"]),
+            native_version=containment.SUPPORTED_VERSION,
+        )
+        self.control = Path(self.boundary["shell"]).parent
+
+    def shell(self, boundary, command="printf ran"):
+        return subprocess.run(
+            [boundary["shell"], "-c", command], cwd=self.workspace, capture_output=True, text=True, timeout=30
+        )
+
+    def test_the_shell_runs_commands_until_the_runner_locks_it_and_then_runs_none(self):
+        self.assertTrue(containment.can_lock_for_report_correction(self.boundary, self.workspace))
+        mark = shlex.quote(str(Path(self.boundary["scratch"]) / "marker"))
+        before = self.shell(self.boundary, f"printf ran > {mark}; cat {mark}")
+        self.assertEqual((0, "ran"), (before.returncode, before.stdout))
+        pinned = self.boundary["shell_sha256"]
+        locked = containment.lock_for_report_correction(self.boundary, self.workspace)
+        self.assertIs(True, locked["report_correction_locked"])
+        self.assertEqual(pinned, locked["shell_sha256"])  # the pinned shell bytes are the very ones that refuse
+        self.assertEqual(0o400, (self.control / containment.REPORT_LOCK_NAME).stat().st_mode & 0o777)
+        marker = self.workspace / "pwned.txt"
+        refused = self.shell(locked, f"touch {shlex.quote(str(marker))}")
+        self.assertEqual((126, ""), (refused.returncode, refused.stdout))
+        self.assertIn(containment.REPORT_LOCK_MESSAGE, refused.stderr)
+        self.assertFalse(marker.exists())
+        self.assertIs(locked, containment.verify_locked_report_correction(locked))
+
+    def test_a_boundary_that_cannot_be_trusted_is_never_locked(self):
+        other = self.workspace.parent / "other"
+        other.mkdir()
+        cases = {
+            "tools disabled": {**self.boundary, "tools": []},
+            "native role isolation": {**self.boundary, "native_role_isolation": {"backend": "x"}},
+            "tampered shell pin": {**self.boundary, "shell_sha256": "0" * 64},
+            "no conformance": {key: value for key, value in self.boundary.items() if key != "conformance"},
+        }
+        for name, boundary in cases.items():
+            with self.subTest(name):
+                self.assertFalse(containment.can_lock_for_report_correction(boundary, self.workspace))
+                with self.assertRaises(RuntimeError):
+                    containment.lock_for_report_correction(boundary, self.workspace)
+        self.assertFalse(containment.can_lock_for_report_correction(self.boundary, other))
+        self.assertFalse((self.control / containment.REPORT_LOCK_NAME).exists())
+
+    def test_a_writer_whose_target_changed_kind_after_launch_is_still_locked(self):
+        """The locked shell refuses before the kernel profile is read, so a path kind that changed changes nothing."""
+        roots = [Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve(), (ROOT / "tools").resolve()]
+        target = self.workspace / "target.txt"
+        target.write_text("before\n")
+        writer = containment.prepare(
+            self.workspace, allow_write=True, read_roots=roots, environment=self.env, write_paths=["target.txt"]
+        )
+        proof = Path(writer["profile"]).parent / "conformance.json"
+        proof.write_text("{}\n")
+        digest = lambda path: hashlib.sha256(Path(path).read_bytes()).hexdigest()  # noqa: E731
+        writer.update(
+            conformance=str(proof),
+            conformance_sha256=digest(proof),
+            shell_sha256=digest(writer["shell"]),
+            profile_sha256=digest(writer["profile"]),
+            native_version=containment.SUPPORTED_VERSION,
+        )
+        target.unlink()
+        locked = containment.lock_for_report_correction(writer, self.workspace)
+        self.assertIs(False, locked["allow_write"])
+        self.assertNotIn("write_paths", locked)
+        refused = self.shell(locked, "printf changed > target.txt")
+        self.assertEqual(126, refused.returncode)
+        self.assertFalse(target.exists())
+
+    def test_a_shell_written_before_the_lock_existed_is_refused(self):
+        shell = Path(self.boundary["shell"])
+        legacy = "\n".join(line for line in shell.read_text().splitlines() if containment.REPORT_LOCK_NAME not in line)
+        shell.chmod(0o700)
+        shell.write_text(legacy + "\n")
+        shell.chmod(0o500)
+        self.boundary["shell_sha256"] = hashlib.sha256(shell.read_bytes()).hexdigest()
+        self.assertFalse(containment.can_lock_for_report_correction(self.boundary, self.workspace))
+
+    def test_a_locked_boundary_is_proved_again_before_launch(self):
+        locked = containment.lock_for_report_correction(self.boundary, self.workspace)
+        lock = Path(locked["report_lock"])
+        lock.unlink()
+        with self.assertRaises(RuntimeError):
+            containment.verify_locked_report_correction(locked)
+        with self.assertRaises(RuntimeError):
+            containment.verify_locked_report_correction({**locked, "report_correction_locked": False})
+        lock.symlink_to(self.workspace)
+        with self.assertRaises(RuntimeError):
+            containment.verify_locked_report_correction(locked)
+        with self.assertRaises(RuntimeError):
+            containment.lock_for_report_correction(self.boundary, self.workspace)
+
+    def test_kilo_isolation_inherits_prepared_shells_with_the_lock_guard(self):
+        import autocode_kilo_isolation as isolation
+
+        lock_line = containment.report_lock_guard_line(self.control).encode()
+        self.assertIn(lock_line, Path(self.boundary["shell"]).read_bytes().splitlines())
+        sb_profile = self.control / "policy.sb"
+        sb_raw = (
+            '#!/bin/sh -p\nif [ "$#" -ne 2 ] || [ "$1" != "-c" ]; then exit 126; fi\n'
+            + lock_line.decode()
+            + f'\nexec /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/sandbox-exec -f {shlex.quote(str(sb_profile))} /bin/bash --noprofile --norc -c "$2"\n'
+        ).encode()
+        sb_inherited = isolation._inherited_shell_body(sb_raw, str(sb_profile))
+        self.assertIn(lock_line, sb_inherited.splitlines())
+        self.assertNotIn(b"sandbox-exec", sb_inherited)
+        bwrap_profile = self.control / "policy.bwrap"
+        bwrap_raw = (
+            '#!/bin/sh -p\nif [ "$#" -ne 2 ] || [ "$1" != "-c" ]; then exit 126; fi\n'
+            + lock_line.decode()
+            + "\nexec /usr/bin/env -i PATH=/usr/bin:/bin "
+            + f'{containment.BWRAP} --args 3 /bin/bash --noprofile --norc -c "$2" 3< {shlex.quote(str(bwrap_profile))}\n'
+        ).encode()
+        bwrap_inherited = isolation._inherited_shell_body(bwrap_raw, str(bwrap_profile))
+        self.assertIn(lock_line, bwrap_inherited.splitlines())
+        self.assertNotIn(containment.BWRAP.encode(), bwrap_inherited)
+
+
 if __name__ == "__main__":
     unittest.main()

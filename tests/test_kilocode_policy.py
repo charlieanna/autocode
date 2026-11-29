@@ -18,6 +18,7 @@ import autocode_provider_launch as launch
 import autocode_publish_guard as publish_guard
 import autocode_tool_containment as containment
 import autocode_toolchain as toolchain
+import autocode_util as util
 from providers import kilocode, kilocode_probe
 from providers import kilocode_policy as policy
 
@@ -1086,6 +1087,152 @@ class NativeKiloPolicyTests(unittest.TestCase):
                 self.assertNotIn("--session", argv)
                 self.assertEqual("localfixture/check", worker["model"])
                 self.assertIn(report.replace('"', '\\"'), result.stdout)
+
+    def test_a_report_correction_resumes_the_stage_session_with_its_locked_shell_and_the_same_request_prefix(self):
+        """The cached correction (kilo/opencode): same tools, same shell path, the shell refuses every command."""
+        requests, calls = [], []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                requests.append(body)
+                turn = len(calls)
+                calls.append(turn)
+                answered = any(message["role"] == "tool" for message in body["messages"])
+                if turn >= 1 and not answered:
+                    # The correction's model asks for a command and for a file read.
+                    deltas = [
+                        {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_bash",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "bash",
+                                        "arguments": json.dumps({"command": "touch pwned.txt", "description": "x"}),
+                                    },
+                                },
+                                {
+                                    "index": 1,
+                                    "id": "call_read",
+                                    "type": "function",
+                                    "function": {"name": "read", "arguments": json.dumps({"filePath": "fixture.txt"})},
+                                },
+                            ],
+                        }
+                    ]
+                    finish = "tool_calls"
+                else:
+                    deltas, finish = [{"role": "assistant", "content": '{"summary":"report"}'}], "stop"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                for delta, reason in ((deltas[0], None), ({}, finish)):
+                    row = {
+                        "id": "local",
+                        "object": "chat.completion.chunk",
+                        "created": 1,
+                        "model": "check",
+                        "choices": [{"index": 0, "delta": delta, "finish_reason": reason}],
+                    }
+                    self.wfile.write(("data: " + json.dumps(row) + "\n\n").encode())
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        env = self.configured()
+        config = json.loads(env["KILO_CONFIG_CONTENT"])
+        config["provider"]["localfixture"]["options"]["baseURL"] = f"http://127.0.0.1:{server.server_port}/v1"
+        env["KILO_CONFIG_CONTENT"] = json.dumps(config)
+        subprocess.run(["git", "init", "-q", str(self.workspace)], check=True)
+        subprocess.run(["git", "-C", str(self.workspace), "add", "fixture.txt"], check=True)
+        subprocess.run(
+            ["git", "-C", str(self.workspace), "-c", "user.name=F", "-c", "user.email=f@example.test"]
+            + ["commit", "-qm", "fixture"],
+            check=True,
+        )
+        run = self.workspace / ".autocode/runs/correct"
+        run.mkdir(parents=True)
+
+        def prepare(**options):
+            with patch.dict(os.environ, env, clear=True):
+                return launch.prepare(
+                    engine="opencode",
+                    adapter=self.provider,
+                    role="tester",
+                    route_role="tester",
+                    workspace=self.workspace,
+                    run_dir=run,
+                    model="localfixture/check",
+                    effort="medium",
+                    allow_write=False,
+                    report=None,
+                    schema=None,
+                    prompt_file=None,
+                    transport_args=[],
+                    chatgpt=False,
+                    provider=None,
+                    source_paths=["fixture.txt"],
+                    **options,
+                )
+
+        def run_stage(argv, child, prompt):
+            result = subprocess.run(
+                argv, input=prompt, env=child, cwd=self.workspace, capture_output=True, text=True, timeout=120
+            )
+            self.assertEqual(0, result.returncode, result.stderr)
+            return result
+
+        argv, child, _, worker = prepare(session=None, planning=False, sandbox="workspace-write")
+        first = run_stage(argv, child, "Return the report.")
+        rows = [json.loads(line) for line in first.stdout.splitlines() if line.startswith("{")]
+        session = next(row["sessionID"] for row in rows if row.get("sessionID"))
+        boundary = worker["tool_containment"]
+        self.assertTrue(containment.can_lock_for_report_correction(boundary, self.workspace))
+        calls_before = len(requests)
+        argv2, child2, _, worker2 = prepare(
+            session=session,
+            planning=True,
+            sandbox="read-only",
+            report_only=True,
+            planning_report_recovery=True,
+            locked_containment=boundary,
+        )
+        self.assertEqual(session, argv2[argv2.index("--session") + 1])
+        self.assertEqual(session, worker2["provider_session"])
+        self.assertIs(True, worker2["tool_containment"]["report_correction_locked"])
+        self.assertEqual(boundary["shell"], worker2["tool_containment"]["shell"])
+        self.assertEqual(boundary["shell_sha256"], worker2["tool_containment"]["shell_sha256"])
+        self.assertIn("report-only correction", launch.stage_record(worker2)["isolation"])
+        launch.verify_containment(worker2)
+        prompt = "Return only the corrected JSON report."
+        self.assertEqual(prompt, launch.containment_prompt(prompt, worker2))
+        run_stage(argv2, child2, prompt)
+        first_request, correction = requests[0], requests[calls_before]
+        prefix = lambda body: (  # noqa: E731
+            [m for m in body["messages"] if m["role"] == "system"],
+            body["tools"],
+        )
+        self.assertEqual(prefix(first_request), prefix(correction), "the cached conversation prefix must match")
+        self.assertEqual(["bash"], [tool["function"]["name"] for tool in correction["tools"]])
+        results = {m["tool_call_id"]: m["content"] for m in requests[-1]["messages"] if m["role"] == "tool"}
+        self.assertIn(containment.REPORT_LOCK_MESSAGE, results["call_bash"])
+        self.assertNotIn("LOCAL_TOOL_RESULT_SENTINEL", results.get("call_read", ""))
+        self.assertFalse((self.workspace / "pwned.txt").exists())
+        # A stage that did not run in this boundary, or that is not read-only, cannot be given a locked session.
+        with self.assertRaises(util.Paused):
+            prepare(session=session, planning=True, sandbox="read-only", report_only=True, locked_containment={})
+        with self.assertRaises(util.Paused):
+            prepare(session=None, planning=True, sandbox="read-only", report_only=True, locked_containment=boundary)
 
     def test_planning_blocks_real_write_shell_background_and_preserves_read_denial(self):
         for permissions, read_allowed in (({"*": "allow"}, True), ({"*": "allow", "read": "deny"}, False)):

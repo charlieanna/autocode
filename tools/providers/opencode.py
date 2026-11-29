@@ -464,7 +464,12 @@ def launch(
     isolation=None,
     image_preparation=None,
     report_recovery=False,
+    locked_containment=None,
 ):
+    if locked_containment is not None and (
+        allow_write or not session or isolation is not None or containment is not None or report_recovery
+    ):
+        raise ValueError("OpenCode locked report correction resumes a read-only session of its own contained stage")
     if report_recovery and (allow_write or isolation is not None or (containment is not None and not planning)):
         raise ValueError("OpenCode report recovery requires read-only planning without native role isolation")
     if image_preparation is not None and (isolation is None or role != "tester" or planning or allow_write or session):
@@ -498,7 +503,7 @@ def launch(
         if major is None:
             raise RuntimeError("This adapter requires OpenCode 1.x or 2.x; inspect opencode --version")
     agent = "autocode_" + role
-    if planning or report_recovery:
+    if planning or report_recovery or locked_containment is not None:
         # Fresh name prevents deep-merged configured role/tool allows from
         # surviving our read-tools-only policy.
         agent += "_plan_" + uuid.uuid4().hex
@@ -518,7 +523,7 @@ def launch(
             "plan_exit": "deny",
             "external_directory": "deny",
         }
-    elif planning and isolation is None and containment is None:
+    elif planning and isolation is None and containment is None and locked_containment is None:
         # An explicit read-tools-only planning agent: no delegation, MCP, plugins' tools or edit escape hatch.
         # Its shell is the kernel-contained one (containment, which narrows the agent to bash itself) or, when the
         # person accepted uncontained tools, OpenCode's own (planning_shell). The runner persists its report.
@@ -620,7 +625,14 @@ def launch(
         )
         if image_preparation is not None:
             command, child = isolation.stage_image(image_preparation, command=command, environment=child)
-    if containment is not None:
+    if locked_containment is not None:
+        child, boundary = tool_containment.configure_locked_report_correction(
+            command, child, workspace, locked_boundary=locked_containment, transport="opencode"
+        )
+        actual = json.loads(child["OPENCODE_CONFIG_CONTENT"])
+        overrides["shell"] = boundary["shell"]
+        overrides["agent"][agent] = actual["agent"][agent]
+    elif containment is not None:
         child, boundary = tool_containment.configure(
             command,
             child,

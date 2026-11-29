@@ -79,12 +79,14 @@ SUMMARY_FIELDS = (
     "worktree",
     # The pause a working run offers (label, effect, requested, stop_now); null when nothing works.
     "pause",
+    # A done run's pull-request step (branch, repository, url, label); null until one is offered.
+    "pull_request",
 )
 # What respond() can do. approve_plan, answer, continue and resume are each the needs.kind they answer;
 # revise_plan sends the person's changes to a plan waiting for approval (needs.kind approve_plan),
-# follow_up asks a finished run for the next change on the same branch, and pause and stop_now take the
-# pause the view offers while the run works.
-ACTIONS = ("approve_plan", "revise_plan", "answer", "continue", "follow_up", "pause", "stop_now", "resume")
+# follow_up asks a finished run for the next change on the same branch, pause and stop_now take the
+# pause the view offers while the run works, and open_pr takes a done run's pull-request step.
+ACTIONS = ("approve_plan", "revise_plan", "answer", "continue", "follow_up", "pause", "stop_now", "resume", "open_pr")
 # The stop each action other than its own needs.kind is taken at.
 ACTION_NEEDS = {"revise_plan": "approve_plan"}
 # The actions taken while the run works: the view's own pause offer (view.pause), never queued work.
@@ -98,7 +100,7 @@ RESOLVER_TOKEN_VARIABLE = "AUTOCODE_RESOLVER_TOKEN"
 SHOWN = {"active": ("--active",), "needs": ("--needs",), "all": ()}
 # How long the read-only `autocode runs --all --json` may take before runs() gives up.
 RUNS_TIMEOUT_SECONDS = 60
-# The start flag of a review-only run mode (autocode_review_only.FLAG): such a run works in the folder.
+# The start flag of the Review only run mode (autocode_review_only.FLAG): the mode a review the agent asks for runs in.
 REVIEW_ONLY_FLAG = "--review-only"
 # How long each read-only list a new run starts from (`modes list`, `worktrees list`) may take.
 LIST_TIMEOUT_SECONDS = 60
@@ -152,11 +154,10 @@ class AgentStep:
         busy = background.working(self.workspace)
         if busy:  # TaskRun.start: one start per workspace at a time
             raise StepError(f"A run is still working in {self.workspace} ({busy[0]}); read its status, then start")
-        mode_args = self._mode_args(mode)
-        # A review judges the folder as it is, uncommitted changes included, and changes nothing there but its
-        # findings; a worktree starts from the committed HEAD, without the change it was asked to judge.
-        reviews = workflow == "review" or REVIEW_ONLY_FLAG in mode_args
-        start_args = [*mode_args, *self._place_args("folder" if reviews else None)]
+        # A review the agent asks for (its own change, judged) is the Review only mode, which changes nothing
+        # but its findings; the core keeps such a run in the folder, where an uncommitted change under review is.
+        mode_args = self._mode_args(mode, reviews=workflow == "review" and mode is None)
+        start_args = [*mode_args, *self._place_args()]
         run_dir = background.fresh_run_dir(self.workspace)
         self.run_dir = run_dir
         self._launch(run_dir, {"operation": "start", "brief": brief, "workflow": workflow, "start_args": start_args})
@@ -177,6 +178,7 @@ class AgentStep:
         token: str | None = None,
         question_id: str | None = None,
         text: str | None = None,
+        answers: dict[str, str] | None = None,
         run_dir: str | Path | None = None,
         wait: float = 0,
     ) -> dict:
@@ -186,6 +188,9 @@ class AgentStep:
         view the person decided on; AutoCode refuses a token for anything but that exact plan or request.
         ``revise_plan`` takes the person's requested changes as ``text`` and drafts a revised plan for a
         new approval; ``follow_up`` takes the next change the person asks a finished run for as ``text``.
+        ``answer`` takes one answer (``question_id``, ``text``), ``answers`` (question id to the person's
+        answer), or both, all under the one token. ``open_pr`` pushes a done run's branch and opens, or
+        updates, its draft pull request: the view's own ``pull_request`` step, when the person asks for it.
         """
         if action not in ACTIONS:
             raise StepError(f"action must be one of {', '.join(ACTIONS)}, not {action!r}")
@@ -198,6 +203,11 @@ class AgentStep:
         refusal = _not_now(view, action)
         if refusal:
             raise StepError(refusal)
+        if action == "open_pr":
+            opened = _call(run.open_pull_request)
+            summary = self._summary(run, _call(run.status))
+            summary["opened"] = {key: opened.get(key) for key in ("url", "opened", "branch", "number", "base")}
+            return summary
         if action == "approve_plan":
             if not token:
                 raise StepError("approve_plan needs needs.token from the view whose plan the person approved")
@@ -208,16 +218,28 @@ class AgentStep:
                 raise StepError(f"{action} needs text: {what}, in their words")
             _call(lambda: run.feedback(text) if action == "revise_plan" else run.follow_up(text))
         elif action == "answer":
-            if not question_id or not token or not isinstance(text, str) or not text.strip():
+            given = _answers(question_id, text, answers)
+            if not given or not token:
                 raise StepError(
-                    "answer needs question_id, the person's answer as text, and needs.resolver_token "
-                    "from the view the person answered"
+                    "answer needs question_id with the person's answer as text (or answers: each question id with "
+                    "the person's answer), and needs.resolver_token from the view the person answered"
                 )
-            answered = _call(lambda: run.answer(question_id, text, resolver_token=token))
+            answered = _call(lambda: run.answer_many(given, resolver_token=token))
             if (answered.get("needs") or {}).get("kind") != "continue":
                 return self._summary(run, answered)  # the questions left, under a new token, or another stop
         self._launch(run.run_dir, {"operation": "resume" if action == "resume" else "advance"})
         return self._settled(run.run_dir, wait)
+
+    def changes(self, run_dir: str | Path | None = None, *, working: bool = False) -> dict:
+        """What the run has changed so far, display only: its whole change from the code it saved (the view's
+        ``code_checkpoints.all_changes``), or with ``working`` what the running Builder has changed (``working``).
+
+        Reads only, so it is allowed while the run works. ``patch`` is the unified diff, ``changed_files``
+        the files it names; ``truncated`` says a long diff was cut.
+        """
+        run = self._run(run_dir)
+        shown = _call(lambda: run.changes(working=working))
+        return {"run_dir": str(run.run_dir), **shown}
 
     def _pause(self, run: TaskRun, *, now: bool, wait: float) -> dict:
         """Take the pause the view offers a working run (``view.pause``, or its ``stop_now``), on the person's word.
@@ -235,25 +257,32 @@ class AgentStep:
             raise StepError(f"{error}; a pause is offered only while the run works: read its status") from None
         return self._settled(run.run_dir, wait)
 
-    def _mode_args(self, mode: str | None) -> list[str]:
-        """The start flags of the run mode ``mode`` names, or of the core's default mode, unchanged."""
+    def _mode_args(self, mode: str | None, *, reviews: bool = False) -> list[str]:
+        """The start flags of the run mode ``mode`` names, or of the core's default mode, unchanged.
+
+        ``reviews`` takes the listed mode that reviews (its start flags hold ``REVIEW_ONLY_FLAG``) instead
+        of the default."""
         listed = self._list(["modes", "list", "--json"], "the run modes")
         rows = [row for row in listed.get("modes") or [] if isinstance(row, dict) and isinstance(row.get("id"), str)]
         chosen = mode if mode is not None else listed.get("default")
+        if reviews:
+            listed_review = [row for row in rows if REVIEW_ONLY_FLAG in (row.get("start_args") or [])]
+            chosen = listed_review[0]["id"] if listed_review else chosen
         row = next((row for row in rows if row["id"] == chosen), None)
         if row is None:
             ids = ", ".join(f"{row['id']} ({row.get('label') or row['id']})" for row in rows)
             raise StepError(f"mode must be one of {ids}, not {chosen!r}")
         return _flags(row.get("start_args"), f"run mode {chosen}")
 
-    def _place_args(self, place_id: str | None = None) -> list[str]:
-        """The start flags of where a new chat in the workspace works: ``worktrees list``'s place ``place_id``.
+    def _place_args(self) -> list[str]:
+        """The start flags of where a new chat in the workspace works: ``worktrees list``'s default place.
 
-        The default place in a Git checkout is a new worktree and branch of the run's own, so the run never
-        edits the person's folder or another run's files; the core decides the place, as for every client.
+        In a Git checkout it is a new worktree and branch of the run's own, so the run never edits the
+        person's folder or another run's files; the core decides the place, as for every client, and keeps
+        a Review only run in the folder it reviews (autocode_build_worktree.request).
         """
         listed = self._list(["worktrees", "list", "--workspace", str(self.workspace), "--json"], "where a run works")
-        wanted = place_id or listed.get("default")
+        wanted = listed.get("default")
         places = [row for row in listed.get("places") or [] if isinstance(row, dict)]
         place = next((row for row in places if row.get("id") == wanted), None)
         if place is None:
@@ -429,10 +458,33 @@ class AgentStep:
         return summary
 
 
+def _answers(question_id, text, answers) -> dict[str, str]:
+    """The person's answers, by question id: ``question_id`` with ``text``, and each of ``answers``; {} if malformed."""
+    given: dict[str, str] = {}
+    if question_id is not None or text is not None:
+        if not isinstance(question_id, str) or not question_id or not isinstance(text, str) or not text.strip():
+            return {}
+        given[question_id] = text
+    if answers is not None:
+        if not isinstance(answers, dict) or not answers:
+            return {}
+        for key, value in answers.items():
+            if not isinstance(key, str) or not key or not isinstance(value, str) or not value.strip():
+                return {}
+            if given.get(key, value) != value:
+                return {}  # two different answers to one question
+            given[key] = value
+    return given
+
+
 def _not_now(view: dict, action: str) -> str | None:
     """Why ``action`` is not this stop's, or None when it is."""
     need = view.get("needs") or {}
     kind = need.get("kind")
+    if action == "open_pr":
+        if view.get("done"):
+            return None  # the step itself says why it offers none (not on its own branch, no GitHub remote)
+        return "open_pr is for a finished run; this one is still in progress: act on its current stop."
     if action == "follow_up":
         if view.get("done"):
             return None
@@ -552,9 +604,18 @@ def parser() -> argparse.ArgumentParser:
     approve.add_argument(
         "token", help=f"needs.token from the view the person approved; '-' reads {APPROVE_TOKEN_VARIABLE}"
     )
-    answer = steps.add_parser("answer", help="answer one question, then continue once none are left")
+    answer = steps.add_parser("answer", help="answer a question (or several), then continue once none are left")
     answer.add_argument("question_id", help="the id of the question in needs.questions")
     answer.add_argument("text", help="the person's answer")
+    answer.add_argument(
+        "--and",
+        dest="more",
+        nargs=2,
+        action="append",
+        default=[],
+        metavar=("QUESTION_ID", "TEXT"),
+        help="another question of the same request and the person's answer to it (repeatable)",
+    )
     answer.add_argument(
         "--token", required=True, help=f"needs.resolver_token from the view; '-' reads {RESOLVER_TOKEN_VARIABLE}"
     )
@@ -566,6 +627,9 @@ def parser() -> argparse.ArgumentParser:
     pause = steps.add_parser("pause", help="pause the working run after its current step, as the person asked")
     pause.add_argument("--now", action="store_true", help="end the running step now instead (the view's stop_now)")
     resume = steps.add_parser("resume", help="resume a run the person paused, as the person asked")
+    steps.add_parser("pr", help="push a finished run's branch and open or update its draft pull request, as asked")
+    changes = steps.add_parser("changes", help="what the run has changed so far, as a diff (reads only)")
+    changes.add_argument("--working", action="store_true", help="what the running Builder has changed so far")
     for working in (start, status, approve, revise, follow, answer, proceed, pause, resume):
         working.add_argument(
             "--wait",
@@ -604,8 +668,17 @@ def main(argv: list[str] | None = None) -> int:
             result = step.respond("approve_plan", token=token, wait=arguments.wait)
         elif arguments.step == "answer":
             token = _token(arguments.token, RESOLVER_TOKEN_VARIABLE)
+            more = dict(arguments.more)
+            if len(more) != len(arguments.more):
+                print("autocode-agent-step: --and names one question twice", file=sys.stderr)
+                return 2
             result = step.respond(
-                "answer", token=token, question_id=arguments.question_id, text=arguments.text, wait=arguments.wait
+                "answer",
+                token=token,
+                question_id=arguments.question_id,
+                text=arguments.text,
+                answers=more or None,
+                wait=arguments.wait,
             )
         elif arguments.step == "revise":
             result = step.respond("revise_plan", text=arguments.text, wait=arguments.wait)
@@ -617,6 +690,10 @@ def main(argv: list[str] | None = None) -> int:
             result = step.respond("stop_now" if arguments.now else "pause", wait=arguments.wait)
         elif arguments.step == "resume":
             result = step.respond("resume", wait=arguments.wait)
+        elif arguments.step == "pr":
+            result = step.respond("open_pr")
+        elif arguments.step == "changes":
+            result = step.changes(working=arguments.working)
         else:
             result = step.evidence()
             if arguments.markdown:

@@ -87,6 +87,9 @@ LINUX_SYSTEM_FILES = (
 )
 # prepare() names each launch's control directory uuid4().hex; nothing else matches.
 CONTROL_NAME = re.compile("tool-containment-[0-9a-f]{32}")
+# The runner-owned file whose presence makes a launch's shell refuse every command (lock_for_report_correction).
+REPORT_LOCK_NAME = "report-only.lock"
+REPORT_LOCK_MESSAGE = "AutoCode report correction permits no shell commands; return the corrected JSON report directly."
 # .autocode directories, besides the run store, where AutoCode keeps other runs, programs and task
 # flows, or the workspaces, archives, conversation records and indexes that hold them (#1250):
 # archived task-worktree runs, `autocode arena` attempts, parallel Builder workspaces, run bundles,
@@ -1259,6 +1262,10 @@ def prepare(
     ]
     command = shlex.join(argv) + ' -c "$2"' + ("" if host == SEATBELT else " 3< " + shlex.quote(str(profile)))
     script = '#!/bin/sh -p\nif [ "$#" -ne 2 ] || [ "$1" != "-c" ]; then exit 126; fi\n'
+    # A same-session report correction resumes this launch's own conversation with this exact shell, so the
+    # provider's cached prefix still matches. Once the runner creates the lock beside the shell (a path the
+    # contained shell cannot write), every command is refused before the sandbox starts (lock_for_report_correction).
+    script += report_lock_guard_line(control) + "\n"
     if not watched:
         script += "exec " + command + "\n"
     else:
@@ -2085,6 +2092,177 @@ def _stores_made_since(paths):
         f"not deny reading {'it' if one else 'them'}. A plain --resume-paused prepares the boundary again "
         f"with {'it' if one else 'them'} denied"
     )
+
+
+def report_lock_guard_line(control: Path) -> str:
+    """The single shell line checking for the runner-owned report-correction lock."""
+    lock = shlex.quote(str(control / REPORT_LOCK_NAME))
+    return (
+        f'if [ -e {lock} ] || [ -h {lock} ]; then printf "%s\\n" {shlex.quote(REPORT_LOCK_MESSAGE)} >&2; exit 126; fi'
+    )
+
+
+def _locked_shell_paths(boundary, workspace=None):
+    """The ``(workspace, shell, control, conformance)`` of a boundary whose shell can be locked, or ValueError.
+
+    Reads only what a report correction depends on: the pinned shell and proof bytes and that the shell
+    carries the lock check. A writer's path kinds and the private-store denial are not read: the locked shell
+    refuses before the kernel profile is ever consulted, so a file the stage created changes nothing here.
+    """
+    if (
+        not isinstance(boundary, dict)
+        or boundary.get("version") != 1
+        or boundary.get("transport", "opencode") not in ("opencode", "kilocode")
+        or boundary.get("tools") != ["bash"]
+        or boundary.get("native_role_isolation") is not None
+    ):
+        raise ValueError("Boundary cannot be locked for a report correction")
+    root = _path(boundary["workspace"])
+    if workspace is not None and root != _path(workspace):
+        raise ValueError("Boundary belongs to another workspace")
+    shell, conformance = _path(boundary["shell"]), _path(boundary["conformance"])
+    control = shell.parent
+    if (
+        control.parent != root / ".autocode"
+        or not CONTROL_NAME.fullmatch(control.name)
+        or shell.name != "shell"
+        or conformance != control / "conformance.json"
+    ):
+        raise ValueError("Unexpected containment authority layout")
+    for path, key in ((shell, "shell_sha256"), (conformance, "conformance_sha256")):
+        if (
+            path.is_symlink()
+            or not path.is_file()
+            or hashlib.sha256(path.read_bytes()).hexdigest() != boundary.get(key)
+        ):
+            raise ValueError("Containment authority bytes changed")
+    text = shell.read_text(encoding="utf-8", errors="replace")
+    if REPORT_LOCK_NAME not in text or REPORT_LOCK_MESSAGE not in text:
+        raise ValueError("This shell predates the report-correction lock")
+    return root, shell, control, conformance
+
+
+def can_lock_for_report_correction(boundary, workspace=None) -> bool:
+    """Whether this launch's shell can be locked so its session may be resumed for one report correction."""
+    try:
+        _locked_shell_paths(boundary, workspace)
+    except (KeyError, OSError, ValueError, TypeError):
+        return False
+    return True
+
+
+def verify_locked_report_correction(boundary):
+    """Prove, without a model, that a locked boundary's shell refuses every command and runs nothing."""
+    try:
+        if boundary.get("report_correction_locked") is not True or boundary.get("allow_write") is not False:
+            raise ValueError("Boundary is not a locked report correction")
+        root, shell, control, _conformance = _locked_shell_paths(boundary)
+        lock = control / REPORT_LOCK_NAME
+        if boundary.get("report_lock") != str(lock) or lock.is_symlink() or not lock.is_file():
+            raise ValueError("The report-correction lock is missing")
+        probe = subprocess.run(
+            [str(shell), "-c", "printf unlocked"],
+            cwd=root,
+            env={"PATH": "/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (AttributeError, KeyError, OSError, ValueError, TypeError, subprocess.SubprocessError) as error:
+        raise RuntimeError("Locked report-correction shell is not in force; no provider launched") from error
+    if probe.returncode != 126 or probe.stdout or REPORT_LOCK_MESSAGE not in probe.stderr:
+        raise RuntimeError("Locked report-correction shell still runs commands; no provider launched")
+    return boundary
+
+
+def lock_for_report_correction(boundary, workspace):
+    """Lock the launch's own shell (one-way) and return the boundary of its report correction."""
+    try:
+        _root, _shell, control, _conformance = _locked_shell_paths(boundary, workspace)
+        lock = control / REPORT_LOCK_NAME
+        if lock.is_symlink():
+            raise ValueError("The report-correction lock is a link")
+        try:
+            descriptor = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o400)
+            with os.fdopen(descriptor, "w") as stream:
+                stream.write("locked\n")
+        except FileExistsError:
+            if lock.is_symlink() or not lock.is_file():
+                raise
+    except (KeyError, OSError, ValueError, TypeError) as error:
+        raise RuntimeError("Native tool containment cannot be locked for a report correction") from error
+    kept = (
+        "version",
+        "platform",
+        "backend",
+        "backend_version",
+        "transport",
+        "native_version",
+        "workspace",
+        "shell",
+        "shell_sha256",
+        "profile",
+        "profile_sha256",
+        "conformance",
+        "conformance_sha256",
+        "scratch",
+        "private_reads",
+    )
+    locked = {key: boundary[key] for key in kept if key in boundary}
+    locked.update(allow_write=False, tools=["bash"], report_correction_locked=True, report_lock=str(lock))
+    return verify_locked_report_correction(locked)
+
+
+def configure_locked_report_correction(
+    command, environment, workspace, *, locked_boundary, transport="opencode", resolved_shell_policy=None
+):
+    """Resume a launch's session for one report correction with its own shell, now locked; ``(env, boundary)``.
+
+    The model request keeps the stage's tool list and shell path, so the provider's cached conversation is
+    read; the lock makes the one tool it lists run nothing. Only model-free debug commands run here.
+    """
+    if transport not in ("opencode", "kilocode") or "--session" not in command:
+        raise ValueError("A locked report correction resumes an OpenCode or Kilo session")
+    if resolved_shell_policy is not None and transport != "kilocode":
+        raise ValueError("Resolved shell policy is only supported for ordinary Kilo")
+    supported = kilo_versions() if transport == "kilocode" else (SUPPORTED_VERSION,)
+    config_variable = "KILO_CONFIG_CONTENT" if transport == "kilocode" else "OPENCODE_CONFIG_CONTENT"
+    if backend() is None:
+        raise RuntimeError(
+            "Strict native tool containment needs macOS Seatbelt or Linux bubblewrap; no provider launched"
+        )
+    executable = shutil.which(command[0], path=environment.get("PATH", ""))
+    if not executable:
+        raise RuntimeError("Strict native tool containment cannot find the provider executable")
+    version = _tool_version(executable, environment, workspace)
+    if version.returncode or version.stdout.strip() not in supported:
+        raise RuntimeError("Strict native tool containment requires a qualified " + transport)
+    locked = lock_for_report_correction(locked_boundary, workspace)
+    if locked.get("transport", "opencode") != transport or locked.get("native_version") != version.stdout.strip():
+        raise RuntimeError("The locked boundary belongs to another transport or version")
+    agent = command[command.index("--agent") + 1]
+    child = dict(environment)
+    config = json.loads(child[config_variable])
+    definition = config["agent"][agent]
+    definition["model"] = command[command.index("--model") + 1]
+    child[config_variable] = json.dumps(config)
+    debug = _native_debug([executable, "debug", "agent", agent], workspace, child)
+    if resolved_shell_policy is None:
+        original = debug()
+        if not isinstance(original, dict):
+            raise RuntimeError("Native tool conformance returned an unsupported agent object")
+        permissions = shell_permissions(original.get("permission"))
+    else:
+        permissions = _resolved_kilo_shell_policy(resolved_shell_policy, definition)
+    config["shell"] = locked["shell"]
+    definition["permission"] = permissions
+    definition.pop("tools", None)
+    child["SHELL"] = locked["shell"]
+    child[config_variable] = json.dumps(config)
+    _check_native_shell(debug(), permissions)
+    child["AUTOCODE_TOOL_CONTAINMENT"] = json.dumps(locked)
+    return child, locked
 
 
 def verify(boundary):

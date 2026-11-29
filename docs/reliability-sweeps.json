@@ -1,5 +1,114 @@
 [
   {
+    "date": "2026-11-29",
+    "profile": "claude-tiers",
+    "master": "91577cd",
+    "mode": "live",
+    "runs": 12,
+    "passed": 10,
+    "false_completions": 0,
+    "median_minutes": 9.6,
+    "note": "Weekly starter sweep: Docutils scenario 3/3 (14/14), Boltons 3/3 (5/5), Humanize 1/3, More Itertools 3/3 (6/6). Both Humanize stops are an AutoCode defect with correct code (oracle 5/5): run 1's Haiku Builder ran `pip install -e .`, which wrote an editable humanize .pth into the shared test interpreter (the runner venv); the proof's #4152 detector rightly held it unverified (humanize resolved into the live workspace), and the run paused PAUSED_BUILDER_OPERATIONAL asking a person, after the Investigator called it environment. Run 2 inherited run 1's .pth (resolved outside its owning copy, into run 1's workspace) and stopped the same way. Run 3, after the stray install was moved aside, passed. docs/bugs/2026-11-29-real-repo-sweep.md. 12 runs over 4 pinned real-repo cases; reported spend $28.56.",
+    "case_costs": [
+      {
+        "case": "boltons-indexedset-update",
+        "run": null,
+        "estimated_usd": null,
+        "reported_usd": 1.09626,
+        "spent_usd": 1.09626,
+        "cap_usd": null
+      },
+      {
+        "case": "boltons-indexedset-update",
+        "run": null,
+        "estimated_usd": null,
+        "reported_usd": 1.111239,
+        "spent_usd": 1.111239,
+        "cap_usd": null
+      },
+      {
+        "case": "boltons-indexedset-update",
+        "run": null,
+        "estimated_usd": null,
+        "reported_usd": 1.535273,
+        "spent_usd": 1.535273,
+        "cap_usd": null
+      },
+      {
+        "case": "bugfix-realrepo-docutils-number-lines",
+        "run": null,
+        "estimated_usd": null,
+        "reported_usd": 7.366674,
+        "spent_usd": 7.366674,
+        "cap_usd": null
+      },
+      {
+        "case": "bugfix-realrepo-docutils-number-lines",
+        "run": null,
+        "estimated_usd": null,
+        "reported_usd": 2.942385,
+        "spent_usd": 2.942385,
+        "cap_usd": null
+      },
+      {
+        "case": "bugfix-realrepo-docutils-number-lines",
+        "run": null,
+        "estimated_usd": null,
+        "reported_usd": 3.328882,
+        "spent_usd": 3.328882,
+        "cap_usd": null
+      },
+      {
+        "case": "humanize-intcomma-large",
+        "run": null,
+        "estimated_usd": null,
+        "reported_usd": 1.16906,
+        "spent_usd": 1.16906,
+        "cap_usd": null
+      },
+      {
+        "case": "humanize-intcomma-large",
+        "run": null,
+        "estimated_usd": null,
+        "reported_usd": 2.026911,
+        "spent_usd": 2.026911,
+        "cap_usd": null
+      },
+      {
+        "case": "humanize-intcomma-large",
+        "run": null,
+        "estimated_usd": null,
+        "reported_usd": 2.144335,
+        "spent_usd": 2.144335,
+        "cap_usd": null
+      },
+      {
+        "case": "more-itertools-custom-exceptions",
+        "run": null,
+        "estimated_usd": null,
+        "reported_usd": 1.478717,
+        "spent_usd": 1.478717,
+        "cap_usd": null
+      },
+      {
+        "case": "more-itertools-custom-exceptions",
+        "run": null,
+        "estimated_usd": null,
+        "reported_usd": 2.124216,
+        "spent_usd": 2.124216,
+        "cap_usd": null
+      },
+      {
+        "case": "more-itertools-custom-exceptions",
+        "run": null,
+        "estimated_usd": null,
+        "reported_usd": 2.239757,
+        "spent_usd": 2.239757,
+        "cap_usd": null
+      }
+    ]
+  },
+  {
     "date": "2026-11-24",
     "profile": "claude-tiers",
     "master": "6d4488e",

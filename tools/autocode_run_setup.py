@@ -542,7 +542,12 @@ def resolve(runner, args, parser):
             and not (args.dry_run or args.status or args.explain)
         ):
             try:  # Requirements here; planned and built in its own worktree, on --worktree-branch when named
-                build_worktree.request(state, workspace, getattr(args, "worktree_branch", None))
+                build_worktree.request(
+                    state,
+                    workspace,
+                    getattr(args, "worktree_branch", None),
+                    review_only=bool(getattr(args, "review_only", None)),
+                )
             except ValueError as error:
                 parser.error(str(error))
         task_input.assign(state, task)
