@@ -273,6 +273,10 @@ def live_setup(profile_name: str, provider: str | None = None) -> tuple[list[str
 
 
 class Driver:
+    # No triage model unless the profile names one; a driver made without __init__ (a test's) has none either.
+    triage: triage.Triage | None = None
+    brief = ""
+
     def __init__(
         self,
         project: Path,

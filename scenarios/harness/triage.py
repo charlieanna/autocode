@@ -252,7 +252,8 @@ class Triage:
         routes = current(driver.flags)
         prompt = question(self.at, stages, context)
         reply = {"answer": self.scripted, "scripted": True} if self.scripted is not None else ask(self.model, prompt)
-        picks = reply.get("answer") if isinstance(reply.get("answer"), dict) else {}
+        answer = reply.get("answer")
+        picks: dict = answer if isinstance(answer, dict) else {}
         refused = problems(picks, stages, routes)
         self.record.update(
             {
