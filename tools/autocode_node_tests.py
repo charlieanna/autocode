@@ -67,8 +67,8 @@ FLAG_OPTIONS = {
 }
 
 
-def command_words(command):
-    """A direct node --test invocation whose reporter the runner can safely own."""
+def _split_command(command) -> tuple[list[str], list[str]] | None:
+    """(env prefix words, node words) for a direct or ``env``-prefixed ``node --test`` invocation."""
     if not isinstance(command, str):
         return None
     try:
@@ -77,22 +77,30 @@ def command_words(command):
         return None
     if shell_syntax.outside_quotes(command, ";&|<>`$()\n\r"):
         return None
-    if len(words) < 2 or Path(words[0]).name not in ("node", "node.exe") or "--test" not in words:
+    offset = 0
+    if words and words[0] in npm_scripts.ENV_WORDS:
+        offset = 1
+        while offset < len(words) and npm_scripts.ASSIGNMENT.match(words[offset]):
+            if words[offset].startswith("NODE_OPTIONS="):
+                return None  # NODE_OPTIONS can inject --test-reporter, --watch, --eval, or unknown options
+            offset += 1
+    prefix, tail = words[:offset], words[offset:]
+    if len(tail) < 2 or Path(tail[0]).name not in ("node", "node.exe") or "--test" not in tail:
         return None
     if any(
         word.startswith(("--test-reporter", "--watch", "--eval", "--print"))
         or word in ("-e", "-p", "-i", "--interactive")
-        for word in words[1:]
+        for word in tail[1:]
     ):
         return None
     # --test after the end-of-options marker or a script name is just a script argument.
     index = 1
-    while index < len(words):
-        word = words[index]
+    while index < len(tail):
+        word = tail[index]
         if word == "--test":
-            return words
+            return prefix, tail
         if word in VALUE_OPTIONS:
-            if index + 1 == len(words) or words[index + 1].startswith("-"):
+            if index + 1 == len(tail) or tail[index + 1].startswith("-"):
                 return None
             index += 2
             continue
@@ -105,11 +113,19 @@ def command_words(command):
     return None
 
 
+def command_words(command, tree=None):
+    """A direct node --test invocation whose reporter the runner can safely own."""
+    del tree
+    found = _split_command(command)
+    return [*found[0], *found[1]] if found else None
+
+
 @dataclass(frozen=True)
 class Invocation:
     node: str
     arguments: tuple[str, ...]
     command: str
+    prefix: tuple[str, ...] = ()
 
     def targeted(self, files):
         """Retain the trusted runtime and options when selecting changed tests.
@@ -140,26 +156,32 @@ class Invocation:
             else:
                 saw_path = True
             index += 1
-        return shlex.join([self.node, *kept, *files])
+        return shlex.join([*self.prefix, self.node, *kept, *files])
 
 
 def parse(command):
     """Keep one direct Node test invocation; shell wrappers remain unsupported."""
-    words = command_words(command)
-    return Invocation(words[0], tuple(words[1:]), command) if words else None
+    found = _split_command(command)
+    if not found:
+        return None
+    prefix, words = found
+    return Invocation(words[0], tuple(words[1:]), command, tuple(prefix))
 
 
 def exclude_tests(command, names):
     """Build one retry of a direct Node invocation using exact leaf names."""
-    words = command_words(command)
-    if not words or not names or any(word.startswith("--test-skip-pattern") for word in words):
+    found = _split_command(command)
+    if not found or not names:
+        return None
+    prefix, words = found
+    if any(word.startswith("--test-skip-pattern") for word in words):
         return None
     if any(not name or any(ord(char) < 32 for char in name) for name in names):
         return None
     # JS and Python disagree about escaping ordinary punctuation. Quote only
     # the regex characters, and let shlex quote the full option for the shell.
     names = [re.sub(r"([.\^$*+?{}\[\]\\|()])", r"\\\1", name) for name in names]
-    return shlex.join([words[0], "--test-skip-pattern=^(?:" + "|".join(names) + ")$", *words[1:]])
+    return shlex.join([*prefix, words[0], "--test-skip-pattern=^(?:" + "|".join(names) + ")$", *words[1:]])
 
 
 def result_capture(receipt, report):
@@ -167,6 +189,15 @@ def result_capture(receipt, report):
     path = Path(report).absolute()
     if not path.is_symlink() and path.is_file() and path.stat().st_nlink == 1:
         receipt["node_capture"] = {"path": str(path), "sha256": util.file_hash(path)}
+
+
+def _command_tokens(command: str) -> list[str]:
+    words = shlex.split(command)
+    if words[:4] == ["npm", "exec", "--silent", "--call"] and len(words) == 5:
+        steps = npm_scripts.split_and(words[4])
+        if steps:
+            return [token for step in steps for token in shlex.split(step)]
+    return words
 
 
 def bound_results(receipt, root):
@@ -178,7 +209,7 @@ def bound_results(receipt, root):
             command_receipt.owned_relative(path, root) is None
             or path.stat().st_nlink != 1
             or not path.is_file()
-            or f"--test-reporter-destination={path.resolve()}" not in shlex.split(receipt["command"])
+            or f"--test-reporter-destination={path.resolve()}" not in _command_tokens(receipt["command"])
         ):
             return None
         captured = path.read_bytes()
@@ -229,11 +260,32 @@ def _reporter_options(result_path):
     ]
 
 
-def instrument(command, result_path):
-    words = command_words(command)
-    if not words:
+def _insert_after_runtime(command: str, inserted: list[str]) -> str:
+    found = _split_command(command)
+    if not found:
         return command
-    return shlex.join([words[0], *_reporter_options(result_path), *words[1:]])
+    prefix, words = found
+    head_count = len(prefix) + 1
+    parts = command.strip().split(" ", head_count)
+    if len(parts) > head_count and parts[-1].strip():
+        head = " ".join(parts[:head_count])
+        try:
+            plain = shlex.split(head) == [*prefix, words[0]]
+        except ValueError:
+            plain = False
+        if plain:
+            return " ".join([head, shlex.join(inserted), parts[-1].strip()])
+    return shlex.join([*prefix, words[0], *inserted, *words[1:]])
+
+
+def with_name_pattern(command: str, pattern: str) -> str:
+    """Insert ``--test-name-pattern`` while keeping any unquoted path globs intact."""
+    return _insert_after_runtime(command, ["--test-name-pattern", pattern])
+
+
+def instrument(command, result_path, tree=None):
+    del tree
+    return _insert_after_runtime(command, _reporter_options(result_path))
 
 
 def npm_test_declaration(command, tree):
@@ -323,7 +375,9 @@ def result_events(text):
         rows = [json.loads(line) for line in text.splitlines()]
         if len(rows) < 3 or rows[0] != {"protocol": "autocode-node-tests", "version": 1} or rows[-1] != {"type": "end"}:
             return None
-        starts, outcomes, parents = {}, {}, {}
+        open_starts: dict[tuple, list[str]] = {}
+        parents: dict[tuple[str, int], tuple[str, ...]] = {}
+        active_parents: dict[int, tuple[str, ...]] = {}
         summary = None
         counts = dict(tests=0, suites=0, passed=0, failed=0, skipped=0, todo=0, cancelled=0)
         passed, failed, skipped, collection = set(), set(), set(), set()
@@ -351,21 +405,23 @@ def result_events(text):
                 return None
             key = (file, name, depth, row["line"], row["column"])
             if kind == "start":
-                if key in starts:
-                    return None
-                parent = parents.get((file, depth - 1), ()) if depth else ()
+                for deeper in [seen_depth for seen_depth in active_parents if seen_depth >= depth]:
+                    del active_parents[deeper]
+                parent = (parents.get((file, depth - 1)) or active_parents.get(depth - 1) or ()) if depth else ()
                 if depth and not parent:
                     return None
                 names = (*parent, name)
                 # Tests of one name in one file are one identity (autocode_repeated_tests).
                 identity = file + "::" + "::".join(names)
-                starts[key] = identity
+                open_starts.setdefault(key, []).append(identity)
                 parents[file, depth] = names
+                active_parents[depth] = names
                 continue
-            if kind not in ("pass", "fail") or key not in starts or key in outcomes:
+            if kind not in ("pass", "fail") or not open_starts.get(key):
                 return None
-            outcomes[key] = kind
-            identity = starts[key]
+            identity = open_starts[key].pop(0)
+            if not open_starts[key]:
+                del open_starts[key]
             if row["test_type"] == "suite":
                 counts["suites"] += 1
                 continue
@@ -403,7 +459,7 @@ def result_events(text):
                     collection.add(identity)  # a failed hook/cancellation is not a reproduction
         if (
             summary is None
-            or starts.keys() != outcomes.keys()
+            or open_starts
             or any(
                 type(summary["counts"].get(key)) is not int or summary["counts"][key] != value
                 for key, value in counts.items()

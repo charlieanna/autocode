@@ -19,6 +19,78 @@ import shlex
 from pathlib import Path
 
 SPELLINGS = (["test"], ["t"], ["run", "test"], ["run-script", "test"])
+ENV_WORDS = ("env", "/usr/bin/env", "/bin/env")
+ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def unwrap_js_runner(
+    words: list[str] | None,
+    binaries: tuple[str, ...],
+    *,
+    scripts: tuple[str, ...] = (),
+    allow_bunx: bool = False,
+) -> list[str] | None:
+    """Return a runner's options from a direct, ``node``, ``npx --no-install``, ``pnpm``, or ``yarn`` invocation."""
+    items = list(words or [])
+    if items and Path(items[0]).name == "cross-env":
+        items = items[1:]
+    while items and ASSIGNMENT.match(items[0]):
+        if shlex.quote(items[0]) != items[0]:
+            return None  # a quoted assignment would not be rejoined as one
+        items = items[1:]
+    if not items:
+        return None
+    first = Path(items[0]).name
+    if first in binaries:
+        return items[1:]
+    if first in ("node", "node.exe") and len(items) > 1 and Path(items[1]).name in (*binaries, *scripts):
+        return items[2:]
+    if first in ("npx", "npx.cmd"):
+        rest = items[1:]
+        no_install = False
+        while rest and rest[0] in ("--no-install", "--no", "--silent", "-s"):
+            no_install = no_install or rest[0] in ("--no-install", "--no")
+            rest = rest[1:]
+        return rest[1:] if no_install and rest and Path(rest[0]).name in binaries else None
+    if first in ("pnpm", "pnpm.cmd", "yarn", "yarn.cmd"):
+        rest = items[1:]
+        while rest and rest[0] in ("--silent", "-s", "exec"):
+            rest = rest[1:]
+        return rest[1:] if rest and Path(rest[0]).name in binaries else None
+    if allow_bunx and first in ("bunx", "bunx.cmd") and len(items) > 1 and Path(items[1]).name in binaries:
+        return items[2:]
+    return None
+
+
+def local_runner_command(step: str) -> str | None:
+    """Turn one package.json runner step into a direct command using ``node_modules/.bin`` without npm."""
+    items = words(step)
+    if not items:
+        return None
+    env_prefix: list[str] = []
+    if Path(items[0]).name == "cross-env":
+        items = items[1:]
+    elif items[0] in ENV_WORDS:
+        items = items[1:]
+        while items and ASSIGNMENT.match(items[0]):
+            env_prefix.append(items.pop(0))
+        if not items:
+            return None
+    while items and ASSIGNMENT.match(items[0]):
+        env_prefix.append(items.pop(0))
+    if not items:
+        return None
+    prefix = ["env", *env_prefix] if env_prefix else []
+    first = Path(items[0]).name
+    if Path(items[0]).name in ("vitest", "vitest.cmd") or (
+        first in ("pnpm", "pnpm.cmd", "yarn", "yarn.cmd", "npx", "npx.cmd") and "vitest" in items
+    ):
+        # Coverage and typecheck flags belong to whole-suite validation, not fast per-test/mutant selection.
+        items = [w for w in items if w not in ("--coverage", "--typecheck")]
+    if first in ("vitest", "vitest.cmd", "jest", "jest.cmd", "mocha", "mocha.js", "mocha.cmd"):
+        runner = first.removesuffix(".cmd").removesuffix(".js")
+        return shlex.join([*prefix, "npx", "--no-install", runner, *items[1:]])
+    return shlex.join([*prefix, *items])
 
 
 def words(command) -> list[str] | None:

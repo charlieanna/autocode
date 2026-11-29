@@ -45,59 +45,74 @@ _OWNED = frozenset(
     }
 )
 _SHORT_OWNED = frozenset({"-R", "-O", "-w", "-h", "-V"})
+_DISPLAY_REPORTERS = frozenset({"spec", "dot", "min", "list", "nyan", "progress", "landing"})
+_JS_SUFFIXES = (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts")
 
 
-def _mocha(words) -> bool:
+def _mocha(words, *, allow_display_reporter: bool = False) -> bool:
     """Whether ``words`` are one Mocha invocation whose reporter AutoCode can own."""
-    words = list(words or [])
-    if words and Path(words[0]).name == "cross-env":
-        words = words[1:]
-    while words and _ASSIGNMENT.match(words[0]):
-        if shlex.quote(words[0]) != words[0]:
-            return False
-        words = words[1:]
-    if not words:
+    options = npm_scripts.unwrap_js_runner(words, ("mocha", "mocha.js", "mocha.cmd"), allow_bunx=True)
+    if options is None or "--" in options:
         return False
-    first = Path(words[0]).name
-    if first in ("mocha", "mocha.js", "mocha.cmd"):
-        options = words[1:]
-    elif first in ("node", "node.exe") and len(words) > 1 and Path(words[1]).name in ("mocha", "mocha.js"):
-        options = words[2:]
-    elif first in ("npx", "npx.cmd", "pnpm", "pnpm.cmd", "yarn", "yarn.cmd"):
-        rest = words[1:]
-        while rest and rest[0] in ("--no-install", "--no", "--silent", "-s"):
-            rest = rest[1:]
-        if not rest or Path(rest[0]).name not in ("mocha", "mocha.cmd"):
-            return False
-        options = rest[1:]
-    elif first in ("bunx", "bunx.cmd") and len(words) > 1 and Path(words[1]).name in ("mocha", "mocha.cmd"):
-        options = words[2:]
-    else:
-        return False
-    return "--" not in options and not any(
-        word in _SHORT_OWNED or word.lstrip("-").split("=", 1)[0].lower().replace("-", "") in _OWNED
-        for word in options
-        if word.startswith("-")
-    )
+    index = 0
+    while index < len(options):
+        word = options[index]
+        if word.startswith("-"):
+            if allow_display_reporter and word in ("--reporter", "-R"):
+                if index + 1 >= len(options) or options[index + 1] not in _DISPLAY_REPORTERS:
+                    return False
+                index += 2
+                continue
+            if allow_display_reporter and word.startswith(("--reporter=", "-R=")):
+                if word.split("=", 1)[1] not in _DISPLAY_REPORTERS:
+                    return False
+                index += 1
+                continue
+            key = word.lstrip("-").split("=", 1)[0].lower().replace("-", "")
+            if word in _SHORT_OWNED or key in _OWNED:
+                return False
+        index += 1
+    return True
 
 
-def command_words(command, tree=None) -> list[str] | None:
+def command_words(command, tree=None, *, from_script: bool = False) -> list[str] | None:
     """The words of a plain Mocha command, or of a single-step ``npm test`` in ``tree``; else None."""
     words = npm_scripts.words(command)
-    if _mocha(words):
+    if _mocha(words, allow_display_reporter=from_script):
         return words
     found = npm_scripts.test_script(command, tree)
     if found is None:
         return None
     script = npm_scripts.words(found[0].get("test"))
-    if script is None or not _mocha([*script, *found[1]]):
+    if script is None or not _mocha([*script, *found[1]], allow_display_reporter=True):
         return None
     return words
 
 
-def instrument(command, result_path, tree=None) -> str:
+def local_command(step: str) -> str | None:
+    """Convert a package.json Mocha step into a direct ``npx --no-install mocha`` command without display ``-R``."""
+    raw = npm_scripts.local_runner_command(step)
+    words = npm_scripts.words(raw) if raw else None
+    if not words:
+        return None
+    cleaned: list[str] = []
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if word in ("--reporter", "-R") and index + 1 < len(words) and words[index + 1] in _DISPLAY_REPORTERS:
+            index += 2
+            continue
+        if word.startswith(("--reporter=", "-R=")) and word.split("=", 1)[1] in _DISPLAY_REPORTERS:
+            index += 1
+            continue
+        cleaned.append(word)
+        index += 1
+    return shlex.join(cleaned)
+
+
+def instrument(command, result_path, tree=None, *, from_script: bool = False) -> str:
     """``command`` writing Mocha's JSON report to ``result_path``; other commands are returned as written."""
-    words = command_words(command, tree)
+    words = command_words(command, tree, from_script=from_script)
     if not words:
         return command
     if Path(words[0]).name in ("npm", "npm.cmd") and "--" not in words:
@@ -134,11 +149,36 @@ def _test_label(title: object, full_title: object) -> str | None:
     return full_title
 
 
+def _single_test_file(tree) -> str | None:
+    """When Mocha < 7 omits ``file``, attribute only if ``test/`` or ``tests/`` holds a single JS/TS file."""
+    if tree is None:
+        return None
+    root = Path(tree).resolve()
+    candidates: list[str] = []
+    for folder_name in ("test", "tests"):
+        folder = root / folder_name
+        if not folder.is_dir() or folder.is_symlink():
+            continue
+        for current, dirs, names in folder.walk() if hasattr(folder, "walk") else []:
+            del current, dirs, names
+        for item in sorted(folder.rglob("*")):
+            if item.is_symlink() or not item.is_file():
+                continue
+            rel = item.relative_to(root)
+            if any(part.startswith(".") or part == "node_modules" for part in rel.parts):
+                continue
+            if PurePosixPath(rel.as_posix()).suffix in _JS_SUFFIXES:
+                candidates.append(rel.as_posix())
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def results(path, tree=None, output_path=None) -> dict | None:
     """Complete per-test results from one Mocha JSON report, or None for absent or inconsistent evidence."""
-    del output_path
+    source = Path(path) if path and Path(path).is_file() else (Path(output_path) if output_path else None)
+    if source is None or not source.is_file():
+        return None
     try:
-        report = json.loads(Path(path).read_text())
+        report = json.loads(source.read_text())
     except (OSError, ValueError):
         return None
     if not isinstance(report, dict):
@@ -170,12 +210,19 @@ def results(path, tree=None, output_path=None) -> dict | None:
     if not tests and not failures:
         return None
 
+    # Mocha < 7 writes JSON without per-test "file" keys; accept only when unambiguous (single test file).
+    fallback_file: str | None = None
+    if all(
+        "file" not in item for bucket in (tests, passes, pending, failures) for item in bucket if isinstance(item, dict)
+    ):
+        fallback_file = _single_test_file(tree)
+
     key_to_id: dict[tuple[str, str], str] = {}
     seen_ids: set[str] = set()
     for item in tests:
         if not isinstance(item, dict):
             return None
-        rel = _relative(item.get("file"), tree)
+        rel = _relative(item.get("file"), tree) if "file" in item else fallback_file
         label = _test_label(item.get("title"), item.get("fullTitle"))
         if rel is None or label is None:
             return None
@@ -197,7 +244,7 @@ def results(path, tree=None, output_path=None) -> dict | None:
         for item in bucket:
             if not isinstance(item, dict):
                 return None
-            rel = _relative(item.get("file"), tree)
+            rel = _relative(item.get("file"), tree) if "file" in item else fallback_file
             full_title = item.get("fullTitle")
             if rel is None or not isinstance(full_title, str) or (rel, full_title) not in key_to_id:
                 return None
@@ -210,7 +257,7 @@ def results(path, tree=None, output_path=None) -> dict | None:
         full_title = item.get("fullTitle")
         if not isinstance(full_title, str) or not full_title.strip():
             return None
-        rel = _relative(raw_file, tree)
+        rel = _relative(raw_file, tree) if "file" in item else fallback_file
         if raw_file and rel is None:
             return None
         key = (rel or "", full_title)

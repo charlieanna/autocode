@@ -190,8 +190,9 @@ def prepare(framework, command, tree, evidence_dir, *, workspace=None) -> dict |
             return None
         evidence_dir.mkdir(parents=True, exist_ok=True)
         report_dir = evidence_dir / "vitest"
+        enable = "" if "--coverage" in command.split() else " --coverage"
         wrapped = (
-            f"{command} --coverage --coverage.reporter=json --coverage.reportsDirectory={shlex.quote(str(report_dir))}"
+            f"{command}{enable} --coverage.reporter=json --coverage.reportsDirectory={shlex.quote(str(report_dir))}"
         )
         return {"tool": "vitest", "command": wrapped, "finalize": None, "report": report_dir / "coverage-final.json"}
     if name in ("unittest", "pytest", "go", "node", "vitest"):

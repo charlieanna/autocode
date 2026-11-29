@@ -67,23 +67,8 @@ _STATES = {
 
 def _jest(words) -> bool:
     """Whether ``words`` are one Jest run whose report the runner can own."""
-    words = list(words or [])
-    if words and Path(words[0]).name == "cross-env":
-        words = words[1:]
-    while words and _ASSIGNMENT.match(words[0]):
-        if shlex.quote(words[0]) != words[0]:
-            return False  # a quoted assignment would not be rejoined as one
-        words = words[1:]
-    if not words:
-        return False
-    first = Path(words[0]).name
-    if first in ("jest", "jest.cmd"):
-        options = words[1:]
-    elif first in ("node", "node.exe") and len(words) > 1 and Path(words[1]).name in ("jest", "jest.js"):
-        options = words[2:]
-    elif first in ("npx", "npx.cmd") and words[1:3] == ["--no-install", "jest"]:
-        options = words[3:]
-    else:
+    options = npm_scripts.unwrap_js_runner(words, ("jest", "jest.cmd"), scripts=("jest.js",))
+    if options is None:
         return False
     return "--" not in options and not any(
         word in ("-o", "-f", "-h", "-v") or word.lstrip("-").split("=", 1)[0].lower().replace("-", "") in _OWNED

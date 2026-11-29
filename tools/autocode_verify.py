@@ -2314,7 +2314,7 @@ def verify(
     elif not (sources or support or preserve or ambiguous):
         fail.append("Only test files changed; a fix must change product code")
     deleted = python_tests.deleted_test_files(
-        (p for p in tests if changes[p] == "deleted"), lambda p: _read_git(workspace, "show", f"{base}:{p}")
+        (p for p in tests if changes[p] == "deleted"), lambda p: _read_git(workspace, "show", f"{base}:{p}"), replaced
     )
     if deleted:
         fail.append("Existing test files were deleted: " + ", ".join(deleted))

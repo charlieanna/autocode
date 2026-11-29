@@ -1157,6 +1157,9 @@ def abandon(state: RunState, error: str) -> tuple[str, str]:
     A failing proof's classification has no pause of its own: its review runs, and the status returned is empty.
     """
     request = state.pop("stuck_investigation")
+    if ((state.get("pending_report_repair") or {}).get("original") or {}).get("stage") == STAGE:
+        stale = state.pop("pending_report_repair")
+        state.setdefault("report_repair_archive", []).append({**stale, "abandoned_error": error})
     used = release_route(state)
     entry = next(row for row in reversed(state["stuck_investigations"]) if row["identity"] == request["identity"])
     entry.update(outcome="investigation_failed", error=error, model=used.get("model"), finished_at=now())

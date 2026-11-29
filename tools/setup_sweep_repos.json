@@ -290,12 +290,12 @@
       "prepare": [
         "if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; elif [ -f yarn.lock ]; then yarn install --frozen-lockfile; elif [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi"
       ],
-      "note": "Open: npm test chains node --test with a type check, and the chain's node:test results are not read.",
+      "note": "No JS coverage tool (c8) is installed in the project, so coverage is none.",
       "expect": {
         "runner": "node",
         "base": "passing",
-        "targeted": false,
-        "mutation": false,
+        "targeted": true,
+        "mutation": true,
         "coverage": null
       }
     },
@@ -341,13 +341,12 @@
       "prepare": [
         "if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; elif [ -f yarn.lock ]; then yarn install --frozen-lockfile; elif [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi"
       ],
-      "note": "Open: npm test chains lint with pnpm vitest run, and a runner started through pnpm is not read.",
       "expect": {
         "runner": "vitest",
         "base": "passing",
-        "targeted": false,
-        "mutation": false,
-        "coverage": null
+        "targeted": true,
+        "mutation": true,
+        "coverage": "vitest"
       }
     },
     {
@@ -358,12 +357,12 @@
       "prepare": [
         "if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; elif [ -f yarn.lock ]; then yarn install --frozen-lockfile; elif [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi"
       ],
-      "note": "Open: mocha 2 writes its JSON report to standard output, which AutoCode does not read.",
+      "note": "No JS coverage tool is installed in the project, so coverage is none.",
       "expect": {
         "runner": "mocha",
-        "base": "broken",
-        "targeted": false,
-        "mutation": false,
+        "base": "passing",
+        "targeted": true,
+        "mutation": true,
         "coverage": null
       }
     },
@@ -375,12 +374,12 @@
       "prepare": [
         "if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; elif [ -f yarn.lock ]; then yarn install --frozen-lockfile; elif [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi"
       ],
-      "note": "Open: npm test runs mocha with --reporter spec, whose results AutoCode does not read.",
+      "note": "No Mocha coverage wrapper is used by diff_coverage, so coverage is none.",
       "expect": {
         "runner": "mocha",
         "base": "passing",
-        "targeted": false,
-        "mutation": false,
+        "targeted": true,
+        "mutation": true,
         "coverage": null
       }
     },
@@ -392,13 +391,12 @@
       "prepare": [
         "if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; elif [ -f yarn.lock ]; then yarn install --frozen-lockfile; elif [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi"
       ],
-      "note": "Open: the node:test results of this suite are not read.",
       "expect": {
         "runner": "node",
-        "base": "broken",
-        "targeted": false,
-        "mutation": false,
-        "coverage": null
+        "base": "passing",
+        "targeted": true,
+        "mutation": true,
+        "coverage": "c8"
       }
     },
     {
@@ -443,7 +441,7 @@
       "prepare": [
         "if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; elif [ -f yarn.lock ]; then yarn install --frozen-lockfile; elif [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi"
       ],
-      "note": "Open: tap reports 'no tests found' for every file in the clean copy.",
+      "note": "At this commit tap 16 uses esm@3 and spawn-wrap, which fail to load tests on Node 22+, so tap reports 'no tests found' in the clean copy.",
       "expect": {
         "runner": "npm",
         "base": "failing",
@@ -477,13 +475,12 @@
       "prepare": [
         "if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; elif [ -f yarn.lock ]; then yarn install --frozen-lockfile; elif [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi"
       ],
-      "note": "Open: npm test chains lint with vitest run, and a test of an npm script chain is not narrowed.",
       "expect": {
         "runner": "vitest",
         "base": "passing",
-        "targeted": false,
-        "mutation": false,
-        "coverage": null
+        "targeted": true,
+        "mutation": true,
+        "coverage": "vitest"
       }
     },
     {
@@ -1003,13 +1000,12 @@
       "prepare": [
         "if [ -f pnpm-lock.yaml ]; then pnpm install --frozen-lockfile; elif [ -f yarn.lock ]; then yarn install --frozen-lockfile; elif [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi"
       ],
-      "note": "Open: npm test chains lint with vitest run, and a test of an npm script chain is not narrowed.",
       "expect": {
         "runner": "vitest",
         "base": "passing",
-        "targeted": false,
-        "mutation": false,
-        "coverage": null
+        "targeted": true,
+        "mutation": true,
+        "coverage": "vitest"
       }
     },
     {

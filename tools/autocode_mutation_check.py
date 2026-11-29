@@ -439,7 +439,7 @@ def _collect(
     if not tests and not observe:
         return record("no judged test is named after a due case, so the mutation check ran no test")
     python = framework_name in PYTHON_FRAMEWORKS
-    narrowed = command if observe else proof_stability.narrow(framework_name, command, tests)
+    narrowed = command if observe else proof_stability.narrow(framework_name, command, tests, tree=tree)
     if not narrowed or (python and python_tests.parse(narrowed, include_owned=True) is None):
         return record(
             "this runner cannot select the proving tests alone, so the mutation check ran no test",
@@ -626,7 +626,7 @@ def _collect(
             # only the tests that killed it, which is usually one fast test that stops at its failure.
             killers = _killers(prior, mutant_tests)
             narrowed_kill = (
-                proof_stability.narrow(framework_name, command, killers) if killers and not observe else None
+                proof_stability.narrow(framework_name, command, killers, tree=tree) if killers and not observe else None
             )
             if narrowed_kill and (not python or python_tests.parse(narrowed_kill, include_owned=True) is not None):
                 confirm_sites[mutant.id] = (killers, narrowed_kill)

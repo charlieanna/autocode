@@ -61,9 +61,18 @@ def empty_package_marker(path: str, source: str) -> bool:
         return False
 
 
-def deleted_test_files(paths, read):
-    """Keep deleted coverage, excluding only proven empty Python package markers."""
-    return [path for path in paths if Path(path).name != "__init__.py" or not empty_package_marker(path, read(path))]
+def deleted_test_files(paths, read, replaced=None, *, base_suite=None):
+    """Keep deleted coverage, excluding proven empty Python package markers and plan-superseded test files."""
+    results = ((base_suite or {}).get("receipt") or {}).get("results") if isinstance(base_suite, dict) else None
+    kept = []
+    for path in paths:
+        source = read(path)
+        if Path(path).name == "__init__.py" and empty_package_marker(path, source):
+            continue
+        if replaced is not None and project_kinds.file_tests_replaced(path, source, replaced, base_results=results):
+            continue
+        kept.append(path)
+    return kept
 
 
 def pytest_case_names(cases, tree):

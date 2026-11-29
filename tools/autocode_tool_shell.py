@@ -75,9 +75,9 @@ def search_path(runtime: dict, path: str) -> str:
     return str(Path(runtime["alias"]).parent) + os.pathsep + path
 
 
-# The selected toolchain may pass a nonsecret Rustup selection; its home is
+# The selected toolchain may pass nonsecret Rustup or JDK selections; Rustup's home is
 # replaced with owned scratch metadata and read-only selected toolchains.
-TOOL_VARIABLES = ("RUSTUP_HOME", "RUSTUP_TOOLCHAIN")
+TOOL_VARIABLES = ("RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "JAVA_HOME")
 
 
 def _rustup_settings(source):

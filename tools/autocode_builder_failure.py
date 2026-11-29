@@ -12,8 +12,10 @@ it before a writer or diagnosis call, and retires it only on changed bound work.
 from __future__ import annotations
 
 import copy
+import functools
 import json
 import shlex
+import subprocess
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -367,17 +369,35 @@ def finalize(state: RunState, record, *, enabled):
         state["stuck_investigation"]["resolver_continuation"] = pending["resolver_continuation"]
 
 
+@functools.lru_cache(maxsize=1)
+def _sandbox_exec_unavailable() -> str | None:
+    try:
+        probe = subprocess.run(
+            ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny file-write*)", "/bin/sh", "-c", ":"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        return f"Read-only classification probe containment could not run sandbox-exec: {error}"
+    if probe.returncode:
+        detail = (probe.stderr.strip().splitlines() or ["no message"])[-1][:200]
+        return f"Read-only classification probe containment cannot start a sandbox here (exit {probe.returncode}: {detail})"
+    return None
+
+
 def probe_containment_error():
     """None when a classification probe can be held read-only, else why not.
 
-    Platforms without macOS sandbox-exec cannot deny write/read/restore forgery
-    during a probe. Callers fail closed there: the Investigator states an
-    untestable advisory cause instead of a shown probe (see readonly_probe).
+    Platforms without macOS sandbox-exec (or processes already inside an outer Seatbelt sandbox
+    that denies nested sandbox_apply) cannot deny write/read/restore forgery during a probe.
+    Callers fail closed there: the Investigator states an untestable advisory cause instead of a
+    shown probe (see readonly_probe).
     """
     sandbox = Path("/usr/bin/sandbox-exec")
     if sys.platform != "darwin" or not sandbox.is_file():
         return "Read-only classification probe containment is unavailable on this platform"
-    return None
+    return _sandbox_exec_unavailable()
 
 
 def readonly_probe(command):

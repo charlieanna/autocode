@@ -222,6 +222,11 @@ def replaced(state: RunState):
     return (lambda test_id: any(matches(entry, test_id) for entry in entries)) if entries else None
 
 
+declared_names = project_kinds.declared_test_names
+declared_ids = project_kinds.declared_test_ids
+file_replaced = project_kinds.file_tests_replaced
+
+
 def edited(entry, changed) -> bool:
     """Whether the change edits a superseded test: its file, or a test file that holds no code.
 

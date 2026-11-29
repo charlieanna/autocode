@@ -86,12 +86,15 @@ _GUARD_COMMAND = re.compile(r"runs?\s+`([^`\n]+)`(?:\s.*)?", re.DOTALL | re.IGNO
 
 
 def guard_command(method) -> str | None:
-    """The command of a guard written as "run" and a command in backticks, for a project whose runner names
-    no test (autocode_command_guards), or None. Such a criterion names no test, so it is not one of ``plan_cases``."""
+    """The command of a guard written as ``guard: run `...``` (or ``suite: run `...```), for a project whose
+    runner names no test (autocode_command_guards), or None. Such a criterion names no test, so it is not one
+    of ``plan_cases``."""
     text = str(method or "").strip()
-    if mark(text) != GUARD_MARK:
+    lowered = text.lower()
+    prefix = GUARD_MARK if lowered.startswith(GUARD_MARK) else "suite:" if lowered.startswith("suite:") else None
+    if prefix is None:
         return None
-    found = _GUARD_COMMAND.fullmatch(text[len(GUARD_MARK) :].strip())
+    found = _GUARD_COMMAND.fullmatch(text[len(prefix) :].strip())
     return found.group(1).strip() or None if found else None
 
 

@@ -553,12 +553,26 @@ def replay(state: RunState, workspace, out, scratch_run, *, timeout, run_check=N
             )
 
         result["candidate"] = run("candidate")
+        replaced_fn = superseded_tests.replaced(state)
+        superseded_deleted: set[str] = set()
         with store.opened(record, workspace) as original_root:
+            if replaced_fn is not None:
+                superseded_deleted = {
+                    name
+                    for name in changed
+                    if name in record["files"]
+                    and "symlink" not in record["files"][name]
+                    and not (Path(workspace) / name).exists()
+                    and not (Path(workspace) / name).is_symlink()
+                    and superseded_tests.file_replaced(
+                        name, path_in(original_root, name).read_text(errors="replace"), replaced_fn
+                    )
+                }
             overlays = {
                 "files": {
                     name: str(path_in(original_root, name))
                     for name, value in record["files"].items()
-                    if "symlink" not in value and name not in support
+                    if "symlink" not in value and name not in support and name not in superseded_deleted
                 }
             }
             links = {
@@ -617,6 +631,10 @@ def replay(state: RunState, workspace, out, scratch_run, *, timeout, run_check=N
             if excused:
                 result["verdict"] = "PASS"
                 result["superseded"] = {"tests": _listed(replaced, changed), "excused_failures": excused}
+        if superseded_deleted and result["verdict"] == "PASS":
+            result.setdefault("superseded", {"tests": _listed(replaced, changed), "excused_failures": []})[
+                "deleted_files"
+            ] = sorted(superseded_deleted)
         if (
             result["verdict"] == "FAIL"
             and outcomes["candidate"]["outcome"] == check_outcome.PASSED
