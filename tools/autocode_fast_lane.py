@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 
 try:
     from . import autocode_adaptive_planning as adaptive
+    from . import autocode_auto_lane as auto_lane
     from . import autocode_brief_obligations as brief_obligations
     from . import autocode_goals as goals
     from . import autocode_progressive_state as progressive_state
@@ -50,6 +51,7 @@ try:
     from . import autocode_util as util
 except ImportError:
     import autocode_adaptive_planning as adaptive
+    import autocode_auto_lane as auto_lane
     import autocode_brief_obligations as brief_obligations
     import autocode_goals as goals
     import autocode_progressive_state as progressive_state
@@ -85,6 +87,7 @@ def add_argument(parser) -> None:
 
 
 def enabled(state: RunState) -> bool:
+    """Whether the person chose the fast lane (``--fast-lane``); the auto lane's choice is autocode_auto_lane."""
     return bool((state.get("settings") or {}).get(SETTING))
 
 
@@ -171,7 +174,10 @@ def after_draft(state: RunState, stage, record, *, queue) -> dict | None:
     ``queue`` is autocode_resolver_human.queue. Returns the decision, or None when the fast lane does not apply
     (another stage, a run without the lane, a draft that waits on questions or is not headed for review).
     """
-    if stage != STAGE or not enabled(state) or state.get("next_stage") != "review_plan":
+    chosen = enabled(state)
+    if stage != STAGE or not (chosen or auto_lane.lane(state) == auto_lane.FAST):
+        return None
+    if state.get("next_stage") != "review_plan":
         return None
     settings = state.get("settings") or {}
     if not settings.get("joint_planning") or not adaptive.enabled(state) or role_names.planning_flow(state) == "v2":
@@ -181,6 +187,18 @@ def after_draft(state: RunState, stage, record, *, queue) -> dict | None:
     if not isinstance(planning, dict) or not isinstance(contract, dict) or planning.get("adaptive"):
         return None  # only the first draft of a planning cycle; a revision is reviewed as usual
     decision = decide(state, contract["body"])
+    if not chosen:
+        # The auto lane chose the fast lane for the run; this cycle's draft must still qualify (a follow-up's may not).
+        found = auto_lane.reasons(state, contract["body"])
+        decision = {**decision, "auto_lane": True}
+        if found:
+            reasons = [*found, *decision["reasons"]]
+            text = "; ".join(
+                [*(auto_lane.REASONS[reason] for reason in found), *(REASONS[r] for r in decision["reasons"])]
+            )
+            decision = {**decision, "skip_plan_review": False, "reasons": reasons, "text": text}
+        elif decision["skip_plan_review"]:
+            decision = {**decision, "text": auto_lane.SKIP_TEXT}
     planning["fast_lane"] = decision
     if not decision["skip_plan_review"]:
         return decision

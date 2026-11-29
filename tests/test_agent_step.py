@@ -181,7 +181,7 @@ class StepCommandLine(unittest.TestCase):
         return json.loads(self.step(*args, env=env).stdout)
 
     def confirmed(self, asked: dict) -> dict:
-        """Confirm what Requirements understood, the first stop of a run in the default (Slow lane) mode."""
+        """Confirm what Requirements understood, the first stop of a run in the default (Auto) mode."""
         question = understanding(self, asked)
         token = {"AUTOCODE_RESOLVER_TOKEN": asked["needs"]["resolver_token"]}
         return self.summary(
@@ -458,7 +458,9 @@ class AgentStepTests(unittest.TestCase):
                 self.assertEqual((*modes[mode], "--build-in-worktree"), self.started_with(mode=mode))
         self.assertEqual((*modes["review"], "--build-in-worktree"), self.started_with(mode="review"))
         with mock.patch.object(agent_step.AgentStep, "_list", side_effect=self.listed):
-            with self.assertRaisesRegex(agent_step.StepError, r"mode must be one of full \(Slow lane\), fast"):
+            with self.assertRaisesRegex(
+                agent_step.StepError, r"mode must be one of auto \(Auto\), full \(Slow lane\), fast"
+            ):
                 self.step.start("Add a --json flag", mode="fastest")
 
     def test_the_lists_a_start_reads_are_the_cores_own(self):
@@ -476,7 +478,7 @@ class AgentStepTests(unittest.TestCase):
             ["git", "-C", str(self.workspace), *identity, "commit", "-q", "--allow-empty", "-m", "b"], check=True
         )
         with mock.patch.object(agent_step.AgentStep, "_list", spy):
-            self.assertEqual(["--joint-planning", "--spec-first"], self.step._mode_args(None))
+            self.assertEqual(["--joint-planning", "--spec-first", "--auto-lane"], self.step._mode_args(None))
             self.assertEqual(["--build-in-worktree"], self.step._place_args())
             self.assertIn("--review-only", self.step._mode_args(None, reviews=True))
         self.assertEqual(["modes", "list", "--json"], read[0])

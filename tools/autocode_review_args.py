@@ -2,10 +2,12 @@
 
 try:
     from . import autocode_approval_provenance as approval_provenance
+    from . import autocode_auto_lane as auto_lane
     from . import autocode_fast_lane as fast_lane
     from . import autocode_review_routing as review_routing
 except ImportError:
     import autocode_approval_provenance as approval_provenance
+    import autocode_auto_lane as auto_lane
     import autocode_fast_lane as fast_lane
     import autocode_review_routing as review_routing
 
@@ -13,6 +15,7 @@ except ImportError:
 def add_arguments(parser):
     review_routing.add_argument(parser)
     fast_lane.add_argument(parser)
+    auto_lane.add_argument(parser)
     parser.add_argument(
         "--approve-review",
         action="append",

@@ -183,7 +183,7 @@ class FinishedWithoutBuildingTests(unittest.TestCase):
 class PlanOnlyModeTests(unittest.TestCase):
     def test_the_mode_list_offers_plan_only_with_the_full_planning_flow(self):
         modes = {mode["id"]: mode for mode in run_modes.view()["modes"]}
-        self.assertEqual("full", run_modes.view()["default"])
+        self.assertEqual("auto", run_modes.view()["default"])
         mode = modes["plan"]
         self.assertEqual("Plan only", mode["label"])
         self.assertEqual([*modes["full"]["start_args"], "--plan-only"], mode["start_args"])

@@ -72,9 +72,9 @@ shows you these at each stop.
 
 A new run starts the way a new chat in the VS Code client does, from the core's own
 lists, passed unchanged: with the start flags of the run mode you chose (`--mode`,
-MCP `mode`, an id from `autocode modes list`: `full`, the Slow lane and the default;
-`fast`, the Fast lane; `plan`, Plan only; `review`, Review only), and of the default
-place a new chat in the folder works (`autocode worktrees list`): in a Git checkout,
+MCP `mode`, an id from `autocode modes list`: `auto`, the default, where AutoCode picks
+the lane from the first plan; `full`, the Slow lane; `fast`, the Fast lane; `plan`, Plan
+only; `review`, Review only), and of the default place a new chat in the folder works (`autocode worktrees list`): in a Git checkout,
 a worktree and branch of its own. So a run in the default mode first confirms what
 Requirements understood, and its change is on its own branch, never in your folder.
 A review (`--workflow review` or the `review` mode) runs in the Review only mode and

@@ -175,6 +175,33 @@ because a cited check matched no executed event) cost what the Tester and the Co
 9 s) cost together, so on this task the saving came from planning. One run per side, so the numbers show the
 size of the effect, not its spread.
 
+## Auto lane
+
+`--auto-lane` (new runs only, owner decision 2026-11-29) lets AutoCode pick the lane, so a person who does not
+know or care how small the task is never has to. VS Code and the terminal chat offer it as the **Auto** run mode,
+the default; the **Slow lane** and **Fast lane** stay exactly as above when the person picks one.
+
+The Planner's first complete draft decides, once per run, from facts read from the run and never asked of a
+model (`tools/autocode_auto_lane.py`):
+
+- Requirements judged the request clear;
+- the job is a build or a bug fix, the kinds the paired runs measured (a review, design or discussion keeps the
+  slow lane);
+- the plan is small: one milestone at most and four files at most (`plan_size`);
+- it touches no file the run's `sensitive-paths` names;
+- no explicit milestone time budget asks for the separate checkpoint reviews.
+
+When all hold, the run takes the fast lane: the combined review policy is written into the plan you approve, and
+the draft goes to your approval without a Plan Reviewer call unless the fast lane itself would review it. Any
+other plan takes the slow lane: the Plan Reviewer, then a Tester and a Completion Reviewer. A first draft that
+still asks you a question decides nothing; a plan approved before a complete draft decided keeps the slow lane.
+The decision, its reasons, the plan's size and the request's clarity are saved as `settings.auto_lane`, and
+`stage_decisions` shows the skipped planning reviews with "auto lane: the plan is small and clear". A follow-up
+keeps the run's lane; on a fast-lane run its draft skips the Plan Reviewer only when it qualifies too.
+
+The owner made the measured proof the condition for AutoCode choosing a lane: the same small catalog tasks run on
+both lanes, scored by their hidden tests ([paired runs](bugs/auto-lane-paired-runs.md)).
+
 ## Comparing it with today's pipeline
 
 `scenarios/run.py plan-compare` plans each request in `scenarios/planning.toml`

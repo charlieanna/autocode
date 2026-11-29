@@ -336,6 +336,23 @@ PROFILES = {
         "effort": {role: "medium" for role in ROLES},
         "extra": ["--max-stage-seconds", "1200", "--investigator-model", "claude-opus-5-5"],
     },
+    # The same Claude Code tiers on the fast lane (--fast-lane, docs/adaptive-planning.md#fast-lane): no Plan
+    # Reviewer on the first draft and one combined review. Paired with claude-tiers to measure what the fast lane
+    # changes on the same tasks before AutoCode may take it by itself (#4251).
+    "claude-tiers-fast": {
+        "provider": "claude",
+        "models": {
+            "requirements": "claude-sonnet-5-5",
+            "planner": "claude-sonnet-5-5",
+            "reviewer": "claude-opus-5-5",
+            "builder": "claude-haiku-4-5-20251001",
+            "validator": "claude-sonnet-5-5",
+            "resolver": "claude-opus-5-5",
+            "completion": "claude-opus-5-5",
+        },
+        "effort": {role: "medium" for role in ROLES},
+        "extra": ["--max-stage-seconds", "1200", "--investigator-model", "claude-opus-5-5", "--fast-lane"],
+    },
 }
 
 # AutoCode's CLI still names these flags after the internal stage names (see docs/models.md).

@@ -43,8 +43,9 @@ def configured(settings: dict, requested, *, started: bool) -> str:
     return selected
 
 
-def contract_body(state: RunState, body: dict) -> dict:
-    if (state.get("settings") or {}).get(SETTING) != "combined":
+def contract_body(state: RunState, body: dict, *, combined: bool = False) -> dict:
+    """The body with the combined review disclosed; ``combined`` is a run switching to it with this draft."""
+    if not combined and (state.get("settings") or {}).get(SETTING) != "combined":
         return body
     result = copy.deepcopy(body)
     constraints = result.setdefault("constraints", [])

@@ -32,19 +32,22 @@ class RunModeListTests(unittest.TestCase):
         # "fast" is the fast lane the person picks for a small task (owner decision 2026-11-26), beside the slow
         # lane "full" (autocode_fast_lane).
         # "review" reviews a change and writes only its findings (owner decision 2026-11-27, autocode_review_only).
-        self.assertEqual(["full", "fast", "plan", "review"], [mode["id"] for mode in listed["modes"]])
+        # "auto", the default, lets AutoCode pick the lane from the first plan (owner decision 2026-11-29,
+        # autocode_auto_lane).
+        self.assertEqual(["auto", "full", "fast", "plan", "review"], [mode["id"] for mode in listed["modes"]])
         self.assertEqual(
-            ["Slow lane", "Fast lane", "Plan only", "Review only"], [mode["label"] for mode in listed["modes"]]
+            ["Auto", "Slow lane", "Fast lane", "Plan only", "Review only"], [mode["label"] for mode in listed["modes"]]
         )
-        self.assertEqual(["--joint-planning", "--spec-first", "--review-only"], listed["modes"][3]["start_args"])
-        self.assertEqual(["--joint-planning", "--spec-first", "--fast-lane"], listed["modes"][1]["start_args"])
-        self.assertEqual("full", listed["default"])
+        self.assertEqual(["--joint-planning", "--spec-first", "--auto-lane"], listed["modes"][0]["start_args"])
+        self.assertEqual(["--joint-planning", "--spec-first", "--review-only"], listed["modes"][4]["start_args"])
+        self.assertEqual(["--joint-planning", "--spec-first", "--fast-lane"], listed["modes"][2]["start_args"])
+        self.assertEqual("auto", listed["default"])
         for mode in listed["modes"]:
             self.assertEqual({"id", "label", "description", "start_args", "spend_confirmation"}, set(mode))
             self.assertTrue(all(word.startswith("--") for word in mode["start_args"]), mode)
             self.assertNotIn("--no-spec-first", mode["start_args"], "no mode skips the Requirements conversation")
-        self.assertEqual(["--joint-planning", "--spec-first"], listed["modes"][0]["start_args"])
-        self.assertEqual(["planning"] * 4, [mode["spend_confirmation"] for mode in listed["modes"]])
+        self.assertEqual(["--joint-planning", "--spec-first"], listed["modes"][1]["start_args"])
+        self.assertEqual(["planning"] * 5, [mode["spend_confirmation"] for mode in listed["modes"]])
 
     def test_a_listed_mode_cannot_be_changed_through_the_view(self):
         self.listed()["modes"][0]["start_args"].append("--auto-approve")

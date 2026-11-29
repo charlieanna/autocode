@@ -96,8 +96,8 @@ TOOLS: tuple[dict[str, Any], ...] = (
                 },
                 "mode": {
                     "type": "string",
-                    "description": "The run mode the person chose, by id: full (Slow lane, the default), fast "
-                    "(Fast lane), plan (Plan only: ends at the accepted plan) or review (Review only: changes "
+                    "description": "The run mode the person chose, by id: auto (Auto: AutoCode picks the lane, the "
+                    "default), full (Slow lane), fast (Fast lane), plan (Plan only: ends at the accepted plan) or review (Review only: changes "
                     "nothing). Leave it out unless the person chose one.",
                 },
                 "workspace": _WORKSPACE,
