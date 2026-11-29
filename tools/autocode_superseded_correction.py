@@ -377,21 +377,22 @@ def _deleted_file_proposal(state: RunState) -> dict | None:
     target_id = target_cases[0]["id"]
     listed, sent, tests = superseded_tests.approved(state), _sent(state), []
     try:
-        with store.opened(record, workspace) as root:
-            for path in deleted_paths:
-                source = (root / path).read_text(errors="replace")
-                names = superseded_tests.declared_names(path, source)
-                if not names:
+        for path in deleted_paths:
+            evidence = (proof.get("deleted_test_ids") or {}).get(path) or {}
+            if evidence.get("sha256") != files[path].get("sha256"):
+                return None
+            names = dict.fromkeys(_test_name(tid, path) for tid in evidence.get("tests") or [])
+            if not names:
+                return None
+            for name in names:
+                entry = {"file": path, "test": name}
+                if any(row["file"] == path and row["test"] == name for row in listed):
+                    continue
+                if (path, name) in sent:
                     return None
-                for name in names:
-                    entry = {"file": path, "test": name}
-                    if entry in listed:
-                        continue
-                    if (path, name) in sent:
-                        return None
-                    if entry not in rows[target_id].setdefault(superseded_tests.KEY, []):
-                        rows[target_id][superseded_tests.KEY].append(dict(entry))
-                        tests.append({"criterion": target_id, **entry})
+                if entry not in rows[target_id].setdefault(superseded_tests.KEY, []):
+                    rows[target_id][superseded_tests.KEY].append(dict(entry))
+                    tests.append({"criterion": target_id, **entry})
         all_entries = [*listed, *[{"file": r["file"], "test": r["test"]} for r in tests]]
         if any(not any(superseded_tests.matches(entry, tid) for entry in all_entries) for tid in disappeared):
             return None

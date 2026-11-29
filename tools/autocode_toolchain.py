@@ -295,16 +295,16 @@ def discover(workspace, commands, environment):
                 continue
             if family in ("mvn", "gradle"):
                 install = tool.parent.parent
-                if family == "mvn":
-                    valid = ((install / "boot").is_dir() and (install / "lib").is_dir()) or (
-                        (install / "libexec/boot").is_dir() and (install / "libexec/lib").is_dir()
-                    )
-                    if not valid:
-                        raise RuntimeError(f"Cannot identify the selected Maven installation: {name}")
-                    if (install / "conf").is_symlink():
-                        paths.add((install / "conf").resolve())
-                elif not ((install / "lib").is_dir() or (install / "libexec/lib").is_dir()):
-                    raise RuntimeError(f"Cannot identify the selected Gradle installation: {name}")
+                launcher = "boot/plexus-classworlds-*.jar" if family == "mvn" else "lib/gradle-launcher-*.jar"
+                runtime = next(
+                    (root for root in (install, install / "libexec") if any(p.is_file() for p in root.glob(launcher))),
+                    None,
+                )
+                if runtime is None:
+                    product = "Maven" if family == "mvn" else "Gradle"
+                    raise RuntimeError(f"Cannot identify the selected {product} installation: {name}")
+                if family == "mvn" and (runtime / "conf").is_symlink():
+                    paths.add((runtime / "conf").resolve())
                 paths.add(install)
                 paths.add(tool)
                 pending.append("java")
@@ -317,8 +317,8 @@ def discover(workspace, commands, environment):
                     if env_home and (Path(env_home) / "bin" / family).is_file()
                     else tool.parent.parent
                 )
-                if not (java_home / "bin/java").is_file() or not (
-                    (java_home / "lib").is_dir() or (java_home / "jre/lib").is_dir()
+                if not (java_home / "bin/java").is_file() or not any(
+                    (java_home / marker).is_file() for marker in ("lib/modules", "lib/rt.jar", "jre/lib/rt.jar")
                 ):
                     raise RuntimeError(f"Cannot identify the selected Java installation: {name}")
                 jdk_bin = (java_home / "bin" / family).resolve()

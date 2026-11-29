@@ -2,6 +2,7 @@
 
 import ast
 import fnmatch
+import hashlib
 import re
 import shlex
 from collections.abc import Callable
@@ -61,18 +62,25 @@ def empty_package_marker(path: str, source: str) -> bool:
         return False
 
 
-def deleted_test_files(paths, read, replaced=None, *, base_suite=None):
+def deleted_test_evidence(changes, tests, base_suite, replaced, read):
     """Keep deleted coverage, excluding proven empty Python package markers and plan-superseded test files."""
     results = ((base_suite or {}).get("receipt") or {}).get("results") if isinstance(base_suite, dict) else None
     kept = []
-    for path in paths:
-        source = read(path)
+    identities = {}
+    for path in tests:
+        if changes[path] != "deleted":
+            continue
+        data = read(path)
+        source = data.decode("utf-8", errors="replace")
         if Path(path).name == "__init__.py" and empty_package_marker(path, source):
             continue
-        if replaced is not None and project_kinds.file_tests_replaced(path, source, replaced, base_results=results):
+        ids = project_kinds.original_file_tests(path, source, results)
+        identities[path] = {"tests": ids, "sha256": hashlib.sha256(data).hexdigest()}
+        if ids and replaced and all(replaced(tid, file=path) for tid in ids):
             continue
         kept.append(path)
-    return kept
+    failures = ["Existing test files were deleted: " + ", ".join(kept)] if kept else []
+    return identities, failures
 
 
 def pytest_case_names(cases, tree):

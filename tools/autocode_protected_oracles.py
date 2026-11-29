@@ -506,12 +506,30 @@ def replay(state: RunState, workspace, out, scratch_run, *, timeout, run_check=N
         # the original tests' own assertions run on the repaired fixture or helper.
         support = [name for name in test_support.proven(state.get("regression_proof"), revision) if name in changed]
         proven_tests = test_support.proven_tests(state.get("regression_proof"), revision)
+        replaced_fn = superseded_tests.replaced(state)
+        proof = state.get("regression_proof") or {}
+        superseded_deleted = {
+            name
+            for name, evidence in (proof.get("deleted_test_ids") or {}).items()
+            if proof.get("verdict") == "PASS"
+            and proof.get("source_revision") == revision
+            and name in changed
+            and name in record["files"]
+            and "symlink" not in record["files"][name]
+            and evidence["sha256"] == record["files"][name].get("sha256")
+            and evidence["tests"]
+            and replaced_fn
+            and all(replaced_fn(tid, file=name) for tid in evidence["tests"])
+            and not (Path(workspace) / name).exists()
+            and not (Path(workspace) / name).is_symlink()
+        }
         policy = {
             "binding_hash": record["binding_hash"],
             "command": command,
             "changed_tests": sorted(changed),
             "superseded": _listed(replaced, changed),
             **({"test_support": support} if support else {}),
+            **({"superseded_deletions": sorted(superseded_deleted)} if superseded_deleted else {}),
         }
 
         def run_part(part, folder, label, overlays, timeout_seconds=timeout):
@@ -553,21 +571,7 @@ def replay(state: RunState, workspace, out, scratch_run, *, timeout, run_check=N
             )
 
         result["candidate"] = run("candidate")
-        replaced_fn = superseded_tests.replaced(state)
-        superseded_deleted: set[str] = set()
         with store.opened(record, workspace) as original_root:
-            if replaced_fn is not None:
-                superseded_deleted = {
-                    name
-                    for name in changed
-                    if name in record["files"]
-                    and "symlink" not in record["files"][name]
-                    and not (Path(workspace) / name).exists()
-                    and not (Path(workspace) / name).is_symlink()
-                    and superseded_tests.file_replaced(
-                        name, path_in(original_root, name).read_text(errors="replace"), replaced_fn
-                    )
-                }
             overlays = {
                 "files": {
                     name: str(path_in(original_root, name))

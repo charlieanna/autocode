@@ -232,12 +232,15 @@ def replaced(state: RunState):
         entries = approved(state)
     except (KeyError, TypeError):
         return None  # a contract that was never sealed approves nothing
-    return (lambda test_id: any(matches(entry, test_id) for entry in entries)) if entries else None
+
+    def matches_approved(test_id, *, file=None):
+        return any((file is None or entry["file"] == file) and matches(entry, test_id) for entry in entries)
+
+    return matches_approved if entries else None
 
 
 declared_names = project_kinds.declared_test_names
 declared_ids = project_kinds.declared_test_ids
-file_replaced = project_kinds.file_tests_replaced
 
 
 def edited(entry, changed) -> bool:

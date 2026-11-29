@@ -324,7 +324,7 @@ def declared_test_names(path: str, text: str) -> list[str]:
     """Test names statically declared in ``path``'s original ``text``, in source order."""
     suffix = PurePosixPath(path).suffix
     if suffix == ".go":
-        found = re.findall(r"^func\s+((?:Test|Example|Fuzz)[A-Z0-9_][A-Za-z0-9_]*)\s*\(", text, re.M)
+        found = re.findall(r"^\s*func\s+((?:Test|Example|Fuzz)(?![a-z])\w*)\s*\(", text, re.M)
     elif suffix == ".py":
         found = re.findall(r"^\s*(?:async\s+)?def\s+(test\w*)\s*\(", text, re.M)
     elif suffix in (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"):
@@ -364,17 +364,18 @@ def _belongs_to_file(test_id: str, path: str) -> bool:
     return False
 
 
-def file_tests_replaced(path: str, text: str, replaced_fn, *, base_results: dict | None = None) -> bool:
-    """Whether every test ``path`` defines (and ran on base, when reported) is replaced by the approved plan."""
-    if replaced_fn is None:
-        return False
-    ids = declared_test_ids(path, text)
-    observed: list[str] = []
-    if isinstance(base_results, dict) and base_results.get("complete") is True and not path.endswith(".go"):
-        for bucket in ("passed", "failed", "skipped"):
-            for tid in base_results.get(bucket) or []:
-                if isinstance(tid, str) and _belongs_to_file(tid, path):
-                    observed.append(tid)
-    if not ids and not observed:
-        return False
-    return all(replaced_fn(tid) for tid in ids) and all(replaced_fn(tid) for tid in observed)
+def original_file_tests(path: str, text: str, results: dict | None) -> list[str]:
+    """Original test identities that a file deletion must account for."""
+    if not results or results.get("complete") is not True:
+        return []
+    observed = [
+        tid
+        for bucket in ("passed", "failed", "skipped")
+        for tid in results.get(bucket) or []
+        if isinstance(tid, str) and _belongs_to_file(tid, path)
+    ]
+    declared = declared_test_ids(path, text)
+    # Go reports package ids. Its top-level function declarations attribute tests to files.
+    if path.endswith(".go"):
+        return declared
+    return list(dict.fromkeys(declared + observed)) if observed else []

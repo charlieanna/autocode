@@ -197,9 +197,9 @@ class NodeAndJsChainTests(unittest.TestCase):
 class SupersededDeletedTestFileTests(unittest.TestCase):
     def test_declared_test_names_across_languages(self):
         self.assertEqual(
-            ["TestLRU", "ExampleLRU"],
+            ["TestLRU", "ExampleLRU", "Example"],
             project_kinds.declared_test_names(
-                "simplelru/lru_test.go", "func TestLRU(t *testing.T) {}\nfunc ExampleLRU() {}\n"
+                "simplelru/lru_test.go", "func TestLRU(t *testing.T) {}\nfunc ExampleLRU() {}\n  func Example() {}\n"
             ),
         )
         self.assertEqual(
@@ -225,7 +225,7 @@ class SupersededDeletedTestFileTests(unittest.TestCase):
                     "const test = require('node:test');\nconst assert = require('node:assert/strict');\n"
                     "const { stripColor } = require('../lib/help.cjs');\n"
                     "test('SGR only', () => assert.equal(stripColor('\\u001b[4m'), ''));\n"
-                    "test('SGR pair', () => assert.equal(stripColor('\\u001b[4mX\\u001b[24m'), 'X'));\n"
+                    "const title = 'SGR pair'; test(title, () => assert.equal(stripColor('\\u001b[4mX\\u001b[24m'), 'X'));\n"
                 ),
                 "tests/keep.test.cjs": (
                     "const test = require('node:test');\nconst assert = require('node:assert/strict');\n"
@@ -328,6 +328,10 @@ class SupersededDeletedTestFileTests(unittest.TestCase):
         with mock.patch.object(verify.diff_coverage, "collect", return_value=None):
             full_proof = regression.prove(full_state, project.root, run_dir / "p-full")
         self.assertEqual(verify.PASS, full_proof["verdict"], full_proof)
+        self.assertEqual(
+            ["tests/strip.test.cjs::SGR only", "tests/strip.test.cjs::SGR pair"],
+            full_proof["deleted_test_ids"]["tests/strip.test.cjs"]["tests"],
+        )
         self.assertEqual([], full_proof["changed_code_inputs"]["custody_gaps"])
         self.assertEqual("PASS", full_proof["changed_code_evidence"]["status"], full_proof["changed_code_evidence"])
 
@@ -504,10 +508,25 @@ class ToolchainAndCommandGuardTests(unittest.TestCase):
             (mvn / "bin/mvn").write_text("#!/bin/sh\nexit 0\n")
             (mvn / "bin/mvn").chmod(0o755)
             env = {"PATH": f"{mvn / 'bin'}{os.pathsep}{jdk / 'bin'}{os.pathsep}/usr/bin:/bin", "JAVA_HOME": str(jdk)}
+            with self.assertRaisesRegex(RuntimeError, "Maven installation"):
+                toolchain.discover(ws, ["mvn -B -q test"], env)
+            (mvn / "boot/plexus-classworlds-2.jar").touch()
+            with self.assertRaisesRegex(RuntimeError, "Java installation"):
+                toolchain.discover(ws, ["mvn -B -q test"], env)
+            (jdk / "lib/modules").touch()
             found = toolchain.discover(ws, ["mvn -B -q test"], env)
             self.assertEqual(str(jdk), found["environment"]["JAVA_HOME"])
             self.assertIn(str(mvn), found["read_roots"])
             self.assertIn(str(jdk), found["read_roots"])
+            gradle = base / "gradle"
+            (gradle / "bin").mkdir(parents=True)
+            (gradle / "lib").mkdir()
+            shutil.copy2(mvn / "bin/mvn", gradle / "bin/gradle")
+            env["PATH"] = str(gradle / "bin") + os.pathsep + env["PATH"]
+            with self.assertRaisesRegex(RuntimeError, "Gradle installation"):
+                toolchain.discover(ws, ["gradle test"], env)
+            (gradle / "lib/gradle-launcher-8.0.jar").touch()
+            self.assertIn(str(gradle), toolchain.discover(ws, ["gradle test"], env)["read_roots"])
 
 
 class InvestigatorSandboxAndAbandonTests(unittest.TestCase):

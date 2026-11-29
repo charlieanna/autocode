@@ -128,7 +128,7 @@ before(rememberFailure(async () => {
   }));
   const { _electron } = require('playwright-core');
   app = await _electron.launch({
-    executablePath: await vscodeExecutable(),
+    executablePath: await vscodeExecutable({ installed: process.env.AUTOCODE_VSCODE_EXECUTABLE }),
     env: environment,
     args: [
       '--no-sandbox', '--disable-gpu', '--disable-extensions', '--skip-welcome', '--skip-release-notes',
