@@ -20,11 +20,7 @@ const canonical = (value) => {
 };
 const digest = (value) => createHash('sha256').update(value).digest('hex');
 
-async function executable() {
-  if (process.env.AUTOCODE_VSCODE_EXECUTABLE) return process.env.AUTOCODE_VSCODE_EXECUTABLE;
-  const { downloadAndUnzipVSCode } = require('@vscode/test-electron');
-  return downloadAndUnzipVSCode({ version: '1.147.0', cachePath: path.join(EXTENSION, '.vscode-test') });
-}
+const { vscodeExecutable: executable } = require('./vscode-executable.cjs');
 
 async function completeInEditor({ kind, fixtureFile, prompt, overviewText, criteria, verifyCompletion }) {
   const root = privateHostRoot(`autocode-${kind}-host-`);

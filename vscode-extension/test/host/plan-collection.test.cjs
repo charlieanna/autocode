@@ -13,11 +13,7 @@ const REPO = path.resolve(EXTENSION, '..');
 const venv = path.join(REPO, '.venv/bin/python');
 const python = process.env.AUTOCODE_HOST_PYTHON || (fs.existsSync(venv) ? venv : 'python3');
 
-async function executable() {
-  if (process.env.AUTOCODE_VSCODE_EXECUTABLE) return process.env.AUTOCODE_VSCODE_EXECUTABLE;
-  const { downloadAndUnzipVSCode } = require('@vscode/test-electron');
-  return downloadAndUnzipVSCode({ version: '1.147.0', cachePath: path.join(EXTENSION, '.vscode-test') });
-}
+const { vscodeExecutable: executable } = require('./vscode-executable.cjs');
 
 test('real editor distinguishes full pytest collection from a passing baseline at plan approval', { timeout: 240_000 }, async () => {
   const root = privateHostRoot('autocode-plan-collection-host-');

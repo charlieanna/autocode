@@ -30,7 +30,7 @@ async function settleFixture(steps, remove, testError) {
   if (!errors.length) {
     try { await remove(); } catch (error) { errors.push(new Error(`remove fixture: ${error.message}`, { cause: error })); }
   }
-  if (errors.length) throw new AggregateError(errors, 'Editor test or owned cleanup failed');
+  if (errors.length) throw new AggregateError(errors, errors.map((error) => error.message).join('\n'));
 }
 
 module.exports = { privateHostRoot, privateHostEnvironment, ownedWarmHostSteps, settleFixture };

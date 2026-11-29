@@ -12,6 +12,8 @@ test('owned cleanup attempts every step and retains the fixture on failure', asy
     ['check host', () => calls.push('check')],
   ], () => calls.push('remove'), original), (error) => {
     assert.ok(error instanceof AggregateError);
+    assert.match(error.message, /editor assertion/);
+    assert.match(error.message, /close editor: close failed/);
     assert.equal(error.errors.length, 3);
     assert.equal(error.errors[0], original);
     assert.match(error.errors[1].message, /close failed/);

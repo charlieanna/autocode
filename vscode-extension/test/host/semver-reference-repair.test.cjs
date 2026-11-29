@@ -21,11 +21,7 @@ function python() {
   const venv = path.join(REPO, '.venv/bin/python');
   return fs.existsSync(venv) ? venv : 'python3';
 }
-async function executable() {
-  if (process.env.AUTOCODE_VSCODE_EXECUTABLE) return process.env.AUTOCODE_VSCODE_EXECUTABLE;
-  const {downloadAndUnzipVSCode} = require('@vscode/test-electron');
-  return downloadAndUnzipVSCode({version: '1.147.0', cachePath: path.join(EXTENSION, '.vscode-test')});
-}
+const { vscodeExecutable: executable } = require('./vscode-executable.cjs');
 function noCredentials(env) {
   for (const key of Object.keys(env)) {
     if (key === 'GIT_CONFIG_COUNT' || /^(GIT_CONFIG_KEY_|GIT_CONFIG_VALUE_|OPENAI_|ANTHROPIC_|KILO_API_|CODEX_API_|ZAI_API_|AWS_|AZURE_|GOOGLE_)/.test(key) || /(_API_KEY|_TOKEN|_SECRET|_PASSWORD)$/.test(key)) delete env[key];

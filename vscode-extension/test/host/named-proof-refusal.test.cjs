@@ -18,11 +18,7 @@ function python() {
   const venv = path.join(REPO, '.venv/bin/python');
   return fs.existsSync(venv) ? venv : 'python3';
 }
-async function executable() {
-  if (process.env.AUTOCODE_VSCODE_EXECUTABLE) return process.env.AUTOCODE_VSCODE_EXECUTABLE;
-  const {downloadAndUnzipVSCode} = require('@vscode/test-electron');
-  return downloadAndUnzipVSCode({version: '1.147.0', cachePath: path.join(EXTENSION, '.vscode-test')});
-}
+const { vscodeExecutable: executable } = require('./vscode-executable.cjs');
 
 for (const mode of ['skip', 'missing']) test(`editor refuses ${mode} base named proof`, {timeout: 600_000, skip: process.platform !== 'linux'}, async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'autocode-named-proof-host-'));

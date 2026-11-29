@@ -13,11 +13,7 @@ const { frameWith, until } = require('./wait.cjs');
 const EXTENSION = path.resolve(__dirname, '../..');
 const REPO = path.resolve(EXTENSION, '..');
 const python = process.env.AUTOCODE_HOST_PYTHON || (fs.existsSync(path.join(REPO, '.venv/bin/python')) ? path.join(REPO, '.venv/bin/python') : 'python3');
-async function executable() {
-  if (process.env.AUTOCODE_VSCODE_EXECUTABLE) return process.env.AUTOCODE_VSCODE_EXECUTABLE;
-  const {downloadAndUnzipVSCode} = require('@vscode/test-electron');
-  return downloadAndUnzipVSCode({version: '1.147.0', cachePath: path.join(EXTENSION, '.vscode-test')});
-}
+const { vscodeExecutable: executable } = require('./vscode-executable.cjs');
 
 test('the editor automatically revalidates the exact held Tester report', {timeout: 900_000}, async () => {
   const root = privateHostRoot('autocode-report-host-');

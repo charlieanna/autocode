@@ -23,7 +23,6 @@ const { answerFrom, evaluateIn, frameWith, sleep, until } = require('./wait.cjs'
 
 const EXTENSION = path.resolve(__dirname, '../..');
 const REPO = path.resolve(EXTENSION, '..');
-const VSCODE_VERSION = '1.147.0';
 // The editor's own read deadline (src/core/cli.ts STATUS_TIMEOUT_MS); the held read must cross it.
 const READ_DEADLINE_MS = 30_000;
 
@@ -33,11 +32,7 @@ function python() {
   return fs.existsSync(venv) ? venv : 'python3';
 }
 
-async function vscodeExecutable() {
-  if (process.env.AUTOCODE_VSCODE_EXECUTABLE) return process.env.AUTOCODE_VSCODE_EXECUTABLE;
-  const { downloadAndUnzipVSCode } = require('@vscode/test-electron');
-  return downloadAndUnzipVSCode({ version: VSCODE_VERSION, cachePath: path.join(EXTENSION, '.vscode-test') });
-}
+const { vscodeExecutable } = require('./vscode-executable.cjs');
 
 /** Status reads the held CLI recorded: started, held, finished, and the ones still outstanding. */
 function reads(file) {

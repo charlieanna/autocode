@@ -13,11 +13,7 @@ const EXTENSION = path.resolve(__dirname, '../..');
 const REPO = path.resolve(EXTENSION, '..');
 const python = process.env.AUTOCODE_HOST_PYTHON || (fs.existsSync(path.join(REPO, '.venv/bin/python')) ? path.join(REPO, '.venv/bin/python') : 'python3');
 
-async function executable() {
-  if (process.env.AUTOCODE_VSCODE_EXECUTABLE) return process.env.AUTOCODE_VSCODE_EXECUTABLE;
-  const { downloadAndUnzipVSCode } = require('@vscode/test-electron');
-  return downloadAndUnzipVSCode({ version: '1.147.0', cachePath: path.join(EXTENSION, '.vscode-test') });
-}
+const { vscodeExecutable: executable } = require('./vscode-executable.cjs');
 
 for (const kind of ['job', 'repeat']) {
   test(`real editor recovers from a timed-out ${kind} source worker`, { timeout: 240_000 }, async () => {
