@@ -228,6 +228,73 @@ class ProofInvestigationTests(unittest.TestCase):
         state["stuck_investigation"]["failure_evidence"]["diagnosis"].pop("regression_proof")
         self.assertFalse(stuck_job.timed_out(state), "a Builder failure's own classification keeps its retry")
 
+    def test_unverified_environment_proof_ends_cleanly_without_asking_a_person(self):
+        import autocode_attention as attention
+        import autocode_run_view as run_view
+        import autocode_stop as stop
+
+        state, revision = self.state()
+        state["created_at"] = "2026-11-29T01:00:00Z"
+        reason = "Runner source resolution is not established — base: python_module resolved into the live workspace"
+        receipt = Path(state["regression_proof"]["path"])
+        receipt.write_text(json.dumps({"verdict": "UNVERIFIED", "failures": [], "unverified": [reason]}))
+        state["regression_proof"].update(verdict="UNVERIFIED", failures=[], unverified=[reason])
+        self.assertTrue(proof_investigation.route(state, revision))
+        continuation = self.classify(
+            state,
+            diagnosis="An external .pth file points into the workspace; no change to code or tests can fix it.",
+            cause="environment",
+            guidance="",
+            recommendation="pause",
+            failure_class="operational",
+        )
+        self.assertIsNone(continuation)
+        self.assertNotIn("builder_failure_hold", state)
+        self.assertNotEqual("PAUSED_BUILDER_OPERATIONAL", state["status"])
+        self.assertEqual("ended", state["stuck_investigations"][-1]["outcome"])
+        outcome = stop.outcome(state)
+        self.assertIsNotNone(outcome)
+        self.assertEqual("could_not_finish", outcome["result"])
+        self.assertEqual("proof_environment", outcome["evidence"]["cause"])
+        public = run_view.view(state, workspace=self.root, run_dir=self.run)
+        self.assertIsNone(public["needs"])
+        self.assertIsNone(public["next_command"])
+        alert = attention.project(state, public, workspace=self.root, run_dir=self.run, context={"turn": 1})
+        self.assertIsNone(alert["item"])
+
+    def test_operational_pause_on_a_failing_test_proof_returns_to_review_not_operational_hold(self):
+        state, revision = self.state()
+        self.assertTrue(proof_investigation.route(state, revision))
+        self.assertIsNone(
+            self.classify(
+                state,
+                diagnosis="Test runner timed out under load.",
+                cause="environment",
+                guidance="",
+                recommendation="pause",
+                failure_class="operational",
+            )
+        )
+        self.assertEqual(("RUNNING", "tester"), (state["status"], state["next_stage"]))
+        self.assertNotIn("builder_failure_hold", state)
+        self.assertEqual("reviewed", state["stuck_investigations"][-1]["outcome"])
+
+    def test_environment_retry_on_a_runner_observed_proof_sends_guidance_to_the_builder(self):
+        state, revision = self.state()
+        self.assertTrue(proof_investigation.route(state, revision))
+        continuation = self.classify(
+            state,
+            diagnosis="conftest.py inserts an absolute workspace path onto sys.path.",
+            cause="environment",
+            guidance="Remove the hardcoded sys.path.insert in tests/conftest.py.",
+            recommendation="retry",
+            failure_class="operational",
+        )
+        self.assertIsNotNone(continuation)
+        action = autopilot.route_builder_failure(state, continuation["failure_evidence"], continuation["reason"])
+        self.assertEqual(("retry", "RUNNING", "builder"), (action, state["status"], state["next_stage"]))
+        self.assertNotIn("builder_failure_hold", state)
+
 
 if __name__ == "__main__":
     unittest.main()

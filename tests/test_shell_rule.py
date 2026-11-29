@@ -10,8 +10,7 @@ import autocode_tool_containment as containment
 from providers import kilocode_policy
 
 DENIAL = "The user has specified a rule which prevents you from using this specific tool call. private-config-secret"
-# Kilo's stock bash permission (docs/providers.md) after a restricted stage turns its asks into denies, with the
-# person's own allows; the live runs of 2026-11-28 had this shape.
+# An explicit operator bash policy with denials, in pattern order.
 STAGE_RULES = {"*": "deny", "cat *": "allow", "ls *": "allow", "git status *": "allow", "*>*": "deny"}
 
 
@@ -60,7 +59,7 @@ class RefusalTests(unittest.TestCase):
     def test_a_refused_toolchain_check_names_its_command_and_the_deciding_rule(self):
         said = self.refuse("/opt/homebrew/bin/git status --short", STAGE_RULES)
         self.assertIn("It refused `/opt/homebrew/bin/git status --short` under the rule `*`: deny", said)
-        self.assertIn("treats each ask as a deny", said)
+        self.assertIn("explicit shell denials", said)
         self.assertIn("No provider launched", said)
         self.assertNotIn("private-config-secret", said)
 

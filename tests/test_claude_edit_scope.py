@@ -10,6 +10,7 @@ stage. The script is run as Claude Code runs it: isolated, the call on standard 
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -100,7 +101,32 @@ class EditScopeTests(unittest.TestCase):
                 self.assertEqual((0, ""), (out.returncode, out.stdout))
         self.assertEqual(0, claude_edit_scope.main([]))  # no directory to judge by
 
-    def test_a_writing_stage_is_launched_with_the_hook_and_a_reading_stage_without(self):
+    def bash_hook(self, command, *, directory=None, cwd=None, read_only=False, env=None):
+        """The hook's decision for a Bash call, run isolated (-I) as Claude Code runs it."""
+        call = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": command}}
+        if cwd is not None:
+            call["cwd"] = str(cwd)
+        args = [sys.executable, "-I", str(claude.EDIT_SCOPE)]
+        if read_only:
+            args.append("--read-only")
+        args.append(str(directory or self.worktree))
+        out = subprocess.run(
+            args,
+            input=json.dumps(call),
+            capture_output=True,
+            text=True,
+            cwd=cwd or self.worktree,
+            env=env,
+            check=True,
+        )
+        self.assertEqual("", out.stderr)
+        if not out.stdout:
+            return None
+        decision = json.loads(out.stdout)["hookSpecificOutput"]
+        self.assertEqual(("PreToolUse", "deny"), (decision["hookEventName"], decision["permissionDecision"]))
+        return decision["permissionDecisionReason"]
+
+    def test_stages_with_tools_get_scoped_hooks_and_report_recovery_gets_none(self):
         (self.project / "schema.json").write_text("{}")
         launch = lambda **kwargs: claude.launch(  # noqa: E731
             "builder", self.worktree, self.project / "run", None, claude.HAIKU, "medium", schema="s", **kwargs
@@ -113,13 +139,68 @@ class EditScopeTests(unittest.TestCase):
         builder = launch(allow_write=True, env=env)
         settings = json.loads(builder[builder.index("--settings") + 1])
         (hook,) = settings["hooks"]["PreToolUse"]
-        self.assertEqual("Edit|Write", hook["matcher"])
+        self.assertEqual("Edit|Write|Bash", hook["matcher"])
         self.assertEqual(
             [{"type": "command", "command": f"{sys.executable} -I {claude.EDIT_SCOPE} {self.worktree}"}], hook["hooks"]
         )
         self.assertLess(builder.index("--settings"), builder.index("--allowedTools"))
-        self.assertNotIn("--settings", launch(allow_write=False, planning=True, env=env))
+        # Judging stages keep Edit|Write scoped to the directory and block all package installs (--read-only).
+        judge = launch(allow_write=False, sandbox="workspace-write", env=env)
+        (judge_hook,) = json.loads(judge[judge.index("--settings") + 1])["hooks"]["PreToolUse"]
+        self.assertEqual("Edit|Write|Bash", judge_hook["matcher"])
+        self.assertEqual(
+            [{"type": "command", "command": f"{sys.executable} -I {claude.EDIT_SCOPE} --read-only {self.worktree}"}],
+            judge_hook["hooks"],
+        )
+        # Read-only planning stages have no Edit|Write tools, so their hook guards Bash against installs.
+        planner = launch(allow_write=False, planning=True, env=env)
+        (planner_hook,) = json.loads(planner[planner.index("--settings") + 1])["hooks"]["PreToolUse"]
+        self.assertEqual("Bash", planner_hook["matcher"])
+        self.assertEqual(
+            [{"type": "command", "command": f"{sys.executable} -I {claude.EDIT_SCOPE} --read-only {self.worktree}"}],
+            planner_hook["hooks"],
+        )
         self.assertNotIn("--settings", launch(allow_write=False, planning=True, report_recovery=True, env=env))
+
+    def test_bash_hook_refuses_external_interpreter_installs_and_allows_workspace_venv(self):
+        external_venv = self.project.parent / "runner-venv"
+        subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(external_venv)], check=True)
+        (external_venv / "bin" / "pip").write_text("#!/bin/sh\n")
+        (external_venv / "bin" / "pip").chmod(0o755)
+
+        local_venv = self.worktree / ".venv"
+        subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(local_venv)], check=True)
+        (local_venv / "bin" / "pip").write_text("#!/bin/sh\n")
+        (local_venv / "bin" / "pip").chmod(0o755)
+
+        env = {"PATH": f"{external_venv / 'bin'}{os.pathsep}/usr/bin:/bin", "HOME": str(self.project)}
+        for cmd in (
+            "pip install -e . -q",
+            "pip install freezegun",
+            f"{external_venv / 'bin/python'} -m pip install -e .",
+            "pytest -q && pip install freezegun",
+        ):
+            with self.subTest(cmd=cmd):
+                reason = self.bash_hook(cmd, env=env)
+                self.assertIsNotNone(reason)
+                self.assertIn("outside this stage's workspace", reason)
+                self.assertIn("not a permission anyone can grant", reason)
+
+        # Workspace-internal virtualenv (whose bin/python is a symlink to the host Python) is allowed on a writer...
+        for cmd in (
+            ".venv/bin/pip install -e .",
+            f"{local_venv / 'bin/python'} -m pip install freezegun",
+            "source .venv/bin/activate && pip install -e .",
+            "pytest -q",
+            "pip list",
+        ):
+            with self.subTest(allowed=cmd):
+                self.assertIsNone(self.bash_hook(cmd, env=env))
+
+        # ...and refused on a read-only or judging stage.
+        read_only_reason = self.bash_hook(".venv/bin/pip install freezegun", read_only=True, env=env)
+        self.assertIsNotNone(read_only_reason)
+        self.assertIn("read-only", read_only_reason)
 
 
 if __name__ == "__main__":

@@ -33,6 +33,7 @@ try:
     from . import autocode_verification_copy as verification_copy
     from . import autocode_verification_failure as verification_failure
     from . import autocode_workspace_links as workspace_links
+    from .providers import install_scope
 except ImportError:
     import autocode_access_evidence as access_evidence
     import autocode_agent_env as agent_env
@@ -53,6 +54,7 @@ except ImportError:
     import autocode_verification_copy as verification_copy
     import autocode_verification_failure as verification_failure
     import autocode_workspace_links as workspace_links
+    from providers import install_scope
 
 
 def prepare(
@@ -217,6 +219,7 @@ def prepare(
     if native_environment is not None and native_role_isolation is None:
         raise TypeError("Explicit native environment requires the original isolation owner")
     environment = tool_admission.environment(native_environment)
+    containment = None
     copy = None
     overrides = None
     prior_session = session
@@ -226,7 +229,6 @@ def prepare(
             # A facade that never resumes across stages (#717); a same-stage correction is planning.
             session = None
             fresh_reason = "This provider starts every stage in a fresh session; only a same-stage correction resumes"
-        containment = None
         if shell.kernel_shell and locked_containment is None:
             session = None
             runtime = Path(__file__).resolve().parent
@@ -366,6 +368,15 @@ def prepare(
             f"engine {engine!r} is not bundled in this checkout; providers live in "
             "~/.config/autocode/providers/ and run with --provider"
         )
+    if (
+        not containment
+        and locked_containment is None
+        and not report_only
+        and run_dir is not None
+        and workspace is not None
+        and Path(run_dir).parent.exists()
+    ):
+        environment = install_scope.shim_environment(environment, run_dir, workspace, allow_write=bool(allow_write))
     # Judging stages use workspace-write for evidence, but may not change
     # source. Scratch-owning jobs retain their existing capture CWD contract.
     # Built-in contained OpenCode already supplies its own native copy.
