@@ -29,6 +29,7 @@ try:
     from . import autocode_acceptance_tests as acceptance_tests
     from . import autocode_adaptive_planning as adaptive
     from . import autocode_allowed_models as allowed_models
+    from . import autocode_auto_lane as auto_lane
     from . import autocode_base_patch as operator_patch
     from . import autocode_budget_recovery as budget_recovery
     from . import autocode_captured_process as captured
@@ -70,6 +71,7 @@ except ImportError:
     import autocode_acceptance_tests as acceptance_tests
     import autocode_adaptive_planning as adaptive
     import autocode_allowed_models as allowed_models
+    import autocode_auto_lane as auto_lane
     import autocode_base_patch as operator_patch
     import autocode_budget_recovery as budget_recovery
     import autocode_captured_process as captured
@@ -815,6 +817,7 @@ def _check_review_choices(settings, args, *, started):
     """Refuse a review routing or fast-lane flag that would change a saved run's choice."""
     review_routing.configured(settings, getattr(args, "review_routing", None), started=started)
     fast_lane.configured(settings, getattr(args, "fast_lane", None), started=started)
+    auto_lane.configured(settings, getattr(args, "auto_lane", None), started=started)
 
 
 def _new_review_settings(settings, args):
@@ -826,6 +829,16 @@ def _new_review_settings(settings, args):
         fast_lane.new_run_settings(
             settings,
             getattr(args, "fast_lane", None),
+            review_requested=getattr(args, "review_routing", None),
+            checkpoints=bool(getattr(args, "milestone_checkpoints", False)),
+        )
+    )
+    # The auto lane starts on the separate review and switches with the Planner's first draft (autocode_auto_lane).
+    settings.update(
+        auto_lane.new_run_settings(
+            settings,
+            getattr(args, "auto_lane", None),
+            fast_requested=getattr(args, "fast_lane", None),
             review_requested=getattr(args, "review_routing", None),
             checkpoints=bool(getattr(args, "milestone_checkpoints", False)),
         )

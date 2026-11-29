@@ -3,7 +3,8 @@
 A run mode is a named set of start flags for a new run. Clients (the VS Code
 extension, the terminal chat, the dashboard) offer these choices and pass the
 chosen mode's ``start_args`` unchanged when they start a run; they never build
-a list of their own. Every mode keeps the plan approval. ``full`` (shown as the
+a list of their own. Every mode keeps the plan approval. ``auto``, the default,
+lets AutoCode pick the slow or the fast lane from the first plan (autocode_auto_lane). ``full`` (shown as the
 slow lane) keeps the Plan Reviewer, the Tester and the Completion Reviewer;
 ``fast`` (the fast lane the person picks, autocode_fast_lane) sends the plan to
 the person without a Plan Reviewer and checks the build with one combined
@@ -25,12 +26,25 @@ import argparse
 import json
 
 SCHEMA_VERSION = 1
-DEFAULT = "full"
+DEFAULT = "auto"
 
 # Each mode's start_args are flags of the main parser (autocode_args), passed
 # after the brief. tests/test_run_modes.py parses every one, so a renamed flag
 # fails there rather than in a client.
 MODES = (
+    {
+        # AutoCode picks the lane from the first plan (owner decision 2026-11-29, autocode_auto_lane).
+        "id": "auto",
+        "label": "Auto",
+        "description": (
+            "The same Requirements conversation, then AutoCode picks the lane from the plan: a small, clear plan "
+            "comes to you without a Plan Reviewer and one combined review checks the build, as on the fast lane; any "
+            "other plan is reviewed before you see it and checked by a Tester and then a Completion Reviewer, as on "
+            "the slow lane. The regression proof and the other evidence checks still decide whether the task may finish."
+        ),
+        "start_args": ["--joint-planning", "--spec-first", "--auto-lane"],
+        "spend_confirmation": "planning",
+    },
     {
         "id": "full",
         "label": "Slow lane",

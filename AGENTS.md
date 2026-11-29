@@ -589,6 +589,14 @@ default) and a **Fast lane** (`fast`), and AutoCode no longer second-guesses tha
 request's clarity or `sensitive-paths` ("avoid this plan qualifies thing"). A draft is still reviewed when it cannot
 be approved without one (an open question, a record only the Plan Reviewer may seal, a progressive or design-backed
 plan), and every revision is reviewed as before. Do not skip a later gate without the owner's decision.
+**Auto picks the lane by default, owner decision 2026-11-29.** The owner asked that a person never have to choose
+how a task runs, and that AutoCode choose only on measured proof ("only change something in the stages run when
+the proof is concrete"). The **Auto** run mode (`auto`, `--auto-lane`, `tools/autocode_auto_lane.py`) is the
+default: the Planner's first complete draft decides once, from the run, the fast lane for a small plan of a clear
+build or bug fix that touches no `sensitive-paths`, and the slow lane otherwise. The proof is the paired live runs of the
+same catalog tasks on both lanes, scored by their hidden tests (`docs/bugs/auto-lane-paired-runs.md`). A lane the
+person picks stays exact, and Auto refuses the person's own lane or review flags beside it. Do not widen what
+qualifies (a larger plan, an unclear request, a review) without new paired evidence.
 
 **"Create a PR" needs no plan, owner decision 2026-11-28.** A finished run's branch is put up for review by
 one step with no model call, `autocode pr` (`tools/autocode_pull_request.py`): push the run's own branch and open

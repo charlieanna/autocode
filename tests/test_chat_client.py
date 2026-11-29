@@ -3169,7 +3169,7 @@ class TerminalChatTests(unittest.TestCase):
         explicit = self.chat("--mode", "quick", BRIEF, options=())
         self.assertEqual(1, explicit.returncode, explicit.stdout + explicit.stderr)
         self.assertIn(
-            "no run mode 'quick'; choose one of: full", explicit.stderr, "a mode asked for by name is not guessed"
+            "no run mode 'quick'; choose one of: auto, full", explicit.stderr, "a mode asked for by name is not guessed"
         )
 
     def test_leaving_at_the_plan_changes_nothing_and_chat_picks_the_run_up_again(self):

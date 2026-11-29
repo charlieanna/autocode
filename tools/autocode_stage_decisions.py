@@ -101,7 +101,10 @@ def _skips(state: RunState) -> list[tuple[str, str, str, tuple[str, ...]]]:
         )
     if approved == FAST_LANE:
         # The person chose the fast lane, so the first draft went to them without a review (autocode_fast_lane).
-        reason = "fast lane: you chose the fast lane, so the plan went to you without a Plan Reviewer call"
+        # The decision's own text says who chose the lane: the person, or the auto lane (autocode_auto_lane).
+        reason = _mapping(_mapping(state.get("planning")).get("fast_lane")).get("text") or (
+            "fast lane: you chose the fast lane, so the plan went to you without a Plan Reviewer call"
+        )
         found.extend(("draft_plan", stage, reason, ("draft_plan", APPROVAL)) for stage in FAST_LANE_SKIPPED)
     answer = _mapping(state.get("answer"))
     if state.get("status") == "TASK_COMPLETE" and answer.get("answered_by") == ANSWERED_BY:

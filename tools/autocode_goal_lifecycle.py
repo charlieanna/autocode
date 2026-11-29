@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 
 try:
     from . import autocode_assumption_ledger as assumption_ledger
+    from . import autocode_auto_lane as auto_lane
     from . import autocode_component_plan as component_plan
     from . import autocode_fail_first as fail_first
     from . import autocode_plan_defects as plan_defects
@@ -25,6 +26,7 @@ try:
     from . import autocode_technical_questions as technical_questions
 except ImportError:
     import autocode_assumption_ledger as assumption_ledger
+    import autocode_auto_lane as auto_lane
     import autocode_component_plan as component_plan
     import autocode_fail_first as fail_first
     import autocode_plan_defects as plan_defects
@@ -427,7 +429,9 @@ def check_planner_assumptions(state: RunState, body):
 
 
 def install_draft(state: RunState, body, *, origin, allow_legacy=False, changes=None, record=None, queue_human=True):
-    body = review_routing.contract_body(state, body)
+    # On the auto lane the Planner's first complete draft picks the lane; a fast one discloses the combined review.
+    lane = auto_lane.choose(state, body, origin)
+    body = review_routing.contract_body(state, body, combined=auto_lane.combined(lane))
     body = brief_obligations.prepare_body(state, body, origin, record)
     body = risk_obligations.prepare_body(state, body, origin, record)
     if not allow_legacy or any(key in body for key in BRIEF_FIELDS):  # a legacy body has no such box
@@ -488,6 +492,7 @@ def install_draft(state: RunState, body, *, origin, allow_legacy=False, changes=
             {"contract_revision": revision, "origin": origin, "merged": merges, "at": contract["created_at"]}
         )
     state["goal_contract"] = contract
+    auto_lane.commit(state, lane)
     if origin == "user_cli_edit" and (pending := state.pop("pending_report_repair", None)):
         # A public edit supersedes the rejected report; keeping its repair would
         # dispatch the old stage against the new draft instead of reviewing it.
@@ -1207,6 +1212,7 @@ def _seal_and_assign_approved_goal(
     recorded_under = finding_rescope.previous_approved(state)
     state.setdefault("user_events", []).append(event)
     contract.update(approval_status="approved", approval_event=event)
+    auto_lane.settle_at_approval(state)
     review_routing.bind_approval(state)
     progressive_state.seal(state, selected, prepared=prepared_progressive)
     # Open findings follow the criteria this revision moved to other milestones (#447).
