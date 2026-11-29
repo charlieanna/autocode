@@ -338,6 +338,21 @@ class SupersededDeletedTestFileTests(unittest.TestCase):
             opaque_root = Path(tmp).resolve()
             (opaque_root / "package.json").write_text(json.dumps({"scripts": {"test": "node --test && node -e 0"}}))
             self.assertIsNone(reporters.extension("npm test --silent", opaque_root, opaque_root))
+            (opaque_root / "package.json").write_text(
+                json.dumps(
+                    {
+                        "scripts": {
+                            "test": "node --test && npm run check:type:ts",
+                            "check:type:ts": "tsd && tsc -p tsconfig.ts.json",
+                        }
+                    }
+                )
+            )
+            self.assertEqual("node.jsonl", reporters.extension("npm test --silent", opaque_root, opaque_root))
+            self.assertEqual(
+                "node --test-name-pattern x --test",
+                proof_stability.narrow("node", "npm test --silent", ["a.test.js::x"], tree=opaque_root),
+            )
 
         gate = protected_oracles.replay(full_state, project.root, run_dir / "gate", verify.scratch_run, timeout=30)
         self.assertEqual("PASS", gate["verdict"], gate)

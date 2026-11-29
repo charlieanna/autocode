@@ -72,8 +72,12 @@ def _npm_chain(command, tree):
     if len(matches) != 1:
         return None
     _, _, idx, runner = matches[0]
+    script_info = npm_scripts.test_script(command, tree)
+    scripts = script_info[0] if script_info else None
     if runner is node_tests and not all(
-        npm_scripts.is_static_check_step(other) for i, other in enumerate(steps) if i != idx
+        npm_scripts.is_static_check_step(other, scripts, allow_typecheck_project=i > idx)
+        for i, other in enumerate(steps)
+        if i != idx
     ):
         # Arbitrary post-steps on node:test (e.g. `node --test && node -e 0`) may run unnamed checks,
         # so they remain opaque; `BUILD && node --test` is already owned by `node_tests.npm_test`.

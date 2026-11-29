@@ -226,7 +226,9 @@ def _unwrap_npm_suite(framework_name: str, command: str, tree) -> str | None:
         steps = npm_scripts.safe_root_script(command, tree) or []
         matches = [(idx, step) for idx, step in enumerate(steps) if node_tests.command_words(step, tree)]
         if len(matches) == 1 and all(
-            npm_scripts.is_static_check_step(other) for i, other in enumerate(steps) if i != matches[0][0]
+            npm_scripts.is_static_check_step(other, scripts, allow_typecheck_project=i > matches[0][0])
+            for i, other in enumerate(steps)
+            if i != matches[0][0]
         ):
             return matches[0][1]
         return None

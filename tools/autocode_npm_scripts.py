@@ -232,8 +232,10 @@ def _sub_script_name(items: list[str]) -> str | None:
     return None
 
 
-def is_static_check_step(step: str, scripts: dict | None = None, *, depth: int = 0) -> bool:
-    """Whether ``step`` runs only a static linter or no-emit typecheck, never tests or build outputs."""
+def is_static_check_step(
+    step: str, scripts: dict | None = None, *, depth: int = 0, allow_typecheck_project: bool = False
+) -> bool:
+    """Whether ``step`` runs only a static linter or typecheck, never tests or pre-test build outputs."""
     items = words(step)
     if not items:
         return False
@@ -242,11 +244,14 @@ def is_static_check_step(step: str, scripts: dict | None = None, *, depth: int =
     ):
         return True
     tc_opts = unwrap_js_runner(items, tuple(_TYPECHECKERS), allow_bunx=True)
-    if tc_opts is not None and "--noEmit" in tc_opts:
+    if tc_opts is not None and (allow_typecheck_project or "--noEmit" in tc_opts):
         return True
     if depth < 2 and isinstance(scripts, dict) and (sub := _sub_script_name(items)):
         target = scripts.get(sub)
         if isinstance(target, str):
             parts = split_and(target) or [target]
-            return all(is_static_check_step(part, scripts, depth=depth + 1) for part in parts)
+            return all(
+                is_static_check_step(part, scripts, depth=depth + 1, allow_typecheck_project=allow_typecheck_project)
+                for part in parts
+            )
     return False
