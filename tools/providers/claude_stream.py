@@ -30,6 +30,10 @@ watchdog) then apply unchanged.
 - A ``compact_boundary`` system row (Claude Code summarized the conversation) ends the stage
   ``turn.failed{code: "context_compacted"}`` (``PAUSED_CONTEXT_WINDOW``), whatever followed it: the
   response was not produced from the whole handoff, so no report is accepted from that call.
+- The terminal row's ``context_window`` names where the session is summarized (Claude Code's own
+  ``autocompact_state`` threshold, or its window when auto-compaction is off) and the call's largest
+  single request, so the runner starts a fresh session before a resume would carry past it
+  (``autocode_session_rotation``). It is a new key: no existing row changes meaning.
 - Nothing is ever written to standard error: the runner merges it into the stage's event log,
   where one non-JSON line would defeat the output-cap check.
 
@@ -361,6 +365,7 @@ class Translator:
         self._partial: str | None = None
         self._thinking: int | None = None
         self._compacted: dict | None = None
+        self._context_limit: dict | None = None
         self._earlier: dict | None = None
         self._reported: dict | None = None
         self._tasks: dict[str, dict] = {}
@@ -408,6 +413,8 @@ class Translator:
             return self._on_user(row)
         if kind == "rate_limit_event":
             self._on_rate_limit(row)
+        if kind == "autocompact_state":
+            self._on_autocompact(row)
         return []
 
     def _new_id(self) -> str:
@@ -446,6 +453,29 @@ class Translator:
                 if isinstance(meta, dict) and isinstance(meta.get(key), (str, int)) and not isinstance(meta[key], bool)
             }
         return []
+
+    def _on_autocompact(self, row: dict) -> None:
+        """Where this session will be summarized: Claude Code's own ``autocompact_state`` row.
+
+        With auto-compaction on, the conversation is compacted once a request reaches ``threshold``
+        tokens; with it off, the request fails at ``effective_window``. Either is the session's limit,
+        read by autocode_session_rotation so a resume never carries a conversation past it."""
+        value = row.get("value")
+        if not isinstance(value, dict):
+            return
+        enabled = value.get("enabled")
+        basis = "autocompact_threshold" if enabled is True else "effective_window" if enabled is False else None
+        tokens = _count(value.get("threshold" if enabled is True else "effective_window")) if basis else None
+        if tokens:
+            self._context_limit = {"limit_tokens": tokens, "basis": basis}
+
+    def _context_window(self) -> dict | None:
+        """The session's observed limit and this call's largest single request, for session rotation."""
+        sizes = [size for raw in self._usage.values() if (size := (usage_of(raw) or {}).get("input_tokens"))]
+        window = dict(self._context_limit or {})
+        if sizes:
+            window["peak_request_tokens"] = max(sizes)
+        return window or None
 
     def _on_task(self, row: dict) -> list[dict]:
         """A Claude Code task that runs in the background is an open tool until its terminal row (#3989).
@@ -861,6 +891,7 @@ class Translator:
             "cost_usd": self._cost(),
             "cost_state": self._cost_state(),
             "provider_requests": [{"id": key, "model": model} for key, model in self._receipts.items()] or None,
+            "context_window": self._context_window(),
             "claude": self._diagnostics(exit_code, failed=bool(error)),
         }
         return {key: value for key, value in values.items() if value is not None}
