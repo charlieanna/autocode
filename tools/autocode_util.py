@@ -895,7 +895,7 @@ def model_output_schema(schema):
             for key in _MODEL_OUTPUT_UNSUPPORTED:
                 node.pop(key, None)
             if node.get("type") == "object":
-                node["required"] = sorted(node.get("properties", {}))
+                node["required"] = list(node.get("properties", {}))
                 node["additionalProperties"] = False
             for child in node.values():
                 visit(child)
