@@ -24,6 +24,41 @@ def receipts(rows):
     return [{"id": key, "model": None if key in conflicts else model} for key, model in models.items()] or None
 
 
+def _count(value) -> int | None:
+    return value if type(value) is int and value > 0 else None
+
+
+def context_window(rows, request_context):
+    """The session's observed context limit and the stage's largest single request, or None (#4279).
+
+    ``limit_tokens`` is the provider's own word for where it summarizes or refuses the session: a
+    translator's ``context_window`` row (Claude Code's auto-compaction threshold), else the request
+    size a detected compaction happened after (``compaction.from``, OpenCode and Kilo). The peak is
+    the largest single request any of them measured. Nothing is guessed from prompt bytes."""
+    limits, peaks, basis = [], [], None
+    for row in rows:
+        reported = row.get("context_window")
+        if isinstance(reported, dict):
+            if (tokens := _count(reported.get("limit_tokens"))) is not None:
+                limits.append(tokens)
+                basis = basis or reported.get("basis")
+            if (tokens := _count(reported.get("peak_request_tokens"))) is not None:
+                peaks.append(tokens)
+        compaction = row.get("compaction") if row.get("type") == "turn.failed" else None
+        if isinstance(compaction, dict) and (tokens := _count(compaction.get("from"))) is not None:
+            limits.append(tokens)
+            basis = basis or "observed_compaction"
+    peak = request_context.get("peak_input_tokens") if isinstance(request_context, dict) else None
+    if (tokens := _count(peak)) is not None:
+        peaks.append(tokens)
+    window = {}
+    if limits:
+        window.update(limit_tokens=min(limits), basis=basis)
+    if peaks:
+        window["peak_request_tokens"] = max(peaks)
+    return window or None
+
+
 def summarize(rows, request_context, reported_cost):
     completed = [r for r in rows if r.get("type") == "turn.completed" and isinstance(r.get("usage"), dict)]
     usages = [
@@ -70,4 +105,5 @@ def summarize(rows, request_context, reported_cost):
         "cost_state": cost_states or None,
         "provider_sessions": sorted(sessions) or None,
         "provider_receipts": receipts(rows),
+        "context_window": context_window(rows, request_context),
     }

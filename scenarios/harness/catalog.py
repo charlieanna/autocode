@@ -152,6 +152,8 @@ class Scenario:
     # [person] answers: the person's answers by what a question is about (harness.person_answers), given in
     # fake and live runs alike, so a live model's own question ids still get the person's decision.
     person_answers: tuple[dict, ...] = ()
+    # [person] spec: the full specification a person answers from (harness.person_model); "" when none.
+    person_spec: str = ""
     # [hybrid]: the stages a hybrid run (run --hybrid) scripts; empty when the scenario declares no route.
     hybrid_scripted: tuple[str, ...] = ()
     hybrid_first_attempt: tuple[str, ...] = ()
@@ -364,6 +366,7 @@ def load(scenario_id: str) -> Scenario:
         fake_answers=tuple(sorted(answers.items())),
         fake_acknowledge=acknowledge,
         person_answers=person_answers.parse(scenario_id, meta.get("person")),
+        person_spec=_person_spec(scenario_id, meta.get("person")),
         hybrid_scripted=tuple(hybrid.get("scripted", ())),
         hybrid_first_attempt=tuple(hybrid.get("first_attempt", ())),
         components_architecture=architecture,
@@ -371,6 +374,13 @@ def load(scenario_id: str) -> Scenario:
         npm_setup=setup.get("npm", False),
         seed_source=pinned,
     )
+
+
+def _person_spec(scenario_id: str, table: object) -> str:
+    spec = table.get("spec", "") if isinstance(table, dict) else ""
+    if not isinstance(spec, str) or ("spec" in (table or {}) and not spec.strip()):
+        raise ValueError(f"{scenario_id}: [person] spec is nonempty text")
+    return spec.strip()
 
 
 def _acknowledge(scenario_id: str, meta: dict, fake: dict) -> tuple[tuple[str, tuple[str, ...]], ...]:

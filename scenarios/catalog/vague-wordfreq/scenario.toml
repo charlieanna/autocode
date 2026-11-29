@@ -1,0 +1,11 @@
+title = "Vague request: Count and rank text tokens deterministically"
+category = "greenfield"
+# Generated from ladder-02-word-frequency-cli for the Requirements-style comparison: brief.md is a short request and
+# [person] spec is the full brief the hidden tests check (harness.person_model).
+
+[fake]
+check = "python3 -m unittest discover -s tests -t ."
+
+[person]
+spec = "Build `python3 -m wordfreq [--limit N]`, a Python standard-library CLI that reads\nall text from stdin and prints a JSON array followed by a newline. A token is a\nmaximal run of ASCII letters A-Z or a-z; lowercase tokens, count them, and emit\nobjects with exactly `word` and `count`. Sort by descending count then ascending\nword. All whitespace, punctuation, digits and non-ASCII characters separate\ntokens: `can't` becomes `can` and `t`. Empty input prints []. Optional --limit\nmust be a positive integer and truncates after sorting; omitted means all.\nInvalid options/limits exit 2, diagnostic stderr, empty stdout. Success exits 0\nwith empty stderr. Include README and at least three unittest tests."
+

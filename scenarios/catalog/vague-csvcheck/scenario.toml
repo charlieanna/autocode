@@ -1,0 +1,11 @@
+title = "Vague request: Validate CSV records with structured row errors"
+category = "greenfield"
+# Generated from ladder-03-csv-validation-cli for the Requirements-style comparison: brief.md is a short request and
+# [person] spec is the full brief the hidden tests check (harness.person_model).
+
+[fake]
+check = "python3 -m unittest discover -s tests -t ."
+
+[person]
+spec = "Build `python3 -m csvcheck PATH` using only the Python standard library. Read a\nUTF-8 CSV with exactly the header `name,age,email` in that order. CSV quoting,\nembedded commas/newlines, CRLF, and blank lines must work. A double quote may\nonly open a field at its first character; inside a quoted field escape it as\n`\"\"`. A quote in an unquoted field (such as `Jo\"e`) or characters between a\nclosing quote and the delimiter/record end are malformed. Strip surrounding\nwhitespace from each data field. A valid name is nonempty; age is one or more\nASCII digits with numeric value 0 through 130; email has exactly one @, nonempty\ntext on both sides and no whitespace anywhere. Print one JSON object plus newline:\n{\"rows\": number_of_data_records, \"errors\": [{\"row\": 2, \"fields\": [\"age\",\"email\"]}]}.\nRow numbers count logical records, with header 1 and first data record 2. Ignore\nblank lines. Report every invalid row in input order and fields in header order.\nWrong-width rows have only [\"columns\"] as their fields. Exit 0 when errors is\nempty, 1 for row validation errors, both with empty stderr. Missing files,\ninvalid UTF-8, malformed CSV quoting, a missing/wrong header or invalid CLI usage\nexit 2 with nonempty stderr and empty stdout. Header-only CSV is valid with zero\nrows. Include README usage and unittest tests."
+

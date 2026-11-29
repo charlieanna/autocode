@@ -307,6 +307,8 @@ def run_one(scenario, args, *, extra_flags=(), extra_env=None) -> dict:
         acknowledge=scenario.fake_acknowledge if args.fake and not split else (),
         round_trip_plans=True,
         person=scenario.person_answers,
+        person_spec=scenario.person_spec,
+        person_live=not args.fake,
         **options,
     )
     drive_error, not_reached = "", None
@@ -358,6 +360,7 @@ def run_one(scenario, args, *, extra_flags=(), extra_env=None) -> dict:
         oracle_passed=oracle.passed,
         cli_calls=len(driver.steps),
         answers=driver.answers,
+        person_cost_usd=round(getattr(driver, "person_cost_usd", 0.0), 4),
         approvals=approvals_of(driver),
         metrics=metrics(state),
         resolutions=record["resolutions"],

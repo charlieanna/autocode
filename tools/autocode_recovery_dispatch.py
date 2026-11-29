@@ -25,6 +25,7 @@ try:
     from . import autocode_output_cap_recovery as output_cap_recovery
     from . import autocode_provider_recovery as provider_recovery
     from . import autocode_resolver_recovery as resolver_recovery
+    from . import autocode_resumed_context_recovery as resumed_context_recovery
     from . import autocode_route_recovery as route_recovery
     from . import autocode_setup_check_retry as setup_check_retry
     from . import autocode_verification_failure_recovery as verification_failure_recovery
@@ -35,6 +36,7 @@ except ImportError:
     import autocode_output_cap_recovery as output_cap_recovery
     import autocode_provider_recovery as provider_recovery
     import autocode_resolver_recovery as resolver_recovery
+    import autocode_resumed_context_recovery as resumed_context_recovery
     import autocode_route_recovery as route_recovery
     import autocode_setup_check_retry as setup_check_retry
     import autocode_verification_failure_recovery as verification_failure_recovery
@@ -70,6 +72,9 @@ RECOVERY_CHAIN = (
     # An attempt that spent its whole output limit on reasoning runs again one level lower on the same
     # model before switching models (live run, 2026-11-11).
     ("reasoning_exhaustion", _runtime_first(output_cap_recovery, "recover")),
+    # A resumed session that ran out of context runs again in a fresh session on the same model: the
+    # history that did not fit was AutoCode's own, not the person's task (#4279).
+    ("resumed_context", _runtime_first(resumed_context_recovery, "recover")),
     # A model stop not settled on the same model moves to another eligible model on its own; only when
     # none remains does the pause ask the person (#184).
     ("route", _runtime_first(route_recovery, "recover")),
