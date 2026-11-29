@@ -20,7 +20,7 @@ the session's own window, so a role that resumes one session round after round (
 long conversation, whose every prompt carries the whole handoff again) grew past the point where the
 provider summarizes it: on a live run Claude Code compacted the Requirements session at 384,080
 tokens in round 13, the compacted answer was rightly refused, and the run asked the person to
-abandon the stage or pick a larger model (#4278). So a session is also full when its next resume
+abandon the stage or pick a larger model (#4279). So a session is also full when its next resume
 would reach the limit the provider itself reported for it (``metrics.context_window``, from
 autocode_event_metrics): the largest single request of the latest call on that thread, plus the
 largest growth one resume of it has shown (or, after one call, that call's own size), at or past
@@ -153,11 +153,11 @@ def _reached(state: RunState, tokens: int | None) -> bool:
 
 def reached(state: RunState, role) -> bool:
     """Whether the role's latest reported input has reached the rotation threshold (#1939), or its saved
-    session's next resume would reach the context limit its provider reported (#4278)."""
+    session's next resume would reach the context limit its provider reported (#4279)."""
     return why(state, role) is not None
 
 
 def session_reached(state: RunState, thread: str) -> bool:
     """Whether resuming ``thread`` would carry reported input at or past the same threshold (#4094), or
-    reach the context limit its provider reported (#4278)."""
+    reach the context limit its provider reported (#4279)."""
     return _reached(state, session_input(state, thread)) or context_full(state, thread) is not None

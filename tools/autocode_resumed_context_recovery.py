@@ -1,4 +1,4 @@
-"""A resumed session that ran out of context runs again in a fresh session, without asking (#4278).
+"""A resumed session that ran out of context runs again in a fresh session, without asking (#4279).
 
 A stage that resumes its role's saved session carries that whole conversation. When the provider
 then refuses the request for its window, or summarizes the conversation (``PAUSED_CONTEXT_WINDOW``,

@@ -1781,7 +1781,7 @@ def chat_checkpoint(state: RunState, run_dir=None, *, persist=None, native=None)
 def rotate_if_needed(state: RunState, role, run_dir, *, persist=None):
     # One reported-input bound, read from one place: a tools-off report repair reads the same
     # measurement before it resumes the attempt's session (#4094, autocode_session_rotation).
-    # A session is also full when its next resume would reach the context limit its provider reported (#4278).
+    # A session is also full when its next resume would reach the context limit its provider reported (#4279).
     reason = session_rotation.why(state, role)
     if reason is not None and state.get("sessions", {}).get(role):
         old = state["sessions"].pop(role)

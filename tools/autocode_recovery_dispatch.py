@@ -73,7 +73,7 @@ RECOVERY_CHAIN = (
     # model before switching models (live run, 2026-11-11).
     ("reasoning_exhaustion", _runtime_first(output_cap_recovery, "recover")),
     # A resumed session that ran out of context runs again in a fresh session on the same model: the
-    # history that did not fit was AutoCode's own, not the person's task (#4278).
+    # history that did not fit was AutoCode's own, not the person's task (#4279).
     ("resumed_context", _runtime_first(resumed_context_recovery, "recover")),
     # A model stop not settled on the same model moves to another eligible model on its own; only when
     # none remains does the pause ask the person (#184).

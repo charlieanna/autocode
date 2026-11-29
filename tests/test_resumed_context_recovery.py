@@ -1,4 +1,4 @@
-"""A long Requirements conversation never pauses for the person on its own session's size (#4278).
+"""A long Requirements conversation never pauses for the person on its own session's size (#4279).
 
 Live run (csvcheck, 2026-11-29): every Requirements round resumed one Claude Code session and its
 prompt carried the whole handoff again, so the session grew about 30k tokens a round. In round 13

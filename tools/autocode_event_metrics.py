@@ -29,7 +29,7 @@ def _count(value) -> int | None:
 
 
 def context_window(rows, request_context):
-    """The session's observed context limit and the stage's largest single request, or None (#4278).
+    """The session's observed context limit and the stage's largest single request, or None (#4279).
 
     ``limit_tokens`` is the provider's own word for where it summarizes or refuses the session: a
     translator's ``context_window`` row (Claude Code's auto-compaction threshold), else the request

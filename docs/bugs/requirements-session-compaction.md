@@ -1,4 +1,4 @@
-# A long Requirements conversation paused on its own session's size (#4278)
+# A long Requirements conversation paused on its own session's size (#4279)
 
 **Seen:** a live grill-me csvcheck run, 2026-11-29 (`grill-me-eval/csvcheck-context-run.tar.gz`).
 Every Requirements round resumed one Claude Code session, and each round's prompt carried the whole
