@@ -491,28 +491,13 @@ class TesterProbeTests(unittest.TestCase):
         self.assertEqual("Docs", kept["criterion_results"][0]["probe_reason"])
 
     def test_the_launched_tester_schema_stays_strict_after_binding(self):
-        # A launch reads the strict wire schema and binds the run to it (review_generation_schema adds
-        # probe_reason). OpenAI structured output, which Codex uses, refuses an object whose required list
-        # leaves out a property, so every object in the saved schema must still require all its properties.
+        # A launch reads the strict wire schema written by atomic_json (sort_keys=True) and binds the run to it
+        # (review_generation_schema adds probe_reason). OpenAI structured output, which Codex uses, refuses an
+        # object whose required list leaves out a property, so every object in the saved schema must still
+        # require all its properties, including on schemas saved before model_output_schema sorted required.
         role = support.read(SCHEMA_DIR / "v2" / "sol-report.schema.json")
         offered = self.run / "offered.schema.json"
-        offered.write_text(json.dumps(util.model_output_schema(base.runner.goals.role_schema(role, "tester"))))
-        saved = {}
-        schema, _prompt = role_launch.prepare_schema_and_report_check(
-            self.state,
-            "tester",
-            self.root,
-            self.run,
-            self.run / "tester-01",
-            offered,
-            "prompt",
-            False,
-            True,
-            None,
-            lambda path, value: saved.__setitem__(path, value),
-        )
-        bound = saved[schema]
-        self.assertIn("probe_reason", bound["properties"]["criterion_results"]["items"]["properties"])
+        util.atomic_json(offered, util.model_output_schema(base.runner.goals.role_schema(role, "tester")))
 
         def objects(node):
             if isinstance(node, dict):
@@ -524,8 +509,30 @@ class TesterProbeTests(unittest.TestCase):
                 for child in node:
                     yield from objects(child)
 
-        for node in objects(bound):
-            self.assertEqual(sorted(node.get("properties", {})), sorted(node.get("required", [])))
+        for legacy_unsorted in (False, True):
+            if legacy_unsorted:
+                on_disk = util.read(offered)
+                on_disk["properties"]["criterion_results"]["items"]["required"] = ["id", "status", "evidence_refs"]
+                util.atomic_json(offered, on_disk)
+            saved = {}
+            schema, _prompt = role_launch.prepare_schema_and_report_check(
+                self.state,
+                "tester",
+                self.root,
+                self.run,
+                self.run / "tester-01",
+                offered,
+                "prompt",
+                False,
+                True,
+                None,
+                lambda path, value: saved.__setitem__(path, value),
+            )
+            bound = saved[schema]
+            self.assertIn("probe_reason", bound["properties"]["criterion_results"]["items"]["properties"])
+            self.assertIn("probe_reason", bound["properties"]["criterion_results"]["items"]["required"])
+            for node in objects(bound):
+                self.assertEqual(sorted(node.get("properties", {})), sorted(node.get("required", [])))
 
     def test_the_combined_review_checkpoint_route_is_gated_like_the_tester(self):
         # review_checkpoint applies its validation as "tester" (workflow.apply_checkpoint) (#3979).
