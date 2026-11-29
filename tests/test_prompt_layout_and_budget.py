@@ -13,13 +13,17 @@ from unittest import mock
 import autocode_context
 import autocode_efficiency as efficiency
 import autocode_field_budget as field_budget
+import autocode_goals as goals
 import autocode_prompt_bound as prompt_bound
 import autocode_prompt_layout as prompt_layout
 import autocode_prompts as prompts
+import autocode_provider_launch as provider_launch
 import autocode_stage_context as stage_context
+import autocode_stuck_job as stuck_job
 import autocode_support as support
+import autocode_tool_handoff as tool_handoff
 from providers import claude_stream
-from units import autoplanner
+from units import autoplanner, autoresolver
 
 
 def _minimal_state(workspace: Path, *, milestones: list[dict] | None = None, legacy: bool = False) -> dict:
@@ -602,6 +606,179 @@ class ConditionalTrimmingAndEfficiencyTests(unittest.TestCase):
         for cat in projected["by_category"].values():
             self.assertEqual(0, cat["activity_observations"])
             self.assertEqual(0.0, cat["summed_execution_seconds"])
+
+
+class PostLayoutInjectionAndUnifiedBuilderTests(unittest.TestCase):
+    def test_tool_containment_is_not_contract_pure_and_preserves_stable_prefix(self):
+        self.assertNotIn("tool_containment", prompt_layout.CONTRACT_PURE_KEYS)
+        self.assertNotIn("tool_containment", claude_stream.SYSTEM_HANDOFF_KEYS)
+
+        base = prompt_layout.build_stage_prompt(
+            "STAGE INSTRUCTIONS",
+            {
+                "stage": "builder",
+                "workspace": "/repo",
+                "task": "Fix bug",
+                "goal_contract": {"revision": 1, "body": {"summary": "Fix"}},
+                "current_task": {"id": "T1", "title": "Fix"},
+                "user_request": "Fix bug",
+            },
+        )
+        before = prompt_layout.measure_prompt(base)
+        self.assertGreater(before["stable_handoff_bytes"], 0)
+
+        wrapped = provider_launch.containment_prompt(
+            base,
+            {
+                "tool_containment": {
+                    "backend": "seatbelt",
+                    "workspace": "/repo",
+                    "scratch": "/repo/.autocode/tool-containment-abc123/scratch",
+                    "tools": ["bash"],
+                }
+            },
+            stage="builder",
+        )
+        after = prompt_layout.measure_prompt(wrapped)
+        self.assertEqual(before["stable_handoff_bytes"], after["stable_handoff_bytes"])
+        self.assertGreater(after["changing_handoff_bytes"], before["changing_handoff_bytes"])
+
+    def test_with_capture_command_keeps_stable_prefix_for_ordered_compact_prompt(self):
+        ordered = prompt_layout.build_stage_prompt(
+            "REQ INSTRUCTIONS",
+            {
+                "stage": "requirements_gather",
+                "workspace": "/repo",
+                "task": "Fix bug",
+                "execution_engine": "claude",
+                "brief_feedback": [],
+            },
+        )
+        before = prompt_layout.measure_prompt(ordered)
+        self.assertGreater(before["stable_handoff_bytes"], 0)
+
+        updated = tool_handoff.with_capture_command(ordered)
+        after = prompt_layout.measure_prompt(updated)
+        self.assertGreater(after["stable_handoff_bytes"], before["stable_handoff_bytes"])
+        payload = json.loads(updated.split(prompt_layout.CURRENT_MARKER, 1)[1])
+        self.assertEqual("capture_command", next(iter(payload)))
+
+        # Legacy unsorted compact prompts stay unsorted rather than being rewritten.
+        legacy_prompt = "REQ\nCURRENT HANDOFF DATA\n" + json.dumps(
+            {"brief_feedback": [], "stage": "requirements_gather"}, separators=(",", ":")
+        )
+        legacy_updated = tool_handoff.with_capture_command(legacy_prompt)
+        self.assertEqual(0, prompt_layout.measure_prompt(legacy_updated)["stable_handoff_bytes"])
+
+    def test_resolver_diagnosis_stuck_and_resolve_repair_use_compact_stable_layout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            run_dir = workspace / ".autocode" / "runs" / "r1"
+            run_dir.mkdir(parents=True)
+            state_path = run_dir / "state.json"
+
+            # 1. Investigator (stuck_job.prompt)
+            stuck_state = {
+                "version": 3,
+                "task": "Fix bug",
+                "workspace": str(workspace),
+                "goal_contract": {"revision": 1, "body": {"summary": "Fix"}},
+                "current_task": {"id": "T1"},
+                "answers": {"q1": "yes"},
+                "stages": [],
+                "stuck_investigation": {
+                    "stage": "builder",
+                    "status": "PAUSED_TEST",
+                    "reason": "test failed",
+                    "identity": "inc-1",
+                },
+                "settings": {"engine": "codex"},
+            }
+            stuck_text, stuck_metrics = stuck_job.prompt(stuck_state, state_path, {"files": ["a.py"]}, engine="codex")
+            self.assertNotIn("\n  ", stuck_text.split(prompt_layout.CURRENT_MARKER, 1)[1])
+            self.assertGreater(stuck_metrics["stable_handoff_bytes"], 0)
+            self.assertEqual(
+                stuck_metrics["prompt_bytes"],
+                stuck_metrics["instruction_bytes"]
+                + stuck_metrics["stable_handoff_bytes"]
+                + stuck_metrics["changing_handoff_bytes"],
+            )
+
+            # 2. Resolver (prepare) and Diagnosis (prepare_diagnosis)
+            schema_dir = Path(__file__).resolve().parents[1] / "tools" / "autocode-schemas"
+            upstream_payload = {
+                "stage": "review_completion",
+                "workspace": str(workspace),
+                "task": "Fix bug",
+                "goal_contract": {"revision": 1, "body": {"summary": "Fix"}},
+                "current_task": {"id": "T1"},
+                "validation": {"verdict": "REWORK", "details": "x" * 200},
+            }
+            upstream_prompt = prompt_layout.build_stage_prompt("Review it.", upstream_payload)
+            upstream_schema = goals.role_schema(
+                support.read(schema_dir / "v2" / "astra-decision.schema.json"), "task_planner"
+            )
+            upstream_req = mock.Mock(
+                prompt=upstream_prompt, schema=upstream_schema, metrics={"soft_budget_tokens": 10000}
+            )
+            resolver_state = {
+                "workspace": str(workspace),
+                "settings": {"roles": {"task_planner": {"engine": "claude", "model": "fixture"}}},
+                "resolution_request": {"source_revision": "rev1", "review": {"status": "REWORK"}},
+                "diagnosis_request": {"source_revision": "rev1", "repeated_count": 2},
+            }
+            with (
+                mock.patch.object(autoresolver, "guard"),
+                mock.patch.object(autoresolver, "diagnosis_guard"),
+                mock.patch.object(autoresolver, "execution_request", return_value=upstream_req),
+            ):
+                res_req = autoresolver.prepare(resolver_state, "resolve", state_path, schema_dir)
+                diag_req = autoresolver.prepare_diagnosis(resolver_state, "diagnose", state_path, schema_dir)
+            for req in (res_req, diag_req):
+                raw_json = req.prompt.split(prompt_layout.CURRENT_MARKER, 1)[1]
+                self.assertNotIn("\n", raw_json)
+                self.assertGreater(req.metrics["stable_handoff_bytes"], 0)
+                self.assertEqual(len(req.prompt.encode("utf-8")), req.metrics["prompt_bytes"])
+
+            # Legacy layout stays indented for pinned runs.
+            legacy_resolver_state = {
+                **resolver_state,
+                "settings": {**resolver_state["settings"], "legacy_prompt_layout": True},
+            }
+            with (
+                mock.patch.object(autoresolver, "guard"),
+                mock.patch.object(autoresolver, "execution_request", return_value=upstream_req),
+            ):
+                legacy_req = autoresolver.prepare(legacy_resolver_state, "resolve", state_path, schema_dir)
+            self.assertIn("\n  ", legacy_req.prompt.split("CURRENT HANDOFF DATA\n", 1)[1])
+
+            # 3. resolve_repair (prepare_resolve_repair)
+            repair_state = {
+                "workspace": str(workspace),
+                "task": "Fix bug",
+                "goal_contract": {"revision": 1, "body": {"summary": "Fix"}},
+                "current_task": {"id": "T1"},
+                "stages": [],
+                "resolve_repair_request": {
+                    "kind": "stall",
+                    "stage": "builder",
+                    "previous_status": "PAUSED_STAGE_TIMEOUT",
+                    "previous_stop_reason": "timed out",
+                },
+                "settings": {
+                    "engine": "codex",
+                    "roles": {
+                        "resolver": {"engine": "codex", "model": "fixture"},
+                        "task_planner": {"engine": "codex", "model": "fixture"},
+                    },
+                },
+            }
+            rr_req = autoresolver.prepare_resolve_repair(repair_state, state_path)
+            self.assertNotIn("\n", rr_req.prompt.split(prompt_layout.CURRENT_MARKER, 1)[1])
+            self.assertGreater(rr_req.metrics["stable_handoff_bytes"], 0)
+            self.assertEqual(len(rr_req.prompt.encode("utf-8")), rr_req.metrics["prompt_bytes"])
 
 
 if __name__ == "__main__":
