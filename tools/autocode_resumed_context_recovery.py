@@ -42,7 +42,6 @@ except ImportError:
     import autocode_run_status as run_status
     import autocode_support as support
 
-KEY = "session_rotations"
 REASON = "A resumed session ran out of context; the stage runs again in a fresh session that carries its whole handoff"
 
 
@@ -66,7 +65,7 @@ def recover(runtime, state: RunState, run_dir, workspace, error) -> bool:
     resumed = record.get("expected_session")
     if not isinstance(resumed, str) or not resumed:
         return False  # a fresh session did not fit: the task or the window is too small
-    if any(row.get("old_session") == resumed and row.get("attempt_id") for row in state.get(KEY) or []):
+    if any(row.get("old_session") == resumed and row.get("attempt_id") for row in state.get("session_rotations") or []):
         return False  # this session was already set aside once
     if state.get("pause_requested") or (Path(run_dir) / "pause-requested").exists():
         return False
@@ -75,7 +74,7 @@ def recover(runtime, state: RunState, run_dir, workspace, error) -> bool:
     runtime.timeout_recovery_guard(state)
     candidate = copy.deepcopy(state)
     window = _window(record)
-    candidate.setdefault(KEY, []).append(
+    candidate.setdefault("session_rotations", []).append(
         {
             "role": role,
             "old_session": resumed,
