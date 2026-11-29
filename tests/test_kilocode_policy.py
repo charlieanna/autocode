@@ -73,11 +73,33 @@ class KiloPolicyTests(unittest.TestCase):
         self.assertEqual({"*": "deny"}, policy.intersect(rules, ("bash",))["bash"])
         self.assertNotIn("background_process", actual)
 
+    def test_stock_kilo_permissions_admit_capture_probes_and_edits_while_denying_env_reads_and_explicit_denies(self):
+        stock = [
+            {"permission": "*", "pattern": "*", "action": "allow"},
+            {"permission": "external_directory", "pattern": "*", "action": "ask"},
+            {"permission": "read", "pattern": "*", "action": "allow"},
+            {"permission": "read", "pattern": "*.env", "action": "ask"},
+            {"permission": "read", "pattern": "*.env.*", "action": "ask"},
+            {"permission": "read", "pattern": "*.env.example", "action": "allow"},
+            {"permission": "edit", "pattern": "*", "action": "ask"},
+            {"permission": "bash", "pattern": "*", "action": "ask"},
+            {"permission": "bash", "pattern": "cat *", "action": "allow"},
+            {"permission": "bash", "pattern": "*>*", "action": "ask"},
+        ]
+        resolved = policy.intersect(stock, policy.WRITE_TOOLS)
+        self.assertEqual({"*": "allow", "cat *": "allow", "*>*": "allow"}, resolved["bash"])
+        self.assertEqual({"*": "allow"}, resolved["edit"])
+        self.assertEqual({"*": "allow", "*.env": "deny", "*.env.*": "deny", "*.env.example": "allow"}, resolved["read"])
+        self.assertEqual("deny", resolved["external_directory"])
+        policy.require_capture(resolved, role="builder", capture_command="/usr/bin/python3 autocode.py capture")
+
     def test_write_stage_keeps_operator_restrictions_and_cannot_delegate(self):
         rules = [
             {"permission": "*", "pattern": "*", "action": "allow"},
+            {"permission": "edit", "pattern": "*", "action": "ask"},
             {"permission": "edit", "pattern": "protected*", "action": "deny"},
-            {"permission": "bash", "pattern": "danger*", "action": "ask"},
+            {"permission": "bash", "pattern": "*>*", "action": "ask"},
+            {"permission": "bash", "pattern": "danger*", "action": "deny"},
             {"permission": "task", "pattern": "*", "action": "allow"},
             {"permission": "websearch", "pattern": "private*", "action": "deny"},
         ]
@@ -93,7 +115,8 @@ class KiloPolicyTests(unittest.TestCase):
         self.assertEqual("fixture/model", agent["model"])
         self.assertEqual({"*": "allow", "protected*": "deny"}, agent["permission"]["edit"])
         self.assertEqual(
-            [("*", "allow"), ("danger*", "deny"), *publish_denials()], list(agent["permission"]["bash"].items())
+            [("*", "allow"), ("*>*", "allow"), ("danger*", "deny"), *publish_denials()],
+            list(agent["permission"]["bash"].items()),
         )
         self.assertEqual("deny", agent["permission"]["*"])
         for tool in ("task", "question", "plan_enter", "plan_exit", "unknown_mcp"):
@@ -364,9 +387,20 @@ class KiloToolReadinessTests(unittest.TestCase):
         self.assertEqual(before, self.environment)
         self.assertTrue(all(child == before for _, child in self.calls))
 
-    def test_readiness_refuses_asks_denials_and_an_unrelated_allowed_command(self):
+    def test_readiness_admits_asks_and_refuses_explicit_denials_and_an_unrelated_allowed_command(self):
         for action, extra in (
             ("ask", []),
+            ("ask", [{"permission": "bash", "pattern": "*>*", "action": "ask"}]),
+        ):
+            with self.subTest(action=action, extra=extra):
+                self.rules = [
+                    {"permission": "*", "pattern": "*", "action": "allow"},
+                    {"permission": "bash", "pattern": "*", "action": action},
+                    *extra,
+                ]
+                with patch.object(policy.captured, "run_metadata", side_effect=self.debug):
+                    self.check_tools()
+        for action, extra in (
             ("deny", []),
             ("deny", [{"permission": "bash", "pattern": "echo *", "action": "allow"}]),
         ):
@@ -453,19 +487,18 @@ class KiloToolReadinessTests(unittest.TestCase):
 
     def test_tools_enabled_launch_refuses_a_denied_capture_without_changing_policy(self):
         argv = [sys.executable, "run", "--agent=tester", "--model", "fixture/check"]
-        for action in ("ask", "deny"):
-            self.rules = [{"permission": "bash", "pattern": "*", "action": action}]
-            for options in ({"request": {}}, {"write_stage": True}):
-                child = dict(self.environment)
-                with (
-                    self.subTest(action=action, options=options),
-                    patch.object(policy.captured, "run_metadata", side_effect=self.debug),
-                    patch.object(policy.containment, "configure", return_value=(child, {})) as configure,
-                    self.assertRaisesRegex(RuntimeError, "tester.*capture.*no provider request was launched"),
-                ):
-                    policy.restrict(argv, child, self.workspace, role="tester", **options)
-                configure.assert_not_called()
-                self.assertEqual(self.environment, child)
+        self.rules = [{"permission": "bash", "pattern": "*", "action": "deny"}]
+        for options in ({"request": {}}, {"write_stage": True}):
+            child = dict(self.environment)
+            with (
+                self.subTest(options=options),
+                patch.object(policy.captured, "run_metadata", side_effect=self.debug),
+                patch.object(policy.containment, "configure", return_value=(child, {})) as configure,
+                self.assertRaisesRegex(RuntimeError, "tester.*capture.*no provider request was launched"),
+            ):
+                policy.restrict(argv, child, self.workspace, role="tester", **options)
+            configure.assert_not_called()
+            self.assertEqual(self.environment, child)
 
     def test_one_readiness_call_reuses_only_identical_agent_policy_inputs(self):
         self.routes["builder"] = {"model": "fixture/build", "reasoning_effort": "medium"}
@@ -743,8 +776,8 @@ class KiloContainmentPolicyTests(unittest.TestCase):
         )
         definition = json.loads(child["KILO_CONFIG_CONTENT"])["agent"][argv[-1]]
         bash = list(definition["permission"]["bash"].items())
-        # The operator's rules in their order, then the publishing commands no stage runs (autocode_publish_guard).
-        self.assertEqual([("*", "allow"), ("git *", "deny"), ("git status*", "allow"), ("rm *", "deny")], bash[:4])
+        # The operator's rules in their order (asks granted, explicit denies kept), then publishing denials.
+        self.assertEqual([("*", "allow"), ("git *", "allow"), ("git status*", "allow"), ("rm *", "deny")], bash[:4])
         self.assertEqual(publish_denials(), bash[4:])
         self.assertEqual(self.original["prompt"], definition["prompt"])
         self.assertEqual(12, definition["steps"])
@@ -1351,6 +1384,58 @@ class NativeKiloPolicyTests(unittest.TestCase):
         self.assertNotEqual(0, attempted.returncode)
         self.assertFalse((self.workspace / "forbidden.txt").exists())
         self.assertIn("Kernel-constrained Kilo shell", launch.stage_record(worker)["isolation"])
+
+    def test_stock_kilo_default_agent_passes_kernel_containment_out_of_the_box(self):
+        subprocess.run(["git", "init", "-q", str(self.workspace)], check=True)
+        subprocess.run(["git", "-C", str(self.workspace), "add", "fixture.txt"], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(self.workspace),
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=f@example.test",
+                "commit",
+                "-qm",
+                "fixture",
+            ],
+            check=True,
+        )
+        stock_env = self.configured()
+        config = json.loads(stock_env["KILO_CONFIG_CONTENT"])
+        config.pop("permission", None)
+        stock_env["KILO_CONFIG_CONTENT"] = json.dumps(config)
+        for index, (role, allow_write) in enumerate((("tester", False), ("builder", True))):
+            run = self.workspace / ".autocode/runs" / f"stock-{index}"
+            run.mkdir(parents=True)
+            with self.subTest(role=role), patch.dict(os.environ, stock_env, clear=True):
+                argv, child, _, worker = launch.prepare(
+                    engine="opencode",
+                    adapter=self.provider,
+                    role=role,
+                    route_role=role,
+                    workspace=self.workspace,
+                    run_dir=run,
+                    session=None,
+                    model="localfixture/check",
+                    effort="medium",
+                    allow_write=allow_write,
+                    planning=False,
+                    report=None,
+                    schema=None,
+                    prompt_file=None,
+                    sandbox="workspace-write",
+                    transport_args=[],
+                    chatgpt=False,
+                    provider=None,
+                    source_paths=["fixture.txt"],
+                )
+            launch.verify_containment(worker)
+            ran = self.debug(argv, child, "bash", {"command": "git status --short", "description": "stock shell"})
+            self.assertEqual(0, ran.returncode, ran.stderr)
+            self.assertEqual(0, json.loads(ran.stdout)["result"]["metadata"]["exit"], ran.stdout)
 
     def test_a_builder_writes_the_workspace_through_its_shell_but_nothing_outside_it(self):
         # #3770: a Kilo Builder's shell and edit tool wrote through a tracked link into a sibling directory.

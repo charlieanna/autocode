@@ -1,12 +1,11 @@
 """Which shell permission rule decides a command, and the sentence a refused model-free check says.
 
 OpenCode and Kilo bash permissions are ordered wildcard patterns, and the last one that matches a command
-decides it. A restricted stage keeps the operator's effective rules, with each ask turned into a deny
-(``providers.kilocode_policy.intersect``). When one of AutoCode's model-free checks was refused under them,
-the pause said only "Native tool permissions deny the model-free conformance probe", so a person whose Kilo
-settings ask before every command could not tell which command was refused or which rule refused it (live
-runs, 2026-11-28: the shell probe's ``: >`` first, then ``/opt/homebrew/bin/git status --short``). The
-refusal now names both, read from the policy the stage was given, never from the provider's stderr.
+decides it. A restricted Kilo stage grants bash and edit asks inside AutoCode's kernel boundary (matching
+``kilo run --auto``) while keeping explicit operator denies (``providers.kilocode_policy.intersect``). When
+an explicit shell deny (or an OpenCode ask/deny) refuses one of AutoCode's model-free checks, the refusal
+names both the command and the rule that decided it, read from the policy the stage was given, never from
+the provider's stderr.
 """
 
 from __future__ import annotations
@@ -81,7 +80,7 @@ def refusal(command: str | None, rules) -> str:
     else:
         said += f" under the rule `{rule[0]}`: {rule[1]}"
     return said + (
-        ". A restricted stage keeps your provider's shell rules and treats each ask as a deny, so allow this "
+        ". A restricted stage keeps your provider's explicit shell denials, so allow this "
         "command in the bash permission the stage's agent resolves (docs/providers.md, \"Selecting the shell "
         'policy for a trusted task")'
     )
