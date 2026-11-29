@@ -3504,11 +3504,13 @@ class ReportCorrectionLockTests(unittest.TestCase):
         self.assertFalse(containment.can_lock_for_report_correction(self.boundary, other))
         self.assertFalse((self.control / containment.REPORT_LOCK_NAME).exists())
 
-    def test_a_writer_that_created_its_target_after_launch_is_still_locked(self):
+    def test_a_writer_whose_target_changed_kind_after_launch_is_still_locked(self):
         """The locked shell refuses before the kernel profile is read, so a path kind that changed changes nothing."""
         roots = [Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve(), (ROOT / "tools").resolve()]
+        target = self.workspace / "target.txt"
+        target.write_text("before\n")
         writer = containment.prepare(
-            self.workspace, allow_write=True, read_roots=roots, environment=self.env, write_paths=["created.txt"]
+            self.workspace, allow_write=True, read_roots=roots, environment=self.env, write_paths=["target.txt"]
         )
         proof = Path(writer["profile"]).parent / "conformance.json"
         proof.write_text("{}\n")
@@ -3520,13 +3522,13 @@ class ReportCorrectionLockTests(unittest.TestCase):
             profile_sha256=digest(writer["profile"]),
             native_version=containment.SUPPORTED_VERSION,
         )
-        (self.workspace / "created.txt").write_text("made by the stage\n")
+        target.unlink()
         locked = containment.lock_for_report_correction(writer, self.workspace)
         self.assertIs(False, locked["allow_write"])
         self.assertNotIn("write_paths", locked)
-        refused = self.shell(locked, "printf changed > created.txt")
+        refused = self.shell(locked, "printf changed > target.txt")
         self.assertEqual(126, refused.returncode)
-        self.assertEqual("made by the stage\n", (self.workspace / "created.txt").read_text())
+        self.assertFalse(target.exists())
 
     def test_a_shell_written_before_the_lock_existed_is_refused(self):
         shell = Path(self.boundary["shell"])
