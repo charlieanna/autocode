@@ -112,9 +112,22 @@ def validate(state: RunState, criteria) -> None:
     wanted = []
     for row in rows:
         if test_cases.mark(row.get("verification_method")) != test_cases.MARK:
+            test_ids = [
+                str(other.get("id"))
+                for other in (criteria or [])
+                if isinstance(other, dict)
+                and other.get("id")
+                and test_cases.mark(other.get("verification_method")) == test_cases.MARK
+            ]
+            hint = (
+                f"; move its `supersedes` entries onto `test:` criterion {', '.join(test_ids)} and leave "
+                f"`supersedes: []` on {row.get('id')}"
+                if test_ids
+                else ""
+            )
             raise ValueError(
                 f"Criterion {row.get('id')} supersedes an original test but is not proven by a test: criterion; "
-                "only a new test that fails on the original code and passes with the change may replace one"
+                f"only a new test that fails on the original code and passes with the change may replace one{hint}"
             )
         for entry in row[KEY]:
             name, test = str(entry.get("file") or ""), str(entry.get("test") or "")

@@ -297,7 +297,8 @@ def _guard_problem(state: RunState, workspace, body, framework) -> str | None:
     """Why the plan's command guards could never be proven, or None (autocode_command_guards.problem).
     Where no rule names a test of this project, a guard's command is usable when it is seen to run one
     (``seen_to_run_tests``): the plan says it is the test command, and the look checks that."""
-    guards = command_guards.plan_guards(body)
+    per_test = reporters.suite_reports(framework, workspace)
+    guards = command_guards.plan_guards(body, include_suite=not per_test)
     paths, files = _test_paths(workspace), _workspace_files(workspace)
     # A guard that names a file of examples (``python -m doctest textutil.py``) runs existing tests.
     paths += test_parts.named_holding(
@@ -307,7 +308,7 @@ def _guard_problem(state: RunState, workspace, body, framework) -> str | None:
         guards,
         framework,
         paths,
-        per_test=reporters.suite_reports(framework, workspace),
+        per_test=per_test,
         is_test=project_kinds.test_rule(files),
         observed=observed,
     )
@@ -362,14 +363,29 @@ def _existing_tests(workspace) -> bool:
     return False
 
 
-_REMOVAL_CLAUSE = re.compile(
-    r"\b(?:delet(?:e|es|ed|ing)|remov(?:e|es|ed|ing)|absent|relocat(?:e|es|ed|ing)|mov(?:e|es|ed|ing)\b.*?\b(?:from|into|to))\b"
-    r"|does\s+not\s+exist|no\s+longer\s+exists?",
-    re.I,
-)
 _NEGATED_REMOVAL = re.compile(
     r"\b(?:do\s+not|don't|must\s+not|never|not\s+be|without)\s+(?:delet|remov|mov|relocat)", re.I
 )
+
+
+def _removes_or_moves_path(clause: str, path: str) -> bool:
+    """True when ``clause`` states that ``path`` itself is deleted, removed, or moved (never a line citation or
+    an unrelated ``remove helper`` earlier in the same sentence)."""
+    if path not in clause or _NEGATED_REMOVAL.search(clause):
+        return False
+    escaped = re.escape(path)
+    before = re.compile(
+        rf"\b(?:delet(?:e|es|ed|ing)|remov(?:e|es|ed|ing)|relocat(?:e|es|ed|ing)|mov(?:e|es|ed|ing))"
+        rf"(?:\s+[\w`'\"./()-]+){{0,6}}\s+[`'\"]?{escaped}(?![\w./:-])",
+        re.I,
+    )
+    after = re.compile(
+        rf"[`'\"]?{escaped}[`'\"]?(?![\w./:-])(?:\s+\([^)]*\))?"
+        rf"(?:\s+(?:is|are|was|were|be|must\s+be|has\s+been|have\s+been|should\s+be))?"
+        rf"\s+(?:deleted|removed|absent|relocated|moved\b|no\s+longer\s+exists?|does\s+not\s+exist|\(deletion\))",
+        re.I,
+    )
+    return before.search(clause) is not None or after.search(clause) is not None
 
 
 def _plan_clauses(body: dict) -> list[str]:
@@ -408,10 +424,7 @@ def _deleted_test_problem(state: RunState, workspace, body) -> str | None:
         target = root / path
         if not target.is_file() or target.is_symlink():
             continue
-        mentioned = any(
-            path in clause and _REMOVAL_CLAUSE.search(clause) and not _NEGATED_REMOVAL.search(clause)
-            for clause in clauses
-        )
+        mentioned = any(_removes_or_moves_path(clause, path) for clause in clauses)
         if not mentioned:
             continue
         names = superseded_tests.declared_names(path, target.read_text(errors="replace"))
@@ -419,12 +432,23 @@ def _deleted_test_problem(state: RunState, workspace, body) -> str | None:
         if missing:
             sample = ", ".join(repr(name) for name in missing[:12])
             more = f" (and {len(missing) - 12} more)" if len(missing) > 12 else ""
+            test_ids = [
+                str(row["id"])
+                for row in (body.get("acceptance_criteria") or [])
+                if isinstance(row, dict)
+                and row.get("id")
+                and test_cases.mark(row.get("verification_method")) == test_cases.MARK
+            ]
+            where = (
+                f"attach those `supersedes` entries to a behavioral `test:` criterion ({', '.join(test_ids)})"
+                if test_ids
+                else "attach those `supersedes` entries to a behavioral `test:` criterion whose new test fails (or does not exist yet) on the original code and passes with the change"
+            )
             return (
                 f"This plan removes or moves existing test file {path}, which defines {len(names)} original test(s), "
                 f"without listing them in supersedes: {sample}{more}. An existing test file may be removed or moved "
-                "only when a `test:` criterion lists each of its original tests in `supersedes` "
-                f'(`{{"file": {path!r}, "test": "<name>"}}`) and proves the replacement or moved behavior with a test '
-                "that fails (or does not exist yet) on the original code and passes with the change"
+                f'only when a `test:` criterion lists each of its original tests in `supersedes` (`{{"file": {path!r}, "test": "<name>"}}`): '
+                f"{where}, keeping any file-absence criterion on an ordinary Validator inspection `verification_method` with `supersedes: []`"
             )
     return None
 
