@@ -69,6 +69,15 @@ def expose(original, target, view, *, live=(), tree=None) -> dict:
     return record
 
 
+def expose_venv(original, view, *, live, tree) -> dict:
+    """Build ``view`` as ``tree``'s isolated copy of virtualenv ``original`` without linking ``tree/.venv``."""
+    original, view = Path(original), Path(view)
+    record: dict[str, list] = {"relinked": [], "rewritten": []}
+    _venv_view(original, view, _pairs(live, tree, ((original, view),)), record)
+    _source_file(view).write_text(os.path.realpath(original) + "\n", encoding="utf-8")
+    return record
+
+
 def _source_file(view) -> Path:
     """Beside ``view``, outside what a package manager run in the copy rewrites."""
     view = Path(view)

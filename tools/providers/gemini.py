@@ -62,9 +62,9 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from . import env_prep, gemini_stream
+    from . import env_prep, gemini_stream, install_scope
 except ImportError:  # Script-style execution from tools/.
-    from providers import env_prep, gemini_stream
+    from providers import env_prep, gemini_stream, install_scope
 
 
 CONFIGURED = True
@@ -124,6 +124,37 @@ DENY_GIT = (
     "git merge",
 )
 READ_ONLY_DENIED = ("write_file", "replace")
+DENY_INSTALL_GLOBAL = (
+    "pip install --user",
+    "pip3 install --user",
+    "uv tool install",
+    "pipx install",
+    "npm install -g",
+    "npm i -g",
+    "pnpm add -g",
+    "yarn global add",
+    "bun add -g",
+)
+DENY_INSTALL_READONLY = (
+    "pip install",
+    "pip3 install",
+    "python -m pip install",
+    "python3 -m pip install",
+    "uv pip install",
+    "uv sync",
+    "uv add",
+    "poetry install",
+    "poetry add",
+    "conda install",
+    "npm install",
+    "npm ci",
+    "pnpm install",
+    "pnpm add",
+    "yarn add",
+    "cargo install",
+    "gem install",
+    "go install",
+)
 BASE_FLAGS = (
     "--output-format",
     "stream-json",
@@ -142,7 +173,10 @@ POLICY = {
     "base_flags": BASE_FLAGS,
     "deny_git": DENY_GIT,
     "deny_publish": publish_guard.COMMANDS,
+    "deny_install_global": DENY_INSTALL_GLOBAL,
+    "deny_install_readonly": DENY_INSTALL_READONLY,
     "read_only_denied": READ_ONLY_DENIED,
+    "install_scope": "install-scope-1",
     "set_env": SET_ENV,
     "removed_env": REMOVED_ENV,
 }
@@ -414,9 +448,12 @@ def check_subscription_routes(roles, workspace=None, *, env=None) -> dict:
     return login_check(workspace, env=env)
 
 
-def policy_text(read_only: bool) -> str:
+def policy_text(read_only: bool, *, allow_write: bool | None = None) -> str:
     """The Gemini CLI policy a stage runs under: denials only, so yolo allows the rest."""
+    if allow_write is None:
+        allow_write = not read_only
     commands = [*DENY_GIT, *publish_guard.COMMANDS]
+    install_commands = [*DENY_INSTALL_GLOBAL, *(() if allow_write else DENY_INSTALL_READONLY)]
     lines = [
         "# Written by AutoCode for one stage; changes are overwritten.",
         "[[rule]]",
@@ -425,6 +462,13 @@ def policy_text(read_only: bool) -> str:
         'decision = "deny"',
         "priority = 900",
         'denyMessage = "AutoCode stages never change git history, push or change GitHub."',
+        "",
+        "[[rule]]",
+        'toolName = "run_shell_command"',
+        "commandPrefix = " + json.dumps(install_commands),
+        'decision = "deny"',
+        "priority = 900",
+        'denyMessage = "AutoCode stages never install packages outside the workspace or on read-only stages; do not ask for permission."',
     ]
     if read_only:
         lines += [
@@ -438,11 +482,14 @@ def policy_text(read_only: bool) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _policy_file(run_dir, read_only: bool) -> Path:
-    text = policy_text(read_only)
+def _policy_file(run_dir, read_only: bool, *, allow_write: bool | None = None) -> Path:
+    if allow_write is None:
+        allow_write = not read_only
+    text = policy_text(read_only, allow_write=allow_write)
     folder = Path(run_dir) / "gemini-policy"
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path = folder / f"{'read-only' if read_only else 'write'}-{_sha256(text.encode())[:12]}.toml"
+    kind = "read-only" if read_only else ("write" if allow_write else "judge")
+    path = folder / f"{kind}-{_sha256(text.encode())[:12]}.toml"
     if not path.is_file() or path.read_text() != text:
         handle, temporary = tempfile.mkstemp(dir=folder, prefix=".tmp-", suffix=".toml")
         try:
@@ -480,7 +527,8 @@ def launch(
     executable = env_prep.resolve_executable("gemini", child, cwd=str(workspace))
     if not executable:
         raise RuntimeError(NOT_ON_PATH)
-    policy = _policy_file(run_dir, sandbox == "read-only")
+    child = install_scope.shim_environment(child, run_dir, workspace, allow_write=bool(allow_write))
+    policy = _policy_file(run_dir, sandbox == "read-only", allow_write=bool(allow_write))
     argv = [
         sys.executable,
         "-I",

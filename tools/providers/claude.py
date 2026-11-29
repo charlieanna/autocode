@@ -61,9 +61,9 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from . import claude_edit_scope, claude_stream, env_prep
+    from . import claude_edit_scope, claude_stream, env_prep, install_scope
 except ImportError:  # Script-style execution from tools/.
-    from providers import claude_edit_scope, claude_stream, env_prep
+    from providers import claude_edit_scope, claude_stream, env_prep, install_scope
 
 
 CONFIGURED = True
@@ -190,7 +190,7 @@ POLICY = {
     "deny_publish": DENY_PUBLISH,
     "removed_env": REMOVED_ENV,
     "set_env": SET_ENV,
-    "edit_scope": "claude-edit-scope-1",
+    "edit_scope": "claude-edit-scope-2",
 }
 STREAM = Path(__file__).with_name("claude_stream.py")
 EDIT_SCOPE = Path(__file__).with_name("claude_edit_scope.py")
@@ -437,10 +437,17 @@ def check_subscription_routes(roles, workspace=None, *, env=None) -> dict:
     return login_check(workspace, env=env)
 
 
-def edit_scope_settings(workspace) -> str:
-    """The ``--settings`` value that runs ``claude_edit_scope`` before each Edit and Write of a stage."""
-    command = shlex.join([sys.executable, "-I", str(EDIT_SCOPE), str(Path(workspace).resolve())])
-    hook = {"matcher": claude_edit_scope.MATCHER, "hooks": [{"type": "command", "command": command}]}
+def edit_scope_settings(workspace, *, allow_write: bool = True, writes: bool = True) -> str:
+    """The ``--settings`` value that checks Edit/Write paths and Bash package installs before they run."""
+    args = [
+        sys.executable,
+        "-I",
+        str(EDIT_SCOPE),
+        *([] if allow_write else ["--read-only"]),
+        str(Path(workspace).resolve()),
+    ]
+    matcher = claude_edit_scope.MATCHER if writes else claude_edit_scope.READ_ONLY_MATCHER
+    hook = {"matcher": matcher, "hooks": [{"type": "command", "command": shlex.join(args)}]}
     return json.dumps({"hooks": {"PreToolUse": [hook]}}, separators=(",", ":"))
 
 
@@ -491,6 +498,8 @@ def launch(
     executable = env_prep.resolve_executable("claude", child, cwd=str(workspace))
     if not executable:
         raise RuntimeError(NOT_ON_PATH)
+    if not report_recovery:
+        child = install_scope.shim_environment(child, run_dir, workspace, allow_write=bool(allow_write))
     argv = [
         sys.executable,
         "-I",
@@ -515,7 +524,11 @@ def launch(
         "acceptEdits" if writes else "default",
         "--append-system-prompt",
         prompts.get("fragments/provider-claude/system.md").strip(),
-        *(["--settings", edit_scope_settings(workspace)] if writes else []),
+        *(
+            ["--settings", edit_scope_settings(workspace, allow_write=bool(allow_write), writes=writes)]
+            if not report_recovery
+            else []
+        ),
         *tool_flags,
     ]
     return argv, child, {"provider": NAME, "sandbox": sandbox, "report": str(report or "")}

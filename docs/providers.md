@@ -1245,57 +1245,47 @@ auto-rejected-permission error. If you copied an older provider config to
 the bundled update does not replace your custom file. AutoCode's plan approvals,
 human reviews and recovery choices still require their own user input.
 
-**Restricted stages keep your effective policy — asks included, as denials.**
-A stock Kilo 7.8.3 install resolves its default agent with `bash` set to *ask*,
-allowing only a fixed list of benign command prefixes (`cat *`, `ls *`,
-`grep *` and similar; no `test`, `git` or compound shell lines). Every ordinary
-Kilo stage — the kernel-contained read-only planning and review stages, the
-read-only checks that use Kilo's own shell where no kernel sandbox is
-qualified, and the writer stages — rebuilds the selected agent's effective
-permission into a fresh per-launch agent: explicit allows pass through, and
-every `ask` or `deny` stays a `deny`, because a headless stage must not widen
-an ask into an execution grant. AutoCode's own model-free conformance probes
-run compound shell lines that match none of the stock allowed prefixes, so on
-a stock install the first kernel-contained read-only stage pauses
-`PAUSED_TOOL_CONTAINMENT` with "Native tool permissions deny the model-free
-conformance probe" before any model request. `--auto` cannot grant these: it
-answers permission requests Kilo raises while running, and the per-launch
-agent already carries the ask as an explicit deny, so no request is ever
-raised. The pause names the refused command and the rule that decided it (for
-example `/opt/homebrew/bin/git status --short` under `*`: deny), read from the
-stage's own policy, never from Kilo's stderr. Toolchain checks run each
-admitted tool by its absolute path, so an allowlist needs a pattern that
-matches that path.
+**Stock Kilo works out of the box; explicit denials and `read` asks remain denials.**
+A stock Kilo install resolves its default `code` agent with `bash` and `edit`
+set to *ask* (allowing only a list of read-only command prefixes without a
+prompt) and `read` set to *ask* on `*.env` and `*.env.*`. Every ordinary Kilo
+stage — the kernel-contained read-only planning and review stages, the writer
+stages in the kernel shell, and any uncontained stage — rebuilds the selected
+agent's effective permission into a fresh per-launch agent: on `bash` and
+`edit`, `ask` becomes `allow` (matching `kilo run --auto` while confining the
+stage to AutoCode's kernel shell, publishing denials and workspace-link rules),
+whereas every explicit `deny` stays `deny` in pattern order. On `read` and all
+other tools, `ask` becomes `deny` so `*.env` and `*.env.*` asks stay blocked,
+and `external_directory` is always `deny`. A normal Kilo install therefore
+passes pre-dispatch capture checks and model-free kernel containment probes out
+of the box without `KILO_CONFIG_CONTENT`. If your Kilo configuration sets an
+explicit `deny` rule on `bash` that blocks AutoCode's capture command, shell
+probe or absolute-path toolchain check, the stage pauses
+`PAUSED_TOOL_CONTAINMENT` before any model request and names the refused command
+and rule (for example `/opt/homebrew/bin/git status --short` under `*`: deny),
+read from the stage's own policy, never from Kilo's stderr.
 
-**Selecting the shell policy for a trusted task.** When you deliberately trust
-a task with a shell, start `autocode` with a Kilo configuration whose effective
-permission allows `bash`. One explicit example, for a process that sets no
-inline configuration of its own:
+**Selecting the shell policy for a trusted task.** If your `~/.config/kilo/kilo.jsonc`
+carries an explicit `deny` rule on `bash` that you want to override for one
+trusted `autocode` run without editing your file on disk, pass an inline
+permission override:
 
 ```sh
 KILO_CONFIG_CONTENT='{"permission":{"bash":{"*":"allow"},"external_directory":"deny"}}' \
   autocode chat "Fix the flaky login test" -- --provider kilocode
 ```
 
-The `bash: {"*": "allow"}` rule is broad command authority scoped to this
-process and its stages, not a minimal grant; a narrower operator-defined
-allowlist may serve a given task instead — nothing here requires the blanket
-shape. Inline configuration is appended after Kilo's defaults, so the last
-matching rule wins, and your `~/.config/kilo/kilo.jsonc` file is untouched;
-that on-disk config merge is a separate mechanism from this environment
-variable. If a `KILO_CONFIG_CONTENT` value already exists, merge these
-`permission` fields into that object and keep every other key — never replace
-the whole value with this example — and where the existing policy holds
-explicit `deny` or `ask` rules, review them deliberately rather than copying
-an allow over them. AutoCode adds its own per-launch agent, activity plugin
-and compaction settings by merging into the object it receives, and the
-restricted agent always carries `external_directory` denied. This is a
-per-task decision, not a setup step: skip it when your Kilo configuration
-already gives the effective agents explicit `bash` rules (those pass the
-intersection unchanged), and do not use it for repositories you do not trust.
-On the kernel-contained read-only stages the bubblewrap boundary, not this
-permission line, is what confines the shell; the permission line is what lets
-AutoCode prove that boundary model-free before launching anything.
+Inline configuration is appended after Kilo's defaults, so the last matching
+rule wins, and your `~/.config/kilo/kilo.jsonc` file is untouched. If a
+`KILO_CONFIG_CONTENT` value already exists, merge these `permission` fields into
+that object and keep every other key rather than replacing the whole value, and
+review any explicit `deny` rules deliberately before overriding them. AutoCode
+adds its own per-launch agent, activity plugin and compaction settings by
+merging into the object it receives, and the restricted agent always carries
+`external_directory` denied and publishing commands denied. Skip this on a
+stock Kilo install or whenever your Kilo configuration does not explicitly deny
+`bash`; on the kernel-contained stages the Seatbelt or bubblewrap boundary is
+what confines the shell.
 
 **Context compaction is off.** Kilo summarizes a conversation on its own once it
 nears the model's window (its `compaction.auto`, at the window minus the larger of

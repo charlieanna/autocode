@@ -58,6 +58,7 @@ try:
     from . import autocode_command_supervision as command_supervision
     from . import autocode_dependency_dirs as dependency_dirs
     from . import autocode_diff_coverage as diff_coverage
+    from . import autocode_external_venv as external_venv
     from . import autocode_first_go_proof as first_go_proof
     from . import autocode_first_suite as first_suite
     from . import autocode_go_test_prerequisites as go_prerequisites
@@ -113,6 +114,7 @@ except ImportError:
     import autocode_command_supervision as command_supervision
     import autocode_dependency_dirs as dependency_dirs
     import autocode_diff_coverage as diff_coverage
+    import autocode_external_venv as external_venv
     import autocode_first_go_proof as first_go_proof
     import autocode_first_suite as first_suite
     import autocode_go_test_prerequisites as go_prerequisites
@@ -1138,6 +1140,10 @@ def run_suite(framework, command, tree, evidence_dir, label, *, timeout, native_
     root = Path(tree) / package if package else tree
     workspace = source_workspace if source_workspace is not None else tree
     scripts = native_execution is None  # a native check runs exactly the command it planned
+    if scripts:
+        command = external_venv.command_in_tree(
+            command, tree, root=root, workspace=workspace, search_path=test_environment(root).get("PATH")
+        )
     extension = reporters.extension(command, root if scripts else None, root) or (
         "vitest.json" if vitest_tests.command_words(command, root) else "junit.xml"
     )
@@ -1883,6 +1889,7 @@ def _prove_regression(run: _Run, trees, test_changes, *, no_go_project, no_junit
         Path(run_dir) / "diff-coverage",
         lambda: product_diff(workspace, base, product_files(changes, roles=run.roles)),
         lambda command, log: run_command(command, trees["candidate"], log, timeout=timeout),
+        workspace=workspace,
     )
     _judge_regression(
         proof_stability.without(on_candidate, unstable),

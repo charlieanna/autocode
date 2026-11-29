@@ -19,11 +19,13 @@ from pathlib import Path
 
 try:
     from . import autocode_coverage_reports as coverage_reports
+    from . import autocode_external_venv as external_venv
     from . import autocode_native_coverage as native_coverage
     from . import autocode_python_tests as python_tests
     from . import autocode_shell_syntax as shell_syntax
 except ImportError:
     import autocode_coverage_reports as coverage_reports
+    import autocode_external_venv as external_venv
     import autocode_native_coverage as native_coverage
     import autocode_python_tests as python_tests
     import autocode_shell_syntax as shell_syntax
@@ -133,7 +135,7 @@ def _probe(command, tree) -> bool:
         return False
 
 
-def prepare(framework, command, tree, evidence_dir) -> dict | None:
+def prepare(framework, command, tree, evidence_dir, *, workspace=None) -> dict | None:
     """How to collect coverage for this proving-test command, or None when the project has no tool.
 
     The returned command is that proving-test command with the tool's flag or wrapper. The caller
@@ -145,6 +147,7 @@ def prepare(framework, command, tree, evidence_dir) -> dict | None:
     evidence_dir = Path(evidence_dir)
     name = framework.name if framework else None
     if name in ("unittest", "pytest"):
+        command = external_venv.command_in_tree(command, tree, workspace=workspace) or command
         invocation = python_tests.parse(command)
         if invocation is None or invocation.script or invocation.kind not in ("unittest", "pytest"):
             # The owned collector forks isolated interpreters. Wrapping only its
@@ -292,14 +295,14 @@ def parse_istanbul(payload, root) -> tuple[dict, dict]:
     return executed, missing
 
 
-def collect(framework, command, tree, evidence_dir, diff_text, run) -> dict:
+def collect(framework, command, tree, evidence_dir, diff_text, run, *, workspace=None) -> dict:
     """Run the proving-test ``command`` once more under the project's coverage tool and report the
     changed product hunks it did not execute. ``diff_text()`` gives the product diff; ``run(command,
     log)`` runs a command in ``tree`` and returns its receipt. Without a tool this costs no test run."""
     text = diff_text()
     if not text:
         return skipped("the change has no product code hunks; diff coverage was not collected")
-    spec = prepare(framework, command, tree, evidence_dir)
+    spec = prepare(framework, command, tree, evidence_dir, workspace=workspace)
     if spec is None:
         return skipped()
     report_path = Path(spec["report"])

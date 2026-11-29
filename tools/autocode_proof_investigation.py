@@ -94,6 +94,8 @@ def route(state: RunState, revision, review_stage="tester") -> bool:
         diagnosis={
             "regression_proof": {
                 "verdict": proof.get("verdict"),
+                "failures": list(proof.get("failures") or []),
+                "unverified": list(proof.get("unverified") or []),
                 "receipt": receipt,
                 "finding_id": row.get("id"),
                 "finding": row.get("finding"),
