@@ -23,6 +23,7 @@ import autocode_regression as regression
 import autocode_tool_admission as tool_admission
 import autocode_toolchain as toolchain
 import autocode_verification_plan as verification_plan
+import autopilot
 from goal_fixtures import body
 
 ABSENT = "autocode-absent-program-4015"
@@ -220,6 +221,96 @@ class ReopenTests(WorkspaceCase):
                 before = copy.deepcopy(current)
                 self.assertIs(False, admission.reopen(current))
                 self.assertEqual(before, current)
+
+
+class FirstDraftTests(WorkspaceCase):
+    """A first draft AutoCode sends back to the Planner has no planning cycle to record it in.
+
+    A live Kilo run paused PAUSED_REPEATED_FAILURE: the Planner's first draft ran `.venv/bin/python` in a task
+    worktree that has no venv, install_draft settled the refusal itself and sent the Planner back, and
+    apply_planning then read ``state["planning"]``, which no cycle had created yet. Every repair of the
+    report failed with ``KeyError: 'planning'``, and the person was left to resolve AutoCode's own machinery.
+    """
+
+    def apply(self, current, *commands):
+        value = {
+            "contract": plan(*commands),
+            "summary": "plan",
+            "code_refs": [],
+            "alternatives": [],
+            "uncertainties": [],
+            "contract_changes": [],
+            "requirement_trace": [],
+        }
+        autopilot.apply_planning(current, "draft_plan", value, {"output": "draft.json"})
+
+    def state(self, **settings):
+        current = super().state(**settings)
+        current["settings"].setdefault("roles", {})["plan_reviewer"] = {"model": "plan"}
+        return current
+
+    def test_a_first_draft_the_boundary_refuses_goes_back_to_the_planner_and_the_next_draft_is_planned(self):
+        current = self.state()
+        self.assertNotIn("planning", current)
+        self.apply(current, "uv run pytest -q tests/")
+        self.assertEqual(("RUNNING", "draft_plan"), (current["status"], current["next_stage"]))
+        self.assertNotIn("planning", current)
+        self.assertEqual("plan", current["discovery_summary"])
+        [event] = [e for e in current["user_events"] if e.get("settled_as") == plan_defects.KIND]
+        self.assertEqual(admission.QUESTION_ID, event["question_id"])
+        self.assertEqual("none", lifecycle.human.evaluate(current))
+        self.apply(current, "python3 -m pytest -q")
+        self.assertEqual("review_plan", current["next_stage"])
+        self.assertIn("planning", current)
+        self.assertEqual(1, len([e for e in current["user_events"] if e.get("settled_as") == plan_defects.KIND]))
+
+    def test_an_admitted_first_draft_starts_its_cycle_as_before(self):
+        current = self.state()
+        self.apply(current, "python3 -m pytest -q")
+        self.assertEqual("review_plan", current["next_stage"])
+        self.assertIn("draft_plan", current["planning"]["reports"])
+
+
+class WorktreeEnvironmentTests(WorkspaceCase):
+    """A linked task worktree has no ignored `.venv`: the Planner is told where the project's own is.
+
+    The same live run's plan ran `.venv/bin/python -m pytest`, which the regression proof runs from the main
+    checkout's environment but the contained stages cannot find in the worktree. The correction named only
+    "a program the boundary admits", so the Planner had no program to choose and the person would be asked.
+    """
+
+    def worktree(self):
+        git = ["git", "-C", str(self.root), "-c", "user.email=a@b", "-c", "user.name=n"]
+        (self.root / "README.md").write_text("x\n")
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-qm", "init"], check=True)
+        tree = self.root.parent / (self.root.name + "-tree")
+        subprocess.run([*git, "worktree", "add", "-q", str(tree), "-b", "task"], check=True)
+        self.addCleanup(subprocess.run, ["rm", "-rf", str(tree)], check=False)
+        python = self.root / ".venv" / "bin" / "python"
+        python.parent.mkdir(parents=True)
+        python.symlink_to(sys.executable)
+        return tree, python
+
+    def test_the_correction_names_the_main_checkout_s_program_and_the_boundary_admits_it(self):
+        tree, python = self.worktree()
+        command = ".venv/bin/python -m pytest -q"
+        self.assertEqual([("C1", command)], [(i, c) for i, c, _ in admission.refusals(tree, plan(command))])
+        current = self.state()
+        current["workspace"] = str(tree)
+        lifecycle.install_draft(current, plan(command), origin="planner_draft")
+        [event] = [e for e in current["user_events"] if e.get("settled_as") == plan_defects.KIND]
+        self.assertIn(f"`{python}`", event["text"])
+        self.assertIn("`.venv/bin/python` is not in this task's worktree", event["text"])
+        self.assertEqual([], admission.refusals(tree, plan(f"{python} -m pytest -q")))
+
+    def test_a_program_the_main_checkout_does_not_have_is_not_named(self):
+        tree, _python = self.worktree()
+        current = self.state()
+        current["workspace"] = str(tree)
+        lifecycle.install_draft(current, plan("uv run pytest -q tests/"), origin="planner_draft")
+        [event] = [e for e in current["user_events"] if e.get("settled_as") == plan_defects.KIND]
+        self.assertNotIn("not in this task's worktree", event["text"])
 
 
 class PauseTextTests(unittest.TestCase):

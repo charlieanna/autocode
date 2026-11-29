@@ -571,7 +571,7 @@ def apply_planning(state: RunState, stage, value, record, *, run_dir=None):
         clarification.check_handoff_questions(state, value)
         _bind_plan(state, value, "planner_draft", record)
         planning_unit.record_uncited_sentences(state, value["contract"])
-        if human.internal_questions(state) or value["contract"]["open_blocking_questions"]:
+        if planning_unit.draft_waits(state, value["contract"]):
             state["discovery_summary"] = value["summary"]
             return
         # install_draft starts the bounded cycle once clarification is complete.

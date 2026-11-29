@@ -28,6 +28,7 @@ command: that is the host's setup, not the plan's, and the launch reports it.
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -43,6 +44,7 @@ try:
     from . import autocode_roles as roles
     from . import autocode_run_status as run_status
     from . import autocode_stage_roles as stage_roles
+    from . import autocode_test_environment as test_environment
     from . import autocode_tool_admission as tool_admission
     from . import autocode_toolchain as toolchain
     from . import autocode_verification_plan as verification_plan
@@ -54,6 +56,7 @@ except ImportError:
     import autocode_roles as roles
     import autocode_run_status as run_status
     import autocode_stage_roles as stage_roles
+    import autocode_test_environment as test_environment
     import autocode_tool_admission as tool_admission
     import autocode_toolchain as toolchain
     import autocode_verification_plan as verification_plan
@@ -130,10 +133,43 @@ def _refused(workspace, rows, environment):
     return found
 
 
-def question(found) -> dict:
+def main_checkout_programs(workspace, found) -> dict[str, str]:
+    """Each refused relative program the task's main checkout has, as the absolute path the boundary admits.
+
+    A linked task worktree has no ignored ``.venv``, ``venv`` or ``node_modules``, so ``.venv/bin/python`` is
+    unavailable there, while the same program in the main checkout is admitted by its absolute path. The
+    regression proof reads that answer (``autocode_test_environment.dependency_roots``); the Planner, who
+    cannot see the main checkout from the worktree, is told it, so its correction can name a program that
+    exists. This only names the path: the boundary still admits or refuses it as it does any other.
+    """
+    roots = test_environment.dependency_roots(workspace)[1:]
+    names: dict[str, str] = {}
+    for _ident, command, _error in found:
+        try:
+            words = toolchain.program_words(command)
+        except ValueError:
+            continue
+        name = words[0] if words else ""
+        if not name or Path(name).is_absolute() or "/" not in name or name in names:
+            continue
+        for root in roots:
+            candidate = root / name
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                names[name] = str(candidate)
+                break
+    return names
+
+
+def question(found, workspace=None) -> dict:
     ids = list(dict.fromkeys(ident for ident, _command, _error in found))
     commands = list(dict.fromkeys(f"`{command}`" for _ident, command, _error in found))
     errors = list(dict.fromkeys(error for _ident, _command, error in found))
+    programs = main_checkout_programs(workspace, found) if workspace else {}
+    where = "".join(
+        f" `{name}` is not in this task's worktree, which has no ignored installed environment; the project's own "
+        f"is `{path}`, which the boundary admits by that absolute path."
+        for name, path in programs.items()
+    )
     return {
         "id": QUESTION_ID,
         "kind": "plan_defect",
@@ -142,7 +178,7 @@ def question(found) -> dict:
         "convention_ref": "",
         "question": (
             f"{', '.join(ids)} {'runs' if len(ids) == 1 else 'run'} {', '.join(commands)}, which this run's "
-            "tool boundary does not admit. Which command runs these checks with a program it admits?"
+            f"tool boundary does not admit.{where} Which command runs these checks with a program it admits?"
         ),
         "why": (
             " ".join(errors) + " AutoCode checked this before approval with the same admission the contained "
@@ -164,7 +200,7 @@ def defect(state: RunState, body):
     if not workspace or not Path(workspace).is_dir():
         return None
     found = refusals(workspace, body)
-    return question(found) if found else None
+    return question(found, workspace) if found else None
 
 
 def reopen(state: RunState) -> bool:

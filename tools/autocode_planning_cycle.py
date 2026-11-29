@@ -36,6 +36,24 @@ def planning_inputs(state: RunState):
     )
 
 
+def draft_waits(state: RunState, body) -> bool:
+    """Whether a draft just installed started no planning cycle, because it is waiting on something.
+
+    Either on an answer (a blocking question the person or AutoCode holds), or on the Planner: install_draft
+    settled a defect in the plan itself (a command the tool boundary refuses, a guard the original code
+    contradicts, a plan that contradicts itself) and sent the Planner back with that correction. A first
+    draft then has no planning record yet, so nothing may read ``state["planning"]``."""
+    try:
+        from . import autocode_resolver_human as human
+    except ImportError:
+        import autocode_resolver_human as human
+    return bool(
+        human.internal_questions(state)
+        or body["open_blocking_questions"]
+        or state.get("next_stage") in ("draft_plan", "requirements")
+    )
+
+
 def internal_answer_restart(state: RunState):
     """Planning restarts because AutoCode settled a reviewer's technical question itself, not the person.
 
