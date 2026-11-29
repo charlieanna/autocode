@@ -1,7 +1,8 @@
 """The public CLI admits every selected tool before the first model request.
 
-Only the Tester uses Kilo. Its native default agent can read files but leaves
-bash at ask/deny, so an ordinary Requirements provider must not launch first.
+Only the Tester uses Kilo. When its native default agent explicitly denies bash,
+an ordinary Requirements provider must not launch first; when its native default
+agent asks on bash (as stock Kilo does), pre-dispatch readiness admits it.
 The fixture implements Kilo's model-free native inspection; it grants no host
 admission exemption and never contacts a model service.
 """
@@ -46,7 +47,7 @@ else:
 class KiloToolReadinessCliTests(unittest.TestCase):
     setUp = subprocess_test_support.SubprocessFlow.setUp
 
-    def check_refusal(self, action):
+    def run_cli(self, action):
         trace = self.root / "kilo-operations.jsonl"
         primary_requests = self.root / "primary-model-requests.jsonl"
         self.env.update(
@@ -156,6 +157,19 @@ class KiloToolReadinessCliTests(unittest.TestCase):
         )
         envelope = json.loads(status.stdout)
         (self.root / "public-status.json").write_text(status.stdout)
+        return envelope, trace, primary_requests
+
+    def test_a_tester_whose_native_shell_asks_is_admitted_out_of_the_box(self):
+        envelope, trace, primary_requests = self.run_cli("ask")
+        view = envelope["view"]
+        self.assertNotEqual("PAUSED_TOOL_CONTAINMENT", view["status"], view.get("stop_reason"))
+        self.assertTrue(primary_requests.exists(), "Stock Kilo bash=ask must pass pre-dispatch readiness")
+        operations = [json.loads(line) for line in trace.read_text().splitlines()]
+        self.assertIn("debug agent verification", [row["operation"] for row in operations])
+        self.assertFalse(any(row["model_request"] for row in operations), operations)
+
+    def test_a_tester_whose_native_shell_is_denied_stops_before_any_model_request(self):
+        envelope, trace, primary_requests = self.run_cli("deny")
         view = envelope["view"]
         self.assertEqual("PAUSED_TOOL_CONTAINMENT", view["status"], view.get("stop_reason"))
         self.assertFalse(primary_requests.exists(), "Requirements must not spend before a later tool is admitted")
@@ -185,12 +199,6 @@ class KiloToolReadinessCliTests(unittest.TestCase):
             ),
         )
         self.assertEqual(7, limits["planning_calls"])
-
-    def test_a_tester_whose_native_shell_asks_stops_before_any_model_request(self):
-        self.check_refusal("ask")
-
-    def test_a_tester_whose_native_shell_is_denied_stops_before_any_model_request(self):
-        self.check_refusal("deny")
 
 
 if __name__ == "__main__":

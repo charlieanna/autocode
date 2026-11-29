@@ -34,15 +34,21 @@ READ_TOOLS = ("read", "glob", "grep", "list")
 # Writable stage work stays in the one session whose commands/reports the core
 # can authenticate. Delegation, interactive gates and unknown tools stay denied.
 WRITE_TOOLS = (*READ_TOOLS, "bash", "edit", "todowrite", "todoread", "lsp", "webfetch", "websearch", "codesearch")
+# Stock Kilo resolves bash and edit to ask, expecting `kilo run --auto` to answer them while
+# enforcing explicit denies. AutoCode confines stages with its kernel shell, publish_guard and
+# workspace-link rules, so bash/edit asks become allow while explicit denies and read asks (such
+# as *.env) stay denied.
+GRANT_ASK_TOOLS = ("bash", "edit")
 
 
 def intersect(rules, tools):
-    """Restrict an ordered effective native policy without turning a deny/ask into allow."""
+    """Restrict an ordered effective native policy, granting bash/edit asks as --auto does while keeping denies."""
     if not isinstance(rules, list) or not rules:
         raise ValueError("Kilo readonly launch requires effective native permission rules")
     result = {"*": "deny"}
     for tool in tools:
         patterns = {}
+        ask_action = "allow" if tool in GRANT_ASK_TOOLS else "deny"
         for row in rules:
             if (
                 not isinstance(row, dict)
@@ -53,9 +59,7 @@ def intersect(rules, tools):
             pattern = re.escape(row["permission"]).replace(r"\*", ".*").replace(r"\?", ".")
             if re.fullmatch(pattern, tool):
                 patterns.pop(row["pattern"], None)
-                # --auto grants asks. A restricted stage must not expand an
-                # operator ask to execution merely because it is headless.
-                patterns[row["pattern"]] = "deny" if row["action"] == "ask" else row["action"]
+                patterns[row["pattern"]] = ask_action if row["action"] == "ask" else row["action"]
         result[tool] = patterns or {"*": "deny"}
     result["external_directory"] = "deny"
     return result
@@ -150,7 +154,7 @@ def require_capture(policy, *, role, capture_command):
         raise containment.NativePermissionDenied(
             f"Kilo {role}: Native tool permissions deny the required capture command; "
             "configure the selected Kilo agent to allow AutoCode capture in its bash permissions. "
-            "Operator ask/deny permissions remain unchanged; no provider request was launched"
+            "Explicit operator deny permissions remain unchanged; no provider request was launched"
         )
 
 

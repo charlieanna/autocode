@@ -1,36 +1,44 @@
-"""Tell a Claude Code stage why an edit outside its directory is refused, and where its own copy is.
+"""Tell a Claude Code stage why an out-of-workspace edit or package install is refused.
 
 A stage that may write is launched with Edit and Write accepted inside its own directory only
 (``providers/claude.WRITE_ALLOWED``). Claude Code's own refusal reads "Claude requested permissions to write
 to PATH, but you haven't granted it yet". A parallel Builder (Haiku) that had edited the project by absolute
 path instead of its worktree took that for a permission to ask for: it stopped, reported "Grant file edit
-permissions", and the person was asked about it (a real run, 2026-11-14). The mistake is a path, and the
-runner knows the right one.
+permissions", and the person was asked about it (a real run, 2026-11-14). And on ``humanize`` (2026-11-29), a
+Builder ran ``pip install -e . -q`` and ``pip install freezegun`` into the runner's external virtualenv,
+poisoning both its own proof and the next run's.
 
-Claude Code runs this script before every Edit and Write of such a stage (a ``PreToolUse`` hook that
-``providers/claude.launch`` passes with ``--settings``), with the call as JSON on standard input and the
-stage's directory as its only argument:
+Claude Code runs this script as a ``PreToolUse`` hook (passed via ``--settings`` by ``providers/claude.launch``)
+before ``Edit|Write|Bash`` on stages with Edit/Write tools and before ``Bash`` on read-only stages:
 
-    python -I providers/claude_edit_scope.py STAGE_DIRECTORY
+    python -I providers/claude_edit_scope.py [--read-only] STAGE_DIRECTORY
 
-For a path inside the directory it prints nothing, and Claude Code decides as it would without it. For a
-path outside it prints a refusal whose reason the model reads: the path is outside the stage's directory,
-no permission changes that, and the stage's own file at the same place is at the named path, when there is
-one.
-It grants nothing: an edit it lets through is still judged by Claude Code, and when this script fails
-Claude Code's own refusal stands.
+For an allowed call it prints nothing, and Claude Code decides as it would without it. For an edit outside
+``STAGE_DIRECTORY`` or a package install targeting an interpreter/store outside ``STAGE_DIRECTORY`` (or any
+package install when ``--read-only`` is set), it prints a refusal whose reason tells the stage not to ask for
+permission and how to carry on inside ``STAGE_DIRECTORY``.
 
-Standard library only; it runs isolated (``-I``) and imports nothing from AutoCode.
+Standard library only (plus ``install_scope.py`` loaded beside this file); safe under ``python -I``.
 """
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import sys
 from pathlib import Path
 
-MATCHER = "Edit|Write"
+try:
+    from . import install_scope
+except ImportError:
+    _spec = importlib.util.spec_from_file_location("install_scope", Path(__file__).with_name("install_scope.py"))
+    assert _spec is not None and _spec.loader is not None
+    install_scope = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(install_scope)
+
+MATCHER = "Edit|Write|Bash"
+READ_ONLY_MATCHER = "Bash"
 
 
 def inside(path: Path, root: Path) -> bool:
@@ -75,21 +83,55 @@ def refusal(path: str, root: Path, current: Path | None = None) -> str | None:
     return reason + f"Use a path inside {root} instead, and carry on."
 
 
+def bash_refusal(
+    command: str, root: Path, *, allow_write: bool = True, current: Path | None = None, env=None
+) -> str | None:
+    """Why a ``Bash`` command is refused for the stage working in ``root``; None when allowed."""
+    return install_scope.reason(command, root, allow_write=allow_write, cwd=current or root, env=env)
+
+
+def _parse_argv(argv: list[str]) -> tuple[Path, bool] | None:
+    allow_write = True
+    roots: list[str] = []
+    for arg in argv:
+        if arg == "--read-only":
+            allow_write = False
+        elif arg.startswith("-"):
+            return None
+        else:
+            roots.append(arg)
+    if len(roots) != 1:
+        return None
+    return Path(roots[0]).resolve(), allow_write
+
+
 def main(argv=None) -> int:
-    argv = sys.argv[1:] if argv is None else argv
-    if len(argv) != 1:
-        return 0
+    argv = sys.argv[1:] if argv is None else list(argv)
     try:
+        parsed = _parse_argv(argv)
+        if parsed is None:
+            return 0
+        root, allow_write = parsed
         call = json.load(sys.stdin)
-        root = Path(argv[0]).resolve()
     except (OSError, ValueError):
         return 0
-    arguments = call.get("tool_input") if isinstance(call, dict) else None
-    path = arguments.get("file_path") if isinstance(arguments, dict) else None
-    if not isinstance(path, str) or not path:
+    if not isinstance(call, dict):
+        return 0
+    arguments = call.get("tool_input")
+    if not isinstance(arguments, dict):
         return 0
     current = call.get("cwd")
-    reason = refusal(path, root, Path(current) if isinstance(current, str) and current else Path.cwd())
+    cwd = Path(current) if isinstance(current, str) and current else Path.cwd()
+    tool_name = call.get("tool_name")
+    reason: str | None = None
+    if tool_name == "Bash":
+        command = arguments.get("command")
+        if isinstance(command, str) and command:
+            reason = bash_refusal(command, root, allow_write=allow_write, current=cwd)
+    else:
+        path = arguments.get("file_path")
+        if isinstance(path, str) and path:
+            reason = refusal(path, root, cwd)
     if reason is not None:
         decision = {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason}
         print(json.dumps({"hookSpecificOutput": decision}))
