@@ -68,6 +68,7 @@ except ImportError:
 import copy
 import datetime as dt
 import json
+import os
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -75,6 +76,7 @@ from typing import Any
 try:
     from . import autocode_acceptance_tests as acceptance_tests
     from . import autocode_classification_recovery as classification_recovery
+    from . import autocode_context as autocode_context
     from . import autocode_failures as failures
     from . import autocode_job_end as job_end
     from . import autocode_model_identity as model_identity
@@ -84,6 +86,7 @@ try:
     from . import autocode_planning_calls as planning_calls
     from . import autocode_progressive_state as progressive
     from . import autocode_project_notes_lifecycle as project_notes
+    from . import autocode_prompt_layout as prompt_layout
     from . import autocode_recovery_accounting as recovery_accounting
     from . import autocode_rejection_retry as rejection_retry
     from . import autocode_replay_bindings as replay_bindings
@@ -102,6 +105,7 @@ try:
 except ImportError:
     import autocode_acceptance_tests as acceptance_tests
     import autocode_classification_recovery as classification_recovery
+    import autocode_context as autocode_context
     import autocode_failures as failures
     import autocode_job_end as job_end
     import autocode_model_identity as model_identity
@@ -111,6 +115,7 @@ except ImportError:
     import autocode_planning_calls as planning_calls
     import autocode_progressive_state as progressive
     import autocode_project_notes_lifecycle as project_notes
+    import autocode_prompt_layout as prompt_layout
     import autocode_recovery_accounting as recovery_accounting
     import autocode_rejection_retry as rejection_retry
     import autocode_replay_bindings as replay_bindings
@@ -650,14 +655,29 @@ def prompt(
     soft_budget_tokens: int = 10000,
     engine: str | None = None,
 ) -> tuple[str, dict]:
-    text = (
-        PROMPT
-        + "\nCURRENT HANDOFF DATA\n"
-        + json.dumps(packet(state, state_path, inventory, engine), separators=(",", ":"))
-    )
+    data = packet(state, state_path, inventory, engine)
+    state_file = Path(state_path) if state_path is not None else None
+    if state_file is not None and (
+        state_file.exists() or (state_file.parent.is_dir() and os.access(state_file.parent, os.W_OK))
+    ):
+        data, externalized, budgeted_fields = autocode_context.compact_with_metrics(data, state_file, stage=STAGE)
+    else:
+        externalized, budgeted_fields = [], []
+    instructions = PROMPT
     if state["stuck_investigation"].get("mode") == "builder_failure":
-        text = prompts.get("fragments/stuck-job/prompt.md") + text
-    return text, {"estimated_prompt_tokens": (len(text.encode()) + 3) // 4, "soft_budget_tokens": soft_budget_tokens}
+        instructions = prompts.get("fragments/stuck-job/prompt.md") + instructions
+    if prompt_layout.is_legacy_layout(state):
+        text = instructions + "\nCURRENT HANDOFF DATA\n" + json.dumps(data, separators=(",", ":"))
+    else:
+        text = prompt_layout.build_stage_prompt(instructions, data, legacy=False)
+    return text, prompt_layout.refresh_metrics(
+        text,
+        {
+            "soft_budget_tokens": soft_budget_tokens,
+            "externalized_fields": externalized,
+            "budgeted_fields": budgeted_fields,
+        },
+    )
 
 
 def check(value: dict, changed_files) -> None:

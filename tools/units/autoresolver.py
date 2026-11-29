@@ -15,6 +15,7 @@ except ImportError:
 
 import copy
 import json
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -24,11 +25,13 @@ if TYPE_CHECKING:
 try:
     from .. import autocode_acceptance_test_repair as acceptance_test_repair
     from .. import autocode_acceptance_tests as acceptance_tests
+    from .. import autocode_context as autocode_context
     from .. import autocode_counterexample as counterexample
     from .. import autocode_failures as failures
     from .. import autocode_goal_lifecycle as lifecycle
     from .. import autocode_goals as goals
     from .. import autocode_launch_inputs as launch_inputs
+    from .. import autocode_prompt_layout as prompt_layout
     from .. import autocode_proof_incident as proof_incident
     from .. import autocode_providers
     from .. import autocode_quota_route as quota_route
@@ -47,11 +50,13 @@ try:
 except ImportError:
     import autocode_acceptance_test_repair as acceptance_test_repair
     import autocode_acceptance_tests as acceptance_tests
+    import autocode_context as autocode_context
     import autocode_counterexample as counterexample
     import autocode_failures as failures
     import autocode_goal_lifecycle as lifecycle
     import autocode_goals as goals
     import autocode_launch_inputs as launch_inputs
+    import autocode_prompt_layout as prompt_layout
     import autocode_proof_incident as proof_incident
     import autocode_providers
     import autocode_quota_route as quota_route
@@ -247,7 +252,6 @@ def prepare_stuck(state: RunState, state_path):
 
 def prepare_resolve_repair(state: RunState, state_path) -> ModelRequest:
     """Build the read-only ``resolve_repair`` ModelRequest from ``state['resolve_repair_request']``."""
-    del state_path
     request = state.get("resolve_repair_request") or {}
     target_stage = str(request.get("stage") or "builder")
     roles = (state.get("settings") or {}).get("roles") or {}
@@ -273,21 +277,35 @@ def prepare_resolve_repair(state: RunState, state_path) -> ModelRequest:
                 tool = autocode_providers.resolve(settings.get("provider") or "opencode")
                 identities["opencode"] = tool.local_settings(Path(workspace))
     engine = autoplanner.engine_for(settings, resolve_repair_job.ROUTE)
-    prompt = (
-        resolve_repair_job.PROMPT
-        + "\n\nCURRENT HANDOFF DATA\n"
-        + json.dumps(resolve_repair_job.handoff(state, engine=engine), separators=(",", ":"))
+    data = resolve_repair_job.handoff(state, engine=engine)
+    state_file = Path(state_path) if state_path is not None else None
+    if state_file is not None and (
+        state_file.exists() or (state_file.parent.is_dir() and os.access(state_file.parent, os.W_OK))
+    ):
+        data, externalized, budgeted_fields = autocode_context.compact_with_metrics(
+            data, state_file, stage=resolve_repair_job.STAGE
+        )
+    else:
+        externalized, budgeted_fields = [], []
+    if prompt_layout.is_legacy_layout(state):
+        prompt = resolve_repair_job.PROMPT + "\n\nCURRENT HANDOFF DATA\n" + json.dumps(data, separators=(",", ":"))
+    else:
+        prompt = prompt_layout.build_stage_prompt(resolve_repair_job.PROMPT + "\n", data, legacy=False)
+    metrics = prompt_layout.refresh_metrics(
+        prompt,
+        {
+            "stage": resolve_repair_job.STAGE,
+            "target_stage": target_stage,
+            "soft_budget_tokens": state.get("settings", {}).get("context_soft_tokens", 10000),
+            "externalized_fields": externalized,
+            "budgeted_fields": budgeted_fields,
+        },
     )
     return ModelRequest(
         role="resolver",
         route_role=resolve_repair_job.ROUTE,
         prompt=prompt,
-        metrics={
-            "stage": resolve_repair_job.STAGE,
-            "target_stage": target_stage,
-            "estimated_prompt_tokens": (len(prompt.encode()) + 3) // 4,
-            "soft_budget_tokens": state.get("settings", {}).get("context_soft_tokens", 10000),
-        },
+        metrics=metrics,
         schema=copy.deepcopy(resolve_repair_job.SCHEMA),
         allow_write=False,
     )
@@ -335,7 +353,7 @@ def prepare(state: RunState, stage, state_path, schema_dir, *, retry_authorizati
     schema["properties"]["user_request"]["properties"]["recommended_revision"] = copy.deepcopy(recommendation.SCHEMA)
     schema["properties"]["user_request"]["properties"]["correction"] = copy.deepcopy(CORRECTION_SCHEMA)
     schema["required"].append("diagnosis")
-    prompt = (
+    prefix = (
         prompts.get("fragments/autoresolver/prepare-03.md")
         + verification_plan.EXPECTED_FAILURE_RULE
         + " "
@@ -346,10 +364,12 @@ def prepare(state: RunState, stage, state_path, schema_dir, *, retry_authorizati
         + novelty.INSTRUCTION
         + instruction
         + prompts.get("fragments/autoresolver/prepare.md")
-        + "CURRENT HANDOFF DATA\n"
-        + json.dumps(data, indent=2)
     )
-    metrics = {**request.metrics, "estimated_prompt_tokens": (len(prompt) + 3) // 4}
+    if prompt_layout.is_legacy_layout(state):
+        prompt = prefix + "CURRENT HANDOFF DATA\n" + json.dumps(data, indent=2)
+    else:
+        prompt = prompt_layout.build_stage_prompt(prefix.rstrip("\n"), data, legacy=False)
+    metrics = prompt_layout.refresh_metrics(prompt, request.metrics)
     return ModelRequest("task_planner", "resolver", prompt, metrics, schema, False)
 
 
@@ -473,15 +493,17 @@ def prepare_diagnosis(state: RunState, stage, state_path, schema_dir):
         diagnosis_request=state["diagnosis_request"],
         execution_engine=state["settings"]["roles"]["resolver"].get("engine", state["settings"].get("engine", "codex")),
     )
-    prompt = (
+    prefix = (
         prompts.get("fragments/autoresolver/prepare-diagnosis-02.md")
         + novelty.INSTRUCTION
         + instruction
         + prompts.get("fragments/autoresolver/prepare-diagnosis.md")
-        + "CURRENT HANDOFF DATA\n"
-        + json.dumps(data, indent=2)
     )
-    metrics = {**request.metrics, "estimated_prompt_tokens": (len(prompt) + 3) // 4}
+    if prompt_layout.is_legacy_layout(state):
+        prompt = prefix + "CURRENT HANDOFF DATA\n" + json.dumps(data, indent=2)
+    else:
+        prompt = prompt_layout.build_stage_prompt(prefix.rstrip("\n"), data, legacy=False)
+    metrics = prompt_layout.refresh_metrics(prompt, request.metrics)
     return ModelRequest("task_planner", "resolver", prompt, metrics, DIAGNOSIS_SCHEMA, False)
 
 

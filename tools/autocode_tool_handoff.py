@@ -54,6 +54,14 @@ def with_capture_command(prompt: str) -> str:
     data["capture_command"] = capture_command()
     # Keep a compact packet compact: re-indenting a report repair's handoff pushed it over its cap (#1337).
     if "\n" not in packet.strip():
+        try:
+            from . import autocode_prompt_layout as prompt_layout
+        except ImportError:
+            import autocode_prompt_layout as prompt_layout
+        # capture_command is contract-pure; when the prompt already uses stable-first ordering, keep
+        # the new key inside the stable prefix so measurement and prefix reuse stay intact.
+        if prompt_layout.measure_prompt(prompt)["stable_handoff_bytes"] > 0:
+            return instructions + prompt_layout.serialize_handoff(data, legacy=False)
         return instructions + marker + json.dumps(data, separators=(",", ":"))
     return instructions + marker + json.dumps(data, indent=2)
 

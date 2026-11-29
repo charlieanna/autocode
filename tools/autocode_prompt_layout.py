@@ -59,7 +59,6 @@ CONTRACT_PURE_KEYS: tuple[str, ...] = (
     "stage",
     "state_file",
     "task",
-    "tool_containment",
     "visual_capture_command",
     "workspace",
     "write_scope",

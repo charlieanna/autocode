@@ -580,12 +580,12 @@
     "sha256": "8e1cff9bd2dc38455d16a3cee29f8d8940bc250d34ecb6feae9528ef297c1d60"
   },
   "resolver/diagnose": {
-    "bytes": 18031,
-    "sha256": "e27f17f6c396b0f24e8d537438812e032a499b04b81ef1c3e32fba39509b2e30"
+    "bytes": 17478,
+    "sha256": "3df4c85422cc481363113c72cd06ac6195bcdacb5d01e4d68119448cb5291d24"
   },
   "resolver/resolve": {
-    "bytes": 21764,
-    "sha256": "7b2da0bd2bde1e2ba82bda92bfb936cdb93513760eeaabd3f31aef833fff82bd"
+    "bytes": 21211,
+    "sha256": "dbb3de120233991cead658309a1a988dbaa7c4da7a4e1e07af34b8f3024303e6"
   },
   "review/review_checkpoint": {
     "bytes": 10710,
@@ -701,11 +701,11 @@
   },
   "stuck/builder-failure": {
     "bytes": 5902,
-    "sha256": "5dba301b27c774df8e1ce12ce36b178df3868c5cf6cdeb50a30fbc39359c2ad8"
+    "sha256": "a3420baa7422509f1319d2cd4ec75bc5fadefa26c1a7e8694193b22b951a8872"
   },
   "stuck/ordinary": {
     "bytes": 5096,
-    "sha256": "b6b9e59e5a4b1f82a177097bc32bc79bd5bf7e1461785187d7a49999be984d92"
+    "sha256": "421df2e26e95dd7c2117f84e12ce2f50d17a8cf44498ef6f7390b9d8b5d093dd"
   },
   "unit/builder": {
     "bytes": 11757,
