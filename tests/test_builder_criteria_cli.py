@@ -14,14 +14,16 @@ from .test_taskrun import BRIEF, FIXTURE_OPTIONS
 
 
 class BuilderCriteriaCliTests(unittest.TestCase):
-    def exercise(self, *, stale_hash=False):
+    def exercise(self, *, mistyped_hash=False):
         workspace, env = fixture_workspace(self)
         provider = Path(env["PATH"].split(os.pathsep)[0]) / "codex"
         trace = provider.parent / "builder-criteria-trace.jsonl"
         env["BUILDER_CRITERIA_TRACE"] = str(trace)
         amendment = textwrap.dedent(f"""
-            if stage == "builder" and {stale_hash!r}:
-                report["contract_hash"] = "0" * 64
+            if stage == "builder" and {mistyped_hash!r}:
+                # One character off the runner-held hash, as a GLM-5.3 Builder copied it (2026-11-28).
+                expected = data["goal_contract"]["hash"]
+                report["contract_hash"] = expected[:-1] + ("0" if expected[-1] != "0" else "1")
             with Path(os.environ["BUILDER_CRITERIA_TRACE"]).open("a") as witness:
                 witness.write(json.dumps({{
                     "stage": stage, "repair": repairing, "error": repair_error,
@@ -68,16 +70,18 @@ class BuilderCriteriaCliTests(unittest.TestCase):
         self.assertEqual(builder["expected_revision"], builder["report"]["contract_revision"])
         self.assertFalse(builder["asks_criteria_echo"], "Builder prompt requests a field absent from its actual schema")
 
-    def test_concise_builder_with_stale_contract_hash_is_refused_before_validation(self):
-        view, attempts, token = self.exercise(stale_hash=True)
-        self.assertFalse(view["done"])
-        self.assertEqual("PAUSED_INVALID_OUTPUT", view["status"], view.get("stop_reason"))
-        self.assertIn("another goal revision", view["stop_reason"])
+    def test_a_mistyped_contract_hash_from_the_current_launch_is_adopted_with_a_receipt(self):
+        # This replaced a test that refused a fresh Builder launch's never-seen hash as stale. Its launch binding
+        # shows the report is for today's contract, so the echo is a copy error, as for review reports (#2135).
+        # An echo of an earlier contract or task, another attempt's report or another contract's launch stays
+        # refused: tests.test_report_identity.BuilderBindingTests.
+        view, attempts, token = self.exercise(mistyped_hash=True)
+        self.assertEqual("TASK_COMPLETE", view["status"], view.get("stop_reason"))
         self.assertEqual(token, view["approved_contract"]["token"])
         builder = next(row for row in attempts if row["stage"] == "builder")
-        self.assertNotIn("acceptance_criteria", builder["report"])
         self.assertNotEqual(builder["expected_hash"], builder["report"]["contract_hash"])
-        self.assertFalse(any(row["stage"] in ("tester", "review_completion") for row in attempts), attempts)
+        self.assertFalse(any(row["repair"] for row in attempts), attempts)
+        self.assertEqual(1, sum(row["stage"] == "builder" for row in attempts))
 
 
 if __name__ == "__main__":
