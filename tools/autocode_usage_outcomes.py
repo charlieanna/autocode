@@ -216,18 +216,46 @@ def _prompt_split_and_fields(record: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _first_request_cache(record: dict[str, Any]) -> tuple[int | None, int | None]:
+def _first_request_tokens(record: dict[str, Any]) -> dict[str, Any]:
+    """The first model request's token counts: the per-request accounting, else the stream's first message."""
     metrics = _dict(record.get("metrics"))
     accounting = _dict(_dict(metrics.get("request_context")).get("accounting"))
     requests = accounting.get("requests")
     if isinstance(requests, list) and requests and isinstance(requests[0], dict):
         tokens = _dict(requests[0].get("tokens"))
-        read_tok = _nonneg_int(tokens.get("cached_input_tokens"))
-        write_tok = _nonneg_int(tokens.get("cache_write_tokens"))
-        if read_tok is not None or write_tok is not None:
-            return read_tok, write_tok
-    first = _dict(metrics.get("first_request_tokens"))
-    return _nonneg_int(first.get("cached_input_tokens")), _nonneg_int(first.get("cache_write_tokens"))
+        if (
+            _nonneg_int(tokens.get("cached_input_tokens")) is not None
+            or _nonneg_int(tokens.get("cache_write_tokens")) is not None
+        ):
+            return tokens
+    return _dict(metrics.get("first_request_tokens"))
+
+
+def _first_request_cache(record: dict[str, Any]) -> tuple[int | None, int | None, int | None]:
+    """The first request's cache reads, cache writes and whole input, each None when not reported.
+
+    The cache share is reads over the whole input: a provider that reports no cache writes (OpenAI
+    behind OpenCode or Kilo reports 0) would otherwise read as a full hit whatever it read.
+    """
+    tokens = _first_request_tokens(record)
+    return (
+        _nonneg_int(tokens.get("cached_input_tokens")),
+        _nonneg_int(tokens.get("cache_write_tokens")),
+        _nonneg_int(tokens.get("input_tokens")),
+    )
+
+
+def _session_cache(record: dict[str, Any]) -> tuple[int | None, int | None]:
+    """The whole attempt's input and cached input over every request, or None where not reported.
+
+    The first request of a fresh stage reads little from cache whatever AutoCode does (a new stage has
+    its own tools and instructions); the attempt's own later requests are where the cache pays.
+    """
+    tokens = _dict(_dict(record.get("metrics")).get("provider_tokens"))
+    total, cached = _nonneg_int(tokens.get("input_tokens")), _nonneg_int(tokens.get("cached_input_tokens"))
+    if total is None or cached is None or cached > total:
+        return None, None
+    return total, cached
 
 
 def _empty_bucket() -> dict[str, Any]:
@@ -544,7 +572,8 @@ def ledger_fields(
                 ):
                     requirements_first_pass = {"accepted": not is_failed, "route": route}
             model_calls += 1
-            cache_read, cache_write = _first_request_cache(record)
+            cache_read, cache_write, first_input = _first_request_cache(record)
+            session_input, session_cached = _session_cache(record)
             stage_prompts.append(
                 {
                     "stage": target_mapped,
@@ -554,6 +583,9 @@ def ledger_fields(
                     **_prompt_split_and_fields(record),
                     "first_request_cache_read_tokens": cache_read,
                     "first_request_cache_write_tokens": cache_write,
+                    "first_request_input_tokens": first_input,
+                    "session_input_tokens": session_input,
+                    "session_cached_input_tokens": session_cached,
                     "route": route,
                 }
             )

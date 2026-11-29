@@ -659,6 +659,12 @@ def _aggregate_stage_prompts(rows: list[dict[str, Any]]) -> dict[str, Any]:
                     "changing_bytes": [],
                     "cache_read": [],
                     "cache_write": [],
+                    "first_read": 0,
+                    "first_input": 0,
+                    "first_recorded": 0,
+                    "session_cached": 0,
+                    "session_input": 0,
+                    "session_recorded": 0,
                     "overages": {},
                     "top_fields": {},
                     "attempts": 0,
@@ -680,6 +686,19 @@ def _aggregate_stage_prompts(rows: list[dict[str, Any]]) -> dict[str, Any]:
             cwrite = _nonneg_int(entry.get("first_request_cache_write_tokens"))
             if cwrite is not None:
                 bucket["cache_write"].append(float(cwrite))
+            # A share is reads over the whole input of the same requests, counted only where both are
+            # reported. Reads over reads plus writes made a provider that reports no writes a full hit.
+            first_input = _nonneg_int(entry.get("first_request_input_tokens"))
+            if cread is not None and first_input and cread <= first_input:
+                bucket["first_read"] += cread
+                bucket["first_input"] += first_input
+                bucket["first_recorded"] += 1
+            session_input = _nonneg_int(entry.get("session_input_tokens"))
+            session_cached = _nonneg_int(entry.get("session_cached_input_tokens"))
+            if session_cached is not None and session_input and session_cached <= session_input:
+                bucket["session_cached"] += session_cached
+                bucket["session_input"] += session_input
+                bucket["session_recorded"] += 1
             budgeted = entry.get("budgeted_fields")
             if isinstance(budgeted, list):
                 for field in budgeted:
@@ -702,8 +721,10 @@ def _aggregate_stage_prompts(rows: list[dict[str, Any]]) -> dict[str, Any]:
         write_stats = _stats(bucket["cache_write"], digits=1)
         total_read = int(sum(bucket["cache_read"])) if bucket["cache_read"] else 0
         total_write = int(sum(bucket["cache_write"])) if bucket["cache_write"] else 0
-        denom = total_read + total_write
-        cache_hit_share = round(total_read / denom, 4) if denom > 0 else None
+        first_share = round(bucket["first_read"] / bucket["first_input"], 4) if bucket["first_input"] else None
+        session_share = (
+            round(bucket["session_cached"] / bucket["session_input"], 4) if bucket["session_input"] else None
+        )
         top_summary = sorted(
             (
                 {
@@ -733,7 +754,14 @@ def _aggregate_stage_prompts(rows: list[dict[str, Any]]) -> dict[str, Any]:
                     "median": write_stats["median"],
                     "total": total_write if bucket["cache_write"] else None,
                 },
-                "first_request_cache_hit_share": cache_hit_share,
+                "first_request_cache_hit_share": first_share,
+                "first_request_cache_recorded_attempts": bucket["first_recorded"],
+                "session_input_tokens": {
+                    "recorded_attempts": bucket["session_recorded"],
+                    "total": bucket["session_input"] if bucket["session_recorded"] else None,
+                    "cached": bucket["session_cached"] if bucket["session_recorded"] else None,
+                },
+                "session_cache_read_share": session_share,
                 "field_budget_overages": dict(sorted(bucket["overages"].items())),
                 "top_handoff_fields": top_summary,
             }
@@ -1121,7 +1149,9 @@ def format_report(payload: dict[str, Any]) -> str:
                 lines.append(
                     f"    {item['job']:<22} n={item['attempts']} bytes_med={_fmt_num(item['prompt_bytes']['median'])} "
                     f"stable_med={_fmt_num(item['stable_handoff_bytes']['median'])} "
-                    f"cache_hit={_fmt_pct(item['first_request_cache_hit_share'])}"
+                    f"cache first_request={_fmt_pct(item['first_request_cache_hit_share'])} "
+                    f"whole_attempt={_fmt_pct(item['session_cache_read_share'])} "
+                    f"(input recorded on {item['session_input_tokens']['recorded_attempts']}/{item['attempts']})"
                 )
             if sp_summary["field_budget_overages"]:
                 overages = ", ".join(f"{k}={v}" for k, v in sp_summary["field_budget_overages"].items())

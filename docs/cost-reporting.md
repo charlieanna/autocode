@@ -22,7 +22,9 @@ switched on and no model is called.
   `evidence_not_authenticated`, `other`); first-interaction latency with `human_wait` separated;
   stage prompt byte splits (`instruction_bytes`, `stable_handoff_bytes`, `changing_handoff_bytes`),
   largest and budgeted handoff field names (`top_handoff_fields`, `budgeted_fields`), and
-  first-request cache read/write counts (including Claude first-message stream usage); and run
+  first-request cache read/write counts (including Claude first-message stream usage) with the input
+  they belong to (`first_request_input_tokens`, and the whole attempt's `session_input_tokens` and
+  `session_cached_input_tokens`); and run
   outcome/plan size without recording prompt text, model output, raw rejection prose, or credentials. A launch AutoCode
   stopped itself is classed by what stopped it: `provider_timeout` when the provider went quiet or
   a tool call ran past its limit, `stage_wall` when a stage limit or the Requirements reply budget
@@ -31,9 +33,15 @@ switched on and no model is called.
   (or `autocode usage list` for raw rows, and backward-compatible
   `python3 tools/autocode_usage.py [PROJECT] [--json]`) aggregates only `usage.jsonl` ledgers —
   never `state.json` — keeping `live` and `fake` evidence separate, summarizing stage prompt
-  byte splits, `first_request_cache_hit_share`, and `field_budget_overages`, and comparing against
+  byte splits, two cache shares and `field_budget_overages`, and comparing against
   [efficiency-targets.json](efficiency-targets.json). Unrecorded legacy fields stay `null` and
   legacy rows without outcome/latency fields are counted under `not_recorded`.
+  Each cache share is cached input over the whole input of the same requests, counted only where the
+  provider reports both: `first_request_cache_hit_share` for each attempt's first request, and
+  `session_cache_read_share` over every request of the attempt. Expect the first to be low: a new stage
+  has its own tools and instructions, so little of its first request can come from another stage's cache.
+  The second is where the cache pays, in the attempt's own later requests. A provider that reports no
+  cached input, and a row saved before these counts were recorded, have no share rather than zero.
 
 Cost has three bases, always kept apart: **reported** is the provider's own `cost_usd` (the built-in
 claude provider writes each call's share of Claude Code's cumulative session cost; a provider that
