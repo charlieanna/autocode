@@ -1261,7 +1261,11 @@ a stock install the first kernel-contained read-only stage pauses
 conformance probe" before any model request. `--auto` cannot grant these: it
 answers permission requests Kilo raises while running, and the per-launch
 agent already carries the ask as an explicit deny, so no request is ever
-raised.
+raised. The pause names the refused command and the rule that decided it (for
+example `/opt/homebrew/bin/git status --short` under `*`: deny), read from the
+stage's own policy, never from Kilo's stderr. Toolchain checks run each
+admitted tool by its absolute path, so an allowlist needs a pattern that
+matches that path.
 
 **Selecting the shell policy for a trusted task.** When you deliberately trust
 a task with a shell, start `autocode` with a Kilo configuration whose effective

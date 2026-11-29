@@ -248,12 +248,72 @@ class SavedReportBindingTests(Fixture):
 
     def test_other_stages_and_corrected_reports_keep_their_freshness_checks(self):
         report = self.report(contract_hash=MISTYPED)
-        for stage in ("builder", "plan_task"):
+        for stage in ("plan_task", "requirements_gather"):
             record = {"stage": stage, "output": "x", "events": "y", "contract_hash": HASH, "contract_revision": 2}
             self.state["active_stage"] = record
             self.assertEqual((report, []), report_identity.bind(report, {}, record, self.state))
         corrected = {**self.report(), "source_revision": "old"}
         self.assertTrue(run_actions.stale_result(self.state, corrected, "new"))
+
+
+class BuilderBindingTests(Fixture):
+    """A Builder's schema binds no identity, so its launch binding alone corrects a mistyped echo.
+
+    The live GLM-5.3 Builder on Kilo (2026-11-28) wrote ``...dbeabd9b...`` for the runner-held
+    ``...dbeafd9b...``: the stale-goal guard threw away 479 s of work and an Investigator call said retry.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.record = {
+            "stage": "builder",
+            "output": "builder-03.json",
+            "events": "builder-03.jsonl",
+            "contract_hash": HASH,
+            "contract_revision": 2,
+            "task_id": TASK,
+        }
+        self.state["active_stage"] = dict(self.record)
+        legacy = support.read(runner.SCHEMA_DIR / "v2/terra-report.schema.json")
+        self.builder_schema = goals.role_schema(legacy, "builder")
+
+    def test_a_mistyped_hash_from_todays_launch_is_adopted_and_then_passes_the_stale_goal_guard(self):
+        self.state["goal_contract"]["body"] = {}
+        report = self.report(contract_hash=MISTYPED)
+        with patch.object(goals, "approved", return_value=True), patch.object(goals.component_plan, "validate"):
+            with self.assertRaises(support.Paused) as stale:
+                goals.execution_guard(self.state, report)
+            self.assertEqual("PAUSED_STALE_GOAL", stale.exception.status)
+            value, corrections = report_identity.bind(report, self.builder_schema, self.record, self.state)
+            goals.execution_guard(self.state, value)
+        self.assertEqual([{"field": "contract_hash", "reported": MISTYPED, "adopted": HASH}], corrections)
+        self.assertEqual({**report, "contract_hash": HASH}, value)
+
+    def test_a_stale_or_unbound_builder_report_keeps_its_refusal(self):
+        cases = (
+            ("earlier contract", self.report(contract_hash=OLD_HASH), self.record, self.builder_schema),
+            (
+                "another attempt",
+                self.report(contract_hash=MISTYPED),
+                {**self.record, "output": "builder-02.json"},
+                None,
+            ),
+            (
+                "launched for another contract",
+                self.report(contract_hash=MISTYPED),
+                {**self.record, "contract_hash": OLD_HASH},
+                None,
+            ),
+            ("pinned to another value", self.report(contract_hash=MISTYPED), self.record, "pinned"),
+        )
+        for name, report, record, schema in cases:
+            with self.subTest(name):
+                if schema is None:
+                    schema = self.builder_schema
+                elif schema == "pinned":
+                    schema = copy.deepcopy(self.builder_schema)
+                    schema["properties"]["contract_hash"]["enum"] = [OLD_HASH]
+                self.assertEqual((report, []), report_identity.bind(report, schema, record, self.state))
 
 
 if __name__ == "__main__":
