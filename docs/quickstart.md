@@ -54,8 +54,8 @@ nothing is built before you approve the plan.
 - **Claude Code** (terminal or desktop app): add the plugin once with
   `/plugin install autocode --marketplace charlieanna/autocode`, then ask
   *"Use AutoCode to …"*. Claude shows you each question and the plan and passes on only
-  your answers, plan changes and approval. From Claude Code or Codex the change is left
-  in your folder as uncommitted edits, as the agent's own edits would be.
+  your answers, plan changes and approval. From Claude Code or Codex the change is made
+  on a branch of its own, in a worktree, as in the other clients: your folder is not changed.
 - **Codex:** add the MCP server once with `codex mcp add autocode -- autocode mcp`, then
   ask Codex to use the autocode tools.
 - **VS Code:** the extension below.

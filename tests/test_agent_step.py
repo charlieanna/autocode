@@ -126,6 +126,27 @@ def hold_the_provider(test: unittest.TestCase, env: dict[str, str]) -> Path:
     return hold
 
 
+def understanding(test: unittest.TestCase, asked: dict) -> dict:
+    """The question a run started in the default mode asks first: does Requirements' understanding match (--spec-first)."""
+    test.assertFalse(asked["working"], asked)
+    test.assertEqual("answer", (asked["needs"] or {}).get("kind"), asked)
+    [question] = asked["needs"]["questions"]
+    test.assertIn("Does this match what you want?", question["question"])
+    test.assertEqual("plan", question["proposed_default"])
+    return question
+
+
+def in_own_worktree(test: unittest.TestCase, summary: dict, workspace: Path) -> Path:
+    """The worktree a run changes files in, after checking it is the run's own and not the person's folder."""
+    where = summary["worktree"]
+    test.assertEqual("worktree", where["kind"], where)
+    test.assertEqual(str(workspace), where["folder"])
+    test.assertTrue(where["branch"].startswith("autocode/"), where)
+    path = Path(where["path"])
+    test.assertNotEqual(workspace, path)
+    return path
+
+
 def callers(run_dir: str) -> set[str]:
     """Who made each call that changed the run, from its activity log."""
     lines = (Path(run_dir) / "activity.jsonl").read_text(encoding="utf-8").splitlines()
@@ -159,6 +180,14 @@ class StepCommandLine(unittest.TestCase):
     def summary(self, *args, env=None):
         return json.loads(self.step(*args, env=env).stdout)
 
+    def confirmed(self, asked: dict) -> dict:
+        """Confirm what Requirements understood, the first stop of a run in the default (Slow lane) mode."""
+        question = understanding(self, asked)
+        token = {"AUTOCODE_RESOLVER_TOKEN": asked["needs"]["resolver_token"]}
+        return self.summary(
+            "answer", question["id"], question["proposed_default"], "--token", "-", "--wait", WAIT, env=token
+        )
+
 
 class SkillCommandLineTests(StepCommandLine):
     """End to end through the step's command line, with the offline fixture provider (under a minute)."""
@@ -168,7 +197,11 @@ class SkillCommandLineTests(StepCommandLine):
 
     def test_the_skill_drives_a_run_through_a_question_and_plan_approval_to_its_evidence(self):
         ask_one_question_once(self, self.env)
-        asked = self.summary("start", BRIEF, "--wait", WAIT, "--", *FIXTURE_OPTIONS)
+        started = self.summary("start", BRIEF, "--wait", WAIT, "--", *FIXTURE_OPTIONS)
+        # A run starts in the core's default mode, as a new chat in every other client does: Requirements
+        # first confirms what it understood, reading the person's folder, and plans in a worktree of its own.
+        self.assertEqual("moving", started["worktree"]["kind"], started["worktree"])
+        asked = self.confirmed(started)
         self.assertFalse(asked["working"], asked)
         self.assertEqual("answer", asked["needs"]["kind"], asked)
         self.assertEqual("your_decision", asked["pause_category"])
@@ -200,7 +233,8 @@ class SkillCommandLineTests(StepCommandLine):
         waiting = self.step("continue", code=1).stderr
         self.assertIn("person's to decide", waiting)
         self.assertIn("needs approve_plan", waiting)
-        self.assertFalse((self.workspace / "greet.py").exists(), "nothing is built before the person approves")
+        worktree = in_own_worktree(self, planned, self.workspace)
+        self.assertFalse((worktree / "greet.py").exists(), "nothing is built before the person approves")
 
         done = self.summary(
             "approve", "-", "--wait", WAIT, env={"AUTOCODE_APPROVE_GOAL_TOKEN": planned["needs"]["token"]}
@@ -208,7 +242,10 @@ class SkillCommandLineTests(StepCommandLine):
         self.assertEqual(("TASK_COMPLETE", True, False), (done["status"], done["done"], done["working"]), done)
         self.assertIsNone(done["next_command"])
         self.assertNotIn("plan", done)
-        self.assertTrue((self.workspace / "greet.py").is_file())
+        # Built on the run's own branch: the person's folder is not changed (before, the run edited it).
+        self.assertEqual(worktree, in_own_worktree(self, done, self.workspace))
+        self.assertTrue((worktree / "greet.py").is_file())
+        self.assertFalse((self.workspace / "greet.py").exists())
         self.assertTrue(self.step("evidence", "--markdown").stdout.startswith("## AutoCode evidence"))
         self.assertEqual({"agent-step"}, callers(done["run_dir"]))
 
@@ -229,9 +266,10 @@ class SkillCommandLineTests(StepCommandLine):
                 self.assertIn("still working", self.step(*args, code=1, timeout=30).stderr)
 
         hold.unlink()
-        planned = self.summary("status", "--wait", WAIT)
+        asked = self.summary("status", "--wait", WAIT)
+        self.assertEqual("stopped", asked["background"]["state"])
+        planned = self.confirmed(asked)
         self.assertEqual((False, "approve_plan"), (planned["working"], planned["needs"]["kind"]), planned)
-        self.assertEqual("stopped", planned["background"]["state"])
         self.assertIn("Approval token: " + planned["needs"]["token"], planned["plan"])
         approved = self.summary_within(
             30, "approve", "-", env={"AUTOCODE_APPROVE_GOAL_TOKEN": planned["needs"]["token"]}
@@ -241,6 +279,28 @@ class SkillCommandLineTests(StepCommandLine):
         done = self.summary("status", "--wait", WAIT)
         self.assertEqual(("TASK_COMPLETE", True, False), (done["status"], done["done"], done["working"]), done)
         self.assertEqual({"agent-step"}, callers(done["run_dir"]))
+
+    def test_the_person_pauses_a_working_run_and_resumes_it_through_the_agent(self):
+        # Before, an agent could not stop a run the person asked it to stop: only the view's pause, taken in the
+        # VS Code client or the terminal chat, could, and resuming it was a command for the person's terminal.
+        hold = self.hold_provider()
+        started = self.summary_within(30, "start", BRIEF, "--", *FIXTURE_OPTIONS)
+        working = self.summary("status", "--wait", "5")
+        self.assertTrue(working["working"], working)
+        self.assertEqual("Pause after this step", working["pause"]["label"], working)
+        paused = self.summary_within(30, "pause")
+        self.assertTrue(paused["pause"]["requested"], paused)
+        self.assertIn("offers no pause", self.step("pause", code=1, timeout=30).stderr)  # never queued twice
+        hold.unlink()
+        stopped = self.summary("status", "--wait", WAIT)
+        self.assertEqual(
+            ("PAUSED_INTERVENTION", "resume", False), (stopped["status"], stopped["needs"]["kind"], stopped["working"])
+        )
+        self.assertIn("person's to decide", self.step("continue", code=1).stderr)
+        asked = self.summary("resume", "--wait", WAIT)
+        self.assertEqual(started["run_dir"], asked["run_dir"])
+        understanding(self, asked)  # it went on where it paused, to Requirements' first question
+        self.assertEqual({"agent-step"}, callers(asked["run_dir"]))
 
     def hold_provider(self) -> Path:
         return hold_the_provider(self, self.env)
@@ -277,7 +337,8 @@ class VerifyChangeCommandLineTests(StepCommandLine):
         config = json.loads(config_path.read_text())
         config["brief"] = brief
         config_path.write_text(json.dumps(config))
-        planned = self.summary("start", brief, "--workflow", "review", "--wait", WAIT, "--", *self.flags)
+        asked = self.summary("start", brief, "--workflow", "review", "--wait", WAIT, "--", *self.flags)
+        planned = self.confirmed(asked)
         self.assertEqual("approve_plan", planned["needs"]["kind"], planned)
         self.assertIn("Approval token: " + planned["needs"]["token"], planned["plan"])
         reviewed = self.summary(
@@ -287,6 +348,8 @@ class VerifyChangeCommandLineTests(StepCommandLine):
             ("TASK_COMPLETE", True, "review"), (reviewed["status"], reviewed["done"], reviewed["workflow"]), reviewed
         )
         self.assertEqual(before, {name: (self.workspace / name).read_bytes() for name in before})
+        # A review judges the folder with its uncommitted change, so it works there, not in a worktree of HEAD.
+        self.assertEqual("folder", reviewed["worktree"]["kind"], reviewed["worktree"])
         findings = json.loads((self.workspace / "review/findings.json").read_text())
         self.assertEqual("request_changes", findings["verdict"])
         self.assertEqual({"F1", "F2"}, {row["id"] for row in findings["findings"] if row["severity"] == "blocking"})
@@ -324,15 +387,128 @@ class AgentStepTests(unittest.TestCase):
             mock.patch.object(taskrun.TaskRun, "start", side_effect=started) as start,
             mock.patch.object(taskrun.TaskRun, "advance_until_input", return_value={"status": "TASK_COMPLETE"}),
             mock.patch.object(taskrun.TaskRun, "status", return_value={"status": "TASK_COMPLETE", "done": True}),
+            mock.patch.object(agent_step.AgentStep, "_list", side_effect=self.listed),
         ):
             summary = self.step.start("Review the uncommitted change (git diff HEAD)", workflow="review")
-        self.assertEqual(("--workflow", "review"), start.call_args.kwargs["start_options"])
+        # The default mode, in the folder: a review judges the folder's uncommitted change, not a worktree of HEAD.
+        self.assertEqual(
+            ("--joint-planning", "--spec-first", "--in-place", "--workflow", "review"),
+            start.call_args.kwargs["start_options"],
+        )
         self.assertEqual("agent-step", start.call_args.kwargs["env"]["AUTOCODE_CALLER"])
         self.assertEqual(str(start.call_args.kwargs["run_dir"]), summary["run_dir"])
         self.assertEqual(self.workspace / ".autocode" / "runs", start.call_args.kwargs["run_dir"].parent)
         self.assertEqual((False, "stopped"), (summary["working"], summary["background"]["state"]))
         with self.assertRaisesRegex(agent_step.StepError, "workflow must be one of"):
             self.step.start("Review it", workflow="audit")
+
+    @staticmethod
+    def listed(words, what):
+        """The core's lists for a Git checkout, as `modes list --json` and `worktrees list --json` print them."""
+        if words[0] == "modes":
+            import autocode_run_modes as run_modes
+
+            return run_modes.view()
+        folder = {"id": "folder", "start_args": ["--in-place"], "warning": "This chat changes the files directly."}
+        return {
+            "default": "new_branch",
+            "places": [{"id": "new_branch", "start_args": ["--build-in-worktree"]}, folder],
+        }
+
+    def started_with(self, **start) -> tuple[str, ...]:
+        """The start flags a start with ``start``'s arguments hands the run, with the core's lists above."""
+
+        def started(workspace, brief, *, run_dir, **_):
+            (run_dir / "state.json").parent.mkdir(parents=True, exist_ok=True)
+            (run_dir / "state.json").write_text("{}", encoding="utf-8")
+            return taskrun.TaskRun(workspace, run_dir)
+
+        with (
+            mock.patch.object(taskrun.TaskRun, "start", side_effect=started) as begin,
+            mock.patch.object(taskrun.TaskRun, "advance_until_input", return_value={"status": "TASK_COMPLETE"}),
+            mock.patch.object(taskrun.TaskRun, "status", return_value={"status": "TASK_COMPLETE", "done": True}),
+            mock.patch.object(agent_step.AgentStep, "_list", side_effect=self.listed),
+        ):
+            self.step.start("Add a --json flag", **start)
+        return begin.call_args.kwargs["start_options"]
+
+    def test_a_new_run_starts_as_a_new_chat_does_in_the_mode_the_person_chose(self):
+        # Before, an agent's run started with neither a run mode's flags nor a place: it skipped the default
+        # mode's Requirements confirmation and edited the person's folder, where no pull request can come from.
+        import autocode_run_modes as run_modes
+
+        modes = {row["id"]: row["start_args"] for row in run_modes.view()["modes"]}
+        self.assertEqual((*modes[run_modes.DEFAULT], "--build-in-worktree"), self.started_with())
+        for mode in ("fast", "plan"):
+            with self.subTest(mode=mode):
+                self.assertEqual((*modes[mode], "--build-in-worktree"), self.started_with(mode=mode))
+        self.assertEqual((*modes["review"], "--in-place"), self.started_with(mode="review"))
+        with mock.patch.object(agent_step.AgentStep, "_list", side_effect=self.listed):
+            with self.assertRaisesRegex(agent_step.StepError, r"mode must be one of full \(Slow lane\), fast"):
+                self.step.start("Add a --json flag", mode="fastest")
+
+    def test_the_lists_a_start_reads_are_the_cores_own(self):
+        # The flags come from `autocode modes list --json` and `worktrees list --json`, read here, never typed in.
+        read = []
+        real = agent_step.AgentStep._list
+
+        def spy(step, words, what):
+            read.append(words)
+            return real(step, words, what)
+
+        subprocess.run(["git", "init", "-q", str(self.workspace)], check=True)
+        identity = ["-c", "user.name=T", "-c", "user.email=t@example.test"]
+        subprocess.run(
+            ["git", "-C", str(self.workspace), *identity, "commit", "-q", "--allow-empty", "-m", "b"], check=True
+        )
+        with mock.patch.object(agent_step.AgentStep, "_list", spy):
+            self.assertEqual(["--joint-planning", "--spec-first"], self.step._mode_args(None))
+            self.assertEqual(["--build-in-worktree"], self.step._place_args())
+            self.assertEqual(["--in-place"], self.step._place_args("folder"))
+        self.assertEqual(["modes", "list", "--json"], read[0])
+        self.assertEqual(["worktrees", "list", "--workspace", str(self.workspace), "--json"], read[1])
+
+    def test_only_a_pause_the_person_asked_for_resumes_from_the_agent(self):
+        paused = {
+            "status": "PAUSED_INTERVENTION",
+            "done": False,
+            "next_command": "autocode --run-dir R --resume-paused",
+            "needs": {"kind": "resume", "confirmation_required": False},
+        }
+        with (
+            mock.patch.object(taskrun.TaskRun, "status", return_value=paused),
+            mock.patch.object(taskrun.TaskRun, "resume_paused", return_value=paused) as resume,
+            mock.patch.object(taskrun.TaskRun, "advance_until_input", return_value=paused),
+        ):
+            self.step.respond("resume")
+            with self.assertRaisesRegex(agent_step.StepError, "person's to decide"):
+                self.step.respond("continue")
+        resume.assert_called_once()
+        # A pause whose cause the person must settle first (a budget, a recovery) stays theirs.
+        blocked = {**paused, "status": "PAUSED_BUDGET", "needs": {"kind": "resume", "confirmation_required": True}}
+        with (
+            mock.patch.object(taskrun.TaskRun, "status", return_value=blocked),
+            mock.patch.object(taskrun.TaskRun, "resume_paused") as resume,
+        ):
+            with self.assertRaisesRegex(agent_step.StepError, "settle its cause.*--resume-paused"):
+                self.step.respond("resume")
+        resume.assert_not_called()
+
+    def test_a_pause_is_taken_only_from_the_views_own_offer(self):
+        command = ["intervention", "submit", "--workspace", str(self.workspace), "--run-dir", str(self.run_dir)]
+        command += ["--request-id", "REQUEST_ID", "--kind", "pause", "--json"]
+        working = {"status": "RUNNING", "done": False, "needs": None, "pause": {"next_command": command}}
+        for view, reason in (
+            ({**working, "pause": None}, "offers no pause"),
+            ({**working, "pause": {"requested": True, "next_command": None}}, "offers no pause"),
+            ({**working, "pause": {"next_command": [*command[:-1], "--other", "--json"]}}, "Unsupported pause"),
+        ):
+            with self.subTest(reason=reason), mock.patch.object(taskrun.TaskRun, "status", return_value=view):
+                with self.assertRaisesRegex(agent_step.StepError, reason):
+                    self.step.respond("pause")
+        with mock.patch.object(taskrun.TaskRun, "status", return_value=working):
+            with self.assertRaisesRegex(agent_step.StepError, "offers no stop now"):
+                self.step.respond("stop_now")
 
     def test_an_operational_request_is_the_persons_although_it_is_an_answer(self):
         view = {

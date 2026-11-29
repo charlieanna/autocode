@@ -239,6 +239,93 @@ class WorkflowTests(unittest.TestCase):
         with self.assertRaises(s.Paused):
             self.apply(report)
 
+    def open_findings(self):
+        import autocode_findings as findings_ledger
+
+        scope = findings_ledger.report_scope(self.state)
+        self.state["findings_ledger"] = [
+            {
+                "id": fid,
+                "source": source,
+                "status": "open",
+                "blocking": True,
+                "severity": "high",
+                "finding": fid,
+                "evidence": "event:check",
+                "scope": copy.deepcopy(scope),
+                "times_reported": 1,
+            }
+            for fid, source in (("F-tester00001", "tester"), ("F-planner0001", "task_planner"))
+        ]
+
+    def test_one_combined_review_closes_its_findings_in_either_report(self):
+        # Live fast-lane run, 2026-11-29: the combined review owns findings in both ledgers, the Tester's (from
+        # its validation) and the Completion Reviewer's (from its decision). It resolved each defect in the other
+        # report, which closed nothing, and completion paused for the person with both still open.
+        self.enable()
+        self.open_findings()
+        report = self.report()
+        resolved = lambda fid: {"id": fid, "disposition": "resolved", "evidence": "event:check passes"}  # noqa: E731
+        report["validation"]["finding_dispositions"] = [resolved("F-planner0001")]
+        report["decision"]["finding_dispositions"] = [resolved("F-tester00001"), resolved("F-planner0001")]
+        self.apply(report)
+        self.assertEqual(
+            {"F-tester00001": "resolved", "F-planner0001": "resolved"},
+            {row["id"]: row["status"] for row in self.state["findings_ledger"]},
+        )
+        self.assertEqual("TASK_COMPLETE", self.state["status"])
+
+    def test_a_combined_review_naming_its_new_finding_in_words_assigns_every_open_finding(self):
+        # Live fast-lane run, 2026-11-29: a finding gets its id only when its report is recorded, so the combined
+        # review wrote the new finding's description in next_task.findings; it was refused three times and the
+        # run stopped. The runner assigns every open finding instead and records the correction.
+        self.enable()
+        report = self.report()
+        report["validation"].update(verdict="FAIL")
+        report["validation"]["criterion_results"][0]["status"] = "FAIL"
+        report["validation"]["end_to_end_result"]["status"] = "FAIL"
+        report["validation"]["findings"] = [
+            {
+                "severity": "high",
+                "blocking": True,
+                "finding": "The new test passes on the original code",
+                "evidence": "event:check",
+                "reproduction_steps": ["Run test"],
+                "expected": "Fails on base",
+                "actual": "Passes on base",
+                "why_it_matters": "No regression proof",
+                "suggested_correction": "Assert the reported case",
+            }
+        ]
+        report["decision"].update(status="REWORK", next_objective="Make the test fail on the original code")
+        report["decision"]["acceptance_criteria"] = [
+            {**c, "status": "unverified", "evidence": ""} for c in self.state["acceptance_criteria"]
+        ]
+        report["decision"]["affected_paths"] = ["greet.py", "test_greeting.py"]
+        report["decision"]["next_task"] = {
+            **report["decision"]["next_task"],
+            "kind": "implement",
+            "milestone_id": "M1",
+            "acceptance_criteria": [c["id"] for c in self.state["acceptance_criteria"]],
+            "requirements": ["The test fails on the original code"],
+            "validation_plan": ["true"],
+            "findings": ["The new test passes on the original code, so it proves nothing"],
+        }
+        self.apply(report)
+        opened = [row["id"] for row in self.state["findings_ledger"] if row["status"] == "open"]
+        self.assertEqual(1, len(opened))
+        self.assertEqual(opened, self.state["current_task"]["findings"])
+
+    def test_the_combined_review_is_told_it_owns_both_reports_findings(self):
+        self.enable()
+        self.open_findings()
+        prompt, _ = stage_context.context_packet(self.state, "review_checkpoint", self.run / "state.json")
+        policy = json.loads(prompt.split("CURRENT HANDOFF DATA\n", 1)[1])["review_identity_policy"]
+        self.assertEqual(["F-tester00001", "F-planner0001"], policy["own_open_finding_ids"])
+        self.assertEqual(
+            {"validation": ["F-tester00001"], "decision": ["F-planner0001"]}, policy["open_finding_ids_by_report"]
+        )
+
     def test_human_review_still_required(self):
         self.enable()
         # Use native draft/approval so no test relies on an unsealed contract.

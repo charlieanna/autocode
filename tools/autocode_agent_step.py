@@ -18,7 +18,14 @@ the plan token and answers only the question token it is given, which the agent
 copies from the view the person saw; it refuses every other kind of stop (a
 review, a recovery, a budget, an operational request) and names the command
 the person runs instead. Continuing a run that needs nothing from anyone is the
-only step it takes without a decision.
+only step it takes without a decision. On the person's word it also takes the pause
+the view offers a working run, and resumes a pause they asked for.
+
+A new run starts as a new chat in the other clients does, from the core's own lists
+(``modes list --json``, ``worktrees list --json``): with the start flags of the run
+mode the person chose (default: the core's default) and of the default place to
+work, a worktree and branch of the run's own in a Git checkout. A review works in
+the folder, since it judges the folder's uncommitted change.
 
 No call waits for the work (#3984). A start, an approval, an answer or a continue saves
 what it was given and hands the work to the run's next stop to a detached process
@@ -68,13 +75,20 @@ SUMMARY_FIELDS = (
     "needs",
     "workflow",
     "stop_reason",
+    # Where the run changes files: its own worktree and branch, or the person's folder.
+    "worktree",
+    # The pause a working run offers (label, effect, requested, stop_now); null when nothing works.
+    "pause",
 )
-# What respond() can do. approve_plan, answer and continue are each the needs.kind they answer;
-# revise_plan sends the person's changes to a plan waiting for approval (needs.kind approve_plan), and
-# follow_up asks a finished run for the next change on the same branch.
-ACTIONS = ("approve_plan", "revise_plan", "answer", "continue", "follow_up")
+# What respond() can do. approve_plan, answer, continue and resume are each the needs.kind they answer;
+# revise_plan sends the person's changes to a plan waiting for approval (needs.kind approve_plan),
+# follow_up asks a finished run for the next change on the same branch, and pause and stop_now take the
+# pause the view offers while the run works.
+ACTIONS = ("approve_plan", "revise_plan", "answer", "continue", "follow_up", "pause", "stop_now", "resume")
 # The stop each action other than its own needs.kind is taken at.
 ACTION_NEEDS = {"revise_plan": "approve_plan"}
+# The actions taken while the run works: the view's own pause offer (view.pause), never queued work.
+WHILE_WORKING = ("pause", "stop_now")
 # AutoResolver requests about recovering the run, not questions about the work: the person's (docs/task-run.md).
 OPERATIONAL_SCOPES = ("blocker", "operational_exhaustion")
 # The variables a "-" token argument is read from: the same ones the view's next_command uses.
@@ -84,6 +98,10 @@ RESOLVER_TOKEN_VARIABLE = "AUTOCODE_RESOLVER_TOKEN"
 SHOWN = {"active": ("--active",), "needs": ("--needs",), "all": ()}
 # How long the read-only `autocode runs --all --json` may take before runs() gives up.
 RUNS_TIMEOUT_SECONDS = 60
+# The start flag of a review-only run mode (autocode_review_only.FLAG): such a run works in the folder.
+REVIEW_ONLY_FLAG = "--review-only"
+# How long each read-only list a new run starts from (`modes list`, `worktrees list`) may take.
+LIST_TIMEOUT_SECONDS = 60
 # The longest wait one call takes; an agent asks for less than its own tool time limit.
 MAX_WAIT_SECONDS = 3600
 # The argument that runs this module as a launch's background process (autocode_agent_background).
@@ -117,19 +135,31 @@ class AgentStep:
         self.workspace = Path(self.workspace).expanduser().resolve()
         self.options = tuple(self.options)
 
-    def start(self, brief: str, *, workflow: str | None = None, wait: float = 0) -> dict:
-        """Start a run on ``brief``; it works in the background until it needs a person or completes."""
+    def start(self, brief: str, *, workflow: str | None = None, mode: str | None = None, wait: float = 0) -> dict:
+        """Start a run on ``brief``; it works in the background until it needs a person or completes.
+
+        A new run starts as a new chat in the other clients does: with the start flags of the run ``mode``
+        the person chose (default: the core's default mode) and of the default place to work, from the
+        core's own lists (``modes list --json``, ``worktrees list --json``), passed unchanged.
+        """
         if not isinstance(brief, str) or not brief.strip():
             raise StepError("start needs the request: what to build, fix, review, design or discuss")
         if workflow is not None and workflow not in WORKFLOWS:
             raise StepError(f"workflow must be one of {', '.join(WORKFLOWS)}, not {workflow!r}")
+        if mode is not None and not isinstance(mode, str):
+            raise StepError("mode must be a run mode's id")
         wait = _wait(wait)
         busy = background.working(self.workspace)
         if busy:  # TaskRun.start: one start per workspace at a time
             raise StepError(f"A run is still working in {self.workspace} ({busy[0]}); read its status, then start")
+        mode_args = self._mode_args(mode)
+        # A review judges the folder as it is, uncommitted changes included, and changes nothing there but its
+        # findings; a worktree starts from the committed HEAD, without the change it was asked to judge.
+        reviews = workflow == "review" or REVIEW_ONLY_FLAG in mode_args
+        start_args = [*mode_args, *self._place_args("folder" if reviews else None)]
         run_dir = background.fresh_run_dir(self.workspace)
         self.run_dir = run_dir
-        self._launch(run_dir, {"operation": "start", "brief": brief, "workflow": workflow})
+        self._launch(run_dir, {"operation": "start", "brief": brief, "workflow": workflow, "start_args": start_args})
         return self._settled(run_dir, wait)
 
     def status(self, run_dir: str | Path | None = None, *, full: bool = False, wait: float = 0) -> dict:
@@ -161,6 +191,8 @@ class AgentStep:
             raise StepError(f"action must be one of {', '.join(ACTIONS)}, not {action!r}")
         wait = _wait(wait)
         run = self._run(run_dir)
+        if action in WHILE_WORKING:
+            return self._pause(run, now=action == "stop_now", wait=wait)
         self._refuse_while_working(run.run_dir)
         view = _call(run.status)
         refusal = _not_now(view, action)
@@ -184,8 +216,69 @@ class AgentStep:
             answered = _call(lambda: run.answer(question_id, text, resolver_token=token))
             if (answered.get("needs") or {}).get("kind") != "continue":
                 return self._summary(run, answered)  # the questions left, under a new token, or another stop
-        self._launch(run.run_dir, {"operation": "advance"})
+        self._launch(run.run_dir, {"operation": "resume" if action == "resume" else "advance"})
         return self._settled(run.run_dir, wait)
+
+    def _pause(self, run: TaskRun, *, now: bool, wait: float) -> dict:
+        """Take the pause the view offers a working run (``view.pause``, or its ``stop_now``), on the person's word.
+
+        The pause is the view's own named command, checked by the rules every client shares; the run
+        stops at the boundary it names, and resuming it is the person's ``resume`` afterwards.
+        """
+        view = _call(run.status)
+        if view.get("done"):
+            raise StepError(f"The run has finished ({view.get('status')}); read its evidence, or send a follow_up.")
+        request_id = f"{self.caller}-pause-{os.urandom(8).hex()}"
+        try:
+            run.request_pause(request_id, now=now)
+        except TaskRunError as error:
+            raise StepError(f"{error}; a pause is offered only while the run works: read its status") from None
+        return self._settled(run.run_dir, wait)
+
+    def _mode_args(self, mode: str | None) -> list[str]:
+        """The start flags of the run mode ``mode`` names, or of the core's default mode, unchanged."""
+        listed = self._list(["modes", "list", "--json"], "the run modes")
+        rows = [row for row in listed.get("modes") or [] if isinstance(row, dict) and isinstance(row.get("id"), str)]
+        chosen = mode if mode is not None else listed.get("default")
+        row = next((row for row in rows if row["id"] == chosen), None)
+        if row is None:
+            ids = ", ".join(f"{row['id']} ({row.get('label') or row['id']})" for row in rows)
+            raise StepError(f"mode must be one of {ids}, not {chosen!r}")
+        return _flags(row.get("start_args"), f"run mode {chosen}")
+
+    def _place_args(self, place_id: str | None = None) -> list[str]:
+        """The start flags of where a new chat in the workspace works: ``worktrees list``'s place ``place_id``.
+
+        The default place in a Git checkout is a new worktree and branch of the run's own, so the run never
+        edits the person's folder or another run's files; the core decides the place, as for every client.
+        """
+        listed = self._list(["worktrees", "list", "--workspace", str(self.workspace), "--json"], "where a run works")
+        wanted = place_id or listed.get("default")
+        places = [row for row in listed.get("places") or [] if isinstance(row, dict)]
+        place = next((row for row in places if row.get("id") == wanted), None)
+        if place is None:
+            raise StepError(f"could not read where a run works: the list names no {wanted!r} place")
+        return _flags(place.get("start_args"), f"place {place.get('id')}")
+
+    def _list(self, words: list[str], what: str) -> dict:
+        """One of the core's read-only lists, as JSON."""
+        try:
+            proc = taskrun.run_process(
+                [*taskrun.AUTOCODE, *words],
+                env={**os.environ, **self._env()},
+                cwd=self.workspace,
+                timeout=LIST_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            raise StepError(f"could not read {what}: no answer in {LIST_TIMEOUT_SECONDS} seconds") from None
+        try:
+            listed = json.loads(proc.stdout) if proc.returncode == 0 else None
+        except ValueError:
+            listed = None
+        if not isinstance(listed, dict):
+            detail = (proc.stderr or proc.stdout or "").strip().splitlines()[-1:] or ["nothing was printed"]
+            raise StepError(f"could not read {what}: {detail[0]}")
+        return listed
 
     def evidence(self, run_dir: str | Path | None = None) -> dict:
         """The completed run's canonical evidence report.
@@ -346,6 +439,13 @@ def _not_now(view: dict, action: str) -> str | None:
         return "follow_up is for a finished run; this one is still in progress: act on its current stop."
     if view.get("done"):
         return f"The run has finished ({view.get('status')}); read its evidence, or send a follow_up."
+    if action == "resume" and kind == "resume":
+        if need.get("confirmation_required") is False:
+            return None  # a plain resume of a clean requested pause, which the person asks for
+        command = view.get("next_command")
+        return "This pause needs the person to settle its cause before it resumes. Show them the status" + (
+            f" and the command they run: {command}" if command else "."
+        )
     if kind == ACTION_NEEDS.get(action, action) and not (
         kind == "answer" and need.get("resolver_scope") in OPERATIONAL_SCOPES
     ):
@@ -357,6 +457,13 @@ def _not_now(view: dict, action: str) -> str | None:
     return f"The run is waiting on {shown}, which is the person's to decide. Show them the status" + (
         f" and the command they run: {command}" if command else "."
     )
+
+
+def _flags(words: Any, what: str) -> list[str]:
+    """A listed row's ``start_args``: flags only, since a bare word would be read as a task or a value."""
+    if not isinstance(words, list) or not all(isinstance(word, str) and word.startswith("--") for word in words):
+        raise StepError(f"could not read the start flags of {what}: {words!r}")
+    return list(words)
 
 
 def drive(request_path: Path) -> int:
@@ -372,13 +479,15 @@ def drive(request_path: Path) -> int:
                 workspace,
                 request["brief"],
                 options=step.options,
-                start_options=("--workflow", workflow) if workflow else (),
+                start_options=(*(request.get("start_args") or ()), *(("--workflow", workflow) if workflow else ())),
                 env=step._env(),
                 timeout=step.timeout,
                 run_dir=run_dir,
             )
         else:
             run = step._task_run(run_dir)
+            if request.get("operation") == "resume":
+                run.resume_paused()
         run.advance_until_input()
         outcome = {"state": "stopped"}
     except TaskRunError as error:
@@ -432,6 +541,11 @@ def parser() -> argparse.ArgumentParser:
     start.add_argument(
         "--workflow", choices=WORKFLOWS, help="name the kind of job instead of having Requirements name it"
     )
+    start.add_argument(
+        "--mode",
+        metavar="ID",
+        help="the run mode the person chose, by its `autocode modes list` id (default: its default)",
+    )
     status = steps.add_parser("status", help="where the run stands (reads only)")
     status.add_argument("--full", action="store_true", help="add the whole status view")
     approve = steps.add_parser("approve", help="approve the displayed plan, then continue")
@@ -449,7 +563,10 @@ def parser() -> argparse.ArgumentParser:
     follow = steps.add_parser("follow-up", help="ask a finished run for the next change, on the same branch")
     follow.add_argument("text", help="the person's next request, in their words")
     proceed = steps.add_parser("continue", help="continue a run that needs nothing from anyone")
-    for working in (start, status, approve, revise, follow, answer, proceed):
+    pause = steps.add_parser("pause", help="pause the working run after its current step, as the person asked")
+    pause.add_argument("--now", action="store_true", help="end the running step now instead (the view's stop_now)")
+    resume = steps.add_parser("resume", help="resume a run the person paused, as the person asked")
+    for working in (start, status, approve, revise, follow, answer, proceed, pause, resume):
         working.add_argument(
             "--wait",
             type=float,
@@ -479,7 +596,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if arguments.step == "start":
             brief = sys.stdin.read() if arguments.brief == "-" else arguments.brief
-            result = step.start(brief, workflow=arguments.workflow, wait=arguments.wait)
+            result = step.start(brief, workflow=arguments.workflow, mode=arguments.mode, wait=arguments.wait)
         elif arguments.step == "status":
             result = step.status(full=arguments.full, wait=arguments.wait)
         elif arguments.step == "approve":
@@ -496,6 +613,10 @@ def main(argv: list[str] | None = None) -> int:
             result = step.respond("follow_up", text=arguments.text, wait=arguments.wait)
         elif arguments.step == "continue":
             result = step.respond("continue", wait=arguments.wait)
+        elif arguments.step == "pause":
+            result = step.respond("stop_now" if arguments.now else "pause", wait=arguments.wait)
+        elif arguments.step == "resume":
+            result = step.respond("resume", wait=arguments.wait)
         else:
             result = step.evidence()
             if arguments.markdown:

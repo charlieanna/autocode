@@ -51,7 +51,9 @@ INSTRUCTIONS = (
     "Every tool returns the run's status. At each stop, tell the person pause_category_label, progress, "
     "explanation and next_command. While needs.kind is approve_plan, show the person the plan. Approve a plan "
     "or answer a question only with the person's own decision, passing the token from the view they saw. Any "
-    "other stop is the person's: give them next_command. The run works in the background: while working is "
+    "other stop is the person's: give them next_command. Pause, stop or resume a run only when the person asks. "
+    "worktree says where the run changes files (its own branch, by default). The run works in the background: "
+    "while working is "
     "true, nothing is needed yet; call autocode_status with wait_seconds below your tool time limit (for example "
     "50) until working is false, then act on that stop. autocode_runs lists the runs of every project on this "
     "machine and reads only: a run of another workspace is the person's to act on there, with the next_command "
@@ -84,6 +86,12 @@ TOOLS: tuple[dict[str, Any], ...] = (
                     "description": "Name the kind of job instead of having Requirements name it. "
                     "review: judge an existing change, changing nothing.",
                 },
+                "mode": {
+                    "type": "string",
+                    "description": "The run mode the person chose, by id: full (Slow lane, the default), fast "
+                    "(Fast lane), plan (Plan only: ends at the accepted plan) or review (Review only: changes "
+                    "nothing). Leave it out unless the person chose one.",
+                },
                 "wait_seconds": _WAIT,
             },
             "required": ["brief"],
@@ -112,7 +120,9 @@ TOOLS: tuple[dict[str, Any], ...] = (
         "person asked for to that plan, as text; a revised plan comes back for approval. answer: the person's "
         "answer to one question; token is needs.resolver_token. continue: only when needs.kind is continue. "
         "follow_up: the person's next request to a finished run, as text; it is planned on the same branch. "
-        "Every other stop is refused with the command the person runs.",
+        "pause: while the run works, when the person asks to pause it after the current step; stop_now: the "
+        "same pause, also ending the running step. resume: only when the person asks to resume a run they "
+        "paused (needs.kind resume). Every other stop is refused with the command the person runs.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -162,7 +172,12 @@ TOOLS: tuple[dict[str, Any], ...] = (
 
 
 def _start(step: agent_step.AgentStep, arguments: dict) -> dict:
-    return step.start(_required(arguments, "brief"), workflow=_text(arguments, "workflow"), wait=_seconds(arguments))
+    return step.start(
+        _required(arguments, "brief"),
+        workflow=_text(arguments, "workflow"),
+        mode=_text(arguments, "mode"),
+        wait=_seconds(arguments),
+    )
 
 
 def _status(step: agent_step.AgentStep, arguments: dict) -> dict:
