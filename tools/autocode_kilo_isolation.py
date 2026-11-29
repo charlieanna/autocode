@@ -252,20 +252,27 @@ def _relocate_client_runtime(boundary, environment):
     return runtime
 
 
+def _split_prepared_shell(raw, profile, reason):
+    """Parse a prepared containment shell (with or without its report-correction lock line)."""
+    lines = raw.decode("utf-8", errors="strict").splitlines()
+    guard = 'if [ "$#" -ne 2 ] || [ "$1" != "-c" ]; then exit 126; fi'
+    lock_guard = containment.report_lock_guard_line(Path(profile).parent)
+    if len(lines) == 4 and lines[:2] == ["#!/bin/sh -p", guard] and lines[2] == lock_guard:
+        return lines[3], guard, lock_guard
+    _require(len(lines) == 3 and lines[:2] == ["#!/bin/sh -p", guard], reason)
+    return lines[2], guard, None
+
+
 def _inherited_shell_body(raw, profile):
     """Retain the prepared safe environment; apply no second Seatbelt profile."""
-    lines = raw.decode("utf-8", errors="strict").splitlines()
     if Path(profile).suffix == ".bwrap":
-        guard = 'if [ "$#" -ne 2 ] || [ "$1" != "-c" ]; then exit 126; fi'
+        exec_line, guard, lock_guard = _split_prepared_shell(raw, profile, "prepared Linux shell shape changed")
         suffix = ' -c "$2" 3< ' + shlex.quote(str(profile))
         _require(
-            len(lines) == 3
-            and lines[:2] == ["#!/bin/sh -p", guard]
-            and lines[2].startswith("exec ")
-            and lines[2].endswith(suffix),
+            exec_line.startswith("exec ") and exec_line.endswith(suffix),
             "prepared Linux shell shape changed",
         )
-        argv = shlex.split(lines[2][5 : -len(suffix)])
+        argv = shlex.split(exec_line[5 : -len(suffix)])
         tree = Path(profile).parent / "scratch/verification"
         launcher = ["/usr/bin/env", "-i", "PATH=/usr/bin:/bin", *containment.copy_view.launcher(tree)]
         if argv[: len(launcher)] == launcher:
@@ -283,18 +290,14 @@ def _inherited_shell_body(raw, profile):
             and argv[index + 4 :] == ["--noprofile", "--norc"],
             "prepared Linux shell invocation changed",
         )
-        return (
-            "#!/bin/sh -p\n" + guard + "\nexec " + shlex.join(argv[:index] + argv[index + 3 :]) + ' -c "$2"\n'
-        ).encode()
-    guard = 'if [ "$#" -ne 2 ] || [ "$1" != "-c" ]; then exit 126; fi'
+        head = "#!/bin/sh -p\n" + guard + ("\n" + lock_guard if lock_guard is not None else "")
+        return (head + "\nexec " + shlex.join(argv[:index] + argv[index + 3 :]) + ' -c "$2"\n').encode()
+    exec_line, guard, lock_guard = _split_prepared_shell(raw, profile, "prepared shell shape changed")
     _require(
-        len(lines) == 3
-        and lines[:2] == ["#!/bin/sh -p", guard]
-        and lines[2].startswith("exec ")
-        and lines[2].endswith(' -c "$2"'),
+        exec_line.startswith("exec ") and exec_line.endswith(' -c "$2"'),
         "prepared shell shape changed",
     )
-    argv = shlex.split(lines[2][5 : -len(' -c "$2"')])
+    argv = shlex.split(exec_line[5 : -len(' -c "$2"')])
     _require(
         argv[:2] == ["/usr/bin/env", "-i"] and argv.count("/usr/bin/sandbox-exec") == 1,
         "prepared shell environment changed",
@@ -305,7 +308,8 @@ def _inherited_shell_body(raw, profile):
         and argv[index + 3 :] == ["/bin/bash", "--noprofile", "--norc"],
         "prepared shell invocation changed",
     )
-    return ("#!/bin/sh -p\n" + guard + "\nexec " + shlex.join(argv[:index] + argv[index + 3 :]) + ' -c "$2"\n').encode()
+    head = "#!/bin/sh -p\n" + guard + ("\n" + lock_guard if lock_guard is not None else "")
+    return (head + "\nexec " + shlex.join(argv[:index] + argv[index + 3 :]) + ' -c "$2"\n').encode()
 
 
 def _freeze_stage_files(target, environment, pins, *, journal, runtime_root=None):

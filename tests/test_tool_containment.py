@@ -3551,6 +3551,31 @@ class ReportCorrectionLockTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             containment.lock_for_report_correction(self.boundary, self.workspace)
 
+    def test_kilo_isolation_inherits_prepared_shells_with_the_lock_guard(self):
+        import autocode_kilo_isolation as isolation
+
+        lock_line = containment.report_lock_guard_line(self.control).encode()
+        self.assertIn(lock_line, Path(self.boundary["shell"]).read_bytes().splitlines())
+        sb_profile = self.control / "policy.sb"
+        sb_raw = (
+            '#!/bin/sh -p\nif [ "$#" -ne 2 ] || [ "$1" != "-c" ]; then exit 126; fi\n'
+            + lock_line.decode()
+            + f'\nexec /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/sandbox-exec -f {shlex.quote(str(sb_profile))} /bin/bash --noprofile --norc -c "$2"\n'
+        ).encode()
+        sb_inherited = isolation._inherited_shell_body(sb_raw, str(sb_profile))
+        self.assertIn(lock_line, sb_inherited.splitlines())
+        self.assertNotIn(b"sandbox-exec", sb_inherited)
+        bwrap_profile = self.control / "policy.bwrap"
+        bwrap_raw = (
+            '#!/bin/sh -p\nif [ "$#" -ne 2 ] || [ "$1" != "-c" ]; then exit 126; fi\n'
+            + lock_line.decode()
+            + "\nexec /usr/bin/env -i PATH=/usr/bin:/bin "
+            + f'{containment.BWRAP} --args 3 /bin/bash --noprofile --norc -c "$2" 3< {shlex.quote(str(bwrap_profile))}\n'
+        ).encode()
+        bwrap_inherited = isolation._inherited_shell_body(bwrap_raw, str(bwrap_profile))
+        self.assertIn(lock_line, bwrap_inherited.splitlines())
+        self.assertNotIn(containment.BWRAP.encode(), bwrap_inherited)
+
 
 if __name__ == "__main__":
     unittest.main()

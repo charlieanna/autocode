@@ -1265,10 +1265,7 @@ def prepare(
     # A same-session report correction resumes this launch's own conversation with this exact shell, so the
     # provider's cached prefix still matches. Once the runner creates the lock beside the shell (a path the
     # contained shell cannot write), every command is refused before the sandbox starts (lock_for_report_correction).
-    lock = shlex.quote(str(control / REPORT_LOCK_NAME))
-    script += (
-        f'if [ -e {lock} ] || [ -h {lock} ]; then printf "%s\\n" {shlex.quote(REPORT_LOCK_MESSAGE)} >&2; exit 126; fi\n'
-    )
+    script += report_lock_guard_line(control) + "\n"
     if not watched:
         script += "exec " + command + "\n"
     else:
@@ -2094,6 +2091,14 @@ def _stores_made_since(paths):
         f"{'was' if one else 'were'} made after this launch's boundary was prepared, so that boundary does "
         f"not deny reading {'it' if one else 'them'}. A plain --resume-paused prepares the boundary again "
         f"with {'it' if one else 'them'} denied"
+    )
+
+
+def report_lock_guard_line(control: Path) -> str:
+    """The single shell line checking for the runner-owned report-correction lock."""
+    lock = shlex.quote(str(control / REPORT_LOCK_NAME))
+    return (
+        f'if [ -e {lock} ] || [ -h {lock} ]; then printf "%s\\n" {shlex.quote(REPORT_LOCK_MESSAGE)} >&2; exit 126; fi'
     )
 
 
