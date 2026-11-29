@@ -348,8 +348,11 @@ class VerifyChangeCommandLineTests(StepCommandLine):
             ("TASK_COMPLETE", True, "review"), (reviewed["status"], reviewed["done"], reviewed["workflow"]), reviewed
         )
         self.assertEqual(before, {name: (self.workspace / name).read_bytes() for name in before})
-        # A review judges the folder with its uncommitted change, so it works there, not in a worktree of HEAD.
+        # A review judges the folder with its uncommitted change, so it works there, not in a worktree of HEAD,
+        # in the Review only mode, which writes nothing but its findings.
         self.assertEqual("folder", reviewed["worktree"]["kind"], reviewed["worktree"])
+        state = json.loads((Path(reviewed["run_dir"]) / "state.json").read_text())
+        self.assertTrue(state["settings"]["review_only"])
         findings = json.loads((self.workspace / "review/findings.json").read_text())
         self.assertEqual("request_changes", findings["verdict"])
         self.assertEqual({"F1", "F2"}, {row["id"] for row in findings["findings"] if row["severity"] == "blocking"})
@@ -390,10 +393,14 @@ class AgentStepTests(unittest.TestCase):
             mock.patch.object(agent_step.AgentStep, "_list", side_effect=self.listed),
         ):
             summary = self.step.start("Review the uncommitted change (git diff HEAD)", workflow="review")
-        # The default mode, in the folder: a review judges the folder's uncommitted change, not a worktree of HEAD.
+        # The Review only mode, which changes nothing but its findings, where a new chat works; the core keeps
+        # a Review only run in the folder, with the uncommitted change it reviews (autocode_build_worktree).
+        import autocode_run_modes as run_modes
+
+        review = next(row["start_args"] for row in run_modes.view()["modes"] if row["id"] == "review")
+        self.assertIn("--review-only", review)
         self.assertEqual(
-            ("--joint-planning", "--spec-first", "--in-place", "--workflow", "review"),
-            start.call_args.kwargs["start_options"],
+            (*review, "--build-in-worktree", "--workflow", "review"), start.call_args.kwargs["start_options"]
         )
         self.assertEqual("agent-step", start.call_args.kwargs["env"]["AUTOCODE_CALLER"])
         self.assertEqual(str(start.call_args.kwargs["run_dir"]), summary["run_dir"])
@@ -442,7 +449,7 @@ class AgentStepTests(unittest.TestCase):
         for mode in ("fast", "plan"):
             with self.subTest(mode=mode):
                 self.assertEqual((*modes[mode], "--build-in-worktree"), self.started_with(mode=mode))
-        self.assertEqual((*modes["review"], "--in-place"), self.started_with(mode="review"))
+        self.assertEqual((*modes["review"], "--build-in-worktree"), self.started_with(mode="review"))
         with mock.patch.object(agent_step.AgentStep, "_list", side_effect=self.listed):
             with self.assertRaisesRegex(agent_step.StepError, r"mode must be one of full \(Slow lane\), fast"):
                 self.step.start("Add a --json flag", mode="fastest")
@@ -464,7 +471,7 @@ class AgentStepTests(unittest.TestCase):
         with mock.patch.object(agent_step.AgentStep, "_list", spy):
             self.assertEqual(["--joint-planning", "--spec-first"], self.step._mode_args(None))
             self.assertEqual(["--build-in-worktree"], self.step._place_args())
-            self.assertEqual(["--in-place"], self.step._place_args("folder"))
+            self.assertIn("--review-only", self.step._mode_args(None, reviews=True))
         self.assertEqual(["modes", "list", "--json"], read[0])
         self.assertEqual(["worktrees", "list", "--workspace", str(self.workspace), "--json"], read[1])
 

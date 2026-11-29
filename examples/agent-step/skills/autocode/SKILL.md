@@ -48,8 +48,8 @@ The run starts in the person's default run mode (the Slow lane). Add `--mode ID`
 only when the person chose another: `fast` (Fast lane), `plan` (Plan only: it ends
 at the accepted plan) or `review` (Review only: it changes nothing). `autocode modes
 list` describes each. A run works in a worktree and branch of its own (`worktree`
-says where), so the person's folder is not changed; a review works in the folder,
-since it judges the folder's uncommitted changes and writes only its findings.
+says where), so the person's folder is not changed; a review (Review only) works in
+the folder, since it judges the folder's uncommitted changes and writes only its findings.
 
 If the start is refused, show the person the reason and suggest `autocode doctor`,
 which names the fix for each problem.

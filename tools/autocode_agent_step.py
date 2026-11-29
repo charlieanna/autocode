@@ -98,7 +98,7 @@ RESOLVER_TOKEN_VARIABLE = "AUTOCODE_RESOLVER_TOKEN"
 SHOWN = {"active": ("--active",), "needs": ("--needs",), "all": ()}
 # How long the read-only `autocode runs --all --json` may take before runs() gives up.
 RUNS_TIMEOUT_SECONDS = 60
-# The start flag of a review-only run mode (autocode_review_only.FLAG): such a run works in the folder.
+# The start flag of the Review only run mode (autocode_review_only.FLAG): the mode a review the agent asks for runs in.
 REVIEW_ONLY_FLAG = "--review-only"
 # How long each read-only list a new run starts from (`modes list`, `worktrees list`) may take.
 LIST_TIMEOUT_SECONDS = 60
@@ -152,11 +152,10 @@ class AgentStep:
         busy = background.working(self.workspace)
         if busy:  # TaskRun.start: one start per workspace at a time
             raise StepError(f"A run is still working in {self.workspace} ({busy[0]}); read its status, then start")
-        mode_args = self._mode_args(mode)
-        # A review judges the folder as it is, uncommitted changes included, and changes nothing there but its
-        # findings; a worktree starts from the committed HEAD, without the change it was asked to judge.
-        reviews = workflow == "review" or REVIEW_ONLY_FLAG in mode_args
-        start_args = [*mode_args, *self._place_args("folder" if reviews else None)]
+        # A review the agent asks for (its own change, judged) is the Review only mode, which changes nothing
+        # but its findings; the core keeps such a run in the folder, where an uncommitted change under review is.
+        mode_args = self._mode_args(mode, reviews=workflow == "review" and mode is None)
+        start_args = [*mode_args, *self._place_args()]
         run_dir = background.fresh_run_dir(self.workspace)
         self.run_dir = run_dir
         self._launch(run_dir, {"operation": "start", "brief": brief, "workflow": workflow, "start_args": start_args})
@@ -235,25 +234,32 @@ class AgentStep:
             raise StepError(f"{error}; a pause is offered only while the run works: read its status") from None
         return self._settled(run.run_dir, wait)
 
-    def _mode_args(self, mode: str | None) -> list[str]:
-        """The start flags of the run mode ``mode`` names, or of the core's default mode, unchanged."""
+    def _mode_args(self, mode: str | None, *, reviews: bool = False) -> list[str]:
+        """The start flags of the run mode ``mode`` names, or of the core's default mode, unchanged.
+
+        ``reviews`` takes the listed mode that reviews (its start flags hold ``REVIEW_ONLY_FLAG``) instead
+        of the default."""
         listed = self._list(["modes", "list", "--json"], "the run modes")
         rows = [row for row in listed.get("modes") or [] if isinstance(row, dict) and isinstance(row.get("id"), str)]
         chosen = mode if mode is not None else listed.get("default")
+        if reviews:
+            listed_review = [row for row in rows if REVIEW_ONLY_FLAG in (row.get("start_args") or [])]
+            chosen = listed_review[0]["id"] if listed_review else chosen
         row = next((row for row in rows if row["id"] == chosen), None)
         if row is None:
             ids = ", ".join(f"{row['id']} ({row.get('label') or row['id']})" for row in rows)
             raise StepError(f"mode must be one of {ids}, not {chosen!r}")
         return _flags(row.get("start_args"), f"run mode {chosen}")
 
-    def _place_args(self, place_id: str | None = None) -> list[str]:
-        """The start flags of where a new chat in the workspace works: ``worktrees list``'s place ``place_id``.
+    def _place_args(self) -> list[str]:
+        """The start flags of where a new chat in the workspace works: ``worktrees list``'s default place.
 
-        The default place in a Git checkout is a new worktree and branch of the run's own, so the run never
-        edits the person's folder or another run's files; the core decides the place, as for every client.
+        In a Git checkout it is a new worktree and branch of the run's own, so the run never edits the
+        person's folder or another run's files; the core decides the place, as for every client, and keeps
+        a Review only run in the folder it reviews (autocode_build_worktree.request).
         """
         listed = self._list(["worktrees", "list", "--workspace", str(self.workspace), "--json"], "where a run works")
-        wanted = place_id or listed.get("default")
+        wanted = listed.get("default")
         places = [row for row in listed.get("places") or [] if isinstance(row, dict)]
         place = next((row for row in places if row.get("id") == wanted), None)
         if place is None:

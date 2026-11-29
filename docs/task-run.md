@@ -3668,6 +3668,11 @@ takes it. Completion is refused while the turn has changed a file outside `revie
 chat's result is the verdict, the counts and each blocking finding by file and line. The flag needs
 joint planning, cannot be combined with another `--workflow`, `--plan-only` or `--skip-to-build`, and
 is chosen when the run starts; a saved run keeps its choice, so acting on the findings is a new chat.
+A review-only run started with `--build-in-worktree` (a new chat's default place) works in the folder
+it was started in instead of moving to a worktree, since a worktree starts from the committed HEAD,
+without the uncommitted change it is often asked to review, and the run writes nothing there but its
+findings; with `--worktree-branch NAME` it reviews that branch in its worktree. The status view's
+`worktree` says where it works.
 
 ### Automatic routes for new runs
 

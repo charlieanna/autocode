@@ -13,6 +13,7 @@ import autocode_review_only as review_only
 import autocode_run_modes as run_modes
 import autocode_taskrun as taskrun
 import autocode_util as util
+import autocode_worktree_choice as worktree_choice
 from autocode_stray_writes import StrayWrites
 
 from scenarios.harness import catalog
@@ -172,11 +173,18 @@ class ReviewRun(unittest.TestCase):
         names = [name for name in files.split("\0") if name and not name.startswith(".autocode/")]
         return {name: (self.workspace / name).read_bytes() for name in names}
 
-    def approved(self):
-        """Start the review, confirm what Requirements understood, approve the plan; the run's next stop."""
+    def approved(self, *, place=()):
+        """Start the review, confirm what Requirements understood, approve the plan; the run's next stop.
+
+        ``place`` is a listed place's start_args, as a new chat passes them after the mode's."""
         mode = next(mode for mode in run_modes.view()["modes"] if mode["id"] == "review")
         run = taskrun.TaskRun.start(
-            self.workspace, BRIEF, options=(*self.flags, *mode["start_args"]), env=self.env, timeout=300
+            self.workspace,
+            BRIEF,
+            options=(*self.flags, *mode["start_args"]),
+            start_options=tuple(place),
+            env=self.env,
+            timeout=300,
         )
         view = run.advance_until_input()
         if view["needs"]["kind"] == "answer":
@@ -204,6 +212,24 @@ class ReviewModeCliTests(ReviewRun):
             self.assertIn("REVIEW ONLY RUN", prompts[0].read_text(), f"{slug} reads the Review only rule")
         shown = [row["text"] for row in done["chat"]["messages"] if row.get("role") == "assistant"]
         self.assertIn("request changes. 2 blocking", shown[-1])
+
+
+class ReviewModeInANewChatsPlaceCliTests(ReviewRun):
+    def test_a_review_started_where_a_new_chat_works_reviews_the_uncommitted_change_in_the_folder(self):
+        # Seen 2026-11-29: a new chat's default place is a new worktree and branch, which starts from the
+        # committed HEAD; the Review only run moved there after Requirements, without the change under review.
+        places = worktree_choice.options(self.workspace)
+        place = next(row for row in places["places"] if row["id"] == places["default"])
+        self.assertIn("--build-in-worktree", place["start_args"])
+        before = self.tracked()
+        run, done = self.approved(place=place["start_args"])
+        self.assertEqual("TASK_COMPLETE", done["status"], done.get("stop_reason"))
+        self.assertEqual(("folder", str(self.workspace)), (done["worktree"]["kind"], done["workspace"]))
+        self.assertEqual([], list((self.workspace / ".autocode").glob("worktrees/*")), "no worktree was made")
+        self.assertEqual(before, {name: self.tracked()[name] for name in before}, "no project file changed")
+        self.assertEqual({review_only.REPORT}, set(self.tracked()) - set(before))
+        state = json.loads((run.run_dir / "state.json").read_text())
+        self.assertEqual("request_changes", state["review_only"]["findings"]["verdict"])
 
 
 class ReviewModeStrayWriteCliTests(ReviewRun):

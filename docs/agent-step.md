@@ -62,9 +62,9 @@ MCP `mode`, an id from `autocode modes list`: `full`, the Slow lane and the defa
 place a new chat in the folder works (`autocode worktrees list`): in a Git checkout,
 a worktree and branch of its own. So a run in the default mode first confirms what
 Requirements understood, and its change is on its own branch, never in your folder.
-A review (`--workflow review` or the `review` mode) works in the folder itself: it
-judges the folder as it is, uncommitted changes included, and writes only its
-findings.
+A review (`--workflow review` or the `review` mode) runs in the Review only mode and
+works in the folder itself (the core keeps a Review only run there): it judges the
+folder as it is, uncommitted changes included, and writes only its findings.
 
 A refused call changes nothing. Engine, model and budget flags are set when a run
 starts (the skill's `start -- FLAGS`, the MCP server's own command line); later
@@ -215,4 +215,6 @@ names the change and what it should do, then read the evidence:
 A review run takes the same path as every task (#3010): Requirements, the Planner and
 the Plan Reviewer plan what the review delivers, the person approves that plan, and the
 Builder, Tester and Completion Reviewer deliver and check it
-([the flow](workflow.md#the-flow)). `--workflow review` labels the run and its report.
+([the flow](workflow.md#the-flow)). `--workflow review` labels the run and its report, and,
+unless the person chose another `--mode`, starts it in the Review only mode, which writes
+nothing but `review/findings.json` and works in the folder, where the change is.
