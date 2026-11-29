@@ -927,18 +927,52 @@ def apply(
         changed_code_gap = bool(
             ((request.get("failure_evidence") or {}).get("diagnosis") or {}).get("changed_code_evidence")
         )
-        effective_class = (
+        runner_failure = _runner_observed(request.get("failure_evidence"))
+        diagnosed_class = (
             ("operational" if value["cause"] == "environment" else "execution")
             if value["failure_class"] == "unknown"
             and value["recommendation"] == "retry"
             and value["cause"] != "needs_user"
-            and _runner_observed(request.get("failure_evidence"))
+            and runner_failure
             else value["failure_class"]
         )
-        entry.update(outcome="classified", failure_class=effective_class, failure_id=value["failure_id"])
+        effective_class = (
+            "execution"
+            if runner_failure and value["recommendation"] == "retry" and diagnosed_class == "operational"
+            else diagnosed_class
+        )
+        entry.update(outcome="classified", failure_class=diagnosed_class, failure_id=value["failure_id"])
         proof = _proof_review(request)
-        if effective_class == "unknown" and proof:
-            # No cause named for a failing proof: the review it stood in for runs, as it did before.
+        if (
+            proof
+            and value["recommendation"] == "pause"
+            and (diagnosed_class == "operational" or value["cause"] == "environment")
+            and proof.get("verdict") == "UNVERIFIED"
+            and not proof.get("failures")
+        ):
+            # Both the proof runner (UNVERIFIED, no test failures) and the Investigator agree the proof
+            # environment prevents verification and no Builder edit can change it: end cleanly with recorded
+            # evidence rather than pausing to ask a person about AutoCode's proof machinery.
+            entry.update(outcome="ended", proof_finding=proof.get("finding_id"))
+            stop.end(
+                state,
+                f"The regression proof could not verify this change because of the test environment: {value['diagnosis']}",
+                {
+                    "pause_status": "PAUSED_BUILDER_OPERATIONAL",
+                    "cause": "proof_environment",
+                    "failure_id": value["failure_id"],
+                    "regression_proof": copy.deepcopy(proof),
+                    "diagnosis": value["diagnosis"],
+                    "evidence_refs": list(value["evidence_refs"]),
+                },
+                at=entry["finished_at"],
+            )
+            return None
+        if proof and (
+            effective_class == "unknown" or value["recommendation"] == "pause" or effective_class == "operational"
+        ):
+            # No actionable Builder/plan retry for a failing proof: the review it stood in for runs,
+            # never a pause asking a person about AutoCode's proof machinery.
             entry["outcome"] = "reviewed"
             _back_to_review(state, request, entry, proof)
             return None
