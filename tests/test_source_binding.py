@@ -275,6 +275,56 @@ class SourceBindingTests(unittest.TestCase):
             {row["kind"] for row in clean["observations"]},
         )
 
+    def test_python_package_is_imported_once_for_all_its_named_submodules(self):
+        # find_spec("pkg.a") imports pkg to read its __path__. The probe resolved every name from its
+        # own modules, so pkg ran again for each submodule a test named: a FastAPI project's probe spent
+        # over a second re-importing fastapi after every proof and mutant run. The answers stay the same.
+        count = self.base / "imports.txt"
+        self.write(
+            self.tree,
+            {
+                "pkg/__init__.py": f"with open({str(count)!r}, 'a') as handle:\n    handle.write('x')\n",
+                **{f"pkg/{name}.py": f"NAME = {name!r}\n" for name in ("a", "b", "c", "d")},
+                "tests/test_app.py": "import pkg.a\nimport pkg.b\nimport pkg.c\nimport pkg.d\n",
+            },
+        )
+        result = self.probe("pytest", f"{sys.executable} -m pytest -q tests/test_app.py")
+        self.assertEqual("established", result["status"], result)
+        for name in ("a", "b", "c", "d"):
+            self.assertIn(
+                {
+                    "kind": "python_module",
+                    "name": f"pkg.{name}",
+                    "path": str(self.tree / f"pkg/{name}.py"),
+                    "role": "source",
+                },
+                result["observations"],
+            )
+        # Once for each import path the probe resolves under (the test's own directory first, and not),
+        # never once for each submodule.
+        self.assertEqual(2, len(count.read_text()))
+
+    def test_an_import_that_moves_the_python_path_leaves_later_resolutions_alone(self):
+        # Reusing earlier imports must not carry a module a dependency imported from a path it inserted
+        # itself into a later resolution: the probe restores the path, so "other" is the tree's own.
+        shadow, dependencies = self.base / "shadow", self.base / "deps"
+        self.write(shadow, {"other.py": "VALUE = 'shadow'\n"})
+        self.write(
+            dependencies,
+            {
+                "shifty/__init__.py": f"import sys\nsys.path.insert(0, {str(shadow)!r})\nimport other\n",
+                "shifty/sub.py": "VALUE = 1\n",
+            },
+        )
+        self.write(
+            self.tree, {"other.py": "VALUE = 'tree'\n", "tests/test_app.py": "import shifty.sub\nimport other\n"}
+        )
+        result = self.probe(
+            "pytest", f"{sys.executable} -m pytest -q tests/test_app.py", env={"PYTHONPATH": str(dependencies)}
+        )
+        others = {row["path"] for row in result["observations"] if row.get("name") == "other"}
+        self.assertEqual({str(self.tree / "other.py")}, others, result)
+
     def test_file_relative_python_bootstrap_is_observed(self):
         self.write(
             self.tree,

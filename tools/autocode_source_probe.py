@@ -1272,6 +1272,14 @@ def _python(request):
     context_targets = {}
     context_mutations = {}
     target_paths = set()
+    # The modules earlier resolutions imported, kept per exact import path. find_spec("a.b") imports
+    # package "a" to read its __path__, so starting every resolution from the probe's own modules
+    # imported a dependency again for each of its submodules a test names: 20 resolutions of a FastAPI
+    # project spent over a second re-importing fastapi, after every proof and mutant run. A resolution
+    # under the same path now starts from the modules the earlier ones left, as the test run itself
+    # does; one under another path never sees them, and an import that failed or changed the path
+    # leaves nothing behind, so each answer is the one a fresh import under that path gives.
+    imported_by_path: dict[tuple[str, ...], dict] = {}
     if kind == "pytest":
         if environment.get("PYTEST_ADDOPTS") or environment.get("PYTEST_PLUGINS"):
             errors.append("pytest environment options are not observed")
@@ -1415,6 +1423,10 @@ def _python(request):
                     sys.path.insert(index, str(directory))
                 else:
                     sys.path.append(str(directory))
+            import_path = tuple(sys.path)
+            if (earlier := imported_by_path.get(import_path)) is not None:
+                sys.modules.clear()
+                sys.modules.update(earlier)
             try:
                 spec = importlib.util.find_spec(name)
             except ModuleNotFoundError:
@@ -1427,6 +1439,8 @@ def _python(request):
                         return
                 else:
                     raise
+            if tuple(sys.path) == import_path:
+                imported_by_path[import_path] = sys.modules.copy()
         except (Exception, SystemExit) as error:
             errors.append(f"Python module resolution failed for {name}: {error}")
             return
