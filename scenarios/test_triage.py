@@ -53,6 +53,30 @@ class RuleTests(unittest.TestCase):
         )
 
 
+class FloorTests(unittest.TestCase):
+    def test_raise_only_refuses_a_weaker_model_or_a_lower_level_and_keeps_a_raise(self):
+        stages = triage.STAGES["requirements"]
+        lower = picks(planner=("haiku", "medium"), plan_reviewer=("opus", "low"))
+        self.assertEqual([], triage.problems(lower, stages, ROUTES), "a free triage may lower a route")
+        self.assertEqual(
+            [
+                "planner: haiku/medium is below its route sonnet/medium",
+                "plan_reviewer: opus/low is below its route opus/medium",
+            ],
+            triage.problems(lower, stages, ROUTES, floor=True),
+        )
+        raised = picks(builder=("sonnet", "high"), tester=("opus", "medium"), investigator=("opus", "high"))
+        self.assertEqual([], triage.problems(raised, stages, ROUTES, floor=True))
+
+    def test_the_raise_only_question_names_each_stage_s_present_route(self):
+        stages = triage.STAGES["requirements"]
+        self.assertNotIn("No stage may run a weaker model", triage.question("requirements", stages, "task"))
+        asked = triage.question("requirements", stages, "task", floor=ROUTES)
+        self.assertIn("No stage may run a weaker model", asked)
+        self.assertIn("  - planner: sonnet at medium", asked)
+        self.assertTrue(triage.configured(driver.live_setup("claude-tiers-triage-raise")[1])["floor"])
+
+
 class MomentTests(unittest.TestCase):
     def test_triage_after_requirements_waits_for_an_open_question(self):
         at = triage.Triage({"at": "requirements"}, Path("."))

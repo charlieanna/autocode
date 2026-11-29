@@ -124,9 +124,20 @@ def _value(flags: list[str], name: str) -> str | None:
     return None
 
 
-def problems(picks: dict, stages: tuple[str, ...], routes: dict) -> list[str]:
+def lowered(pick: dict, route: dict) -> bool:
+    """Whether ``pick`` runs a weaker model than ``route``, or the same model at a lower level."""
+    if route.get("model") not in STRENGTH:
+        return False
+    have, want = STRENGTH.index(route["model"]), STRENGTH.index(pick["model"])
+    if want != have:
+        return want < have
+    return route.get("level") in LEVELS and LEVELS.index(pick["level"]) < LEVELS.index(route["level"])
+
+
+def problems(picks: dict, stages: tuple[str, ...], routes: dict, *, floor: bool = False) -> list[str]:
     """Why ``picks`` cannot run; empty when every stage has an allowed model and level and every checker is
-    another, no weaker model than what it checks (a stage not picked keeps its route)."""
+    another, no weaker model than what it checks (a stage not picked keeps its route). With ``floor`` (raise-only
+    triage) no stage may run below the route it has."""
     found = []
     for stage in stages:
         pick = picks.get(stage)
@@ -139,6 +150,13 @@ def problems(picks: dict, stages: tuple[str, ...], routes: dict) -> list[str]:
             found.append(f"{stage}: level {pick.get('level')!r} is not one of {', '.join(LEVELS)}")
     if found:
         return found
+    if floor:
+        found += [
+            f"{stage}: {picks[stage]['model']}/{picks[stage]['level']} is below its route "
+            f"{routes[stage]['model']}/{routes[stage]['level']}"
+            for stage in stages
+            if stage in routes and lowered(picks[stage], routes[stage])
+        ]
     final = {**routes, **{stage: picks[stage] for stage in stages}}
     for producer, checkers in CHECKS.items():
         made = final.get(producer, {}).get("model")
@@ -149,7 +167,7 @@ def problems(picks: dict, stages: tuple[str, ...], routes: dict) -> list[str]:
     return found
 
 
-def question(at: str, stages: tuple[str, ...], context: str) -> str:
+def question(at: str, stages: tuple[str, ...], context: str, *, floor: dict | None = None) -> str:
     rows = "\n".join(f"- {stage}: {JOBS[stage]}" for stage in stages)
     models = "\n".join(f"- {name} ({MODELS[name]}): {PRICES[name]}" for name in MODELS)
     moment = (
@@ -174,7 +192,7 @@ Levels: {", ".join(LEVELS)}.
 Rules (an answer that breaks one is discarded):
 - The Plan Reviewer must run a stronger model than the Planner.
 - The Tester and the Completion Reviewer must each run a stronger model than the Builder.
-
+{_floor(floor, stages)}
 Answer with one JSON object and nothing else:
 {{{shape}, "reason": "one or two sentences"}}
 
@@ -182,6 +200,17 @@ The task:
 
 {context}
 """
+
+
+def _floor(routes: dict | None, stages: tuple[str, ...]) -> str:
+    """The raise-only rule and each stage's present route, or nothing for an unrestricted triage."""
+    if not routes:
+        return ""
+    now = "\n".join(f"  - {stage}: {routes[stage]['model']} at {routes[stage]['level']}" for stage in stages)
+    return (
+        "- No stage may run a weaker model, or the same model at a lower level, than it runs now. Keep a stage as\n"
+        "  it is, or raise it where a stronger model or level is likely to save a rework round. Now:\n" + now + "\n"
+    )
 
 
 def ask(model: str, prompt: str, *, timeout: int = 300) -> dict:
@@ -221,7 +250,10 @@ class Triage:
         self.paused = False  # a launch passed --pause-after-stage, so a requested pause is the harness's own
         # A scripted answer in place of the model call, for the harness's own tests (no model is asked).
         self.scripted = settings.get("answer")
-        self.record: dict = {"at": self.at, "model": self.model}
+        # Raise-only triage: no stage below the route it runs now (owner choice 2026-11-29, after a free triage
+        # moved most Planners to Haiku and lost: docs/bugs/triage-model-paired-runs.md).
+        self.floor = bool(settings.get("floor"))
+        self.record: dict = {"at": self.at, "model": self.model, "floor": self.floor}
 
     def launch_flags(self, flags: list[str]) -> list[str]:
         """The flags the driver's next launch takes: a pause after the stage until triage after Requirements."""
@@ -250,11 +282,11 @@ class Triage:
         self.done = True
         stages = STAGES[self.at]
         routes = current(driver.flags)
-        prompt = question(self.at, stages, context)
+        prompt = question(self.at, stages, context, floor=routes if self.floor else None)
         reply = {"answer": self.scripted, "scripted": True} if self.scripted is not None else ask(self.model, prompt)
         answer = reply.get("answer")
         picks: dict = answer if isinstance(answer, dict) else {}
-        refused = problems(picks, stages, routes)
+        refused = problems(picks, stages, routes, floor=self.floor)
         self.record.update(
             {
                 "next_stage": view.get("next_stage"),

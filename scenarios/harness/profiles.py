@@ -359,6 +359,11 @@ PROFILES = {
 # triage model beats fixed routes before AutoCode chooses models that way (owner request 2026-11-29).
 for _name, _at in (("claude-tiers-triage-requirements", "requirements"), ("claude-tiers-triage-plan", "plan")):
     PROFILES[_name] = {**PROFILES["claude-tiers"], "triage": {"at": _at, "model": "claude-sonnet-5-5"}}
+# The same triage after Requirements, raise-only: no stage below its claude-tiers route.
+PROFILES["claude-tiers-triage-raise"] = {
+    **PROFILES["claude-tiers"],
+    "triage": {"at": "requirements", "model": "claude-sonnet-5-5", "floor": True},
+}
 
 # AutoCode's CLI still names these flags after the internal stage names (see docs/models.md).
 MODEL_FLAGS = {
