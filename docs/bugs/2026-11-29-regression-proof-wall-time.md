@@ -30,9 +30,23 @@ probe's own modules, so `fastapi` was imported again for `fastapi.testclient`, `
 
 A resolution under an import path an earlier one used starts from the modules the earlier one left
 (`imported_by_path`). A different path never sees them, and an import that failed or moved `sys.path` leaves
-nothing behind, so every answer is the one a fresh import under that path gives. On the run's own request the
-capture is byte-identical: 1.34 s to 0.62 s a probe, 2.32 s to 1.43 s for one mutant's test run and probe on
-the same host. The same probe follows every Python proof, guard and stability run, not only mutants.
+nothing behind, so every answer is the one a fresh import under that path gives. The same probe follows every
+Python proof, guard and stability run, not only mutants.
+
+## Measured
+
+The run's delivered code, with the production mutation check (`collect_selected_tests` over `verify.run_suite`,
+so each command is supervised and probed as in a proof), the run's own proof command and selected tests, on one
+host, two rounds each, alternating:
+
+| | master `b966ef2` | with the fix |
+| --- | --- | --- |
+| mutation check wall, 61 mutants | 134.3 s, 132.3 s | 84.7 s, 83.4 s |
+| outcomes | 55 killed, 6 survived | 55 killed, 6 survived |
+
+Each of the 61 sites has the same outcome in all four rounds and in the live run's own record, and the 62
+probe captures are byte-identical before and after. One probe on the run's own request: 1.34 s to 0.62 s.
+This measures the mutation check alone, not a whole live run; the live host was slower (190 s).
 
 ## Left open
 
