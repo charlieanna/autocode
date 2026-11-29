@@ -77,6 +77,76 @@ class FloorTests(unittest.TestCase):
         self.assertTrue(triage.configured(driver.live_setup("claude-tiers-triage-raise")[1])["floor"])
 
 
+class KiloFamilyTests(unittest.TestCase):
+    def setUp(self):
+        self.family = triage.KILO
+        flags, env = driver.live_setup("kilo-tiers-triage-raise")
+        self.assertEqual(self.family, triage.family_of(triage.configured(env)))
+        self.routes = triage.current(flags, self.family)
+
+    def picks(self, **changed):
+        every = {stage: dict(self.routes[stage]) for stage in triage.STAGES["requirements"]}
+        for stage, (model, level) in changed.items():
+            every[stage] = {"model": model, "level": level}
+        return every
+
+    def check(self, floor=False, **changed):
+        stages = triage.STAGES["requirements"]
+        return triage.problems(self.picks(**changed), stages, self.routes, floor=floor, family=self.family)
+
+    def test_the_kilo_routes_keep_every_rule(self):
+        self.assertEqual(("glm", "high"), (self.routes["planner"]["model"], self.routes["planner"]["level"]))
+        self.assertEqual([], self.check(floor=True))
+
+    def test_a_checker_runs_another_family_at_no_weaker_tier(self):
+        self.assertEqual(
+            ["plan_reviewer on glm checks planner on glm: a checker must be another model family, no weaker"],
+            self.check(plan_reviewer=("glm", "high")),
+        )
+        # GPT-5.6 Terra and GLM-5.3 are both cheap workers, and different families: allowed.
+        self.assertEqual([], self.check(plan_reviewer=("terra", "high")))
+        self.assertEqual(
+            [
+                "tester on sol checks builder on astra: a checker must be another model family, no weaker",
+                "completion on sol checks builder on astra: a checker must be another model family, no weaker",
+            ],
+            self.check(builder=("astra", "medium")),
+        )
+
+    def test_glm_takes_only_its_own_levels_and_raise_only_keeps_the_floor(self):
+        self.assertEqual(["planner: level 'medium' is not one of low, high"], self.check(planner=("glm", "medium")))
+        self.assertEqual(
+            [],
+            self.check(floor=True, builder=("glm", "high"), tester=("sol", "high")),
+            "a cheap worker of the same tier is no lower",
+        )
+        self.assertEqual(
+            ["completion: sol/low is below its route sol/medium"], self.check(floor=True, completion=("sol", "low"))
+        )
+        self.assertEqual(
+            [],
+            self.check(floor=True, builder=("sol", "high"), tester=("astra", "high"), completion=("astra", "medium")),
+        )
+
+    def test_the_question_names_the_kilo_models_and_rule(self):
+        asked = triage.question("requirements", triage.STAGES["requirements"], "task", family=self.family)
+        self.assertIn("zai-coding-plan/glm-5.3", asked)
+        self.assertIn("another family", asked)
+        self.assertNotIn("claude", asked)
+
+    def test_kilo_text_reads_the_assistant_text_from_kilo_events(self):
+        events = "\n".join(
+            json.dumps(event)
+            for event in (
+                {"type": "step_start", "part": {"type": "step-start"}},
+                {"type": "text", "part": {"type": "text", "text": '{"planner": '}},
+                "not json",
+                {"type": "text", "part": {"type": "text", "text": '{"model": "glm"}}'}},
+            )
+        )
+        self.assertEqual('{"planner": {"model": "glm"}}', triage.kilo_text(events + "\nnot json"))
+
+
 class MomentTests(unittest.TestCase):
     def test_triage_after_requirements_waits_for_an_open_question(self):
         at = triage.Triage({"at": "requirements"}, Path("."))

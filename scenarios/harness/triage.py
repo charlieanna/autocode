@@ -6,7 +6,7 @@ anything of the kind. This is the measuring half only, in the harness: a profile
 (``scenarios/harness/profiles.py``) runs the same catalog task with the triage model's picks in place of the
 profile's routes, and the run's oracle scores it like any other.
 
-At the chosen moment the driver asks the triage model once, through the Claude Code CLI with no tools, which of
+At the chosen moment the driver asks the triage model once (Claude Code with no tools, or Kilo), which of
 the allowed models and levels each remaining stage should run. Its answer is checked against the same rules the
 fixed routes keep, so the experiment never measures a route AutoCode would refuse or the owner ruled out:
 
@@ -39,6 +39,7 @@ import re
 import subprocess
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 ENV = "SCENARIO_TRIAGE"  # the profile's triage entry as JSON, set by driver.live_setup
@@ -47,17 +48,67 @@ PAUSE = "--pause-after-stage"
 FIRST_DRAFTS = ("planner_draft", "draft_plan")
 REQUIREMENTS_REVIEW = "requirements-review-"  # Requirements' own confirmation, as driver.REQUIREMENTS_REVIEW
 
-# Claude Code models, weakest first; a checker's model must come later in this list than its producer's.
-MODELS = {
-    "haiku": "claude-haiku-4-5-20251001",
-    "sonnet": "claude-sonnet-5-5",
-    "opus": "claude-opus-5-5",
-}
+
+# The models a triage may pick from, per tool. A checker never runs its producer's model or family, and never a
+# weaker tier (the owner's rule: no weaker model checks stronger work).
+@dataclass(frozen=True)
+class Family:
+    name: str
+    models: dict  # short name -> model id, weakest first
+    tiers: dict  # short name -> strength; equal numbers are equal strength
+    levels: dict  # short name -> the levels that model takes
+    notes: dict  # short name -> what the triage model is told about it
+    lineage: dict  # short name -> the family AutoCode compares for a checker (the model itself by default)
+    strict: bool  # a checker must run a stronger tier (True) or only another lineage at no weaker tier
+    ask_model: str  # the model that asks the triage question
+
+
+# Claude Code models, each stronger than the one before; a checker must run a stronger one.
+CLAUDE = Family(
+    name="claude",
+    models={"haiku": "claude-haiku-4-5-20251001", "sonnet": "claude-sonnet-5-5", "opus": "claude-opus-5-5"},
+    tiers={"haiku": 0, "sonnet": 1, "opus": 2},
+    levels={name: ("low", "medium", "high") for name in ("haiku", "sonnet", "opus")},
+    notes={"haiku": "$1 in / $5 out per million tokens", "sonnet": "$3 / $15", "opus": "$5 / $25"},
+    lineage={},
+    strict=True,
+    ask_model="claude-sonnet-5-5",
+)
+# Kilo on a ChatGPT login and the Z.AI Coding Plan, both subscriptions. The tiers are AutoCode's own
+# (model_catalogue.TIERS: GLM-5.3 and GPT-5.6 Terra cheap workers, GPT-5.6 Sol a strong judge, GPT-6 Astra the
+# Resolver tier); a checker runs another lineage (GLM against GPT, each GPT model its own, as
+# autocode_verifier_independence checks) at no weaker tier. GLM-5.3 on Kilo has no medium level.
+KILO = Family(
+    name="kilo",
+    models={
+        "glm": "zai-coding-plan/glm-5.3",
+        "terra": "openai/gpt-5.6-terra",
+        "sol": "openai/gpt-5.6-sol",
+        "astra": "openai/gpt-6-astra",
+    },
+    tiers={"glm": 0, "terra": 0, "sol": 1, "astra": 2},
+    levels={
+        "glm": ("low", "high"),
+        "terra": ("low", "medium", "high"),
+        "sol": ("low", "medium", "high"),
+        "astra": ("low", "medium", "high"),
+    },
+    notes={
+        "glm": "GLM-5.3, a cheap worker (Z.AI Coding Plan subscription); levels low or high only",
+        "terra": "GPT-5.6 Terra, a cheap worker (ChatGPT subscription)",
+        "sol": "GPT-5.6 Sol, a strong judge (ChatGPT subscription)",
+        "astra": "GPT-6 Astra, the strongest and slowest (ChatGPT subscription)",
+    },
+    lineage={"glm": "glm"},
+    strict=False,
+    ask_model="openai/gpt-5.6-sol",
+)
+FAMILIES = {family.name: family for family in (CLAUDE, KILO)}
+MODELS = CLAUDE.models  # the Claude family, as the harness's first triage profiles use it
 STRENGTH = list(MODELS)
 LEVELS = ("low", "medium", "high")
-PRICES = {"haiku": "$1 in / $5 out per million tokens", "sonnet": "$3 / $15", "opus": "$5 / $25"}
+PRICES = CLAUDE.notes
 
-# The stages each moment picks, as AutoCode's --stage-model route names (the Investigator is a run flag).
 STAGES = {
     "requirements": (
         "planner",
@@ -104,9 +155,17 @@ def configured(env: dict) -> dict | None:
     return value
 
 
-def current(flags: list[str]) -> dict:
+def family_of(settings: dict) -> Family:
+    """The model family a triage entry names (``family``), Claude Code unless it says otherwise."""
+    name = settings.get("family", "claude")
+    if name not in FAMILIES:
+        raise ValueError(f"{ENV}: 'family' must be one of {', '.join(FAMILIES)}")
+    return FAMILIES[name]
+
+
+def current(flags: list[str], family: Family = CLAUDE) -> dict:
     """Each stage's model and level as the driver's flags name them (the profile's routes)."""
-    by_id = {model: name for name, model in MODELS.items()}
+    by_id = {model: name for name, model in family.models.items()}
     found = {}
     for stage, (model_flag, level_flag) in FLAGS.items():
         model = _value(flags, model_flag)
@@ -124,30 +183,34 @@ def _value(flags: list[str], name: str) -> str | None:
     return None
 
 
-def lowered(pick: dict, route: dict) -> bool:
-    """Whether ``pick`` runs a weaker model than ``route``, or the same model at a lower level."""
-    if route.get("model") not in STRENGTH:
+def lowered(pick: dict, route: dict, family: Family = CLAUDE) -> bool:
+    """Whether ``pick`` runs a weaker tier than ``route``, or the same model at a lower level."""
+    if route.get("model") not in family.tiers:
         return False
-    have, want = STRENGTH.index(route["model"]), STRENGTH.index(pick["model"])
-    if want != have:
+    have, want = family.tiers[route["model"]], family.tiers[pick["model"]]
+    if pick["model"] != route["model"]:
         return want < have
     return route.get("level") in LEVELS and LEVELS.index(pick["level"]) < LEVELS.index(route["level"])
 
 
-def problems(picks: dict, stages: tuple[str, ...], routes: dict, *, floor: bool = False) -> list[str]:
-    """Why ``picks`` cannot run; empty when every stage has an allowed model and level and every checker is
-    another, no weaker model than what it checks (a stage not picked keeps its route). With ``floor`` (raise-only
-    triage) no stage may run below the route it has."""
+def problems(
+    picks: dict, stages: tuple[str, ...], routes: dict, *, floor: bool = False, family: Family = CLAUDE
+) -> list[str]:
+    """Why ``picks`` cannot run; empty when every stage has an allowed model and level and every checker keeps the
+    family's rule against what it checks (a stage not picked keeps its route). With ``floor`` (raise-only triage)
+    no stage may run below the route it has."""
     found = []
     for stage in stages:
         pick = picks.get(stage)
         if not isinstance(pick, dict):
             found.append(f"{stage}: no pick")
             continue
-        if pick.get("model") not in MODELS:
-            found.append(f"{stage}: model {pick.get('model')!r} is not one of {', '.join(MODELS)}")
-        if pick.get("level") not in LEVELS:
-            found.append(f"{stage}: level {pick.get('level')!r} is not one of {', '.join(LEVELS)}")
+        model = pick.get("model")
+        if model not in family.models:
+            found.append(f"{stage}: model {model!r} is not one of {', '.join(family.models)}")
+            continue
+        if pick.get("level") not in family.levels[model]:
+            found.append(f"{stage}: level {pick.get('level')!r} is not one of {', '.join(family.levels[model])}")
     if found:
         return found
     if floor:
@@ -155,25 +218,42 @@ def problems(picks: dict, stages: tuple[str, ...], routes: dict, *, floor: bool 
             f"{stage}: {picks[stage]['model']}/{picks[stage]['level']} is below its route "
             f"{routes[stage]['model']}/{routes[stage]['level']}"
             for stage in stages
-            if stage in routes and lowered(picks[stage], routes[stage])
+            if stage in routes and lowered(picks[stage], routes[stage], family)
         ]
     final = {**routes, **{stage: picks[stage] for stage in stages}}
     for producer, checkers in CHECKS.items():
         made = final.get(producer, {}).get("model")
         for checker in checkers:
             checked = final.get(checker, {}).get("model")
-            if made in STRENGTH and checked in STRENGTH and STRENGTH.index(checked) <= STRENGTH.index(made):
+            if made not in family.tiers or checked not in family.tiers:
+                continue
+            if family.strict and family.tiers[checked] <= family.tiers[made]:
                 found.append(f"{checker} on {checked} checks {producer} on {made}: a checker must be stronger")
+            elif not family.strict and (
+                family.lineage.get(checked, checked) == family.lineage.get(made, made)
+                or family.tiers[checked] < family.tiers[made]
+            ):
+                found.append(
+                    f"{checker} on {checked} checks {producer} on {made}: a checker must be another model family, "
+                    "no weaker"
+                )
     return found
 
 
-def question(at: str, stages: tuple[str, ...], context: str, *, floor: dict | None = None) -> str:
+def question(
+    at: str, stages: tuple[str, ...], context: str, *, floor: dict | None = None, family: Family = CLAUDE
+) -> str:
     rows = "\n".join(f"- {stage}: {JOBS[stage]}" for stage in stages)
-    models = "\n".join(f"- {name} ({MODELS[name]}): {PRICES[name]}" for name in MODELS)
+    models = "\n".join(f"- {name} ({family.models[name]}): {family.notes[name]}" for name in family.models)
     moment = (
         "Requirements has just finished. You see the request and what Requirements understood; no plan exists yet."
         if at == "requirements"
         else "The Planner's plan is ready for approval. You see the plan."
+    )
+    checker = (
+        "a stronger model than"
+        if family.strict
+        else "a model of another family (GLM and GPT are different families; each GPT model is its own), no weaker than"
     )
     shape = ", ".join(f'"{stage}": {{"model": "...", "level": "..."}}' for stage in stages)
     return f"""You choose which model and reasoning level each remaining stage of a coding task runs.
@@ -187,11 +267,11 @@ Stages:
 Models, weakest first:
 {models}
 
-Levels: {", ".join(LEVELS)}.
+Levels: {", ".join(LEVELS)}, unless a model above says otherwise.
 
 Rules (an answer that breaks one is discarded):
-- The Plan Reviewer must run a stronger model than the Planner.
-- The Tester and the Completion Reviewer must each run a stronger model than the Builder.
+- The Plan Reviewer must run {checker} the Planner.
+- The Tester and the Completion Reviewer must each run {checker} the Builder.
 {_floor(floor, stages)}
 Answer with one JSON object and nothing else:
 {{{shape}, "reason": "one or two sentences"}}
@@ -213,38 +293,60 @@ def _floor(routes: dict | None, stages: tuple[str, ...]) -> str:
     )
 
 
+def _answer(text: str):
+    match = re.search(r"\{.*\}", text, re.S)
+    try:
+        return json.loads(match.group(0)) if match else None
+    except json.JSONDecodeError:
+        return None
+
+
 def ask(model: str, prompt: str, *, timeout: int = 300) -> dict:
-    """One Claude Code call with no tools; the reply text, its parsed JSON object (or None) and its cost."""
+    """One call with no repository to work in: Claude Code with no tools for a Claude model, else Kilo; the reply
+    text, its parsed JSON object (or None) and its cost where the tool reports one."""
     env = {key: value for key, value in os.environ.items() if key not in ("OPENAI_API_KEY", "CODEX_API_KEY")}
+    claude = model.startswith("claude-")
     started = time.monotonic()
     with tempfile.TemporaryDirectory() as empty:
+        command = (
+            ["claude", "-p", "--model", model, "--output-format", "json", "--tools", ""]
+            if claude
+            else ["kilo", "run", "--dir", empty, "--model", model, "--format", "json"]
+        )
         done = subprocess.run(
-            ["claude", "-p", "--model", model, "--output-format", "json", "--tools", ""],
-            input=prompt,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            cwd=empty,
-            env=env,
+            command, input=prompt, capture_output=True, text=True, timeout=timeout, cwd=empty, env=env
         )
     record = {"exit": done.returncode, "seconds": round(time.monotonic() - started, 1), "stderr": done.stderr[-500:]}
+    if not claude:
+        text = kilo_text(done.stdout)
+        return {**record, "text": text[-4000:], "answer": _answer(text), "cost_usd": None}
     try:
         reply = json.loads(done.stdout)
     except json.JSONDecodeError:
         return {**record, "text": done.stdout[-2000:], "answer": None, "cost_usd": None}
     text = str(reply.get("result") or "")
-    match = re.search(r"\{.*\}", text, re.S)
-    try:
-        answer = json.loads(match.group(0)) if match else None
-    except json.JSONDecodeError:
-        answer = None
-    return {**record, "text": text, "answer": answer, "cost_usd": reply.get("total_cost_usd")}
+    return {**record, "text": text, "answer": _answer(text), "cost_usd": reply.get("total_cost_usd")}
+
+
+def kilo_text(stdout: str) -> str:
+    """The assistant's text from ``kilo run --format json`` events (OpenCode's format: one JSON event a line)."""
+    parts = []
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        part = event.get("part") if isinstance(event, dict) else None
+        if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+            parts.append(part["text"])
+    return "".join(parts)
 
 
 class Triage:
     def __init__(self, settings: dict, root: Path):
         self.at = settings["at"]
-        self.model = settings.get("model", MODELS["sonnet"])
+        self.family = family_of(settings)
+        self.model = settings.get("model", self.family.ask_model)
         self.root = Path(root)
         self.done = False
         self.paused = False  # a launch passed --pause-after-stage, so a requested pause is the harness's own
@@ -253,7 +355,7 @@ class Triage:
         # Raise-only triage: no stage below the route it runs now (owner choice 2026-11-29, after a free triage
         # moved most Planners to Haiku and lost: docs/bugs/triage-model-paired-runs.md).
         self.floor = bool(settings.get("floor"))
-        self.record: dict = {"at": self.at, "model": self.model, "floor": self.floor}
+        self.record: dict = {"at": self.at, "family": self.family.name, "model": self.model, "floor": self.floor}
 
     def launch_flags(self, flags: list[str]) -> list[str]:
         """The flags the driver's next launch takes: a pause after the stage until triage after Requirements."""
@@ -281,12 +383,12 @@ class Triage:
         """Ask once, check the answer, apply it through the CLI, and write the record."""
         self.done = True
         stages = STAGES[self.at]
-        routes = current(driver.flags)
-        prompt = question(self.at, stages, context, floor=routes if self.floor else None)
+        routes = current(driver.flags, self.family)
+        prompt = question(self.at, stages, context, floor=routes if self.floor else None, family=self.family)
         reply = {"answer": self.scripted, "scripted": True} if self.scripted is not None else ask(self.model, prompt)
         answer = reply.get("answer")
         picks: dict = answer if isinstance(answer, dict) else {}
-        refused = problems(picks, stages, routes, floor=self.floor)
+        refused = problems(picks, stages, routes, floor=self.floor, family=self.family)
         self.record.update(
             {
                 "next_stage": view.get("next_stage"),
@@ -322,7 +424,7 @@ class Triage:
             progress = False
             for stage in list(pending):
                 pick = picks[stage]
-                model_id = MODELS[pick["model"]]
+                model_id = self.family.models[pick["model"]]
                 model_flag, level_flag = FLAGS[stage]
                 if stage == "investigator":
                     row = {"stage": stage, "via": "flag", **pick}
