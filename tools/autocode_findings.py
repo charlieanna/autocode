@@ -506,14 +506,17 @@ def route_checkpoint_dispositions(state: RunState, value: dict, record: dict) ->
     the half that owns its id, read from the ledger, never from the model; a row for an id no open finding has
     stays where it was. A report repair may keep a row the original review wrote verbatim in either half.
     """
-    halves = {half: value.get(half) for half in CHECKPOINT_HALVES.values()}
-    if not all(isinstance(report, dict) for report in halves.values()):
-        return value, record
+    halves: dict[str, dict] = {}
+    for half in CHECKPOINT_HALVES.values():
+        report = value.get(half)
+        if not isinstance(report, dict):
+            return value, record
+        halves[half] = report
     rows = {half: report.get("finding_dispositions", []) for half, report in halves.items()}
     if not all(isinstance(found, list) for found in rows.values()):
         return value, record
     owner = {row["id"]: CHECKPOINT_HALVES.get(row.get("source")) for row in open_entries(state)}
-    routed = {half: [] for half in rows}
+    routed: dict[str, list] = {half: [] for half in rows}
     placed: set = set()
     # Rows already in their owner's half first, so a duplicate written in the other half never replaces one.
     ordered = sorted(
