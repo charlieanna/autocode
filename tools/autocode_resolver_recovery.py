@@ -177,10 +177,45 @@ REPAIR_RESOLVER_ROUTE = "repair_resolver"
 REPAIR_RESOLVER_TRANSPORT = "role:" + REPAIR_RESOLVER_ROUTE
 
 
-def _bound_settings(state: RunState, ceilings, *, derived=False):
+def _uninherited_resolver(state: RunState, settings):
+    """``settings`` without a Resolver route that is still only its parent's, as its first launch copied it.
+
+    The Resolver's first launch copies the Task Planner's actual route (units.autoresolver). The
+    binding below undoes a model change named for the Task Planner, so a Resolver copied after that
+    change kept the new model while the binding taken before its launch derived the old one, and the
+    very repair the packet was held for was refused as a stale handoff. A Resolver with its own
+    choice, assignment or climb differs from its parent and stays bound as it is.
+    """
+    roles = settings.get("roles") or {}
+    route, parent = roles.get("resolver"), quota_route.derived_parent(settings, "resolver")
+    if not isinstance(route, dict) or parent is None or quota_route.derived_overridden(state, "resolver"):
+        return settings
+    if any(grant.get("resolver_route_change") for grant in state.get("failure_retry_authorizations") or []):
+        return settings
+    if route not in (roles[parent], quota_route.inherited_route(settings, "resolver", parent)):
+        return settings
+    settings = copy.deepcopy(settings)
+    settings["roles"].pop("resolver")
+    identities = settings.get("transport_identities")
+    key = role_transport.PREFIX + "resolver"
+    if isinstance(identities, dict) and key in identities:
+        trial = copy.deepcopy(settings)
+        trial["roles"]["resolver"] = copy.deepcopy(route)
+        role_transport.inherit(trial, "resolver", parent)
+        if trial["transport_identities"].get(key) == identities[key]:
+            identities.pop(key)
+    return settings
+
+
+def _bound_settings(state: RunState, ceilings, *, derived=False, copied=True):
     # A model a person named at a quota stop (#184) is bound as the route it replaced,
-    # and the Resolver's own climb (#1345) as the rung it left.
-    settings = retry_route.unassigned(state, state.get("settings", {}))
+    # and the Resolver's own climb (#1345) as the rung it left. A Resolver that is a copy of its
+    # parent is bound as derived from that parent's bound route below; a binding saved before that
+    # (``copied=False``) bound the copy as it stood.
+    settings = state.get("settings", {})
+    if copied:
+        settings = _uninherited_resolver(state, settings)
+    settings = retry_route.unassigned(state, settings)
     # The launch-boundary fit and its probe evidence describe how an effort was derived, not the
     # source, task or scope a held recovery acts on: another role's first launch must not stale it.
     if not derived:  # a binding saved before #2057 hashed these with the other settings
@@ -237,7 +272,8 @@ def _holds(saved, state: RunState, revision):
     they are unchanged when hashed that way, so a run upgraded with a recovery packet keeps it; for
     that binding a changed milestone budget remains a changed setting. A binding recorded after the
     upgrade, such as the repair admission ``finish_resolution_packet`` writes for that packet, leaves
-    the budget out. A binding saved before #2057 also hashed the fit's derived evidence (#2057).
+    the budget out. A binding saved before #2057 also hashed the fit's derived evidence (#2057), and
+    one saved before ``_uninherited_resolver`` bound a Resolver copied from its parent as it stood.
 
     A binding also holds when it was saved while the primary tool's config lay at an earlier
     location that the run's own settings history proves content-identical
@@ -248,11 +284,17 @@ def _holds(saved, state: RunState, revision):
     current = _binding(state, revision)
     for located in (state, *_relocated(state)):
         for candidate in _escalated(located):
-            if saved == {**current, "settings_hash": util.digest(_bound_settings(candidate, _CEILINGS))} or saved == {
-                **current,
-                "settings_hash": util.digest(_bound_settings(candidate, _EARLIER_CEILINGS, derived=True)),
-            }:
-                return True
+            for copied in (True, False):
+                if saved == {
+                    **current,
+                    "settings_hash": util.digest(_bound_settings(candidate, _CEILINGS, copied=copied)),
+                } or saved == {
+                    **current,
+                    "settings_hash": util.digest(
+                        _bound_settings(candidate, _EARLIER_CEILINGS, derived=True, copied=copied)
+                    ),
+                }:
+                    return True
     return False
 
 

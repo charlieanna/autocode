@@ -41,7 +41,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import attempts, person_answers, person_model, plan_round_trip, profiles
+from . import attempts, person_answers, person_model, plan_round_trip, profiles, triage
 from .processes import CallTimeout, SupervisionUnavailable, run_cli
 from .project import overlay_paths
 
@@ -267,14 +267,16 @@ def with_flag_values(flags: list[str], given: list[str]) -> list[str]:
 
 
 def live_setup(profile_name: str, provider: str | None = None) -> tuple[list[str], dict]:
-    return [
-        *profiles.flags(profiles.with_provider(profiles.resolve(profile_name), provider)),
-        "--evidence-provenance",
-        "live",
-    ], {}
+    profile = profiles.with_provider(profiles.resolve(profile_name), provider)
+    env = {triage.ENV: json.dumps(profile["triage"])} if profile.get("triage") else {}
+    return [*profiles.flags(profile), "--evidence-provenance", "live"], env
 
 
 class Driver:
+    # No triage model unless the profile names one; a driver made without __init__ (a test's) has none either.
+    triage: triage.Triage | None = None
+    brief = ""
+
     def __init__(
         self,
         project: Path,
@@ -318,6 +320,10 @@ class Driver:
         if self.env.pop(STRIP_BILLING_AUTH, None):
             for key in FAKE_BILLING_ENV:
                 self.env.pop(key, None)
+        # A profile's triage model picks the later stages' models at its moment (harness.triage).
+        settings = triage.configured(self.env)
+        self.triage = triage.Triage(settings, root) if settings else None
+        self.brief = ""
         emitter_root = root.resolve()
         if fixture_root is not None:
             try:
@@ -405,6 +411,8 @@ class Driver:
         if remaining <= 0:
             raise DriveError(f"time budget used up after {len(self.steps)} CLI calls. {self.budget_account(started)}")
         flags = saved_run_flags(self.flags) if self.run_dir else self.flags
+        if self.triage and not action and not bare:
+            flags = self.triage.launch_flags(flags)
         cmd = (
             [*self.autocode, *extra]
             if bare
@@ -491,6 +499,7 @@ class Driver:
 
     def drive(self, brief: str, turns=()) -> dict:
         self.start_files = workspace_files(self.project)
+        self.brief = brief
         self.call("start", task=brief)
         runs = self.project / ".autocode" / "runs"
         candidates = sorted(runs.glob("*/state.json"), key=lambda path: path.stat().st_mtime) if runs.is_dir() else []
@@ -554,6 +563,11 @@ class Driver:
         while True:
             view = self.view() if pending_view is None else pending_view
             pending_view = None
+            if self.triage and self.triage.due(view, "requirements"):
+                self.triage.run(self, view, triage_context(self.brief, view))
+            if self.triage and self.triage.ours(view):
+                self.call("resume", "--resume-paused")
+                continue
             need = view["needs"]
             attempts = ((view.get("usage") or {}).get("accounting") or {}).get("attempts") or []
             self.last_stages = [row["stage"] for row in attempts if isinstance(row, dict) and row.get("stage")]
@@ -664,6 +678,8 @@ class Driver:
         """Answer one gate the way a cooperative user would, recording every answer."""
         kind = need["kind"]
         if kind == "approve_plan":
+            if self.triage and self.triage.due({}, "plan"):
+                self.triage.run(self, {}, triage_plan(self))
             gate = {"gate": "approve_plan", "token": need["token"]}
             if self.round_trip_plans and self.run_dir:
                 gate["plan_file"] = plan_round_trip.take(self)
@@ -798,6 +814,20 @@ class Driver:
             self.call("feedback", "--feedback", PLANNING_BUDGET_FEEDBACK, action=True)
         else:
             raise DriveError(f"no way to serve a {kind!r} gate")
+
+
+def triage_context(brief: str, view: dict) -> str:
+    """What the triage model reads right after Requirements: the request and what Requirements understood."""
+    understood = {key: view.get(key) for key in ("workflow", "requirements")}
+    return f"Request:\n{brief}\n\nWhat Requirements understood (status view):\n{json.dumps(understood, indent=1)}"
+
+
+def triage_plan(driver) -> str:
+    """What the triage model reads at the plan approval: the plan as `autocode plan --export` writes it."""
+    path = Path(driver.root) / "triage-plan.md"
+    where = ["--workspace", str(driver.project), "--run-dir", str(driver.run_dir)]
+    driver.call("plan-export", "plan", "--export", str(path), *where, "--json", record=False, bare=True)
+    return path.read_text(encoding="utf-8")[:60000] if path.is_file() else "(the plan could not be exported)"
 
 
 def turn_state(view: dict) -> list[str]:
