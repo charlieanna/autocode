@@ -31,8 +31,10 @@ def parse(scenario_id: str, table: object) -> tuple[dict, ...]:
     """The validated ``[person] answers`` entries, in order; empty when the scenario declares none."""
     if table is None:
         return ()
-    if not isinstance(table, dict) or set(table) - {"answers"}:
-        raise ValueError(f"{scenario_id}: [person] holds only an answers list")
+    if not isinstance(table, dict) or set(table) - {"answers", "spec"}:
+        raise ValueError(f"{scenario_id}: [person] holds only an answers list and a spec")
+    if "spec" in table and "answers" not in table:
+        return ()  # a person who answers from a hidden specification (harness.person_model)
     entries = table.get("answers", [])
     if not isinstance(entries, list) or not entries:
         raise ValueError(f"{scenario_id}: [person] answers is a nonempty list of {{match, choose, answer}}")

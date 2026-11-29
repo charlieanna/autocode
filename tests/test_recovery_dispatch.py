@@ -31,6 +31,7 @@ CHAIN_ORDER = (
     "startup",
     "truncated_review",
     "reasoning_exhaustion",
+    "resumed_context",
     "route",
     "capacity",
     "timeout",
@@ -38,13 +39,14 @@ CHAIN_ORDER = (
     "no_progress",
 )
 
-# Where each row's recoverer lives: seven in their own modules, four on the runner.
+# Where each row's recoverer lives: nine in their own modules, four on the runner.
 MODULE_ROWS = {
     "verification_preparation": (recovery_dispatch.verification_failure_recovery, "recover"),
     "job_failure": (recovery_dispatch.job_failure, "recover"),
     "network": (recovery_dispatch.network_retry, "recover"),
     "setup_check_timeout": (recovery_dispatch.setup_check_retry, "recover"),
     "startup": (recovery_dispatch.provider_recovery, "recover_startup"),
+    "resumed_context": (recovery_dispatch.resumed_context_recovery, "recover"),
     "route": (recovery_dispatch.route_recovery, "recover"),
     "reasoning_exhaustion": (recovery_dispatch.output_cap_recovery, "recover"),
     "no_progress": (recovery_dispatch.resolver_recovery, "recover_no_progress"),

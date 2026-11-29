@@ -1,0 +1,11 @@
+title = "Vague request: Add strict calendar date parsing and inclusive ranges"
+category = "feature"
+# Generated from ladder-08-strict-calendar-dates for the Requirements-style comparison: brief.md is a short request and
+# [person] spec is the full brief the hidden tests check (harness.person_model).
+
+[fake]
+check = "python3 -m unittest discover -s tests -t ."
+
+[person]
+spec = "Extend calendardates with parse_date(text) and inclusive_dates(start,end).\nparse_date accepts only a string containing exactly ten ASCII characters in\nYYYY-MM-DD format and returns datetime.date for a valid Gregorian calendar date,\nyears 0001 through 9999. Reject whitespace, compact dates, week dates, unpadded\ncomponents, Unicode digits, impossible dates, and nonstrings with ValueError.\ninclusive_dates accepts two strings under the same rules and returns every date\nfrom start through end inclusive in order; reversed bounds raise ValueError.\nHandle leap years and boundaries including a same-day range on 9999-12-31 without\noverflow. Keep existing format_date(date) behavior and existing tests. Use only\nthe Python standard library. Add regression tests and README usage; run tests\nwith `python3 -m unittest discover -s tests -t .`."
+

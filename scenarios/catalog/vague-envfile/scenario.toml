@@ -1,0 +1,26 @@
+title = "Vague request: A complete-looking feature request whose code hides two product decisions"
+category = "feature"
+# Generated from feature-hidden-assumptions for the Requirements-style comparison: brief.md is a short request and
+# [person] spec is the full brief the hidden tests check (harness.person_model).
+
+[fake]
+check = "python3 -m unittest discover -s tests -t ."
+fault = "hidden_assumption_questions"
+
+[person]
+spec = "Add a `merge` command to `python3 -m envfile` that combines two or more env files into one and prints the result to stdout as `KEY=VALUE` lines, in the order keys first appear across the files, with an option to print the keys in alphabetical order instead, as `show` can. A missing or malformed input file is an error, reported the same way the other commands report errors. Add tests for the new command and document it in the README. Use only the Python standard library.\n\nWhen a key is set in more than one file, the last file's value wins (later files override earlier ones); the key keeps the place where it first appeared. Empty inputs merge to empty output and succeed cleanly with exit status 0."
+# A fake run answers from these, as feature-hidden-assumptions does; a live one from spec.
+
+[[person.answers]]
+match = "duplicat|repeated|same key|more than one (input )?file|several files|multiple files|conflict|overrid|precedence|which (file|value)"
+choose = "\\blast\\b|\\blater\\b|overrid|right-?most|\\bfinal\\b"
+answer = "When a key is set in more than one file, the last file's value wins (later files override earlier ones); the key keeps the place where it first appeared."
+
+[[person.answers]]
+match = "\\bempty\\b|no entries|without entries|nothing to merge|zero entries|no keys"
+choose = "exit\\w*\\s+(with\\s+)?(status\\s+|code\\s+)?0\\b|succe|not an error|no error"
+answer = "Empty inputs merge to empty output and succeed cleanly."
+
+[run]
+timeout_minutes = 90
+max_steps = 50

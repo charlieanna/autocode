@@ -41,7 +41,7 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import attempts, person_answers, plan_round_trip, profiles
+from . import attempts, person_answers, person_model, plan_round_trip, profiles
 from .processes import CallTimeout, SupervisionUnavailable, run_cli
 from .project import overlay_paths
 
@@ -290,8 +290,15 @@ class Driver:
         fixture_root: Path | None = None,
         round_trip_plans: bool = False,
         person=(),
+        person_spec: str = "",
+        person_live: bool = False,
     ):
         self.project, self.root, self.flags, self.autocode = project, root, list(flags), autocode
+        # A person who answers from a hidden specification ([person] spec, harness.person_model).
+        # A fake run answers from [person] answers when the scenario has them, so its oracle still sees them.
+        self.person_spec = person_spec if person_live or not person else ""
+        self.person_live = person_live
+        self.person_cost_usd = 0.0
         # A catalog run exports each plan it approves and reads the file back first (harness.plan_round_trip).
         self.round_trip_plans = round_trip_plans
         # The person's own answers, by question id; served even where no default may be used.
@@ -567,8 +574,10 @@ class Driver:
                 continue
             if view["done"] or leaves_for_person(need) or say_at == f"needs:{need['kind']}":
                 return view
-            if need["kind"] == "answer" and not questions_answerable(
-                need["questions"], self.explicit_answers, self.person
+            if (
+                need["kind"] == "answer"
+                and not self.person_spec
+                and not questions_answerable(need["questions"], self.explicit_answers, self.person)
             ):
                 return view
             if need["kind"] == "continue":
@@ -666,7 +675,47 @@ class Driver:
             # calls would answer once and then fail the token check.
             pairs = []
             answers = []
-            for question in need["questions"]:
+            for question in need["questions"] if self.person_spec else ():
+                review = question["id"].startswith(REQUIREMENTS_REVIEW)
+                if review:
+                    said = person_model.confirm(self.person_spec, question, live=self.person_live)
+                    self.person_cost_usd += said["cost_usd"]
+                    if said["correction"]:
+                        answers.append(
+                            {
+                                "id": question["id"],
+                                "question": question.get("question"),
+                                "answer": said["correction"],
+                                "source": "person",
+                                "explicit": True,
+                                "requirements_review": True,
+                            }
+                        )
+                        pairs.append(f"{question['id']}={said['correction']}")
+                    else:
+                        answer = _question_answer(question)
+                        self.approvals.append(
+                            {"gate": "approve_requirements", "question_id": question["id"], "answer": answer}
+                        )
+                        pairs.append(f"{question['id']}={answer}")
+                    continue
+                said = person_model.answer(self.person_spec, question, live=self.person_live)
+                self.person_cost_usd += said["cost_usd"]
+                answers.append(
+                    {
+                        "id": question["id"],
+                        "question": question.get("question"),
+                        "why": question.get("why"),
+                        "answer": said["answer"],
+                        "source": "person" if said["basis"] == "spec" else "proposed_default",
+                        "person_basis": said["basis"],
+                        "options": question.get("options"),
+                        "proposed_default": question.get("proposed_default"),
+                        "stages_before_answer": list(self.last_stages),
+                    }
+                )
+                pairs.append(f"{question['id']}={said['answer']}")
+            for question in () if self.person_spec else need["questions"]:
                 explicit = question["id"] in self.explicit_answers
                 review = question["id"].startswith(REQUIREMENTS_REVIEW)
                 by_topic = None if explicit or review else person_answers.answer_for(self.person, question)

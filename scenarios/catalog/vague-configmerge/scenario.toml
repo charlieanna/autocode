@@ -1,0 +1,11 @@
+title = "Vague request: Merge JSON configurations recursively without aliasing"
+category = "greenfield"
+# Generated from ladder-04-json-config-merge for the Requirements-style comparison: brief.md is a short request and
+# [person] spec is the full brief the hidden tests check (harness.person_model).
+
+[fake]
+check = "python3 -m unittest discover -s tests -t ."
+
+[person]
+spec = "Build a standard-library package configmerge exposing `merge(base, override)`\nand a CLI `python3 -m configmerge BASE_JSON OVERRIDE_JSON`. Both inputs must be\nJSON objects. For keys present in both: recursively merge when both values are\nobjects, otherwise replace the base value with the override value. Preserve keys\nonly in base, add keys only in override; arrays replace as a whole and null is a\nliteral replacement, not deletion. merge must not modify either input, and its\noutput must share no mutable dict/list objects with either input, including\nuntouched and newly added subtrees. Invalid top-level values raise ValueError.\nThe CLI reads UTF-8 files and prints JSON with recursively sorted keys plus a\nnewline, exit 0, empty stderr. Missing/invalid files and nonobject roots exit 2,\nnonempty stderr, empty stdout. Include README and unittest tests."
+

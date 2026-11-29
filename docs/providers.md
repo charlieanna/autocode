@@ -650,7 +650,7 @@ left out) are kept beside the log as `<stage>.claude.jsonl`.
 | --- | --- |
 | Output token limit (`max_output_tokens`) | `PAUSED_OUTPUT_CAP`; a truncated Tester or Completion report is repaired automatically. Raise `CLAUDE_CODE_MAX_OUTPUT_TOKENS` or name another model. |
 | Context window limit (`prompt_too_long`) | `PAUSED_CONTEXT_WINDOW` (never an output cap): name a model with a larger window, or give the job a smaller task |
-| Conversation compacted (`compact_boundary`) | `PAUSED_CONTEXT_WINDOW`; the report that followed the summary is not accepted |
+| Conversation compacted (`compact_boundary`) | `PAUSED_CONTEXT_WINDOW`; the report that followed the summary is not accepted. On a resumed session the stage runs again in a fresh session without asking; the `autocompact_state` threshold is recorded so the next session is retired before it reaches it (#4279) |
 | Subscription usage limit, spend limit, billing | `PAUSED_BUDGET` (with the reset time when Claude gave one) |
 | Rate limit (429) | `PAUSED_RATE_LIMIT` |
 | Overloaded (529) | `PAUSED_PROVIDER_CAPACITY` |
