@@ -20,10 +20,12 @@ import re
 try:
     from . import autocode_names as names
     from . import autocode_providers as providers
+    from . import autocode_transport_difference as difference
     from . import autocode_util as util
 except ImportError:
     import autocode_names as names
     import autocode_providers as providers
+    import autocode_transport_difference as difference
     import autocode_util as util
 
 
@@ -329,8 +331,11 @@ def adapter(settings, role, fallback, workspace=None):
     facade = providers.resolve(selected["provider"])
     if not getattr(facade, "CONFIGURED", False):
         raise ValueError("Saved role transport requires its configured tool; no fallback")
-    if workspace is not None and facade.transport_drift(facade.local_settings(workspace), selected["identity"]):
-        raise util.Paused("PAUSED_TRANSPORT_CHANGED", f"The saved {role} tool identity changed; no fallback")
+    if workspace is not None:
+        current = facade.local_settings(workspace)
+        if facade.transport_drift(current, selected["identity"]):
+            base = f"The saved {role} tool identity changed; no fallback"
+            raise util.Paused("PAUSED_TRANSPORT_CHANGED", difference.reason(base, current, selected["identity"]))
     return facade
 
 

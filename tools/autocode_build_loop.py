@@ -53,6 +53,7 @@ try:
     from . import autocode_storage_budget as storage_budget
     from . import autocode_support as support
     from . import autocode_tool_admission as tool_admission
+    from . import autocode_transport_difference as transport_difference
     from . import autocode_transport_relocation as transport_relocation
     from . import autocode_workflow as workflow
     from . import autopilot
@@ -92,6 +93,7 @@ except ImportError:
     import autocode_storage_budget as storage_budget
     import autocode_support as support
     import autocode_tool_admission as tool_admission
+    import autocode_transport_difference as transport_difference
     import autocode_transport_relocation as transport_relocation
     import autocode_workflow as workflow
     import autopilot
@@ -346,7 +348,12 @@ def run(runner, args, state: RunState, state_path, run_dir, workspace, *, checko
                 )
             if drifted:
                 raise support.Paused(
-                    "PAUSED_TRANSPORT_CHANGED", "Local model/auth/provider settings differ from checkpoint"
+                    "PAUSED_TRANSPORT_CHANGED",
+                    transport_difference.reason(
+                        "Local model/auth/provider settings differ from checkpoint",
+                        current_settings,
+                        current["settings"]["transport_identity"],
+                    ),
                 )
             if using_opencode:
                 transport_relocation.follow(current, workspace, current_settings, at=runner.now())
