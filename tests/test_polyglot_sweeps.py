@@ -27,6 +27,7 @@ import autocode_protected_oracles as protected_oracles
 import autocode_stuck_job as stuck_job
 import autocode_superseded_correction as superseded_correction
 import autocode_test_cases as test_cases
+import autocode_tester_probes as tester_probes
 import autocode_tool_shell as tool_shell
 import autocode_toolchain as toolchain
 import autocode_util as util
@@ -249,6 +250,20 @@ class SupersededDeletedTestFileTests(unittest.TestCase):
 
         # Candidate deletes stripColor() and tests/strip.test.cjs, and adds OSC-8 support + new test file.
         (project.root / "tests/strip.test.cjs").unlink()
+        self.assertEqual(
+            ["tests/strip.test.cjs"],
+            tester_probes.reason_paths(
+                "The inspected diff records tests/strip.test.cjs as the removed test file.",
+                project.root,
+            ),
+        )
+        self.assertEqual(
+            [],
+            tester_probes.reason_paths(
+                "The inspected diff records tests/never_existed.cjs as the removed test file.",
+                project.root,
+            ),
+        )
         project.write(
             {
                 "lib/help.cjs": (
