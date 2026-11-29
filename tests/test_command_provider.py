@@ -1314,7 +1314,11 @@ class ExplicitRoleTransportTests(unittest.TestCase):
         with self.assertRaises(autocode_util.Paused) as refused:
             self.transport.adapter(settings, "tester", self.open, self.workspace)
         self.assertEqual("PAUSED_TRANSPORT_CHANGED", refused.exception.status)
-        self.assertEqual("The saved tester tool identity changed; no fallback", str(refused.exception))
+        self.assertEqual(
+            "The saved tester tool identity changed; no fallback: config_sha256 has different contents from when "
+            "the run started",
+            str(refused.exception),
+        )
         self.assertIs(self.open, self.transport.adapter(settings, "planner", self.open, self.workspace))
         self.assertIs(self.open, self.cli.opencode)
 
