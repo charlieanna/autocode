@@ -99,10 +99,11 @@ def execution_request(state: "RunState", stage, state_path, schema_dir, *, repor
     response_schema = support.review_generation_schema(schema, state, target_stage)
     prompt, metrics = stage_context.context_packet(state, stage, state_path, response_schema=response_schema)
     if review_rule := review_only.instruction(state):  # every stage of a Review only run reads its one rule
+        review_only.capture_start(state, state["workspace"])  # once per turn: what this review must leave as is
         prompt = tool_handoff.before_handoff(prompt, review_rule)
         metrics = prompt_layout.refresh_metrics(prompt, metrics)
     if stage == "builder":
-        review_only.capture_start(state, state["workspace"])  # before any attempt: what the review must leave as is
+        review_only.capture_start(state, state["workspace"])
         prompt = test_examples.builder_prompt(
             prompt,
             state["workspace"],

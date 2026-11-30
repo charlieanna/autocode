@@ -22,9 +22,10 @@ Completion Reviewer. No retired stage comes back. What the mode adds:
 Chosen when a new run starts and saved as ``settings.review_only``; a saved run keeps its choice, and a
 follow-up turn in the same chat is review-only too. "Fix them" belongs in a new chat on a lane that builds.
 
-State key written here: ``review_only`` = {"start": the saved workspace's Git commit, "builder_edits":
-[{"contract_hash", "paths", "resolved"?}], "findings": the latest Builder's summary of ``REPORT`` or None}. Read here, by autocode_chat_history and by
-the completion gate. Imports only lower-level modules.
+State key written here: ``review_only`` = {"start": the saved workspace's Git commit, "start_turn": the turn index
+that captured it, "builder_edits": [{"turn", "contract_hash", "paths", "resolved"?}], "findings": the latest
+Builder's summary of ``REPORT`` or None, "findings_turn": the turn index that recorded it}. Read here, by
+autocode_chat_history and by the completion gate. Imports only lower-level modules.
 """
 
 from __future__ import annotations
@@ -133,23 +134,49 @@ def builder_note(state: RunState) -> str:
     return restored + f"\nThis run is Review only: the only file you may create or change is {REPORT}.\n"
 
 
-def capture_start(state: RunState, workspace, directory=None) -> None:
-    """Save the workspace as the review found it, once, before the first Builder attempt of a review-only run.
+def _turn(state: RunState) -> int:
+    return len(state.get("turns") or [])
 
-    Every file outside WRITES must stay exactly so; ``restore_from_start`` puts one back from this object. A
-    workspace Git cannot capture (a nested repository) keeps the attempt-snapshot restore of stray_writes."""
-    if not enabled(state) or (state.get("review_only") or {}).get("start"):
+
+def start_commit(state: RunState) -> str | None:
+    """The current turn's captured workspace commit on a Review only run, or None."""
+    if not enabled(state):
+        return None
+    entry = state.get("review_only") or {}
+    commit = entry.get("start")
+    return commit if isinstance(commit, str) and commit and entry.get("start_turn", 0) == _turn(state) else None
+
+
+def capture_start(state: RunState, workspace, directory=None) -> None:
+    """Save the workspace as the review found it, once per turn, before that turn's stages run.
+
+    Every file outside WRITES must stay as this turn found it; ``restore_from_start`` puts one back from this
+    object across retries within the turn, while a follow-up turn captures the workspace anew so edits made
+    between turns are kept and treated by the proof as the code under review. A workspace Git cannot capture
+    (a nested repository) keeps the attempt-snapshot restore of stray_writes."""
+    if not enabled(state):
         return
+    turn = _turn(state)
     entry = state.setdefault("review_only", {"builder_edits": [], "findings": None})
+    if entry.get("start_turn", 0) == turn and ("start" in entry or "start_error" in entry):
+        return
+    entry.pop("start", None)
+    entry.pop("start_error", None)
+    entry["start_turn"] = turn
     try:
-        entry["start"] = code_checkpoints.capture_tree(workspace, source_snapshot.snapshot(workspace), directory)
-    except (OSError, ValueError, KeyError) as problem:
+        commit = code_checkpoints.capture_tree(workspace, source_snapshot.snapshot(workspace), directory)
+        ref = f"refs/autocode/review-only/{util.digest(str(Path(workspace).resolve()))[:20]}/turn-{turn}"
+        code_checkpoints.git(workspace, "update-ref", ref, commit)
+        entry["start"] = commit
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as problem:
         entry["start_error"] = str(problem)[:500]
 
 
 def restore_from_start(state: RunState, workspace, paths) -> tuple[list[str], list[str]]:
     """Put ``paths`` back as the saved start had them (absent there: removed); return (restored, kept)."""
-    commit = (state.get("review_only") or {}).get("start")
+    commit = start_commit(state)
+    if not commit:
+        raise ValueError("No review-only start snapshot for the current turn")
     root, restored, kept = Path(workspace), [], []
     for path in paths:
         listed = subprocess.run(
@@ -197,16 +224,21 @@ def check_writes(state: RunState, record: dict, workspace) -> bool:
             row["resolved"] = True  # a clean attempt: the Builder's prompt stops naming the old edit
         return False
     try:
-        if entry.get("start"):
+        if start_commit(state):
             restored, kept = restore_from_start(state, workspace, stray)
         else:
             restored, kept = stray_writes.restore(workspace, record, stray)
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as problem:
         restored, kept = [], [f"{path} (restore failed: {problem})" for path in stray]
+    turn = _turn(state)
     current = (state.get("goal_contract") or {}).get("hash")
-    retries = [row for row in entry.get("builder_edits") or [] if row.get("contract_hash") == current]
+    retries = [
+        row
+        for row in entry.get("builder_edits") or []
+        if row.get("contract_hash") == current and row.get("turn", 0) == turn
+    ]
     if len(retries) < DIRECT_RETRIES and not kept:
-        entry.setdefault("builder_edits", []).append({"contract_hash": current, "paths": restored})
+        entry.setdefault("builder_edits", []).append({"turn": turn, "contract_hash": current, "paths": restored})
         state["next_stage"] = "builder"
         return True
     note = ("; left as they are (changed since, or not clean before the attempt): " + ", ".join(kept)) if kept else ""
@@ -224,9 +256,9 @@ def record_findings(state: RunState, workspace) -> None:
     """Save the summary of REPORT as the Builder left it, for the chat's result; None when it is unreadable."""
     if not enabled(state):
         return
-    state.setdefault("review_only", {"builder_edits": [], "findings": None})["findings"] = summary(
-        Path(workspace) / REPORT
-    )
+    entry = state.setdefault("review_only", {"builder_edits": [], "findings": None})
+    entry["findings"] = summary(Path(workspace) / REPORT)
+    entry["findings_turn"] = _turn(state)
 
 
 def summary(path: Path) -> dict | None:
@@ -263,7 +295,8 @@ def response(state: RunState) -> str | None:
     """The finished review as the chat shows it: verdict, counts and the blocking findings; None off this mode."""
     if not enabled(state) or state.get("status") != "TASK_COMPLETE":
         return None
-    found = (state.get("review_only") or {}).get("findings")
+    entry = state.get("review_only") or {}
+    found = entry.get("findings") if entry.get("findings_turn", 0) == _turn(state) else None
     if not isinstance(found, dict):
         return f"Review complete. The findings are in {REPORT}; nothing else was changed."
     reviewed = f" of {found['change_under_review']}" if found.get("change_under_review") else ""
@@ -332,4 +365,8 @@ def _unresolved(state: RunState) -> list[str]:
     edits = (state.get("review_only") or {}).get("builder_edits") or []
     current = (state.get("goal_contract") or {}).get("hash")
     last = edits[-1] if edits else {}
-    return list(last.get("paths") or []) if last.get("contract_hash") == current and not last.get("resolved") else []
+    return (
+        list(last.get("paths") or [])
+        if last.get("contract_hash") == current and last.get("turn", 0) == _turn(state) and not last.get("resolved")
+        else []
+    )
