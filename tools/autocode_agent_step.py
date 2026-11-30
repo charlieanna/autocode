@@ -393,8 +393,8 @@ class AgentStep:
         if not launched:
             return None
         latest = launched[-1].resolve()
-        state = background.state(self.workspace, latest) or {}
-        if state.get("operation") != "start" or state.get("state") in (None, "working") or self._saved(latest):
+        launch = background.state(self.workspace, latest) or {}
+        if launch.get("operation") != "start" or launch.get("state") in (None, "working") or self._saved(latest):
             return None
         # A run saved since (another client's start, or an older run taken further) is newer news.
         try:
