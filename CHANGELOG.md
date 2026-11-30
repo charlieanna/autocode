@@ -9,6 +9,13 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ## [Unreleased]
 
+### Added
+
+- **`autocode usage stats`: what AutoCode's checks caught.** Across your live runs it counts the
+  problems the Tester, Completion Reviewer and runner checks found and the Builder fixed, plans and
+  Builder work sent back, regression proofs that refused a change, and answers that cited checks
+  that never ran ([What the checks caught](docs/cost-reporting.md#what-the-checks-caught)).
+
 ### Removed
 
 - **VS Code extension and its publishing workflow.** Start and approve runs from
