@@ -23,7 +23,8 @@ If `autocode` is not found, tell the person to install it once
 older than this skill: ask them to update it (`pipx upgrade autocode-supervisor`,
 or `brew upgrade autocode`) and stop. If
 `AUTOCODE_PYTHON` is set, use `STEP="$AUTOCODE_PYTHON -m autocode_cli.autocode_agent_step"`
-instead.
+instead. In Codex, run the steps outside its sandbox, which refuses the model processes they
+start and supervise, or use AutoCode's MCP server instead (`codex mcp add autocode -- autocode mcp`).
 
 Each step prints one JSON summary of the run: `run_dir`, `working`, `status`,
 `done`, `pause_category_label`, `needs`, `next_command`, `progress`,
@@ -31,8 +32,9 @@ Each step prints one JSON summary of the run: `run_dir`, `working`, `status`,
 working run offers), `pull_request` (a finished run's pull request step), and `plan`
 while a plan waits for approval. A step that is
 refused exits 1 and says why on stderr. Run steps from the repository root, or
-add `--workspace PATH`. When the workspace has more than one run, add
-`--run-dir RUN` with the `run_dir` the start printed.
+add `--workspace PATH`. After a start, add `--run-dir RUN` with the `run_dir` it
+printed to every later step (for example `$STEP status --run-dir RUN --wait 50`): once
+the workspace has an earlier run, a step without it is refused.
 
 ## Start
 
@@ -127,6 +129,11 @@ Then, by `needs.kind`:
   a question's `proposed_default` is empty, ask the person for that answer rather
   than guessing. The questions left come back under a new token; show them the
   same way.
+
+  When the person takes the recommended answer, or only confirms ("yes", "that's
+  right") a question that asks them to confirm what AutoCode understood, pass the
+  question's `proposed_default` exactly (for that confirmation it is `plan`). Any
+  other words are read as a change: AutoCode works on them again and asks once more.
 - `approve_plan`: show the person `plan` as it is (it is already written for
   them), then ask: approve it, or say what to change. Approve only when the
   person says to approve this plan, with `needs.token` from the summary they read:

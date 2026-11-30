@@ -8,6 +8,8 @@ approval, completion and the evidence report, reading the status at each pause.
 
 import argparse
 import ast
+import contextlib
+import io
 import json
 import os
 import re
@@ -768,6 +770,28 @@ class AgentStepTests(unittest.TestCase):
             with self.assertRaisesRegex(agent_step.StepError, "did not start: no engine"):
                 self.step.start("Build it")
 
+    def test_a_start_whose_background_work_failed_says_why_in_status(self):
+        # Seen from Codex 2026-11-30: the start returned working and exit 0, its worker then failed ("Cannot
+        # enumerate provider processes" in Codex's sandbox), and status said "is not a run" when named, or showed
+        # the workspace's earlier, finished run when not.
+        failed = self.workspace / ".autocode" / "runs" / "two-failed-start"
+        background.launch(self.workspace, failed, {"operation": "start"}, ["drive"], {}, lambda *_: None)
+        request = background.read_request(self.workspace / background.RECORDS / f"{failed.name}.request.json")
+        background.finish(request, {"state": "failed", "error": "Cannot enumerate provider processes"})
+        for named in (None, failed):
+            with self.subTest(named=named):
+                with self.assertRaisesRegex(agent_step.StepError, "did not start .*Cannot enumerate provider"):
+                    self.step.status(named)
+        with mock.patch.object(taskrun.TaskRun, "status", return_value={"status": "TASK_COMPLETE", "done": True}):
+            self.assertEqual(str(self.run_dir), self.step.status(self.run_dir)["run_dir"], "another run is named")
+            later = self.workspace / ".autocode" / "runs" / "three"
+            later.mkdir()
+            (later / "state.json").write_text("{}", encoding="utf-8")
+            asked = (self.workspace / background.RECORDS / f"{failed.name}.request.json").stat().st_mtime
+            os.utime(later, (asked + 1, asked + 1))
+            with self.assertRaisesRegex(agent_step.StepError, "has 2 runs"):  # a run saved since is newer news
+                agent_step.AgentStep(self.workspace, spawn=agent_step.in_process).status()
+
     def test_a_wait_is_a_bounded_number_of_seconds(self):
         for wait in (-1, agent_step.MAX_WAIT_SECONDS + 1, "5", True):
             with self.subTest(wait=wait), self.assertRaisesRegex(agent_step.StepError, "wait must be"):
@@ -839,6 +863,29 @@ class AgentStepTests(unittest.TestCase):
                 self.assertNotIn("state.json", source)
 
 
+class WhereOptionsTests(unittest.TestCase):
+    """--workspace and --run-dir name the run before or after the step's name."""
+
+    def test_the_run_is_named_after_the_step_too(self):
+        # A live agent told to "add --run-dir RUN" ran `status --wait 50 --run-dir RUN` and was refused
+        # with "unrecognized arguments" before it tried the option before the step's name.
+        parse = agent_step.parser().parse_args
+        after = parse(["status", "--wait", "5", "--run-dir", "RUN", "--workspace", "W"])
+        self.assertEqual(("RUN", "W", 5.0), (after.run_dir, after.workspace, after.wait))
+        before = parse(["--workspace", "W", "--run-dir", "RUN", "approve", "-"])
+        self.assertEqual(("RUN", "W"), (before.run_dir, before.workspace))
+        self.assertEqual((None, "."), (parse(["evidence"]).run_dir, parse(["evidence"]).workspace))
+        self.assertEqual("LATER", parse(["--run-dir", "EARLIER", "changes", "--run-dir", "LATER"]).run_dir)
+
+    def test_a_run_named_after_the_step_is_the_run_acted_on(self):
+        with tempfile.TemporaryDirectory() as folder:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = agent_step.main(["--workspace", folder, "status", "--run-dir", str(Path(folder) / "elsewhere")])
+        self.assertEqual(1, code)
+        self.assertIn("is not a run in", err.getvalue())
+
+
 class SkillFileTests(unittest.TestCase):
     def test_the_skill_names_every_step_and_the_token_variables_the_step_reads(self):
         text = SKILL.read_text(encoding="utf-8")
@@ -855,6 +902,29 @@ class SkillFileTests(unittest.TestCase):
         self.assertIn("compile every decision", text)
         self.assertIn("proposed_default", text)
         self.assertIn("codebase", text)
+
+    def test_the_skill_names_the_core_run_modes_and_their_default(self):
+        # The skill told agents the default was the Slow lane after Auto became the default (2026-11-29),
+        # and never named `auto`: it must name the modes `autocode modes list` gives, as the MCP schema does.
+        import autocode_run_modes as run_modes
+
+        text = " ".join(SKILL.read_text(encoding="utf-8").split())
+        listed = run_modes.view()
+        default = next(row for row in listed["modes"] if row["id"] == listed["default"])
+        self.assertIn(f"The run starts in the person's default run mode (`{default['id']}`", text)
+        for row in listed["modes"]:
+            if row["id"] != listed["default"]:
+                with self.subTest(mode=row["id"]):
+                    self.assertIn(f"`{row['id']}` ({row['label']}", text)
+
+    def test_the_skill_says_a_plain_yes_is_passed_as_the_proposed_default(self):
+        # An agent passed the person's "Yes, that matches. Go ahead." to the requirements confirmation;
+        # only `plan` confirms it, so Requirements ran again and asked the same question word for word.
+        import autocode_requirements_review as review
+
+        text = " ".join(SKILL.read_text(encoding="utf-8").split())
+        self.assertIn("pass the question's `proposed_default` exactly", text)
+        self.assertIn(f"(for that confirmation it is `{review.APPROVE}`)", text)
 
     def test_the_plugin_marketplace_installs_this_skill(self):
         # `/plugin install autocode --marketplace charlieanna/autocode` reads the repository's marketplace,

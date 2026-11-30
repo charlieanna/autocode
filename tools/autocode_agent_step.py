@@ -364,14 +364,26 @@ class AgentStep:
         return listed
 
     def _named(self, run_dir: str | Path | None) -> Path:
-        """The run a call means: a saved run, or one this step is still starting in the background."""
+        """The run a call means: a saved run, or one this step is still starting in the background.
+
+        A start whose background work ended before it saved a run is named too, so its status says why: the
+        start had returned ``working`` and exit 0, and its error was only in the step's records (a Codex
+        sandbox that stopped the worker supervising its processes), while ``status`` said "is not a run" or,
+        with no run named, showed the workspace's earlier run as if nothing had happened."""
         runs = list(dict.fromkeys(path.resolve() for path in (*TaskRun.runs_in(self.workspace), *self._starting())))
         chosen = run_dir or self.run_dir
+        failed = self._failed_start()
+        if failed is not None and (chosen is None or Path(chosen).expanduser().resolve() == failed):
+            error = (background.state(self.workspace, failed) or {}).get("error") or "no run was saved"
+            raise StepError(f"The run did not start ({failed}): {error}")
         if chosen is None:
             if not runs:
                 raise StepError(f"{self.workspace} has no AutoCode run yet; start one")
             if len(runs) > 1:
-                raise StepError(f"name the run: {self.workspace} has {len(runs)} runs ({', '.join(map(str, runs))})")
+                raise StepError(
+                    f"name the run with --run-dir RUN: {self.workspace} has {len(runs)} runs "
+                    f"({', '.join(map(str, runs))})"
+                )
             named = runs[0]
         else:
             named = Path(chosen).expanduser().resolve()
@@ -379,6 +391,24 @@ class AgentStep:
                 raise StepError(f"{named} is not a run in {self.workspace}")
         self.run_dir = named
         return named
+
+    def _failed_start(self) -> Path | None:
+        """The workspace's latest launch when it was a start whose work ended before saving a run, else None."""
+        launched = background.launched_runs(self.workspace)
+        if not launched:
+            return None
+        latest = launched[-1].resolve()
+        launch = background.state(self.workspace, latest) or {}
+        if launch.get("operation") != "start" or launch.get("state") in (None, "working") or self._saved(latest):
+            return None
+        # A run saved since (another client's start, or an older run taken further) is newer news.
+        try:
+            asked = (self.workspace / background.RECORDS / f"{latest.name}.request.json").stat().st_mtime
+            if any(Path(run).stat().st_mtime > asked for run in TaskRun.runs_in(self.workspace)):
+                return None
+        except OSError:
+            return None
+        return latest
 
     def _starting(self) -> list[Path]:
         return [
@@ -592,8 +622,18 @@ def parser() -> argparse.ArgumentParser:
     )
     command.add_argument("--workspace", default=".", help="the repository the run works in (default: here)")
     command.add_argument("--run-dir", help="the run to act on (default: the workspace's only run)")
+    # The same two options are taken after the step's name too (`status --run-dir RUN`), where an agent told
+    # to "add --run-dir" puts them; there they were refused as unrecognized arguments. SUPPRESS keeps a step
+    # that does not name them from replacing what was given before the step's name.
+    where = argparse.ArgumentParser(add_help=False)
+    where.add_argument("--workspace", default=argparse.SUPPRESS, help="the repository the run works in")
+    where.add_argument("--run-dir", default=argparse.SUPPRESS, help="the run to act on")
     steps = command.add_subparsers(dest="step", required=True)
-    start = steps.add_parser("start", help="start a run; engine, model and budget flags follow --")
+
+    def step(name: str, **kwargs) -> argparse.ArgumentParser:
+        return steps.add_parser(name, parents=[where], **kwargs)
+
+    start = step("start", help="start a run; engine, model and budget flags follow --")
     start.add_argument("brief", help="the request; '-' reads it from standard input")
     start.add_argument(
         "--workflow", choices=WORKFLOWS, help="name the kind of job instead of having Requirements name it"
@@ -603,13 +643,13 @@ def parser() -> argparse.ArgumentParser:
         metavar="ID",
         help="the run mode the person chose, by its `autocode modes list` id (default: its default)",
     )
-    status = steps.add_parser("status", help="where the run stands (reads only)")
+    status = step("status", help="where the run stands (reads only)")
     status.add_argument("--full", action="store_true", help="add the whole status view")
-    approve = steps.add_parser("approve", help="approve the displayed plan, then continue")
+    approve = step("approve", help="approve the displayed plan, then continue")
     approve.add_argument(
         "token", help=f"needs.token from the view the person approved; '-' reads {APPROVE_TOKEN_VARIABLE}"
     )
-    answer = steps.add_parser("answer", help="answer a question (or several), then continue once none are left")
+    answer = step("answer", help="answer a question (or several), then continue once none are left")
     answer.add_argument("question_id", help="the id of the question in needs.questions")
     answer.add_argument("text", help="the person's answer")
     answer.add_argument(
@@ -624,16 +664,16 @@ def parser() -> argparse.ArgumentParser:
     answer.add_argument(
         "--token", required=True, help=f"needs.resolver_token from the view; '-' reads {RESOLVER_TOKEN_VARIABLE}"
     )
-    revise = steps.add_parser("revise", help="send the person's changes to the plan; a revised plan follows")
+    revise = step("revise", help="send the person's changes to the plan; a revised plan follows")
     revise.add_argument("text", help="what the person wants changed in the plan, in their words")
-    follow = steps.add_parser("follow-up", help="ask a finished run for the next change, on the same branch")
+    follow = step("follow-up", help="ask a finished run for the next change, on the same branch")
     follow.add_argument("text", help="the person's next request, in their words")
-    proceed = steps.add_parser("continue", help="continue a run that needs nothing from anyone")
-    pause = steps.add_parser("pause", help="pause the working run after its current step, as the person asked")
+    proceed = step("continue", help="continue a run that needs nothing from anyone")
+    pause = step("pause", help="pause the working run after its current step, as the person asked")
     pause.add_argument("--now", action="store_true", help="end the running step now instead (the view's stop_now)")
-    resume = steps.add_parser("resume", help="resume a run the person paused, as the person asked")
-    steps.add_parser("pr", help="push a finished run's branch and open or update its draft pull request, as asked")
-    changes = steps.add_parser("changes", help="what the run has changed so far, as a diff (reads only)")
+    resume = step("resume", help="resume a run the person paused, as the person asked")
+    step("pr", help="push a finished run's branch and open or update its draft pull request, as asked")
+    changes = step("changes", help="what the run has changed so far, as a diff (reads only)")
     changes.add_argument("--working", action="store_true", help="what the running Builder has changed so far")
     for working in (start, status, approve, revise, follow, answer, proceed, pause, resume):
         working.add_argument(
@@ -643,7 +683,7 @@ def parser() -> argparse.ArgumentParser:
             metavar="SECONDS",
             help="wait up to SECONDS for the run's next stop before printing (default: print at once)",
         )
-    evidence = steps.add_parser("evidence", help="the completed run's evidence report")
+    evidence = step("evidence", help="the completed run's evidence report")
     evidence.add_argument("--markdown", action="store_true", help="print the report itself instead of JSON")
     return command
 

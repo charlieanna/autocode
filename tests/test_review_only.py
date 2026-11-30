@@ -94,8 +94,10 @@ class WriteGuardTests(unittest.TestCase):
     def test_an_uncommitted_change_under_review_is_put_back_as_the_review_found_it(self):
         (self.workspace / "app.py").write_text("print('the change under review')\n")
         (self.workspace / "new.py").write_text("added by the change\n")
-        review_only.capture_start(self.state, self.workspace)
-        review_only.capture_start(self.state, self.workspace)  # once: a second Builder prompt keeps the first start
+        review_only.capture_start(self.state, self.workspace, builder=True)
+        review_only.capture_start(
+            self.state, self.workspace, builder=True
+        )  # once: a second Builder prompt keeps the first start
         self.assertTrue(self.state["review_only"]["start"])
         record = self.attempt(1)
         (self.workspace / "new.py").unlink()
@@ -109,7 +111,7 @@ class WriteGuardTests(unittest.TestCase):
 
     def test_a_follow_up_turn_refreshes_the_snapshot_and_keeps_it_fixed_across_retries(self):
         (self.workspace / "app.py").write_text("print('turn 0 under review')\n")
-        review_only.capture_start(self.state, self.workspace)
+        review_only.capture_start(self.state, self.workspace, builder=True)
         turn0_commit = self.state["review_only"]["start"]
 
         # Between turns the person edits app.py and adds a new uncommitted file, then sends a follow-up.
@@ -123,7 +125,7 @@ class WriteGuardTests(unittest.TestCase):
         self.state["goal_contract"] = {"hash": "plan-2"}
 
         # First Builder launch in Turn 1 refreshes the snapshot; a retry within Turn 1 keeps it fixed.
-        review_only.capture_start(self.state, self.workspace)
+        review_only.capture_start(self.state, self.workspace, builder=True)
         turn1_commit = self.state["review_only"]["start"]
         self.assertNotEqual(turn0_commit, turn1_commit)
 
@@ -139,7 +141,7 @@ class WriteGuardTests(unittest.TestCase):
 
         # Builder attempt 2 within Turn 1 calls capture_start again: the Turn 1 snapshot stays fixed.
         (self.workspace / "app.py").write_text("print('corrupted before retry')\n")
-        review_only.capture_start(self.state, self.workspace)
+        review_only.capture_start(self.state, self.workspace, builder=True)
         self.assertEqual(turn1_commit, self.state["review_only"]["start"])
         record2 = self.attempt(2)
         self.assertTrue(review_only.check_writes(self.state, record2, self.workspace))
@@ -152,7 +154,7 @@ class WriteGuardTests(unittest.TestCase):
         subprocess.run([*git, "add", "clean.py"], check=True)
         subprocess.run([*git, "commit", "-q", "-m", "add clean"], check=True)
         (self.workspace / "app.py").write_text("print('turn 0')\n")
-        review_only.capture_start(self.state, self.workspace)
+        review_only.capture_start(self.state, self.workspace, builder=True)
         (self.workspace / "app.py").write_text("print('turn 1 user edit')\n")
         # Add a nested git repository so capture_tree cannot snapshot Turn 1 as a single tree.
         nested = self.workspace / "subrepo"
@@ -165,7 +167,7 @@ class WriteGuardTests(unittest.TestCase):
 
         self.state["turns"] = [{"stage_index": 1}]
         self.state["goal_contract"] = {"hash": "plan-2"}
-        review_only.capture_start(self.state, self.workspace)
+        review_only.capture_start(self.state, self.workspace, builder=True)
         self.assertNotIn("start", self.state["review_only"])
         self.assertTrue(self.state["review_only"].get("start_error"))
 
@@ -191,6 +193,37 @@ class WriteGuardTests(unittest.TestCase):
         self.assertFalse(review_only.check_writes(self.state, record, self.workspace))
         self.assertFalse(review_only.check_writes({"settings": {}}, self.attempt(1), self.workspace))
         self.assertEqual("print('edited 1')\n", (self.workspace / "app.py").read_text(), "only Review only guards")
+
+    def stage(self, kind):
+        """A stage of the turn as the runner records one: its before-snapshot, after the review's start is taken."""
+        review_only.capture_start(self.state, self.workspace, builder=kind == "builder")
+        ref = self.root / f"stage-{len(self.state.setdefault('stages', []))}.json"
+        ref.write_text(json.dumps(util.snapshot(self.workspace)))
+        self.state["stages"].append({"stage": kind, "before_ref": str(ref)})
+
+    def test_an_edit_the_person_makes_before_the_builder_is_the_change_under_review(self):
+        # Seen 2026-11-30: Claude Code fixed what AutoCode's planner found in its change while the plan waited for
+        # approval. The review approved the fix, then completion was refused because "this one changed
+        # expenses/cli.py", with rework to put the person's own fix back.
+        (self.workspace / "app.py").write_text("print('the change under review')\n")
+        self.stage("requirements_gather")
+        self.stage("draft_plan")
+        (self.workspace / "app.py").write_text("print('fixed while the plan waited')\n")  # the person's edit
+        self.stage("review_plan")
+        self.stage("builder")
+        (self.workspace / "review").mkdir()
+        (self.workspace / "review" / "findings.json").write_text("{}")
+        self.assertTrue(review_only.ready(self.state, util.snapshot(self.workspace)))
+        self.assertEqual("", review_only.rejection(self.state, util.snapshot(self.workspace)))
+
+        # From the Builder on the start is fixed: a later stage keeps it, and a write after it is still refused.
+        start = self.state["review_only"]["start"]
+        (self.workspace / "app.py").write_text("print('written after the Builder started')\n")
+        self.stage("tester")
+        self.assertEqual(start, self.state["review_only"]["start"])
+        self.assertIn("app.py", review_only.rejection(self.state, util.snapshot(self.workspace)))
+        self.assertEqual(["app.py"], review_only.restore_from_start(self.state, self.workspace, ["app.py"])[0])
+        self.assertEqual("print('fixed while the plan waited')\n", (self.workspace / "app.py").read_text())
 
     def test_completion_is_refused_while_the_turn_changed_a_file_outside_review(self):
         before = util.snapshot(self.workspace)

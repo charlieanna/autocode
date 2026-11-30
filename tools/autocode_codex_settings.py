@@ -58,7 +58,9 @@ def billing_refusal(settings) -> str | None:
         problems.append(
             "an OpenAI API key is set in the environment AutoCode starts from (" + " or ".join(KEY_VARIABLES) + ")"
         )
-        fixes.append("remove that variable from the shell profile or launcher that sets it, then restart VS Code")
+        fixes.append(
+            "remove that variable from the shell profile or launcher that sets it, then start AutoCode again from a new shell or agent session"
+        )
     if settings.get("model_provider") not in (None, "openai") or settings.get("openai_base_url"):
         problems.append("Codex's config.toml points it at another provider or endpoint")
         fixes.append("remove model_provider and openai_base_url from Codex's config.toml")

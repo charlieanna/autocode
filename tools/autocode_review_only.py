@@ -23,7 +23,8 @@ Chosen when a new run starts and saved as ``settings.review_only``; a saved run 
 follow-up turn in the same chat is review-only too. "Fix them" belongs in a new chat on a lane that builds.
 
 State key written here: ``review_only`` = {"start": the saved workspace's Git commit, "start_turn": the turn index
-that captured it, "builder_edits": [{"turn", "contract_hash", "paths", "resolved"?}], "findings": the latest
+that captured it, "start_stage": the index of the stage it was taken before, "fixed": whether a Builder launch
+fixed it for the turn, "builder_edits": [{"turn", "contract_hash", "paths", "resolved"?}], "findings": the latest
 Builder's summary of ``REPORT`` or None, "findings_turn": the turn index that recorded it}. Read here, by
 autocode_chat_history and by the completion gate. Imports only lower-level modules.
 """
@@ -147,22 +148,29 @@ def start_commit(state: RunState) -> str | None:
     return commit if isinstance(commit, str) and commit and entry.get("start_turn", 0) == _turn(state) else None
 
 
-def capture_start(state: RunState, workspace, directory=None) -> None:
-    """Save the workspace as the review found it, once per turn, before that turn's stages run.
+def capture_start(state: RunState, workspace, directory=None, *, builder: bool = False) -> None:
+    """Save the workspace as the review found it, before each stage of a turn until its first Builder launch.
 
-    Every file outside WRITES must stay as this turn found it; ``restore_from_start`` puts one back from this
-    object across retries within the turn, while a follow-up turn captures the workspace anew so edits made
-    between turns are kept and treated by the proof as the code under review. A workspace Git cannot capture
-    (a nested repository) keeps the attempt-snapshot restore of stray_writes."""
+    Every file outside WRITES must stay as the Builder found it; ``restore_from_start`` puts one back from this
+    object across retries within the turn, and ``changed_outside`` compares completion with the stage it was
+    taken before. Until the turn's first Builder (``builder``) no stage may write, so a change found then is the
+    person's: an agent that fixed what the planner found while the plan waited for approval had its own fix
+    refused at completion as the run's write, with rework to put it back. From the Builder on the object stays
+    fixed for the turn, and a follow-up turn captures the workspace anew, so edits made between turns are kept
+    and treated by the proof as the code under review. A workspace Git cannot capture (a nested repository)
+    keeps the attempt-snapshot restore of stray_writes."""
     if not enabled(state):
         return
     turn = _turn(state)
     entry = state.setdefault("review_only", {"builder_edits": [], "findings": None})
-    if entry.get("start_turn", 0) == turn and ("start" in entry or "start_error" in entry):
+    # A run saved before ``fixed`` existed keeps the start it took.
+    if entry.get("start_turn", 0) == turn and ("start" in entry or "start_error" in entry) and entry.get("fixed", True):
         return
     entry.pop("start", None)
     entry.pop("start_error", None)
     entry["start_turn"] = turn
+    entry["fixed"] = builder
+    entry["start_stage"] = len(state.get("stages") or [])
     try:
         commit = code_checkpoints.capture_tree(workspace, source_snapshot.snapshot(workspace), directory)
         ref = f"refs/autocode/review-only/{util.digest(str(Path(workspace).resolve()))[:20]}/turn-{turn}"
@@ -329,6 +337,9 @@ def changed_outside(state: RunState, current) -> list[str]:
         return []
     turns = state.get("turns") or []
     start = turns[-1].get("stage_index") if turns else 0
+    entry = state.get("review_only") or {}
+    if entry.get("start_turn", 0) == _turn(state) and isinstance(entry.get("start_stage"), int):
+        start = entry["start_stage"]  # the stage the review's start was taken before (capture_start)
     if not isinstance(start, int):
         return []
     first = next(

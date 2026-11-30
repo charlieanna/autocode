@@ -58,6 +58,7 @@ extend-exclude = [
     # A pinned real repository's own files in its own style (scenarios/harness/pinned_seed.py, #2944).
     "scenarios/catalog/*-realrepo-*/reference",
     "scenarios/catalog/*-realrepo-*/broken",
+    "scenarios/catalog/*-realrepo-*/hidden",
 ]
 
 [tool.ruff.lint]

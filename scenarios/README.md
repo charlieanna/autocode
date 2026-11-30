@@ -866,8 +866,9 @@ $PY scenarios/run.py compare bugfix-iso-weeks feature-timesheet-by-project \
 ```
 
 - **The agent:** `--baseline` picks `opencode` (the default, and AutoCode's
-  default engine) or `codex`. Each is launched with the same command line
-  AutoCode uses for that engine.
+  default engine), `codex`, `kilocode` or `claude`. Each is launched with the same command line
+  AutoCode uses for that engine; `claude` is one `claude -p` call with the tools and edit permissions of
+  AutoCode's own Claude Code Builder, and its log keeps the call's `total_cost_usd`.
   - The opencode agent defaults to the profile's builder model;
     `--baseline-model` overrides it.
   - `--baseline-command 'CMD {project} {model}'` runs any other agent, with
@@ -1159,6 +1160,50 @@ Rules for oracles, so a verdict means something:
   (`mentions`), accept several phrasings and pair each "finds X" check with a
   "does not invent Y" check.
 - For a read-only job, end with `only_changed_under(project, "<report dir>/")`.
+
+## Replaying upstream fixes
+
+A `bugfix-realrepo-*` case can be a real bug that an open-source project already fixed. The maintainer's
+merged fix is the right answer to compare against: their regression tests are the holdout, and their change
+is the size a fix needs. `scenarios/oss_replay.py add` makes such a case from the fix commit (a squash
+commit or a pull request's merge commit) using Git alone:
+
+```sh
+$PY scenarios/oss_replay.py add --git https://github.com/go-chi/chi.git --commit FIX_SHA --pr 1085 \
+    --id bugfix-realrepo-chi-tee-byte-count --title "..." --brief brief.txt \
+    --test "go test ./..." --requires go
+$PY scenarios/run.py check bugfix-realrepo-chi-tee-byte-count
+```
+
+- **Seed:** the fix commit's first parent, pinned in `[seed]`.
+- **Holdout:** `hidden/` is the maintainer's test files at the fix. The oracle (`replay_checks`) lays them
+  over a scratch copy of the delivery at their own paths and runs only them (`--holdout`, derived for
+  `go test` and pytest: the fix's new Go tests by name, or its pytest files). It also runs the project's
+  own suite (`--test`) as delivered, and refuses a delivery that deleted a test file of the seed.
+- **Reference and control:** `reference/` is every file the fix changed; `broken/tests-only/` is its tests
+  without the fix.
+- **Brief:** written by a person from the bug report, describing what goes wrong, never how the fix works.
+  `add` refuses a brief that names a code name (snake_case or camelCase) the fix introduced. Name the
+  test command in it, as a person would.
+- **Requirements:** `requires` names tools on PATH and, as `python3:MODULE`, the test dependencies a
+  Python project's suite imports; a case whose requirement is missing is skipped like a missing toolchain.
+  The case runs the project's suite with whatever interpreter is on PATH, so install those dependencies
+  there.
+
+Run the cases with `run` or `compare` like any other (one call per case runs both arms on the same
+delivery oracle; `--baseline claude --baseline-model MODEL` is a single-pass Claude Code). Then:
+
+```sh
+$PY scenarios/oss_replay.py score OUT      # writes OUT/SCORECARD.md and OUT/SCORECARD.json
+```
+
+One row per delivery: whether the maintainer's tests passed, whether the suite passed, whether the run
+claimed completion and where it stopped otherwise, the delivered implementation's changed lines against the
+maintainer's (non-test source files only, so changelogs and the delivery's own tests do not count), how
+many of the maintainer's files it changed, cost and minutes. The size ratio is a measure, not a gate.
+
+These are public historical fixes, so a model may have seen them; prefer fixes merged after the models'
+training cutoff, and read a pass as "can fix this kind of bug", not as a contamination-free result.
 
 ## Relation to older harnesses
 

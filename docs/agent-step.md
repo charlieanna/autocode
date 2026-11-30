@@ -42,7 +42,10 @@ shows you these at each stop.
   view you answered. Several answers to questions of the same request go in one
   call (`answer ID TEXT --and ID TEXT`, MCP `answers`), under that one token; the
   questions left return under a new token. When none are left, the run continues on
-  its own.
+  its own. When the person takes the recommended answer, or only says yes to the
+  question that confirms what Requirements understood, the agent passes the question's
+  `proposed_default` (`plan` for that confirmation): any other words are read as a change,
+  so Requirements runs again and asks once more.
 - **Continue** works only when `needs.kind` is `continue`: the run needs nothing
   from anyone.
 - **Pause** (`pause`, or `stop_now` to end the running step at once) works only
@@ -191,6 +194,17 @@ For Codex, add it once:
 
 ```sh
 codex mcp add autocode -- autocode mcp
+```
+
+Use the MCP server from Codex rather than the skill. The skill's steps start and supervise
+model processes, which Codex's sandbox refuses ("Cannot enumerate provider processes"), so
+each step would have to run outside the sandbox; the MCP server runs outside it already.
+Keep `wait_seconds` below Codex's tool timeout for the server (`tool_timeout_sec`, 60 seconds
+unless you set it). To try it without changing Codex's configuration:
+
+```sh
+codex exec -c 'mcp_servers.autocode.command="autocode"' \
+  -c 'mcp_servers.autocode.args=["mcp","--workspace","."]' "Use the autocode tools to ..."
 ```
 
 For Claude Code (`.mcp.json`) or Cursor (`.cursor/mcp.json` in the project, or `~/.cursor/mcp.json` globally), add:

@@ -25,6 +25,10 @@ FAKE_AGENT = Path(__file__).resolve().parent / "fake_agent.py"
 CLAIMED = "COMPLETE"  # what an agent that exits 0 claims, in verdict.judge's terms
 STOPPED = "PAUSED_BASELINE_EXIT"  # a nonzero exit or a timeout: the agent did not claim completion
 
+# A Claude Code session's own identity, which a nested call must not inherit or it is not a session of its own
+# (the variables tools/providers/claude.py removes for AutoCode's stages).
+SESSION_IDENTITY = ("CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_REMOTE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSION")
+
 PRESETS = {
     "codex": lambda project, model: [
         "codex",
@@ -41,6 +45,32 @@ PRESETS = {
         "run",
         "--dir",
         str(project),
+        *(["--model", model] if model else []),
+    ],
+    # Claude Code in one call, with the tools and permissions AutoCode gives its own Claude Code Builder
+    # (tools/providers/claude.py): edits accepted inside the project, no MCP servers or slash commands, no
+    # commits. --output-format json puts the call's total_cost_usd in the saved log.
+    "claude": lambda project, model: [
+        "claude",
+        "-p",
+        "--output-format",
+        "json",
+        "--setting-sources",
+        "project",
+        "--strict-mcp-config",
+        "--disable-slash-commands",
+        "--tools",
+        "Bash,Read,Edit,Write,Glob,Grep",
+        "--allowedTools",
+        "Read",
+        "Grep",
+        "Glob",
+        "Bash",
+        "--disallowedTools",
+        "Bash(git commit:*)",
+        "Bash(git push:*)",
+        "--permission-mode",
+        "acceptEdits",
         *(["--model", model] if model else []),
     ],
     "kilocode": lambda project, model: [
@@ -81,7 +111,7 @@ def run(argv: list[str], project: Path, brief: str, log: Path, *, env: dict, tim
             input=brief,
             capture_output=True,
             text=True,
-            env={**os.environ, **env},
+            env={key: value for key, value in {**os.environ, **env}.items() if key not in SESSION_IDENTITY},
             timeout=timeout_seconds,
         )
         exit_code, stdout, stderr = proc.returncode, proc.stdout, proc.stderr
