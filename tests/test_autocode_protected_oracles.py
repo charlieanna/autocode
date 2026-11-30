@@ -1573,9 +1573,10 @@ class AuthenticatedBaseFailureTests(unittest.TestCase):
         self.assertEqual("FAIL", receipt["verdict"])
         self.assertNotIn("preexisting_failures", receipt)
 
-    def test_base_failure_with_a_different_detail_is_refused(self):
-        # The original test fails on base and on the candidate, but the change moved the failure (another
-        # value): the authenticated base output differs, so it stays the change's.
+    def test_a_test_failing_on_the_base_with_another_message_is_excused(self):
+        # The original test fails on the base (10 != 20) and with the change (30 != 20). It asserted nothing
+        # that held before the change, so the base explains it test by test, whatever its message: messages
+        # carry run-specific detail (a Go panic's addresses, a timestamp) that no rule lists for every runner.
         original = (
             "import unittest\nfrom layout import height\n"
             "class LayoutTests(unittest.TestCase):\n"
@@ -1583,6 +1584,19 @@ class AuthenticatedBaseFailureTests(unittest.TestCase):
         )
         self.bind(original, "def height():\n    return 10\n")
         self.change(original + self.POSITIVE, "def height():\n    return 30\n")
+        result = self.replay(base_run=self.base_run())
+        self.assertEqual("PASS", result["verdict"], result)
+        self.assertEqual("per_test", result["preexisting_failures"]["comparison"])
+
+    def test_a_test_passing_on_the_base_that_the_change_makes_skip_is_refused(self):
+        # The pre-existing failure is authenticated, but the change makes another original test, which passes
+        # on the base, skip instead: a test that stops passing is the change's, never excused.
+        width = "\n    def test_width(self):\n        self.assertGreater(height(), 0)\n"
+        self.bind(self.MISSING + width, "def height():\n    return 20\n")
+        self.change(
+            self.MISSING + width + self.POSITIVE,
+            "import unittest\ndef height():\n    raise unittest.SkipTest('no height')\n",
+        )
         with self.assertRaises(guard.commands.OriginalGateFailure):
             self.replay(base_run=self.base_run())
         receipt = json.loads(max((self.run / "replays").glob("protected-tests/*/receipt.json")).read_text())
@@ -1598,10 +1612,10 @@ class AuthenticatedBaseFailureTests(unittest.TestCase):
         with self.assertRaises(guard.commands.OriginalGateFailure):
             self.replay(base_run=self.base_run())
 
-    def test_a_changed_value_that_still_fails_is_not_excused(self):
-        # The original test fails identically on the unchanged base and the candidate still fails the same
-        # test name, but the change moved the assertion to another wrong value. The candidate's failure is
-        # not the authenticated base failure (its failure block differs), so it stays the change's (#3944).
+    def test_a_changed_assertion_on_a_test_failing_on_the_base_is_excused(self):
+        # The candidate edits an original test that fails on the unchanged base (40 -> 30), and it still fails.
+        # The original half runs the original assertion, which fails on the base and with the change alike, so
+        # the edit hid nothing: the base explains both halves' failure of that test.
         original = (
             "import unittest\nfrom layout import height\n"
             "class LayoutTests(unittest.TestCase):\n"
@@ -1614,11 +1628,180 @@ class AuthenticatedBaseFailureTests(unittest.TestCase):
             "    def test_height(self):\n        self.assertEqual(height(), 30)\n",
             "def height():\n    return 20\n",
         )
+        result = self.replay(base_run=self.base_run())
+        self.assertEqual("PASS", result["verdict"], result)
+        self.assertEqual(["test_layout.LayoutTests.test_height"], result["preexisting_failures"]["tests"])
+
+    def test_a_runner_that_names_no_test_on_the_base_is_compared_by_whole_output(self):
+        # Where the base run names no complete per-test results, the halves are compared with it by whole
+        # output, as before: another failure message there is the change's.
+        import autocode_base_command as base_command
+
+        original = (
+            "import unittest\nfrom layout import height\n"
+            "class LayoutTests(unittest.TestCase):\n"
+            "    def test_height(self):\n        self.assertEqual(height(), 20)\n"
+        )
+        self.bind(original, "def height():\n    return 10\n")
+        self.change(original + self.POSITIVE, "def height():\n    return 30\n")
+
+        def unnamed(*args, **kwargs):
+            return {
+                **base_command.run(*args, **kwargs, base=self.base, dependencies_from=str(self.project)),
+                "results": None,
+            }
+
         with self.assertRaises(guard.commands.OriginalGateFailure):
-            self.replay(base_run=self.base_run())
+            self.replay(base_run=unnamed)
         receipt = json.loads(max((self.run / "replays").glob("protected-tests/*/receipt.json")).read_text())
-        self.assertEqual("FAIL", receipt["verdict"])
         self.assertNotIn("preexisting_failures", receipt)
+
+
+class PerTestBaseFailureTests(unittest.TestCase):
+    """A pre-existing failure is recognized by per-test outcome on every runner the replay instruments
+    (cobra's TestFailGenFishCompletionFile, which fails whenever tests run as root). The base copy runs the
+    command the way both halves run it, so Go's ``go test -json`` and node:test's reporter name their tests on
+    all three runs; whole outputs differ between runs (timestamps, panic addresses) and never decide."""
+
+    def setUp(self):
+        import functools
+
+        import autocode_base_command as base_command
+
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.project = Path(temp.name).resolve() / "project"
+        self.project.mkdir()
+        self.run = self.project / ".autocode/runs/protected"
+        self.base_run = lambda: functools.partial(base_command.run, base=self.base, dependencies_from=str(self.project))
+
+    def bind(self, files, command):
+        for name, text in files.items():
+            (self.project / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.project / name).write_text(text)
+        git = ["git", "-C", str(self.project), "-c", "user.name=Fixture", "-c", "user.email=f@example.test"]
+        subprocess.run(["git", "init", "-q", str(self.project)], check=True)
+        subprocess.run([*git, "add", "."], check=True)
+        subprocess.run([*git, "commit", "-qm", "original"], check=True)
+        self.base = subprocess.run(
+            [*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+        self.state = {"settings": {}, "run_dir": str(self.run), "workspace": str(self.project)}
+        guard.reconcile(
+            self.state,
+            self.state["settings"],
+            SimpleNamespace(run_dir=None),
+            self.project,
+            self.run,
+            is_test_path=verify.is_test_path,
+            discover_command=lambda: command,
+        )
+
+    def change(self, files):
+        for name, text in files.items():
+            (self.project / name).write_text(text)
+
+    def replay(self):
+        return guard.replay(
+            self.state, self.project, self.run / "replays", verify.scratch_run, timeout=120, base_run=self.base_run()
+        )
+
+    def receipt(self):
+        return json.loads(max((self.run / "replays").glob("protected-tests/*/receipt.json")).read_text())
+
+    def assert_excused(self, result, tests):
+        self.assertEqual("PASS", result["verdict"], result)
+        self.assertEqual(tests, result["preexisting_failures"]["tests"])
+        self.assertEqual("per_test", result["preexisting_failures"]["comparison"])
+        self.state["validation"] = {
+            "check_replay": {"protected_tests": result, "verdict": "PASS", "source_revision": result["source_revision"]}
+        }
+        self.assertTrue(guard.ready(self.state, result["source_revision"]))
+
+    # Go: a panicking test (as cobra's does under root) ends its package; the halves and the base differ in
+    # every timestamp and panic address, and only the per-test outcomes can be compared.
+    GO = {
+        "go.mod": "module example.com/layout\n\ngo 1.21\n",
+        "layout.go": "package layout\n\nfunc Height() int { return 20 }\n",
+        "a_test.go": (
+            'package layout\n\nimport "testing"\n\n'
+            "func TestWidth(t *testing.T) {\n\tif Height() <= 0 {\n\t\tt.Fatal(Height())\n\t}\n}\n"
+        ),
+        "z_test.go": (
+            'package layout\n\nimport "testing"\n\n'
+            "func TestAsRoot(t *testing.T) {\n\tvar seen map[string]int\n\tseen[t.Name()]++\n}\n"
+        ),
+    }
+    POSITIVE_GO = "\nfunc TestPositive(t *testing.T) {\n\tif Height() != 40 {\n\t\tt.Fatal(Height())\n\t}\n}\n"
+
+    @unittest.skipUnless(shutil.which("go"), "go is not installed")
+    def test_go_panic_that_fails_on_the_base_is_excused_by_per_test_outcome(self):
+        self.bind(self.GO, "go test ./...")
+        self.change(
+            {
+                "a_test.go": self.GO["a_test.go"] + self.POSITIVE_GO,
+                "layout.go": self.GO["layout.go"].replace("20", "40"),
+            }
+        )
+        self.assert_excused(self.replay(), ["example.com/layout::TestAsRoot"])
+
+    @unittest.skipUnless(shutil.which("go"), "go is not installed")
+    def test_go_test_that_passes_on_the_base_and_fails_with_the_change_is_refused(self):
+        # The same pre-existing panic, but the change also breaks TestWidth, which passes on the base.
+        self.bind(self.GO, "go test ./...")
+        self.change(
+            {
+                "a_test.go": self.GO["a_test.go"] + self.POSITIVE_GO,
+                "layout.go": self.GO["layout.go"].replace("20", "-1"),
+            }
+        )
+        with self.assertRaises(guard.commands.OriginalGateFailure):
+            self.replay()
+        self.assertNotIn("preexisting_failures", self.receipt())
+
+    # node:test, through its own reporter: the same mechanism, another runner and language.
+    NODE = {
+        "package.json": '{"name": "layout", "private": true, "scripts": {"test": "node --test"}}\n',
+        "layout.js": "exports.height = () => 20;\n",
+        "test/a.test.js": (
+            "const test = require('node:test');\nconst assert = require('node:assert');\n"
+            "const { height } = require('../layout');\n"
+            "test('width', () => assert.ok(height() > 0));\n"
+        ),
+        "test/z.test.js": (
+            "const test = require('node:test');\n"
+            "test('as root', () => { if (process.getuid && process.getuid() >= 0) throw new Error('root'); });\n"
+        ),
+    }
+    POSITIVE_NODE = "test('positive', () => assert.strictEqual(height(), 40));\n"
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_node_test_that_fails_on_the_base_is_excused_by_per_test_outcome(self):
+        self.bind(self.NODE, "node --test")
+        self.change(
+            {
+                "test/a.test.js": self.NODE["test/a.test.js"] + self.POSITIVE_NODE,
+                "layout.js": "exports.height = () => 40;\n",
+            }
+        )
+        result = self.replay()
+        self.assertEqual("PASS", result["verdict"], result)
+        self.assertEqual("per_test", result["preexisting_failures"]["comparison"])
+        self.assertEqual(1, len(result["preexisting_failures"]["tests"]))
+        self.assertIn("as root", result["preexisting_failures"]["tests"][0])
+
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_node_test_that_passes_on_the_base_and_fails_with_the_change_is_refused(self):
+        self.bind(self.NODE, "node --test")
+        self.change(
+            {
+                "test/a.test.js": self.NODE["test/a.test.js"] + self.POSITIVE_NODE,
+                "layout.js": "exports.height = () => -1;\n",
+            }
+        )
+        with self.assertRaises(guard.commands.OriginalGateFailure):
+            self.replay()
+        self.assertNotIn("preexisting_failures", self.receipt())
 
 
 if __name__ == "__main__":

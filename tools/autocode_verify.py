@@ -1622,36 +1622,17 @@ def scratch_run(
                 acceptance_preflight=acceptance_preflight,
             )
         else:
-            # A command naming the workspace's absolute path runs against the copy, never the workspace.
-            for root in dict.fromkeys((str(workspace.resolve()), str(workspace))):
-                command = command.replace(root, str(tree))
-            framework = command_framework(command) or package_scope.recognize(command, command_framework)
-            if framework is None and check_kind in ("full_suite", "named_regression", "named_guard"):
-                # The project's runner holds the check to per-test results only when, run this way, it
-                # reports them. Maven, Gradle, make and the other runners that name no test are judged by
-                # their exit code, as the regression proof judges them (autocode_runner_reports).
-                detected = detect_framework(tree, python=python or python_for(workspace))
-                if detected is not None and expects_results(detected, command, tree, scripts=native_execution is None):
-                    framework = detected
-            framework = toolchain_suite.with_project_build(
-                framework, lambda root: detect_framework(root, python=python or python_for(workspace)), tree
-            )
-            receipt = scratch_suites.command_check(
+            receipt = check_in_tree(
+                workspace,
                 tree,
-                tests,
-                framework,
+                run_dir,
                 command,
-                lambda found, selected, label: suite(
-                    found, selected, tree, run_dir, label, timeout=timeout, native_execution=native_execution
-                ),
-                lambda selected: run_command(
-                    selected, tree, run_dir / "scratch-command.log", timeout=timeout, native_execution=native_execution
-                ),
-                expects_results,
-                schedule.complete_results,
+                tests=tests,
+                timeout=timeout,
+                python=python,
                 check_kind=check_kind,
                 acceptance_preflight=acceptance_preflight,
-                native=native_execution is not None,
+                native_execution=native_execution,
             )
         return {
             **receipt,
@@ -1671,6 +1652,57 @@ def scratch_run(
                 remove_tree(workspace, tree)
             if changed_review_source:
                 raise ValueError("Review probes changed their source or delivered tests during execution")
+
+
+def check_in_tree(
+    workspace,
+    tree,
+    run_dir,
+    command,
+    *,
+    timeout,
+    tests=(),
+    python=None,
+    check_kind="command",
+    acceptance_preflight=False,
+    native_execution=None,
+) -> dict:
+    """``command``'s receipt in the prepared copy ``tree``, run as every scratch check runs it: a recognized
+    runner instrumented to name its tests. A base copy's run (autocode_base_command) is this same run, so
+    its receipt names the tests the candidate's does and the two can be compared test by test."""
+    workspace, run_dir = Path(workspace), Path(run_dir)
+    suite = source_binding.runner(run_suite, workspace)
+    # A command naming the workspace's absolute path runs against the copy, never the workspace.
+    for root in dict.fromkeys((str(workspace.resolve()), str(workspace))):
+        command = command.replace(root, str(tree))
+    framework = command_framework(command) or package_scope.recognize(command, command_framework)
+    if framework is None and check_kind in ("full_suite", "named_regression", "named_guard"):
+        # The project's runner holds the check to per-test results only when, run this way, it
+        # reports them. Maven, Gradle, make and the other runners that name no test are judged by
+        # their exit code, as the regression proof judges them (autocode_runner_reports).
+        detected = detect_framework(tree, python=python or python_for(workspace))
+        if detected is not None and expects_results(detected, command, tree, scripts=native_execution is None):
+            framework = detected
+    framework = toolchain_suite.with_project_build(
+        framework, lambda root: detect_framework(root, python=python or python_for(workspace)), tree
+    )
+    return scratch_suites.command_check(
+        tree,
+        tests,
+        framework,
+        command,
+        lambda found, selected, label: suite(
+            found, selected, tree, run_dir, label, timeout=timeout, native_execution=native_execution
+        ),
+        lambda selected: run_command(
+            selected, tree, run_dir / "scratch-command.log", timeout=timeout, native_execution=native_execution
+        ),
+        expects_results,
+        schedule.complete_results,
+        check_kind=check_kind,
+        acceptance_preflight=acceptance_preflight,
+        native=native_execution is not None,
+    )
 
 
 def baseline(

@@ -5,6 +5,11 @@ autocode_verify.scratch_run makes; when that check fails, autocode_base_attribut
 same command on the base revision, run here the same way: a detached worktree of the base with the run's
 dependencies, ignored launch inputs and joint inputs, the workspace's path replaced by the copy's, and a
 review follow-up's reviewed change applied as the proof applies it. The copy is removed afterwards.
+
+The command itself runs as scratch_run runs it (autocode_verify.check_in_tree): a test runner the runner
+recognizes is instrumented to name its tests (``go test -json``, a node or Jest reporter, a JUnit report).
+Run raw, the base's output had another format than the candidate's and named no test, so nothing that
+compared the two could ever find them equal (the protected-test replay on cobra, Go).
 """
 
 from __future__ import annotations
@@ -33,9 +38,10 @@ def run(
     ignored_inputs=None,
     python=None,
 ) -> dict:
-    """``command``'s receipt from a clean copy of ``base``, naming that copy as ``tree`` so its output can
-    be compared with the candidate's (autocode_base_attribution.judge). ``command`` names its own
-    interpreter, so the run's recorded ``python`` changes nothing here."""
+    """``command``'s receipt from a clean copy of ``base``, naming that copy as ``tree`` so its output and
+    per-test ``results`` can be compared with the candidate's (autocode_base_attribution.judge,
+    autocode_protected_oracles). ``python`` is the run's recorded interpreter, used only where the check
+    detects the project's runner, as scratch_run uses it."""
     workspace, run_dir = Path(workspace), Path(run_dir)
     tree = verify.make_tree(
         workspace,
@@ -49,9 +55,7 @@ def run(
     )
     try:
         joint_inputs.copy(workspace, tree)
-        for root in dict.fromkeys((str(workspace.resolve()), str(workspace))):
-            command = command.replace(root, str(tree))
-        receipt = verify.run_command(command, tree, run_dir / "base-command.log", timeout=timeout)
+        receipt = verify.check_in_tree(workspace, tree, run_dir, command, timeout=timeout, python=python)
     finally:
         verify.remove_tree(workspace, tree)
-    return {**receipt, "results": None, "error": receipt.get("error") or "", "tree": str(tree)}
+    return {**receipt, "error": receipt.get("error") or "", "tree": str(tree)}

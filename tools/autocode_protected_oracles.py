@@ -447,9 +447,10 @@ def replay(state: RunState, workspace, out, scratch_run, *, timeout, run_check=N
     ``base_run(workspace, folder, *, command, timeout)`` runs the same command once in a clean copy of
     the run's recorded base revision (autocode_base_command.run, bound by the caller). With it, an
     original half that fails is compared with that authenticated independent execution of the UNCHANGED
-    base (#3944): a failure the base has identically (whole output, not matching text) is pre-existing
-    and excused, never sent to a Builder repair or a person question about the host. Without it, or when
-    the base does not fail identically, every failure stays the change's, as before.
+    base (#3944): failures the base has too, test by test where the runner names its tests and by whole
+    output where it does not, are pre-existing and excused, never sent to a Builder repair or a person
+    question about the host. Without it, or when the base does not explain them, every failure stays the
+    change's, as before.
     """
     record = state.get("settings", {}).get("protected_tests")
     if not record:
@@ -655,8 +656,8 @@ def replay(state: RunState, workspace, out, scratch_run, *, timeout, run_check=N
             and outcomes["original"]["outcome"] == check_outcome.FAILED
             and outcomes["candidate"]["outcome"] == check_outcome.FAILED
         ):
-            # An original test that fails identically on the unchanged base is the base's failure, not the
-            # change's (#3944). Grounded in a fresh authenticated execution of the base, never matching text.
+            # An original test that fails on the unchanged base too is the base's failure, not the change's
+            # (#3944). Grounded in a fresh authenticated execution of the base, never matching text.
             # The candidate half must STILL fail on those same tests: a candidate that passes them has
             # weakened, removed or skipped the assertion, which is the change's failure, never excused.
             preexisting = _preexisting(result, base_run, workspace, directory, command, timeout)
@@ -763,18 +764,69 @@ def _strip_passing_noise(data: bytes) -> bytes:
     return _PYTEST_PASS_PHRASE.sub(b"", data)
 
 
+def _per_test(original, candidate, base):
+    """The pre-existing judgment by named test outcome, or None when the base cannot explain the failures.
+
+    All three runs named every test they ran (schedule.complete_results). Every test the original half
+    fails, the base fails too; every test the base passes, the original half passes too (none newly fails,
+    is skipped or goes missing); and the base exits as the original half does. A failure message is not
+    compared: a test that already failed on the unchanged base asserted nothing that held before the
+    change, and its message carries run-specific detail (timestamps, panic addresses, durations) that no
+    rule can list for every runner. The candidate's failing tests were already held equal to these."""
+    failed, base_failed = _failed_names(original), _failed_names(base)
+    if not failed <= base_failed or base.get("exit_code") != original.get("exit_code"):
+        return None
+    missing = set(base["results"]["passed"]) - set(original["results"]["passed"])
+    if missing:
+        return None
+    return {
+        "comparison": "per_test",
+        "reason": (
+            f"Each of these tests fails on an authenticated run of the unchanged base revision too (exit "
+            f"{base.get('exit_code')}), and every test that passes there passes with the change: the failures "
+            "were already there before this change."
+        ),
+        "base_exit_code": base.get("exit_code"),
+        "base_output_sha256": base.get("output_sha256"),
+        "base_failed": sorted(base_failed),
+    }
+
+
+def _base_explains(original, candidate, base):
+    """How the authenticated base run explains the halves' identical failures, or None.
+
+    Where the three runs name their tests, they are compared test by test (``_per_test``): the base copy
+    runs the command as the halves do (autocode_verify.check_in_tree), so this holds for every runner the
+    replay instruments, Go, node:test, Jest, Vitest, JUnit reports and Python alike. A runner that names no
+    test is compared by whole output (base_attribution.judge), as before: the original half's with its
+    timing erased, and the candidate's with only passing tests' status lines and counts erased."""
+    if all(schedule.complete_results(row) for row in (original, candidate, base)):
+        return _per_test(original, candidate, base)
+    attribution = base_attribution.judge(original, base, normalize=_strip_runner_timing)
+    if attribution.get("kind") != base_attribution.BASE:
+        return None
+    # The candidate half's failure must itself be the authenticated base failure, not a different failure
+    # of the same-named test (another value or exception).
+    if base_attribution.judge(candidate, base, normalize=_strip_passing_noise).get("kind") != base_attribution.BASE:
+        return None
+    return {
+        "comparison": "output",
+        "reason": attribution["reason"],
+        "base_exit_code": attribution.get("base_exit_code"),
+        "base_output_sha256": attribution.get("base_output_sha256"),
+        "normalized_output_sha256": attribution.get("normalized_output_sha256"),
+    }
+
+
 def _preexisting(result, base_run, workspace, directory, command, timeout):
-    """The original half's failures when an authenticated execution of the UNCHANGED base has them
-    identically (#3944), else None.
+    """The original half's failures when an authenticated execution of the UNCHANGED base has them too
+    (#3944), else None.
 
     The base runner executes the same command in a clean copy of the run's base revision; its receipt
-    must be runner-owned and its capture intact. ``base_attribution.judge`` then requires the original
-    half to fail with the SAME nonzero exit and the SAME whole output once each copy's directory is
-    replaced — a changed assertion, value, parameter, exception chain or execution source moves the
-    output and keeps the failure the change's. Matching text alone never excuses: the exemption rests on
-    the independent base execution, not on the message. The candidate half must STILL fail identically on
-    exactly those tests: a candidate that passes, removes or skips them has weakened the oracle, and a new
-    or differently-failing test (another value or exception) is the change's failure too — neither is
+    must be runner-owned and its capture intact, and ``_base_explains`` compares it with both halves.
+    Matching text alone never excuses: the exemption rests on the independent base execution, not on the
+    message. The candidate half must STILL fail on exactly those tests: a candidate that passes, removes or
+    skips them has weakened the oracle, and a newly failing test is the change's failure — neither is
     excused. The base receipt is retained so completion re-verifies the same evidence.
     """
     original, candidate = result["original"], result["candidate"]
@@ -795,22 +847,10 @@ def _preexisting(result, base_run, workspace, directory, command, timeout):
         return None
     if not schedule.intact(base, root=directory / "base"):
         return None
-    attribution = base_attribution.judge(original, base, normalize=_strip_runner_timing)
-    if attribution.get("kind") != base_attribution.BASE:
+    explained = _base_explains(original, candidate, base)
+    if explained is None:
         return None
-    # The candidate half's failure must itself be the authenticated base failure, not a different failure
-    # of the same-named test (another value or exception). Only runner-owned passing noise and counts are
-    # erased, never failure content, so a changed assertion that still fails moves the output and refuses.
-    if base_attribution.judge(candidate, base, normalize=_strip_passing_noise).get("kind") != base_attribution.BASE:
-        return None
-    return {
-        "tests": sorted(original_failed),
-        "reason": attribution["reason"],
-        "base_exit_code": attribution.get("base_exit_code"),
-        "base_output_sha256": attribution.get("base_output_sha256"),
-        "normalized_output_sha256": attribution.get("normalized_output_sha256"),
-        "base": base,
-    }
+    return {"tests": sorted(original_failed), **explained, "base": base}
 
 
 def _preexisting_ready(state: RunState, result):
@@ -840,10 +880,8 @@ def _preexisting_ready(state: RunState, result):
             return False
     except (OSError, KeyError, TypeError, ValueError):
         return False
-    return (
-        base_attribution.judge(original, base, normalize=_strip_runner_timing).get("kind") == base_attribution.BASE
-        and base_attribution.judge(candidate, base, normalize=_strip_passing_noise).get("kind") == base_attribution.BASE
-    )
+    explained = _base_explains(original, candidate, base)
+    return explained is not None and explained["comparison"] == accepted.get("comparison", "output")
 
 
 def ready(state: RunState, current_revision):
