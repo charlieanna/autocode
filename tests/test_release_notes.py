@@ -50,6 +50,15 @@ class ReleaseNotesTests(unittest.TestCase):
             self.assertEqual(0, notes.main(["v0.11.1", "--changelog", str(path)]))
         self.assertEqual("### Fixed\n- The newest fix.\n", out.getvalue())
 
+    def test_notes_longer_than_a_github_release_keep_whole_entries_and_link_the_rest(self):
+        entries = "### Added\n" + "".join(f"- Entry {n} {'x' * 40}\n" for n in range(100))
+        self.assertEqual(entries, notes.fit(entries, "0.11.0", limit=len(entries)))
+        cut = notes.fit(entries, "0.11.0", limit=1000)
+        self.assertLessEqual(len(cut), 1000)
+        kept, link = cut.split("\n\nThese notes are cut", 1)
+        self.assertTrue(entries.startswith(kept + "\n- "))
+        self.assertIn("https://github.com/charlieanna/autocode/blob/v0.11.0/CHANGELOG.md", link)
+
     def test_every_released_version_in_this_changelog_has_notes(self):
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         versions = [m["version"] for m in map(notes.HEADING.match, changelog.splitlines()) if m]
@@ -58,6 +67,7 @@ class ReleaseNotesTests(unittest.TestCase):
         for version in released:
             with self.subTest(version=version):
                 self.assertTrue(notes.section(changelog, version).strip())
+                self.assertLessEqual(len(notes.fit(notes.section(changelog, version), version)), notes.MAX_BODY)
 
 
 if __name__ == "__main__":
