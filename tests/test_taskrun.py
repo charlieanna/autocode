@@ -1192,7 +1192,9 @@ class TaskRunTests(unittest.TestCase):
                 workspace = self.workspace.parent / f"project-{clarity}"
                 shutil.copytree(self.workspace, workspace)
                 env = {**self.env, "LIVE_FIXTURE_CLARITY": clarity}
-                run = taskrun.TaskRun.start(workspace, BRIEF, options=FIXTURE_OPTIONS, env=env, timeout=300)
+                # The slow lane's review depth: a clear small plan would otherwise take the fast lane (Auto).
+                options = (*FIXTURE_OPTIONS, "--no-auto-lane")
+                run = taskrun.TaskRun.start(workspace, BRIEF, options=options, env=env, timeout=300)
                 view = run.status()
                 self.assertEqual("approve_plan", (view["needs"] or {}).get("kind"), view["stop_reason"])
                 depth = view["planning_depth"]
