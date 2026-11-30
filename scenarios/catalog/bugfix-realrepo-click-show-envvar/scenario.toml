@@ -1,0 +1,16 @@
+title = "Show a sequence or empty envvar correctly in click's show_envvar (pallets/click#3884)"
+category = "bugfix"
+requires = ["python3:pytest"]
+# Replayed upstream fix: https://github.com/pallets/click.git 8c73ff134480f436faa0d041bd19aaf949aac22c (pull request #3884). Maintainer's change: CHANGES.md, src/click/core.py, tests/test_options.py.
+# hidden/ and broken/tests-only/ are its test files; reference/ is every file it changed
+# (scenarios/oss_replay.py).
+
+[seed]
+git = "https://github.com/pallets/click.git"
+commit = "bb695aaecdef95832d167fc1d508921745aa824e"
+
+[run]
+timeout_minutes = 60
+
+[fake]
+check = "PYTHONPATH=src python3 -m pytest -q"

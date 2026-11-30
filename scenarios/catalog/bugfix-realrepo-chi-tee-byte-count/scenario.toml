@@ -1,0 +1,16 @@
+title = "Count bytes once in chi's wrapped writer ReadFrom with a Tee (go-chi/chi#1085)"
+category = "bugfix"
+requires = ["go"]
+# Replayed upstream fix: https://github.com/go-chi/chi.git 4ef87eaf2cfb27d3126d48194e1a84806acc1aed (pull request #1085). Maintainer's change: middleware/wrap_writer.go, middleware/wrap_writer_test.go.
+# hidden/ and broken/tests-only/ are its test files; reference/ is every file it changed
+# (scenarios/oss_replay.py).
+
+[seed]
+git = "https://github.com/go-chi/chi.git"
+commit = "a54874f0e2f12647a19e82ee70dfa8185014100c"
+
+[run]
+timeout_minutes = 60
+
+[fake]
+check = "go test ./..."

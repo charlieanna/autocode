@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import importlib.util
 import shutil
+import subprocess
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -185,7 +186,7 @@ class Scenario:
         return sorted(path for path in root.iterdir() if path.is_dir()) if root.is_dir() else []
 
     def missing_tools(self) -> list[str]:
-        missing = [tool for tool in self.requires if shutil.which(tool) is None]
+        missing = [requirement for requirement in self.requires if not _available(requirement)]
         if self.seed_source is not None:
             try:
                 pinned_seed.tree(self.seed_source)
@@ -205,6 +206,19 @@ class Scenario:
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         return module
+
+
+def _available(requirement: str) -> bool:
+    """A tool on PATH, or ``tool:module``: a Python module that interpreter imports (a project's test dependency)."""
+    tool, _, module = requirement.partition(":")
+    if shutil.which(tool) is None:
+        return False
+    if not module:
+        return True
+    try:
+        return subprocess.run([tool, "-c", f"import {module}"], capture_output=True, timeout=60).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 def load(scenario_id: str) -> Scenario:

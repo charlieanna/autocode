@@ -1,0 +1,16 @@
+title = "Return max instead of raising in tenacity's wait_exponential (jd/tenacity#656)"
+category = "bugfix"
+requires = ["python3:pytest", "python3:tornado", "python3:typeguard"]
+# Replayed upstream fix: https://github.com/jd/tenacity.git c650fb45204635f07910948d5fc59a8c551ffdda (pull request #656). Maintainer's change: releasenotes/notes/fix-exponential-multiplier-underflow-4fd1d6d6b9c8e2a1.yaml, tenacity/wait.py, tests/test_tenacity.py.
+# hidden/ and broken/tests-only/ are its test files; reference/ is every file it changed
+# (scenarios/oss_replay.py).
+
+[seed]
+git = "https://github.com/jd/tenacity.git"
+commit = "40fad186bae14796567ea6786d8701bdd9d79312"
+
+[run]
+timeout_minutes = 60
+
+[fake]
+check = "python3 -m pytest -q"

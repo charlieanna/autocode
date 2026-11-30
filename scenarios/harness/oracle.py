@@ -16,7 +16,7 @@ import sys
 import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 # .fake-turns/ in a solution holds the scripted model's per-turn reports (fake_codex.turn_report): never
 # part of a project, so it is never materialized or copied.
@@ -608,3 +608,53 @@ def named_proof_checks(record: dict | None, scenario=None) -> list[Check]:
             f"required tests covered={covered}, source current={current}",
         )
     ]
+
+
+# Replayed upstream fixes (scenarios/oss_replay.py). The test-file rule is the languages' own conventions, one
+# rule for the maintainer's fix and every delivery; the changed lines of the other source files are the
+# implementation a scorecard compares.
+CODE_SUFFIXES = {
+    ".c", ".cc", ".cpp", ".cs", ".go", ".h", ".hpp", ".java", ".js", ".jsx", ".kt", ".mjs", ".php",
+    ".py", ".rb", ".rs", ".scala", ".swift", ".ts", ".tsx",
+}  # fmt: skip
+TEST_DIRS = {"test", "tests", "testing", "__tests__", "spec"}
+TEST_NAME = re.compile(r"(^test_.*\.py$|_test\.(py|go)$|^conftest\.py$|\.(test|spec)\.[cm]?[jt]sx?$|Tests?\.java$)")
+
+
+def is_test_path(path: str) -> bool:
+    """A test file by its name or a test directory on its path, as Go, pytest, Jest and JUnit name them."""
+    parts = PurePosixPath(path).parts
+    return bool(TEST_NAME.search(parts[-1])) or any(part in TEST_DIRS for part in parts[:-1])
+
+
+def is_code_path(path: str) -> bool:
+    """A source file outside the tests: its changed lines are implementation."""
+    return PurePosixPath(path).suffix in CODE_SUFFIXES and not is_test_path(path)
+
+
+def replay_checks(project: Path, scenario, *, test: str, holdout: str, timeout: int = 600) -> list[Check]:
+    """Checks for a replayed upstream fix: the maintainer's own tests are the holdout.
+
+    The project's suite (``test``, a shell command run from the project's root) passes as delivered; the
+    maintainer's test files (``hidden/``, at their upstream paths) laid over the delivery pass under
+    ``holdout``; and every test file of the seed is still there. The holdout replaces a delivered version
+    of the same file, as the maintainer's would have.
+    """
+    checks = []
+    with scratch_copy(project) as copy:
+        suite = run(["bash", "-c", test], copy, timeout=timeout)
+        checks.append(Check("project_tests_pass", suite.returncode == 0, tail(suite)))
+    with scratch_copy(project) as copy:
+        shutil.copytree(scenario.dir / "hidden", copy, dirs_exist_ok=True, ignore=IGNORED)
+        held = run(["bash", "-c", holdout], copy, timeout=timeout)
+        checks.append(Check("hidden_tests_pass", held.returncode == 0, tail(held)))
+    seed_tests = [
+        relative
+        for path in scenario.seed.rglob("*")
+        if path.is_file() and not {".git", "__pycache__", ".pytest_cache"} & set(path.parts)
+        if is_test_path(relative := path.relative_to(scenario.seed).as_posix())
+        and PurePosixPath(relative).suffix in CODE_SUFFIXES
+    ]
+    missing = sorted(path for path in seed_tests if not (project / path).exists())
+    checks.append(Check("existing_tests_kept", not missing, f"removed: {missing[:10]}" if missing else ""))
+    return checks

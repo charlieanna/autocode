@@ -1,0 +1,16 @@
+title = "Let attrs' validators.disabled() nest (python-attrs/attrs#1513)"
+category = "bugfix"
+requires = ["python3:pytest", "python3:hypothesis"]
+# Replayed upstream fix: https://github.com/python-attrs/attrs.git af9c510912ce604a94896cc35c27368d5baf6ae6 (pull request #1513). Maintainer's change: changelog.d/1513.change.md, src/attr/validators.py, tests/test_validators.py.
+# hidden/ and broken/tests-only/ are its test files; reference/ is every file it changed
+# (scenarios/oss_replay.py).
+
+[seed]
+git = "https://github.com/python-attrs/attrs.git"
+commit = "ab7f8b2f4c0f747d5b1575247ce35e5adaad182e"
+
+[run]
+timeout_minutes = 60
+
+[fake]
+check = "PYTHONPATH=src python3 -m pytest -q --ignore=tests/test_pyright.py"
