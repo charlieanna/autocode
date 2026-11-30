@@ -448,7 +448,8 @@ class Driver:
         remaining = self.deadline - started
         if remaining <= 0:
             raise DriveError(f"time budget used up after {len(self.steps)} CLI calls. {self.budget_account(started)}")
-        flags = saved_run_flags(self.flags) if self.run_dir else self.flags
+        # A new run names its lane (named_lane) whichever setup made the flags; a saved run keeps its own.
+        flags = saved_run_flags(self.flags) if self.run_dir else named_lane(self.flags)
         if self.triage and not action and not bare:
             flags = self.triage.launch_flags(flags)
         cmd = (
