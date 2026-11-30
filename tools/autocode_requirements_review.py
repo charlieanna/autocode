@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     from .autocode_run_state import RunState
 
 import argparse
+import os
 import re
 from pathlib import Path
 
@@ -59,6 +60,8 @@ except ImportError:
     import autocode_util as util
 
 SETTING = "spec_first"
+AGENT_SETTING = "agent_integration"
+AGENT_CALLERS = ("agent-step", "mcp")
 STAGE = "requirements_gather"
 NEXT = "draft_plan"
 PREFIX = "requirements-review-"
@@ -69,6 +72,25 @@ SHOWN = 8
 
 def enabled(state: RunState) -> bool:
     return bool((state.get("settings") or {}).get(SETTING))
+
+
+def confirms_clear_understanding(state: RunState) -> bool:
+    """Whether a handoff with no open question, unconfirmed assumption or approach choice still stops
+    for 'Does this match what you want?'.
+
+    Terminal chat runs stop so the person sees review.spend_confirmation before planning starts.
+    Runs started from an outer coding agent (agent-step or MCP) already came from the person's
+    chat and stop at Requirements only for actual questions, unconfirmed assumptions, approach
+    choices or cross-repository scope; a clear handoff goes straight to planning and its plan-approval
+    gate, keeping spec-first protected acceptance tests (#1200)."""
+    settings = state.get("settings") or {}
+    return bool(settings.get(SETTING)) and not bool(settings.get(AGENT_SETTING))
+
+
+def new_run_agent_setting(caller: str | None = None) -> bool:
+    """Whether a new run was started through the outer-agent integration (agent-step or MCP)."""
+    active = os.environ.get("AUTOCODE_CALLER") if caller is None else caller
+    return (active or "") in AGENT_CALLERS
 
 
 def current_turn_has_contract(state: RunState) -> bool:
@@ -279,7 +301,12 @@ def delegate_assumptions(state: RunState) -> None:
 
 
 def approach_asks(state: RunState) -> bool:
-    """Whether the current handoff's approach sketch waits for the person (autocode_approach_sketch.asks)."""
+    """Whether the current handoff's approach sketch waits for the person (autocode_approach_sketch.asks).
+
+    A review writes nothing in the repository (autocode_review_only), so it has no architectural build
+    alternative for the person to choose before its plan is reviewed."""
+    if job(state) == "review":
+        return False
     skipped = bool((state.get("settings") or {}).get(CONFIRMED_BY_SKIP))
     return approach_sketch.asks(state, current_turn_handoff(state), _report(state), skipped=skipped)
 
@@ -521,7 +548,7 @@ def review_question(state: RunState) -> dict:
             "Spec-first run: nothing "
             + ("is planned" if builds_code(job(state)) else "starts")
             + " until you confirm what Requirements understood."
-            if enabled(state)
+            if confirms_clear_understanding(state)
             else "Nothing is planned until you confirm what Requirements understood and how it would do it."
             if approach_asks(state) and not awaits_confirmation(state)
             else "Requirements made assumptions you have not confirmed: nothing "
@@ -560,7 +587,7 @@ def questions(state: RunState) -> list[dict]:
     if (
         handoff
         and not planned
-        and (enabled(state) or awaits_confirmation(state))
+        and (confirms_clear_understanding(state) or awaits_confirmation(state))
         and job(state) == "bugfix"
         and not coordination.joint_planning(state)
         and not coordination.context(state)
@@ -589,7 +616,7 @@ def questions(state: RunState) -> list[dict]:
     review = review_question(state)
     if review["id"] in answered:
         return []
-    if enabled(state) or awaits_confirmation(state) or approach_asks(state):
+    if confirms_clear_understanding(state) or awaits_confirmation(state) or approach_asks(state):
         # One confirmation of the whole understanding and its approach, listing every assumption; never a second one.
         return [review]
     return []

@@ -1411,7 +1411,7 @@ the reason, `doctor` names the same choice in its `engine` row, and a saved run
 keeps the engine it started with. Each check is the backend's own login listing,
 as `autocode connections check` reads it; no model is called and no credential
 is read. `--provider <name>` picks the
-tool for one run. To change the default for every new run and for the dashboard,
+tool for one run. To change the default for every new run,
 set `AUTOCODE_PROVIDER=kilocode` or add this to `~/.config/autocode/config.toml`:
 
 ```toml
@@ -1419,8 +1419,7 @@ default_provider = "kilocode"
 ```
 
 A saved run keeps the provider it started with, and `--engine codex` runs still
-use Codex. `autocode dashboard --provider <name>` overrides the default for the
-dashboard; its model pickers list that tool's models.
+use Codex.
 
 See also: [Models](models.md) · [Install](install.md) · [CLI](cli.md)
 

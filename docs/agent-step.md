@@ -72,8 +72,15 @@ A new run takes its start flags from the core's own lists: with the start flags 
 MCP `mode`, an id from `autocode modes list`: `auto`, the default, where AutoCode picks
 the lane from the first plan; `full`, the Slow lane; `fast`, the Fast lane; `plan`, Plan
 only; `review`, Review only), and of the default place a new chat in the folder works (`autocode worktrees list`): in a Git checkout,
-a worktree and branch of its own. So a run in the default mode first confirms what
-Requirements understood, and its change is on its own branch, never in your folder.
+a worktree and branch of its own. Requirements checks your request against the repository:
+when open questions, unconfirmed assumptions, approach alternatives or cross-repository
+scope need your decision, the run stops at `answer` so you can discuss codebase tradeoffs
+with your coding agent and reply (including saying *"use the recommended defaults"* for
+questions that carry a `proposed_default`); when nothing is left open, it moves straight
+into its own worktree, prepares the plan and stops at `approve_plan`, keeping spec-first
+protected acceptance tests. If you already hashed out requirements and constraints in chat
+before starting AutoCode, the skill and MCP instructions tell the agent to pack every
+agreed decision and literal constraint into `brief` so Requirements does not re-ask them.
 A review (`--workflow review` or the `review` mode) runs in the Review only mode and
 works in the folder itself (the core keeps a Review only run there): it judges the
 folder as it is, uncommitted changes included, and writes only its findings.
@@ -186,7 +193,7 @@ For Codex, add it once:
 codex mcp add autocode -- autocode mcp
 ```
 
-For Claude Code, add it to the project's `.mcp.json`:
+For Claude Code (`.mcp.json`) or Cursor (`.cursor/mcp.json` in the project, or `~/.cursor/mcp.json` globally), add:
 
 ```json
 {

@@ -522,6 +522,8 @@ def _new_run_policy_settings(settings, args, joint: bool, v2: bool, *, task: str
         settings["auto_select_disabled"] = True
     if requirements_review.new_run_setting(getattr(args, "spec_first", None), joint, v2):
         settings[requirements_review.SETTING] = True
+    if requirements_review.new_run_agent_setting():
+        settings[requirements_review.AGENT_SETTING] = True
     if plan_only.new_run_setting(args, joint):
         settings[plan_only.SETTING] = True
     if review_only.new_run_setting(args, joint):
