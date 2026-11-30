@@ -50,21 +50,24 @@ def move(result, moved) -> None:
     if not isinstance(replay, dict) or MARKER in replay:
         return
     saved: dict[str, dict] = {}
-    for index, row in enumerate(replay.get("checks") if isinstance(replay.get("checks"), list) else ()):
+    rows = replay.get("checks")
+    for index, row in enumerate(rows if isinstance(rows, list) else []):
         if not isinstance(row, dict):
             continue
         record = {key: copy.deepcopy(row[key]) for key in CHECK_KEYS if row.get(key) is not None}
         scheduling = row.get("scheduling")
+        kept: dict | None = None
         if isinstance(scheduling, dict) and set(scheduling) - set(SCHEDULING_KEPT):
             record["scheduling"] = copy.deepcopy(scheduling)
+            kept = {name: scheduling[name] for name in SCHEDULING_KEPT if name in scheduling}
         if not record:
             continue
         key = f"checks/{index}"
         saved[key] = record
         for name in CHECK_KEYS:
             row.pop(name, None)
-        if "scheduling" in record:
-            row["scheduling"] = {name: scheduling[name] for name in SCHEDULING_KEPT if name in scheduling}
+        if kept is not None:
+            row["scheduling"] = kept
         row["details_artifact"] = {"field": FIELD, "key": key}
     protected = replay.get("protected_tests")
     if isinstance(protected, dict):
