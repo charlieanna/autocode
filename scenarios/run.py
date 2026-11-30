@@ -781,6 +781,28 @@ def cmd_compare(args) -> int:
     return 0
 
 
+def cmd_baseline(args) -> int:
+    """Run each scenario through a plain agent alone and judge what it delivered with the oracle."""
+    if not args.fake and not args.i_authorize_live_model_spend:
+        sys.exit("refusing to spend on live models: add --i-authorize-live-model-spend (or --fake)")
+    if not args.fake:
+        probe = baseline.command(args.baseline, args.baseline_command, Path("."), None)
+        if not baseline.available(probe):
+            sys.exit(f"baseline agent {probe[0]!r} is not installed; install it or pass --baseline-command")
+    passed = 0
+    for scenario in selected(args.ids):
+        solution = scenario.dir / args.fake_baseline_solution
+        if scenario.category == "components" or (args.fake and not solution.is_dir()):
+            print(f"{scenario.id}: skipped")
+            continue
+        _, root = evidence_directory(args.out, f"{scenario.id}-{args.label}")
+        result = run_baseline(scenario, args, root, solution)
+        passed += result["deliverable_passed"]
+        print(f"{scenario.id}: {result['verdict']} ({result['seconds']}s); deliverable {result['deliverable']}")
+        print(f"  evidence: {root}")
+    return 0 if passed else 1
+
+
 def run_baseline(scenario, args, root: Path, solution: Path) -> dict:
     out = root / f"{scenario.id}-baseline"
     out.mkdir()
@@ -788,7 +810,7 @@ def run_baseline(scenario, args, root: Path, solution: Path) -> dict:
     if args.fake:
         argv, env = baseline.fake_setup(out, solution)
     else:
-        builder = (profiles.resolve(args.profile).get("models") or {}).get("builder")
+        builder = (profiles.resolve(args.profile).get("models") or {}).get("builder") if args.profile else None
         model = args.baseline_model or (
             builder if args.baseline in ("opencode", "kilocode") and not args.baseline_command else None
         )
@@ -966,6 +988,23 @@ def main(argv=None) -> int:
     comparison.add_argument("--max-steps", type=int, help="override the scenario's CLI call budget")
     comparison.add_argument("--timeout-minutes", type=int, help="override the time budget, for both sides")
     comparison.set_defaults(func=cmd_compare)
+    alone = commands.add_parser(
+        "baseline", help="run a plain agent alone on scenarios (no AutoCode) and judge it with the oracle"
+    )
+    alone.add_argument("ids", nargs="*")
+    alone.add_argument("--fake", action="store_true", help="scripted agent; no spend")
+    alone.add_argument("--fake-baseline-solution", default="reference", metavar="DIR")
+    alone.add_argument("--baseline", default="opencode", choices=sorted(baseline.PRESETS))
+    alone.add_argument("--baseline-model", help="model for a preset agent (default: the agent's own)")
+    alone.add_argument(
+        "--baseline-command",
+        help="custom agent command; {project} and {model} are substituted and the brief is sent on stdin",
+    )
+    alone.add_argument("--label", default="baseline", help="names each evidence directory: STAMP-ID-LABEL-xxxx")
+    alone.add_argument("--i-authorize-live-model-spend", action="store_true")
+    alone.add_argument("--out", type=Path, default=REPO / ".scenario-runs")
+    alone.add_argument("--timeout-minutes", type=int, help="override the scenario's time budget")
+    alone.set_defaults(func=cmd_baseline, profile=None)
     route = commands.add_parser("route", help="check which workflow AutoCode recognizes for each one-line prompt")
     mode = route.add_mutually_exclusive_group()
     mode.add_argument("--fake", action="store_true", help="scripted model; no spend")

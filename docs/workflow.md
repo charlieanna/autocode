@@ -106,7 +106,7 @@ Planning revisions, implementation handoffs, review outcomes and repair routing 
 applied by Autopilot. The shared runtime supplies provider calls, locking and persistence.
 
 The public `autocode` command and the `autocode_orchestrator` compatibility
-module delegate to the same controller, including dashboard launches. `tools/autocode_orchestrator.py` is a
+module delegate to the same controller. `tools/autocode_orchestrator.py` is a
 compatibility import. The saved stage named `orchestrator` remains the milestone
 scheduler inside Autocode so existing runs can resume. Autopilot owns the overall loop.
 

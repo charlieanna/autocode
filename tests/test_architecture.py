@@ -597,6 +597,20 @@ class ArchitectureTests(unittest.TestCase):
                 self.assertEqual(set(), graph[module])
         self.assertEqual({"autocode_util"}, graph["ci_tested_source"])
 
+    def test_the_controller_is_not_a_script_entry(self):
+        # The retired dashboard and macOS app ran `python tools/autopilot.py`; the CLI
+        # (`autocode`, autocode.py) is now the only entry, and the controller never reaches up to it.
+        tree = ast.parse((TOOLS / "autopilot.py").read_text())
+        mains = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.If)
+            and "__name__" in ast.unparse(node.test)
+            and "__main__" in ast.unparse(node.test)
+        ]
+        self.assertEqual([], mains, "autopilot.py is imported by the CLI, not run as a script")
+        self.assertNotIn("autocode", import_graph()["autopilot"])
+
     def test_the_effort_fit_rule_lives_in_one_module(self):
         # #2057: every derived effort is fitted by one function, so a new tier is not a new place to forget.
         definitions = {

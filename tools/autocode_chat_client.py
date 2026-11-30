@@ -1,7 +1,7 @@
 """`autocode chat`: talk to one run in the terminal, through the task-run interface only.
 
-The terminal is the third client a person can use, after the VS Code extension and
-the browser dashboard, and it behaves like the extension: it reads
+The terminal chat is the person-facing client kept beside the agent skill and the
+MCP server, and it follows the same contract: it reads
 ``autocode --status``, prints the conversation the view carries
 (``view["chat"]``), asks the person only for the decisions the view leaves to them,
 and runs exactly the command the view names (autocode_client_actions). It never

@@ -9,12 +9,20 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ## [Unreleased]
 
+### Changed
+
+- **Streamlined Requirements handoff from Cursor, Claude Code, Codex and other coding agents** ([agent step](docs/agent-step.md)): runs started through `autocode agent-step` or `autocode mcp` still run Requirements and keep spec-first protected acceptance tests, stopping at `answer` whenever Requirements finds open questions, unconfirmed assumptions, approach choices or cross-repository scope, and now advance straight into planning (`approve_plan`) without a redundant understanding-confirmation stop when nothing is left open. The skill and MCP instructions also compile decisions and constraints already settled in earlier chat turns into `start`'s brief so Requirements does not re-ask them, let you discuss repository tradeoffs freely at stops before answering, and expand `proposed_default` when you explicitly ask to use recommended defaults. `agent-step evidence` and `autocode_evidence` also accept recorded evidence reports for unified-pipeline review, design and discuss runs (`run.workflow`) on large repositories.
+
 ### Removed
 
 - **VS Code extension and its publishing workflow.** Start and approve runs from
   [your coding agent](docs/agent-step.md) and monitor them with
   [`autocode board`](docs/task-lanes.md#watching-every-run). The extension source is
   archived at `archive/vscode-extension-2026-11-30`.
+- **`python tools/autopilot.py` as a way to start a run.** Only the retired dashboard and
+  macOS app started the controller as a script (both removed in #3109); run `autocode`
+  instead. The docs no longer mention `autocode dashboard --provider` or the dashboard's
+  model pickers.
 
 ### Added
 
