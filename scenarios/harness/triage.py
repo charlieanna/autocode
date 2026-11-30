@@ -103,10 +103,43 @@ KILO = Family(
     strict=False,
     ask_model="openai/gpt-5.6-sol",
 )
-FAMILIES = {family.name: family for family in (CLAUDE, KILO)}
+# Antigravity CLI (agy) on a signed-in Google account, a subscription; Gemini models only (the owner ruled out
+# Claude for these runs, though agy also serves Claude). The tiers are AutoCode's own (providers/agy.py
+# _TIER_RANK: Flash < Hydrogen < Argon < Carbon < Neon); all are one family, so a checker runs a stronger tier, as
+# AutoCode's agy routes do (Hydrogen drafts and builds, Neon reviews, tests and completes).
+AGY = Family(
+    name="agy",
+    models={
+        "flash": "gemini-3.8-flash",
+        "hydrogen": "gemini-4-hydrogen",
+        "argon": "gemini-4-argon",
+        "carbon": "gemini-4-carbon",
+        "neon": "gemini-4-neon",
+    },
+    tiers={"flash": 0, "hydrogen": 1, "argon": 2, "carbon": 3, "neon": 4},
+    levels={
+        "flash": ("low", "medium", "high"),
+        "hydrogen": ("low", "medium", "high", "xhigh"),
+        "argon": ("low", "medium", "high"),
+        "carbon": ("low", "medium", "high"),
+        "neon": ("low", "medium", "high", "xhigh"),
+    },
+    notes={
+        "flash": "Gemini 3.8 Flash, the fastest and cheapest",
+        "hydrogen": "Gemini 4 Hydrogen, a worker (AutoCode's default Planner and Builder on agy); also xhigh",
+        "argon": "Gemini 4 Argon, stronger than Hydrogen",
+        "carbon": "Gemini 4 Carbon, stronger again",
+        "neon": "Gemini 4 Neon, the strongest (AutoCode's default reviewer on agy); also xhigh",
+    },
+    lineage={},
+    strict=True,
+    ask_model="gemini-4-neon",
+)
+FAMILIES = {family.name: family for family in (CLAUDE, KILO, AGY)}
 MODELS = CLAUDE.models  # the Claude family, as the harness's first triage profiles use it
 STRENGTH = list(MODELS)
 LEVELS = ("low", "medium", "high")
+ORDER = ("low", "medium", "high", "xhigh", "max")  # every level a family may offer, lowest first
 PRICES = CLAUDE.notes
 
 STAGES = {
@@ -190,7 +223,7 @@ def lowered(pick: dict, route: dict, family: Family = CLAUDE) -> bool:
     have, want = family.tiers[route["model"]], family.tiers[pick["model"]]
     if pick["model"] != route["model"]:
         return want < have
-    return route.get("level") in LEVELS and LEVELS.index(pick["level"]) < LEVELS.index(route["level"])
+    return route.get("level") in ORDER and ORDER.index(pick["level"]) < ORDER.index(route["level"])
 
 
 def problems(
@@ -301,9 +334,11 @@ def _answer(text: str):
         return None
 
 
-def ask(model: str, prompt: str, *, timeout: int = 300) -> dict:
-    """One call with no repository to work in: Claude Code with no tools for a Claude model, else Kilo; the reply
-    text, its parsed JSON object (or None) and its cost where the tool reports one."""
+def ask(model: str, prompt: str, *, timeout: int = 300, family: Family = CLAUDE) -> dict:
+    """One call with no repository to work in: Claude Code with no tools for a Claude model, agy for the agy family,
+    else Kilo; the reply text, its parsed JSON object (or None) and its cost where the tool reports one."""
+    if family is AGY:
+        return ask_agy(model, prompt, timeout=timeout)
     env = {key: value for key, value in os.environ.items() if key not in ("OPENAI_API_KEY", "CODEX_API_KEY")}
     claude = model.startswith("claude-")
     started = time.monotonic()
@@ -326,6 +361,37 @@ def ask(model: str, prompt: str, *, timeout: int = 300) -> dict:
         return {**record, "text": done.stdout[-2000:], "answer": None, "cost_usd": None}
     text = str(reply.get("result") or "")
     return {**record, "text": text, "answer": _answer(text), "cost_usd": reply.get("total_cost_usd")}
+
+
+def ask_agy(model: str, prompt: str, *, timeout: int = 300, level: str = "high") -> dict:
+    """One headless ``agy`` turn in an empty directory, with no tool approved (print mode's ``request-review``)."""
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory() as empty:
+        command = ["agy", "-p", prompt, "--model", model, "--effort", level, "--output-format", "stream-json"]
+        command += ["--print-timeout", f"{timeout}s"]
+        done = subprocess.run(command, capture_output=True, text=True, timeout=timeout + 30, cwd=empty)
+    record = {"exit": done.returncode, "seconds": round(time.monotonic() - started, 1), "stderr": done.stderr[-500:]}
+    text = agy_text(done.stdout)
+    return {**record, "text": text[-4000:], "answer": _answer(text), "cost_usd": None}
+
+
+def agy_text(stdout: str) -> str:
+    """The reply from ``agy --output-format stream-json``: the ``result`` event's response, else the text deltas."""
+    deltas = []
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        result = event.get("result")
+        if event.get("event") == "result" and isinstance(result, dict) and isinstance(result.get("response"), str):
+            return result["response"]
+        step = event.get("step_update")
+        if isinstance(step, dict) and step.get("step_type") == "agent_response":
+            deltas.append(str(step.get("text_delta") or ""))
+    return "".join(deltas)
 
 
 def kilo_text(stdout: str) -> str:
@@ -385,7 +451,11 @@ class Triage:
         stages = STAGES[self.at]
         routes = current(driver.flags, self.family)
         prompt = question(self.at, stages, context, floor=routes if self.floor else None, family=self.family)
-        reply = {"answer": self.scripted, "scripted": True} if self.scripted is not None else ask(self.model, prompt)
+        reply = (
+            {"answer": self.scripted, "scripted": True}
+            if self.scripted is not None
+            else ask(self.model, prompt, family=self.family)
+        )
         answer = reply.get("answer")
         picks: dict = answer if isinstance(answer, dict) else {}
         refused = problems(picks, stages, routes, floor=self.floor, family=self.family)
