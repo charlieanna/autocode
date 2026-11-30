@@ -706,9 +706,15 @@ class DynamicDependenciesTests(unittest.TestCase):
         sources = dict.fromkeys((*consumers, "tests.test_unrelated"), "")
         for path in (
             ".github/workflows/tests.yml",
+            ".claude-plugin/marketplace.json",
+            "examples/agent-step/mcp.json",
+            "examples/agent-step/skills/autocode/SKILL.md",
+            "tools/autocode_agent_background.py",
             "tools/autocode_agent_step.py",
+            "tools/autocode_client_actions.py",
             "tools/autocode_mcp.py",
             "tools/autocode_run_view.py",
+            "tools/autocode_taskrun.py",
             "tools/live_fixture_provider.py",
             "docs/schemas/status-view.schema.json",
         ):

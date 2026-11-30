@@ -64,25 +64,26 @@ Use [`autocode board`](task-lanes.md#watching-every-run) to see runs across proj
 
 ## 5. Ask for a change
 
-Type a request in the chat, for example:
+Ask for a task in your coding agent or terminal chat, for example:
 
 > Write hello.py that prints a greeting, with a unittest test for it.
 
-Requirements talks with you until it understands what you want, then shows its
-understanding. Choose **Approve understanding and prepare plan**. Nothing is changed yet.
+Requirements talks with you until it understands what you want, then summarizes its
+understanding. Confirm it (or reply with corrections) to prepare the plan. Nothing is changed yet.
 
 ## 6. Approve the plan
 
-The Planner drafts a plan and the Plan Reviewer checks it. The chat shows what will be
-delivered and how each item will be checked. Send feedback to revise it, or choose
-**Approve and build**. Nothing is built before this.
+The Planner drafts a plan and the Plan Reviewer checks it. You see what will be
+delivered and how each item will be checked. Ask for changes to revise it, or approve
+the plan to start the build. Nothing is built before this.
 
 ## 7. Get the result
 
 The Builder writes the change, then the Tester and the Completion Reviewer check it
 independently. AutoCode reports done only with evidence, such as a test that fails without the
-change and passes with it. By default each chat works on its own branch in a worktree, so
-your folder is untouched. **Show changes** shows the whole diff; merge the
+change and passes with it. By default each run works on its own branch in a worktree, so
+your folder is untouched. Inspect the diff (`autocode_changes`, `autocode agent-step changes`,
+or `/diff` in terminal chat), open a draft PR (`open_pr` / `autocode pr`), or merge the
 `autocode/…` branch when you are happy with it.
 
 ## If something stops

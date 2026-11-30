@@ -121,7 +121,7 @@ approved keeps its own bounded review round.
 ## Fast lane
 
 `--fast-lane` (new runs only, owner request 2026-11-23) removes the two model calls a small task gains least
-from, and no gate. The person picks it: The agent integration and terminal chat offer it as the **Fast lane** run mode
+from, and no gate. The person picks it: the agent integration and terminal chat offer it as the **Fast lane** run mode
 beside the **Slow lane** (the default, `full`), and AutoCode does not size the plan to second-guess the choice
 (owner decision 2026-11-26).
 

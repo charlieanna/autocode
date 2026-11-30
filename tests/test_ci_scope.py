@@ -39,6 +39,7 @@ class ScopeTests(unittest.TestCase):
 
     def test_docs_only_never_dispatches_provider_or_native_jobs(self):
         self.assertEqual({"docs"}, self.enabled("docs/testing.md"))
+        self.assertTrue({"docs", "suite", "scenarios"} <= self.enabled("docs/schemas/status-view.schema.json"))
 
     def test_visual_changes_keep_their_real_browser_job(self):
         self.assertTrue({"suite", "visual", "wheel"} <= self.enabled("tools/autocode_visual_browser.cjs"))

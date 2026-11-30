@@ -289,9 +289,13 @@ and reasoning level each stage runs, says what each stage does and what kind of 
 suits it, and keeps the answer per backend (`autocode stages`, `tools/autocode_stage_choices.py`).
 The person may change it at any time; every new task reads it before it begins, and a running
 task keeps its own. This is a requirements-level choice the person makes once, not a question
-about machinery. The terminal chat may read `autocode stages list --json` and
-take its named `set` and `reset` actions. Choosing models automatically by measured
-capability (#2049) is paused until the owner revisits it.
+about machinery. Clients may read `autocode stages list --json` and take only its named
+`set`, `reset`, `chat_set`, `chat_reset` and `probe` (`estimate` and `run`, #3630, 2026-11-15)
+argument arrays, or `stage_models.next_command` (`stages list --run-dir RUN --json`) between
+stages. Before starting a run, clients (`autocode agent-step`, `autocode mcp`, `autocode chat`)
+also read `modes list --json` and `worktrees list --json`, passing the chosen mode's and place's
+`start_args` unchanged and showing the status view's `worktree` (2026-11-11, #4267). Choosing models
+automatically by measured capability (#2049) is paused until the owner revisits it.
 
 **Review levels under the stage choices, owner decision 2026-11-05.** The person chooses each
 stage's model; the level they save for the Tester and the Completion Reviewer
