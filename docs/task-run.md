@@ -26,8 +26,7 @@ created since can be adopted.
 
 Clients stay thin: they invoke `autocode` as a normal argument array with no shell
 and never speak a custom socket protocol. On POSIX systems, when
-`AUTOCODE_SOURCE_HOST=1` is set in `autocode`'s environment (which the VS Code
-extension and `autocode chat` set automatically unless `AUTOCODE_SOURCE_HOST` is
+`AUTOCODE_SOURCE_HOST=1` is set in `autocode`'s environment (which `autocode chat` sets automatically unless `AUTOCODE_SOURCE_HOST` is
 already set; `AUTOCODE_SOURCE_HOST=0` disables it), a stdlib-only entry layer routes
 read-only polls (`--status`, `status`, `--explain`, `--version`, `stages list --json`,
 `modes list --json`, `connections list --json`, `registry list --json`,
@@ -490,12 +489,8 @@ Before a self-build, `autocode worktrees list --workspace FOLDER --json` checks 
 executing controller's resolved package location, including editable installations.
 Choosing **New worktree and branch** does not bypass this check: Requirements still
 starts in the opened folder. Select a CLI installed non-editably outside that folder,
-or sourced from a separate checkout kept fixed until the run stops. In VS Code the
-core's **Select isolated AutoCode CLI** action opens a file picker, verifies the
-candidate, and saves only workspace-local CLI settings. Nothing is installed.
-Send the message again after selection so models and placement are read from that CLI.
-Terminal callers use that installed CLI instead; no worktree or workspace-flag workaround
-is needed. See [Worktrees for clients](#worktrees-for-clients).
+or sourced from a separate checkout kept fixed until the run stops. Use that CLI
+for the next request. See [Worktrees for clients](#worktrees-for-clients).
 
 Inputs fixed when a run starts, such as `--ui-run`, `--test-root` and `--package`, belong in `start_options`
 instead of `options`: `TaskRun.start(workspace, brief, options=("--engine", "codex"),
@@ -1193,8 +1188,8 @@ their deterministic qualification before this opt-in mode is exposed.
 | Explicit pause | Submit the existing request-ID-bound pause offer. Save the active step, then wait at the core's boundary. |
 | Explicit stop or interrupt | Use a core-named action with its own confirmation and scope. No new immediate-kill control is included in the first delivery; missing controls remain unavailable. Stop, when offered, remains terminal for the conversation. |
 | Worker/controller loss while a viewer survives | Show the current controller/liveness inspection and retained attempt. Use the existing reconciliation action only when offered; never infer a paid replay from a quiet log. |
-| Lost ordinary supervisor | Fresh status may name private `--reconcile-only -` when owner, keeper and provider are positively dead. VS Code acknowledges a successful or explicitly refused metadata action once per exact offered checkpoint. A non-rejected exit 2 may retry at most three invocations, each after fresh status offers that exact automatic action and chat context. With clean controller-loss cleanup, a source-read-only stage and unchanged launch inputs, Core archives the unfinished response, keeps usage and current independent evidence, and spends one existing recovery allowance. Its next named continuation passes normal stage, model and spending admission; missing independent evidence returns to verification. No response is adopted and reconciliation itself launches no provider. Other uncertainty stays held. A changed checkpoint, live/unknown role or stop refuses, and status does not offer it while a stop is applied or pending. Native visual workers and durable service actions remain outside this control. |
-| Source inventory unavailable | Keep the failed read and retained attempt. Fresh ordinary status may name `--resume-paused --expected-recovery-token -` as a `continue` only after source is readable and any retained supervisor is positively stopped with confirmed cleanup. VS Code takes that exact bound action through the same bounded automatic reconciliation. The writer rechecks under its run lock, records runner recovery and preserves all limits, usage, model choices, failure history and Resolver/report allowances. Existing reconciliation and approval gates still apply. Unreadable source, unknown cleanup, stops and native/durable authority stay held without asking a person to operate Git. No trust setting is changed. |
+| Lost ordinary supervisor | Fresh status may name private `--reconcile-only -` when owner, keeper and provider are positively dead. With clean controller-loss cleanup, a source-read-only stage and unchanged launch inputs, Core archives the unfinished response, keeps usage and current independent evidence, and spends one existing recovery allowance. Its next named continuation passes normal stage, model and spending admission; missing independent evidence returns to verification. No response is adopted and reconciliation itself launches no provider. Other uncertainty stays held. A changed checkpoint, live/unknown role or stop refuses, and status does not offer it while a stop is applied or pending. Native visual workers and durable service actions remain outside this control. |
+| Source inventory unavailable | Keep the failed read and retained attempt. Fresh ordinary status may name `--resume-paused --expected-recovery-token -` as a `continue` only after source is readable and any retained supervisor is positively stopped with confirmed cleanup. The writer rechecks under its run lock, records runner recovery and preserves all limits, usage, model choices, failure history and Resolver/report allowances. Existing reconciliation and approval gates still apply. Unreadable source, unknown cleanup, stops and native/durable authority stay held without asking a person to operate Git. No trust setting is changed. |
 | Host reboot | Work is interrupted, not transparently resumed. After reconnect, inspect ownership and attempts and expose the ordinary recovery boundary. Unknown provider outcomes stay uncertain. |
 | Two viewers act on one gate | Both may inspect. The first current action admitted under the core's locks changes the run; a competing stale token is refused and refreshed. No client leader or second controller is introduced. |
 
@@ -1937,8 +1932,7 @@ offered when a finite total is saved; a per-step row is offered only for the
 matching hard stage timeout. The minimum exceeds the saved total and active time,
 or the saved per-step deadline, respectively. Saving changes no model route and
 does not authorize a retry. The job issues a new token, so a client must read a
-fresh view before offering or taking any subsequent action. The VS Code sidebar
-and Run Details accept an explicit number for each row and confirm the save.
+fresh view before offering or taking any subsequent action.
 
 At `needs.kind=approve_plan`, the same field may offer one `max_seconds` row
 when the finite total active-time limit can be increased safely. Its `purpose`
@@ -1949,13 +1943,12 @@ plan. The command uses `--extend-plan-time-limit`, `--max-seconds N` and
 `--run-dir`/`--workspace` pairs. The minimum exceeds both the saved limit and
 active time already consumed. This metadata-only action changes only
 `max_seconds`, leaves the exact plan awaiting approval, and launches no
-provider; a separate fresh plan-approval action is still required. VS Code
-shows and confirms this control in chat and Run details.
+provider. The plan still needs fresh approval.
 
 An intervention boundary (the person's own pause) offers no `needs.command_inputs`:
 resuming it asks for no number. The per-step time limit is a setting, not a field on
 the pause (owner request 2026-11-16): `--max-stage-seconds` or `max-stage-seconds` in
-`.autocode/config.toml` for new runs, `autocode.maxStageSeconds` in the VS Code client,
+`.autocode/config.toml` for new runs,
 and `--resume-paused --max-stage-seconds N` on the command line for a paused run.
 
 `needs.command_inputs` describes the one number a pause leaves to a person, so a
@@ -1988,16 +1981,8 @@ the need is a plain `--resume-paused` or AutoResolver's operational response, th
 row also carries `command`: the raise itself, a complete command with the run's
 paths and the private token channel. A client fills the row's `arg_index` in
 that command and takes it, never in `next_command` or in a reply. The terminal
-chat offers it at the pause's yes/no and at the operational reply. The VS Code
-run details and sidebar chat show it as its own number and **Raise limit and
-continue** button beside the plain resume or the recovery reply, confirmed with
-the bound it changes. The browser dashboard's recovery card shows the one row
-`needs.command_inputs` describes, attached or separate, as a number entry once
-the saved pause is inspected; its backend re-reads the status, checks the
-recovery token the card showed and types the number only into the command the
-view names for it. The headless conformance client, the VS Code client and the
-dashboard validate the row the same way
-(`tools/autocode_client_actions.check_input`).
+chat offers it at the pause's yes/no and at the operational reply. The shared
+validation is in `tools/autocode_client_actions.check_input`.
 
 For the finite total-time recovery, for example:
 
@@ -2442,11 +2427,8 @@ including outcome/user, deliverables, behaviors, failure cases, approach, decisi
 criteria and verification, milestone dependencies/paths, first task, exact-output
 examples and local commit intent. It omits file front matter, approval tokens and
 opaque runner records. This display text is never parsed as action authority;
-structured fields and the exact token remain authoritative. The VS Code approval
-card and Run details show the overview first with the complete content in an expandable
-**Full plan and acceptance criteria** section before approval. Older cores with complete
-`review_markdown` but no summary keep the full text visible. A missing,
-empty or malformed review blocks approval with the existing client-gap explanation.
+structured fields and the exact token remain authoritative. A missing, empty or
+malformed review blocks approval with the existing client-gap explanation.
 When current-source Planner output is available, `displayed_plan.suite_reports`
 describes the historical command, named test count and reported paths. Collection and
 execution are separate observations. An execution command with explicit test selectors
@@ -3021,15 +3003,13 @@ it names, after showing what they act on:
 - `verification.next_command`, the joint check.
 
 Approval displays include each plan's `scope_exclusions` under **Not covered**, including work
-left to another repository. The terminal, GitHub bridge, dashboard and VS Code show these terms
+left to another repository. The terminal chat and GitHub bridge show these terms
 before approval; a set approval shows them for every member. Recorded replay approval matching
 also includes exclusions and Git delivery, so changing only those terms still requires a new match.
 
-The shared rule is `autocode_client_actions.changeset_action`, mirrored by
-`vscode-extension/src/core/next-command.ts`. The terminal chat's side panel lists the linked
+The shared rule is `autocode_client_actions.changeset_action`. The terminal chat's side panel lists the linked
 runs, `/changeset` shows the set and offers these actions, and `/runs` groups the chats of one
-change set. VS Code's Run details shows the set with one button for the action named now. The
-channel bridge posts the set's plans at a plan gate and takes `approve set` only with the set
+change set. The channel bridge posts the set's plans at a plan gate and takes `approve set` only with the set
 token of the plans it posted (`docs/channels.md`). The other `changeset` commands stay the
 person's own.
 
@@ -3224,8 +3204,8 @@ it prints `{since, until, changed_files, patch, truncated, complete, note}`, the
 (`until` is its id) against the commit the run started from (`since` is `"start"`), limited to the
 run's own scope, and never the files on disk. A file one step added and a later one removed is not
 listed; a file the run's kept work removed stays listed as removed. It carries no token and restores
-nothing. This is the diff the VS Code client shows a person; it does not offer the rows' `compare`,
-`step` or `restore` (owner decision 2026-11-13).
+nothing. The agent integration returns this diff through `agent-step changes` and
+MCP `autocode_changes`.
 
 The newest kept code is everything the run keeps, whichever stage kept it (#3945, #3933): a Builder
 retry after a timeout, tests the Tester retained, a combined review, the acceptance-test writer or an
@@ -3587,8 +3567,7 @@ This is a local executable-selection capability, not an install or a run command
 the client lets the person pick an existing AutoCode executable and invokes it with
 that exact read-only array, an empty CLI prefix, the folder as cwd and a bounded timeout.
 It saves the executable and clears the old prefix only after the candidate reports
-the same folder and `controller.ready: true`. VS Code stores these as workspace
-`autocode.cliPath` and `autocode.cliArgs`; global settings remain untouched.
+the same folder and `controller.ready: true`.
 Cancel or a failed, unsafe, missing or malformed admission read changes no settings
 and starts no run. After selection the person retries the message, so all start
 choices are freshly read from the selected CLI. Missing `controller` on older cores

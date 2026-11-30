@@ -4,7 +4,7 @@
 
 ## Quickstart
 
-For the shortest path, with the VS Code extension, see the one-page
+For the shortest setup path, see the one-page
 [quickstart](quickstart.md). This section covers the terminal and every option.
 
 You need macOS or Linux (Windows through WSL), Python 3.11 or newer, Git,

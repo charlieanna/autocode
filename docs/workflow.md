@@ -1067,8 +1067,7 @@ project directory around them has no suite of its own for that kind, the draft
 is refused with the files and the suite named, and the Planner moves the tests
 before any Builder runs. Helpers and fixtures in a test directory are not judged, and neither is a
 run whose commands the person chose. A Node package in a
-Python repository (this repository's `vscode-extension/`) is the case it was
-added for: its tests were handed to the root's pytest, which cannot run them, and
+Python repository was the case this was added for: its tests were handed to the root's pytest, which cannot run them, and
 the run paused for a `--test-command`.
 
 A Node package whose `test` script builds first, in the form

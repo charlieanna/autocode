@@ -47,8 +47,7 @@ shows you these at each stop.
   from anyone.
 - **Pause** (`pause`, or `stop_now` to end the running step at once) works only
   while the run works, and only when you ask: it takes the pause the status view
-  offers (`pause.next_command`, or its `stop_now`), as the VS Code client's pause
-  does. The current step finishes and is saved (or, with `stop_now`, ends now), then
+  offers (`pause.next_command`, or its `stop_now`). The current step finishes and is saved (or, with `stop_now`, ends now), then
   the run stops at `PAUSED_INTERVENTION`.
 - **Resume** (`resume`) works only at a pause you asked for (`needs.kind` `resume`
   with `confirmation_required` false), when you say so. A pause whose cause you
@@ -57,8 +56,7 @@ shows you these at each stop.
   request is planned and approved like the first, on the same branch.
 - **A pull request** (`open_pr`) works only for a finished run whose view offers
   `pull_request` (one that worked on its own branch, in a project whose remote is on
-  GitHub), and only when you ask: it takes that step's `next_command`, as the VS Code
-  client's button does, which pushes the run's branch and opens, or updates, its draft
+  GitHub), and only when you ask: it takes that step's `next_command`, which pushes the run's branch and opens, or updates, its draft
   pull request with the run's evidence. The step refuses unless the branch holds what
   the run's validation checked, and nothing is merged.
 - **The run's changes** (`changes`) read only, so they work while the run works too:
@@ -70,8 +68,7 @@ shows you these at each stop.
   request from the Resolver) is refused with the command you run yourself:
   `next_command`.
 
-A new run starts the way a new chat in the VS Code client does, from the core's own
-lists, passed unchanged: with the start flags of the run mode you chose (`--mode`,
+A new run takes its start flags from the core's own lists: with the start flags of the run mode you chose (`--mode`,
 MCP `mode`, an id from `autocode modes list`: `auto`, the default, where AutoCode picks
 the lane from the first plan; `full`, the Slow lane; `fast`, the Fast lane; `plan`, Plan
 only; `review`, Review only), and of the default place a new chat in the folder works (`autocode worktrees list`): in a Git checkout,

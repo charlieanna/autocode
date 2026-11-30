@@ -62,10 +62,9 @@ failed check or an unfinished step, or to repeat the instruction to fix it.
 - A pause asking the person to handle AutoCode's own machinery is also a defect,
   even when the immediate failure is environmental. Investigate the recovery
   behavior and what the client shows, as well as the underlying failure.
-- Make permanent fixes with regression tests that fail without the fix. When
-  VS Code verification is requested, exercise the affected behavior through the
-  actual extension and inspect its resulting state; CLI or fixture tests alone
-  do not establish that editor verification passed.
+- Make permanent fixes with regression tests that fail without the fix. When agent integration verification
+  is requested, exercise the affected behavior through the skill command or MCP
+  and inspect its resulting state.
 - Keep working on discovered blockers without another reminder. Report what is
   verified, what failed and what remains unfinished; never claim completion
   while a required check is failing, paused or unobserved. Existing limits,
@@ -240,25 +239,14 @@ behavior it changes (see Testing).
 | `tests/test_*.py` | Unit and integration tests (`unittest`). `tests/__init__.py` puts `tools/` on `sys.path`, so tests import runtime modules by their top-level names (`import autopilot`, `from units import autoreview`). |
 | `scenarios/` | End-to-end scenario harness and catalog. Black box: it drives the CLI and never imports `tools/`. |
 | `test-scenarios/` | Older fault-injection suite (crash/resume, budgets, dirty workspaces) against a fake Codex. |
-| `vscode-extension/` | VS Code thin client. The `autocode` CLI and the status view, nothing else. |
 | `docs/` | User documentation. |
 
-**The browser dashboard and the macOS app are retired, owner decision 2026-11-11.**
-`tools/dashboard/` (the `autocode dashboard` subcommand) and `macos-app/`, the native
-window that hosted it, were removed; they were open for features from 2026-10-16 and
-had received only catch-up fixes since late October. Person-facing work goes to the
-VS Code client, with the terminal chat kept working (below). Do not bring either
-back, or start another browser or native client, without the owner's decision. Their
-last source is in the history before the removal.
-
-**VS Code client, approved 2026-10-15 for #884, in `vscode-extension/`.**
-The owner expanded PR #1425 on 2026-10-16 to include sidebar chat, plan
-feedback and follow-ups, reusing Kilo UI components where practical.
-The owner also approved Connections setup: backend selection and delegated
-sign-in through the core connection interface, with credentials owned by the backend.
-Issue #1493 extended that approval to AutoCode-owned direct MiMo, Z.ai, OpenAI and Claude API setup and
-a first-party core runtime when no external coding-agent backend is installed; that connection is
-retired (below).
+**Editor extension, browser dashboard and macOS app are retired.** The owner retired
+the dashboard and macOS app on 2026-11-11 and the VS Code extension on 2026-11-30.
+The extension's source is preserved at `archive/vscode-extension-2026-11-30`.
+The agent skill and MCP server are the primary interface, with `autocode board`
+for cross-project monitoring and the terminal chat kept working. Adding a client
+requires the owner's decision.
 
 **Four backends, owner decision 2026-10-30 (#2049).** AutoCode offers exactly four
 backends: Claude Code (a Claude subscription) and Codex (a ChatGPT login) as engines,
@@ -289,61 +277,21 @@ Auto-selection takes it after the original four backends (ahead of Gemini CLI); 
 prefer signed-in `agy` over `gemini` on Claude Code and Codex runs, and an `agy` run takes Claude Code
 or Codex as its second vendor when signed in.
 
-The editor still launches only the core CLI and renders its named actions.
-It is a client of the
-[task-run interface](docs/task-run.md) and nothing else:
-
-- it starts `autocode` as an argument array with no shell, and reads only
-  `--status`, `registry list --json`, `connections list --json` and
-  `modes list --json` (a new chat's run mode, passed unchanged);
-- it never imports a module from `tools/`, never reads `state.json`, and never
-  parses the CLI's prose to decide what to do;
-- it takes only the action the status view names (`view.next_command`, the
-  optional `view.chat.input.next_command` message offer, or the optional
-  `view.pause.next_command` boundary pause the owner approved on 2026-10-19
-  for #1598, its `view.pause.stop_now` variant that ends the running step at once, owner request
-  2026-11-12 for #3263, the running Builder's display-only `code_checkpoints.working` diff,
-  owner decision 2026-10-19, the run's display-only `code_checkpoints.all_changes` diff, and a
-  finished run's `pull_request.next_command`, which pushes its branch and opens or updates its draft
-  pull request when the person presses and confirms it, owner request 2026-11-28),
-  so it can
-  do nothing the headless conformance client (#1012,
-  `scenarios/harness/conformance.py`) cannot. Where the view names no action the
-  client could take, that is a gap in the CLI or the view: report it, never work
-  around it here;
-- it shows a person the run's result, not its steps (owner decision 2026-11-13): one
-  diff of everything the run changed (`code_checkpoints.all_changes`), and no saved step's
-  `compare`, `step` or `restore`, so nothing asks a person to pick a step to go back to. A
-  person asks for a change in the chat; a follow-up goes back through Requirements and the
-  plan on the same branch, building on the work already there. The core still names the
-  per-step actions for the CLI and the terminal chat;
-- connection checks and sign-in take only the connection view's named
-  `actions[].next_command` argument array (`docs/task-run.md#connections-for-clients`);
-- it never launches a model on its own, and binds an approval to the plan token
-  it displayed. The owner or the agent acting under the delegation above must
-  review that exact plan before taking the approval action; the owner need not
-  personally approve each revision.
+**Agent integration.** The skill calls `autocode agent-step`, and `autocode mcp`
+exposes the same task-run operations. Both use the public
+[task-run interface](docs/task-run.md). Decisions bind to the exact question or
+plan token the person was shown. Read-only inventory is available through
+`autocode runs --all --json` and MCP `autocode_runs`. Clients take only named actions
+and do not read private run state or launch models directly.
 
 **Stage choices, owner decision 2026-10-30.** At setup AutoCode asks the person which model
 and reasoning level each stage runs, says what each stage does and what kind of model and level
 suits it, and keeps the answer per backend (`autocode stages`, `tools/autocode_stage_choices.py`).
 The person may change it at any time; every new task reads it before it begins, and a running
 task keeps its own. This is a requirements-level choice the person makes once, not a question
-about machinery. The terminal chat and the VS Code client may read `autocode stages list --json`
-and take only its named `set` and `reset` argument arrays, filled from the view's own options,
-to show one dropdown per stage. Stage models may also show each stage's `probe` offer and take only its
-`estimate` and `run` arrays, filled with the candidates the person ticked and, for `run`, the estimate's
-own cap; the press is the person's approval of that spend (owner direction on #3630, 2026-11-15). The VS Code client may also read the list a started run's status view
-names in `stage_models.next_command` (`stages list --run-dir RUN --json`) and take only its stages' `set`
-arrays, to change that chat's own models between stages (owner request 2026-11-10). Before a chat
-starts it may show the new-chat list's stages and take only each stage's `chat_set` and `chat_reset` arrays, and
-pass the list's `chat.start_args` unchanged to that chat's start, so a person changes one chat's models
-without changing Stage models (owner request 2026-11-11). Before a chat starts it may also read
-`worktrees list --json` and pass the chosen place's `start_args` (a new worktree and branch, an existing
-branch, or the folder itself after the person confirms the place's `warning`) unchanged in place of its
-own placement flag, and show the status view's `worktree` (owner request 2026-11-11: each VS Code chat
-had worked on the folder's one branch, so chats conflicted). Choosing models
-automatically by measured capability (#2049) is paused until the owner revisits it.
+about machinery. The terminal chat may read `autocode stages list --json` and
+take its named `set` and `reset` actions. Choosing models automatically by measured
+capability (#2049) is paused until the owner revisits it.
 
 **Review levels under the stage choices, owner decision 2026-11-05.** The person chooses each
 stage's model; the level they save for the Tester and the Completion Reviewer
@@ -379,7 +327,7 @@ resume without adopting its report (`autocode_requirements_overlap.recover`). Do
 speculative pass on assumed answers, in any client.
 
 **Terminal chat, approved 2026-10-19 (#1622), in `tools/autocode_chat_client.py`.**
-The same contract as the VS Code client, with the shared rules in
+It follows the shared rules in
 `tools/autocode_client_actions.py`: it starts `autocode` as an argument array, reads
 only `--status`, `runs --json` and `modes list --json`, and takes only the actions
 the status view names. Its full-screen form (`autocode_chat_tui.py`) adds a side
@@ -390,7 +338,7 @@ from those status views; `/pause` is the view's own pause offer. Its `/diff` and
 person against the comparison it shows. Its `/runs`, `/open` and `/new` (owner decision
 2026-10-19, #1655) list the chats of this project and of every registered project
 (`runs --json` and `runs --all --json`, grouped by project), open one to carry on
-there, and start a new one, as the VS Code client's history and new chat do; the
+there, and start a new one. The
 composer's input history is kept in the project's `.autocode`. Its `/mode`, `/engine`
 and `/connect` (owner decision 2026-10-19) read `modes list --json` and
 `connections list --json` and take only a connection's named `actions[].next_command`;
@@ -400,16 +348,10 @@ steps aside. A choice for new chats is kept in the project's
 only from the status view's `chat.log`, which, unlike `chat.activity`, carries the running agents'
 reasoning and messages as bounded, redacted display text.
 
-**VS Code first; the terminal chat is frozen, owner decision 2026-11-10.** The VS Code
-client is the one person-facing client that gets new features: it handles several chats
-more easily and shows a run's stages, decisions and changes more clearly than the
-terminal. The terminal chat (`autocode_chat_client.py`, `autocode_chat_tui.py` and the
-`autocode_chat_*` modules) stays working, since it is how `autocode` starts in a terminal
-and how a run is watched over SSH. It takes bug fixes and changes a core or contract
-change requires, but no new commands, panels, keys or screens. Improvements to what a
-person sees go to the core's status view first, then to the VS Code client. The approvals
-above still describe what the terminal chat already does; they do not license growing it.
-This decision does not change the channel bridge.
+**The terminal chat is frozen, owner decision 2026-11-10.** It stays working as
+the terminal entry point and accepts bug fixes and changes required by the core
+contract. Improvements to the workflow go through the core status view and
+[agent integration](docs/agent-step.md).
 
 **Asynchronous TUI lifecycle direction approved 2026-10-23 (#1879, PR #1985).**
 The owner approved opt-in durable execution on supported persistent Linux under
@@ -440,8 +382,7 @@ relayed and never auto-retried; it may do nothing the headless conformance
 client cannot, and any gap is reported against the CLI or the view. Slack and
 Jira adapters follow on the same core, each on the owner's recorded decision.
 
-**Change sets in clients approved 2026-10-25 (#2066, step 7).** The terminal chat, the VS Code
-client and the channel bridge may read `autocode changeset status --run-dir RUN --json` for a run
+**Change sets in clients approved 2026-10-25 (#2066, step 7).** The terminal chat and the channel bridge may read `autocode changeset status --run-dir RUN --json` for a run
 whose status view lists `scope.linked`, and take only the two argument arrays it names: the set
 approval (`approval.next_command`), bound to the `set_token` of the plans the person was shown,
 and the joint check (`verification.next_command`)
@@ -460,17 +401,9 @@ approval command. It is its own command, not a screen of the frozen terminal cha
 the board, or another read, needs the owner's decision. For teams, the proposed single-host team
 service (`docs/team-service-contract.md`) is still the owner's to approve; this decision does not approve it.
 
-**Tasks board and issue launcher in VS Code, owner decision 2026-11-26.** The owner asked where a person
-sees every task, acts on it, tracks it and runs many GitHub issues of one project in parallel, and chose to
-extend the VS Code client over a local web dashboard or the bridge. Many issues start through the core's
-queue (`autocode issue queue`, `tools/autocode_issue_queue.py`), which owns the limit on how many issue runs
-work at once and which issue starts next. The VS Code client may read `runs --json` (and `runs --all
---json`), `issue list --json` and `issue queue status --json`; act on a run only by opening its chat or by the
-named action of that run's own `--status`, as the Runs list does; and take `issue list`'s
-`queue_add.next_command` filled with the issues the person ticked and the limit they chose (followed by `--`
-and a new chat's start arguments), the queue's `next_command`, and an issue's `actions.open_pr.next_command`
-when the person presses it. Every issue keeps its own Requirements, exact-plan approval and pull request, and
-nothing merges automatically.
+**Parallel GitHub issues.** The core's queue (`autocode issue queue`,
+`tools/autocode_issue_queue.py`) owns concurrency and scheduling. Each issue keeps
+its own Requirements, exact-plan approval and pull request.
 
 A further new client, or growth beyond that contract, needs the owner's decision again.
 
@@ -611,7 +544,7 @@ qualifies (a larger plan, an unclear request, a review) without new paired evide
 **"Create a PR" needs no plan, owner decision 2026-11-28.** A finished run's branch is put up for review by
 one step with no model call, `autocode pr` (`tools/autocode_pull_request.py`): push the run's own branch and open
 or update its draft pull request with the run's evidence, refused unless the source is what the run's validation
-checked. The status view names it (`pull_request`) and the VS Code client offers it as a button. A follow-up asking
+checked. The status view names it (`pull_request`) and the agent integration exposes the named action. A follow-up asking
 for it is read by Requirements, which names the job `publish`; the turn ends with no Planner, Builder or review, and
 the runner then runs that step (`tools/autocode_publish_turn.py`). The owner chose this over letting Requirements
 push itself: no stage may push or open a pull request (`autocode_publish_guard`). Nothing merges automatically.

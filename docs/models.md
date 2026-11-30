@@ -290,7 +290,7 @@ model a stage runs now, so taking the suggestion moves no stage. Enter keeps the
 may be named, and `all` keeps every model. List them in the order you prefer: that order decides
 which allowed model a stage moves to. `autocode stages models` shows the list,
 `autocode stages models --allow MODEL --allow MODEL` sets it without asking, and `--allow-all`
-removes it. Stage models in VS Code has the same list with a search box.
+removes it.
 
 The list is kept per backend in `stages.toml`, as one `[allowed]` table:
 
@@ -446,13 +446,6 @@ spec-first task on a fresh copy of the bundled project that stops as soon as Req
 answered, so nothing is planned or built, and each run's own money cap is what the probe has left.
 A model runs the three quick requests first and the other six only when it passes them. A report
 the runner had to send back for repair counts against the model.
-
-You can also pick and approve the models in Stage models in VS Code: each stage that has a probe
-shows "Measure models for this stage", with the free shortlist ticked and every other model it may
-run listed below, searchable, each with its family, billing and what an earlier probe found. Tick
-or untick models and the estimate of requests and cost updates. "Measure N models (up to $X)"
-runs the probe on exactly those models with that estimate as its cap, pinning the other stages the
-probe needs to the models Stage models shows for them. Nothing is measured until you press it.
 
 The Planner has its own probe (`autocode_planner_probe`): seven requests on the same project, from
 a one-line bug fix to a feature across several outputs, a cache design and a request that forbids

@@ -46,7 +46,6 @@ jobs:
     outputs:
       suite: ${{ steps.select.outputs.suite }}
       scenarios: ${{ steps.select.outputs.scenarios }}
-      extension: ${{ steps.select.outputs.extension }}
       visual: ${{ steps.select.outputs.visual }}
       containers: ${{ steps.select.outputs.containers }}
       macos: ${{ steps.select.outputs.macos }}
@@ -94,69 +93,6 @@ jobs:
             --push-base "$PUSH_BASE" --suite-shards "$SUITE_SHARDS" --nightly-suite-shards "$NIGHTLY_SUITE_SHARDS" \
             --scenario-shards "$SCENARIO_SHARDS" --gate-scenario-shards "$GATE_SCENARIO_SHARDS" \
             --github-output "$GITHUB_OUTPUT"
-
-  extension:
-    needs: scope
-    if: needs.scope.outputs.extension == 'true'
-    # A hang must fail fast and keep its screen (#4215): one waited six hours for GitHub's default.
-    timeout-minutes: 75
-    # The VS Code client (#884) is TypeScript over the CLI, so its gate is Node, not
-    # the Python suite. It reads only `--status` and `registry list --json`, so this
-    # job needs no provider and spends no model allowance.
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - name: Install the client's dependencies
-        run: npm ci
-        working-directory: vscode-extension
-      - name: Typecheck
-        run: npm run typecheck
-        working-directory: vscode-extension
-      - name: Test the CLI contract, editor commands and webview
-        run: npm test
-        working-directory: vscode-extension
-      - name: Bundle
-        run: npm run build
-        working-directory: vscode-extension
-      - name: Package the distributable
-        run: npm run package -- --out /tmp/autocode.vsix
-        working-directory: vscode-extension
-      # A real VS Code Extension Host, driven offline (#3860): the extension runs this
-      # checkout's CLI on a scripted Planner HTTP 401 run, with no model and no person.
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - name: Prepare the CLI for the Extension Host suite
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q bubblewrap fuse3 xvfb
-          # The editor launches the same isolated verification shell as the Linux suite.
-          if sysctl -n kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
-          /usr/bin/unshare --user --map-current-user --mount --propagation private /bin/true
-          python3 -m venv .venv
-          .venv/bin/python -m pip install -e '.[test,coverage]' 'pytest-cov>=6,<8'
-      - uses: actions/setup-go@v5
-        with:
-          go-version: "1.25.5"
-          cache: false
-      - name: Test held status reads and a blocked Planner in the Extension Host
-        # About 20 minutes when healthy. A step that times out fails, so the screen below is kept.
-        timeout-minutes: 45
-        run: xvfb-run -a npm run test:host
-        working-directory: vscode-extension
-      - name: Keep the Extension Host's last screen
-        if: failure() || cancelled()
-        uses: actions/upload-artifact@v4
-        with:
-          name: extension-host-screen
-          path: vscode-extension/.vscode-test/host-*.png
-          if-no-files-found: ignore
-          include-hidden-files: true
 
   suite:
     needs: scope
@@ -810,7 +746,7 @@ jobs:
   ci-required:
     # One stable required check: a skipped unrelated job is expected, while a
     # failed scope selection or a selected job that fails/cancels cannot pass.
-    needs: [scope, suite, scenario-harness, extension, macos-tool-containment, linux-tool-containment, windows-fast-suite, wheel-smoke, visual-comparison, lint]
+    needs: [scope, suite, scenario-harness, macos-tool-containment, linux-tool-containment, windows-fast-suite, wheel-smoke, visual-comparison, lint]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -827,14 +763,13 @@ jobs:
           if needs["scope"]["result"] != "success":
               sys.exit("CI scope selection did not pass")
           scope = needs["scope"]["outputs"]
-          flags = ("suite", "scenarios", "extension", "visual", "containers",
+          flags = ("suite", "scenarios", "visual", "containers",
                    "macos", "linux", "windows", "wheel", "docs")
           if any(scope.get(flag) not in ("true", "false") for flag in flags):
               sys.exit("CI scope selection returned incomplete outputs")
           selected = {
               "suite": any(scope[flag] == "true" for flag in ("suite", "scenarios")),
               "scenario-harness": scope["scenarios"] == "true",
-              "extension": scope["extension"] == "true",
               "macos-tool-containment": scope["macos"] == "true",
               "linux-tool-containment": scope["linux"] == "true",
               "windows-fast-suite": scope["windows"] == "true",

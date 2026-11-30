@@ -1,9 +1,8 @@
 # AutoCode
 
-AutoCode runs your coding agent through planning, approval, implementation and
-independent validation. It saves progress and checks evidence before reporting
-completion. Start with a request in a committed Git project; approve the plan
-before implementation begins.
+Use AutoCode from the coding agent you already work in. Hand it a task or an
+existing patch. AutoCode gathers requirements, presents a plan for your approval,
+and reports what changed and how it was independently checked.
 
 ## Documentation
 
@@ -47,10 +46,29 @@ installation](docs/install.md#advanced-install-from-a-checkout). See the
 [release verification record](docs/bugs/2026-10-27-release-installation.md) for
 what was checked and the limits of that evidence.
 
-Run `autocode setup` once: it checks Claude Code, Codex, Antigravity CLI, Gemini CLI, OpenCode and Kilo,
-installs OpenCode if you have no hub yet, offers each one's own sign-in, and says
-which one your tasks will use. Then
-choose an engine you have connected, or pass none. For example, with a logged-in Codex CLI:
+Run `autocode setup` once. It checks Claude Code, Codex, Antigravity CLI, Gemini CLI,
+OpenCode and Kilo, installs OpenCode if you have no hub yet, offers each one's own sign-in, and says
+which one your tasks will use.
+
+### Start from Claude Code or Codex
+
+Already working in Claude Code or Codex? Drive AutoCode from there: it shows you
+AutoCode's questions and plan in the chat and passes on only your answers and
+approval ([AutoCode inside your coding agent](docs/agent-step.md)).
+
+```text
+/plugin install autocode --marketplace charlieanna/autocode    # in Claude Code
+codex mcp add autocode -- autocode mcp                         # for Codex, from a shell
+```
+
+Then ask, in a Git repository: *"Use AutoCode to fix the incorrect result when
+submitting an order."*
+
+Use `autocode board` to see which tasks are working or need your attention across projects.
+
+### Start from a terminal
+
+Choose a connected engine or use the configured default. For example, with a logged-in Codex CLI:
 
 ```sh
 cd /path/to/your/committed-git-project
@@ -68,20 +86,6 @@ first connected of Claude Code, Codex and Kilo, which the run names as
 `Engine for this run: …`. API keys go in OpenCode (`opencode auth login`) or Kilo
 (`kilo auth login`); AutoCode's own direct API-key connection is retired. The [installation guide](docs/install.md) covers
 sign-in, a new Git project, route checks and common setup errors.
-
-### From Claude Code or Codex
-
-Already working in Claude Code or Codex? Drive AutoCode from there: it shows you
-AutoCode's questions and plan in the chat and passes on only your answers and
-approval ([AutoCode inside your coding agent](docs/agent-step.md)).
-
-```text
-/plugin install autocode --marketplace charlieanna/autocode    # in Claude Code
-codex mcp add autocode -- autocode mcp                         # for Codex, from a shell
-```
-
-Then ask, in a Git repository: *"Use AutoCode to fix the incorrect result when
-submitting an order."*
 
 ## Stage models and dynamic reasoning effort
 
@@ -274,14 +278,13 @@ for the architecture format, approvals and integration.
 - [Testing](docs/testing.md) and [scenario harness](scenarios/README.md)
 - [Check a coding tool/model's conformance](docs/provider-conformance.md)
 - [Task-run interface for integrations](docs/task-run.md)
-- [VS Code extension](docs/vscode.md)
 - [AutoCode inside Claude Code and other agents: skill and MCP server](docs/agent-step.md)
 - [Experimental OSS Arena and controlled improvement gates](docs/arena.md)
 
 
 ### Role names
 
-The terminal and VS Code use the same job names: Requirements, Planner,
+AutoCode uses the same job names across clients: Requirements, Planner,
 Plan Reviewer, Builder, Tester, Completion Reviewer and Resolver.
 A configured model can perform different jobs; the current step names the job
 being done. See [roles and reviewer-routing modes](docs/models.md#roles).

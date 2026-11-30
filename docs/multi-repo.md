@@ -161,8 +161,7 @@ the existing participant gates still govern continuation.
 - **The terminal chat shows the change set.** Its side panel lists the linked runs, and
   `/changeset` shows every run and asks before approving the plans together or running the
   check. `/runs` groups the chats of one change set
-  ([Change sets in clients](task-run.md#change-sets-in-clients)). VS Code's Run details does the
-  same with one button. On a GitHub issue, the channel bridge posts every run's plan and takes
+  ([Change sets in clients](task-run.md#change-sets-in-clients)). On a GitHub issue, the channel bridge posts every run's plan and takes
   `approve set`.
 - **Component builds stay inside one repository.** `autocode components` builds
   several components in parallel, but every component worktree comes from the
@@ -172,8 +171,7 @@ the existing participant gates still govern continuation.
 - **A parent folder is not a multi-repository workspace.** If you start AutoCode
   in a plain folder that holds several repositories, it works in a new, empty
   private project instead of in them, even when the folder also holds code of its own. The terminal chat adds such a folder as a
-  source folder for discovery; VS Code warns before a chat starts there, naming
-  the checkouts, so you can open the one to change instead. If the parent is itself a
+  source folder for discovery. Open the specific checkout you intend to change. If the parent is itself a
   Git repository with the services as nested repositories or submodules, changes
   inside them appear to the parent only as a gitlink, so its diffs and test
   checks do not see them. Treat both as unsupported.

@@ -8,7 +8,7 @@ independent checks. Begin in a committed Git project. Approve the plan before
 implementation starts, and use the saved status to decide what comes next.
 
 New? The one-page [quickstart](quickstart.md) goes from install to a first reviewed
-change in VS Code. These five guides cover the first day:
+change from your coding agent. These five guides cover the first day:
 
 1. **[Install AutoCode](install.md)** — prepare Python, the CLI and your provider.
 2. **[Run your first task](workflow.md)** — ask for an outcome, answer questions
@@ -22,7 +22,7 @@ change in VS Code. These five guides cover the first day:
 
 Use the five navigation sections to find deeper guides. Search includes the full
 reference pages. The [stage names](roles.md) come from the same canonical list as
-the CLI and VS Code.
+the CLI and MCP.
 
 If investigation reveals another repository, follow the
 [multi-repository walkthrough](multi-repo.md#walkthrough-a-bug-reveals-another-repository)

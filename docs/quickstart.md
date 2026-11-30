@@ -58,22 +58,9 @@ nothing is built before you approve the plan.
   on a branch of its own, in a worktree, as in the other clients: your folder is not changed.
 - **Codex:** add the MCP server once with `codex mcp add autocode -- autocode mcp`, then
   ask Codex to use the autocode tools.
-- **VS Code:** the extension below.
 
-More: [AutoCode inside your coding agent](agent-step.md).
-
-### VS Code extension
-
-Install **AutoCode Task Chat** from the Marketplace, or from a terminal:
-
-```sh
-code --install-extension ankurkothari.autocode-task-chat
-```
-
-Open the project folder in VS Code and click the AutoCode icon in the Activity Bar. The
-extension runs the `autocode` on your `PATH`; if it lives somewhere else, set
-`autocode.cliPath`. Prefer the terminal? Everything below works the same with
-`autocode "your request"`. More: [VS Code extension](vscode.md).
+See [AutoCode inside your coding agent](agent-step.md) for the skill and MCP setup.
+Use [`autocode board`](task-lanes.md#watching-every-run) to see runs across projects.
 
 ## 5. Ask for a change
 
@@ -100,8 +87,7 @@ your folder is untouched. **Show changes** shows the whole diff; merge the
 
 ## If something stops
 
-A run that needs you shows ● on its tab and says what it needs. Most stops are
-answered in the chat. [Understanding a stop](cli.md#understanding-a-stop) explains
+A run that needs you says what it needs. Answer in your agent or terminal chat. [Understanding a stop](cli.md#understanding-a-stop) explains
 each one, and `autocode doctor` re-checks the host.
 
 Next: [Workflow](workflow.md) explains each stage, and

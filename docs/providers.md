@@ -1486,8 +1486,7 @@ and `connections add` print that notice first. The rest of this section describe
 is removed.
 
 AutoCode includes its own text/tool runtime. It does not require Kilo, OpenCode,
-Codex, Claude Code, or another coding-agent executable. In VS Code open
-**Connections → AutoCode · Direct connection → Set up AutoCode**, or run:
+Codex, Claude Code, or another coding-agent executable. Run the following commands to configure it.
 
 ```sh
 autocode connections setup

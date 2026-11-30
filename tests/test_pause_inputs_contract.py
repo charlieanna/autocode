@@ -268,16 +268,6 @@ class ClientTablesMatchTheCore(unittest.TestCase):
         self.assertEqual(actions.INTEGER_INPUTS, conformance.INTEGER_INPUTS)
         for identity, flag, label, used, _read in command_inputs.BOUNDS.values():
             self.assertEqual((identity, label, used), actions.INTEGER_INPUTS[flag][:3])
-        typescript = (ROOT / "vscode-extension/src/core/next-command.ts").read_text()
-        for flag, (identity, label, used, fractional) in actions.INTEGER_INPUTS.items():
-            row = f'"{flag}": ["{identity}", "{label}", "{used}", {str(fractional).lower()}]'
-            self.assertIn(row, typescript, "vscode-extension's INTEGER_INPUTS drifted from the core")
-
-    def test_the_vscode_panel_names_every_bound_it_may_raise(self):
-        # Its confirmation says which limit a typed number changes; an unnamed bound would fall back to the label.
-        panel = (ROOT / "vscode-extension/src/panel.ts").read_text()
-        for identity, *_rest in command_inputs.BOUNDS.values():
-            self.assertRegex(panel, rf"\n  {identity}: \[\(total\) =>", f"panel.ts BOUND_WORDING has no {identity}")
 
     def test_every_placeholder_filler_fills_every_person_number(self):
         for table in (needs_command._PERSON_INT, test_needs_contract._PERSON_INT):
