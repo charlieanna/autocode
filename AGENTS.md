@@ -555,6 +555,14 @@ for it is read by Requirements, which names the job `publish`; the turn ends wit
 the runner then runs that step (`tools/autocode_publish_turn.py`). The owner chose this over letting Requirements
 push itself: no stage may push or open a pull request (`autocode_publish_guard`). Nothing merges automatically.
 
+**"Verify a change" needs no plan, owner decision 2026-11-30.** `autocode verify` (`tools/autocode_change_check.py`)
+checks a change the person already made, uncommitted or on a branch, with no Planner, Builder or approval: it runs
+the project's tests on the base and on the change in scratch copies and reports what the change breaks, and a review by
+another vendor's model follows. It is a check, not a task, like `autocode pr`: it writes nothing in the workspace but its
+evidence under `.autocode/verify/`, never pushes, opens a pull request or merges, and asks the person nothing. Fixing what
+it finds is an ordinary task through the path above (#3010). The owner chose this over a Review only run, which stops for
+a plan approval, so that a first check of existing work takes seconds. Do not grow it into a task that edits code.
+
 **Four run modes, and Review only, owner decision 2026-11-27.** The run modes are the Slow lane, the Fast lane,
 Plan only and **Review only** (`--review-only`, `tools/autocode_review_only.py`), which reviews a pull request,
 branch, patch or uncommitted change and writes nothing but `review/findings.json`. It is the review job on the
