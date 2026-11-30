@@ -1380,13 +1380,3 @@ def _apply_result(runtime, state: RunState, stage, value, record, workspace, run
         apply_review_result(runtime, state, stage, value, record, workspace, run_dir)
     save_record(state, record)
     state.pop("stop_reason", None) if state["status"] in ("RUNNING", "TASK_COMPLETE") else None
-
-
-if __name__ == "__main__":
-    # The dashboard and the macOS app run `python tools/autopilot.py ...`. The CLI lives in autocode.py,
-    # the layer above this controller, so only this script entry imports it; importing autopilot does not.
-    try:
-        from . import autocode
-    except ImportError:
-        import autocode
-    raise SystemExit(autocode.cli())
