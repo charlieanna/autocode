@@ -246,6 +246,41 @@ survived (#4251). It is the first step of restarting automatic model choice from
 - `$/run` is the route's API-equivalent burn, every attempt included, over the counted runs it
   took part in, a floor (`*`) when some usage was not recorded.
 
+## What the checks caught
+
+`autocode usage stats [--workspace PATH] [--since DATE] [--all] [--json]` reads the same `usage.jsonl`
+ledgers and counts what AutoCode's own checks caught across live runs (`tools/autocode_catches.py`):
+
+```text
+What AutoCode's checks caught in 69 live runs (51 completed)
+
+  Problems found and fixed before done                  22
+    by the Tester                                        8
+    by the Completion Reviewer                           9
+    by the runner's own checks                           5
+  Plans sent back before any code                       22
+  Builder sent back to fix a finding                     9
+  Unproven changes refused (failed proofs)              18
+  Answers citing checks that never ran                   2
+  Findings later withdrawn (false alarms)                0
+  Findings still open (run stopped, or not blocking)    56
+
+  A review ran on a model other than the Builder's in 69 of 69 runs, on another backend in 0.
+```
+
+- **Found and fixed** is a finding in the run's findings ledger that its reviewer closed as resolved with
+  evidence; one the reviewer retracted is shown as a false alarm, and one still open as open.
+- **Plans sent back** follows the scoreboard's rule: another Planner attempt before any Builder.
+- **Builder sent back** is a task the runner assigned to fix a finding.
+- **Unproven changes refused** counts the source revisions whose regression proof failed; a proof run again
+  on the same source counts once.
+- **Answers citing checks that never ran** are answers rejected as `evidence_not_authenticated`.
+
+Each run's row carries a `catches` field, counts only, saved with the rest of the row at every checkpoint.
+A row saved before that field existed is counted only in the sent-back and refused-answer lines, and the
+output says how many. Fake and fixture runs are left out and counted by kind. The scorecard estimates no
+time or money saved.
+
 ## Cost coverage by run, stage and model
 
 A total is only as good as the share of stages behind it that were priced. Each model stage's

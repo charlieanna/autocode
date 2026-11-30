@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 try:
     from . import autocode_adaptive_planning as adaptive
     from . import autocode_budget_state as budget_state
+    from . import autocode_catches as catches
     from . import autocode_evidence_provenance as evidence_provenance
     from . import autocode_interaction_timing as interaction_timing
     from . import autocode_names as names
@@ -33,6 +34,7 @@ try:
 except ImportError:
     import autocode_adaptive_planning as adaptive
     import autocode_budget_state as budget_state
+    import autocode_catches as catches
     import autocode_evidence_provenance as evidence_provenance
     import autocode_interaction_timing as interaction_timing
     import autocode_names as names
@@ -515,6 +517,7 @@ def ledger_fields(
     by_job: dict[str, dict[str, dict[str, Any]]] = {}
     rejections: list[dict[str, Any]] = []
     stage_prompts: list[dict[str, Any]] = []
+    taken_routes: list[tuple[str, dict[str, Any]]] = []
     requirements_job = roles.screen_name("requirements_gather", state)
     requirements_seen = False
     requirements_first_pass: dict[str, Any] | None = None
@@ -562,6 +565,8 @@ def ledger_fields(
             )
 
         if not _is_runner_owned(record):
+            if not is_repair and not is_failed:
+                taken_routes.append((job, route))
             if job == requirements_job and not requirements_seen:
                 requirements_seen = True
                 # A repair without its original attempt cannot establish first-pass acceptance.
@@ -639,4 +644,5 @@ def ledger_fields(
         "requirements_first_pass": requirements_first_pass,
         "first_interaction": first_interaction,
         "stage_prompts": stage_prompts,
+        "catches": catches.record(state, taken_routes),
     }
