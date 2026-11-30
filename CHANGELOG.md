@@ -15,6 +15,10 @@ PR template asks for an entry here; a change without one is incomplete.
   [your coding agent](docs/agent-step.md) and monitor them with
   [`autocode board`](docs/task-lanes.md#watching-every-run). The extension source is
   archived at `archive/vscode-extension-2026-11-30`.
+- **`python tools/autopilot.py` as a way to start a run.** Only the retired dashboard and
+  macOS app started the controller as a script (both removed in #3109); run `autocode`
+  instead. The docs no longer mention `autocode dashboard --provider` or the dashboard's
+  model pickers.
 
 ### Added
 
