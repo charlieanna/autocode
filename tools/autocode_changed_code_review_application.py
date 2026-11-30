@@ -132,15 +132,30 @@ def _references(state: RunState, validation, record, workspace, *, pin=None):
     checks = validation["checks"]
     verified = {check["evidence_ref"]: check["evidence_ref"] for check in checks}
     verified.update({f"check:{number}": check["evidence_ref"] for number, check in enumerate(checks, 1)})
-    refs = [proof.get("path"), record.get("output")]
-    refs += [row["path"] for row in (proof.get("changed_code_inputs") or {}).get("inventory") or []]
-    refs += list(proof.get("test_files") or [])
-    for ref in refs:
-        if ref:
-            if pin is not None:
-                pins.update(pin([ref]))
-            for spelling in _spellings(ref, workspace):
-                verified[spelling] = ref
+    proof_path = proof.get("path")
+    refs = [(proof_path, False), (record.get("output"), False)]
+    refs += [(row["path"], True) for row in (proof.get("changed_code_inputs") or {}).get("inventory") or []]
+    refs += [(test_ref, True) for test_ref in proof.get("test_files") or []]
+    for ref, may_be_deleted in refs:
+        if not ref:
+            continue
+        if (
+            may_be_deleted
+            and workspace is not None
+            and Path(workspace).is_dir()
+            and not (Path(ref) if Path(ref).is_absolute() else Path(workspace) / ref).is_file()
+        ):
+            if proof_path:
+                for spelling in _spellings(ref, workspace):
+                    verified[spelling] = proof_path
+            elif pin is None:
+                for spelling in _spellings(ref, workspace):
+                    verified[spelling] = ref
+            continue
+        if pin is not None:
+            pins.update(pin([ref]))
+        for spelling in _spellings(ref, workspace):
+            verified[spelling] = ref
     citation = review.proof_reference(proof, record.get("source_revision"))
     if citation:
         verified[citation["current_proof_reference"]] = citation["proof_reference"]

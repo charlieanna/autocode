@@ -580,6 +580,77 @@ class TesterOnlyGapTests(unittest.TestCase):
             with self.subTest(ref=ref), self.assertRaisesRegex(ValueError, "unauthenticated evidence"):
                 application.accept(state, validation(ref), record, pin=pin, **options)
 
+    def test_accept_does_not_fail_pinning_test_files_deleted_by_refactor(self):
+        """A refactor moving simplelru/expirable_lru_test.go -> expirable/expirable_lru_test.go keeps the deleted
+        test path in regression_proof.test_files; accept() must pin existing files via evidence_hashes without
+        raising Missing evidence on the deleted path."""
+        import autocode_changed_code_review_application as application
+        import autocode_support as support
+
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        workspace = Path(folder.name) / "project"
+        run_dir = workspace / ".autocode/runs/run-1"
+        proof = run_dir / "regression/proof-03-abc/verification.json"
+        output = run_dir / "iterations/001/validator-02.json"
+        kept_src = workspace / "calc.py"
+        moved_test = workspace / "expirable/expirable_lru_test.go"
+        for target in (proof, output, kept_src, moved_test):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("{}\n")
+
+        state = {
+            "workspace": str(workspace),
+            "regression_proof": {
+                "changed_code_evidence": self.assessment,
+                "path": str(proof),
+                "changed_code_inputs": {"inventory": [{"path": "calc.py", "sha256": "a" * 64}]},
+                "test_files": ["simplelru/expirable_lru_test.go", "expirable/expirable_lru_test.go"],
+            },
+        }
+        record = {
+            **self.record,
+            "role": "tester",
+            "changed_files": [],
+            "output": str(output),
+        }
+        decisions = [
+            {
+                "gap_id": self.survivor["handle"],
+                "source_line": "",
+                "decision": "reject",
+                "reason_kind": "missing_test",
+                "reason": "Add a test covering calc.py.",
+                "evidence_refs": ["expirable/expirable_lru_test.go"],
+            },
+            {
+                "gap_id": self.no_site["handle"],
+                "source_line": "",
+                "decision": "accept",
+                "reason_kind": "defensive_unreachable",
+                "reason": "Moved test suite deleted simplelru/expirable_lru_test.go.",
+                "evidence_refs": ["simplelru/expirable_lru_test.go"],
+            },
+        ]
+        report = {
+            "verdict": "FAIL",
+            "checks": [{"command": "go test ./...", "exit_code": 0, "evidence_ref": str(output)}],
+            "evidence_hashes": {},
+            "changed_code_exceptions": decisions,
+        }
+        application.preflight(state, report, record, passing_claim=False)
+        application.accept(
+            state,
+            report,
+            record,
+            workspace=workspace,
+            pin=lambda refs: support.evidence_hashes(refs, workspace, run_dir),
+        )
+        self.assertEqual(
+            [["expirable/expirable_lru_test.go"], [str(proof)]],
+            [row["evidence"] for row in report["changed_code_decisions"]],
+        )
+
     def test_the_builder_receives_the_testers_rejected_reason(self):
         import autocode_changed_code_rework as rework
 
