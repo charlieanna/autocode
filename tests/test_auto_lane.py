@@ -23,7 +23,8 @@ import autocode_taskrun as taskrun
 
 from tests.test_agent_step import fixture_workspace
 from tests.test_fast_lane import PLAN_REVIEWS, REVIEWS, draft
-from tests.test_taskrun import BRIEF, FIXTURE_OPTIONS
+from tests.test_taskrun import BRIEF
+from tests.test_taskrun import DEFAULT_LANE_OPTIONS as FIXTURE_OPTIONS
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "supervised provider requires supported Linux")

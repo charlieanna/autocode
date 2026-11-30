@@ -27,7 +27,8 @@ import autocode_taskrun as taskrun
 import autocode_workflows as workflows
 from harness import catalog, driver
 
-from tests.test_taskrun import BRIEF, FIXTURE_OPTIONS
+from tests.test_taskrun import BRIEF
+from tests.test_taskrun import DEFAULT_LANE_OPTIONS as FIXTURE_OPTIONS
 
 ROOT = Path(__file__).resolve().parents[1]
 STEP = ROOT / "tools" / "autocode_agent_step.py"
