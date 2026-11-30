@@ -16,6 +16,10 @@ PR template asks for an entry here; a change without one is incomplete.
   [`autocode board`](docs/task-lanes.md#watching-every-run). The extension source is
   archived at `archive/vscode-extension-2026-11-30`.
 
+### Fixed
+
+- **Driving AutoCode from your coding agent** ([agent step](docs/agent-step.md)): `autocode agent-step` takes `--workspace` and `--run-dir` after the step's name too (`status --run-dir RUN`), where they were refused as unrecognized arguments; the skill passes the run a start printed to every later step, so a second task in the same repository no longer stops at "name the run". The skill and the MCP server's instructions tell the agent to pass a question's `proposed_default` when you take the recommendation or say yes to the requirements confirmation (any other words are read as a change, and Requirements asked the same question again), no longer hand you a command to type at every stop, and name Auto as the default run mode. The Codex API-key refusal no longer says to restart VS Code.
+
 ### Added
 
 - **Antigravity CLI (`agy`) as a built-in backend and second-vendor checker** ([Antigravity CLI provider](docs/providers.md#antigravity-cli-provider)): `--provider agy` runs every stage through Google's Antigravity CLI (`agy`) on your signed-in Antigravity account (`gemini-4-hydrogen` drafts and builds; `gemini-4-neon` reviews plans, tests and completes, with native `--effort` reasoning levels and `--json-schema` structured output), and `--role-transport tester=agy --tester-model gemini-4-neon` moves chosen stages there. `autocode setup`, `autocode doctor`, `autocode connections` and `autocode stages --backend agy` detect a signed-in `agy`, normalize effort-suffixed `agy models` slugs to canonical models with per-model effort choices, and refuse `modelProvider = "gemini"` API-key billing. When signed in, Antigravity CLI checks Claude Code and Codex runs as a second vendor (and a signed-in Claude Code or Codex checks Antigravity runs).
