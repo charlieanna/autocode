@@ -359,9 +359,18 @@ class AgentStep:
         return listed
 
     def _named(self, run_dir: str | Path | None) -> Path:
-        """The run a call means: a saved run, or one this step is still starting in the background."""
+        """The run a call means: a saved run, or one this step is still starting in the background.
+
+        A start whose background work ended before it saved a run is named too, so its status says why: the
+        start had returned ``working`` and exit 0, and its error was only in the step's records (a Codex
+        sandbox that stopped the worker supervising its processes), while ``status`` said "is not a run" or,
+        with no run named, showed the workspace's earlier run as if nothing had happened."""
         runs = list(dict.fromkeys(path.resolve() for path in (*TaskRun.runs_in(self.workspace), *self._starting())))
         chosen = run_dir or self.run_dir
+        failed = self._failed_start()
+        if failed is not None and (chosen is None or Path(chosen).expanduser().resolve() == failed):
+            error = (background.state(self.workspace, failed) or {}).get("error") or "no run was saved"
+            raise StepError(f"The run did not start ({failed}): {error}")
         if chosen is None:
             if not runs:
                 raise StepError(f"{self.workspace} has no AutoCode run yet; start one")
@@ -377,6 +386,24 @@ class AgentStep:
                 raise StepError(f"{named} is not a run in {self.workspace}")
         self.run_dir = named
         return named
+
+    def _failed_start(self) -> Path | None:
+        """The workspace's latest launch when it was a start whose work ended before saving a run, else None."""
+        launched = background.launched_runs(self.workspace)
+        if not launched:
+            return None
+        latest = launched[-1].resolve()
+        state = background.state(self.workspace, latest) or {}
+        if state.get("operation") != "start" or state.get("state") in (None, "working") or self._saved(latest):
+            return None
+        # A run saved since (another client's start, or an older run taken further) is newer news.
+        try:
+            asked = (self.workspace / background.RECORDS / f"{latest.name}.request.json").stat().st_mtime
+            if any(Path(run).stat().st_mtime > asked for run in TaskRun.runs_in(self.workspace)):
+                return None
+        except OSError:
+            return None
+        return latest
 
     def _starting(self) -> list[Path]:
         return [

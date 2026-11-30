@@ -189,6 +189,17 @@ For Codex, add it once:
 codex mcp add autocode -- autocode mcp
 ```
 
+Use the MCP server from Codex rather than the skill. The skill's steps start and supervise
+model processes, which Codex's sandbox refuses ("Cannot enumerate provider processes"), so
+each step would have to run outside the sandbox; the MCP server runs outside it already.
+Keep `wait_seconds` below Codex's tool timeout for the server (`tool_timeout_sec`, 60 seconds
+unless you set it). To try it without changing Codex's configuration:
+
+```sh
+codex exec -c 'mcp_servers.autocode.command="autocode"' \
+  -c 'mcp_servers.autocode.args=["mcp","--workspace","."]' "Use the autocode tools to ..."
+```
+
 For Claude Code, add it to the project's `.mcp.json`:
 
 ```json

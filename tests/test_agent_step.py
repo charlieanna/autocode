@@ -736,6 +736,28 @@ class AgentStepTests(unittest.TestCase):
             with self.assertRaisesRegex(agent_step.StepError, "did not start: no engine"):
                 self.step.start("Build it")
 
+    def test_a_start_whose_background_work_failed_says_why_in_status(self):
+        # Seen from Codex 2026-11-30: the start returned working and exit 0, its worker then failed ("Cannot
+        # enumerate provider processes" in Codex's sandbox), and status said "is not a run" when named, or showed
+        # the workspace's earlier, finished run when not.
+        failed = self.workspace / ".autocode" / "runs" / "two-failed-start"
+        background.launch(self.workspace, failed, {"operation": "start"}, ["drive"], {}, lambda *_: None)
+        request = background.read_request(self.workspace / background.RECORDS / f"{failed.name}.request.json")
+        background.finish(request, {"state": "failed", "error": "Cannot enumerate provider processes"})
+        for named in (None, failed):
+            with self.subTest(named=named):
+                with self.assertRaisesRegex(agent_step.StepError, "did not start .*Cannot enumerate provider"):
+                    self.step.status(named)
+        with mock.patch.object(taskrun.TaskRun, "status", return_value={"status": "TASK_COMPLETE", "done": True}):
+            self.assertEqual(str(self.run_dir), self.step.status(self.run_dir)["run_dir"], "another run is named")
+            later = self.workspace / ".autocode" / "runs" / "three"
+            later.mkdir()
+            (later / "state.json").write_text("{}", encoding="utf-8")
+            asked = (self.workspace / background.RECORDS / f"{failed.name}.request.json").stat().st_mtime
+            os.utime(later, (asked + 1, asked + 1))
+            with self.assertRaisesRegex(agent_step.StepError, "has 2 runs"):  # a run saved since is newer news
+                agent_step.AgentStep(self.workspace, spawn=agent_step.in_process).status()
+
     def test_a_wait_is_a_bounded_number_of_seconds(self):
         for wait in (-1, agent_step.MAX_WAIT_SECONDS + 1, "5", True):
             with self.subTest(wait=wait), self.assertRaisesRegex(agent_step.StepError, "wait must be"):

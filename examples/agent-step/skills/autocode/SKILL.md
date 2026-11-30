@@ -23,7 +23,8 @@ If `autocode` is not found, tell the person to install it once
 older than this skill: ask them to update it (`pipx upgrade autocode-supervisor`,
 or `brew upgrade autocode`) and stop. If
 `AUTOCODE_PYTHON` is set, use `STEP="$AUTOCODE_PYTHON -m autocode_cli.autocode_agent_step"`
-instead.
+instead. In Codex, run the steps outside its sandbox, which refuses the model processes they
+start and supervise, or use AutoCode's MCP server instead (`codex mcp add autocode -- autocode mcp`).
 
 Each step prints one JSON summary of the run: `run_dir`, `working`, `status`,
 `done`, `pause_category_label`, `needs`, `next_command`, `progress`,
