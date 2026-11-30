@@ -13,6 +13,10 @@ PR template asks for an entry here; a change without one is incomplete.
 
 - **Streamlined Requirements handoff from Cursor, Claude Code, Codex and other coding agents** ([agent step](docs/agent-step.md)): runs started through `autocode agent-step` or `autocode mcp` still run Requirements and keep spec-first protected acceptance tests, stopping at `answer` whenever Requirements finds open questions, unconfirmed assumptions, approach choices or cross-repository scope, and now advance straight into planning (`approve_plan`) without a redundant understanding-confirmation stop when nothing is left open. The skill and MCP instructions also compile decisions and constraints already settled in earlier chat turns into `start`'s brief so Requirements does not re-ask them, let you discuss repository tradeoffs freely at stops before answering, and expand `proposed_default` when you explicitly ask to use recommended defaults. `agent-step evidence` and `autocode_evidence` also accept recorded evidence reports for unified-pipeline review, design and discuss runs (`run.workflow`) on large repositories.
 
+### Fixed
+
+- **A task no longer stalls when one of the project's existing tests already fails before the change, on Go, node:test, Jest, Vitest and JUnit-report projects.** The check that the change kept every original test passing excused such a test only on Python: it compared the unchanged code's raw output with the change's per-test report, which never matched. It now runs the unchanged code the same way and compares test by test, so a test that fails there too (cobra's `TestFailGenFishCompletionFile` when tests run as root) is recorded as already failing, while a test that passed before and fails, skips or goes missing with the change still blocks it.
+
 ### Removed
 
 - **VS Code extension and its publishing workflow.** Start and approve runs from
