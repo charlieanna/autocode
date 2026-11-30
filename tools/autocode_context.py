@@ -70,6 +70,7 @@ def compact_with_metrics(base, state_path, *, stage=None):
         from . import autocode_handoff_history as history
         from . import autocode_passing_detail as passing_detail
         from . import autocode_proof_detail as proof_detail
+        from . import autocode_replay_detail as replay_detail
         from . import autocode_util as util
     except ImportError:
         import autocode_field_budget as field_budget
@@ -77,6 +78,7 @@ def compact_with_metrics(base, state_path, *, stage=None):
         import autocode_handoff_history as history
         import autocode_passing_detail as passing_detail
         import autocode_proof_detail as proof_detail
+        import autocode_replay_detail as replay_detail
         import autocode_util as util
 
     def build(source, condensed):
@@ -85,6 +87,7 @@ def compact_with_metrics(base, state_path, *, stage=None):
         proof_receipts(source, result, moved)
         proof_detail.move(source, result, moved)
         passing_detail.move(result, moved)
+        replay_detail.move(result, moved)
         budgeted = field_budget.apply(result, moved, stage=stage)
         # Never remove requirements, human decisions or current findings. Saved answers and feedback are only
         # shortened for review stages once an approved contract reflects them (autocode_handoff_history).

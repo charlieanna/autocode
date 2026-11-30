@@ -16,6 +16,13 @@ PR template asks for an entry here; a change without one is incomplete.
   Builder work sent back, regression proofs that refused a change, and answers that cited checks
   that never ran ([What the checks caught](docs/cost-reporting.md#what-the-checks-caught)).
 
+### Changed
+
+- **Smaller Completion Reviewer prompts.** The runner's bookkeeping for each replayed check (loaded
+  modules, the supervising process tree, scheduling detail) and the protected-test file inventories now
+  sit in the run's hash-pinned context artifact instead of inline. Every verdict, exit code, test result
+  and output stays inline. On 21 saved Completion Reviewer prompts this removed 19% of the prompt.
+
 ### Removed
 
 - **VS Code extension and its publishing workflow.** Start and approve runs from
