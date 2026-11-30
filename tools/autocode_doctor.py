@@ -332,6 +332,24 @@ def codex_billing_check(*, environ=None, config_path=None) -> Check:
     )
 
 
+def codex_only(check: Check) -> Check:
+    """``check`` as it stands for a new run that does not use the Codex engine (#4304).
+
+    The billing route gate pauses only a run on Codex (autocode_configure.check_subscription), and a
+    second-vendor stage never takes a Codex login the gate refuses (autocode_connections). For any other
+    run the override is worth knowing, not a reason to call the host not ready: it is a warning, as a
+    missing spare engine is not a failure (``passed``)."""
+    if check.name != "billing:codex" or check.status != MISSING:
+        return check
+    return Check(
+        check.name,
+        WARN,
+        check.detail.replace("a Codex joint-planning run pauses", "only a run on the Codex engine pauses", 1)
+        + "; a new run here does not use Codex",
+        check.fix,
+    )
+
+
 def default_provider() -> str:
     """The provider the OpenCode engine runs when no --provider is given (``autocode`` or
     ``autocode --engine opencode``): AUTOCODE_PROVIDER, then default_provider in
@@ -1059,6 +1077,8 @@ def all_checks(
         engine, origin = connected["id"], connected_origin(connected)
     if found is not None:
         found["connected"] = connected
+    if engine != "codex":
+        checks = [codex_only(check) for check in checks]
     if engine == "codex":
         verdict = engine_verdict(checks, engine, origin=origin)
     elif engine == "claude":
