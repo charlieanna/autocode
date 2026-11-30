@@ -37,20 +37,33 @@ add `--workspace PATH`. When the workspace has more than one run, add
 ## Start
 
 Start only when the person asked for AutoCode: it uses their model account.
-Pass their request in their own words. Add no flags: AutoCode uses the account
-and models the person chose in `autocode setup`. Add engine or model flags after
-`--` only when the person names them (for example `-- --engine codex`).
+Add no flags: AutoCode uses the account and models the person chose in
+`autocode setup`. Add engine or model flags after `--` only when the person
+names them (for example `-- --engine codex`).
+
+When the person states the task directly, pass their request in their own words.
+When earlier turns in your conversation already discussed the task and settled
+requirements, edge cases, constraints or exclusions, compile every decision,
+constraint, example and out-of-scope boundary the person stated or confirmed
+into the `start` brief—preserving their exact technical names and literals and
+inventing no choice they did not make—rather than passing only their final short
+trigger (such as *"run this with AutoCode"*). Anything stated in the brief is
+recorded as specified in source so Requirements does not ask it again.
 
 ```sh
-$STEP start "THE PERSON'S REQUEST, IN THEIR WORDS"
+$STEP start "THE PERSON'S REQUEST AND AGREED DECISIONS"
 ```
 
-The run starts in the person's default run mode (the Slow lane). Add `--mode ID`
-only when the person chose another: `fast` (Fast lane), `plan` (Plan only: it ends
-at the accepted plan) or `review` (Review only: it changes nothing). `autocode modes
+The run starts in the person's default run mode (`auto`: AutoCode picks the fast
+or slow lane from the first plan). Add `--mode ID` only when the person chose
+another: `full` (Slow lane), `fast` (Fast lane), `plan` (Plan only: it ends at
+the accepted plan) or `review` (Review only: it changes nothing). `autocode modes
 list` describes each. A run works in a worktree and branch of its own (`worktree`
 says where), so the person's folder is not changed; a review (Review only) works in
-the folder, since it judges the folder's uncommitted changes and writes only its findings.
+the folder, since it judges the folder's uncommitted changes and writes only its
+findings. When Requirements finds no open questions, unconfirmed assumptions or
+approach forks, the run advances straight into planning and stops at `approve_plan`
+while keeping spec-first protected acceptance tests.
 
 If the start is refused, show the person the reason and suggest `autocode doctor`,
 which names the fix for each problem.
@@ -89,20 +102,31 @@ $STEP changes
 ## At every stop
 
 A stop is a summary with `working` false. Say in plain words what AutoCode needs
-(`pause_category_label`, `explanation`). Then, by `needs.kind`:
+(`pause_category_label`, `explanation`). While parked at `answer` or
+`approve_plan`, if the person asks questions about the codebase, explores
+tradeoffs or discusses options before deciding, inspect the repository and talk
+it through freely in chat without advancing the run; run `$STEP answer`,
+`$STEP approve` or `$STEP revise` only once the person states their decision.
+Then, by `needs.kind`:
 
 - `answer`: show each question in `needs.questions` as a short numbered list of
   its `options`, marking the `proposed_default` as recommended, and say they can
-  also answer in their own words. Do not choose for them. Pass on the person's
-  answer to one question, with `needs.resolver_token` from the summary they saw:
+  also answer in their own words or ask you about the codebase tradeoffs first.
+  Do not choose for them. Pass on the person's answer to one question, with
+  `needs.resolver_token` from the summary they saw:
 
   ```sh
   AUTOCODE_RESOLVER_TOKEN=TOKEN $STEP answer QUESTION_ID "THEIR ANSWER" --token -
   ```
 
   When the person answers several questions of the same list, pass them in one step,
-  under the same token: `answer ID "ANSWER" --and ID2 "ANSWER2" --token -`. The
-  questions left come back under a new token; show them the same way.
+  under the same token: `answer ID "ANSWER" --and ID2 "ANSWER2" --token -`. When
+  the person explicitly tells you to use the recommended defaults (for example,
+  *"use the recommended defaults"*, or *"default for #1, do X for #2"*), expand
+  each named question's non-empty `proposed_default` into that `answer` call; if
+  a question's `proposed_default` is empty, ask the person for that answer rather
+  than guessing. The questions left come back under a new token; show them the
+  same way.
 - `approve_plan`: show the person `plan` as it is (it is already written for
   them), then ask: approve it, or say what to change. Approve only when the
   person says to approve this plan, with `needs.token` from the summary they read:

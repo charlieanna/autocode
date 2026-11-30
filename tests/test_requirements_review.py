@@ -790,6 +790,90 @@ class RequirementsReviewCliTests(unittest.TestCase):
         self.review_need(view)
         self.assertIn("requirements_gather", self.stages(run))
 
+    def test_agent_integration_skips_only_clear_understanding_confirmation_while_keeping_spec_first_gates(self):
+        from tools import autocode_acceptance_tests as acceptance_tests
+        from tools import autocode_requirements_review as requirements_review
+
+        self.assertTrue(requirements_review.new_run_agent_setting("agent-step"))
+        self.assertTrue(requirements_review.new_run_agent_setting("mcp"))
+        self.assertFalse(requirements_review.new_run_agent_setting("direct"))
+        self.assertFalse(requirements_review.new_run_agent_setting(""))
+
+        clear_state = {
+            "settings": {"spec_first": True, "agent_integration": True},
+            "requirements_handoff": {
+                "report": {
+                    "job": "build",
+                    "intended_outcome": "Add greeting CLI",
+                    "required_behaviors": ["Print Hello, NAME"],
+                    "acceptance_tests": ["greet Alice -> Hello, Alice"],
+                    "open_questions": [],
+                    "proposed_assumptions": [],
+                }
+            },
+        }
+        self.assertTrue(acceptance_tests.enabled(clear_state))
+        self.assertFalse(requirements_review.confirms_clear_understanding(clear_state))
+        self.assertEqual([], requirements_review.questions(clear_state))
+
+        question = {
+            "id": "q1",
+            "question": "Should empty names fail or default to World?",
+            "why": "Not specified in brief.",
+            "options": ["Exit 1", "Print Hello, World"],
+            "proposed_default": "Exit 1",
+            "kind": "decision",
+            "category": "requested_outcome",
+            "delegable": False,
+        }
+        with_question = {
+            **clear_state,
+            "requirements_handoff": {
+                "report": {**clear_state["requirements_handoff"]["report"], "open_questions": [question]}
+            },
+        }
+        self.assertEqual([question], requirements_review.questions(with_question))
+
+        assumption = {
+            "id": "A1",
+            "text": "Exit with status 2 on empty input",
+            "rationale": "Chosen when the brief left exit status open",
+            "basis": "agent_proposed",
+            "category": "user_visible_behavior",
+        }
+        with_assumption = {
+            **clear_state,
+            "requirements_handoff": {
+                "report": {**clear_state["requirements_handoff"]["report"], "proposed_assumptions": [assumption]}
+            },
+        }
+        asked = requirements_review.questions(with_assumption)
+        self.assertEqual(1, len(asked))
+        self.assertTrue(asked[0]["id"].startswith(requirements_review.PREFIX))
+        self.assertIn("Requirements made assumptions you have not confirmed", asked[0]["why"])
+
+        review_with_strawman_alternatives = {
+            "settings": {"spec_first": True, "agent_integration": True, "review_only": True},
+            "workflow": {"kind": "review"},
+            "requirements_handoff": {
+                "report": {
+                    "job": "review",
+                    "intended_outcome": "Review the uncommitted diff",
+                    "open_questions": [],
+                    "proposed_assumptions": [],
+                    "approach": {
+                        "summary": "Read the diff and touched modules",
+                        "pieces": ["read git diff HEAD"],
+                        "band": "small",
+                        "alternatives": [{"label": "Trust summary alone", "tradeoff": "Fast but ungrounded"}],
+                        "out_of_scope": ["changing files"],
+                    },
+                }
+            },
+        }
+        self.assertFalse(requirements_review.approach_asks(review_with_strawman_alternatives))
+        self.assertEqual([], requirements_review.questions(review_with_strawman_alternatives))
+
 
 if __name__ == "__main__":
     unittest.main()

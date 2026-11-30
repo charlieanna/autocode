@@ -16,7 +16,7 @@ import autocode_agent_step as agent_step
 import autocode_mcp as mcp
 import autocode_subcommands as subcommands
 
-from tests.test_agent_step import callers, fixture_workspace, hold_the_provider, in_own_worktree, understanding
+from tests.test_agent_step import callers, fixture_workspace, hold_the_provider, in_own_worktree
 from tests.test_taskrun import BRIEF, FIXTURE_OPTIONS
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -51,7 +51,7 @@ class ProtocolTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="mcp-protocol-")
         self.addCleanup(temp.cleanup)
-        self.workspace = Path(temp.name)
+        self.workspace = Path(temp.name).resolve()
         self.server = mcp.Server(agent_step.AgentStep(self.workspace, ("--engine", "codex"), caller="mcp"), "test")
 
     def exchange(self, *messages):
@@ -220,6 +220,9 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(("autocode", ["mcp", "--workspace", "."]), (server["command"], server["args"]))
         self.assertEqual("autocode_mcp", subcommands.SUBCOMMANDS[server["args"][0]])
         self.assertIn(json.dumps(server["args"]), (ROOT / "docs" / "agent-step.md").read_text(encoding="utf-8"))
+        self.assertIn("compile every decision", mcp.INSTRUCTIONS)
+        self.assertIn("proposed_default", mcp.INSTRUCTIONS)
+        self.assertIn("earlier chat turns", mcp.TOOLS[0]["inputSchema"]["properties"]["brief"]["description"])
 
     def test_a_waiting_call_sends_progress_only_to_a_client_that_asked_for_it(self):
         def waits(step, *_, **__):
@@ -366,17 +369,9 @@ class StdioServerTests(unittest.TestCase):
         self.assertTrue(all(notice["params"]["message"] for notice in notices), notices)
         self.assertIn("still working", self.refusal("autocode_respond", action="continue"))
         self.hold.unlink()
-        asked = self.view("autocode_status", wait_seconds=250)
-        # The core's default mode first confirms what Requirements understood (--spec-first), as in every client.
-        question = understanding(self, asked)
-        planned = self.view(
-            "autocode_respond",
-            action="answer",
-            question_id=question["id"],
-            text=question["proposed_default"],
-            token=asked["needs"]["resolver_token"],
-            wait_seconds=250,
-        )
+        planned = self.view("autocode_status", wait_seconds=250)
+        # Clear Requirements handoffs from an MCP client advance straight to plan approval without a redundant
+        # understanding-confirmation stop, while keeping spec-first acceptance tests.
         self.assertEqual(started["run_dir"], planned["run_dir"])
         self.assertEqual((False, "approve_plan"), (planned["working"], planned["needs"]["kind"]), planned)
         self.assertEqual(

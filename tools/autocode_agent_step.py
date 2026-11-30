@@ -65,6 +65,7 @@ except ImportError:
 
 # The job kinds --workflow names (autocode_workflows.WORKFLOWS; a test keeps the two equal).
 WORKFLOWS = ("build", "bugfix", "review", "design", "discuss")
+REPORTING_WORKFLOWS = ("review", "design", "discuss")
 # The status view's fields an agent acts on, copied unchanged (docs/task-run.md#status-view).
 SUMMARY_FIELDS = (
     "status",
@@ -313,13 +314,17 @@ class AgentStep:
         """The completed run's canonical evidence report.
 
         A build's report must still match the workspace (``current``). A job that only reports, such as a
-        review (the report's ``workflow_result``), delivers no build to keep current: its authenticated
-        report as recorded is its evidence, as ``autocode review-pr`` reads it. A stale report is refused.
+        review (``run.workflow`` in ``REPORTING_WORKFLOWS``, or a legacy report's ``workflow_result``),
+        delivers no build to keep current: its authenticated report as recorded is its evidence, as
+        ``autocode review-pr`` reads it. A stale report is refused.
         """
         run = self._run(run_dir)
         self._refuse_while_working(run.run_dir)
         report = _call(lambda: run.evidence_report(require_current=False))
-        reported = bool((report.get("document") or {}).get("workflow_result"))
+        document = report.get("document") or {}
+        reported = (
+            bool(document.get("workflow_result")) or (document.get("run") or {}).get("workflow") in REPORTING_WORKFLOWS
+        )
         if report.get("availability") not in (("current", "recorded") if reported else ("current",)):
             raise StepError(
                 "Canonical evidence report is unavailable or not current: "
