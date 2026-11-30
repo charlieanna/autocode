@@ -61,6 +61,11 @@ approval ([AutoCode inside your coding agent](docs/agent-step.md)).
 codex mcp add autocode -- autocode mcp                         # for Codex, from a shell
 ```
 
+Other agents that read skills (Cursor, Antigravity, Gemini CLI and others) can install the same skill
+from this repository with `npx skills add charlieanna/autocode`, or with
+`gh skill install charlieanna/autocode autocode` (GitHub CLI 2.90 or later). Every route needs the
+`autocode` command installed as above.
+
 Then ask, in a Git repository: *"Use AutoCode to fix the incorrect result when
 submitting an order."*
 

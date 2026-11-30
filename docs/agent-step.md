@@ -123,6 +123,12 @@ claude plugin marketplace add charlieanna/autocode
 claude plugin install autocode@autocode
 ```
 
+Other agents that read skills can install the same skill from this repository with
+`npx skills add charlieanna/autocode` ([skills.sh](https://skills.sh)) or
+`gh skill install charlieanna/autocode autocode` (GitHub CLI 2.90 or later, which installs from the
+latest GitHub release). Both find it through the repository's `skills.sh.json` and its
+`examples/agent-step/skills/autocode` directory.
+
 The plugin adds the AutoCode skill
 ([`examples/agent-step/skills/autocode`](../examples/agent-step/skills/autocode/SKILL.md)).
 Ask for AutoCode in your own words in a Git repository, for example *"Use AutoCode to

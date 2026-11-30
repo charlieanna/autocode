@@ -10,7 +10,7 @@ store or rotate.
 
 ## Published baseline
 
-PyPI publishes **0.8.0** through **0.11.0**, checked on 2026-11-25; `v0.11.0` points to
+PyPI publishes **0.8.0** through **0.11.1**, checked on 2026-11-30; `v0.11.0` points to
 `a6d080ab1bc783081876c4a313c2eddc00e46af2`, the 0.11.0 release commit. The Homebrew tap was last
 verified at 0.11.0 (see the [distribution verification
 record](bugs/2026-10-27-release-installation.md)); check it before each release. Existing versions/tags must
@@ -31,6 +31,9 @@ project or overwrite the existing tap as part of a release.
 2. On GitHub, **Settings → Environments → New environment** named `pypi`. Add
    yourself as a required reviewer if each release should wait for a click, and limit
    its deployment tags to `v*`.
+3. On GitHub, add the `agent-skills` topic to the repository
+   (`gh repo edit charlieanna/autocode --add-topic agent-skills`). `gh skill publish` calls it
+   required for discoverability.
 
 ## Each release
 
@@ -45,7 +48,11 @@ project or overwrite the existing tap as part of a release.
 
 3. The `publish` workflow refuses a tag that differs from `v` plus pyproject's version,
    builds the sdist and wheel, checks the wheel installs and reports that version, then
-   uploads both (after the `pypi` environment's approval, if you set one).
+   uploads both (after the `pypi` environment's approval, if you set one). It then creates
+   the tag's GitHub release, with that version's `CHANGELOG.md` section as its notes
+   (`scripts/release_notes.py`, which refuses a version the changelog has no notes for).
+   `gh skill install charlieanna/autocode` installs the agent skill from the latest release,
+   so a tag without one leaves the skill behind PyPI.
 4. Check it: `pipx install autocode-supervisor` (or `pipx upgrade autocode-supervisor`),
    then `autocode --version` prints the new version and `commit unknown`.
 

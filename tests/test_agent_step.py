@@ -830,6 +830,19 @@ class SkillFileTests(unittest.TestCase):
         self.assertEqual("autocode", manifest["name"])
         self.assertEqual(SKILL.resolve(), source / "skills" / "autocode" / "SKILL.md")
 
+    def test_skill_installers_find_this_skill(self):
+        # `npx skills add charlieanna/autocode` searches each `paths` entry of skills.sh.json like a
+        # `skills/` directory, and `gh skill install` takes any `<prefix>/skills/<name>/SKILL.md`
+        # whose directory is the skill's name.
+        config = json.loads((ROOT / "skills.sh.json").read_text(encoding="utf-8"))
+        containers = [path for path in config["paths"] if path.startswith("./")]
+        self.assertEqual(config["paths"], containers)
+        self.assertIn(SKILL.resolve(), [(ROOT / path / "autocode" / "SKILL.md").resolve() for path in containers])
+        fields = dict(re.findall(r"^(name|description): (.+)$", SKILL.read_text(encoding="utf-8"), re.M))
+        self.assertEqual(SKILL.parent.name, fields["name"])
+        self.assertRegex(fields["name"], r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$")
+        self.assertEqual("skills", SKILL.parent.parent.name)
+
 
 if __name__ == "__main__":
     unittest.main()
