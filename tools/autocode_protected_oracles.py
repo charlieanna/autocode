@@ -506,12 +506,30 @@ def replay(state: RunState, workspace, out, scratch_run, *, timeout, run_check=N
         # the original tests' own assertions run on the repaired fixture or helper.
         support = [name for name in test_support.proven(state.get("regression_proof"), revision) if name in changed]
         proven_tests = test_support.proven_tests(state.get("regression_proof"), revision)
+        replaced_fn = superseded_tests.replaced(state)
+        proof = state.get("regression_proof") or {}
+        superseded_deleted = {
+            name
+            for name, evidence in (proof.get("deleted_test_ids") or {}).items()
+            if proof.get("verdict") == "PASS"
+            and proof.get("source_revision") == revision
+            and name in changed
+            and name in record["files"]
+            and "symlink" not in record["files"][name]
+            and evidence["sha256"] == record["files"][name].get("sha256")
+            and evidence["tests"]
+            and replaced_fn
+            and all(replaced_fn(tid, file=name) for tid in evidence["tests"])
+            and not (Path(workspace) / name).exists()
+            and not (Path(workspace) / name).is_symlink()
+        }
         policy = {
             "binding_hash": record["binding_hash"],
             "command": command,
             "changed_tests": sorted(changed),
             "superseded": _listed(replaced, changed),
             **({"test_support": support} if support else {}),
+            **({"superseded_deletions": sorted(superseded_deleted)} if superseded_deleted else {}),
         }
 
         def run_part(part, folder, label, overlays, timeout_seconds=timeout):
@@ -558,7 +576,7 @@ def replay(state: RunState, workspace, out, scratch_run, *, timeout, run_check=N
                 "files": {
                     name: str(path_in(original_root, name))
                     for name, value in record["files"].items()
-                    if "symlink" not in value and name not in support
+                    if "symlink" not in value and name not in support and name not in superseded_deleted
                 }
             }
             links = {
@@ -617,6 +635,10 @@ def replay(state: RunState, workspace, out, scratch_run, *, timeout, run_check=N
             if excused:
                 result["verdict"] = "PASS"
                 result["superseded"] = {"tests": _listed(replaced, changed), "excused_failures": excused}
+        if superseded_deleted and result["verdict"] == "PASS":
+            result.setdefault("superseded", {"tests": _listed(replaced, changed), "excused_failures": []})[
+                "deleted_files"
+            ] = sorted(superseded_deleted)
         if (
             result["verdict"] == "FAIL"
             and outcomes["candidate"]["outcome"] == check_outcome.PASSED

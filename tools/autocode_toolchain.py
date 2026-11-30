@@ -29,7 +29,23 @@ except ImportError:
 # The programs a contained stage's declared command may begin with: each has a family rule below that
 # selects its read-only runtime without running project code (pytest through its interpreter, npm and npx
 # through node). The pre-approval plan check names them to the Planner (autocode_plan_tool_admission).
-ADMITTED = ("git", "python", "python3", "pytest", "node", "npm", "npx", "go", "cargo", "sh", "bash")
+ADMITTED = (
+    "git",
+    "python",
+    "python3",
+    "pytest",
+    "node",
+    "npm",
+    "npx",
+    "go",
+    "cargo",
+    "java",
+    "javac",
+    "mvn",
+    "gradle",
+    "sh",
+    "bash",
+)
 
 
 ENV_WORDS = ("env", "/usr/bin/env", "/bin/env")
@@ -214,6 +230,8 @@ def discover(workspace, commands, environment):
     for manifest, executable in (("package.json", "npm"), ("go.mod", "go"), ("Cargo.toml", "cargo")):
         if (root / manifest).is_file() and executable not in named_families:
             pending.append(executable)
+    if (root / "pom.xml").is_file() and "mvn" not in named_families and shutil.which("mvn", path=search_path):
+        pending.append("mvn")
     # Each name the plan's commands start, and each runtime it brings (pytest's interpreter, npm's node),
     # belongs to that command's program: a refusal anywhere in the chain is the plan's (Unadmitted), never
     # the boundary's own setup, so the plan check sends it to the Planner and the pause names it.
@@ -274,6 +292,42 @@ def discover(workspace, commands, environment):
                         raise RuntimeError(f"Cannot identify the selected Rust toolchain: {name}")
                     paths.add(install)
                 probes.append(shlex.join([str(original), "--version"]))
+                continue
+            if family in ("mvn", "gradle"):
+                install = tool.parent.parent
+                launcher = "boot/plexus-classworlds-*.jar" if family == "mvn" else "lib/gradle-launcher-*.jar"
+                runtime = next(
+                    (root for root in (install, install / "libexec") if any(p.is_file() for p in root.glob(launcher))),
+                    None,
+                )
+                if runtime is None:
+                    product = "Maven" if family == "mvn" else "Gradle"
+                    raise RuntimeError(f"Cannot identify the selected {product} installation: {name}")
+                if family == "mvn" and (runtime / "conf").is_symlink():
+                    paths.add((runtime / "conf").resolve())
+                paths.add(install)
+                paths.add(tool)
+                pending.append("java")
+                probes.append(shlex.join([str(original), "--version"]))
+                continue
+            if family in ("java", "javac"):
+                env_home = environment.get("JAVA_HOME")
+                java_home = (
+                    Path(env_home).resolve()
+                    if env_home and (Path(env_home) / "bin" / family).is_file()
+                    else tool.parent.parent
+                )
+                if not (java_home / "bin/java").is_file() or not any(
+                    (java_home / marker).is_file() for marker in ("lib/modules", "lib/rt.jar", "jre/lib/rt.jar")
+                ):
+                    raise RuntimeError(f"Cannot identify the selected Java installation: {name}")
+                jdk_bin = (java_home / "bin" / family).resolve()
+                paths.add(java_home)
+                paths.update(_binary_dependencies(jdk_bin))
+                if tool != jdk_bin:
+                    paths.update(_binary_dependencies(tool))
+                tool_environment["JAVA_HOME"] = str(java_home)
+                probes.append(shlex.join([str(original), "-version"]))
                 continue
             if family in ("sh", "bash"):
                 # Approvals may use the documented shell negative-control form.

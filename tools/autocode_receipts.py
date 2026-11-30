@@ -74,18 +74,37 @@ def display_filter(commands, receipt_names) -> str | None:
     return None
 
 
+TRUNCATED_MIN_CHARS = 500
+TRUNCATION_HINT = (
+    ": the provider truncated this command's recorded line (ending in '…'), so the runner cannot verify or"
+    " replay the full command. Re-run the check as a shorter command (under 500 characters total, using a"
+    " short relative --output .autocode/evidence/<name>.json path when capturing) and cite that new check."
+)
+
+
+def is_truncated_event_command(command: object) -> bool:
+    """True when a provider event log cut off a long shell command with an ellipsis (e.g. agy at 512 chars)."""
+    return isinstance(command, str) and len(command) >= TRUNCATED_MIN_CHARS and command.endswith("…")
+
+
 def compound_hint(cited, commands) -> str:
-    """Why a bare ``event:`` check matched no command, when it ran only inside a longer one.
+    """Why a bare ``event:`` check matched no command, when it ran truncated or only inside a longer one.
 
     Live Testers ran ``cmd 2>&1 | tail -15`` or ``a; b; c`` in one Bash call and cited ``cmd``
     alone; the runner cannot know that part's exit code, so the report was refused, repaired and
-    re-run (docs/bugs/2026-11-02-retry-loops.md). The rejection names the call it ran in, so the
-    fresh attempt runs each cited command by itself. Empty when no such call exists.
+    re-run (docs/bugs/2026-11-02-retry-loops.md). Likewise when a provider event stream leaves a
+    recorded command truncated with ``…`` (e.g. ``agy`` at 512 chars if ``transcript_full.jsonl``
+    recovery falls back), a >500-char check matches no recorded event. The rejection names the
+    cause so the fresh attempt runs a short standalone command.
     """
     if not isinstance(cited, str) or not cited.strip():
         return ""
+    stripped = cited.strip()
     for command in reversed(commands):
-        if isinstance(command, str) and command != cited and cited.strip() in command:
+        if is_truncated_event_command(command) and stripped.startswith(command[:-1]):
+            return TRUNCATION_HINT
+    for command in reversed(commands):
+        if isinstance(command, str) and command != cited and stripped in command:
             shown = command if len(command) <= 160 else command[:157] + "..."
             return (
                 f": it ran only inside `{shown}`, joined with other commands or piped into a filter, so its own"

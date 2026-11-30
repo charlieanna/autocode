@@ -121,7 +121,7 @@ approved keeps its own bounded review round.
 ## Fast lane
 
 `--fast-lane` (new runs only, owner request 2026-11-23) removes the two model calls a small task gains least
-from, and no gate. The person picks it: VS Code and the terminal chat offer it as the **Fast lane** run mode
+from, and no gate. The person picks it: the agent integration and terminal chat offer it as the **Fast lane** run mode
 beside the **Slow lane** (the default, `full`), and AutoCode does not size the plan to second-guess the choice
 (owner decision 2026-11-26).
 
@@ -178,7 +178,7 @@ size of the effect, not its spread.
 ## Auto lane
 
 `--auto-lane` (new runs only, owner decision 2026-11-29) lets AutoCode pick the lane, so a person who does not
-know or care how small the task is never has to. VS Code and the terminal chat offer it as the **Auto** run mode,
+know or care how small the task is never has to. The agent integration and terminal chat offer it as the **Auto** run mode,
 the default, and a new run from the command line takes it too unless it names its own lane, review routing,
 milestone checkpoints, Plan only or Review only (owner request 2026-11-29); `--no-auto-lane` keeps the slow lane.
 The **Slow lane** and **Fast lane** stay exactly as above when the person picks one.

@@ -124,7 +124,7 @@ bounded; "production ready" or "handle scale" is not an acceptance test.
 2. **Prove the oracle.** Run the reference implementation and defect controls.
    Include a no-op implementation, an incorrect boundary result, a weakened test,
    and forged success evidence. Preserve results outside candidate control.
-3. **Exercise planning.** Start with the real CLI or VS Code client, not pre-approved
+3. **Exercise planning.** Start with the CLI, skill command, or MCP server, not pre-approved
    state. Answer only actual question IDs. Check that answers are retained, known
    answers are not repeatedly requested under unchanged requirements, and open
    blockers cannot disappear without a recorded resolution.
@@ -140,7 +140,7 @@ bounded; "production ready" or "handle scale" is not an acceptance test.
 7. **Validate independently.** Run the protected oracle against the actual final
    candidate revision, not an earlier worktree or only the Builder's tests. Verify
    every required criterion, full flow, unresolved findings, and human review.
-8. **Check completion and restart.** Saved status, CLI, and VS Code client must agree.
+8. **Check completion and restart.** Saved status, CLI, and the agent integration must agree.
    An unchanged completed run must not rebuild. Changed source/evidence must
    invalidate completion rather than reuse stale acceptance.
 9. **Close the case.** Record elapsed/active time, reported usage including unknowns,
@@ -363,7 +363,7 @@ every model and frontend:
 | Built-in Claude Code provider (`--engine claude`) | The offline conformance fake with every fault rejected, the CLI fault cases (`tests/test_claude_provider_cli.py`), then live conformance and the RELIABILITY.md cases on `claude-tiers`. Its permissions are Claude Code's own flags plus workspace snapshots, not a kernel sandbox; cost is Claude's reported list price. |
 | Other registered tools | Verify adapter/config support first; qualify the same representative cases. Do not assume identical sandbox/usage semantics. |
 | Model assignments | Pin actual IDs/efforts; test valid defaults, explicit overrides, escalation, resume, and rejected pairings against the current independence policy |
-| Frontends | Full CLI coverage; VS Code client T01/T06/T10 journeys on a fixture run |
+| Frontends | CLI coverage, agent-step and MCP fixture runs, and the headless lifecycle scenario |
 | Platforms | Supported macOS and Linux; Python 3.11 and the current development version; WSL only if claimed, not native Windows by assumption |
 | Optional task lanes/Figma | Separate opt-in qualification. Lanes retain independent branches and do not auto-merge; design handoffs and human visual acceptance retain their own gates. |
 

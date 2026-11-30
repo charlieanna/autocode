@@ -2313,11 +2313,10 @@ def verify(
         fail.append("No change: the candidate is identical to the base revision")
     elif not (sources or support or preserve or ambiguous):
         fail.append("Only test files changed; a fix must change product code")
-    deleted = python_tests.deleted_test_files(
-        (p for p in tests if changes[p] == "deleted"), lambda p: _read_git(workspace, "show", f"{base}:{p}")
+    proof["deleted_test_ids"], deletion_failures = python_tests.deleted_test_evidence(
+        changes, tests, base_suite, replaced, lambda path: util.source_git(workspace, "show", f"{base}:{path}")
     )
-    if deleted:
-        fail.append("Existing test files were deleted: " + ", ".join(deleted))
+    fail.extend(deletion_failures)
     removed = removed_python_tests(workspace, base, changes, roles=roles, replaced=replaced)
     if removed:
         fail.append("Existing tests were removed: " + ", ".join(removed[:20]))

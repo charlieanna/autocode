@@ -70,3 +70,21 @@ class ConfiguredTransportTests(unittest.TestCase):
         settings["roles"]["tester"]["provider"] = "other"
         with self.assertRaisesRegex(ValueError, "identity is missing"):
             transport.configured(settings, "tester")
+
+    def test_scenario_driver_strips_every_new_run_cli_option_on_resume(self):
+        import autocode_args
+
+        from scenarios.harness import driver
+
+        parser = autocode_args.build_parser(None, autocode_args.DEFAULT_ROLE_MODELS)
+        new_run_dests = set(autocode_args.NEW_RUN_INPUTS) | {"workflow", "brief", "brief_file"}
+        for action in parser._actions:
+            if action.dest not in new_run_dests:
+                continue
+            for option in action.option_strings:
+                with self.subTest(option=option):
+                    if action.nargs == 0:
+                        self.assertEqual(["--keep"], driver.saved_run_flags([option, "--keep"]))
+                    else:
+                        self.assertEqual(["--keep"], driver.saved_run_flags([option, "val", "--keep"]))
+                        self.assertEqual(["--keep"], driver.saved_run_flags([f"{option}=val", "--keep"]))

@@ -183,7 +183,7 @@ autocode issue queue remove 815                       # take an issue that has n
   ask people at once.)
 - **One scheduler per project.** `queue run` holds a lock in `.autocode/`; a
   second one steps aside. If it stops before every issue has started (the
-  terminal closed, VS Code quit), `queue status --json` names
+  terminal closed), `queue status --json` names
   `queue run` as its `next_command`, so any client resumes it.
 - **A start that fails** stays on the queue as `failed` with its output (the
   full log is under `.autocode/issue-queue/`). `queue add` puts it back.

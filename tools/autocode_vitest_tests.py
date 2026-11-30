@@ -24,15 +24,8 @@ _words = npm_scripts.words
 
 
 def _vitest(words):
-    if not words:
-        return False
-    if Path(words[0]).name in ("vitest", "vitest.cmd"):
-        options = words[1:]
-    elif Path(words[0]).name in ("node", "node.exe") and len(words) > 1 and Path(words[1]).name == "vitest.mjs":
-        options = words[2:]
-    elif Path(words[0]).name in ("npx", "npx.cmd") and words[1:3] == ["--no-install", "vitest"]:
-        options = words[3:]
-    else:
+    options = npm_scripts.unwrap_js_runner(words, ("vitest", "vitest.cmd"), scripts=("vitest.mjs",))
+    if options is None:
         return False
     return (
         bool(options)

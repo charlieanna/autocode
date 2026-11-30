@@ -27,7 +27,7 @@ Or `brew install charlieanna/tap/autocode`. Details and other hosts:
 autocode setup
 ```
 
-Setup finds Claude Code, Codex, Gemini CLI, OpenCode and Kilo, offers to install OpenCode or Kilo when
+Setup finds Claude Code, Codex, Antigravity CLI, Gemini CLI, OpenCode and Kilo, offers to install OpenCode or Kilo when
 you have neither, signs in what is not signed in yet, and asks which model and reasoning
 level each stage runs. Every task uses that choice; change it later with
 `autocode stages choose`. If Claude Code or Codex is already signed in, setup reuses it.
@@ -58,50 +58,37 @@ nothing is built before you approve the plan.
   on a branch of its own, in a worktree, as in the other clients: your folder is not changed.
 - **Codex:** add the MCP server once with `codex mcp add autocode -- autocode mcp`, then
   ask Codex to use the autocode tools.
-- **VS Code:** the extension below.
 
-More: [AutoCode inside your coding agent](agent-step.md).
-
-### VS Code extension
-
-Install **AutoCode Task Chat** from the Marketplace, or from a terminal:
-
-```sh
-code --install-extension ankurkothari.autocode-task-chat
-```
-
-Open the project folder in VS Code and click the AutoCode icon in the Activity Bar. The
-extension runs the `autocode` on your `PATH`; if it lives somewhere else, set
-`autocode.cliPath`. Prefer the terminal? Everything below works the same with
-`autocode "your request"`. More: [VS Code extension](vscode.md).
+See [AutoCode inside your coding agent](agent-step.md) for the skill and MCP setup.
+Use [`autocode board`](task-lanes.md#watching-every-run) to see runs across projects.
 
 ## 5. Ask for a change
 
-Type a request in the chat, for example:
+Ask for a task in your coding agent or terminal chat, for example:
 
 > Write hello.py that prints a greeting, with a unittest test for it.
 
-Requirements talks with you until it understands what you want, then shows its
-understanding. Choose **Approve understanding and prepare plan**. Nothing is changed yet.
+Requirements talks with you until it understands what you want, then summarizes its
+understanding. Confirm it (or reply with corrections) to prepare the plan. Nothing is changed yet.
 
 ## 6. Approve the plan
 
-The Planner drafts a plan and the Plan Reviewer checks it. The chat shows what will be
-delivered and how each item will be checked. Send feedback to revise it, or choose
-**Approve and build**. Nothing is built before this.
+The Planner drafts a plan and the Plan Reviewer checks it. You see what will be
+delivered and how each item will be checked. Ask for changes to revise it, or approve
+the plan to start the build. Nothing is built before this.
 
 ## 7. Get the result
 
 The Builder writes the change, then the Tester and the Completion Reviewer check it
 independently. AutoCode reports done only with evidence, such as a test that fails without the
-change and passes with it. By default each chat works on its own branch in a worktree, so
-your folder is untouched. **Show changes** shows the whole diff; merge the
+change and passes with it. By default each run works on its own branch in a worktree, so
+your folder is untouched. Inspect the diff (`autocode_changes`, `autocode agent-step changes`,
+or `/diff` in terminal chat), open a draft PR (`open_pr` / `autocode pr`), or merge the
 `autocode/…` branch when you are happy with it.
 
 ## If something stops
 
-A run that needs you shows ● on its tab and says what it needs. Most stops are
-answered in the chat. [Understanding a stop](cli.md#understanding-a-stop) explains
+A run that needs you says what it needs. Answer in your agent or terminal chat. [Understanding a stop](cli.md#understanding-a-stop) explains
 each one, and `autocode doctor` re-checks the host.
 
 Next: [Workflow](workflow.md) explains each stage, and

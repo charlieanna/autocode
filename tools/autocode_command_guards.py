@@ -50,7 +50,7 @@ if TYPE_CHECKING:
     from .autocode_run_state import RunState
 
 
-def plan_guards(body) -> list[dict]:
+def plan_guards(body, *, include_suite: bool = True) -> list[dict]:
     """A plan body's criteria that guard with a command, as id, text and command, in criterion order."""
     rows = (body.get("acceptance_criteria") if isinstance(body, dict) else None) or []
     return [
@@ -58,6 +58,7 @@ def plan_guards(body) -> list[dict]:
         for row in rows
         if isinstance(row, dict)
         and row.get("id")
+        and (include_suite or not str(row.get("verification_method") or "").strip().lower().startswith("suite:"))
         and (command := test_cases.guard_command(row.get("verification_method")))
     ]
 
@@ -140,10 +141,12 @@ def problem(
     named = ", ".join(guard["id"] for guard in guards)
     names_tests = (framework is not None and framework.per_test) if per_test is None else per_test
     if names_tests:
+        suite_name = framework.name if framework is not None else "detected"
         return (
-            f"Criteria {named} guard with a command, but this project's {framework.name} suite names each test "
+            f"Criteria {named} guard with a command, but this project's {suite_name} suite names each test "
             "it runs: guard existing behavior with the existing test that shows it, by its name "
-            '("guard: test_counts_a_partial_page", or a test\'s title where tests have titles)'
+            '("guard: test_counts_a_partial_page", or a test\'s title where tests have titles), or use '
+            f'"suite: run `{guards[0]["command"]}`" for an aggregate full-suite check'
         )
     unusable = [
         guard for guard in guards if not runs_existing_tests(guard["command"], framework, original_tests, observed)

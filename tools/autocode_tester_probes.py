@@ -24,10 +24,10 @@ A PASS with neither a probe nor a reason is refused:
   can cite the listed probe, give a ``probe_reason`` or report the criterion NOT_VERIFIED.
 
 A ``probe_reason`` stands only when it names, by path, a file or directory that exists in the workspace
-(``README.md names the --strict flag``): a bare "anything" names nothing AutoCode can check (#3979). A PASS
-whose only support is such a reason is refused as a plain ``ValueError``, since a report-only repair can
-name the file. The gate applies to both Tester routes: the ``tester`` stage and the Tester half of the
-combined ``review_checkpoint`` (its ``validation``).
+(or in ``HEAD`` when the change deleted it; ``README.md names the --strict flag``): a bare "anything" names
+nothing AutoCode can check (#3979). A PASS whose only support is such a reason is refused as a plain
+``ValueError``, since a report-only repair can name the file. The gate applies to both Tester routes: the
+``tester`` stage and the Tester half of the combined ``review_checkpoint`` (its ``validation``).
 
 Only a report whose verdict is PASS is refused. Imports nothing from AutoCode but autocode_util.
 """
@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import re
 import shlex
+import subprocess
 from pathlib import Path, PurePosixPath
 
 try:
@@ -266,8 +267,24 @@ def _own(check, approved) -> bool:
     return _passing(check) and isinstance(check.get("command"), str) and not is_approved(check["command"], approved)
 
 
+def _exists_in_head(root: Path, relative: str) -> bool:
+    """True when ``relative`` was tracked in ``HEAD`` (for example, a file or directory a refactor deleted)."""
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(root), "cat-file", "-e", f"HEAD:{relative}"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=5,
+            env=util.git_environment(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
+
 def reason_paths(reason, workspace) -> list[str]:
-    """The workspace files and directories a probe_reason names by path (``README.md``, ``docs/cli.md``).
+    """The workspace files and directories a probe_reason names by path (``README.md``, ``docs/cli.md``),
+    including paths tracked in ``HEAD`` that the change deleted.
 
     A reason stands only when it names one: what keeps the input from varying is a file AutoCode can find,
     not a claim it cannot check (#3979). Nothing outside ``workspace`` counts, and no path counts without one."""
@@ -281,10 +298,10 @@ def reason_paths(reason, workspace) -> list[str]:
             continue
         try:
             target = (root / name).resolve()
-            target.relative_to(root)
+            rel = target.relative_to(root).as_posix()
         except (OSError, ValueError):
             continue
-        if target != root and target.exists():
+        if target != root and (target.exists() or _exists_in_head(root, rel)):
             found.append(name)
     return found
 

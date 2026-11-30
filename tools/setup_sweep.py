@@ -222,7 +222,7 @@ def observe(entry, out: Path) -> dict:
         seen["notes"].append("base tail: " + receipt["tail"][-TAIL_CHARACTERS:])
 
     chosen = pick_tests(results.get("passed") or [])
-    narrowed = proof_stability.narrow(framework.name, framework.suite, chosen) if chosen else None
+    narrowed = proof_stability.narrow(framework.name, framework.suite, chosen, tree=checkout) if chosen else None
     seen["targeted_tests"] = chosen
     seen["targeted_command"] = narrowed
     seen["targeted"] = False

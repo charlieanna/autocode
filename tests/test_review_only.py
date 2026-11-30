@@ -2,9 +2,11 @@
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -105,6 +107,85 @@ class WriteGuardTests(unittest.TestCase):
         self.assertFalse((self.workspace / "stray.txt").exists())
         self.assertTrue((self.workspace / "review" / "findings.json").is_file())
 
+    def test_a_follow_up_turn_refreshes_the_snapshot_and_keeps_it_fixed_across_retries(self):
+        (self.workspace / "app.py").write_text("print('turn 0 under review')\n")
+        review_only.capture_start(self.state, self.workspace)
+        turn0_commit = self.state["review_only"]["start"]
+
+        # Between turns the person edits app.py and adds a new uncommitted file, then sends a follow-up.
+        (self.workspace / "app.py").write_text("print('turn 1 user edit')\n")
+        (self.workspace / "added_by_user.py").write_text("user_helper = 1\n")
+        turn1_before = util.snapshot(self.workspace)
+        turn1_ref = self.root / "turn1-before.json"
+        turn1_ref.write_text(json.dumps(turn1_before))
+        self.state["stages"] = [{"before_ref": str(turn1_ref)}, {"before_ref": str(turn1_ref)}]
+        self.state["turns"] = [{"stage_index": 1}]
+        self.state["goal_contract"] = {"hash": "plan-2"}
+
+        # First Builder launch in Turn 1 refreshes the snapshot; a retry within Turn 1 keeps it fixed.
+        review_only.capture_start(self.state, self.workspace)
+        turn1_commit = self.state["review_only"]["start"]
+        self.assertNotEqual(turn0_commit, turn1_commit)
+
+        # Builder attempt 1 strays onto app.py, deletes added_by_user.py, and writes stray.txt.
+        record1 = self.attempt(1)
+        (self.workspace / "added_by_user.py").unlink()
+        (self.workspace / "stray.txt").write_text("builder stray\n")
+        record1["changed_files"] = [*record1["changed_files"], "added_by_user.py", "stray.txt"]
+        self.assertTrue(review_only.check_writes(self.state, record1, self.workspace))
+        self.assertEqual("print('turn 1 user edit')\n", (self.workspace / "app.py").read_text())
+        self.assertEqual("user_helper = 1\n", (self.workspace / "added_by_user.py").read_text())
+        self.assertFalse((self.workspace / "stray.txt").exists())
+
+        # Builder attempt 2 within Turn 1 calls capture_start again: the Turn 1 snapshot stays fixed.
+        (self.workspace / "app.py").write_text("print('corrupted before retry')\n")
+        review_only.capture_start(self.state, self.workspace)
+        self.assertEqual(turn1_commit, self.state["review_only"]["start"])
+        record2 = self.attempt(2)
+        self.assertTrue(review_only.check_writes(self.state, record2, self.workspace))
+        self.assertEqual("print('turn 1 user edit')\n", (self.workspace / "app.py").read_text())
+        self.assertTrue(review_only.ready(self.state, util.snapshot(self.workspace)))
+
+    def test_a_new_turn_whose_snapshot_fails_falls_back_instead_of_restoring_turn_zero(self):
+        (self.workspace / "clean.py").write_text("clean = True\n")
+        git = ["git", "-C", str(self.workspace), "-c", "user.name=T", "-c", "user.email=t@example.test"]
+        subprocess.run([*git, "add", "clean.py"], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", "add clean"], check=True)
+        (self.workspace / "app.py").write_text("print('turn 0')\n")
+        review_only.capture_start(self.state, self.workspace)
+        (self.workspace / "app.py").write_text("print('turn 1 user edit')\n")
+        # Add a nested git repository so capture_tree cannot snapshot Turn 1 as a single tree.
+        nested = self.workspace / "subrepo"
+        nested.mkdir()
+        (nested / "sub.txt").write_text("sub\n")
+        nested_git = ["git", "-C", str(nested), "-c", "user.name=T", "-c", "user.email=t@example.test"]
+        subprocess.run(["git", "init", "-q", str(nested)], check=True)
+        subprocess.run([*nested_git, "add", "."], check=True)
+        subprocess.run([*nested_git, "commit", "-q", "-m", "nested"], check=True)
+
+        self.state["turns"] = [{"stage_index": 1}]
+        self.state["goal_contract"] = {"hash": "plan-2"}
+        review_only.capture_start(self.state, self.workspace)
+        self.assertNotIn("start", self.state["review_only"])
+        self.assertTrue(self.state["review_only"].get("start_error"))
+
+        # A clean file changed by the Builder is restored via stray_writes, while Turn 1's dirty app.py stays untouched.
+        before = util.snapshot(self.workspace)
+        (self.workspace / "clean.py").write_text("clean = False\n")
+        after = util.snapshot(self.workspace)
+        before_ref, after_ref = self.root / "b.json", self.root / "a.json"
+        before_ref.write_text(json.dumps(before))
+        after_ref.write_text(json.dumps(after))
+        record = {"changed_files": ["clean.py"], "before_ref": str(before_ref), "after_ref": str(after_ref)}
+        self.assertTrue(review_only.check_writes(self.state, record, self.workspace))
+        self.assertEqual("clean = True\n", (self.workspace / "clean.py").read_text())
+        self.assertEqual("print('turn 1 user edit')\n", (self.workspace / "app.py").read_text())
+
+        # And if the Builder touches dirty app.py, it raises StrayWrites rather than restoring Turn 0's bytes.
+        with self.assertRaises(StrayWrites):
+            review_only.check_writes(self.state, self.attempt(1), self.workspace)
+        self.assertNotEqual("print('turn 0')\n", (self.workspace / "app.py").read_text())
+
     def test_an_attempt_that_keeps_to_review_passes_and_other_runs_are_untouched(self):
         record = {"changed_files": ["review/findings.json", ".autocode/scratch/x"]}
         self.assertFalse(review_only.check_writes(self.state, record, self.workspace))
@@ -138,6 +219,11 @@ class ResultTests(unittest.TestCase):
         self.assertNotIn("S1", text, "advisory findings are counted, not listed")
         self.assertIsNone(review_only.summary(Path("/nonexistent/findings.json")))
         self.assertIsNone(review_only.response({**state, "settings": {}}))
+        self.assertIn(
+            "The findings are in review/findings.json",
+            review_only.response({**state, "turns": [{"stage_index": 1}]}),
+            "a follow-up turn without its own Builder findings does not repeat Turn 0's verdict",
+        )
 
     def test_a_review_on_todays_path_without_review_only_ends_as_a_build_does(self):
         # Before, every review since #3010 read the retired Code Reviewer's record and said "0 blocking findings".
@@ -250,6 +336,69 @@ class ReviewModeStrayWriteCliTests(ReviewRun):
         self.assertIn("A Review only run changes nothing but review/findings.json", stopped["stop_reason"])
         self.assertEqual(1, len(list(run.run_dir.glob("iterations/*/archived-builder-*"))))
         self.assertEqual(1, len(list(run.run_dir.glob("iterations/*/stuck-investigation-*.jsonl"))))
+
+
+class ReviewModeFollowUpStrayWriteCliTests(ReviewRun):
+    """A follow-up review after the person edits files between turns preserves those edits on stray-write recovery."""
+
+    def test_a_follow_up_review_preserves_between_turn_user_edits_when_builder_strays(self):
+        followup_say = "Review my updated uncommitted changes in this workspace (git diff HEAD)."
+        turn1_ref = self.workspace.parent / "turn1-reference"
+        shutil.copytree(catalog.load("review-planted-defects").dir / "reference", turn1_ref)
+        findings_file = turn1_ref / review_only.REPORT
+        updated_findings = json.loads(findings_file.read_text())
+        updated_findings["change_under_review"] = "updated uncommitted diff"
+        findings_file.write_text(json.dumps(updated_findings, indent=2) + "\n")
+
+        config_path = Path(self.env["SCENARIO_FAKE_CONFIG"])
+        config = json.loads(config_path.read_text())
+        config["turns"] = [followup_say]
+        config_path.write_text(json.dumps(config))
+
+        provider = Path(self.env["PATH"].split(os.pathsep)[0]) / "codex"
+        stray_marker = provider.parent / "turn1-strayed"
+        amendment = textwrap.dedent(f"""
+            if stage == "builder" and turn_number() == 1 and not Path({str(stray_marker)!r}).exists():
+                Path({str(stray_marker)!r}).write_text("strayed")
+                (Path.cwd() / "regclient/client.py").write_text("# clobbered by stray builder\\n")
+                (Path.cwd() / "regclient/user_note.py").unlink()
+                (Path.cwd() / "stray_builder.txt").write_text("stray\\n")
+        """)
+        anchor = '    _report(report, sys.argv[sys.argv.index("-o") + 1])'
+        source = provider.read_text(encoding="utf-8")
+        self.assertIn(anchor, source)
+        provider.write_text(
+            source.replace(anchor, textwrap.indent(amendment, "    ") + "\n" + anchor), encoding="utf-8"
+        )
+
+        run, done0 = self.approved()
+        self.assertEqual("TASK_COMPLETE", done0["status"], done0.get("stop_reason"))
+
+        # Switch the scripted reference to Turn 1's updated findings report before starting Turn 1.
+        config["reference"] = str(turn1_ref)
+        config_path.write_text(json.dumps(config))
+
+        # The person edits regclient/client.py and adds a new uncommitted file before asking for a follow-up review.
+        client_path = self.workspace / "regclient" / "client.py"
+        updated_client = client_path.read_text() + "\n# user between-turn edit\n"
+        client_path.write_text(updated_client)
+        user_note_path = self.workspace / "regclient" / "user_note.py"
+        user_note_path.write_text("USER_NOTE = 'keep me'\n")
+
+        run.follow_up(followup_say)
+        view = run.advance_until_input()
+        if view["needs"]["kind"] == "answer":
+            run.answer(view["needs"]["questions"][-1]["id"], "plan")
+            view = run.advance_until_input()
+        self.assertEqual(("approve_plan", "review"), (view["needs"]["kind"], view["workflow"]), view)
+        run.approve_plan(view["needs"]["token"])
+        done1 = run.advance_until_input()
+
+        self.assertEqual("TASK_COMPLETE", done1["status"], done1.get("stop_reason"))
+        self.assertTrue(stray_marker.is_file(), "Turn 1's first Builder attempt exercised stray-write recovery")
+        self.assertEqual(updated_client, client_path.read_text(), "between-turn edit to client.py is preserved")
+        self.assertEqual("USER_NOTE = 'keep me'\n", user_note_path.read_text(), "new between-turn user file is kept")
+        self.assertFalse((self.workspace / "stray_builder.txt").exists(), "Builder's stray file is removed")
 
 
 if __name__ == "__main__":

@@ -112,9 +112,22 @@ def validate(state: RunState, criteria) -> None:
     wanted = []
     for row in rows:
         if test_cases.mark(row.get("verification_method")) != test_cases.MARK:
+            test_ids = [
+                str(other.get("id"))
+                for other in (criteria or [])
+                if isinstance(other, dict)
+                and other.get("id")
+                and test_cases.mark(other.get("verification_method")) == test_cases.MARK
+            ]
+            hint = (
+                f"; move its `supersedes` entries onto `test:` criterion {', '.join(test_ids)} and leave "
+                f"`supersedes: []` on {row.get('id')}"
+                if test_ids
+                else ""
+            )
             raise ValueError(
                 f"Criterion {row.get('id')} supersedes an original test but is not proven by a test: criterion; "
-                "only a new test that fails on the original code and passes with the change may replace one"
+                f"only a new test that fails on the original code and passes with the change may replace one{hint}"
             )
         for entry in row[KEY]:
             name, test = str(entry.get("file") or ""), str(entry.get("test") or "")
@@ -219,7 +232,15 @@ def replaced(state: RunState):
         entries = approved(state)
     except (KeyError, TypeError):
         return None  # a contract that was never sealed approves nothing
-    return (lambda test_id: any(matches(entry, test_id) for entry in entries)) if entries else None
+
+    def matches_approved(test_id, *, file=None):
+        return any((file is None or entry["file"] == file) and matches(entry, test_id) for entry in entries)
+
+    return matches_approved if entries else None
+
+
+declared_names = project_kinds.declared_test_names
+declared_ids = project_kinds.declared_test_ids
 
 
 def edited(entry, changed) -> bool:

@@ -19,6 +19,7 @@ job and the user's own edit of the plan are not judged here.
 
 from __future__ import annotations
 
+import re
 import subprocess
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
@@ -31,6 +32,7 @@ try:
     from . import autocode_package_scope as package_scope
     from . import autocode_plan_command_roles as plan_roles
     from . import autocode_project_kinds as project_kinds
+    from . import autocode_superseded_tests as superseded_tests
     from . import autocode_test_cases as test_cases
     from . import autocode_test_environment as test_environment
     from . import autocode_test_homes as test_homes
@@ -45,6 +47,7 @@ except ImportError:
     import autocode_package_scope as package_scope
     import autocode_plan_command_roles as plan_roles
     import autocode_project_kinds as project_kinds
+    import autocode_superseded_tests as superseded_tests
     import autocode_test_cases as test_cases
     import autocode_test_environment as test_environment
     import autocode_test_homes as test_homes
@@ -294,7 +297,8 @@ def _guard_problem(state: RunState, workspace, body, framework) -> str | None:
     """Why the plan's command guards could never be proven, or None (autocode_command_guards.problem).
     Where no rule names a test of this project, a guard's command is usable when it is seen to run one
     (``seen_to_run_tests``): the plan says it is the test command, and the look checks that."""
-    guards = command_guards.plan_guards(body)
+    per_test = reporters.suite_reports(framework, workspace)
+    guards = command_guards.plan_guards(body, include_suite=not per_test)
     paths, files = _test_paths(workspace), _workspace_files(workspace)
     # A guard that names a file of examples (``python -m doctest textutil.py``) runs existing tests.
     paths += test_parts.named_holding(
@@ -304,7 +308,7 @@ def _guard_problem(state: RunState, workspace, body, framework) -> str | None:
         guards,
         framework,
         paths,
-        per_test=reporters.suite_reports(framework, workspace),
+        per_test=per_test,
         is_test=project_kinds.test_rule(files),
         observed=observed,
     )
@@ -359,15 +363,125 @@ def _existing_tests(workspace) -> bool:
     return False
 
 
+_NEGATED_REMOVAL = re.compile(
+    r"\b(?:do\s+not|don't|must\s+not|never|not\s+be|without)\s+(?:delet|remov|mov|relocat)", re.I
+)
+
+
+def _removes_or_moves_path(clause: str, path: str) -> bool:
+    """True when ``clause`` states that ``path`` itself is deleted, removed, or moved (never a line citation or
+    an unrelated ``remove helper`` earlier in the same sentence)."""
+    if path not in clause or _NEGATED_REMOVAL.search(clause):
+        return False
+    escaped = re.escape(path)
+    before = re.compile(
+        rf"\b(?:delet(?:e|es|ed|ing)|remov(?:e|es|ed|ing)|relocat(?:e|es|ed|ing)|mov(?:e|es|ed|ing))"
+        rf"(?:\s+[\w`'\"./()-]+){{0,6}}\s+[`'\"]?{escaped}(?![\w./:-])",
+        re.I,
+    )
+    after = re.compile(
+        rf"[`'\"]?{escaped}[`'\"]?(?![\w./:-])(?:\s+\([^)]*\))?"
+        rf"(?:\s+(?:is|are|was|were|be|must\s+be|has\s+been|have\s+been|should\s+be))?"
+        rf"\s+(?:deleted|removed|absent|relocated|moved\b|no\s+longer\s+exists?|does\s+not\s+exist|\(deletion\))",
+        re.I,
+    )
+    return before.search(clause) is not None or after.search(clause) is not None
+
+
+def _plan_clauses(body: dict) -> list[str]:
+    clauses: list[str] = []
+    for key in ("deliverables", "required_behaviors", "permission_boundaries"):
+        for item in body.get(key) or []:
+            if isinstance(item, str):
+                clauses.extend(re.split(r"[;\n]", item))
+    for row in body.get("acceptance_criteria") or []:
+        if isinstance(row, dict):
+            for key in ("criterion", "verification_method"):
+                if isinstance(row.get(key), str):
+                    clauses.extend(re.split(r"[;\n]", row[key]))
+    for row in body.get("milestones") or []:
+        if isinstance(row, dict):
+            for key in ("summary", "goal"):
+                if isinstance(row.get(key), str):
+                    clauses.extend(re.split(r"[;\n]", row[key]))
+    return [c.strip() for c in clauses if c and c.strip()]
+
+
+def _deleted_test_problem(state: RunState, workspace, body) -> str | None:
+    """Refuse a plan that explicitly deletes or moves an existing test file without ``supersedes``."""
+    protected_files = ((state.get("settings") or {}).get("protected_tests") or {}).get("files")
+    if not protected_files:
+        return None  # Only enforce when the run's protected-test gate is bound, so `supersedes` can validate.
+    candidates = sorted(name for name, val in protected_files.items() if isinstance(val, dict) and "symlink" not in val)
+    if not candidates:
+        return None
+    clauses = _plan_clauses(body)
+    if not clauses:
+        return None
+    listed = {(str(e.get("file") or ""), str(e.get("test") or "")) for e in superseded_tests._entries(body)}
+    root = Path(workspace)
+    for path in candidates:
+        target = root / path
+        if not target.is_file() or target.is_symlink():
+            continue
+        mentioned = any(_removes_or_moves_path(clause, path) for clause in clauses)
+        if not mentioned:
+            continue
+        names = superseded_tests.declared_names(path, target.read_text(errors="replace"))
+        missing = [name for name in names if (path, name) not in listed]
+        if missing:
+            sample = ", ".join(repr(name) for name in missing[:12])
+            more = f" (and {len(missing) - 12} more)" if len(missing) > 12 else ""
+            test_ids = [
+                str(row["id"])
+                for row in (body.get("acceptance_criteria") or [])
+                if isinstance(row, dict)
+                and row.get("id")
+                and test_cases.mark(row.get("verification_method")) == test_cases.MARK
+            ]
+            where = (
+                f"attach those `supersedes` entries to a behavioral `test:` criterion ({', '.join(test_ids)})"
+                if test_ids
+                else "attach those `supersedes` entries to a behavioral `test:` criterion whose new test fails (or does not exist yet) on the original code and passes with the change"
+            )
+            return (
+                f"This plan removes or moves existing test file {path}, which defines {len(names)} original test(s), "
+                f"without listing them in supersedes: {sample}{more}. An existing test file may be removed or moved "
+                f'only when a `test:` criterion lists each of its original tests in `supersedes` (`{{"file": {path!r}, "test": "<name>"}}`): '
+                f"{where}, keeping any file-absence criterion on an ordinary Validator inspection `verification_method` with `supersedes: []`"
+            )
+    return None
+
+
 def check(state: RunState, body, *, origin=None) -> None:
     """Refuse a plan whose test files the regression proof would never run (see the module docstring)."""
     options = (state.get("settings") or {}).get("regression") or {}
     if origin == native_test_names.USER_EDIT or test_cases.design_only(state):
         return
-    if any(options.get(key) for key in ("test_command", "regression_command", "test_root")):
-        return
     tests, workspace = planned_tests(body), state.get("workspace")
     if not workspace or not Path(workspace).is_dir():
+        return
+    if unreplaced := _deleted_test_problem(state, workspace, body):
+        raise ValueError(unreplaced)
+    if any(options.get(key) for key in ("test_command", "regression_command", "test_root")):
+        tc = str(options.get("test_command") or "").strip()
+        if tc and not options.get("regression_command"):
+            configured = verify.command_framework(
+                tc, test_report=options.get("test_report")
+            ) or package_scope.recognize(tc, verify.command_framework)
+            if configured is not None and configured.per_test:
+                if unusable := _guard_problem(state, workspace, body, configured):
+                    raise ValueError(unusable)
+            elif configured is None and not reporters.reports(tc, workspace, workspace):
+                python = options.get("python") or test_environment.run_python(state, workspace)
+                detected = verify.detect_framework(
+                    workspace, python=python, **package_scope.detection(state.get("settings"))
+                )
+                effective = (
+                    detected if (detected is not None and not reporters.suite_reports(detected, workspace)) else None
+                )
+                if unnamed := unnamed_cases(workspace, effective, [], body, lambda _d: None):
+                    raise ValueError(unnamed)
         return
     python = options.get("python") or test_environment.run_python(state, workspace)
     settings = state.get("settings")

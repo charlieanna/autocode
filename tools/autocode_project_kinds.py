@@ -311,3 +311,71 @@ def collected_by(path) -> str | None:
     """The language whose targeted runners collect ``path`` as a test file, or None."""
     name = PurePosixPath(str(path)).name
     return next((found for found, pattern in COLLECTED if pattern.match(name)), None)
+
+
+_JS_TEST_CALL = re.compile(
+    r"\b(?:it|test)\s*(?:\.(?:only|skip|todo|concurrent))?\s*(?:\.each\s*\([^)]*\)\s*)?\(\s*(['\"])((?:\\.|(?!\1)[^\n])+)\1"
+)
+_RUBY_IT_CALL = re.compile(r"\b(?:it|specify|example)\s+(['\"])((?:\\.|(?!\1)[^\n])+)\1")
+_PARAMETERS = re.compile(r"\[.*\]$")
+
+
+def declared_test_names(path: str, text: str) -> list[str]:
+    """Test names statically declared in ``path``'s original ``text``, in source order."""
+    suffix = PurePosixPath(path).suffix
+    if suffix == ".go":
+        found = re.findall(r"^\s*func\s+((?:Test|Example|Fuzz)(?![a-z])\w*)\s*\(", text, re.M)
+    elif suffix == ".py":
+        found = re.findall(r"^\s*(?:async\s+)?def\s+(test\w*)\s*\(", text, re.M)
+    elif suffix in (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"):
+        found = [m[1].replace("\\'", "'").replace('\\"', '"') for m in _JS_TEST_CALL.findall(text)]
+    elif suffix == ".rb":
+        found = re.findall(r"^\s*def\s+(test_\w+)", text, re.M) + [m[1] for m in _RUBY_IT_CALL.findall(text)]
+    elif suffix == ".rs":
+        found = re.findall(r"#\[(?:\w+::)?test[^\]]*\]\s*(?:async\s+)?fn\s+(\w+)\s*\(", text)
+    else:
+        found = []
+    return list(dict.fromkeys(name for name in found if name.strip()))
+
+
+def declared_test_ids(path: str, text: str) -> list[str]:
+    """Synthetic runner ids for each test statically declared in ``path``."""
+    names = declared_test_names(path, text)
+    if path.endswith(".go"):
+        directory = str(PurePosixPath(path).parent)
+        container = "." if directory in ("", ".") else directory
+        return [f"{container}::{name}" for name in names]
+    return [f"{path}::{name}" for name in names]
+
+
+def _belongs_to_file(test_id: str, path: str) -> bool:
+    clean = _PARAMETERS.sub("", str(test_id))
+    if "::" in clean:
+        container = clean.split("::", 1)[0].strip().removeprefix("./")
+        if container and (container == path or path.endswith("/" + container)):
+            return True
+        if path.endswith(".py") and not container.endswith(".py") and "/" not in container:
+            clean = clean.replace("::", ".")
+        else:
+            return False
+    if path.endswith(".py"):
+        module = path[:-3].replace("/", ".")
+        return clean.startswith(module + ".") or ("." + module + ".") in clean
+    return False
+
+
+def original_file_tests(path: str, text: str, results: dict | None) -> list[str]:
+    """Original test identities that a file deletion must account for."""
+    if not results or results.get("complete") is not True:
+        return []
+    observed = [
+        tid
+        for bucket in ("passed", "failed", "skipped")
+        for tid in results.get(bucket) or []
+        if isinstance(tid, str) and _belongs_to_file(tid, path)
+    ]
+    declared = declared_test_ids(path, text)
+    # Go reports package ids. Its top-level function declarations attribute tests to files.
+    if path.endswith(".go"):
+        return declared
+    return list(dict.fromkeys(declared + observed)) if observed else []

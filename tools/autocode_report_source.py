@@ -31,6 +31,7 @@ try:
     from . import autocode_support as support
     from .autocode_report_bounds import MAX_REPORT_BYTES
     from .autocode_util import read as read_json
+    from .providers import agy as agy_provider
     from .providers import claude as claude_provider
     from .providers import gemini as gemini_provider
 except ImportError:
@@ -47,6 +48,7 @@ except ImportError:
     import autocode_support as support
     from autocode_report_bounds import MAX_REPORT_BYTES
     from autocode_util import read as read_json
+    from providers import agy as agy_provider
     from providers import claude as claude_provider
     from providers import gemini as gemini_provider
 
@@ -78,6 +80,8 @@ def _event_facade(record):
         return claude_provider
     if mode == "codex_events" and record.get("provider") == "gemini":
         return gemini_provider
+    if mode == "codex_events" and record.get("provider") == "agy":
+        return agy_provider
     return None
 
 

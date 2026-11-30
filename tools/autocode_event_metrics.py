@@ -84,6 +84,7 @@ def summarize(rows, request_context, reported_cost):
             r.get("session_id"),
             r.get("sessionID"),
             (r.get("claude") or {}).get("session_id"),
+            (r.get("agy") or {}).get("session_id"),
             r.get("thread_id") if r.get("type") == "thread.started" else None,
         )
         if isinstance(session, str)

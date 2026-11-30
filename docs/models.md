@@ -187,16 +187,18 @@ alone the GPT models do. Checks are stronger when a second vendor makes them, an
 are three ways to get that:
 
 - **Sign in to a second vendor's tool; AutoCode uses it by itself.** A new run on Claude
-  Code, Codex or Gemini CLI with another of the three also signed in runs its Plan
+  Code, Codex, Antigravity CLI or Gemini CLI with another of them also signed in runs its Plan
   Reviewer, Tester and Completion Reviewer on the other tool, with that tool's default
   model for each (Opus and Sonnet on Claude Code; `gpt-6-astra` and `gpt-5.6-sol` on Codex;
+  on Antigravity CLI the strongest Gemini model your account lists, such as `gemini-4-neon`;
   on Gemini CLI the newest Pro your Google account lists, `gemini-2.5-pro` when it lists no
   newer one). A second tool never takes a final review with a model older than the one it
   builds with itself: while your account's newest Pro is behind Gemini CLI's own
   `gemini-3.5-flash`, only the Tester moves to it, and the Plan Reviewer and Completion
   Reviewer stay on the run's own tool (the run's one line and its `second_vendor` setting say
-  so, as `own`). A Claude Code run takes Gemini CLI, then Codex; a Gemini
-  CLI run takes Claude Code, then Codex; a Codex run takes Claude Code, then Gemini CLI. Codex
+  so, as `own`). A Claude Code run takes Antigravity CLI, then Gemini CLI, then Codex; an
+  Antigravity CLI or Gemini CLI run takes Claude Code, then Codex; a Codex run takes Claude Code,
+  then Antigravity CLI, then Gemini CLI. Codex
   checks through its bundled [provider config](providers.md#codex-for-one-role), so it needs
   a ChatGPT login and Codex CLI 0.160.0 or newer. The run says so
   in one line when it starts (`Checks by a second vendor: Gemini CLI runs the Tester
@@ -212,8 +214,10 @@ are three ways to get that:
 - **OpenCode or Kilo with two vendors' accounts**, for example a ChatGPT login and a Z.ai
   or Anthropic key. Each checker then runs on another family than what it checks, as in
   the defaults above. A signed-in OpenCode comes first when a run names no backend.
-- **Claude Code with chosen stages on Gemini CLI or Codex**:
-  `autocode "…" --engine claude --role-transport tester=gemini --tester-model gemini-2.5-pro`
+- **Claude Code with chosen stages on Antigravity CLI, Gemini CLI or Codex**:
+  `autocode "…" --engine claude --role-transport tester=agy --tester-model gemini-4-neon`
+  ([Antigravity CLI provider](providers.md#antigravity-cli-provider)),
+  `--role-transport tester=gemini --tester-model gemini-2.5-pro`
   ([Gemini CLI provider](providers.md#gemini-cli-provider)), or
   `--role-transport tester=codex --tester-model gpt-5.6-sol`
   ([Codex for one role](providers.md#codex-for-one-role)).
@@ -286,7 +290,7 @@ model a stage runs now, so taking the suggestion moves no stage. Enter keeps the
 may be named, and `all` keeps every model. List them in the order you prefer: that order decides
 which allowed model a stage moves to. `autocode stages models` shows the list,
 `autocode stages models --allow MODEL --allow MODEL` sets it without asking, and `--allow-all`
-removes it. Stage models in VS Code has the same list with a search box.
+removes it.
 
 The list is kept per backend in `stages.toml`, as one `[allowed]` table:
 
@@ -442,13 +446,6 @@ spec-first task on a fresh copy of the bundled project that stops as soon as Req
 answered, so nothing is planned or built, and each run's own money cap is what the probe has left.
 A model runs the three quick requests first and the other six only when it passes them. A report
 the runner had to send back for repair counts against the model.
-
-You can also pick and approve the models in Stage models in VS Code: each stage that has a probe
-shows "Measure models for this stage", with the free shortlist ticked and every other model it may
-run listed below, searchable, each with its family, billing and what an earlier probe found. Tick
-or untick models and the estimate of requests and cost updates. "Measure N models (up to $X)"
-runs the probe on exactly those models with that estimate as its cap, pinning the other stages the
-probe needs to the models Stage models shows for them. Nothing is measured until you press it.
 
 The Planner has its own probe (`autocode_planner_probe`): seven requests on the same project, from
 a one-line bug fix to a feature across several outputs, a cache design and a request that forbids

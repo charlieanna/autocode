@@ -49,9 +49,10 @@ except ImportError:
 CHECKERS = ("plan_reviewer", "tester", "completion")
 # The run's own tool -> the tools that may check it, first signed-in one taken, each (provider, executable).
 SECOND_VENDORS: dict[str, tuple[tuple[str, str], ...]] = {
-    "claude": (("gemini", "gemini"), ("codex", "codex")),
+    "claude": (("agy", "agy"), ("gemini", "gemini"), ("codex", "codex")),
+    "agy": (("claude", "claude"), ("codex", "codex")),
     "gemini": (("claude", "claude"), ("codex", "codex")),
-    "codex": (("claude", "claude"), ("gemini", "gemini")),
+    "codex": (("claude", "claude"), ("agy", "agy"), ("gemini", "gemini")),
 }
 LABELS = {"plan_reviewer": "Plan Reviewer", "tester": "Tester", "completion": "Completion Reviewer"}
 # The reviews that approve a plan and a finished task. An older model never takes one from the run's own tool.

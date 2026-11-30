@@ -97,10 +97,22 @@ _SEPARATORS = ("&&", "||", ";", "|", "&", "(", ")")
 _ASSIGNMENT = re.compile(r"[A-Za-z_]\w*=.*")
 
 
+def _unwrap_shell(command: str) -> str:
+    """Unwrap a single ``sh -c '...'`` or ``bash -c '...'`` wrapper when ``command`` holds nothing else."""
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return command
+    if len(words) == 3 and PurePosixPath(words[0]).name in ("sh", "bash") and words[1] == "-c" and words[2].strip():
+        return words[2].strip()
+    return command
+
+
 def _build_command(command) -> list[str]:
     """The words of the first Maven or Gradle command in ``command``, from the tool to the end of that
     command, or []. The tool is the command itself (``cd shop && JAVA_HOME=/jdk ./mvnw test``), never a word
     another command is given (``echo mvn test``)."""
+    command = _unwrap_shell(command)
     lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     try:
@@ -292,6 +304,7 @@ def _python_dotted_files(command: str, paths: set[str]) -> set[str]:
 
 def _named(command, paths) -> set[str]:
     """The ``paths`` ``command`` names: path/node/line words, Python dotted targets, or JVM selectors."""
+    command = _unwrap_shell(command)
     try:
         words = shlex.split(command, comments=True)
     except ValueError:

@@ -171,7 +171,7 @@ def collect(
         row for row in (previous or {}).get("changed_code_receipts", []) if row["output"] not in coverage_outputs
     ]
     evidence = Path(evidence_dir) if evidence_dir is not None else Path(out) / "mutation-check"
-    package, suite, selected = selected_tests(framework, result)
+    package, suite, selected = selected_tests(framework, result, tree=tree)
 
     def run(command, label, limit):
         if package:
@@ -219,7 +219,7 @@ def collect(
         f"{name} ({phase})"
         for phase, inputs in (("before checks", baseline), ("after checks", observed))
         for name, digest in expected.items()
-        if inputs.get(name) != digest
+        if inputs.get(name, "deleted") != digest
     ]
     if (
         source_snapshot.inventory(workspace, paths=source_paths) != expected
@@ -281,7 +281,7 @@ def line_texts(tree, inventory):
     return result
 
 
-def selected_tests(framework, result):
+def selected_tests(framework, result, *, tree=None):
     """(package, command, tests): the proof command the mutation check runs, and the passing tests it
     observed on the candidate, which every mutant must then fail.
 
@@ -296,8 +296,11 @@ def selected_tests(framework, result):
         package, command = package_scope.split(framework, commands.get(key))
         tests = sorted(((checks.get(label) or {}).get("results") or {}).get("passed") or [])
         choices.append((package, command, tests))
-        narrowed = proof_stability.narrow(name, command, tests) if command and tests else None
-        if narrowed and python_tests.parse(narrowed, include_owned=True) is not None:
+        sub_tree = Path(tree) / package if (tree is not None and package) else tree
+        runner = mutation.runner_name(name, command)
+        python = runner in mutation.PYTHON_FRAMEWORKS
+        narrowed = proof_stability.narrow(runner, command, tests, tree=sub_tree) if command and tests else None
+        if narrowed and (not python or python_tests.parse(narrowed, include_owned=True) is not None):
             return package, command, tests
     return choices[-1]
 

@@ -322,6 +322,110 @@ def guard_proposal(state: RunState) -> dict | None:
     return {"body": body, "changes": changes, "tests": tests} if tests else None
 
 
+_DELETED_PREFIX = "Existing test files were deleted: "
+_DISAPPEARED_PREFIX = (
+    "Tests that pass on base did not pass on the candidate (skipped, deselected, renamed or missing): "
+)
+_PRESERVE_CASE_RE = re.compile(r"^Preserve case ([A-Za-z0-9_-]+):")
+
+
+def _deleted_file_proposal(state: RunState) -> dict | None:
+    """Build a ``supersedes`` draft when a proof failed only because deleted/moved test files lacked ``supersedes``."""
+    proof = state.get("regression_proof") or {}
+    failures = [str(f) for f in (proof.get("failures") or [])]
+    if proof.get("verdict") != "FAIL" or proof.get("unverified") or not failures:
+        return None
+    try:
+        if not contracts.approved(state):
+            return None
+    except (KeyError, TypeError):
+        return None
+    record = (state.get("settings") or {}).get("protected_tests") or {}
+    files = record.get("files") or {}
+    workspace = Path(state.get("workspace") or ".")
+    if not files:
+        return None
+    deleted_paths: list[str] = []
+    disappeared: list[str] = []
+    relabel_ids: list[str] = []
+    for failure in failures:
+        if failure.startswith(_DELETED_PREFIX):
+            deleted_paths.extend(p.strip() for p in failure[len(_DELETED_PREFIX) :].split(",") if p.strip())
+        elif failure.startswith(_DISAPPEARED_PREFIX):
+            disappeared.extend(t.strip() for t in failure[len(_DISAPPEARED_PREFIX) :].split(",") if t.strip())
+        elif m := _PRESERVE_CASE_RE.match(failure):
+            relabel_ids.append(m.group(1))
+        else:
+            return None
+    if not deleted_paths or any(
+        p not in files or "symlink" in files[p] or (workspace / p).exists() for p in deleted_paths
+    ):
+        return None
+    body = copy.deepcopy((state.get("goal_contract") or {}).get("body") or {})
+    if body.get("task_kind") == "bugfix" and relabel_ids:
+        return None  # A bugfix guard must not be silently turned into a new-behavior test without changed_guards.
+    rows = {row.get("id"): row for row in body.get("acceptance_criteria") or [] if isinstance(row, dict)}
+    for cid in relabel_ids:
+        row = rows.get(cid)
+        method = str((row or {}).get("verification_method") or "").strip()
+        if row is None or test_cases.mark(method) != test_cases.GUARD_MARK:
+            return None
+        row["verification_method"] = test_cases.MARK + method[len(test_cases.GUARD_MARK) :]
+    target_cases = [case for case in test_cases.plan_cases(body) if case.get("kind") != "preserve"]
+    if not target_cases:
+        return None
+    target_id = target_cases[0]["id"]
+    listed, sent, tests = superseded_tests.approved(state), _sent(state), []
+    try:
+        for path in deleted_paths:
+            evidence = (proof.get("deleted_test_ids") or {}).get(path) or {}
+            if evidence.get("sha256") != files[path].get("sha256"):
+                return None
+            names = dict.fromkeys(_test_name(tid, path) for tid in evidence.get("tests") or [])
+            if not names:
+                return None
+            for name in names:
+                entry = {"file": path, "test": name}
+                if any(row["file"] == path and row["test"] == name for row in listed):
+                    continue
+                if (path, name) in sent:
+                    return None
+                if entry not in rows[target_id].setdefault(superseded_tests.KEY, []):
+                    rows[target_id][superseded_tests.KEY].append(dict(entry))
+                    tests.append({"criterion": target_id, **entry})
+        all_entries = [*listed, *[{"file": r["file"], "test": r["test"]} for r in tests]]
+        if any(not any(superseded_tests.matches(entry, tid) for entry in all_entries) for tid in disappeared):
+            return None
+        superseded_tests.validate(state, body.get("acceptance_criteria"))
+    except (ValueError, OSError):
+        return None
+    if not tests:
+        return None
+    changes = [
+        {
+            "item": cid,
+            "change": "reworded",
+            "basis": "runner_proof",
+            "answer_id": "",
+            "replacement": "test: instead of guard: for the moved or replacement test criterion",
+        }
+        for cid in relabel_ids
+    ] + [
+        {
+            "item": row["criterion"],
+            "change": "reworded",
+            "basis": "runner_proof",
+            "answer_id": "",
+            "replacement": (
+                f"supersedes {row['file']}::{row['test']} (the change removed or moved {row['file']}; review whether "
+                "this criterion replaces that original test)"
+            ),
+        }
+        for row in tests
+    ]
+    return {"body": body, "changes": changes, "tests": tests}
+
+
 def relabel_guards(state: RunState, stage, revision) -> bool:
     """Install the corrected draft for a proof that refused only guards the change alters, and begin plan review.
 
@@ -337,7 +441,7 @@ def relabel_guards(state: RunState, stage, revision) -> bool:
     except ImportError:
         import autocode_goal_lifecycle as lifecycle
         import autocode_planning_cycle as planning_cycle
-    found = guard_proposal(state)
+    found = guard_proposal(state) or _deleted_file_proposal(state)
     if found is None or (state.get("regression_proof") or {}).get("source_revision") != revision():
         return False
     candidate = copy.deepcopy(state)

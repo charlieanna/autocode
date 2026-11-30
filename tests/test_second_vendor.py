@@ -76,6 +76,16 @@ class SecondVendorTests(unittest.TestCase):
         self.assertEqual("claude", self.apply(given, run_tool="gemini", installed=("claude",))["provider"])
         self.assertEqual("claude-opus-5-5", given.tester_model)
 
+    def test_an_agy_run_and_a_claude_run_check_each_other(self):
+        self.tools["claude"] = facade("Claude Code", {role: "claude-opus-5-5" for role in second_vendor.CHECKERS})
+        self.tools["agy"] = facade("Antigravity CLI", {role: "gemini-4-neon" for role in second_vendor.CHECKERS})
+        given = args()
+        self.assertEqual("agy", self.apply(given, run_tool="claude", installed=("agy", "gemini"))["provider"])
+        self.assertEqual("gemini-4-neon", given.tester_model)
+        given = args()
+        self.assertEqual("claude", self.apply(given, run_tool="agy", installed=("claude",))["provider"])
+        self.assertEqual("claude-opus-5-5", given.tester_model)
+
     def test_a_stage_the_person_chose_keeps_its_route(self):
         given = args(tester_model="claude-sonnet-5-5")
         decision = self.apply(given, stage_choices_taken=("completion",))

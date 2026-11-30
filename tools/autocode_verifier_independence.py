@@ -41,7 +41,7 @@ PAIRS = (
 
 
 # The built-in providers that reach one vendor's models, and the families those engines' models belong to.
-VENDOR_PROVIDERS = ("claude", "gemini")
+VENDOR_PROVIDERS = ("claude", "gemini", "agy")
 VENDOR_FAMILIES = ("claude", "openai", "gemini")
 
 

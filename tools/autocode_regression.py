@@ -201,6 +201,7 @@ SUMMARY_KEYS = (
     "plan_command_roles",
     "listed_tests",
     "test_support",
+    "deleted_test_ids",
 )
 
 

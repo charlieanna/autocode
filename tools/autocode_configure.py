@@ -362,13 +362,13 @@ def _auto_select(
     # The CLI parser supplies None for default selection. Older programmatic callers
     # without this field retain their existing fixed-route behavior.
     requested = getattr(args, "auto_select", False)
-    if requested is False or single_model or engine != "opencode":
+    fixed_vendor = getattr(provider_mod, "NAME", None) in ("agy", "gemini")
+    if requested is False or single_model or engine != "opencode" or fixed_vendor:
         if requested is True and single_model:
             raise ValueError("--auto-select cannot be combined with --single-model")
-        if requested is True and engine != "opencode":
-            raise ValueError(
-                "--auto-select chooses among the OpenCode engine's tools; --engine codex keeps its own routes"
-            )
+        if requested is True and (engine != "opencode" or fixed_vendor):
+            chosen = provider_mod.NAME if fixed_vendor else f"--engine {engine}"
+            raise ValueError(f"--auto-select chooses among the OpenCode engine's tools; {chosen} keeps its own routes")
         return None
     try:
         from . import autocode_route_discovery as discovery

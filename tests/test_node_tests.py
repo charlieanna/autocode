@@ -436,12 +436,20 @@ class NodeTests(unittest.TestCase):
                 # Only a file that never imported is uncollected; a failed hook executed (#503).
                 self.assertEqual(uncollected, receipt["results"]["uncollected"], receipt)
 
-    def test_duplicate_identities_are_ambiguous_even_when_node_exits_zero(self):
+    def test_repeated_loop_identities_settle_and_any_failure_fails_the_identity(self):
         receipt = self.run_node(
             {"a.cjs": "const {test}=require('node:test');for(let i=0;i<2;i++)test('test_same',()=>{});"}
         )
         self.assertEqual(0, receipt["exit_code"])
-        self.assertIsNone(receipt["results"])
+        self.assertEqual(["a.cjs::test_same"], receipt["results"]["passed"])
+        failed = self.run_node(
+            {
+                "a.cjs": "const assert=require('node:assert');const {test}=require('node:test');"
+                "for(let i=0;i<2;i++)test('test_same',()=>{assert.strictEqual(i,0);});"
+            }
+        )
+        self.assertEqual(1, failed["exit_code"])
+        self.assertEqual((["a.cjs::test_same"], []), (failed["results"]["failed"], failed["results"]["passed"]))
 
     def test_aborted_test_is_not_a_passing_case(self):
         receipt = self.run_node(

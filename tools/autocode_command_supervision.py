@@ -74,6 +74,28 @@ def shell():
     return BASH if os.access(BASH, os.X_OK) else "/bin/sh"
 
 
+_READONLY_PROBE_PREFIX = (
+    "/usr/bin/sandbox-exec",
+    "-p",
+    "(version 1)(allow default)(deny file-write*)",
+    "/bin/sh",
+    "-c",
+)
+
+
+def _unwrap_readonly_probe(command: str) -> str | None:
+    """When ``command`` is ``builder_failure.readonly_probe``'s Seatbelt wrapper, return its inner shell string."""
+    import shlex
+
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return None
+    if len(words) == 6 and tuple(words[:5]) == _READONLY_PROBE_PREFIX:
+        return words[5]
+    return None
+
+
 def shell_argv(command):
     """argv that runs ``command`` with pipefail, so an output filter (``... | tail``) cannot hide a failing
     first stage behind its own exit code (#1110)."""
@@ -275,7 +297,17 @@ def run(
         if held_launch is not None
         else log_path.with_name(f"{log_path.stem}-{directory.name}{log_path.suffix}")
     )
-    boundary = read_boundary.for_command(cwd, outputs=[log_path.parent]) if held_launch is None else None
+    inner_readonly = _unwrap_readonly_probe(command) if held_launch is None else None
+    boundary = (
+        read_boundary.for_command(cwd, outputs=[log_path.parent], deny_writes=inner_readonly is not None)
+        if held_launch is None
+        else None
+    )
+    executed_command = (
+        inner_readonly
+        if inner_readonly is not None and boundary is not None and boundary[1].get("backend") == "seatbelt"
+        else command
+    )
     started = time.monotonic()
     deadline = started + timeout if timeout is not None else None
     if deadline_monotonic is not None:
@@ -330,7 +362,7 @@ def run(
                 try:
                     if held_launch is None:
                         with supervision.launch_command(
-                            [*boundary[0], *shell_argv(command)],
+                            [*boundary[0], *shell_argv(executed_command)],
                             receipt_path=directory / "supervision.json",
                             timeout=remaining,
                             checkpoint=admit,

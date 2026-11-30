@@ -371,6 +371,48 @@ PROFILES = {
         "extra": ["--max-stage-seconds", "1200", "--investigator-model", "claude-opus-5-5", "--fast-lane"],
     },
 }
+# The claude-tiers routes with a triage model (Sonnet) picking every later stage's model and level, right after
+# Requirements or at the plan approval (scenarios/harness/triage.py). Paired with claude-tiers to measure whether a
+# triage model beats fixed routes before AutoCode chooses models that way (owner request 2026-11-29).
+for _name, _at in (("claude-tiers-triage-requirements", "requirements"), ("claude-tiers-triage-plan", "plan")):
+    PROFILES[_name] = {**PROFILES["claude-tiers"], "triage": {"at": _at, "model": "claude-sonnet-5-5"}}
+# The same triage after Requirements, raise-only: no stage below its claude-tiers route.
+PROFILES["claude-tiers-triage-raise"] = {
+    **PROFILES["claude-tiers"],
+    "triage": {"at": "requirements", "model": "claude-sonnet-5-5", "floor": True},
+}
+
+# Kilo on a ChatGPT login and the Z.AI Coding Plan, no Claude (owner request 2026-11-29): the bundled Kilo
+# routes (tools/providers/configs/kilocode.toml), with GLM on the Z.AI Coding Plan. GLM-5.3 plans; GPT-5.6 Terra
+# builds; GPT-5.6 Sol reviews the plan, tests, completes and resolves. The Investigator is pinned to Sol so
+# recovery stays on these logins.
+PROFILES["kilo-tiers"] = {
+    "provider": "kilocode",
+    "models": {
+        "requirements": "zai-coding-plan/glm-5.3",
+        "planner": "zai-coding-plan/glm-5.3",
+        "reviewer": "openai/gpt-5.6-sol",
+        "builder": "openai/gpt-5.6-terra",
+        "validator": "openai/gpt-5.6-sol",
+        "resolver": "openai/gpt-5.6-sol",
+        "completion": "openai/gpt-5.6-sol",
+    },
+    "effort": {
+        "requirements": "low",
+        "planner": "high",
+        "reviewer": "high",
+        "builder": "medium",
+        "validator": "high",
+        "resolver": "high",
+        "completion": "medium",
+    },
+    "extra": ["--max-stage-seconds", "1200", "--investigator-model", "openai/gpt-5.6-sol"],
+}
+# Raise-only triage on the Kilo routes, asked of GPT-5.6 Sol through Kilo.
+PROFILES["kilo-tiers-triage-raise"] = {
+    **PROFILES["kilo-tiers"],
+    "triage": {"at": "requirements", "family": "kilo", "model": "openai/gpt-5.6-sol", "floor": True},
+}
 
 # AutoCode's CLI still names these flags after the internal stage names (see docs/models.md).
 MODEL_FLAGS = {

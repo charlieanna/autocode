@@ -249,10 +249,28 @@ def engine_checks(which=shutil.which, runner=run, opencode_version=None) -> list
                 "only for --engine codex: npm install -g @openai/codex, then `codex login`",
             )
         )
+    if which("agy"):
+        # Optional, so a missing Antigravity CLI adds no row; an installed one says whether it can run stages.
+        checks.append(agy_check(runner))
     if which("gemini"):
         # Optional, so a missing Gemini CLI adds no row; an installed one says whether it can run stages.
         checks.append(gemini_check(runner))
     return checks
+
+
+AGY_FIX = "run `agy` in a terminal to sign in; docs/providers.md#antigravity-cli-provider"
+
+
+def agy_check(runner=run) -> Check:
+    """Antigravity CLI signed in, verified by ``agy models`` (no model call): a run on it, or a role moved
+    to it with --role-transport, needs this."""
+    try:
+        account = autocode_providers.resolve("agy").login_check(None, run=None if runner is run else runner)
+    except captured.ProcessError:
+        raise
+    except (OSError, RuntimeError, ValueError) as error:
+        return Check("engine:agy", WARN, str(error), AGY_FIX)
+    return Check("engine:agy", OK, f"Antigravity CLI {account['version']}, signed in")
 
 
 GEMINI_FIX = "run `gemini` in a terminal and choose Sign in with Google; docs/providers.md#gemini-cli-provider"
@@ -333,13 +351,13 @@ def provider_check(name: str, resolve=autocode_providers.resolve) -> Check:
     try:
         facade = resolve(name)
         settings = facade.local_settings()
-        if name == "gemini":
-            # Built in like claude, but a run on it needs its Google sign-in before the first stage.
+        if name in ("gemini", "agy"):
+            # Built in like claude, but a run on it needs its sign-in before the first stage.
             facade.login_check(None)
     except captured.ProcessError:
         raise
     except (OSError, RuntimeError, ValueError) as error:
-        fix = GEMINI_FIX if name == "gemini" else "see docs/providers.md#add-a-tool"
+        fix = GEMINI_FIX if name == "gemini" else AGY_FIX if name == "agy" else "see docs/providers.md#add-a-tool"
         return Check(f"provider:{name}", MISSING, str(error), fix)
     if not settings.get("config_path"):
         return Check(f"provider:{name}", OK, f"provider {name} is built in")

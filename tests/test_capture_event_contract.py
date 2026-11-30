@@ -457,3 +457,64 @@ class CaptureEventContractTests(unittest.TestCase):
             other = {"command": "go test ./...", "exit_code": None, "evidence_ref": "event:"}
             with self.assertRaisesRegex(ValueError, "^Check is not supported by an exact executed Validator event$"):
                 support.verify_checks([other], workspace, events)
+
+    def test_large_capture_output_caps_stdout_display_and_globbed_command_authenticates(self):
+        capture = shlex.join([sys.executable, str(Path(support.__file__).parent / "autocode.py"), "capture"])
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary).resolve()
+            (workspace / "tests").mkdir()
+            (workspace / "tests/a.test.txt").write_text("alpha\n")
+            (workspace / "tests/b.test.txt").write_text("beta\n")
+            environment = {key: value for key, value in os.environ.items() if not key.startswith("AUTOCODE_")}
+            environment["AUTOCODE_OUTPUT_STORE"] = str(workspace / ".output-store")
+
+            ref_large = ".autocode/evidence/large.json"
+            large_argv = shlex.join([sys.executable, "-c", 'print("x\\n" * 30000)'])
+            large_cmd = f"{capture} --output {ref_large} -- {large_argv}"
+            ran_large = subprocess.run(
+                ["sh", "-c", large_cmd], cwd=workspace, env=environment, capture_output=True, text=True
+            )
+            self.assertEqual(0, ran_large.returncode, ran_large.stderr)
+            self.assertLessEqual(len(ran_large.stdout.encode("utf-8")), 32_500)
+            full_receipt = json.loads((workspace / ref_large).read_text())
+            self.assertGreater(len(full_receipt["summary"]["content"]), 40_000)
+
+            ref_glob = ".autocode/evidence/glob.json"
+            glob_cmd = f"{capture} --output {ref_glob} -- head -n 1 tests/*.test.txt"
+            ran_glob = subprocess.run(
+                ["sh", "-c", glob_cmd], cwd=workspace, env=environment, capture_output=True, text=True
+            )
+            self.assertEqual(0, ran_glob.returncode, ran_glob.stderr)
+
+            events = workspace / "events.jsonl"
+            items = [
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "type": "command_execution",
+                        "id": "item_large",
+                        "command": large_cmd,
+                        "exit_code": 0,
+                        "aggregated_output": ran_large.stderr + "\n" + ran_large.stdout,
+                    },
+                },
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "type": "command_execution",
+                        "id": "item_glob",
+                        "command": glob_cmd,
+                        "exit_code": 0,
+                        "aggregated_output": ran_glob.stdout + "\n" + ran_glob.stderr,
+                    },
+                },
+            ]
+            events.write_text("\n".join(json.dumps(r) for r in items) + "\n")
+            support.verify_checks(
+                [
+                    {"command": None, "exit_code": 0, "evidence_ref": ref_large},
+                    {"command": None, "exit_code": 0, "evidence_ref": ref_glob},
+                ],
+                workspace,
+                events,
+            )

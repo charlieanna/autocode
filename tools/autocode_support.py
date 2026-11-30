@@ -310,6 +310,10 @@ def verify_checks(checks, workspace, event_path, *, receipt_only=False, capture_
             ]
             if len(matches) == 1 and isinstance(matches[0].get("command"), str):
                 executed = matches[0]["command"]
+                if receipts.is_truncated_event_command(executed):
+                    raise ValueError(
+                        "Check is not supported by an exact executed Validator event" + receipts.TRUNCATION_HINT
+                    )
                 if missing_command and event_id in ambiguous_ids:
                     raise ValueError("Check is not supported by an exact executed Validator event")
                 same = missing_command or same_command(executed, check["command"])
@@ -347,6 +351,7 @@ def verify_checks(checks, workspace, event_path, *, receipt_only=False, capture_
                     type(latest.get("exit_code")) is int
                     and isinstance(latest.get("id"), str)
                     and latest["id"]
+                    and not receipts.is_truncated_event_command(latest.get("command"))
                     and (missing_exit or latest["exit_code"] == check["exit_code"])
                 ):
                     check["evidence_ref"] = "event:" + latest["id"]

@@ -31,6 +31,7 @@ CLAUDE_IN = row("claude", "Claude Code", "credentials_present")
 CODEX_OUT = row("codex", "Codex", "sign_in_required")
 OPENCODE_MISSING = row("opencode", "OpenCode", "", missing=True)
 KILO_MISSING = row("kilocode", "Kilo", "", missing=True)
+AGY_MISSING = row("agy", "Antigravity CLI", "", missing=True)
 GEMINI_MISSING = row("gemini", "Gemini CLI", "", missing=True)
 CLAUDE_CHOSEN = {"id": "claude", "engine": "opencode", "provider": "claude", "label": "Claude Code", "reason": "x"}
 
@@ -49,6 +50,7 @@ class SetupTests(unittest.TestCase):
         views = {
             "claude": CLAUDE_IN,
             "codex": CODEX_OUT,
+            "agy": AGY_MISSING,
             "gemini": GEMINI_MISSING,
             "opencode": OPENCODE_MISSING,
             "kilocode": KILO_MISSING,
@@ -64,6 +66,7 @@ class SetupTests(unittest.TestCase):
         install = {item["id"]: item.get("install_command") for item in found}
         self.assertEqual("npm install -g opencode-ai@1.18.33", install["opencode"])
         self.assertEqual(f"npm install -g @kilocode/cli@{setup.KILO}", install["kilocode"])
+        self.assertEqual("curl -fsSL https://antigravity.google/cli/install.sh | bash", install["agy"])
         self.assertEqual("npm install -g @google/gemini-cli", install["gemini"])
         self.assertIsNone(install["claude"])
         self.assertIsNone(install["codex"])

@@ -1401,6 +1401,13 @@ NATIVE_FIXTURES = {
                 20: "Native Node mutation is unavailable for this CommonJS export line. test_c1_numeric_score_order_in_both_directions invokes exported sortByScore and the delivered existing identifier-order tests invoke exported byId; omitting either export fails those native tests.",
             }
         },
+        "equivalent_mutants": {
+            ("src/records.js", 17): (
+                {("swap_arithmetic", "-", "+")},
+                ["killed", "killed", "survived"],
+                "Exact scripted sortByScore: the score-difference mutants on line 17 are killed by test_c1_numeric_score_order_in_both_directions, and the only surviving mutant changes the equal-score tie fallback from left.index - right.index to left.index + right.index. Node's ECMAScript 2019+ Array.prototype.sort is stable and V8 TimSort compares later elements (left.index > right.index >= 0) against earlier ones, so left.index + right.index stays positive and preserves tie order. Reversing ties fails test_c2_stable_ties_and_caller_data_preserved; no other surviving mutant is accepted.",
+            ),
+        },
     },
     "Add exact per-account ledger subtotals in TypeScript": {
         "check": "node node_modules/vitest/vitest.mjs run",
@@ -1442,6 +1449,13 @@ NATIVE_FIXTURES = {
                 27: "Native Vitest mutation is unavailable. test_c1_account_groups_keep_exact_keys_and_zero_subtotals requires exact-key sorted output [Cash, __proto__, cash] and test_c2_large_cents_empty_inputs_and_input_order_are_preserved requires [a, z] without changing caller order. Omitting groups or changing lexical ordering fails those delivered assertions.",
                 28: "Native Vitest mutation is unavailable for this structural function-closing line. test_c1_account_groups_keep_exact_keys_and_zero_subtotals invokes the exported completed function and asserts its full grouped result; this delimiter has no independent runtime behavior.",
             }
+        },
+        "equivalent_mutants": {
+            ("src/ledger.ts", 27): (
+                {("swap_bound", "<", "<="), ("swap_bound", ">", ">=")},
+                ["killed", "survived", "survived"],
+                "Exact scripted summarizeByAccount: summaries is a Map keyed by exact account string, so summaries.values() holds at most one entry per distinct account and left.account === right.account is unreachable between distinct elements. Changing < to <= or > to >= on unique keys produces the identical comparator sign, while reversing lexical order is killed by test_c1_account_groups_keep_exact_keys_and_zero_subtotals and test_c2_large_cents_empty_inputs_and_input_order_are_preserved; no other surviving mutant is accepted.",
+            ),
         },
     },
     "Fix touching and empty half-open intervals with native Node regressions": {
@@ -1664,9 +1678,10 @@ def _native_fixture(data, root, producer):
         or not isinstance(proof.get("source_files"), list)
         or not all(isinstance(name, str) for name in proof["source_files"])
         or not set(spec["reasons"]) <= set(proof["source_files"])
-        or (sites := _native_sites(mutation, spec)) is None
+        or (sites_and_survived := _native_sites(mutation, spec)) is None
     ):
         return []
+    sites, survived_lines = sites_and_survived
     for name in ("fail_to_pass", "pass_to_pass"):
         results = proof.get(name)
         if (
@@ -1676,6 +1691,7 @@ def _native_fixture(data, root, producer):
         ):
             return []
     accepted = []
+    equivalent_specs = spec.get("equivalent_mutants") or {}
     for row in assessment.get("obligations") or []:
         if not isinstance(row, dict):
             continue
@@ -1687,9 +1703,16 @@ def _native_fixture(data, root, producer):
             or row.get("sha256") != spec["pins"][path]
             or type(line) is not int
             or line not in spec["reasons"][path]
-            or row.get("mutation_outcomes") != []
             or (path, line) in sites
         ):
+            continue
+        outcomes = row.get("mutation_outcomes")
+        equiv = equivalent_specs.get((path, line))
+        if outcomes == [] and (path, line) not in survived_lines:
+            kind, reason = "instrumentation_unavailable", _native_reason(spec["reasons"][path][line], mutation)
+        elif equiv is not None and (path, line) in survived_lines and outcomes == equiv[1]:
+            kind, reason = "equivalent_mutant", equiv[2]
+        else:
             continue
         identity = [revision, context, path, spec["pins"][path], line]
         gap = "changed-code:" + hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
@@ -1705,8 +1728,8 @@ def _native_fixture(data, root, producer):
                 {
                     "gap_id": gap,
                     "decision": "accept",
-                    "reason_kind": "instrumentation_unavailable",
-                    "reason": _native_reason(spec["reasons"][path][line], mutation),
+                    "reason_kind": kind,
+                    "reason": reason,
                     "evidence_refs": [proof["path"], path],
                 }
             )
@@ -1714,24 +1737,51 @@ def _native_fixture(data, root, producer):
 
 
 def _native_sites(mutation, spec):
-    """The (path, line) of every mutant the check made, or None when the check contradicts the fixture.
+    """``(settled_sites, equivalent_survived_sites)``, or None when the check contradicts the fixture.
 
-    A runner without mutation support collects nothing. Go and JavaScript have text mutants (#3817): their
-    check must cover each scripted source at its pinned bytes, and every mutant there must have been killed.
-    A line with a mutant is judged by it, never by a reason.
+    A runner without mutation support collects nothing. Go, JavaScript and TypeScript have text mutants (#3817,
+    #4281): their check must cover each scripted source at its pinned bytes, and every mutant there must have
+    been killed unless it matches an exact pinned ``equivalent_mutants`` signature on that line.
     """
     files = mutation.get("files")
-    if not isinstance(files, list) or not all(isinstance(row, dict) for row in files) or mutation.get("survivors"):
+    if not isinstance(files, list) or not all(isinstance(row, dict) for row in files):
         return None
     mutants = [(row.get("path"), mutant) for row in files for mutant in row.get("mutants") or []]
     if mutation.get("collected") is False:
-        return set() if not mutants else None
+        return (set(), set()) if not mutants and not mutation.get("survivors") else None
     pinned = {row.get("path"): row.get("sha256") for row in files}
     if mutation.get("collected") is not True or any(pinned.get(path) != spec["pins"][path] for path in spec["reasons"]):
         return None
-    if any(not isinstance(mutant, dict) or mutant.get("outcome") != "killed" for _, mutant in mutants):
+    equivalent_specs = spec.get("equivalent_mutants") or {}
+    survived_lines = set()
+    for path, mutant in mutants:
+        if not isinstance(mutant, dict):
+            return None
+        outcome = mutant.get("outcome")
+        if outcome == "killed":
+            continue
+        equiv = equivalent_specs.get((path, mutant.get("line")))
+        signature = (mutant.get("operator"), mutant.get("before"), mutant.get("after"))
+        if outcome == "survived" and equiv is not None and signature in equiv[0]:
+            survived_lines.add((path, mutant.get("line")))
+            continue
         return None
-    return {(path, mutant.get("line")) for path, mutant in mutants}
+    reported_survivors = mutation.get("survivors")
+    if reported_survivors:
+        if not isinstance(reported_survivors, dict):
+            return None
+        for rows in reported_survivors.values():
+            if not isinstance(rows, list):
+                return None
+            for row in rows:
+                if not isinstance(row, dict):
+                    return None
+                site = (row.get("path"), row.get("line"))
+                equiv = equivalent_specs.get(site)
+                signature = (row.get("operator"), row.get("before"), row.get("after"))
+                if site not in survived_lines or equiv is None or signature not in equiv[0]:
+                    return None
+    return {(path, mutant.get("line")) for path, mutant in mutants} - survived_lines, survived_lines
 
 
 def _native_reason(reason, mutation):

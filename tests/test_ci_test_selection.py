@@ -701,21 +701,40 @@ class DynamicDependenciesTests(unittest.TestCase):
         kept, _ = run_suite.drop_slow(selected, {consumer: "slow"})
         self.assertEqual([consumer], list(kept))
 
-    def test_semver_fixture_keeps_its_complete_plan_review_consumer_when_slow(self):
-        consumer = "tests.test_semver_reference_plan_review"
-        selected = run_suite.select_tests(
-            ["tests/semver_reference_vscode_fixture.py"], {consumer: "", "tests.test_unrelated": ""}
-        )
-        kept, _ = run_suite.drop_slow(selected, {consumer: "slow"})
-        self.assertEqual([consumer], list(kept))
+    def test_agent_workflows_are_selected_for_changes_to_the_public_contract(self):
+        consumers = {"tests.test_agent_step", "tests.test_mcp_server"}
+        sources = dict.fromkeys((*consumers, "tests.test_unrelated"), "")
+        for path in (
+            ".github/workflows/tests.yml",
+            ".claude-plugin/marketplace.json",
+            "examples/agent-step/mcp.json",
+            "examples/agent-step/skills/autocode/SKILL.md",
+            "tools/autocode_agent_background.py",
+            "tools/autocode_agent_step.py",
+            "tools/autocode_client_actions.py",
+            "tools/autocode_mcp.py",
+            "tools/autocode_run_view.py",
+            "tools/autocode_taskrun.py",
+            "tools/live_fixture_provider.py",
+            "docs/schemas/status-view.schema.json",
+        ):
+            with self.subTest(path=path):
+                selected = run_suite.select_tests([path], sources)
+                self.assertEqual(consumers, set(selected))
+                kept, _ = run_suite.drop_slow(selected, dict.fromkeys(consumers, "slow"))
+                self.assertEqual(consumers, set(kept))
 
-    def test_semver_provider_keeps_its_refusal_controls_when_slow(self):
-        consumer = "tests.test_semver_reference_provider"
-        selected = run_suite.select_tests(
-            ["tests/semver_reference_provider.py"], {consumer: "", "tests.test_unrelated": ""}
-        )
-        kept, _ = run_suite.drop_slow(selected, {consumer: "slow"})
-        self.assertEqual([consumer], list(kept))
+    def test_public_status_contract_keeps_the_lifecycle_scenario_even_when_slow(self):
+        consumer = "scenarios.test_conformance"
+        for path in (
+            ".github/workflows/tests.yml",
+            "docs/schemas/status-view.schema.json",
+            "tools/autocode_run_view.py",
+        ):
+            with self.subTest(path=path):
+                selected, skipped = run_suite.scenario_selection([path], {consumer: "slow"})
+                self.assertIn(consumer, selected)
+                self.assertNotIn(consumer, skipped)
 
     def test_scripted_repair_source_keeps_its_lifecycle_cli_consumer_when_slow(self):
         consumer = "tests.test_risk_cli"

@@ -15,16 +15,21 @@ if TYPE_CHECKING:
     from .autocode_run_state import RunState
 
 try:
+    from . import autocode_review_only as review_only
     from . import autocode_util as util
     from . import autocode_workspaces as workspaces
 except ImportError:
+    import autocode_review_only as review_only
     import autocode_util as util
     import autocode_workspaces as workspaces
 
 
 def base_commit(state: RunState, workspace):
-    """The revision the run started from: saved at run creation, else the task worktree's base,
-    else the HEAD its first stage recorded (runs created before base_commit was saved)."""
+    """The revision the run started from: on a Review only run, the current turn's captured start
+    (so edits a person made between reviews are the code under review, not the run's own change);
+    else saved at run creation, else the task worktree's base, else the HEAD its first stage recorded."""
+    if commit := review_only.start_commit(state):
+        return commit
     if state.get("base_commit"):
         return state["base_commit"]
     try:

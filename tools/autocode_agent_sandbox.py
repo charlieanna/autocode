@@ -112,6 +112,7 @@ ENGINE_STATE = {
     "opencode": (".config/opencode", ".local/share/opencode", ".local/state/opencode"),
     "kilocode": (".config/kilo", ".local/share/kilo", ".local/state/kilo", ".kilocode"),
     "gemini": (".gemini",),
+    "agy": (".gemini", "Library/Keychains"),
 }
 # The login file of each engine, unreadable to a stage that another engine runs.
 ENGINE_LOGINS = {

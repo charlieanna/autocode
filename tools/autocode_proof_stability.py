@@ -15,25 +15,36 @@ from __future__ import annotations
 import copy
 import re
 import shlex
+from pathlib import Path
 
 try:
     from . import autocode_cargo_tests as cargo_tests
+    from . import autocode_jest_tests as jest_tests
     from . import autocode_minitest_tests as minitest_tests
+    from . import autocode_mocha_tests as mocha_tests
+    from . import autocode_node_tests as node_tests
+    from . import autocode_npm_scripts as npm_scripts
     from . import autocode_package_scope as package_scope
     from . import autocode_python_tests as python_tests
     from . import autocode_rspec_tests as rspec_tests
     from . import autocode_shell_syntax as shell_syntax
     from . import autocode_source_binding as source_binding
     from . import autocode_test_cases as test_cases
+    from . import autocode_vitest_tests as vitest_tests
 except ImportError:
     import autocode_cargo_tests as cargo_tests
+    import autocode_jest_tests as jest_tests
     import autocode_minitest_tests as minitest_tests
+    import autocode_mocha_tests as mocha_tests
+    import autocode_node_tests as node_tests
+    import autocode_npm_scripts as npm_scripts
     import autocode_package_scope as package_scope
     import autocode_python_tests as python_tests
     import autocode_rspec_tests as rspec_tests
     import autocode_shell_syntax as shell_syntax
     import autocode_source_binding as source_binding
     import autocode_test_cases as test_cases
+    import autocode_vitest_tests as vitest_tests
 
 REPEATS = 3
 NEXT_STEP = (
@@ -203,7 +214,53 @@ def record(rows, unrepeated=(), note=None) -> dict:
     }
 
 
-def narrow(framework_name, command, test_ids, *, directory=None) -> str | None:
+def _unwrap_npm_suite(framework_name: str, command: str, tree) -> str | None:
+    """Resolve a root ``npm test`` into its underlying JS runner command when no build step precedes it."""
+    if tree is None or npm_scripts.test_invocation(command) is None:
+        return None
+    script_info = npm_scripts.test_script(command, tree)
+    scripts = script_info[0] if script_info else None
+    if framework_name == "node":
+        if found := node_tests.npm_test(command, tree):
+            return found[1]
+        steps = npm_scripts.safe_root_script(command, tree) or []
+        matches = [(idx, step) for idx, step in enumerate(steps) if node_tests.command_words(step, tree)]
+        if len(matches) == 1 and all(
+            npm_scripts.is_static_check_step(other, scripts, allow_typecheck_project=i > matches[0][0])
+            for i, other in enumerate(steps)
+            if i != matches[0][0]
+        ):
+            return matches[0][1]
+        return None
+    runners = {"vitest": vitest_tests, "jest": jest_tests, "mocha": mocha_tests}
+    runner = runners.get(framework_name)
+    if runner is None:
+        return None
+    to_local = mocha_tests.local_command if framework_name == "mocha" else npm_scripts.local_runner_command
+    if (
+        runner.command_words(command, tree)
+        and script_info
+        and not script_info[1]
+        and script_info[2] == "."
+        and isinstance(script_info[0].get("test"), str)
+    ):
+        return to_local(script_info[0]["test"])
+    steps = npm_scripts.safe_root_script(command, tree) or []
+    matches = [
+        (idx, step)
+        for idx, step in enumerate(steps)
+        if (
+            mocha_tests.command_words(step, tree, from_script=True)
+            if framework_name == "mocha"
+            else runner.command_words(step, tree)
+        )
+    ]
+    if len(matches) == 1 and all(npm_scripts.is_static_check_step(prior, scripts) for prior in steps[: matches[0][0]]):
+        return to_local(matches[0][1])
+    return None
+
+
+def narrow(framework_name, command, test_ids, *, directory=None, tree=None) -> str | None:
     """A command that runs only ``test_ids``, or None when this runner cannot select them.
 
     The whole suite is never the fallback: a command that cannot name the proving tests is not repeated.
@@ -211,13 +268,16 @@ def narrow(framework_name, command, test_ids, *, directory=None) -> str | None:
     """
     inner = package_scope.inner(directory, command) if directory else None
     if inner is not None:
-        narrowed = narrow(framework_name, inner, test_ids)
+        sub_tree = Path(tree) / directory if tree is not None else None
+        narrowed = narrow(framework_name, inner, test_ids, tree=sub_tree)
         return package_scope.command(directory, narrowed) if narrowed else None
     if framework_name == "minitest":
         # Read by Minitest's own command parser, which refuses a backslash and parentheses outside quotes too.
         return minitest_tests.narrow(command, test_ids) if command and test_ids else None
     if not command or not test_ids or shell_syntax.outside_quotes(command, SHELL):
         return None
+    if unwrapped := _unwrap_npm_suite(framework_name, command, tree):
+        command = unwrapped
     invocation = python_tests.parse(command, include_owned=True)
     if invocation and invocation.kind == "unittest":
         selectors = [test.replace("::", ".") for test in test_ids]
@@ -254,11 +314,15 @@ def narrow(framework_name, command, test_ids, *, directory=None) -> str | None:
             return None
         pattern = "^(" + "|".join(go_names) + ")$"
         return "go test -run " + shlex.quote(pattern) + " " + command[len("go test ") :]
-    if framework_name == "node" and command.startswith("node --test ") and "--test-name-pattern" not in command:
-        # Unanchored: extra matches are not judged, and an anchor can miss a nested test's full name.
-        names = sorted({re.escape(test.split("::")[-1]) for test in test_ids})
-        pattern = "|".join(names)
-        return "node --test --test-name-pattern " + shlex.quote(pattern) + " " + command[len("node --test ") :]
+    if framework_name == "node":
+        node_inv = node_tests.parse(command)
+        if node_inv and not any(
+            word == "--test-name-pattern" or word.startswith("--test-name-pattern=") for word in node_inv.arguments
+        ):
+            # Unanchored: extra matches are not judged, and an anchor can miss a nested test's full name.
+            names = sorted({re.escape(test.split("::")[-1]) for test in test_ids})
+            if names:
+                return node_tests.with_name_pattern(command, "|".join(names))
     if framework_name in ("vitest", "jest", "mocha"):
         return _narrow_js(framework_name, command, test_ids)
     if framework_name == "cargo":
@@ -376,6 +440,12 @@ def _narrow_js(framework_name: str, command: str, test_ids: list[str]) -> str | 
             return None
         filter_flag = "--grep"
     files = sorted({test.partition("::")[0] for test in test_ids if "::" in test and not test.startswith("[")})
+    if framework_name == "mocha" and files:
+        # Replace directory targets (e.g. `test/`, `test/acceptance/`) when explicit files are selected.
+        dirs = {
+            w for w in words if not w.startswith("-") and (w.endswith("/") or any(f.startswith(w + "/") for f in files))
+        }
+        words = [w for w in words if w not in dirs]
     missing_files = [file for file in files if file not in words]
     raw_names = [test.partition("::")[2] if "::" in test else test for test in test_ids]
     pattern = "|".join(sorted({_JS_REGEX_META.sub(r"\\\1", name.replace(" > ", " ")) for name in raw_names if name}))

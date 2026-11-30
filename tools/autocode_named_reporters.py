@@ -44,7 +44,19 @@ JEST = "jest.json"
 MOCHA = "mocha.json"
 VITEST = "vitest.json"
 REPORTERS = ((NODE, node_tests), ("rspec.json", rspec_tests))
-_CHAIN_RUNNERS = ((JEST, jest_tests), (VITEST, vitest_tests), (MOCHA, mocha_tests))
+_CHAIN_RUNNERS = ((JEST, jest_tests), (VITEST, vitest_tests), (MOCHA, mocha_tests), (NODE, node_tests))
+
+
+def _chain_step_words(runner, step, tree):
+    if runner is mocha_tests:
+        return runner.command_words(step, tree, from_script=True)
+    return runner.command_words(step, tree)
+
+
+def _instrument_chain_step(runner, step, result_path, tree) -> str:
+    if runner is mocha_tests:
+        return runner.instrument(step, result_path, tree, from_script=True)
+    return runner.instrument(step, result_path, tree)
 
 
 def _npm_chain(command, tree):
@@ -55,9 +67,22 @@ def _npm_chain(command, tree):
     matches = []
     for idx, step in enumerate(steps):
         for ext, runner in _CHAIN_RUNNERS:
-            if runner.command_words(step, tree):
+            if _chain_step_words(runner, step, tree):
                 matches.append((ext, steps, idx, runner))
-    return matches[0] if len(matches) == 1 else None
+    if len(matches) != 1:
+        return None
+    _, _, idx, runner = matches[0]
+    script_info = npm_scripts.test_script(command, tree)
+    scripts = script_info[0] if script_info else None
+    if runner is node_tests and not all(
+        npm_scripts.is_static_check_step(other, scripts, allow_typecheck_project=i > idx)
+        for i, other in enumerate(steps)
+        if i != idx
+    ):
+        # Arbitrary post-steps on node:test (e.g. `node --test && node -e 0`) may run unnamed checks,
+        # so they remain opaque; `BUILD && node --test` is already owned by `node_tests.npm_test`.
+        return None
+    return matches[0]
 
 
 def extension(command, tree=None, root=None) -> str | None:
@@ -110,7 +135,7 @@ def instrument(command, result_path, tree=None, root=None) -> str | None:
         return mocha_tests.instrument(command, result_path, root)
     if tree is not None and (chain := _npm_chain(command, tree)):
         _, steps, idx, chain_runner = chain
-        updated = [*steps[:idx], chain_runner.instrument(steps[idx], result_path, tree), *steps[idx + 1 :]]
+        updated = [*steps[:idx], _instrument_chain_step(chain_runner, steps[idx], result_path, tree), *steps[idx + 1 :]]
         return npm_scripts.npm_exec_call(updated)
     if cargo_tests.command_words(command):
         return cargo_tests.instrument(command, targets=tree is not None)
@@ -124,7 +149,7 @@ def reader(result_path, receipt=None, root=None):
     if str(result_path).endswith("." + JEST):
         return lambda path: jest_tests.results(path, root)
     if str(result_path).endswith("." + MOCHA):
-        return lambda path: mocha_tests.results(path, root)
+        return lambda path: mocha_tests.results(path, root, (receipt or {}).get("output"))
     if str(result_path).endswith("." + VITEST):
         return lambda path: vitest_tests.results(path, root)
     found = next((runner.results for found, runner in REPORTERS if str(result_path).endswith("." + found)), None)

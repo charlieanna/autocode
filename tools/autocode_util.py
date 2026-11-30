@@ -907,6 +907,33 @@ def model_output_schema(schema):
     return result
 
 
+def is_model_output_schema(schema) -> bool:
+    """True when ``schema`` is a strict generation wire schema (even if ``atomic_json`` sorted ``properties``
+    after an older run built ``required`` in dict insertion order)."""
+
+    def check(node) -> bool:
+        if isinstance(node, dict):
+            if any(key in node for key in _MODEL_OUTPUT_UNSUPPORTED):
+                return False
+            if node.get("type") == "object":
+                props = node.get("properties", {})
+                req = node.get("required")
+                if (
+                    node.get("additionalProperties") is not False
+                    or not isinstance(props, dict)
+                    or not isinstance(req, list)
+                    or len(req) != len(props)
+                    or set(req) != set(props)
+                ):
+                    return False
+            return all(check(child) for key, child in node.items() if key != "x-autocode-repair-edits")
+        if isinstance(node, list):
+            return all(check(child) for child in node)
+        return True
+
+    return isinstance(schema, dict) and check(schema)
+
+
 SCHEMA_ERROR_LIMIT = 20
 
 

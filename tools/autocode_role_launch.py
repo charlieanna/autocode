@@ -119,7 +119,7 @@ def prepare_schema_and_report_check(
     if not report_only and original_stage in ("tester", "review_completion", "review_checkpoint", "resolve"):
         offered = support.read(schema)
         bound_schema = support.review_generation_schema(offered, state, original_stage)
-        if offered == util.model_output_schema(offered):
+        if util.is_model_output_schema(offered):
             # The offer is the strict wire schema (every property required): keep the fields this binding adds,
             # such as the Tester's probe_reason, strict too, or OpenAI structured output refuses the schema.
             bound_schema = util.model_output_schema(bound_schema)

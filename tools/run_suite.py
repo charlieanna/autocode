@@ -239,21 +239,7 @@ def select_tests(changed: list[str], sources: dict[str, str]) -> dict[str, str]:
             helper = path[:-3].replace("/", ".").removesuffix(".__init__")
             for test in sources:
                 source = sources[test]
-                resource = Path(path)
-                # Mapped nested host fixtures can have shared basenames (notably
-                # sitecustomize.py). Require the containing path as well, while
-                # retaining import and full-path consumers.
-                mentioned = resource.name in source and (
-                    path not in ci_test_selection.EXTENSION_HOST_RESOURCES
-                    or resource.parent == Path("tests")
-                    or resource.parent.name in source
-                )
-                hook_directory = (
-                    path in ci_test_selection.EXTENSION_HOST_RESOURCES
-                    and resource.parent != Path("tests")
-                    and resource.parent.name in source
-                )
-                if helper in imports[test] or mentioned or path in source or hook_directory:
+                if helper in imports[test] or Path(path).name in source or path in source:
                     selected.setdefault(test, REQUIRED + path)
         elif path.startswith(("tools/", "tests/")):
             for test, source in sources.items():

@@ -1162,6 +1162,11 @@ def abandon(state: RunState, error: str) -> tuple[str, str]:
     entry.update(outcome="investigation_failed", error=error, model=used.get("model"), finished_at=now())
     reason = f"{request['reason']}\n(The Investigator could not finish: {error})"
     proof = _proof_review(request)
+    if (proof or request.get("mode") != "builder_failure") and (
+        ((state.get("pending_report_repair") or {}).get("original") or {}).get("stage") == STAGE
+    ):
+        stale = state.pop("pending_report_repair")
+        state.setdefault("report_repair_archive", []).append({**stale, "abandoned_error": error})
     if proof:
         # The failing proof's review runs instead (autocode_proof_investigation): no pause, no status.
         _back_to_review(state, request, entry, proof)
