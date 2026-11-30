@@ -1,5 +1,5 @@
 {
-  "as_of": "2026-11-12",
+  "as_of": "2026-11-30",
   "currency": "USD",
   "basis": "Standard list price per million text tokens for metered API use, read from each provider's own pricing pages. Not an invoice: a subscription or coding-plan route is billed by its plan, so its row is the metered API price of the same model. Updated by pull request.",
   "models": {
@@ -285,6 +285,22 @@
       "source": "https://platform.claude.com/docs/en/about-claude/pricing",
       "retrieved": "2026-11-03",
       "note": "Kilo Gateway's id for Claude Fable 5.2, at Anthropic's rates (Kilo charges them with no markup)."
+    },
+    "gemini-4-hydrogen": {
+      "input": 1.5,
+      "cached_input": 0.075,
+      "output": 7.5,
+      "source": "https://ai.google.dev/gemini-api/docs/pricing",
+      "retrieved": "2026-11-30",
+      "note": "Gemini Developer API paid tier, Standard. The agy provider runs it on a signed-in Antigravity account, so this is the API-equivalent price, not the bill. Implicit caching only; thinking tokens bill as output."
+    },
+    "gemini-4-neon": {
+      "input": 3.0,
+      "cached_input": 0.15,
+      "output": 15.0,
+      "source": "https://ai.google.dev/gemini-api/docs/pricing",
+      "retrieved": "2026-11-30",
+      "note": "Gemini Developer API paid tier, Standard. The agy provider runs it on a signed-in Antigravity account, so this is the API-equivalent price, not the bill. Implicit caching only; thinking tokens bill as output."
     }
   }
 }

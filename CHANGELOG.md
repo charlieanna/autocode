@@ -44,6 +44,10 @@ PR template asks for an entry here; a change without one is incomplete.
 
 - **Gemini CLI as a backend, and as the second vendor that checks a Claude Code run** ([Gemini CLI provider](docs/providers.md#gemini-cli-provider)): with Gemini CLI signed in with Google, `autocode "…" --engine claude --role-transport tester=gemini --tester-model gemini-2.5-pro` has Gemini test what Claude Code built, and `--provider gemini` runs every stage on Gemini. Before, a person with Claude Code got checks by a second vendor only through an OpenCode or Kilo account with API keys. `autocode setup` and `autocode doctor` find a signed-in Gemini CLI and print that command; a Google Workspace account whose sign-in fails for want of a Google Cloud project is told the `export GOOGLE_CLOUD_PROJECT="your-project-id"` line that fixes it, and an API key, Vertex or an expired sign-in is named too. Gemini CLI reports no command exit codes, so its stages cite checks by their capture receipts.
 
+### Changed
+
+- **A new command-line run lets AutoCode pick the lane, as a new chat does** ([auto lane](docs/adaptive-planning.md#auto-lane)): Auto was the default only for a client that passed `--auto-lane`, so `autocode "…"` kept the slow lane. A new run that names no lane now takes Auto. A run that names `--fast-lane`, `--no-fast-lane`, `--review-routing`, `--milestone-checkpoints`, `--plan-only` or `--review-only` keeps that choice, a conversation session keeps the slow lane because its handoff needs the Plan Reviewer, `--no-auto-lane` keeps the slow lane, and the Slow lane run mode now passes it. Saved runs keep their lane.
+
 ### Fixed
 
 - **Large `autocode capture` summaries and globbed commands authenticate reliably on Kilo and OpenCode** ([named test proof](docs/named-test-proof.md)): when `capture` ran a large test suite (such as Commander's 1,376-test `node --test` run), `autocode_capture_command._publish` printed the full 130 KB `summary.content` to stdout, triggering Kilo's bash output truncation (`...output truncated...`) which discarded the stderr attestation lines so `autocode_receipt_auth` rejected the check. In addition, shell globs passed after `--` (such as `tests/*.test.js`) were expanded by `/bin/sh` in `receipt["command"]` while `item["command"]` kept the unexpanded glob. `_publish` now caps stdout display under 32 KB while keeping the full receipt on disk, and `autocode_receipt_auth` matches shell-expanded globs in `cwd`.
@@ -119,7 +123,6 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Changed
 
-- **A new command-line run lets AutoCode pick the lane, as a new chat does** ([auto lane](docs/adaptive-planning.md#auto-lane)): Auto was the default only for a client that passed `--auto-lane`, so `autocode "…"` kept the slow lane. A new run that names no lane now takes Auto. A run that names `--fast-lane`, `--no-fast-lane`, `--review-routing`, `--milestone-checkpoints`, `--plan-only` or `--review-only` keeps that choice, `--no-auto-lane` keeps the slow lane, and the Slow lane run mode now passes it. Saved runs keep their lane.
 
 - **Setup no longer installs OpenCode for a person who has Claude Code or Codex**: pressing Enter at setup's hub question installed OpenCode and opened its credential picker, though the signed-in Claude Code or Codex account was enough to start. With either signed in, setup now offers OpenCode or Kilo as an optional second vendor and Enter installs nothing. When new runs use Claude Code or Codex, setup also says that its own models check each other's work and where checks by a second vendor are explained ([checks by a second vendor](docs/models.md#checks-by-a-second-vendor)).
 
