@@ -21,7 +21,8 @@ PR template asks for an entry here; a change without one is incomplete.
 - **Smaller Completion Reviewer prompts.** The runner's bookkeeping for each replayed check (loaded
   modules, the supervising process tree, scheduling detail) and the protected-test file inventories now
   sit in the run's hash-pinned context artifact instead of inline. Every verdict, exit code, test result
-  and output stays inline. On 21 saved Completion Reviewer prompts this removed 19% of the prompt.
+  and output stays inline. In paired live runs the Completion Reviewer's first request was 10% smaller and each review cost 13% less.
+- **Streamlined Requirements handoff from Cursor, Claude Code, Codex and other coding agents** ([agent step](docs/agent-step.md)): runs started through `autocode agent-step` or `autocode mcp` still run Requirements and keep spec-first protected acceptance tests, stopping at `answer` whenever Requirements finds open questions, unconfirmed assumptions, approach choices or cross-repository scope, and now advance straight into planning (`approve_plan`) without a redundant understanding-confirmation stop when nothing is left open. The skill and MCP instructions also compile decisions and constraints already settled in earlier chat turns into `start`'s brief so Requirements does not re-ask them, let you discuss repository tradeoffs freely at stops before answering, and expand `proposed_default` when you explicitly ask to use recommended defaults. `agent-step evidence` and `autocode_evidence` also accept recorded evidence reports for unified-pipeline review, design and discuss runs (`run.workflow`) on large repositories.
 
 ### Removed
 

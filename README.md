@@ -50,16 +50,18 @@ Run `autocode setup` once. It checks Claude Code, Codex, Antigravity CLI, Gemini
 OpenCode and Kilo, installs OpenCode if you have no hub yet, offers each one's own sign-in, and says
 which one your tasks will use.
 
-### Start from Claude Code or Codex
+### Start from Claude Code, Codex or Cursor
 
-Already working in Claude Code or Codex? Drive AutoCode from there: it shows you
-AutoCode's questions and plan in the chat and passes on only your answers and
-approval ([AutoCode inside your coding agent](docs/agent-step.md)).
+Already working in Claude Code, Codex or Cursor? Drive AutoCode from there: brainstorm
+in chat, hand the task to AutoCode, discuss any code-grounded questions it raises, and
+approve the plan ([AutoCode inside your coding agent](docs/agent-step.md)).
 
 ```text
 /plugin install autocode --marketplace charlieanna/autocode    # in Claude Code
 codex mcp add autocode -- autocode mcp                         # for Codex, from a shell
 ```
+
+For Cursor, add `{"mcpServers": {"autocode": {"command": "autocode", "args": ["mcp", "--workspace", "."]}}}` to `.cursor/mcp.json`.
 
 Then ask, in a Git repository: *"Use AutoCode to fix the incorrect result when
 submitting an order."*
