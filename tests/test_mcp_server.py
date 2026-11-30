@@ -75,6 +75,11 @@ class ProtocolTests(unittest.TestCase):
                 self.assertEqual({"tools": {"listChanged": False}}, result["capabilities"])
                 self.assertEqual({"name": "autocode", "version": "test"}, result["serverInfo"])
                 self.assertIn("next_command", result["instructions"])
+                # A question or a plan is the agent's to show and pass on, not a command to hand the person:
+                # told to give next_command at every stop, an agent showed a token placeholder for a question.
+                self.assertIn("pass proposed_default exactly as their answer", result["instructions"])
+                self.assertIn("Any other stop is the person's", result["instructions"])
+                self.assertNotIn("explanation and next_command", result["instructions"])
         self.assertEqual([{"jsonrpc": "2.0", "id": 2, "result": {}}], self.exchange(self.request("ping", ident=2)))
 
     def test_notifications_and_responses_get_no_reply(self):

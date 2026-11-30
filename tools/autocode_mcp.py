@@ -50,10 +50,17 @@ PARSE_ERROR, INVALID_REQUEST, METHOD_NOT_FOUND, INVALID_PARAMS, INTERNAL_ERROR =
 
 INSTRUCTIONS = (
     "AutoCode plans, builds and independently checks a coding task in this workspace and records evidence. "
-    "Every tool returns the run's status. At each stop, tell the person pause_category_label, progress, "
-    "explanation and next_command. While needs.kind is approve_plan, show the person the plan. Approve a plan "
-    "or answer a question only with the person's own decision, passing the token from the view they saw. Any "
-    "other stop is the person's: give them next_command. Pause, stop or resume a run only when the person asks. "
+    "Start a run only when the person asks for AutoCode, with their request in their words; pass workflow or "
+    "mode only when the person named one. "
+    "Every tool returns the run's status. At each stop, tell the person in plain words what AutoCode needs "
+    "(pause_category_label, explanation). While needs.kind is answer, show each question in needs.questions with "
+    "its options, marking proposed_default as recommended, and pass on the person's answer; never choose for "
+    'them. When the person takes the recommendation, or only confirms ("yes") a question asking them to '
+    "confirm what AutoCode understood, pass proposed_default exactly as their answer: other words are read as a "
+    "change, and the question is asked again. While needs.kind is approve_plan, show the person the plan, and approve it or pass on their changes "
+    "(revise_plan) only with their own decision. Pass the token from the view they saw. While needs.kind is "
+    "continue, nothing is needed from anyone: respond continue. Any other stop is the person's: explain it and "
+    "give them next_command to run themselves. Pause, stop or resume a run only when the person asks. "
     "worktree says where the run changes files (its own branch, by default); autocode_changes shows the diff. "
     "When a finished run offers pull_request, open it with action open_pr only when the person asks. "
     "The run works in the background: "

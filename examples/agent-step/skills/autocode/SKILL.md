@@ -31,8 +31,9 @@ Each step prints one JSON summary of the run: `run_dir`, `working`, `status`,
 working run offers), `pull_request` (a finished run's pull request step), and `plan`
 while a plan waits for approval. A step that is
 refused exits 1 and says why on stderr. Run steps from the repository root, or
-add `--workspace PATH`. When the workspace has more than one run, add
-`--run-dir RUN` with the `run_dir` the start printed.
+add `--workspace PATH`. After a start, add `--run-dir RUN` with the `run_dir` it
+printed to every later step (for example `$STEP status --run-dir RUN --wait 50`): once
+the workspace has an earlier run, a step without it is refused.
 
 ## Start
 
@@ -45,10 +46,10 @@ and models the person chose in `autocode setup`. Add engine or model flags after
 $STEP start "THE PERSON'S REQUEST, IN THEIR WORDS"
 ```
 
-The run starts in the person's default run mode (the Slow lane). Add `--mode ID`
-only when the person chose another: `fast` (Fast lane), `plan` (Plan only: it ends
-at the accepted plan) or `review` (Review only: it changes nothing). `autocode modes
-list` describes each. A run works in a worktree and branch of its own (`worktree`
+The run starts in the default run mode, Auto: AutoCode picks the lane from the
+first plan. Add `--mode ID` only when the person chose another: `full` (Slow lane),
+`fast` (Fast lane), `plan` (Plan only: it ends at the accepted plan) or `review`
+(Review only: it changes nothing). `autocode modes list` describes each. A run works in a worktree and branch of its own (`worktree`
 says where), so the person's folder is not changed; a review (Review only) works in
 the folder, since it judges the folder's uncommitted changes and writes only its findings.
 
@@ -103,6 +104,11 @@ A stop is a summary with `working` false. Say in plain words what AutoCode needs
   When the person answers several questions of the same list, pass them in one step,
   under the same token: `answer ID "ANSWER" --and ID2 "ANSWER2" --token -`. The
   questions left come back under a new token; show them the same way.
+
+  When the person takes the recommended answer, or only confirms ("yes", "that's
+  right") a question that asks them to confirm what AutoCode understood, pass the
+  question's `proposed_default` exactly (for that confirmation it is `plan`). Any
+  other words are read as a change: AutoCode works on them again and asks once more.
 - `approve_plan`: show the person `plan` as it is (it is already written for
   them), then ask: approve it, or say what to change. Approve only when the
   person says to approve this plan, with `needs.token` from the summary they read:

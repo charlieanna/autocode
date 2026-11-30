@@ -42,7 +42,10 @@ shows you these at each stop.
   view you answered. Several answers to questions of the same request go in one
   call (`answer ID TEXT --and ID TEXT`, MCP `answers`), under that one token; the
   questions left return under a new token. When none are left, the run continues on
-  its own.
+  its own. When the person takes the recommended answer, or only says yes to the
+  question that confirms what Requirements understood, the agent passes the question's
+  `proposed_default` (`plan` for that confirmation): any other words are read as a change,
+  so Requirements runs again and asks once more.
 - **Continue** works only when `needs.kind` is `continue`: the run needs nothing
   from anyone.
 - **Pause** (`pause`, or `stop_now` to end the running step at once) works only
