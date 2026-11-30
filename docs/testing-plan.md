@@ -229,7 +229,6 @@ missing dependencies for an Autocode defect.
 ```sh
 .venv/bin/python -B -c 'import sys, psutil; print(sys.version); print(psutil.__version__)'
 .venv/bin/python -B tools/autocode.py --help
-.venv/bin/python -B tools/autopilot.py --help
 ```
 
 Create a fresh test root and a helper for the explicitly selected fixture suites:

@@ -1,7 +1,7 @@
 """`autocode modes list --json`: the ways a client may start a new run.
 
-A run mode is a named set of start flags for a new run. Clients (the VS Code
-extension, the terminal chat, the dashboard) offer these choices and pass the
+A run mode is a named set of start flags for a new run. Clients (the agent
+skill, the MCP server, the terminal chat) offer these choices and pass the
 chosen mode's ``start_args`` unchanged when they start a run; they never build
 a list of their own. Every mode keeps the plan approval. ``auto``, the default,
 lets AutoCode pick the slow or the fast lane from the first plan (autocode_auto_lane). ``full`` (shown as the
