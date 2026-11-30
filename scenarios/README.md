@@ -905,6 +905,25 @@ directory holds:
 A fake comparison proves only the plumbing and the scoring. What matters is a
 live comparison with matched models and a recorded profile.
 
+### A plain agent alone, and the lean arms
+
+`baseline` runs only the agent side of `compare`, with the same seed, brief, oracle and verdict, so a plain
+flow can be paired with AutoCode runs made separately (for example by `run --profile` in a batch). Each
+scenario's evidence lands in `<out>/<time>-<id>-<label>-xxxx/<id>-baseline/`.
+
+```sh
+$PY scenarios/run.py baseline bugfix-trivial --fake --label armc        # plumbing only, no spend
+$PY scenarios/run.py baseline bugfix-trivial --label armc --i-authorize-live-model-spend \
+    --baseline-command "$PY scenarios/harness/build_review.py {project}"
+```
+
+The ablation of AutoCode's stages (owner request 2026-11-30) pairs three arms on the same tasks:
+`run --profile claude-tiers` (the full pipeline), `run --profile claude-lean-verify` (Requirements, the
+Planner and the Builder on the same routes, the fast lane's one combined check, on GLM-5.3 through Kilo)
+and `baseline` with `harness/build_review.py`: one Claude Code build session, one GLM-5.3 review of the
+uncommitted change with the tests, and one repair in the same session when the review finds a defect. It
+records each call's cost and time in `build_review.json` beside the project.
+
 ## Planning: today's pipeline vs adaptive planning
 
 `plan-compare` plans each build request in `planning.toml` twice: once with

@@ -41,7 +41,7 @@ def fixture_workspace(test: unittest.TestCase) -> tuple[Path, dict[str, str]]:
     """A committed Git project and the environment that puts the offline fixture provider on PATH as codex."""
     temp = tempfile.TemporaryDirectory(prefix="agent-step-")
     test.addCleanup(temp.cleanup)
-    root = Path(temp.name)
+    root = Path(temp.name).resolve()
     workspace = root / "project"
     workspace.mkdir()
     subprocess.run(["git", "init", "-q", str(workspace)], check=True)
@@ -70,7 +70,7 @@ def review_workspace(test: unittest.TestCase) -> tuple[Path, dict[str, str], lis
     scenario = catalog.load("review-planted-defects")
     temp = tempfile.TemporaryDirectory(prefix="agent-step-review-")
     test.addCleanup(temp.cleanup)
-    root = Path(temp.name)
+    root = Path(temp.name).resolve()
     workspace = root / "project"
     shutil.copytree(scenario.dir / "seed", workspace, ignore=shutil.ignore_patterns("*.patch"))
     git = ["git", "-C", str(workspace), "-c", "user.name=T", "-c", "user.email=t@example.test"]
@@ -197,11 +197,9 @@ class SkillCommandLineTests(StepCommandLine):
 
     def test_the_skill_drives_a_run_through_a_question_and_plan_approval_to_its_evidence(self):
         ask_one_question_once(self, self.env)
-        started = self.summary("start", BRIEF, "--wait", WAIT, "--", *FIXTURE_OPTIONS)
-        # A run starts in the core's default mode, as a new chat in every other client does: Requirements
-        # first confirms what it understood, reading the person's folder, and plans in a worktree of its own.
-        self.assertEqual("moving", started["worktree"]["kind"], started["worktree"])
-        asked = self.confirmed(started)
+        asked = self.summary("start", BRIEF, "--wait", WAIT, "--", *FIXTURE_OPTIONS)
+        # Clear Requirements handoffs from an outer agent advance straight into the run's own worktree and
+        # planning without a redundant "Does this match what you want?" stop, while keeping spec-first gates.
         self.assertFalse(asked["working"], asked)
         self.assertEqual("answer", asked["needs"]["kind"], asked)
         self.assertEqual("your_decision", asked["pause_category"])
@@ -242,6 +240,9 @@ class SkillCommandLineTests(StepCommandLine):
         self.assertEqual(("TASK_COMPLETE", True, False), (done["status"], done["done"], done["working"]), done)
         self.assertIsNone(done["next_command"])
         self.assertNotIn("plan", done)
+        state = json.loads((Path(done["run_dir"]) / "state.json").read_text(encoding="utf-8"))
+        self.assertTrue(state["settings"]["spec_first"])
+        self.assertTrue(state["settings"]["agent_integration"])
         # Built on the run's own branch: the person's folder is not changed (before, the run edited it).
         self.assertEqual(worktree, in_own_worktree(self, done, self.workspace))
         self.assertTrue((worktree / "greet.py").is_file())
@@ -255,6 +256,35 @@ class SkillCommandLineTests(StepCommandLine):
         self.assertIsNone(done["pull_request"])
         self.assertIn("offers no pull request", self.step("pr", code=1).stderr)
         self.assertEqual({"agent-step"}, callers(done["run_dir"]))
+
+    def test_ambiguous_requirements_still_stop_in_the_persons_folder_before_planning(self):
+        provider = Path(self.env["PATH"].split(os.pathsep)[0]) / "codex"
+        amendment = textwrap.dedent("""
+            if stage == "requirements_gather":
+                question_text = "Should Hello, NAME end with an exclamation mark?"
+                report["assistant_reply"] = question_text
+                report["open_questions"] = [{
+                    "id": "greeting-punctuation",
+                    "question": question_text,
+                    "why": "The output punctuation changes user-visible stdout.",
+                    "options": ["No punctuation: Hello, Alice", "Exclamation mark: Hello, Alice!"],
+                    "proposed_default": "No punctuation: Hello, Alice",
+                    "kind": "decision",
+                    "category": "requested_outcome",
+                    "delegable": False,
+                }]
+        """)
+        marker = '    output = Path(sys.argv[sys.argv.index("-o") + 1])'
+        source = provider.read_text(encoding="utf-8")
+        provider.write_text(
+            source.replace(marker, textwrap.indent(amendment, "    ") + "\n" + marker), encoding="utf-8"
+        )
+        asked = self.summary("start", BRIEF, "--wait", WAIT, "--", *FIXTURE_OPTIONS)
+        self.assertEqual("moving", asked["worktree"]["kind"], asked["worktree"])
+        self.assertEqual("answer", asked["needs"]["kind"], asked)
+        [question] = asked["needs"]["questions"]
+        self.assertEqual("greeting-punctuation", question["id"])
+        self.assertEqual("No punctuation: Hello, Alice", question["proposed_default"])
 
     def test_no_step_waits_for_the_runs_work_unless_it_asks_to(self):
         # #3984: an agent's tool call has a time limit and a run's work does not. Before, start held the call
@@ -273,9 +303,8 @@ class SkillCommandLineTests(StepCommandLine):
                 self.assertIn("still working", self.step(*args, code=1, timeout=30).stderr)
 
         hold.unlink()
-        asked = self.summary("status", "--wait", WAIT)
-        self.assertEqual("stopped", asked["background"]["state"])
-        planned = self.confirmed(asked)
+        planned = self.summary("status", "--wait", WAIT)
+        self.assertEqual("stopped", planned["background"]["state"])
         self.assertEqual((False, "approve_plan"), (planned["working"], planned["needs"]["kind"]), planned)
         self.assertIn("Approval token: " + planned["needs"]["token"], planned["plan"])
         approved = self.summary_within(
@@ -304,10 +333,10 @@ class SkillCommandLineTests(StepCommandLine):
             ("PAUSED_INTERVENTION", "resume", False), (stopped["status"], stopped["needs"]["kind"], stopped["working"])
         )
         self.assertIn("person's to decide", self.step("continue", code=1).stderr)
-        asked = self.summary("resume", "--wait", WAIT)
-        self.assertEqual(started["run_dir"], asked["run_dir"])
-        understanding(self, asked)  # it went on where it paused, to Requirements' first question
-        self.assertEqual({"agent-step"}, callers(asked["run_dir"]))
+        planned = self.summary("resume", "--wait", WAIT)
+        self.assertNotEqual(started["run_dir"], "")
+        self.assertEqual("approve_plan", planned["needs"]["kind"], planned)
+        self.assertEqual({"agent-step"}, callers(planned["run_dir"]))
 
     def hold_provider(self) -> Path:
         return hold_the_provider(self, self.env)
@@ -344,8 +373,7 @@ class VerifyChangeCommandLineTests(StepCommandLine):
         config = json.loads(config_path.read_text())
         config["brief"] = brief
         config_path.write_text(json.dumps(config))
-        asked = self.summary("start", brief, "--workflow", "review", "--wait", WAIT, "--", *self.flags)
-        planned = self.confirmed(asked)
+        planned = self.summary("start", brief, "--workflow", "review", "--wait", WAIT, "--", *self.flags)
         self.assertEqual("approve_plan", planned["needs"]["kind"], planned)
         self.assertIn("Approval token: " + planned["needs"]["token"], planned["plan"])
         reviewed = self.summary(
@@ -705,15 +733,21 @@ class AgentStepTests(unittest.TestCase):
                     self.step.respond(action, question_id="q", text="yes")
 
     def test_only_a_job_that_only_reports_gives_its_recorded_evidence(self):
-        # A build's report must still match the workspace; a review's recorded report is its evidence.
-        review = {"workflow_result": {"outcome": "approve", "artifact": "review/findings.json"}}
+        # A build's report must still match the workspace; a review's recorded report is its evidence,
+        # whether recorded on the unified pipeline (run.workflow) or a legacy workflow_result report.
+        legacy_review = {"workflow_result": {"outcome": "approve", "artifact": "review/findings.json"}}
+        pipeline_review = {"run": {"workflow": "review"}, "workflow_result": None}
         cases = (
             ({}, "current", True),
             ({}, "recorded", False),
             ({}, "stale", False),
-            (review, "current", True),
-            (review, "recorded", True),
-            (review, "stale", False),
+            ({"run": {"workflow": "build"}}, "recorded", False),
+            (legacy_review, "current", True),
+            (legacy_review, "recorded", True),
+            (legacy_review, "stale", False),
+            (pipeline_review, "current", True),
+            (pipeline_review, "recorded", True),
+            (pipeline_review, "stale", False),
         )
         for document, availability, given in cases:
             report = {"availability": availability, "reasons": ["why"], "document": document, "markdown": "## E"}
@@ -818,6 +852,9 @@ class SkillFileTests(unittest.TestCase):
         for variable in (agent_step.APPROVE_TOKEN_VARIABLE, agent_step.RESOLVER_TOKEN_VARIABLE):
             self.assertIn(variable, text)
         self.assertIn("autocode_cli.autocode_agent_step", text)
+        self.assertIn("compile every decision", text)
+        self.assertIn("proposed_default", text)
+        self.assertIn("codebase", text)
 
     def test_the_plugin_marketplace_installs_this_skill(self):
         # `/plugin install autocode --marketplace charlieanna/autocode` reads the repository's marketplace,

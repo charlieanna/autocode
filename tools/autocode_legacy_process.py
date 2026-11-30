@@ -25,7 +25,8 @@ except ImportError:  # only the exact-argv refinements below need it; the ps sca
 
 # The scripts a stage-running AutoCode process executes: the source runner, the
 # installed console script, the parallel Builder worker and the controller
-# scripts the dashboard and the macOS app start.
+# scripts. `autopilot.py` is no longer started as a script (the retired dashboard
+# and macOS app ran it), but a worker an older version started may still hold a run.
 OBSERVER_SCRIPTS = ("autocode.py", "autocode_entry.py", "autocode")
 RUNNER_SCRIPTS = (*OBSERVER_SCRIPTS, "autocode_builder_worker.py", "autopilot.py", "autocode_orchestrator.py")
 RUNNER_MODULES = ("autocode", "autocode_entry", "autocode_cli.autocode", "autocode_cli.autocode_entry")

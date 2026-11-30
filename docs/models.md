@@ -155,7 +155,6 @@ Other engines keep their own defaults, set where each engine is configured:
 | `--engine claude` (or `--provider claude`) | `claude-haiku-4-5-20251001` for the Builder; `claude-sonnet-5-5` for Requirements, the Planner and the Tester; `claude-opus-5-5` for the Plan Reviewer, the Resolver and the Completion Reviewer; every role at `medium` (`tools/providers/claude.py`, [Claude Code provider](providers.md#claude-code-provider)) |
 | `--provider kilocode` | `openai/gpt-5.6-terra` for the Builder, `zai-coding-plan/glm-5.3` for the Planner, `openai/gpt-5.6-sol` for every other role (`tools/providers/configs/kilocode.toml`) |
 | a user-level provider | whatever its `~/.config/autocode/providers/<name>.toml` `[roles]` specify |
-| Dashboard Codex console | `gpt-5.6-*` defaults; any valid bare Codex model name can be selected, with configured GLM routes using Z.ai |
 
 Autocode advances exactly one rung after durable evidence that the current role
 struggled: an invalid completed response after report repair is exhausted, an
@@ -775,14 +774,10 @@ providers retain their configured connections. No credentials are copied. Actual
 model entitlement is managed by the provider CLI; a listed model can still fail at
 request time. Producers and their reviewers must keep independent routes.
 
-The dashboard shows the live `opencode models` catalogue in all four pickers, grouped
-by provider, plus explicit reasoning selectors for the Plan Reviewer, Builder,
-Tester, and Completion Reviewer. Each unchanged default route is labeled explicitly.
-
 Resuming keeps the saved engine, models and separate role sessions. Start a new run
 when switching between Codex and OpenCode; their session IDs cannot be reused across
 engines. Saved runs retain their original role engines and sessions; no existing run
-is migrated by a dashboard selection.
+is migrated by a later change of default.
 
 ## When a model is not in your plans
 
