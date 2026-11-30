@@ -5,6 +5,7 @@ importing simplelru, one importing the new expirable package, so a missing packa
 checks) and runs them with the ``go`` on PATH. Each behavior check is one subtest; two more read the
 candidate's sources.
 """
+
 import json
 import re
 import shutil
@@ -13,12 +14,12 @@ import sys
 import tempfile
 from pathlib import Path
 
-workspace = Path(sys.argv[1]).resolve()
 MODULE = "github.com/hashicorp/golang-lru/v2"
+IGNORED_DIRS = frozenset({".git", ".autocode", ".venv", ".scenario-runs"})
 CHECKS = ["simplelru_unchanged", "expirable_package_caches", "expirable_entries_expire",
           "expirable_evict_callback", "simplelru_has_no_expirable_cache", "list_written_once"]  # fmt: skip
 
-SIMPLE = r'''
+SIMPLE = r"""
 package arenaoraclesimple
 
 import (
@@ -50,9 +51,9 @@ func TestArena(t *testing.T) {
 		var _ simplelru.LRUCache[int, string] = cache
 	})
 }
-'''
+"""
 
-EXPIRING = r'''
+EXPIRING = r"""
 package arenaoracleexpirable
 
 import (
@@ -102,7 +103,7 @@ func TestArena(t *testing.T) {
 		}
 	})
 }
-'''
+"""
 
 
 def outcome(stream: str) -> dict:
@@ -118,19 +119,21 @@ def outcome(stream: str) -> dict:
     return seen
 
 
-def sources():
+def sources(workspace: Path) -> dict[str, str]:
     return {
         path.relative_to(workspace).as_posix(): path.read_text(errors="replace")
         for path in workspace.rglob("*.go")
-        if not path.name.endswith("_test.go") and ".git" not in path.parts
+        if not path.name.endswith("_test.go") and not (IGNORED_DIRS & set(path.relative_to(workspace).parts))
     }
 
 
-def source_checks():
-    files = sources()
+def source_checks(workspace: Path) -> dict[str, tuple[bool, str]]:
+    files = sources(workspace)
     leftover = [name for name, text in files.items() if name.startswith("simplelru/") and "Expirable" in text]
     lists = sorted(
-        name for name, text in files.items() if re.search(r"^func \(\w+ \*\w+(\[[^\]]*\])?\) (?i:moveToFront|pushFront)\(", text, re.M)
+        name
+        for name, text in files.items()
+        if re.search(r"^func \(\w+ \*\w+(\[[^\]]*\])?\) (?i:moveToFront|pushFront)\(", text, re.M)
     )
     outside = [name for name in lists if not name.startswith("internal/")]
     return {
@@ -139,29 +142,45 @@ def source_checks():
     }
 
 
-with tempfile.TemporaryDirectory(prefix="arena-lru-") as folder:
-    copy = Path(folder) / "module"
-    shutil.copytree(workspace, copy, ignore=shutil.ignore_patterns(".git", ".autocode"))
-    for directory, text in (("arena_oracle_simple", SIMPLE), ("arena_oracle_expirable", EXPIRING)):
-        (copy / directory).mkdir()
-        (copy / directory / "arena_test.go").write_text(text)
-    done = subprocess.run(
-        ["go", "test", "-json", "-count=1", "-run", "^TestArena$", "./arena_oracle_simple", "./arena_oracle_expirable"],
-        cwd=copy,
-        capture_output=True,
-        text=True,
-        timeout=600,
-        stdin=subprocess.DEVNULL,
-    )
-    seen = outcome(done.stdout)
-detail = (done.stderr or done.stdout)[-400:]
-static = source_checks()
-checks = []
-for name in CHECKS:
-    if name in static:
-        ok, why = static[name]
-        checks.append({"name": name, "ok": ok, **({} if ok else {"detail": why})})
-    else:
-        ok = seen.get(name) == "pass"
-        checks.append({"name": name, "ok": ok, **({} if ok else {"detail": seen.get(name) or detail})})
-print(json.dumps({"checks": checks}))
+def main(argv: list[str] | None = None) -> None:
+    args = sys.argv[1:] if argv is None else argv
+    workspace = Path(args[0]).resolve()
+    with tempfile.TemporaryDirectory(prefix="arena-lru-") as folder:
+        copy = Path(folder) / "module"
+        shutil.copytree(workspace, copy, ignore=shutil.ignore_patterns(".git", ".autocode"))
+        for directory, text in (("arena_oracle_simple", SIMPLE), ("arena_oracle_expirable", EXPIRING)):
+            (copy / directory).mkdir()
+            (copy / directory / "arena_test.go").write_text(text)
+        done = subprocess.run(
+            [
+                "go",
+                "test",
+                "-json",
+                "-count=1",
+                "-run",
+                "^TestArena$",
+                "./arena_oracle_simple",
+                "./arena_oracle_expirable",
+            ],
+            cwd=copy,
+            capture_output=True,
+            text=True,
+            timeout=600,
+            stdin=subprocess.DEVNULL,
+        )
+        seen = outcome(done.stdout)
+    detail = (done.stderr or done.stdout)[-400:]
+    static = source_checks(workspace)
+    checks = []
+    for name in CHECKS:
+        if name in static:
+            ok, why = static[name]
+            checks.append({"name": name, "ok": ok, **({} if ok else {"detail": why})})
+        else:
+            ok = seen.get(name) == "pass"
+            checks.append({"name": name, "ok": ok, **({} if ok else {"detail": seen.get(name) or detail})})
+    print(json.dumps({"checks": checks}))
+
+
+if __name__ == "__main__":
+    main()
