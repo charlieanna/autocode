@@ -61,6 +61,7 @@ from harness.driver import (  # noqa: E402
     leaves_for_person,
     metrics,
     model_routes,
+    saved_run_flags,
     split_by_turn,
     turn_state,
     with_flag_values,
@@ -1810,6 +1811,26 @@ class DriverAnswerTests(unittest.TestCase):
         self.assertEqual(["--max-cost-usd", "100"], with_flag_values(["--max-cost-usd", "0.1"], ["--max-cost-usd=100"]))
         # An option the scenario does not pass is left to the saved run, which keeps what the person set.
         self.assertEqual(["--engine", "codex"], with_flag_values(["--engine", "codex"], given))
+
+    def test_saved_run_flags_strips_new_run_options_including_role_transport(self):
+        flags = [
+            "--provider",
+            "kilocode",
+            "--in-place",
+            "--role-transport",
+            "plan_reviewer=agy",
+            "--role-transport=tester=agy",
+            "--workflow",
+            "bugfix",
+            "--builder-strong-model",
+            "openai/gpt-6-sol",
+            "--max-stage-seconds",
+            "1200",
+        ]
+        self.assertEqual(
+            ["--provider", "kilocode", "--max-stage-seconds", "1200"],
+            saved_run_flags(flags),
+        )
 
 
 # Where each variant must fail for its own stated reason, the oracle summary of every variant (#59, plan B1).

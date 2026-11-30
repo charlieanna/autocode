@@ -226,20 +226,45 @@ def fake_setup(scenario, root: Path, solution: Path) -> tuple[list[str], dict]:
 
 
 # Flags only a new run takes (docs/cli.md): the public CLI refuses each on a saved run, even when it names the
-# saved value, so the driver passes them on the first call only. A profile may pass --builder-strong-model; a
-# scenario's [fake] flags may pass --package (feature-monorepo-package).
-NEW_RUN_FLAGS = ("--workflow", "--builder-strong-model", "--package")
+# saved value, so the driver passes them on the first call only. A profile may pass --role-transport or
+# --builder-strong-model; a scenario's [fake] flags may pass --package (feature-monorepo-package).
+NEW_RUN_FLAGS = (
+    "--brief",
+    "--brief-file",
+    "--workflow",
+    "--builder-strong-model",
+    "--role-transport",
+    "--package",
+    "--test-root",
+    "--worktree-branch",
+    "--related-profile",
+    "--new-run-dir",
+    "--replay-recording",
+    "--conversation-handoff",
+    "--ui-run",
+    "--figma-file",
+    "--figma-additional-file",
+    "--figma-manifest",
+    "--figma-approved-scope",
+    "--figma-approved-scope-sha256",
+    "--figma-review",
+)
+NEW_RUN_SWITCHES = ("--in-place", "--build-in-worktree", "--conversation-session")
 
 
 def saved_run_flags(flags: list[str]) -> list[str]:
-    """``flags`` without the new-run-only ones and their values (``--flag value`` or ``--flag=value``)."""
+    """``flags`` without the new-run-only ones and their values (``--flag value``, ``--flag=value``, or switches)."""
     kept: list[str] = []
-    for index, arg in enumerate(flags):
-        if (
-            arg in NEW_RUN_FLAGS
-            or arg.startswith(tuple(flag + "=" for flag in NEW_RUN_FLAGS))
-            or (index and flags[index - 1] in NEW_RUN_FLAGS)
-        ):
+    skip_next = False
+    value_prefixes = tuple(flag + "=" for flag in NEW_RUN_FLAGS)
+    for arg in flags:
+        if skip_next:
+            skip_next = False
+            continue
+        if arg in NEW_RUN_FLAGS:
+            skip_next = True
+            continue
+        if arg in NEW_RUN_SWITCHES or arg.startswith(value_prefixes):
             continue
         kept.append(arg)
     return kept

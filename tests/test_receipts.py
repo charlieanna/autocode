@@ -100,6 +100,61 @@ class VerifyChecksTests(unittest.TestCase):
                 [check], self.root, self.root / "none.jsonl", receipt_only=True, capture_context=self.context
             )
 
+    def test_truncated_capture_command_is_refused_with_clear_truncation_reason(self):
+        import autocode_receipt_auth as receipt_auth
+        import autocode_receipts as receipts
+
+        path = self.root / ".autocode/evidence/check.json"
+        attestation = receipts.attestation_line(path.read_bytes())
+        unrelated_event = {
+            "type": "command_execution",
+            "exit_code": 0,
+            "command": "pwd",
+            "aggregated_output": str(self.root) + "\n",
+        }
+        truncated_event = {
+            "type": "command_execution",
+            "exit_code": 0,
+            "command": f"{sys.executable} /tools/autocode_ready_capture_batch.py " + "A" * 480 + "…",
+            "aggregated_output": attestation,
+        }
+        with self.assertRaisesRegex(ValueError, r"provider truncated this command's recorded line"):
+            receipt_auth.authenticate(
+                self.receipt,
+                path,
+                self.root,
+                [unrelated_event, truncated_event],
+                receipt_only=False,
+                capture_context=self.context,
+            )
+        with self.assertRaises(ValueError) as non_truncated_exc:
+            receipt_auth.authenticate(
+                self.receipt, path, self.root, [unrelated_event], receipt_only=False, capture_context=self.context
+            )
+        self.assertNotIn("provider truncated", str(non_truncated_exc.exception))
+        self.assertIn("ran only inside", receipts.compound_hint("pytest -q", ["pytest -q && true"]))
+
+    def test_truncated_validator_event_is_refused_for_both_bare_and_id_event_refs(self):
+        full_cmd = "python3 -c '" + ("x = 1; " * 90) + "assert x == 1'"
+        truncated_cmd = full_cmd[:512] + "…"
+        events_path = self.root / "events.jsonl"
+        events_path.write_text(
+            json.dumps(
+                {
+                    "type": "item.completed",
+                    "item": {"id": "item_0", "type": "command_execution", "command": truncated_cmd, "exit_code": 0},
+                }
+            )
+            + "\n"
+        )
+        for check in (
+            {"command": full_cmd, "exit_code": None, "evidence_ref": "event:"},
+            {"command": None, "exit_code": None, "evidence_ref": "event:item_0"},
+        ):
+            with self.subTest(evidence_ref=check["evidence_ref"]):
+                with self.assertRaisesRegex(ValueError, r"provider truncated this command's recorded line"):
+                    support.verify_checks([dict(check)], self.root, events_path)
+
 
 if __name__ == "__main__":
     unittest.main()

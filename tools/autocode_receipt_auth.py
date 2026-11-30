@@ -159,6 +159,20 @@ def _shown(tool_outputs, names, receipt, attested):
     return False
 
 
+def _truncated_shown(tool_outputs, receipt, attested):
+    """Whether a capture event whose recorded command line was truncated (ending with ``…``) printed this receipt."""
+    for item in tool_outputs:
+        command = item.get("command")
+        if not receipts.is_truncated_event_command(command) or "capture" not in command:
+            continue
+        for line in str(item.get("aggregated_output", "")).splitlines():
+            with contextlib.suppress(ValueError):
+                value = json.loads(line)
+                if value == receipt or (attested is not None and receipts.attests(value, attested)):
+                    return True
+    return False
+
+
 def _batch_location(plan, path, workspace, receipt):
     directory = Path(plan["directory"])
     directory = directory if directory.is_absolute() else Path(workspace) / directory
@@ -370,7 +384,9 @@ def authenticate(receipt, path, workspace, tool_outputs, *, receipt_only, captur
     if not matched:
         names = {str(path), os.path.relpath(path.resolve(), Path(workspace).resolve())}
         shortened = receipts.display_filter([item.get("command") for item in tool_outputs], names)
-        if _shown(tool_outputs, names, receipt, attested):
+        if _truncated_shown(tool_outputs, receipt, attested):
+            detail = receipts.TRUNCATION_HINT
+        elif _shown(tool_outputs, names, receipt, attested):
             # The receipt reached the output, so no filter dropped it: the command line around the
             # capture run is what the runner could not read as one run (saying "dropped" sent
             # fresh attempts back to the same command, #4110).
