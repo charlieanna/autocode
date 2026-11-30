@@ -1714,7 +1714,7 @@ class TaskRunTests(unittest.TestCase):
             run = taskrun.TaskRun.start(
                 self.workspace,
                 BRIEF,
-                options=("--evidence-provenance", "fake", "--engine", "codex"),
+                options=("--evidence-provenance", "fake", "--engine", "codex", "--no-auto-lane"),
                 env=self.env,
                 timeout=60,
             )

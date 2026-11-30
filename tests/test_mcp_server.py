@@ -17,7 +17,8 @@ import autocode_mcp as mcp
 import autocode_subcommands as subcommands
 
 from tests.test_agent_step import callers, fixture_workspace, hold_the_provider, in_own_worktree
-from tests.test_taskrun import BRIEF, FIXTURE_OPTIONS
+from tests.test_taskrun import BRIEF
+from tests.test_taskrun import DEFAULT_LANE_OPTIONS as FIXTURE_OPTIONS  # the run mode names the lane
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVER = ROOT / "tools" / "autocode_mcp.py"
