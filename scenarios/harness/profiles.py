@@ -414,6 +414,29 @@ PROFILES["kilo-tiers-triage-raise"] = {
     "triage": {"at": "requirements", "family": "kilo", "model": "openai/gpt-5.6-sol", "floor": True},
 }
 
+# Ablation arm B (owner request 2026-11-30): a lean flow on the claude-tiers routes. Requirements, the Planner and
+# the Builder as in claude-tiers, with no Plan Reviewer on the first draft and one combined testing/completion
+# check (--fast-lane), and that check, with the Tester it can escalate to, on another family: GLM-5.3 on the
+# Z.AI Coding Plan through Kilo. The regression proof and changed-code gates still run. Paired with claude-tiers and a plain build plus one
+# rival review (scenarios/harness/build_review.py) to measure what the full pipeline's stages add.
+PROFILES["claude-lean-verify"] = {
+    **PROFILES["claude-tiers"],
+    "models": {
+        **PROFILES["claude-tiers"]["models"],
+        "validator": "zai-coding-plan/glm-5.3",
+        "completion": "zai-coding-plan/glm-5.3",
+    },
+    "effort": {**PROFILES["claude-tiers"]["effort"], "validator": "high", "completion": "high"},
+    "extra": [
+        *PROFILES["claude-tiers"]["extra"],
+        "--fast-lane",
+        "--role-transport",
+        "tester=kilocode",
+        "--role-transport",
+        "completion=kilocode",
+    ],
+}
+
 # AutoCode's CLI still names these flags after the internal stage names (see docs/models.md).
 MODEL_FLAGS = {
     "requirements": "--requirements-model",
