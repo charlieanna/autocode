@@ -56,13 +56,14 @@ BACKENDS = (
     ("codex", "npm install -g @openai/codex"),
     ("opencode", "npm install -g opencode-ai@1.18.33"),
     ("kilocode", f"npm install -g @kilocode/cli@{KILO}"),
+    ("agy", "curl -fsSL https://antigravity.google/cli/install.sh | bash"),
     ("gemini", "npm install -g @google/gemini-cli"),
 )
 INSTALL = dict(BACKENDS)
 # The hubs a person connects every other account and API key in; setup installs one when neither is present.
 HUBS = {"opencode": "OpenCode 1.18.33", "kilocode": f"Kilo {KILO}"}
 # The backends that run tasks with no hub: a person signed in to one can start without OpenCode or Kilo.
-ENGINES = ("claude", "codex", "gemini")
+ENGINES = ("claude", "codex", "agy", "gemini")
 # The command a hub installs; npm puts it in its own global bin, which may not be on PATH.
 EXECUTABLES = {"opencode": "opencode", "kilocode": "kilo"}
 NODE = "https://nodejs.org"
@@ -145,7 +146,9 @@ SAME_VENDOR_CHECKS = (
 
 
 def text(found, use, listed=None) -> str:
-    lines = ["AutoCode runs on Claude Code, Codex, Gemini CLI, OpenCode or Kilo. What this machine has:"]
+    lines = [
+        "AutoCode runs on Claude Code, Codex, Antigravity CLI, Gemini CLI, OpenCode or Kilo. What this machine has:"
+    ]
     for row in found:
         state = str(row.get("connection_status") or "unknown")
         if row.get("install_command"):
@@ -177,7 +180,7 @@ def text(found, use, listed=None) -> str:
 
 
 # The backends whose row says why it is not ready, not only how to sign in.
-SAY_WHY = frozenset({"gemini"})
+SAY_WHY = frozenset({"gemini", "agy"})
 
 
 # A signed-in one-vendor backend that can check another's work, with the stage flags that move the Tester there.
@@ -230,7 +233,10 @@ HUB_ACCOUNTS = {
 
 
 # What to do in a backend's own sign-in when it is the tool's ordinary start rather than a login command.
-SIGN_IN_HINTS = {"gemini": " (choose Sign in with Google, then type /quit)"}
+SIGN_IN_HINTS = {
+    "gemini": " (choose Sign in with Google, then type /quit)",
+    "agy": " (finish signing in in the browser, then type /exit)",
+}
 
 
 def _sign_in(found, *, ask=input, login=None, out=print, installed=None) -> bool:

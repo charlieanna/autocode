@@ -141,6 +141,7 @@ BACKEND_LABELS = {
     "codex": "Codex",
     "opencode": "OpenCode",
     "kilocode": "Kilo",
+    "agy": "Antigravity CLI",
     "gemini": "Gemini CLI",
 }
 # Codex has no model listing. These are the bare GPT names AutoCode runs on it (autocode_configure
@@ -315,11 +316,30 @@ def _offers(backend, workspace, *, resolve, discover) -> list[dict]:
                 )
             )
         return rows
+    per_model = getattr(provider, "model_levels", None)
+    if callable(per_model):
+        listed_levels = per_model(workspace)
+        if not listed_levels:
+            raise RuntimeError(f"{BACKEND_LABELS.get(backend, backend)} cannot list its models")
+        billing = "subscription" if backend in ("claude", "gemini", "agy") else None
+        account = {
+            "claude": "Claude subscription",
+            "gemini": "Google sign-in",
+            "agy": "Antigravity sign-in",
+        }.get(backend)
+        return [
+            _option(model, list(listed_levels[model]), account=account, billing=billing)
+            for model in sorted(listed_levels)
+        ]
     listed = provider.available_models(workspace)
     if listed is None:
         raise RuntimeError(f"{BACKEND_LABELS.get(backend, backend)} cannot list its models")
-    billing = "subscription" if backend in ("claude", "gemini") else None
-    account = {"claude": "Claude subscription", "gemini": "Google sign-in"}.get(backend)
+    billing = "subscription" if backend in ("claude", "gemini", "agy") else None
+    account = {
+        "claude": "Claude subscription",
+        "gemini": "Google sign-in",
+        "agy": "Antigravity sign-in",
+    }.get(backend)
     # Gemini CLI takes no reasoning level, so its models offer only their own default.
     levels: list[str] | None = [] if backend == "gemini" else None
     return [_option(model, levels, account=account, billing=billing) for model in sorted(listed)]
@@ -376,7 +396,7 @@ def unavailable(role, model, effective, *, backend) -> str | None:
     offers). A checker never runs the model whose work it checks (autocode_verifier_independence);
     on Claude Code, Codex and Gemini CLI, which reach one vendor, two different models of that vendor may.
     """
-    vendor = backend in ("claude", "codex", "gemini")
+    vendor = backend in ("claude", "codex", "gemini", "agy")
     checkers = []
     for producer, verifier, _label in independence.PAIRS:
         other = effective.get(producer if role == verifier else verifier)

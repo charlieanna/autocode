@@ -78,6 +78,16 @@ def listed_levels(provider, workspace, models, *, engine=None) -> dict[str, list
         and not callable(getattr(provider, "auth_table", None))
         and not callable(getattr(provider, "auth_logins", None))
     ):
+        per_model = getattr(provider, "model_levels", None)
+        if callable(per_model):
+            try:
+                listed = per_model(Path(workspace) if workspace is not None else None)
+            except captured.ProcessError:
+                raise
+            except Exception:  # noqa: BLE001 - an unreadable optional listing never blocks a launch
+                listed = {}
+            if isinstance(listed, dict):
+                return {model: list(listed[model]) for model in wanted if isinstance(listed.get(model), list)}
         efforts = getattr(provider, "EFFORTS", None)
         available = getattr(provider, "LISTED_MODELS", None)
         if isinstance(efforts, (list, tuple)) and isinstance(available, (list, tuple, set, frozenset)):

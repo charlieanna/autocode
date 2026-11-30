@@ -815,14 +815,23 @@ RESOURCE_CONSUMERS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("tools/fake_codex.py", ("tests.test_subprocess", "tests.test_codex_transport_cli")),
     # The gemini provider's tests copy these files or read them by path; none is imported.
     ("tools/fake_gemini.py", ("tests.test_gemini_provider_cli",)),
+    ("tools/fake_agy.py", ("tests.test_agy_provider_cli",)),
     (
         "tools/fake_claude.py",
-        ("tests.test_claude_provider_cli", "tests.test_gemini_provider_cli", "tests.test_codex_transport_cli"),
+        (
+            "tests.test_claude_provider_cli",
+            "tests.test_gemini_provider_cli",
+            "tests.test_agy_provider_cli",
+            "tests.test_codex_transport_cli",
+        ),
     ),
     # The bundled codex provider config and its offline Codex: read by path or copied, never imported.
     ("tools/fake_codex_config.py", ("tests.test_codex_transport_cli",)),
     ("tools/providers/configs/codex.toml", ("tests.test_codex_transport_cli",)),
     ("tools/providers/gemini_stream.py", ("tests.test_gemini_stream", "tests.test_gemini_provider_cli")),
+    ("tools/providers/agy_stream.py", ("tests.test_agy_stream", "tests.test_agy_provider_cli")),
+    ("tools/prompts/fragments/provider-agy/", ("tests.test_agy_provider_cli",)),
+    ("tests/fixtures/agy/", ("tests.test_agy_stream",)),
     ("tools/prompts/fragments/provider-gemini/", ("tests.test_gemini_provider_cli",)),
     ("tests/fixtures/gemini/", ("tests.test_gemini_stream",)),
     # The #2133 CLI regression drives the box through the fake provider; its tests import neither module.

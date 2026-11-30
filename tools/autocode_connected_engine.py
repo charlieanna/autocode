@@ -53,9 +53,10 @@ ORDER = (
     ("claude", "opencode", "claude", "Claude Code"),
     ("codex", "codex", None, "Codex"),
     ("kilocode", "opencode", "kilocode", "Kilo"),
+    ("agy", "opencode", "agy", "Antigravity CLI"),
     ("gemini", "opencode", "gemini", "Gemini CLI"),
 )
-EXECUTABLES = {"claude": "claude", "codex": "codex", "kilocode": "kilo", "gemini": "gemini"}
+EXECUTABLES = {"claude": "claude", "codex": "codex", "kilocode": "kilo", "agy": "agy", "gemini": "gemini"}
 
 
 CHECK_TIMEOUT = env_prep.CONNECTION_TIMEOUT_SECONDS
@@ -177,6 +178,10 @@ def _not_connected(name, which, runner, workspace, resolve) -> str | None:
             # The run's own billing gate: a login it refuses is not a backend to choose.
             refusal = codex_settings.login_refusal((status.stdout or "") + (status.stderr or ""))
             return "codex is signed in on a route a run refuses" if refusal else None
+        if name == "agy":
+            facade = resolve("agy")
+            facade.login_check(workspace, run=None if runner is _run else runner)
+            return None
         if name == "gemini":
             facade = resolve("gemini")
             facade.login_check(workspace, run=None if runner is _run else runner)

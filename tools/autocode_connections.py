@@ -24,7 +24,7 @@ try:
     from . import autocode_project_config as project_config
     from . import autocode_providers as providers
     from . import autocode_tool_containment as tool_containment
-    from .providers import claude, command, env_prep, gemini
+    from .providers import agy, claude, command, env_prep, gemini
 except ImportError:
     import autocode_captured_process as captured
     import autocode_codex_settings as codex_settings
@@ -33,7 +33,7 @@ except ImportError:
     import autocode_project_config as project_config
     import autocode_providers as providers
     import autocode_tool_containment as tool_containment
-    from providers import claude, command, env_prep, gemini
+    from providers import agy, claude, command, env_prep, gemini
 
 BUILTINS = {
     # Codex is an engine (--engine codex), not a provider config; its row lets a client say it is installed
@@ -45,6 +45,9 @@ BUILTINS = {
     # Gemini CLI has no login subcommand: `gemini` itself offers Sign in with Google on its first start, and
     # its check is providers.gemini.login_check (the sign-in it is set to, then its own model listing).
     "gemini": ("Gemini CLI", "gemini", ["gemini"], ["gemini", "models", "list", "--output-format", "json"]),
+    # Antigravity CLI signs in interactively on first launch; providers.agy.login_check verifies credentials
+    # via `agy models` without running inference.
+    "agy": ("Antigravity CLI", "agy", ["agy"], ["agy", "models"]),
 }
 
 
@@ -161,6 +164,8 @@ def connection_view(name, *, check=False):
             return row
         if name == "gemini":
             return _gemini_checked(row)
+        if name == "agy":
+            return _agy_checked(row)
         try:
             result = captured.run_metadata(status, timeout=connected_engine.CHECK_TIMEOUT)
         except (OSError, subprocess.TimeoutExpired):
@@ -265,6 +270,36 @@ def _gemini_checked(row):
     row.update(
         connection_status="credentials_present",
         detail="Signed in with Google. Model access shows up when a run starts.",
+    )
+    return row
+
+
+AGY_SIGN_IN = "Run `agy` in a terminal, finish signing in in the browser, then type /exit and check again."
+
+
+def _agy_checked(row):
+    """The Antigravity CLI row after its own check: version, billing mode and ``agy models`` (no model call)."""
+    try:
+        agy.login_check(None)
+    except captured.ProcessError:
+        raise
+    except subprocess.TimeoutExpired:
+        row.update(connection_status="check_failed", detail="The connection check did not finish within its limit.")
+        return row
+    except (OSError, RuntimeError) as error:
+        reason = str(error).replace(" No provider request was launched.", "").replace("; no agent was launched", "")
+        if any(words in reason for words in ("version check", "model listing", "cannot list", "no usable models")):
+            row.update(connection_status="check_failed", detail=reason)
+        elif "not signed in" in reason:
+            row.update(connection_status="sign_in_required", detail=f"Not signed in. {AGY_SIGN_IN}")
+        elif "bills a GEMINI_API_KEY" in reason:
+            row.update(connection_status="sign_in_required", detail=f"Signed in, but a run would refuse it. {reason}")
+        else:
+            row.update(connection_status="sign_in_required", detail=reason)
+        return row
+    row.update(
+        connection_status="credentials_present",
+        detail="Signed in to Antigravity. Model access shows up when a run starts.",
     )
     return row
 

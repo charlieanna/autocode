@@ -678,6 +678,72 @@ scenario's `--out` outside this repository. In a root cloud container, the CLI d
 prohibited capabilities automatically; see [provider process ownership](#provider-process-ownership)
 for the opt-out and failure behavior ([cloud sessions](../examples/claude-provider/CLOUD-SESSION.md)).
 
+## Antigravity CLI provider
+
+`--provider agy` runs every stage through Google's Antigravity CLI (`agy`) using your signed-in
+Antigravity account (personal Google account or Google Cloud / Gemini Enterprise SSO). No API key is
+used. It is built in (`tools/providers/agy.py`) on the OpenCode engine's facade, alongside Claude Code
+and Gemini CLI.
+
+```sh
+curl -fsSL https://antigravity.google/cli/install.sh | bash
+agy                                    # once: finish signing in in the browser, then type /exit
+autocode doctor                        # engine:agy says signed in, or what to fix
+autocode "Add a --json flag" --engine claude    # Antigravity checks the work by itself
+autocode "Add a --json flag" --provider agy
+```
+
+With Antigravity CLI signed in, a new Claude Code or Codex run moves its Plan Reviewer, Tester and
+Completion Reviewer to the strongest Gemini model your Antigravity account lists (such as
+`gemini-4-neon`) by itself; a new Antigravity run moves those checking stages to Claude Code or Codex
+when one is signed in ([checks by a second vendor](models.md#checks-by-a-second-vendor)).
+`--role-transport tester=agy --tester-model gemini-4-neon` moves only the stages you name. A run that
+names no backend takes Antigravity CLI after OpenCode, Claude Code, Codex and Kilo, and ahead of
+Gemini CLI ([default engine](#default-provider)).
+
+Default routes: Gemini 4 Hydrogen (`gemini-4-hydrogen`) writes requirements, plans and builds at
+`medium`; Gemini 4 Neon (`gemini-4-neon`) reviews plans, tests and completes at `medium`; Builder
+escalation can step up to Gemini 4 Carbon (`gemini-4-carbon`) while Neon still checks it. `agy models`
+lists effort-suffixed slugs (`gemini-4-neon-high`), which AutoCode normalizes into canonical base
+model ids (`gemini-4-neon`) with per-model `--effort` choices (`low`, `medium`, `high`, `xhigh` where
+offered). Multi-model `gemini-pro-orchestrator*` entries are omitted because verifier independence
+requires knowing which model ran.
+
+**How a stage runs.** Each stage is one process:
+`python -I tools/providers/agy_stream.py --schema SCHEMA … -- agy --model M --effort E --input-format stream-json --output-format stream-json …`
+with the stage prompt on standard input (sent as one `stream-json` `user` event, avoiding command-line
+length limits). The translator sanitizes empty-string `enum` entries on the wire schema for Gemini's
+function-declaration validator while AutoCode still validates the returned report against the full
+original schema locally. Antigravity's raw rows are kept beside the log as `<stage>.agy.jsonl`.
+
+- **Sessions.** Every stage starts a fresh Antigravity conversation, so token usage is strictly per
+  stage. The translator writes the stage's report file atomically once the turn completes.
+- **Reports.** Structured output is enforced with `--json-schema` and read from
+  `result.structured_output` (falling back to a bare or fenced JSON object in the final response).
+- **Evidence.** `run_command` carries Antigravity CLI's own anchored exit-code header, so completed
+  foreground commands record real exit codes (and denied or interrupted commands record `exit_code: null`).
+  Native file-read calls (`read_file`, `view_file`) and `grep_search` are translated for code-citation
+  verification.
+- **Tools and permissions.** `--dangerously-skip-permissions` paired with a per-stage `--settings` JSON
+  policy in the run directory (`agy-policy/`), where `Deny > Ask > Allow` applies across all modes:
+  every stage denies `mcp(*)`, git history commands, GitHub publishing commands (`autocode_publish_guard`)
+  and global package installs; non-write stages also deny project installs; read-only stages deny
+  `write_file(*)`; report-recovery stages deny shell, file-write, web and MCP tools.
+- **Login.** At run start, in `autocode doctor` and in `autocode connections`, AutoCode runs
+  `agy --version` and `agy models` (no model call) and refuses `modelProvider = "gemini"` in
+  `~/.gemini/antigravity-cli/settings.json` (which bills a `GEMINI_API_KEY` per token).
+- **Identity.** A saved run records the launch policy (hashed), the resolved `agy` and its version. A
+  change pauses it with `PAUSED_TRANSPORT_CHANGED`; resume with `--accept-transport-change`.
+
+**Stops.**
+
+| Antigravity CLI says | The run |
+| --- | --- |
+| Not signed in (`Please sign in`, 401/403) | `PAUSED_AUTH`; sign in with `agy` and resume |
+| Quota or AI credits exhausted | `PAUSED_BUDGET` |
+| Rate limit (429) | `PAUSED_RATE_LIMIT` |
+| Anything else, a cut stream, a start failure | `PAUSED_PROVIDER_UNCERTAIN`, no automatic replay |
+
 ## Gemini CLI provider
 
 `--provider gemini` runs every stage through Google's Gemini CLI (`gemini`) with your Google sign-in:
@@ -1338,7 +1404,7 @@ New runs use OpenCode unless you choose otherwise. When OpenCode is not
 installed and nothing chooses (no `--engine` or `--provider`, no
 `AUTOCODE_PROVIDER`, no `default_provider`, no project `engine`), a new run
 takes the first connected backend in this order: Claude Code signed in to a
-subscription, Codex signed in, Kilo with a connected account, then Gemini CLI signed in with
+subscription, Codex signed in, Kilo with a connected account, Antigravity CLI signed in, then Gemini CLI signed in with
 Google (#2049; the order is the proposed
 "default engine" answer in #2054). The run prints `Engine for this run: …` with
 the reason, `doctor` names the same choice in its `engine` row, and a saved run
@@ -1412,8 +1478,8 @@ in a project are never discovered as connection definitions.
 ### AutoCode direct connections (issue #1493)
 
 **Retired (owner decision 2026-10-30, #2049); removed in the next release.** AutoCode offers
-five backends: Claude Code and Codex as engines, Gemini CLI on a Google sign-in (owner decision
-2026-11-25), and OpenCode and Kilo for every other account and API key. Add API keys there (`opencode auth login`, `kilo auth login`). A direct connection
+six backends: Claude Code and Codex as engines, Antigravity CLI and Gemini CLI on Google sign-in
+(owner decisions 2026-11-25 and 2026-11-29), and OpenCode and Kilo for every other account and API key. Add API keys there (`opencode auth login`, `kilo auth login`). A direct connection
 that is already configured still appears in `autocode connections list`, and `--provider
 autocode` still runs on it until then; nothing offers it to a new user, and `connections setup`
 and `connections add` print that notice first. The rest of this section describes it until it

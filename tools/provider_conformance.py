@@ -164,6 +164,7 @@ def source_identity():
         *root.glob("providers/*.py"),
         *root.glob("prompts/fragments/provider-claude/*.md"),
         *root.glob("prompts/fragments/provider-gemini/*.md"),
+        *root.glob("prompts/fragments/provider-agy/*.md"),
         root / "providers/configs/kilocode.toml",
     ]
     return {

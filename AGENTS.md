@@ -279,6 +279,16 @@ Gemini CLI also signed in, or on Gemini CLI with Claude Code signed in, runs its
 Completion Reviewer on the other tool by itself (`tools/autocode_second_vendor.py`), unless the person chose
 those stages' models; the decision is the run's evidence, never a question.
 
+**Antigravity CLI (`agy`) is the sixth backend, owner decision 2026-11-29.** The owner approved adding
+Google's Antigravity CLI (`agy`, `tools/providers/agy.py`) as a built-in provider on a signed-in
+Antigravity account (`--provider agy`, `--role-transport tester=agy`). Setup, doctor, connections and
+stage choices detect it via `agy models`, normalizing effort-suffixed slugs into canonical base models
+with per-model `--effort` levels (`gemini-4-hydrogen` drafts/builds, `gemini-4-neon` reviews/tests/completes).
+It refuses `modelProvider = "gemini"` (`GEMINI_API_KEY`) so built-in providers stay on signed-in accounts.
+Auto-selection takes it after the original four backends (ahead of Gemini CLI); second-vendor checks
+prefer signed-in `agy` over `gemini` on Claude Code and Codex runs, and an `agy` run takes Claude Code
+or Codex as its second vendor when signed in.
+
 The editor still launches only the core CLI and renders its named actions.
 It is a client of the
 [task-run interface](docs/task-run.md) and nothing else:
