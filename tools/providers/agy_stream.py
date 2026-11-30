@@ -19,7 +19,8 @@ one terminal ``turn.completed`` or ``turn.failed`` (an ``error`` row before an a
   denied, interrupted or unheaded commands record ``exit_code: null`` so no evidence check accepts them.
 - Native file-read calls (``read_file``, ``view_file``) and search calls (``grep_search``) are mapped to
   ``Read`` / ``Grep`` ``tool_call`` items with full paths in ``display_input`` so code-citation verification
-  reads them directly.
+  reads them directly. When ``stream-json`` truncates long ``tool_info.parameters`` strings at 512 characters
+  with ``…``, the full tool arguments are recovered from Antigravity CLI's own ``transcript_full.jsonl``.
 - ``--schema PATH`` is sanitized before ``agy --json-schema`` by stripping empty-string entries from
   ``enum`` arrays (preserving the allowed values in ``description``), because Google's Gemini function
   declaration API rejects empty strings inside ``enum``; AutoCode still validates the returned report
@@ -37,6 +38,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import re
 import signal
 import subprocess
@@ -103,6 +105,30 @@ _QUOTA = re.compile(
 )
 _RATE_LIMIT = re.compile(r"(?i)\b429\b|rate limit")
 _NOTICES = re.compile(r"(?i)^(warning: --mode |fetching available models)")
+_SAFE_SESSION = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+_ELLIPSIS = "\u2026"
+TRANSCRIPT_FLUSH_RETRIES = 3
+TRANSCRIPT_FLUSH_DELAY = 0.02
+
+
+def _default_agy_home() -> Path:
+    root = os.environ.get("HOME") or str(Path.home())
+    return Path(root) / ".gemini" / "antigravity-cli"
+
+
+def _has_truncated_param(params: dict) -> bool:
+    return any(isinstance(value, str) and value.endswith(_ELLIPSIS) for value in params.values())
+
+
+def _args_match_truncated(stream_params: dict, full_args: dict) -> bool:
+    for key, value in stream_params.items():
+        full_val = full_args.get(key)
+        if isinstance(value, str) and value.endswith(_ELLIPSIS):
+            if not isinstance(full_val, str) or not full_val.startswith(value[:-1]):
+                return False
+        elif full_val != value:
+            return False
+    return True
 
 
 def _dict(value: Any) -> dict:
@@ -242,11 +268,17 @@ def stderr_reason(tail: str) -> str:
 class Translator:
     """Antigravity CLI stream-json rows in, Codex rows out. Tests drive it without processes."""
 
-    def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        agy_home: Path | None = None,
+    ) -> None:
         self.clock = clock
         self.session_id: str | None = None
         self.ignored_lines = 0
         self.answer: str | None = None  # the completed report text, once the turn succeeds
+        self._agy_home = agy_home
         self._next = 0
         self._mixed = False
         self._result: dict | None = None
@@ -254,6 +286,10 @@ class Translator:
         self._text_step: int | None = None
         self._final = ""
         self._tools: dict[str, dict] = {}
+        self._truncated_tools: set[str] = set()
+        self._transcript_offset = 0
+        self._transcript_by_step: dict[int, list[Any]] = {}
+        self._transcript_calls: list[list[Any]] = []
 
     # -- input ---------------------------------------------------------------------------------
 
@@ -359,8 +395,90 @@ class Translator:
             return []
         return [_completed(entry["id"] or self._new_id(), "agent_message", entry["text"])]
 
-    def _build_tool(self, name: str, params: dict) -> dict:
-        identifier = self._new_id()
+    def _transcript_dir(self) -> Path | None:
+        if not isinstance(self.session_id, str) or not _SAFE_SESSION.fullmatch(self.session_id):
+            return None
+        home = self._agy_home if self._agy_home is not None else _default_agy_home()
+        return home / "brain" / self.session_id / ".system_generated" / "logs"
+
+    def _read_transcript_delta(self) -> None:
+        logs_dir = self._transcript_dir()
+        if logs_dir is None:
+            return
+        transcript = logs_dir / "transcript_full.jsonl"
+        with contextlib.suppress(OSError):
+            if transcript.is_symlink() or not transcript.is_file():
+                return
+            with transcript.open("rb") as handle:
+                handle.seek(self._transcript_offset)
+                chunk = handle.read()
+        if not chunk:
+            return
+        cut = chunk.rfind(b"\n")
+        if cut < 0:
+            return
+        self._transcript_offset += cut + 1
+        for raw_line in chunk[: cut + 1].decode("utf-8", "replace").splitlines():
+            if not raw_line.strip():
+                continue
+            try:
+                entry = json.loads(raw_line)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict) or entry.get("type") != "PLANNER_RESPONSE":
+                continue
+            base = entry.get("step_index")
+            calls = entry.get("tool_calls")
+            if type(base) is not int or not isinstance(calls, list):
+                continue
+            for offset, call in enumerate(calls, 1):
+                if not isinstance(call, dict):
+                    continue
+                call_name = call.get("name")
+                call_args = call.get("args")
+                if not isinstance(call_name, str) or not isinstance(call_args, dict):
+                    continue
+                record: list[Any] = [base, call_name, call_args, False]
+                self._transcript_by_step[base + offset] = record
+                self._transcript_calls.append(record)
+
+    def _match_transcript(self, step_index: Any, name: str, params: dict) -> dict | None:
+        self._read_transcript_delta()
+        if type(step_index) is int:
+            exact = self._transcript_by_step.get(step_index)
+            if exact is not None and not exact[3] and exact[1] == name and _args_match_truncated(params, exact[2]):
+                exact[3] = True
+                return {**params, **exact[2]}
+        for record in self._transcript_calls:
+            base, call_name, call_args, claimed = record
+            if claimed or call_name != name:
+                continue
+            if type(step_index) is int and base >= step_index:
+                continue
+            if _args_match_truncated(params, call_args):
+                record[3] = True
+                return {**params, **call_args}
+        return None
+
+    def _resolve_params(self, step_index: Any, name: str, params: dict, *, wait_for_flush: bool) -> tuple[dict, bool]:
+        if not _has_truncated_param(params):
+            return params, False
+        matched = self._match_transcript(step_index, name, params)
+        if matched is not None:
+            return matched, False
+        if wait_for_flush:
+            logs_dir = self._transcript_dir()
+            if logs_dir is not None and logs_dir.parent.exists():
+                for _ in range(TRANSCRIPT_FLUSH_RETRIES):
+                    time.sleep(TRANSCRIPT_FLUSH_DELAY)
+                    matched = self._match_transcript(step_index, name, params)
+                    if matched is not None:
+                        return matched, False
+        return params, True
+
+    def _build_tool(self, name: str, params: dict, *, identifier: str | None = None) -> dict:
+        if identifier is None:
+            identifier = self._new_id()
         if name == SHELL_TOOL:
             command = params.get("CommandLine") if isinstance(params.get("CommandLine"), str) else ""
             return {"id": identifier, "type": "command_execution", "command": command}
@@ -411,17 +529,26 @@ class Translator:
             rows += self._close_text()
             self._final = ""
             self._text_step = None
-            tool = self._build_tool(name, params)
+            resolved, still_truncated = self._resolve_params(step_index, name, params, wait_for_flush=False)
+            tool = self._build_tool(name, resolved)
             self._tools[key] = tool
+            if still_truncated:
+                self._truncated_tools.add(key)
             rows.append({"type": "item.started", "item": {**tool, "status": "in_progress"}})
             return rows
         if state in ("DONE", "ERROR", "CANCELED", "FAILED"):
             popped = self._tools.pop(key, None)
+            was_truncated = key in self._truncated_tools
+            self._truncated_tools.discard(key)
             if popped is None:
                 rows += self._close_text()
                 self._final = ""
                 self._text_step = None
-                tool = self._build_tool(name, params)
+                resolved, _ = self._resolve_params(step_index, name, params, wait_for_flush=True)
+                tool = self._build_tool(name, resolved)
+            elif was_truncated:
+                resolved, still_truncated = self._resolve_params(step_index, name, params, wait_for_flush=True)
+                tool = popped if still_truncated else self._build_tool(name, resolved, identifier=popped["id"])
             else:
                 tool = popped
             err_msg = _dict(info.get("error")).get("message")
@@ -452,6 +579,7 @@ class Translator:
         for tool in self._tools.values():
             rows.append({"type": "item.completed", "item": {**tool, "status": "failed"}})
         self._tools.clear()
+        self._truncated_tools.clear()
         return rows
 
     def _terminal(self, exit_code: int, error: dict | None = None) -> dict:

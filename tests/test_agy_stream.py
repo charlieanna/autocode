@@ -34,7 +34,7 @@ class TranslatorTests(unittest.TestCase):
         self.root = Path(folder.name)
         self.report = self.root / "tester-01.json"
 
-    def stage(self, rows, *, stderr="", code=0, prompt="stage prompt", schema=None):
+    def stage(self, rows, *, stderr="", code=0, prompt="stage prompt", schema=None, env=None):
         """The translator's Codex rows, its exit code and the report file it left, for these agy rows."""
         stream = self.root / "agy.jsonl"
         stream.write_text(rows if isinstance(rows, str) else "".join(json.dumps(row) + "\n" for row in rows))
@@ -75,6 +75,7 @@ class TranslatorTests(unittest.TestCase):
             capture_output=True,
             text=True,
             timeout=60,
+            env=env,
         )
         self.assertEqual("", done.stderr)
         events = [json.loads(line) for line in done.stdout.splitlines()]
@@ -216,6 +217,164 @@ class TranslatorTests(unittest.TestCase):
 
         events, _code, report, _sent, _s = self.stage(self.rows("partial")[:2], code=0)
         self.assertEqual(("incomplete_turn", None), (events[-1]["error"]["code"], report))
+
+    def test_truncated_stream_tool_parameters_recover_full_args_from_transcript_full(self):
+        cid = "690e21fd-6a6b-4c1a-afc4-bf36da8800e8"
+        full_cmd = (
+            f"{sys.executable} /workspace/tools/autocode.py capture --mode conservative "
+            f"--output /workspace/.autocode/runs/r1/evidence/probe-ac1.json -- "
+            + 'node -e "'
+            + ("const x = 1; " * 45)
+            + 'process.exit(0);"'
+        )
+        self.assertGreater(len(full_cmd), 600)
+        truncated_cmd = full_cmd[:512] + "\u2026"
+        full_path = "/workspace/" + ("nested/" * 80) + "target.js"
+        truncated_path = full_path[:512] + "\u2026"
+
+        logs_dir = self.root / "home" / ".gemini" / "antigravity-cli" / "brain" / cid / ".system_generated" / "logs"
+        logs_dir.mkdir(parents=True)
+        transcript_entry = {
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "tool_calls": [
+                {"name": "run_command", "args": {"CommandLine": full_cmd, "WaitMsBeforeAsync": 5000}},
+                {"name": "read_file", "args": {"Path": full_path}},
+            ],
+        }
+        (logs_dir / "transcript_full.jsonl").write_text(json.dumps(transcript_entry) + "\n")
+
+        stream_rows = [
+            {"event": "init", "conversation_id": cid, "init": {"model": "gemini-4-neon"}},
+            {
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": cid,
+                    "step_index": 1,
+                    "state": "DONE",
+                    "step_type": "agent_response",
+                },
+            },
+            {
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": cid,
+                    "step_index": 2,
+                    "state": "ACTIVE",
+                    "step_type": "tool",
+                    "tool_name": "run_command",
+                    "tool_info": {"name": "run_command", "parameters": {"CommandLine": truncated_cmd}},
+                },
+            },
+            {
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": cid,
+                    "step_index": 2,
+                    "state": "DONE",
+                    "step_type": "tool",
+                    "tool_name": "run_command",
+                    "tool_info": {
+                        "name": "run_command",
+                        "parameters": {"CommandLine": truncated_cmd},
+                        "output": (
+                            "Created At: 2026-11-30T02:50:17-08:00\n"
+                            "Completed At: 2026-11-30T02:50:21-08:00\n"
+                            "Command exited with code 0.\n\n"
+                            "Command output:\nok\n"
+                        ),
+                    },
+                },
+            },
+            {
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": cid,
+                    "step_index": 3,
+                    "state": "DONE",
+                    "step_type": "tool",
+                    "tool_name": "read_file",
+                    "tool_info": {"name": "read_file", "parameters": {"Path": truncated_path}, "output": "10 lines"},
+                },
+            },
+            {
+                "event": "result",
+                "result": {"conversation_id": cid, "status": "SUCCESS", "response": '{"verdict":"pass"}'},
+            },
+        ]
+        env = {**os.environ, "HOME": str(self.root / "home")}
+        events, code, _report, _sent, _sanitized = self.stage(stream_rows, env=env)
+        self.assertEqual(0, code)
+        started = [row["item"] for row in events if row["type"] == "item.started"]
+        self.assertEqual(full_cmd, started[0]["command"])
+        [cmd_item] = self.items(events, "command_execution")
+        self.assertEqual((started[0]["id"], full_cmd, 0), (cmd_item["id"], cmd_item["command"], cmd_item["exit_code"]))
+        [read_item] = self.items(events, "tool_call")
+        self.assertEqual(full_path, read_item["display_input"]["file_path"])
+
+    def test_delayed_transcript_flush_and_shifted_step_index_recover_on_completion(self):
+        cid = "abc12345-def6-7890-abcd-ef1234567890"
+        agy_home = self.root / "agy-home"
+        logs_dir = agy_home / "brain" / cid / ".system_generated" / "logs"
+        logs_dir.mkdir(parents=True)
+        full_cmd = "python3 /tools/autocode_ready_capture_batch.py " + ("A" * 600)
+        truncated_cmd = full_cmd[:512] + "\u2026"
+
+        translator = agy_stream.Translator(agy_home=agy_home)
+        translator.feed({"event": "init", "conversation_id": cid})
+        # ACTIVE arrives before transcript_full.jsonl is flushed and with a shifted step_index (4 instead of 2).
+        started_rows = translator.feed(
+            {
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": cid,
+                    "step_index": 4,
+                    "state": "ACTIVE",
+                    "step_type": "tool",
+                    "tool_name": "run_command",
+                    "tool_info": {"name": "run_command", "parameters": {"CommandLine": truncated_cmd}},
+                },
+            }
+        )
+        self.assertEqual(truncated_cmd, started_rows[0]["item"]["command"])
+
+        # Transcript flushes before DONE arrives.
+        (logs_dir / "transcript_full.jsonl").write_text(
+            json.dumps(
+                {
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [{"name": "run_command", "args": {"CommandLine": full_cmd}}],
+                }
+            )
+            + "\n"
+        )
+        done_rows = translator.feed(
+            {
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": cid,
+                    "step_index": 4,
+                    "state": "DONE",
+                    "step_type": "tool",
+                    "tool_name": "run_command",
+                    "tool_info": {
+                        "name": "run_command",
+                        "parameters": {"CommandLine": truncated_cmd},
+                        "output": (
+                            "Created At: 2026-11-30T02:50:17-08:00\n"
+                            "Completed At: 2026-11-30T02:50:21-08:00\n"
+                            "Command exited with code 0.\n"
+                        ),
+                    },
+                },
+            }
+        )
+        self.assertEqual(started_rows[0]["item"]["id"], done_rows[0]["item"]["id"])
+        self.assertEqual(full_cmd, done_rows[0]["item"]["command"])
+        self.assertEqual(0, done_rows[0]["item"]["exit_code"])
 
 
 class ModelsAndSignInTests(unittest.TestCase):
