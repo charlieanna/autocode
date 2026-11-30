@@ -163,9 +163,9 @@ def capture_start(state: RunState, workspace, directory=None, *, builder: bool =
         return
     turn = _turn(state)
     entry = state.setdefault("review_only", {"builder_edits": [], "findings": None})
-    if entry.get("start_turn", 0) == turn and ("start" in entry or "start_error" in entry):
-        if entry.get("fixed", True):  # a run saved before ``fixed`` existed keeps the start it took
-            return
+    # A run saved before ``fixed`` existed keeps the start it took.
+    if entry.get("start_turn", 0) == turn and ("start" in entry or "start_error" in entry) and entry.get("fixed", True):
+        return
     entry.pop("start", None)
     entry.pop("start_error", None)
     entry["start_turn"] = turn
