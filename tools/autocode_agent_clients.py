@@ -140,7 +140,7 @@ def plan(*, home: Path | None = None, environ=None, which=shutil.which, skill: P
             config = (claude_dir if configured else home) / ".claude.json"
             found = _json_object(config)
             state = UNREADABLE if found is None else _servers_state(found.get("mcpServers"))
-            add = ("claude", "mcp", "add", "--scope", "user", NAME, "--", server, "mcp")
+            add: tuple[str, ...] = ("claude", "mcp", "add", "--scope", "user", NAME, "--", server, "mcp")
             changes.append(Change("Claude Code", "mcp", str(config), state, add))
 
     codex_config = codex_settings.config_path(environ)
