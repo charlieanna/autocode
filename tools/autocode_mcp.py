@@ -61,7 +61,9 @@ INSTRUCTIONS = (
     "the codebase or discusses tradeoffs before deciding, read the repository and discuss freely in chat without "
     "calling autocode_respond until they decide. While needs.kind is answer, show each question in needs.questions "
     "with its options, marking proposed_default as recommended, and pass on the person's answer; never choose for "
-    "them. When the person explicitly asks to use the recommended defaults, pass each question's non-empty "
+    "them. When a question asks something the repository shows (which command runs the tests, where a setting "
+    "lives, which version is current), look it up first and show what you found beside the question, with the file "
+    "it came from, as a suggested answer; pass it on only when the person agrees. When the person explicitly asks to use the recommended defaults, pass each question's non-empty "
     "proposed_default in answers (and ask them for any question whose proposed_default is empty). When the person "
     'takes the recommendation, or only confirms ("yes") a question asking them to confirm what AutoCode '
     "understood, pass proposed_default exactly as their answer: other words are read as a change, and the question "

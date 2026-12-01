@@ -79,6 +79,7 @@ nav:
   - Integrate and contribute:
       - Task-run API: task-run.md
       - Inside your coding agent: agent-step.md
+      - Agent conformance: agent-conformance.md
       - Registry API: registry-api.md
       - Provider conformance: provider-conformance.md
       - Scenario harness: scenarios.md

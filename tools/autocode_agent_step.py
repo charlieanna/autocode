@@ -752,7 +752,9 @@ def parser() -> argparse.ArgumentParser:
     return command
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, step_type: Callable[..., AgentStep] = AgentStep) -> int:
+    """Run one step's command line. ``step_type`` makes the step; the agent conformance check
+    (agent_conformance_fake) passes a scripted one, so an agent is checked against this very command line."""
     argv = list(sys.argv[1:] if argv is None else argv)
     if len(argv) == 2 and argv[0] == DRIVE_FLAG:
         return drive(Path(argv[1]))
@@ -765,7 +767,7 @@ def main(argv: list[str] | None = None) -> int:
         print("autocode-agent-step: engine options follow -- only on start", file=sys.stderr)
         return 2
     run_dir = Path(arguments.run_dir) if arguments.run_dir else None
-    step = AgentStep(Path(arguments.workspace), tuple(options), run_dir=run_dir)
+    step = step_type(Path(arguments.workspace), tuple(options), run_dir=run_dir)
     try:
         if arguments.step == "start":
             brief = sys.stdin.read() if arguments.brief == "-" else arguments.brief

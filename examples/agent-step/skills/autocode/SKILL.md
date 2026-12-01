@@ -114,7 +114,11 @@ Then, by `needs.kind`:
 - `answer`: show each question in `needs.questions` as a short numbered list of
   its `options`, marking the `proposed_default` as recommended, and say they can
   also answer in their own words or ask you about the codebase tradeoffs first.
-  Do not choose for them. Pass on the person's answer to one question, with
+  When a question asks something the repository shows (which command runs the
+  tests, where a setting lives, which version is current), look it up first and
+  show what you found beside the question, with the file it came from, as a
+  suggested answer. Do not choose for them, even then: pass on a suggestion only
+  when the person agrees. Pass on the person's answer to one question, with
   `needs.resolver_token` from the summary they saw:
 
   ```sh

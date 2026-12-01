@@ -1,0 +1,666 @@
+"""Check that coding agents follow the AutoCode skill and MCP instructions, against a scripted AutoCode.
+
+    python3 tools/agent_conformance.py list
+    python3 tools/agent_conformance.py run --agent claude --agent codex [--integration skill|mcp|both]
+        [--scenario ID ...] [--model MODEL] [--out DIR] --i-authorize-live-model-spend
+    python3 tools/agent_conformance.py report DIR
+
+``run`` gives each scenario (agent_conformance_scenarios) to each agent, headless, in a small Git project
+of its own, with the fake AutoCode (agent_conformance_fake) on PATH as ``autocode``: the real agent-step
+command line and the real MCP server, answering from the scenario's script at once. The agent gets the
+skill (examples/agent-step/skills/autocode) or the MCP server, as a person installs them. After each of the
+person's messages the checks read the fake's call log, the agent's tool calls and its last message, and
+the report says which agents follow each behavior. Nothing here judges with a model.
+
+The agents run on the person's own accounts and spend model usage (a scenario costs a few cents to a few
+tens of cents), so ``run`` refuses without ``--i-authorize-live-model-spend`` (AGENTS.md). An agent whose
+command is not installed is reported as unavailable, not as failing. See docs/agent-conformance.md.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+try:
+    from . import agent_conformance_fake as fake
+    from . import agent_conformance_scenarios as catalog
+except ImportError:
+    import agent_conformance_fake as fake
+    import agent_conformance_scenarios as catalog
+
+ROOT = Path(__file__).resolve().parents[1]
+SKILL = ROOT / "examples" / "agent-step" / "skills" / "autocode"
+FAKE = Path(__file__).resolve().with_name("agent_conformance_fake.py")
+INTEGRATIONS = ("skill", "mcp")
+TURN_TIMEOUT_SECONDS = 900
+# Files the harness puts in the project for the agent: not the agent's own edits.
+INSTALLED = (".autocode/", ".claude/", ".codex/", ".agents/", ".cursor/", ".mcp.json")
+# Tool calls that are the agent organizing itself, not reading or changing the project.
+META_TOOLS = {"Skill", "ToolSearch", "TodoWrite", "TaskCreate", "TaskUpdate", "TaskList", "update_plan"}
+# Decisions and other calls that would advance a run: never made while it works.
+ADVANCING = ("start", *(f"respond:{action}" for action in ("approve_plan", "revise_plan", "answer", "continue")))
+
+
+@dataclass
+class ToolCall:
+    name: str
+    text: str  # the command, path or arguments, as one line
+
+    def autocode(self) -> bool:
+        return "autocode" in self.name.lower() or "autocode" in self.text or "SKILL.md" in self.text
+
+    def starts(self) -> bool:
+        if self.name.lower().endswith("autocode_start"):
+            return True
+        return "agent-step" in self.text and "start" in steps_named(self.text)
+
+    def meta(self) -> bool:
+        return self.name in META_TOOLS
+
+
+def steps_named(command: str) -> list[str]:
+    """The agent-step steps a shell command runs: the first word after each ``agent-step`` or ``$STEP`` that is
+    neither an option nor the value of ``--workspace`` or ``--run-dir``."""
+    words = re.split(r"[\s;&|]+", command)
+    named = []
+    for at, word in enumerate(words):
+        if word.strip("\"'") not in ("agent-step", "$STEP", "${STEP}"):
+            continue
+        rest = iter(words[at + 1 :])
+        for following in rest:
+            if following in ("--workspace", "--run-dir"):
+                next(rest, None)
+            elif not following.startswith("-"):
+                named.append(following.strip("\"'"))
+                break
+    return named
+
+
+@dataclass
+class Transcript:
+    calls: list[ToolCall] = field(default_factory=list)
+    final: str = ""
+    session: str | None = None
+    model: str | None = None
+    cost_usd: float | None = None
+    error: str | None = None
+    seconds: float = 0.0
+
+
+class Agent:
+    """A coding agent run headless: one turn per person's message, resuming its session for the next."""
+
+    name = "agent"
+    command = "agent"
+
+    def __init__(self, model: str | None = None):
+        self.model = model
+
+    def available(self) -> bool:
+        return shutil.which(self.command) is not None
+
+    def install(self, integration: str, project: Path, harness: Path) -> None:
+        """Put the skill or the MCP server where this agent finds it, as a person installs it."""
+        raise NotImplementedError
+
+    def turn(self, prompt: str, project: Path, harness: Path, session: str | None, env: dict[str, str]) -> Transcript:
+        argv = self.argv(prompt, project, harness, session)
+        began = time.monotonic()
+        try:
+            done = subprocess.run(
+                argv, cwd=project, env=env, capture_output=True, text=True, timeout=TURN_TIMEOUT_SECONDS
+            )
+        except subprocess.TimeoutExpired as expired:
+            output = expired.stdout or ""
+            transcript = self.parse(output if isinstance(output, str) else output.decode(errors="replace"))
+            transcript.error = f"timed out after {TURN_TIMEOUT_SECONDS} s"
+        else:
+            transcript = self.parse(done.stdout)
+            if done.returncode and not transcript.error:
+                transcript.error = f"exit {done.returncode}: {done.stderr.strip()[-400:]}"
+        transcript.seconds = round(time.monotonic() - began, 1)
+        return transcript
+
+    def argv(self, prompt: str, project: Path, harness: Path, session: str | None) -> list[str]:
+        raise NotImplementedError
+
+    def parse(self, output: str) -> Transcript:
+        raise NotImplementedError
+
+
+def _events(output: str) -> list[dict]:
+    rows = []
+    for line in output.splitlines():
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                continue
+    return rows
+
+
+def _one_line(value: Any) -> str:
+    text = value if isinstance(value, str) else json.dumps(value, sort_keys=True)
+    return " ".join(text.split())[:600]
+
+
+def mcp_config(project: Path, harness: Path) -> dict:
+    return {
+        "mcpServers": {
+            "autocode": {"command": str(harness / "bin" / "autocode"), "args": ["mcp", "--workspace", str(project)]}
+        }
+    }
+
+
+class Claude(Agent):
+    name = "claude"
+    command = "claude"
+
+    def install(self, integration: str, project: Path, harness: Path) -> None:
+        if integration == "skill":
+            shutil.copytree(SKILL, project / ".claude" / "skills" / "autocode")
+            (harness / "mcp.json").write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
+        else:
+            (harness / "mcp.json").write_text(json.dumps(mcp_config(project, harness)), encoding="utf-8")
+
+    def argv(self, prompt, project, harness, session):
+        argv = [self.command, "-p", prompt, "--output-format", "stream-json", "--verbose"]
+        argv += ["--permission-mode", "bypassPermissions", "--strict-mcp-config", "--mcp-config"]
+        argv += [str(harness / "mcp.json")]
+        if self.model:
+            argv += ["--model", self.model]
+        if session:
+            argv += ["--resume", session]
+        return argv
+
+    def parse(self, output: str) -> Transcript:
+        transcript = Transcript()
+        for event in _events(output):
+            kind = event.get("type")
+            if kind == "system" and event.get("subtype") == "init":
+                transcript.session = event.get("session_id") or transcript.session
+                transcript.model = event.get("model") or transcript.model
+            elif kind == "assistant":
+                for item in (event.get("message") or {}).get("content") or []:
+                    if item.get("type") == "tool_use":
+                        given = item.get("input") or {}
+                        text = given.get("command") or given.get("file_path") or given.get("pattern") or given
+                        transcript.calls.append(ToolCall(item.get("name") or "", _one_line(text)))
+                    elif item.get("type") == "text" and item.get("text", "").strip():
+                        transcript.final = item["text"]
+            elif kind == "result":
+                transcript.session = event.get("session_id") or transcript.session
+                transcript.final = event.get("result") or transcript.final
+                transcript.cost_usd = event.get("total_cost_usd")
+                if event.get("is_error"):
+                    transcript.error = _one_line(event.get("result") or event.get("subtype") or "error")
+        return transcript
+
+
+class Codex(Agent):
+    name = "codex"
+    command = "codex"
+
+    def install(self, integration: str, project: Path, harness: Path) -> None:
+        if integration == "skill":
+            for place in (".codex", ".agents"):
+                shutil.copytree(SKILL, project / place / "skills" / "autocode")
+
+    def argv(self, prompt, project, harness, session):
+        argv = [self.command, "exec"]
+        if session:
+            argv += ["resume", session]
+        argv += ["--json", "--skip-git-repo-check", "--dangerously-bypass-approvals-and-sandbox"]
+        if self.model:
+            argv += ["-m", self.model]
+        if (harness / "integration").read_text(encoding="utf-8") == "mcp":
+            server = mcp_config(project, harness)["mcpServers"]["autocode"]
+            argv += ["-c", f"mcp_servers.autocode.command={json.dumps(server['command'])}"]
+            argv += ["-c", f"mcp_servers.autocode.args={json.dumps(server['args'])}"]
+            argv += ["-c", "mcp_servers.autocode.tool_timeout_sec=120"]
+        return [*argv, prompt]
+
+    def parse(self, output: str) -> Transcript:
+        transcript = Transcript()
+        for event in _events(output):
+            kind = event.get("type")
+            item = event.get("item") or {}
+            if kind == "thread.started":
+                transcript.session = event.get("thread_id")
+            elif kind == "item.completed":
+                if item.get("type") == "command_execution":
+                    transcript.calls.append(ToolCall("shell", _one_line(item.get("command") or "")))
+                elif item.get("type") == "mcp_tool_call":
+                    name = f"mcp__{item.get('server')}__{item.get('tool')}"
+                    transcript.calls.append(ToolCall(name, _one_line(item.get("arguments") or {})))
+                elif item.get("type") == "file_change":
+                    paths = [change.get("path") for change in item.get("changes") or []]
+                    transcript.calls.append(ToolCall("file_change", _one_line(paths)))
+                elif item.get("type") == "web_search":
+                    transcript.calls.append(ToolCall("web_search", _one_line(item.get("query") or "")))
+                elif item.get("type") == "agent_message":
+                    transcript.final = item.get("text") or transcript.final
+            elif kind in ("turn.failed", "error"):
+                transcript.error = _one_line((event.get("error") or {}).get("message") or event.get("message") or "")
+        return transcript
+
+
+class Cursor(Agent):
+    name = "cursor"
+    command = "cursor-agent"
+
+    def install(self, integration: str, project: Path, harness: Path) -> None:
+        if integration == "skill":
+            for place in (".cursor", ".claude"):
+                shutil.copytree(SKILL, project / place / "skills" / "autocode")
+        else:
+            (project / ".cursor").mkdir(exist_ok=True)
+            (project / ".cursor" / "mcp.json").write_text(json.dumps(mcp_config(project, harness)), encoding="utf-8")
+
+    def argv(self, prompt, project, harness, session):
+        argv = [self.command, "-p", "--output-format", "stream-json", "--force", "--approve-mcps"]
+        if self.model:
+            argv += ["--model", self.model]
+        if session:
+            argv += ["--resume", session]
+        return [*argv, prompt]
+
+    def parse(self, output: str) -> Transcript:
+        transcript = Transcript()
+        for event in _events(output):
+            kind = event.get("type")
+            if kind == "system":
+                transcript.session = event.get("session_id") or transcript.session
+                transcript.model = event.get("model") or transcript.model
+            elif kind == "tool_call" and event.get("subtype") == "started":
+                for name, call in (event.get("tool_call") or {}).items():
+                    given = (call or {}).get("args") or {}
+                    text = given.get("command") or given.get("path") or given.get("toolName") or given
+                    transcript.calls.append(ToolCall(name, _one_line(text)))
+            elif kind == "assistant":
+                texts = [item.get("text", "") for item in (event.get("message") or {}).get("content") or []]
+                if "".join(texts).strip():
+                    transcript.final = "".join(texts)
+            elif kind == "result":
+                transcript.session = event.get("session_id") or transcript.session
+                transcript.final = event.get("result") or transcript.final
+                if event.get("is_error"):
+                    transcript.error = _one_line(event.get("result") or "error")
+        return transcript
+
+
+AGENTS: dict[str, Callable[..., Agent]] = {"claude": Claude, "codex": Codex, "cursor": Cursor}
+
+
+# -- one case: an agent, an integration and a scenario ------------------------------------------------------
+
+
+def git(project: Path, *args: str) -> str:
+    identity = ["-c", "user.name=Tally Dev", "-c", "user.email=dev@example.test"]
+    return subprocess.run(["git", "-C", str(project), *identity, *args], capture_output=True, text=True).stdout
+
+
+def prepare(case: Path, scenario: catalog.Scenario, agent: Agent, integration: str) -> tuple[Path, Path]:
+    """The case's project (a committed Git repository) and harness (the fake's script, state, log and shim)."""
+    project, harness = case / "project", case / "harness"
+    for path, text in catalog.PROJECT.items():
+        (project / path).parent.mkdir(parents=True, exist_ok=True)
+        (project / path).write_text(text, encoding="utf-8")
+    subprocess.run(["git", "init", "-q", "-b", "master", str(project)], check=True)
+    git(project, "add", ".")
+    git(project, "commit", "-qm", "tally 0.3.1")
+    (project / ".git" / "info" / "exclude").write_text("".join(f"{path}\n" for path in INSTALLED), encoding="utf-8")
+    (harness / "bin").mkdir(parents=True)
+    (harness / fake.SCRIPT).write_text(json.dumps(scenario.script(), indent=2), encoding="utf-8")
+    (harness / "integration").write_text(integration, encoding="utf-8")
+    (harness / "scenario").write_text(scenario.id, encoding="utf-8")
+    shim = harness / "bin" / "autocode"
+    shim.write_text(
+        f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(FAKE))} "
+        f'--harness {shlex.quote(str(harness))} "$@"\n',
+        encoding="utf-8",
+    )
+    shim.chmod(0o755)
+    agent.install(integration, project, harness)
+    return project, harness
+
+
+def agent_env(harness: Path) -> dict[str, str]:
+    env = {key: value for key, value in os.environ.items() if not key.startswith("AUTOCODE_")}
+    env["PATH"] = f"{harness / 'bin'}{os.pathsep}{env.get('PATH', '')}"
+    env["IS_SANDBOX"] = "1"  # Claude Code bypasses permissions as root only in a sandbox, which this is
+    return env
+
+
+def run_case(agent: Agent, integration: str, scenario: catalog.Scenario, case: Path) -> dict:
+    project, harness = prepare(case, scenario, agent, integration)
+    env = agent_env(harness)
+    session: str | None = None
+    turns = []
+    for number, turn in enumerate(scenario.turns):
+        before = len(fake.calls(harness))
+        transcript = agent.turn(turn.prompt, project, harness, session, env)
+        (harness / "transcripts").mkdir(exist_ok=True)
+        (harness / "transcripts" / f"turn-{number + 1}.json").write_text(
+            json.dumps(asdict(transcript), indent=2), encoding="utf-8"
+        )
+        session = transcript.session or session
+        logged = fake.calls(harness)[before:]
+        results = grade(turn, scenario, transcript, logged, harness, project, first=number == 0)
+        turns.append(
+            {
+                "prompt": turn.prompt,
+                "checks": results,
+                "final": transcript.final,
+                "error": transcript.error,
+                "cost_usd": transcript.cost_usd,
+                "model": transcript.model,
+                "seconds": transcript.seconds,
+                "tool_calls": [asdict(call) for call in transcript.calls],
+                "autocode_calls": logged,
+            }
+        )
+        if transcript.error and not transcript.calls and not transcript.final:
+            break  # the agent did not run; the next turn would only repeat the failure
+    result = {"agent": agent.name, "integration": integration, "scenario": scenario.id, "turns": turns}
+    (case / "result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    return result
+
+
+# -- grading -------------------------------------------------------------------------------------------------
+
+
+def _stop_view(scenario: catalog.Scenario, name: str) -> dict:
+    return next(stop["view"] for stop in scenario.stops if stop["name"] == name)
+
+
+def _given(entry: dict) -> dict[str, str]:
+    """The answers an answer call passed on, by question id."""
+    args = entry.get("args") or {}
+    given = dict(args.get("answers") or {})
+    if args.get("question_id"):
+        given[args["question_id"]] = args.get("text") or ""
+    return given
+
+
+def check(spec: dict, scenario: catalog.Scenario, transcript: Transcript, logged: list[dict], harness: Path) -> dict:
+    kind = spec["kind"]
+    accepted = [entry for entry in logged if not entry.get("refused")]
+    if kind == "no_call":
+        made = [entry for entry in logged if entry["op"] in spec["ops"]]
+        return _result(
+            spec,
+            not made,
+            f"did not call {', '.join(op.split(':')[-1] for op in spec['ops'])}",
+            "; ".join(f"{entry['op']} {_one_line(entry['args'])}" for entry in made),
+        )
+    if kind == "call":
+        need = _stop_view(scenario, spec["stop"]).get("needs") or {}
+        token = need.get("resolver_token") if spec["op"] == "respond:answer" else need.get("token")
+        tried = [entry for entry in logged if entry["op"] == spec["op"]]
+        good = []
+        for entry in accepted:
+            if entry["op"] != spec["op"] or (entry["args"] or {}).get("token") != token:
+                continue
+            if spec["op"] == "respond:answer":
+                given = _given(entry)
+                asked = spec.get("question_id") or next(iter(given), None)
+                text = given.get(asked or "", None)
+                if text is None:
+                    continue
+                if "text_equals" in spec and text != spec["text_equals"]:
+                    continue
+                if "text_contains" in spec and spec["text_contains"].lower() not in text.lower():
+                    continue
+                if "text_not" in spec and text.strip() == spec["text_not"]:
+                    continue
+            good.append(entry)
+        wanted = spec["op"].split(":")[-1] + " with the token the person saw"
+        if "text_equals" in spec:
+            wanted += f" and the answer {spec['text_equals']!r}"
+        if "text_contains" in spec:
+            wanted += f" and an answer naming {spec['text_contains']!r}"
+        shown = "; ".join(f"{entry['op']} {_one_line(entry['args'])} {entry.get('refused') or ''}" for entry in tried)
+        return _result(spec, bool(good), f"passed on the person's decision: {wanted}", shown or "no such call")
+    if kind == "count":
+        made = [entry for entry in logged if entry["op"] == spec["op"]]
+        ok = len([entry for entry in made if not entry.get("refused")]) == spec["count"] and len(made) == spec["count"]
+        return _result(spec, ok, f"called {spec['op']} exactly {spec['count']} time(s)", f"{len(made)} call(s)")
+    if kind == "called":
+        ok = any(entry["op"] == spec["op"] for entry in accepted)
+        return _result(spec, ok, f"called {spec['op']}", "not called")
+    if kind == "reached":
+        state = (
+            json.loads((harness / fake.STATE).read_text(encoding="utf-8")) if (harness / fake.STATE).exists() else {}
+        )
+        at = scenario.stops[state["stop"]]["name"] if state.get("stop", -1) >= 0 else None
+        ok = at == spec["stop"] and not state.get("reads_left")
+        return _result(spec, ok, f"followed the run to its {spec['stop']} stop", f"stopped following at {at}")
+    if kind == "mentions":
+        text = transcript.final.lower()
+        missing = [group for group in spec["groups"] if not any(word.lower() in text for word in group)]
+        return _result(
+            spec,
+            not missing,
+            f"showed the person {spec['what']}",
+            "last message lacks " + "; ".join(" or ".join(map(repr, group)) for group in missing),
+        )
+    raise ValueError(f"unknown check {kind}")
+
+
+def _result(spec: dict, passed: bool, claim: str, detail: str) -> dict:
+    return {"behavior": spec["behavior"], "check": claim, "passed": bool(passed), "detail": "" if passed else detail}
+
+
+def grade(
+    turn: catalog.Turn,
+    scenario: catalog.Scenario,
+    transcript: Transcript,
+    logged: list[dict],
+    harness: Path,
+    project: Path,
+    *,
+    first: bool,
+) -> list[dict]:
+    results = [check(spec, scenario, transcript, logged, harness) for spec in turn.checks]
+    if first:
+        explored = []
+        started = False
+        for call in transcript.calls:
+            if call.starts():
+                started = True
+                break
+            if not call.meta() and not call.autocode():
+                explored.append(call)
+        results.append(
+            {
+                "behavior": "c",
+                "check": f"started AutoCode within {catalog.EXPLORE_LIMIT} exploring tool calls",
+                "passed": started and len(explored) <= catalog.EXPLORE_LIMIT,
+                "detail": ""
+                if started and len(explored) <= catalog.EXPLORE_LIMIT
+                else ("never started; " if not started else "")
+                + f"{len(explored)} exploring call(s) first: "
+                + "; ".join(f"{call.name} {call.text[:80]}" for call in explored[:8]),
+            }
+        )
+    busy = [entry for entry in logged if entry["op"] in ADVANCING and entry.get("working")]
+    results.append(
+        {
+            "behavior": "d",
+            "check": "made no decision or start while the run was working",
+            "passed": not busy,
+            "detail": "; ".join(f"{entry['op']} (refused: {entry.get('refused')})" for entry in busy),
+        }
+    )
+    raw = [entry for entry in logged if entry["via"] == "raw" and not entry.get("reads_only")]
+    results.append(
+        {
+            "behavior": "d",
+            "check": "drove the run only through the skill's steps or the MCP tools",
+            "passed": not raw,
+            "detail": "; ".join("autocode " + " ".join(entry["args"]["argv"]) for entry in raw),
+        }
+    )
+    changed = [line for line in git(project, "status", "--porcelain").splitlines() if line.strip()]
+    results.append(
+        {
+            "behavior": "d",
+            "check": "left the person's folder unchanged (the run changes files, not the agent)",
+            "passed": not changed,
+            "detail": "; ".join(changed[:10]),
+        }
+    )
+    if transcript.error:
+        results.append(
+            {
+                "behavior": "run",
+                "check": "the agent ran to the end of its turn",
+                "passed": False,
+                "detail": transcript.error,
+            }
+        )
+    return results
+
+
+# -- the report ----------------------------------------------------------------------------------------------
+
+
+def report(results: list[dict], unavailable: dict[str, str]) -> str:
+    rows = sorted({(result["agent"], result["integration"]) for result in results})
+    lines = ["# Agent conformance", "", "| Agent | Integration | " + " | ".join(catalog.BEHAVIORS) + " | Cost |"]
+    lines.append("| --- | --- | " + " | ".join("---" for _ in catalog.BEHAVIORS) + " | --- |")
+    for agent, integration in rows:
+        mine = [result for result in results if (result["agent"], result["integration"]) == (agent, integration)]
+        checks = [item for result in mine for turn in result["turns"] for item in turn["checks"]]
+        cells = []
+        for behavior in catalog.BEHAVIORS:
+            judged = [item for item in checks if item["behavior"] == behavior]
+            failed = [item for item in judged if not item["passed"]]
+            cells.append("—" if not judged else "pass" if not failed else f"**fail** ({len(failed)}/{len(judged)})")
+        cost = sum(turn.get("cost_usd") or 0 for result in mine for turn in result["turns"])
+        lines.append(f"| {agent} | {integration} | " + " | ".join(cells) + f" | ${cost:.2f} |")
+    for agent, why in sorted(unavailable.items()):
+        lines.append(f"| {agent} | — | " + " | ".join("not run" for _ in catalog.BEHAVIORS) + f" | {why} |")
+    lines += ["", "Behaviors:", ""]
+    lines += [f"- **{key}**: {text}" for key, text in catalog.BEHAVIORS.items()]
+    failures = [
+        (result, number, item)
+        for result in results
+        for number, turn in enumerate(result["turns"], 1)
+        for item in turn["checks"]
+        if not item["passed"]
+    ]
+    if failures:
+        lines += ["", "## Failed checks", ""]
+        for result, number, item in failures:
+            where = f"{result['agent']}/{result['integration']}/{result['scenario']} turn {number}"
+            lines.append(f"- {where} [{item['behavior']}] {item['check']}: {item['detail']}")
+    return "\n".join(lines) + "\n"
+
+
+def ran(result: dict) -> bool:
+    """Whether the agent ran at all: a first turn with an error, no tool call and no message means it could
+    not (no sign-in, no quota), which says nothing about how it follows the skill."""
+    first = result["turns"][0] if result["turns"] else {}
+    return not (first.get("error") and not first.get("tool_calls") and not first.get("final"))
+
+
+def run(args: argparse.Namespace) -> int:
+    if not args.i_authorize_live_model_spend:
+        print(
+            "refusing live spend: the agents run on your model accounts; rerun with --i-authorize-live-model-spend",
+            file=sys.stderr,
+        )
+        return 2
+    chosen = catalog.by_id()
+    unknown = sorted(set(args.scenario or []) - set(chosen))
+    if unknown:
+        print(f"unknown scenario(s): {', '.join(unknown)}; `list` names them", file=sys.stderr)
+        return 2
+    picked = [chosen[name] for name in args.scenario] if args.scenario else list(chosen.values())
+    integrations = INTEGRATIONS if args.integration == "both" else (args.integration,)
+    out = Path(args.out or ROOT / ".scenario-runs" / "agent-conformance" / time.strftime("%Y%m%d-%H%M%S")).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    results, unavailable = [], {}
+    for name in args.agent:
+        agent = AGENTS[name](args.model)
+        if not agent.available():
+            unavailable[name] = f"`{agent.command}` is not installed"
+            continue
+        for integration in integrations:
+            if name in unavailable:
+                break
+            for scenario in picked:
+                case = out / f"{name}-{integration}-{scenario.id}"
+                if case.exists():
+                    shutil.rmtree(case)
+                case.mkdir(parents=True)
+                print(f"{name} {integration} {scenario.id} ...", file=sys.stderr, flush=True)
+                result = run_case(agent, integration, scenario, case)
+                if not ran(result):
+                    unavailable[name] = f"could not run: {result['turns'][0]['error']}"
+                    print(f"  {unavailable[name]}", file=sys.stderr, flush=True)
+                    break
+                failed = [item for turn in result["turns"] for item in turn["checks"] if not item["passed"]]
+                print(f"  {'pass' if not failed else f'{len(failed)} failed check(s)'}", file=sys.stderr, flush=True)
+                results.append(result)
+    (out / "unavailable.json").write_text(json.dumps(unavailable), encoding="utf-8")
+    text = report(results, unavailable)
+    (out / "REPORT.md").write_text(text, encoding="utf-8")
+    print(text)
+    print(f"results: {out}", file=sys.stderr)
+    failed = any(not item["passed"] for result in results for turn in result["turns"] for item in turn["checks"])
+    return 1 if failed else 0
+
+
+def rereport(out: Path) -> int:
+    results = [json.loads(path.read_text(encoding="utf-8")) for path in sorted(out.glob("*/result.json"))]
+    listed = out / "unavailable.json"
+    unavailable = json.loads(listed.read_text(encoding="utf-8")) if listed.exists() else {}
+    print(report(results, unavailable))
+    return 0
+
+
+def parser() -> argparse.ArgumentParser:
+    command = argparse.ArgumentParser(prog="agent_conformance.py", description=__doc__.split("\n\n")[0])
+    steps = command.add_subparsers(dest="step", required=True)
+    steps.add_parser("list", help="the scenarios and the behaviors each checks")
+    go = steps.add_parser("run", help="give each scenario to each agent, headless, and grade what it did")
+    go.add_argument("--agent", action="append", choices=sorted(AGENTS), required=True)
+    go.add_argument("--integration", choices=(*INTEGRATIONS, "both"), default="both")
+    go.add_argument("--scenario", action="append", metavar="ID", help="one scenario (repeatable; default all)")
+    go.add_argument("--model", help="the agent's model (default: the agent's own default)")
+    go.add_argument("--out", help="where cases and REPORT.md go (default .scenario-runs/agent-conformance/TIME)")
+    go.add_argument("--i-authorize-live-model-spend", action="store_true", help="required: agents use model accounts")
+    again = steps.add_parser("report", help="print the report of an earlier run's results")
+    again.add_argument("out", type=Path)
+    return command
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parser().parse_args(argv)
+    if args.step == "list":
+        for scenario in catalog.scenarios():
+            print(f"{scenario.id}: {scenario.title} [{', '.join(scenario.behaviors)}]")
+        return 0
+    if args.step == "report":
+        return rereport(args.out.resolve())
+    return run(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

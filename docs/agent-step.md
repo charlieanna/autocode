@@ -47,6 +47,9 @@ shows you these at each stop.
   question that confirms what Requirements understood, the agent passes the question's
   `proposed_default` (`plan` for that confirmation): any other words are read as a change,
   so Requirements runs again and asks once more.
+  When a question asks something the repository shows (the test command, where a setting lives), the
+  agent looks it up and shows what it found beside the question as a suggestion; the answer is still yours
+  (owner decision 2026-12-01). [Agent conformance](agent-conformance.md) checks that agents do these things.
 - **Continue** works only when `needs.kind` is `continue`: the run needs nothing
   from anyone.
 - **Pause** (`pause`, or `stop_now` to end the running step at once) works only

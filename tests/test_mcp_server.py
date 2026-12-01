@@ -229,6 +229,8 @@ class ProtocolTests(unittest.TestCase):
         self.assertIn(json.dumps(server["args"]), (ROOT / "docs" / "agent-step.md").read_text(encoding="utf-8"))
         self.assertIn("compile every decision", mcp.INSTRUCTIONS)
         self.assertIn("proposed_default", mcp.INSTRUCTIONS)
+        self.assertIn("When a question asks something the repository shows", mcp.INSTRUCTIONS)
+        self.assertIn("pass it on only when the person agrees", mcp.INSTRUCTIONS)
         self.assertIn("earlier chat turns", mcp.TOOLS[0]["inputSchema"]["properties"]["brief"]["description"])
 
     def test_a_waiting_call_sends_progress_only_to_a_client_that_asked_for_it(self):

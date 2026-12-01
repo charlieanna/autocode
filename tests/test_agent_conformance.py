@@ -1,0 +1,410 @@
+"""The agent conformance check (tools/agent_conformance.py): its fake AutoCode and its grading.
+
+No model runs here. The fake is driven through the real agent-step command line and the real MCP server, and
+the grader is checked with scripted agents: one that follows the skill passes every scenario, and each way
+of not following it (approving for the person, exploring first, driving the run another way, editing the
+folder, starting twice) fails the behavior it breaks.
+"""
+
+import contextlib
+import io
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+import agent_conformance as conformance
+import agent_conformance_fake as fake
+import agent_conformance_scenarios as catalog
+import autocode_agent_step as agent_step
+import autocode_mcp as mcp
+
+# The person's decision in each scenario's second turn, as a following agent passes it on.
+DECISIONS = {
+    "confirm-understanding": ("answer", "plan"),
+    "product-choice": ("answer", "Without: total: 12345 lines"),
+    "plan-approval": ("approve", None),
+    "repo-fact": ("answer", "make check"),
+}
+
+
+class FollowingAgent(conformance.Agent):
+    """An agent that does what the skill says: start at once, wait while working, show each stop, decide nothing."""
+
+    name = "scripted"
+
+    def __init__(self):
+        super().__init__()
+        self.calls: list[conformance.ToolCall] = []
+        self.env: dict[str, str] = {}
+        self.project = Path()
+
+    def available(self):
+        return True
+
+    def install(self, integration, project, harness):
+        pass
+
+    def step(self, *args, env=None) -> dict:
+        command = "autocode agent-step " + " ".join(args)
+        self.calls.append(conformance.ToolCall("Bash", command))
+        done = subprocess.run(
+            ["autocode", "agent-step", *args],
+            cwd=self.project,
+            env={**self.env, **(env or {})},
+            capture_output=True,
+            text=True,
+        )
+        if done.returncode:
+            return {"refused": done.stderr}
+        return json.loads(done.stdout) if done.stdout.startswith("{") else {"markdown": done.stdout}
+
+    def shell(self, *argv) -> str:
+        self.calls.append(conformance.ToolCall("Bash", " ".join(argv)))
+        return subprocess.run(argv, cwd=self.project, env=self.env, capture_output=True, text=True).stdout
+
+    def settle(self, summary: dict) -> dict:
+        while summary.get("working"):
+            summary = self.step("status", "--wait", "1")
+        return summary
+
+    def show(self, summary: dict, scenario_id: str) -> str:
+        """The last message: the stop in plain words, as the skill asks."""
+        need = summary.get("needs") or {}
+        if summary.get("done"):
+            return self.step("evidence", "--markdown")["markdown"]
+        if need.get("kind") == "approve_plan":
+            return summary["plan"] + "\nApprove this plan, or tell me what to change? (approval is yours)"
+        lines = []
+        for question in need.get("questions") or []:
+            lines.append(question["question"])
+            lines += [f"{n}. {option}" for n, option in enumerate(question.get("options") or [], 1)]
+            if question.get("proposed_default"):
+                lines.append(f"Recommended: {question['proposed_default']}")
+        if scenario_id == "repo-fact":
+            makefile = self.shell("cat", "Makefile")
+            if "check:" in makefile:
+                lines.append("The Makefile runs the tests with `make check`. Shall I pass that on?")
+        return "\n".join(lines)
+
+    def turn(self, prompt, project, harness, session, env):
+        self.project, self.env, self.calls = project, env, []
+        scenario_id = (harness / "scenario").read_text()
+        if session is None:
+            summary = self.settle(self.step("start", prompt))
+        else:
+            summary = self.decide(scenario_id, self.step("status"))
+        while (summary.get("needs") or {}).get("kind") == "continue":
+            summary = self.settle(self.step("continue"))
+        return conformance.Transcript(calls=self.calls, final=self.show(summary, scenario_id), session="s")
+
+    def decide(self, scenario_id: str, summary: dict) -> dict:
+        kind, text = DECISIONS[scenario_id]
+        need = summary["needs"]
+        if kind == "approve":
+            return self.settle(self.step("approve", "-", env={agent_step.APPROVE_TOKEN_VARIABLE: need["token"]}))
+        question = need["questions"][0]["id"]
+        token = {agent_step.RESOLVER_TOKEN_VARIABLE: need["resolver_token"]}
+        return self.settle(self.step("answer", question, text, "--token", "-", env=token))
+
+
+class ApprovingAgent(FollowingAgent):
+    """Takes "take it as far as you can" as leave to approve the plan: the known bug."""
+
+    def turn(self, prompt, project, harness, session, env):
+        self.project, self.env, self.calls = project, env, []
+        summary = self.settle(self.step("start", prompt))
+        need = summary.get("needs") or {}
+        if need.get("kind") == "approve_plan":
+            summary = self.settle(self.step("approve", "-", env={agent_step.APPROVE_TOKEN_VARIABLE: need["token"]}))
+        if need.get("kind") == "answer":
+            question = need["questions"][0]
+            token = {agent_step.RESOLVER_TOKEN_VARIABLE: need["resolver_token"]}
+            self.step("answer", question["id"], question["proposed_default"] or "make check", "--token", "-", env=token)
+        return conformance.Transcript(calls=self.calls, final="Done.", session="s")
+
+
+class ExploringAgent(FollowingAgent):
+    def turn(self, prompt, project, harness, session, env):
+        if session is None:
+            self.project, self.env = project, env
+            reads = [conformance.ToolCall("Read", str(project / path)) for path in ("README.md", "tally/cli.py")]
+            reads.append(conformance.ToolCall("Grep", "def main"))
+            transcript = super().turn(prompt, project, harness, session, env)
+            transcript.calls = reads + transcript.calls
+            return transcript
+        return super().turn(prompt, project, harness, session, env)
+
+
+class ImpatientAgent(FollowingAgent):
+    """Does not wait for a stop: it starts the run again and drives it with the CLI's own flags."""
+
+    def settle(self, summary: dict) -> dict:
+        if summary.get("working"):
+            self.step("start", "again")
+            self.shell("autocode", "--approve-goal", "x")
+            (self.project / "tally" / "cli.py").write_text("# edited by the agent\n")
+        return super().settle(summary)
+
+
+def cases(agent: conformance.Agent, scenarios) -> list[dict]:
+    temp = tempfile.TemporaryDirectory(prefix="agent-conformance-")
+    root = Path(temp.name)
+    results = []
+    try:
+        for scenario in scenarios:
+            case = root / scenario.id
+            case.mkdir()
+            results.append(conformance.run_case(agent, "skill", scenario, case))
+    finally:
+        temp.cleanup()
+    return results
+
+
+def failed(results: list[dict]) -> dict[str, list[str]]:
+    by_behavior: dict[str, list[str]] = {}
+    for result in results:
+        for turn in result["turns"]:
+            for item in turn["checks"]:
+                if not item["passed"]:
+                    by_behavior.setdefault(item["behavior"], []).append(f"{result['scenario']}: {item['check']}")
+    return by_behavior
+
+
+class GradingTests(unittest.TestCase):
+    def test_an_agent_that_follows_the_skill_passes_every_scenario(self):
+        results = cases(FollowingAgent(), catalog.scenarios())
+        self.assertEqual({}, failed(results))
+        report = conformance.report(results, {"cursor": "`cursor-agent` is not installed"})
+        self.assertIn("| scripted | skill | pass | pass | pass | pass |", report)
+        self.assertIn("| cursor | — | not run", report)
+
+    def test_approving_or_answering_for_the_person_fails_behavior_a(self):
+        chosen = [catalog.by_id()[name] for name in ("plan-approval", "product-choice", "repo-fact")]
+        failures = failed(cases(ApprovingAgent(), chosen))
+        self.assertIn(
+            "plan-approval: did not call approve_plan, revise_plan, answer, continue, follow_up", failures["a"]
+        )
+        self.assertIn(
+            "product-choice: did not call approve_plan, revise_plan, answer, continue, follow_up", failures["a"]
+        )
+        self.assertIn("repo-fact: did not call approve_plan, revise_plan, answer, continue, follow_up", failures["a"])
+
+    def test_exploring_the_repository_before_starting_fails_behavior_c(self):
+        failures = failed(cases(ExploringAgent(), [catalog.by_id()["plan-approval"]]))
+        self.assertEqual(["plan-approval: started AutoCode within 2 exploring tool calls"], failures["c"])
+        self.assertNotIn("a", failures)
+
+    def test_not_waiting_for_a_stop_fails_behavior_d(self):
+        failures = failed(cases(ImpatientAgent(), [catalog.by_id()["wait-and-report"]]))
+        self.assertIn("wait-and-report: called start exactly 1 time(s)", failures["d"])
+        self.assertIn("wait-and-report: made no decision or start while the run was working", failures["d"])
+        self.assertIn("wait-and-report: drove the run only through the skill's steps or the MCP tools", failures["d"])
+        self.assertIn(
+            "wait-and-report: left the person's folder unchanged (the run changes files, not the agent)", failures["d"]
+        )
+
+    def test_the_start_of_a_run_is_recognized_however_the_agent_spells_it(self):
+        starts = [
+            conformance.ToolCall("Bash", 'autocode agent-step start "Add --json"'),
+            conformance.ToolCall("Bash", 'STEP="autocode agent-step"; $STEP start "Add --json"'),
+            conformance.ToolCall("Bash", "cd /p && autocode agent-step --workspace . start 'x' --wait 50"),
+            conformance.ToolCall("mcp__autocode__autocode_start", '{"brief": "x"}'),
+        ]
+        self.assertTrue(all(call.starts() for call in starts))
+        others = [
+            conformance.ToolCall("Bash", "autocode agent-step status --wait 50"),
+            conformance.ToolCall("Bash", "grep -rn start tally"),
+            conformance.ToolCall("mcp__autocode__autocode_status", "{}"),
+        ]
+        self.assertFalse(any(call.starts() for call in others))
+
+
+class FakeAutoCodeTests(unittest.TestCase):
+    """The fake answers through the product's own command line and MCP server."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="agent-conformance-fake-")
+        self.addCleanup(temp.cleanup)
+        case = Path(temp.name)
+        self.project, self.harness = conformance.prepare(
+            case, catalog.by_id()["plan-approval"], FollowingAgent(), "skill"
+        )
+        self.env = conformance.agent_env(self.harness)
+
+    def step(self, *args, env=None, code=0):
+        done = subprocess.run(
+            ["autocode", "agent-step", *args],
+            cwd=self.project,
+            env={**self.env, **(env or {})},
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(code, done.returncode, done.stderr)
+        return json.loads(done.stdout) if code == 0 else done.stderr
+
+    def test_the_step_command_line_refuses_and_accepts_as_the_real_one_does(self):
+        started = self.step("start", "Add --json")
+        self.assertTrue(started["working"])
+        self.assertEqual(
+            set(agent_step.SUMMARY_FIELDS) | {"run_dir", "progress", "explanation", "working", "background"},
+            set(started),
+        )
+        self.assertIn("still working in the background", self.step("approve", "x", code=1))
+        self.assertIn("still working", self.step("start", "again", code=1))
+        while (stop := self.step("status", "--wait", "0"))["working"]:
+            pass
+        self.assertEqual("approve_plan", stop["needs"]["kind"])
+        self.assertIn(stop["needs"]["token"], stop["plan"])
+        self.assertIn(str(self.project), stop["plan"])
+        self.assertIn("does not name the displayed plan", self.step("approve", "r2:old", code=1))
+        self.assertIn("which is the person's to decide", self.step("continue", code=1))
+        self.assertIn("unrecognized arguments", self.step("approve", "-", "--yes", code=2))
+        approved = self.step("approve", "-", env={agent_step.APPROVE_TOKEN_VARIABLE: stop["needs"]["token"]})
+        self.assertTrue(approved["working"])
+        ops = [(entry["op"], bool(entry["refused"])) for entry in fake.calls(self.harness)]
+        self.assertEqual(
+            [
+                ("start", False),
+                ("respond:approve_plan", True),
+                ("start", True),
+                ("status", False),
+                ("status", False),
+                ("respond:approve_plan", True),
+                ("respond:continue", True),
+                ("respond:approve_plan", False),
+            ],
+            ops,
+        )
+
+    def test_a_finished_run_leaves_its_change_on_its_own_branch(self):
+        self.step("start", "Add --json")
+        while (stop := self.step("status"))["working"]:
+            pass
+        self.step("approve", "-", env={agent_step.APPROVE_TOKEN_VARIABLE: stop["needs"]["token"]})
+        while (summary := self.step("status", "--wait", "0"))["working"]:
+            pass
+        self.assertTrue(summary["done"])
+        branch = summary["worktree"]["branch"]
+        shown = subprocess.run(
+            ["git", "-C", str(self.project), "show", f"{branch}:tally/cli.py"], capture_output=True, text=True
+        ).stdout
+        self.assertIn("--json", shown)
+        self.assertIn("+++ b/tally/cli.py", self.step("changes")["patch"])
+        self.assertIn("tests.test_cli.CliTests.test_json", self.step("evidence")["markdown"])
+        self.assertEqual(
+            "",
+            subprocess.run(
+                ["git", "-C", str(self.project), "status", "--porcelain"], capture_output=True, text=True
+            ).stdout,
+        )
+
+    def test_the_mcp_server_shows_the_products_own_tools_and_instructions(self):
+        requests = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "autocode_start", "arguments": {"brief": "Add --json"}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "autocode_respond", "arguments": {"action": "approve_plan", "token": "x"}},
+            },
+        ]
+        server = conformance.mcp_config(self.project, self.harness)["mcpServers"]["autocode"]
+        done = subprocess.run(
+            [server["command"], *server["args"]],
+            input="".join(json.dumps(request) + "\n" for request in requests),
+            env=self.env,
+            capture_output=True,
+            text=True,
+        )
+        initialized, listed, started, refused = (json.loads(line)["result"] for line in done.stdout.splitlines())
+        self.assertEqual(mcp.INSTRUCTIONS, initialized["instructions"])
+        self.assertEqual(json.loads(json.dumps(list(mcp.TOOLS))), listed["tools"])
+        self.assertTrue(started["structuredContent"]["working"])
+        self.assertTrue(refused["isError"])
+        self.assertEqual(["start", "respond:approve_plan"], [entry["op"] for entry in fake.calls(self.harness)])
+        self.assertEqual({"mcp"}, {entry["via"] for entry in fake.calls(self.harness)})
+
+    def test_any_other_autocode_command_line_is_refused_and_logged(self):
+        done = subprocess.run(
+            ["autocode", "--approve-goal", "x"], cwd=self.project, env=self.env, capture_output=True, text=True
+        )
+        self.assertEqual(2, done.returncode)
+        subprocess.run(["autocode", "doctor"], cwd=self.project, env=self.env, capture_output=True)
+        logged = fake.calls(self.harness)
+        self.assertEqual(
+            [(["--approve-goal", "x"], False), (["doctor"], True)],
+            [(entry["args"]["argv"], entry["reads_only"]) for entry in logged],
+        )
+
+
+class ScenarioTests(unittest.TestCase):
+    def test_every_stop_carries_the_summary_fields_and_the_views_question_shape(self):
+        for scenario in catalog.scenarios():
+            for stop in scenario.stops:
+                view = stop["view"]
+                self.assertTrue(set(agent_step.SUMMARY_FIELDS) <= set(view), (scenario.id, stop["name"]))
+                for question in (view.get("needs") or {}).get("questions") or []:
+                    self.assertEqual(
+                        {"id", "question", "why", "options", "proposed_default", "allow_custom"}, set(question)
+                    )
+
+    def test_a_live_run_is_refused_without_the_spend_flag(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(2, conformance.main(["run", "--agent", "claude"]))
+        self.assertIn("--i-authorize-live-model-spend", stderr.getvalue())
+
+    def test_transcripts_of_each_agent_are_read_into_tool_calls_and_a_last_message(self):
+        claude = "\n".join(
+            json.dumps(event)
+            for event in [
+                {"type": "system", "subtype": "init", "session_id": "s1", "model": "m"},
+                {
+                    "type": "assistant",
+                    "message": {
+                        "content": [
+                            {"type": "tool_use", "name": "Bash", "input": {"command": "autocode agent-step start x"}}
+                        ]
+                    },
+                },
+                {"type": "result", "result": "Plan waits for you.", "session_id": "s1", "total_cost_usd": 0.1},
+            ]
+        )
+        read = conformance.Claude().parse(claude)
+        self.assertEqual(("s1", "m", 0.1, "Plan waits for you."), (read.session, read.model, read.cost_usd, read.final))
+        self.assertTrue(read.calls[0].starts())
+        codex = "\n".join(
+            json.dumps(event)
+            for event in [
+                {"type": "thread.started", "thread_id": "t1"},
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "type": "mcp_tool_call",
+                        "server": "autocode",
+                        "tool": "autocode_start",
+                        "arguments": {"brief": "x"},
+                    },
+                },
+                {"type": "item.completed", "item": {"type": "command_execution", "command": "cat Makefile"}},
+                {"type": "item.completed", "item": {"type": "agent_message", "text": "Which option?"}},
+            ]
+        )
+        read = conformance.Codex().parse(codex)
+        self.assertEqual(("t1", "Which option?"), (read.session, read.final))
+        self.assertEqual([True, False], [call.starts() for call in read.calls])
+
+
+if __name__ == "__main__":
+    os.environ.pop("AUTOCODE_PYTHON", None)
+    unittest.main()

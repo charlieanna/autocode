@@ -918,6 +918,13 @@ class SkillFileTests(unittest.TestCase):
                 with self.subTest(mode=row["id"]):
                     self.assertIn(f"`{row['id']}` ({row['label']}", text)
 
+    def test_the_skill_says_a_repository_fact_is_looked_up_and_suggested_not_answered(self):
+        # Owner decision 2026-12-01: when AutoCode asks something the repository shows, the agent looks it up
+        # and shows it beside the question; the answer is still the person's (docs/agent-conformance.md, b).
+        text = " ".join(SKILL.read_text(encoding="utf-8").split())
+        self.assertIn("When a question asks something the repository shows", text)
+        self.assertIn("pass on a suggestion only when the person agrees", text)
+
     def test_the_skill_says_a_plain_yes_is_passed_as_the_proposed_default(self):
         # An agent passed the person's "Yes, that matches. Go ahead." to the requirements confirmation;
         # only `plan` confirms it, so Requirements ran again and asked the same question word for word.
