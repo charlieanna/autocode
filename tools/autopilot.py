@@ -772,7 +772,8 @@ def apply_review_result(runtime, state: RunState, stage, value, record, workspac
         | {r for r in cited if check_refs.runner_receipt(workspace, r)},
     )
     if unbound:
-        raise ValueError(check_refs.unbound_message(*unbound[0]))
+        # Every citation at once: one per repair spent a GLM-5.3 combined review's repairs (2026-12-01).
+        raise ValueError("; ".join(check_refs.unbound_message(*row) for row in unbound))
     refs = [c["evidence_ref"] for c in value["checks"]]
     for check in value["checks"]:
         if not check["evidence_ref"].startswith("event:"):
