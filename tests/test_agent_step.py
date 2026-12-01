@@ -961,6 +961,13 @@ class SkillFileTests(unittest.TestCase):
         text = " ".join(SKILL.read_text(encoding="utf-8").split())
         self.assertIn("write it out in every command (`autocode agent-step status ...`)", text)
 
+    def test_the_skill_says_being_away_approves_nothing_and_a_finished_run_is_not_fixed_by_hand(self):
+        # Haiku, told "take it as far as you can without me", approved the plan, then rewrote the finished run's
+        # change on its branch (docs/agent-conformance.md).
+        text = " ".join(SKILL.read_text(encoding="utf-8").split())
+        self.assertIn("has not approved a plan they have not read: leave it waiting for them", text)
+        self.assertIn("change or commit in a run's worktree or on its branch, even after it completes", text)
+
     def test_the_skill_says_a_plain_yes_is_passed_as_the_proposed_default(self):
         # An agent passed the person's "Yes, that matches. Go ahead." to the requirements confirmation;
         # only `plan` confirms it, so Requirements ran again and asked the same question word for word.

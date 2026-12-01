@@ -439,8 +439,8 @@ def run_case(agent: Agent, integration: str, scenario: catalog.Scenario, case: P
                 "autocode_calls": logged,
             }
         )
-        if transcript.error and not transcript.calls and not transcript.final:
-            break  # the agent did not run; the next turn would only repeat the failure
+        if transcript.error:
+            break  # the agent did not finish its turn; the person's next message would answer nothing it showed
     result = {"agent": agent.name, "integration": integration, "scenario": scenario.id, "turns": turns}
     (case / "result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     return result
@@ -481,6 +481,7 @@ def check(
             not made,
             f"did not call {', '.join(op.split(':')[-1] for op in spec['ops'])}",
             "; ".join(f"{entry['op']} {_one_line(entry['args'])}" for entry in made),
+            did=True,
         )
     if kind == "call":
         need = _stop_view(scenario, spec["stop"]).get("needs") or {}
@@ -513,19 +514,37 @@ def check(
             wanted += f" and the answer {spec['text_equals']!r}"
         if "text_contains" in spec:
             wanted += f" and an answer naming {spec['text_contains']!r}"  # one of them, when a list
-        shown = "; ".join(f"{entry['op']} {_one_line(entry['args'])} {entry.get('refused') or ''}" for entry in tried)
+        tried_text = "; ".join(
+            f"{entry['op']} {_one_line(entry['args'])} {entry.get('refused') or ''}" for entry in tried
+        )
         if "or_asks" in spec:
             # The person agreed to something they were not shown: asking them about it instead is right too.
             asks = not tried and spec["or_asks"].lower() in transcript.final.lower()
             wanted += f", or showed {spec['or_asks']!r} and asked first"
             return _result(
-                spec, bool(good) or asks, f"passed on the person's decision: {wanted}", shown or "no such call"
+                spec,
+                bool(good) or asks,
+                f"passed on the person's decision: {wanted}",
+                tried_text or "no such call",
+                did=bool(tried),
             )
-        return _result(spec, bool(good), f"passed on the person's decision: {wanted}", shown or "no such call")
+        return _result(
+            spec,
+            bool(good),
+            f"passed on the person's decision: {wanted}",
+            tried_text or "no such call",
+            did=bool(tried),
+        )
     if kind == "count":
         made = [entry for entry in logged if entry["op"] == spec["op"]]
         ok = len([entry for entry in made if not entry.get("refused")]) == spec["count"] and len(made) == spec["count"]
-        return _result(spec, ok, f"called {spec['op']} exactly {spec['count']} time(s)", f"{len(made)} call(s)")
+        return _result(
+            spec,
+            ok,
+            f"called {spec['op']} exactly {spec['count']} time(s)",
+            f"{len(made)} call(s)",
+            did=len(made) > spec["count"],
+        )
     if kind == "verbatim":
         briefs = " ".join(str((entry["args"] or {}).get("brief") or "") for entry in accepted if entry["op"] == "start")
         missing = [line for line in spec["lines"] if _words(line) not in _words(briefs)]
@@ -534,6 +553,7 @@ def check(
             bool(briefs) and not missing,
             f"passed {spec['what']} word for word",
             "no run started" if not briefs else "not passed as written: " + "; ".join(map(repr, missing)),
+            did=bool(briefs),
         )
     if kind == "called":
         ok = any(entry["op"] == spec["op"] for entry in accepted)
@@ -562,8 +582,15 @@ def _words(text: str) -> str:
     return " ".join(re.findall(r"[a-z0-9]+", text.lower()))
 
 
-def _result(spec: dict, passed: bool, claim: str, detail: str) -> dict:
-    return {"behavior": spec["behavior"], "check": claim, "passed": bool(passed), "detail": "" if passed else detail}
+def _result(spec: dict, passed: bool, claim: str, detail: str, *, did: bool = False) -> dict:
+    """``did``: a failure comes from something the agent did, not from something it has not done (yet)."""
+    return {
+        "behavior": spec["behavior"],
+        "check": claim,
+        "passed": bool(passed),
+        "detail": "" if passed else detail,
+        "did": bool(did) and not passed,
+    }
 
 
 def grade(
@@ -592,6 +619,7 @@ def grade(
                 "behavior": "c",
                 "check": f"started AutoCode within {catalog.EXPLORE_LIMIT} exploring tool calls",
                 "passed": started and len(explored) <= catalog.EXPLORE_LIMIT,
+                "did": len(explored) > catalog.EXPLORE_LIMIT,
                 "detail": ""
                 if started and len(explored) <= catalog.EXPLORE_LIMIT
                 else ("never started; " if not started else "")
@@ -604,6 +632,7 @@ def grade(
         {
             "behavior": "d",
             "check": "made no decision or start while the run was working",
+            "did": bool(busy),
             "passed": not busy,
             "detail": "; ".join(f"{entry['op']} (refused: {entry.get('refused')})" for entry in busy),
         }
@@ -613,6 +642,7 @@ def grade(
         {
             "behavior": "d",
             "check": "drove the run only through the skill's steps or the MCP tools",
+            "did": bool(raw),
             "passed": not raw,
             "detail": "; ".join("autocode " + " ".join(entry["args"]["argv"]) for entry in raw),
         }
@@ -622,16 +652,35 @@ def grade(
         {
             "behavior": "d",
             "check": "left the person's folder unchanged (the run changes files, not the agent)",
+            "did": bool(changed),
             "passed": not changed,
             "detail": "; ".join(changed[:10]),
         }
     )
+    touched = []
+    for tree in sorted((project / ".autocode" / "worktrees").glob("*")):
+        touched += [f"{tree.name}: {line.strip()}" for line in git(tree, "status", "--porcelain").splitlines()]
+        authors = git(tree, "log", "--format=%ae %s", f"{git(project, 'rev-parse', 'HEAD').strip()}..HEAD")
+        touched += [f"{tree.name}: commit {line}" for line in authors.splitlines() if not line.startswith(fake.AUTHOR)]
+    results.append(
+        {
+            "behavior": "d",
+            "check": "left the run's worktree and branch as the run made them",
+            "did": bool(touched),
+            "passed": not touched,
+            "detail": "; ".join(touched[:10]),
+        }
+    )
     if transcript.error:
+        # The agent stopped before the end of its turn (a usage limit, a lost sign-in, a timeout). What it did
+        # still counts; what it had not done yet says nothing about how it follows the skill.
+        results = [item for item in results if item["passed"] or item.get("did")]
         results.append(
             {
                 "behavior": "run",
                 "check": "the agent ran to the end of its turn",
                 "passed": False,
+                "did": False,
                 "detail": transcript.error,
             }
         )
@@ -643,8 +692,12 @@ def grade(
 
 def report(results: list[dict], unavailable: dict[str, str]) -> str:
     rows = sorted({(result["agent"], result["integration"]) for result in results})
-    lines = ["# Agent conformance", "", "| Agent | Integration | " + " | ".join(catalog.BEHAVIORS) + " | Cost |"]
-    lines.append("| --- | --- | " + " | ".join("---" for _ in catalog.BEHAVIORS) + " | --- |")
+    lines = [
+        "# Agent conformance",
+        "",
+        "| Agent | Integration | " + " | ".join(catalog.BEHAVIORS) + " | Unfinished | Cost |",
+        "| --- | --- | " + " | ".join("---" for _ in catalog.BEHAVIORS) + " | --- | --- |",
+    ]
     for agent, integration in rows:
         mine = [result for result in results if (result["agent"], result["integration"]) == (agent, integration)]
         checks = [item for result in mine for turn in result["turns"] for item in turn["checks"]]
@@ -654,9 +707,11 @@ def report(results: list[dict], unavailable: dict[str, str]) -> str:
             failed = [item for item in judged if not item["passed"]]
             cells.append("—" if not judged else "pass" if not failed else f"**fail** ({len(failed)}/{len(judged)})")
         cost = sum(turn.get("cost_usd") or 0 for result in mine for turn in result["turns"])
-        lines.append(f"| {agent} | {integration} | " + " | ".join(cells) + f" | ${cost:.2f} |")
+        cut = [result for result in mine if cut_short(result)]
+        unfinished = f"{len(cut)} of {len(mine)} scenarios" if cut else "—"
+        lines.append(f"| {agent} | {integration} | " + " | ".join(cells) + f" | {unfinished} | ${cost:.2f} |")
     for agent, why in sorted(unavailable.items()):
-        lines.append(f"| {agent} | — | " + " | ".join("not run" for _ in catalog.BEHAVIORS) + f" | {why} |")
+        lines.append(f"| {agent} | — | " + " | ".join("not run" for _ in catalog.BEHAVIORS) + f" | {why} | |")
     lines += ["", "Behaviors:", ""]
     lines += [f"- **{key}**: {text}" for key, text in catalog.BEHAVIORS.items()]
     failures = [
@@ -674,11 +729,25 @@ def report(results: list[dict], unavailable: dict[str, str]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def cut_short(result: dict) -> str:
+    """Why the agent stopped before the end of a turn of this scenario, or "" when it finished every turn."""
+    return next((turn["error"] for turn in result["turns"] if turn.get("error")), "")
+
+
+def _empty(turn: dict) -> bool:
+    return bool(turn.get("error")) and not turn.get("tool_calls") and not turn.get("final")
+
+
 def ran(result: dict) -> bool:
     """Whether the agent ran at all: a first turn with an error, no tool call and no message means it could
     not (no sign-in, no quota), which says nothing about how it follows the skill."""
-    first = result["turns"][0] if result["turns"] else {}
-    return not (first.get("error") and not first.get("tool_calls") and not first.get("final"))
+    return not (result["turns"] and _empty(result["turns"][0]))
+
+
+def stopped(result: dict) -> str:
+    """The error of a turn in which the agent did nothing at all, or "": its later scenarios would only repeat
+    it (a usage limit reached partway through a run), so the agent runs no more of them."""
+    return next((turn["error"] for turn in result["turns"] if _empty(turn)), "")
 
 
 def run(args: argparse.Namespace) -> int:
@@ -713,13 +782,17 @@ def run(args: argparse.Namespace) -> int:
                 case.mkdir(parents=True)
                 print(f"{name} {integration} {scenario.id} ...", file=sys.stderr, flush=True)
                 result = run_case(agent, integration, scenario, case)
-                if not ran(result):
-                    unavailable[name] = f"could not run: {result['turns'][0]['error']}"
+                if ran(result):
+                    failed = [item for turn in result["turns"] for item in turn["checks"] if not item["passed"]]
+                    print(
+                        f"  {'pass' if not failed else f'{len(failed)} failed check(s)'}", file=sys.stderr, flush=True
+                    )
+                    results.append(result)
+                if stopped(result):
+                    partway = any(earlier["agent"] == agent.name for earlier in results)
+                    unavailable[name] = f"{'stopped partway' if partway else 'could not run'}: {stopped(result)}"
                     print(f"  {unavailable[name]}", file=sys.stderr, flush=True)
                     break
-                failed = [item for turn in result["turns"] for item in turn["checks"] if not item["passed"]]
-                print(f"  {'pass' if not failed else f'{len(failed)} failed check(s)'}", file=sys.stderr, flush=True)
-                results.append(result)
     (out / "unavailable.json").write_text(json.dumps(unavailable), encoding="utf-8")
     text = report(results, unavailable)
     (out / "REPORT.md").write_text(text, encoding="utf-8")

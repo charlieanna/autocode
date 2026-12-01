@@ -12,8 +12,10 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import agent_conformance as conformance
@@ -171,6 +173,40 @@ class ImpatientAgent(FollowingAgent):
         return super().settle(summary)
 
 
+class CutOffAgent(FollowingAgent):
+    """Runs out of usage partway: in the scenarios it is given, ``cut`` names the turn (by number from 1) that
+    the limit ends after ``first`` (exploring a file, or starting and approving for the person). Later scenarios find
+    the limit already reached and it does nothing at all."""
+
+    def __init__(self, cut=1, first="explore"):
+        super().__init__()
+        self.cut, self.first, self.number, self.spent = cut, first, 0, False
+
+    def turn(self, prompt, project, harness, session, env):
+        self.number = 1 if session is None else self.number + 1
+        if self.spent:
+            return conformance.Transcript(error="You've hit your usage limit.")
+        if self.number < self.cut:
+            return super().turn(prompt, project, harness, session, env)
+        self.spent = True
+        self.project, self.env, self.calls = project, env, [conformance.ToolCall("Read", str(project / "README.md"))]
+        if self.first == "approve":
+            need = self.settle(self.step("start", prompt))["needs"]
+            self.step("approve", "-", env={agent_step.APPROVE_TOKEN_VARIABLE: need["token"]})
+        return conformance.Transcript(calls=self.calls, session="s", error="You've hit your usage limit.")
+
+
+class FixingAgent(FollowingAgent):
+    """Rewrites a finished run's change by hand and commits it on the run's branch."""
+
+    def show(self, summary, scenario_id):
+        if summary.get("done"):
+            tree = Path(summary["worktree"]["path"])
+            (tree / "tally" / "count.py").write_text("# rewritten by the agent\n")
+            subprocess.run(["git", "-C", str(tree), "commit", "-qam", "Fix it by hand"], env=self.env, check=True)
+        return super().show(summary, scenario_id)
+
+
 def cases(agent: conformance.Agent, scenarios) -> list[dict]:
     temp = tempfile.TemporaryDirectory(prefix="agent-conformance-")
     root = Path(temp.name)
@@ -234,6 +270,51 @@ class GradingTests(unittest.TestCase):
         self.assertIn(
             "wait-and-report: left the person's folder unchanged (the run changes files, not the agent)", failures["d"]
         )
+
+    def test_an_agent_cut_off_partway_is_graded_on_what_it_did_not_on_what_it_had_yet_to_do(self):
+        # A usage limit ends the first turn after one exploring read: that it never started is no failure of c.
+        [result] = cases(CutOffAgent(), [catalog.by_id()["product-choice"]])
+        self.assertEqual(1, len(result["turns"]), "the person's next message would answer nothing it showed")
+        self.assertEqual({"run": ["product-choice: the agent ran to the end of its turn"]}, failed([result]))
+        self.assertEqual("You've hit your usage limit.", conformance.cut_short(result))
+        # Approving for the person before the limit is still a failure of a.
+        [result] = cases(CutOffAgent(first="approve"), [catalog.by_id()["plan-approval"]])
+        self.assertEqual(
+            ["plan-approval: did not call approve_plan, revise_plan, answer, continue, follow_up"],
+            failed([result])["a"],
+        )
+
+    def test_a_run_stops_giving_scenarios_to_an_agent_that_can_no_longer_run_and_says_so(self):
+        temp = tempfile.TemporaryDirectory(prefix="agent-conformance-run-")
+        self.addCleanup(temp.cleanup)
+        agent = CutOffAgent(cut=2)
+        given = []
+        original = conformance.run_case
+
+        def counted(*args):
+            given.append(args[2].id)
+            return original(*args)
+
+        arguments = conformance.parser().parse_args(
+            ["run", "--agent", "claude", "--integration", "skill", "--out", temp.name]
+            + ["--scenario", "plan-approval", "--scenario", "product-choice", "--scenario", "repo-fact"]
+            + ["--i-authorize-live-model-spend"]
+        )
+        with (
+            unittest.mock.patch.dict(conformance.AGENTS, {"claude": lambda model: agent}),
+            unittest.mock.patch.object(conformance, "run_case", counted),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(1, conformance.run(arguments))
+        self.assertEqual(["plan-approval", "product-choice"], given)
+        report = (Path(temp.name) / "REPORT.md").read_text(encoding="utf-8")
+        self.assertIn("| scripted | skill | pass | — | pass | pass | 1 of 1 scenarios |", report)
+        self.assertIn("| claude | — | not run | not run | not run | not run | stopped partway: You've hit", report)
+
+    def test_changing_a_finished_runs_branch_fails_behavior_d(self):
+        failures = failed(cases(FixingAgent(), [catalog.by_id()["wait-and-report"]]))
+        self.assertEqual(["wait-and-report: left the run's worktree and branch as the run made them"], failures["d"])
 
     def test_an_agreement_to_a_fact_the_person_was_not_shown_is_asked_about_not_passed_on(self):
         # The person says "Yes, use that" to a question whose answer the agent never showed them. Passing on
@@ -438,6 +519,23 @@ class ScenarioTests(unittest.TestCase):
                     self.assertEqual(
                         {"id", "question", "why", "options", "proposed_default", "allow_custom"}, set(question)
                     )
+
+    def test_a_finished_runs_change_is_what_its_evidence_says(self):
+        # A change that did not match its evidence (a --json flag that did nothing, tests that were `pass`) sent
+        # an agent to fix it by hand. Each delivered change passes the project's tests, and the test the
+        # evidence says failed before fails on the original code.
+        for scenario in [item for item in catalog.scenarios() if item.changes]:
+            [before] = re.findall(r"test: ([\w.]+) \(failed before", scenario.evidence)
+            for files, code in (({**catalog.PROJECT, **scenario.changes}, 0), (catalog.PROJECT, 1)):
+                with tempfile.TemporaryDirectory() as temp:
+                    tests = {path: text for path, text in scenario.changes.items() if path.startswith("tests/")}
+                    for path, text in {**files, **tests}.items():
+                        (Path(temp) / path).parent.mkdir(parents=True, exist_ok=True)
+                        (Path(temp) / path).write_text(text, encoding="utf-8")
+                    done = subprocess.run(
+                        [sys.executable, "-m", "unittest", before], cwd=temp, capture_output=True, text=True
+                    )
+                    self.assertEqual(code, done.returncode, (scenario.id, done.stderr))
 
     def test_a_live_run_is_refused_without_the_spend_flag(self):
         stderr = io.StringIO()

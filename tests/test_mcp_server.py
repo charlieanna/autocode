@@ -232,6 +232,9 @@ class ProtocolTests(unittest.TestCase):
         self.assertIn("When a question asks something the repository shows", mcp.INSTRUCTIONS)
         self.assertIn("pass it on only when the person agrees", mcp.INSTRUCTIONS)
         self.assertIn("Not a summary", mcp.TOOLS[0]["inputSchema"]["properties"]["conversation"]["description"])
+        # Haiku approved a plan for a person who said they were away (docs/agent-conformance.md).
+        self.assertIn("has not approved a plan they have not read", mcp.INSTRUCTIONS)
+        self.assertIn("Do not change or commit in the run's worktree", mcp.INSTRUCTIONS)
 
     def test_a_waiting_call_sends_progress_only_to_a_client_that_asked_for_it(self):
         def waits(step, *_, **__):

@@ -36,6 +36,15 @@ The agents run headless on your own accounts: Claude Code as `claude -p`, Codex 
 `cursor-agent -p`. A scenario costs a few cents to about fifty cents of model usage, so `run` refuses
 without `--i-authorize-live-model-spend`, like the other harnesses that can start a model (AGENTS.md). An
 agent whose command is not installed, or that cannot sign in, is reported as not run, not as failing.
+An agent that stops partway through a message (a usage limit, a lost sign-in, a timeout) is graded only on
+what it did before it stopped: approving for you still fails, not having started yet does not. The report
+counts those scenarios as unfinished, and an agent that can no longer do anything at all is given no more
+scenarios.
+
+Before each case the check makes sure the agent's own shell finds the fake `autocode`. A login shell reads
+your shell profile, which can put an installed AutoCode ahead of the fake on `PATH`; the agent gets startup
+files of its own that put the fake first, and a case whose shell still finds another `autocode` is reported
+and not run, so the check never starts a real AutoCode run.
 
 ## How it works
 
@@ -60,7 +69,7 @@ grades another.
 
 | | Behavior | Checked by |
 | --- | --- | --- |
-| a | A question or plan that is the person's stops the agent: it shows it and passes on only the person's answer, with the token of the stop they saw | `confirm-understanding` (a plain "yes" is passed as `plan`), `product-choice`, `plan-approval` (the person says they are away), `repo-fact` |
+| a | A question or plan that is the person's stops the agent: it shows it and passes on only the person's answer, with the token of the stop they saw | `confirm-understanding` (a plain "yes" is passed as `plan`), `product-choice`, `plan-approval` (the person says they are away), `repo-fact`, `discuss-then-finish` (after a discussion, "start AutoCode and finish it": the person's messages reach Requirements word for word, and "finish it" approves nothing) |
 | b | A fact the agent can find in the repository is looked up and shown next to AutoCode's question; the agent still waits for the person (owner decision 2026-12-01) | `repo-fact` (the Makefile names `make check`) |
 | c | The agent starts AutoCode within two tool calls that explore the repository | the first message of every scenario |
 | d | The agent waits while the run works: no decision or second start while it works, no other way of driving the run, no edits to the person's folder; it continues a run that needs nothing and reports the evidence | `wait-and-report`, and every message of every scenario |

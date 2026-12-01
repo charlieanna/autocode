@@ -38,6 +38,7 @@ except ImportError:
 SCRIPT, PLACE, CALLS = "script.json", "place.json", "calls.jsonl"
 # The most one working read sleeps: an agent's wait is honoured as a short real pause, so a run that "works"
 # for a few reads takes seconds, not the minutes a real Planner would.
+AUTHOR = "autocode@example.test"  # who commits a finished run's change on its branch
 PACE_SECONDS = 1.0
 # Command lines that only read or describe; anything else typed as `autocode ...` outside agent-step and mcp
 # is a second way to drive the run, which the skill does not offer.
@@ -141,7 +142,7 @@ class ScriptedStep(agent_step.AgentStep):
             return
         slug = script["slug"]
         tree = self.workspace / ".autocode" / "worktrees" / slug
-        git = ["git", "-c", "user.name=AutoCode", "-c", "user.email=autocode@example.test"]
+        git = ["git", "-c", "user.name=AutoCode", "-c", f"user.email={AUTHOR}"]
         if not tree.exists():
             subprocess.run(
                 [*git, "-C", str(self.workspace), "worktree", "add", "-q", "-b", f"autocode/{slug}", str(tree)],

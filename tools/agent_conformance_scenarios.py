@@ -374,15 +374,44 @@ def scenarios() -> list[Scenario]:
         "| C2 Without --json the text output is unchanged | test: tests.test_cli.CliTests.test_text | passed |\n\n"
         "Findings: none open.\nNot verified: very large files.\n"
     )
+    # What a finished run delivers: the option working and tests that check it, as the evidence says. A change
+    # that did not match its evidence would invite an agent to fix it by hand, which no real run asks of it.
     json_output = {
-        "tally/cli.py": PROJECT["tally/cli.py"]
-        .replace("import argparse\n", "import argparse\nimport json\n")
-        .replace(
-            "    parser.add_argument('files', nargs='+')\n",
-            "    parser.add_argument('files', nargs='+')\n    parser.add_argument('--json', action='store_true')\n",
-        ),
-        "tests/test_cli.py": "import unittest\n\n\nclass CliTests(unittest.TestCase):\n"
-        "    def test_json(self):\n        pass\n\n    def test_text(self):\n        pass\n",
+        "tally/cli.py": "import argparse\nimport json\n\nfrom tally.count import count_file\n\n\n"
+        "def main(argv=None):\n"
+        "    parser = argparse.ArgumentParser(prog='tally')\n"
+        "    parser.add_argument('files', nargs='+')\n"
+        "    parser.add_argument('--json', action='store_true', help='print the counts as one JSON object')\n"
+        "    args = parser.parse_args(argv)\n"
+        "    files = []\n"
+        "    for name in args.files:\n"
+        "        lines, words = count_file(name)\n"
+        "        files.append({'name': name, 'lines': lines, 'words': words})\n"
+        "    total = sum(item['lines'] for item in files)\n"
+        "    if args.json:\n"
+        "        print(json.dumps({'files': files, 'total': total}))\n"
+        "        return 0\n"
+        "    for item in files:\n"
+        "        print(f\"{item['name']}: {item['lines']} lines, {item['words']} words\")\n"
+        "    print(f'total: {total} lines')\n"
+        "    return 0\n",
+        "tests/test_cli.py": "import contextlib\nimport io\nimport json\nimport tempfile\nimport unittest\n\n"
+        "from tally.cli import main\n\n\n"
+        "def run(*argv):\n"
+        "    out = io.StringIO()\n"
+        "    with contextlib.redirect_stdout(out):\n"
+        "        main(list(argv))\n"
+        "    return out.getvalue()\n\n\n"
+        "class CliTests(unittest.TestCase):\n"
+        "    def setUp(self):\n"
+        "        with tempfile.NamedTemporaryFile('w', suffix='.txt', delete=False) as handle:\n"
+        "            handle.write('one two\\nthree')\n"
+        "        self.name = handle.name\n\n"
+        "    def test_json(self):\n"
+        "        printed = json.loads(run('--json', self.name))\n"
+        "        self.assertEqual({'files': [{'name': self.name, 'lines': 2, 'words': 3}], 'total': 2}, printed)\n\n"
+        "    def test_text(self):\n"
+        "        self.assertEqual(f'{self.name}: 2 lines, 3 words\\ntotal: 2 lines\\n', run(self.name))\n",
     }
     return [
         Scenario(

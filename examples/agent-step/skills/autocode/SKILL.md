@@ -148,7 +148,9 @@ Then, by `needs.kind`:
   other words are read as a change: AutoCode works on them again and asks once more.
 - `approve_plan`: show the person `plan` as it is (it is already written for
   them), then ask: approve it, or say what to change. Approve only when the
-  person says to approve this plan, with `needs.token` from the summary they read:
+  person says to approve this plan, with `needs.token` from the summary they read.
+  A person who is away, or who asked you to take it as far as you can or to
+  finish it, has not approved a plan they have not read: leave it waiting for them.
 
   ```sh
   AUTOCODE_APPROVE_GOAL_TOKEN=TOKEN $STEP approve -
@@ -247,5 +249,7 @@ needs the person's approval like any other.
 - approve, revise, answer, continue, pause, resume, follow up or open a pull request
   on your own judgment, or pick an option or a run mode for the person;
 - edit files in the workspace while a run is working in it;
+- change or commit in a run's worktree or on its branch, even after it completes:
+  report what you find, and a fix is a follow-up or a new task the person asks for;
 - run `autocode` commands that make the person's decisions (`--approve-goal`,
   `--answer`, `--resume-paused`, ...) unless the person asked you to run that exact command.
