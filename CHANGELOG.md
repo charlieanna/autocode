@@ -11,6 +11,7 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Added
 
+- **Outer-agent investigation context handoff (`--agent-context`, `agent-step --context`, MCP `context`).** When a coding session in Antigravity, Cursor, Claude Code or Codex analyzes a bug or inspects code before handing off to AutoCode, it can pass observed reproductions, stack traces, `path:line` notes and root-cause hypotheses in `context` alongside the person's own request in `brief` ([agent step](docs/agent-step.md)). Planning stages receive the findings as advisory `outer_agent_context` to avoid rediscovery while keeping human requirement obligations uncontaminated by unconfirmed model hypotheses.
 - **`autocode usage stats`: what AutoCode's checks caught.** Across your live runs it counts the
   problems the Tester, Completion Reviewer and runner checks found and the Builder fixed, plans and
   Builder work sent back, regression proofs that refused a change, and answers that cited checks

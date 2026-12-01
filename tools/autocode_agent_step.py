@@ -106,6 +106,8 @@ SHOWN = {"active": ("--active",), "needs": ("--needs",), "all": ()}
 PRODUCERS = ("claude", "codex", "agy", "gemini")
 # How long the read-only `autocode runs --all --json` may take before runs() gives up.
 RUNS_TIMEOUT_SECONDS = 60
+# Outer-agent investigation context bound (autocode_agent_context.MAX_CHARS; a test keeps the two equal).
+MAX_CONTEXT_CHARS = 32_000
 # The start flag of the Review only run mode (autocode_review_only.FLAG): the mode a review the agent asks for runs in.
 REVIEW_ONLY_FLAG = "--review-only"
 # How long each read-only list a new run starts from (`modes list`, `worktrees list`) may take.
@@ -143,7 +145,15 @@ class AgentStep:
         self.workspace = Path(self.workspace).expanduser().resolve()
         self.options = tuple(self.options)
 
-    def start(self, brief: str, *, workflow: str | None = None, mode: str | None = None, wait: float = 0) -> dict:
+    def start(
+        self,
+        brief: str,
+        *,
+        workflow: str | None = None,
+        mode: str | None = None,
+        context: str | None = None,
+        wait: float = 0,
+    ) -> dict:
         """Start a run on ``brief``; it works in the background until it needs a person or completes.
 
         A new run starts as a new chat in the other clients does: with the start flags of the run ``mode``
@@ -156,6 +166,7 @@ class AgentStep:
             raise StepError(f"workflow must be one of {', '.join(WORKFLOWS)}, not {workflow!r}")
         if mode is not None and not isinstance(mode, str):
             raise StepError("mode must be a run mode's id")
+        context = _context(context)
         wait = _wait(wait)
         busy = background.working(self.workspace)
         if busy:  # TaskRun.start: one start per workspace at a time
@@ -166,7 +177,10 @@ class AgentStep:
         start_args = [*mode_args, *self._place_args()]
         run_dir = background.fresh_run_dir(self.workspace)
         self.run_dir = run_dir
-        self._launch(run_dir, {"operation": "start", "brief": brief, "workflow": workflow, "start_args": start_args})
+        self._launch(
+            run_dir,
+            {"operation": "start", "brief": brief, "context": context, "workflow": workflow, "start_args": start_args},
+        )
         return self._settled(run_dir, wait)
 
     def status(self, run_dir: str | Path | None = None, *, full: bool = False, wait: float = 0) -> dict:
@@ -185,6 +199,7 @@ class AgentStep:
         question_id: str | None = None,
         text: str | None = None,
         answers: dict[str, str] | None = None,
+        context: str | None = None,
         run_dir: str | Path | None = None,
         wait: float = 0,
     ) -> dict:
@@ -200,6 +215,9 @@ class AgentStep:
         """
         if action not in ACTIONS:
             raise StepError(f"action must be one of {', '.join(ACTIONS)}, not {action!r}")
+        if context is not None and action != "follow_up":
+            raise StepError("context applies only to start or follow_up")
+        context = _context(context)
         wait = _wait(wait)
         run = self._run(run_dir)
         if action in WHILE_WORKING:
@@ -222,7 +240,13 @@ class AgentStep:
             if not isinstance(text, str) or not text.strip():
                 what = "the changes the person asked for" if action == "revise_plan" else "the person's next request"
                 raise StepError(f"{action} needs text: {what}, in their words")
-            _call(lambda: run.feedback(text) if action == "revise_plan" else run.follow_up(text))
+            _call(
+                lambda: (
+                    run.feedback(text)
+                    if action == "revise_plan"
+                    else (run.follow_up(text, agent_context=context) if context is not None else run.follow_up(text))
+                )
+            )
         elif action == "answer":
             given = _answers(question_id, text, answers)
             if not given or not token:
@@ -623,6 +647,7 @@ def drive(request_path: Path) -> int:
                 request["brief"],
                 options=step.options,
                 start_options=(*(request.get("start_args") or ()), *(("--workflow", workflow) if workflow else ())),
+                agent_context=request.get("context"),
                 env=step._env(),
                 timeout=step.timeout,
                 run_dir=run_dir,
@@ -672,6 +697,47 @@ def _token(value: str, variable: str) -> str:
     return token
 
 
+def _context(value: str | None, *, flag: str = "context") -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise StepError(f"{flag} must contain non-whitespace UTF-8 text")
+    try:
+        value.encode("utf-8")
+    except UnicodeError:
+        raise StepError(f"{flag} must contain valid UTF-8 text") from None
+    if len(value) > MAX_CONTEXT_CHARS:
+        raise StepError(f"{flag} exceeds {MAX_CONTEXT_CHARS} characters; summarize the relevant findings and repro")
+    return value
+
+
+def _read_context(text: str | None, path: Path | None, *, brief_stdin: bool = False) -> str | None:
+    if text is not None and path is not None:
+        raise StepError("--context and --context-file cannot be combined")
+    if brief_stdin and text == "-":
+        raise StepError("brief '-' and --context '-' cannot both read standard input")
+    if path is not None:
+        try:
+            raw = path.read_bytes().decode("utf-8")
+        except (OSError, UnicodeError) as error:
+            raise StepError(f"cannot read --context-file: {error}") from None
+        return _context(raw, flag="--context-file")
+    if text == "-":
+        return _context(sys.stdin.read(), flag="--context")
+    return _context(text, flag="--context")
+
+
+def _add_context_options(subparser: argparse.ArgumentParser) -> None:
+    group = subparser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--context",
+        help="non-authoritative investigation context from the outer coding session; '-' reads standard input",
+    )
+    group.add_argument(
+        "--context-file", type=Path, help="read outer-session investigation context from this UTF-8 file"
+    )
+
+
 def parser() -> argparse.ArgumentParser:
     command = argparse.ArgumentParser(
         prog="autocode agent-step",
@@ -702,6 +768,7 @@ def parser() -> argparse.ArgumentParser:
         metavar="ID",
         help="the run mode the person chose, by its `autocode modes list` id (default: its default)",
     )
+    _add_context_options(start)
     status = step("status", help="where the run stands (reads only)")
     status.add_argument("--full", action="store_true", help="add the whole status view")
     approve = step("approve", help="approve the displayed plan, then continue")
@@ -727,6 +794,7 @@ def parser() -> argparse.ArgumentParser:
     revise.add_argument("text", help="what the person wants changed in the plan, in their words")
     follow = step("follow-up", help="ask a finished run for the next change, on the same branch")
     follow.add_argument("text", help="the person's next request, in their words")
+    _add_context_options(follow)
     proceed = step("continue", help="continue a run that needs nothing from anyone")
     pause = step("pause", help="pause the working run after its current step, as the person asked")
     pause.add_argument("--now", action="store_true", help="end the running step now instead (the view's stop_now)")
@@ -768,8 +836,11 @@ def main(argv: list[str] | None = None) -> int:
     step = AgentStep(Path(arguments.workspace), tuple(options), run_dir=run_dir)
     try:
         if arguments.step == "start":
+            context = _read_context(arguments.context, arguments.context_file, brief_stdin=arguments.brief == "-")
             brief = sys.stdin.read() if arguments.brief == "-" else arguments.brief
-            result = step.start(brief, workflow=arguments.workflow, mode=arguments.mode, wait=arguments.wait)
+            result = step.start(
+                brief, workflow=arguments.workflow, mode=arguments.mode, context=context, wait=arguments.wait
+            )
         elif arguments.step == "status":
             result = step.status(full=arguments.full, wait=arguments.wait)
         elif arguments.step == "approve":
@@ -792,7 +863,8 @@ def main(argv: list[str] | None = None) -> int:
         elif arguments.step == "revise":
             result = step.respond("revise_plan", text=arguments.text, wait=arguments.wait)
         elif arguments.step == "follow-up":
-            result = step.respond("follow_up", text=arguments.text, wait=arguments.wait)
+            context = _read_context(arguments.context, arguments.context_file)
+            result = step.respond("follow_up", text=arguments.text, context=context, wait=arguments.wait)
         elif arguments.step == "continue":
             result = step.respond("continue", wait=arguments.wait)
         elif arguments.step == "pause":

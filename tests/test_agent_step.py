@@ -771,6 +771,53 @@ class AgentStepTests(unittest.TestCase):
             with self.assertRaisesRegex(agent_step.StepError, "did not start: no engine"):
                 self.step.start("Build it")
 
+    def test_outer_agent_context_is_passed_on_start_and_follow_up_and_refused_elsewhere(self):
+        import autocode_agent_context as agent_context
+
+        self.assertEqual(agent_context.MAX_CHARS, agent_step.MAX_CONTEXT_CHARS)
+        with (
+            mock.patch.object(
+                self.step,
+                "_list",
+                side_effect=[
+                    {"default": "auto", "modes": [{"id": "auto", "start_args": ["--joint-planning", "--auto-lane"]}]},
+                    {"default": "worktree", "places": [{"id": "worktree", "start_args": ["--build-in-worktree"]}]},
+                ],
+            ),
+            mock.patch.object(taskrun.TaskRun, "start") as start,
+            mock.patch.object(taskrun.TaskRun, "advance_until_input"),
+            mock.patch.object(taskrun.TaskRun, "status", return_value={"status": "TASK_COMPLETE", "done": True}),
+        ):
+
+            def create(workspace, brief, **kwargs):
+                created = Path(kwargs["run_dir"])
+                created.mkdir(parents=True, exist_ok=True)
+                (created / "state.json").write_text("{}", encoding="utf-8")
+                return taskrun.TaskRun(workspace, created)
+
+            start.side_effect = create
+            self.step.start("Fix pricing", context="- repro: `--tax 8` returns 0\n- file: pricing.py:2")
+            self.assertEqual(
+                "- repro: `--tax 8` returns 0\n- file: pricing.py:2", start.call_args.kwargs["agent_context"]
+            )
+
+        with (
+            mock.patch.object(taskrun.TaskRun, "status", return_value={"status": "TASK_COMPLETE", "done": True}),
+            mock.patch.object(taskrun.TaskRun, "follow_up") as follow_up,
+            mock.patch.object(taskrun.TaskRun, "advance_until_input"),
+        ):
+            self.step.respond("follow_up", text="Fix negative values too", context="format.py:9 truncates")
+            follow_up.assert_called_once_with("Fix negative values too", agent_context="format.py:9 truncates")
+
+        for bad_call in (
+            lambda: self.step.start("Fix it", context="   "),
+            lambda: self.step.start("Fix it", context="x" * (agent_step.MAX_CONTEXT_CHARS + 1)),
+            lambda: self.step.respond("approve_plan", token="t", context="notes"),
+            lambda: agent_step._read_context("-", None, brief_stdin=True),
+        ):
+            with self.assertRaises(agent_step.StepError):
+                bad_call()
+
     def test_a_start_whose_background_work_failed_says_why_in_status(self):
         # Seen from Codex 2026-11-30: the start returned working and exit 0, its worker then failed ("Cannot
         # enumerate provider processes" in Codex's sandbox), and status said "is not a run" when named, or showed
@@ -901,6 +948,8 @@ class SkillFileTests(unittest.TestCase):
             self.assertIn(variable, text)
         self.assertIn("autocode_cli.autocode_agent_step", text)
         self.assertIn("compile every decision", text)
+        self.assertIn("--context", text)
+        self.assertIn("--context-file", text)
         self.assertIn("proposed_default", text)
         self.assertIn("codebase", text)
 

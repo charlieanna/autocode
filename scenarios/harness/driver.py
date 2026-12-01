@@ -231,6 +231,8 @@ def fake_setup(scenario, root: Path, solution: Path) -> tuple[list[str], dict]:
 NEW_RUN_FLAGS = (
     "--brief",
     "--brief-file",
+    "--agent-context",
+    "--agent-context-file",
     "--workflow",
     "--builder-strong-model",
     "--role-transport",

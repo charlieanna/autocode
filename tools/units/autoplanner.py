@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 try:
+    from .. import autocode_agent_context as agent_context
     from .. import autocode_ambiguity_audit as ambiguity_audit
     from .. import autocode_catalog_context as source_catalog
     from .. import autocode_code_citations as code_citations
@@ -19,6 +20,7 @@ try:
     from .. import autocode_requirements_triage as requirements_triage
     from .. import autocode_review_only as review_only
 except ImportError:
+    import autocode_agent_context as agent_context
     import autocode_ambiguity_audit as ambiguity_audit
     import autocode_catalog_context as source_catalog
     import autocode_code_citations as code_citations
@@ -1326,6 +1328,8 @@ def context(state: RunState, stage, state_path, *, response_schema=None):
         import autocode_project_notes_lifecycle as project_notes
     if notes := project_notes.for_stage(state, stage):
         packet["project_notes"] = notes  # what earlier runs learned about the repository (#2943)
+    if outer_context := agent_context.for_stage(state, stage):
+        packet["outer_agent_context"] = outer_context
     turn = requirement_cues.new_workflow_turn(state)
     if turn:
         packet["task"] = turn["say"]
@@ -1481,7 +1485,9 @@ def context(state: RunState, stage, state_path, *, response_schema=None):
         if earlier_turn:
             packet["follow_up"] = earlier_turn
     if stage in ("requirements_gather", "draft_plan"):
-        packet["workspace_inventory"] = workspace_inventory(state["workspace"], state["task"])
+        packet["workspace_inventory"] = workspace_inventory(
+            state["workspace"], agent_context.inventory_query(state["task"], state)
+        )
     packet["regression_reference"] = regression_reference.context(state)
     try:
         from .. import autocode_design_manifest as design_manifest
@@ -1558,6 +1564,7 @@ def context(state: RunState, stage, state_path, *, response_schema=None):
     design_rule += REVIEW_FINDINGS_RULE if findings else ""
     design_rule += compact_planning.fallback_rule(state)
     design_rule += project_notes.RULE if packet.get("project_notes") else ""
+    design_rule += agent_context.RULE if packet.get("outer_agent_context") else ""
     design_rule += task_authority.instruction(test_cases.current_diagnosis(state))
     if turn:
         design_rule += prompts.get("fragments/autoplanner/context-02.md")

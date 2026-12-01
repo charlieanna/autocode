@@ -10,7 +10,7 @@ integrations do this, with the same operations:
 
 | Operation | Claude Code plugin (`autocode agent-step`) | MCP server (`autocode mcp`) |
 | --- | --- | --- |
-| Start a run; it works until it needs you or completes | `start "REQUEST" [--workflow KIND] [--mode ID] [-- FLAGS]` | `autocode_start` |
+| Start a run; it works until it needs you or completes | `start "REQUEST" [--context TEXT \| --context-file PATH] [--workflow KIND] [--mode ID] [-- FLAGS]` | `autocode_start` |
 | Where the run stands (reads only), waiting up to a limit for its next stop | `status [--full] [--wait SECONDS]` | `autocode_status` |
 | Pass on your decision, or continue | `answer`, `approve`, `revise`, `continue`, `follow-up` | `autocode_respond` |
 | Pause a working run, or resume one you paused | `pause [--now]`, `resume` | `autocode_respond` (`pause`, `stop_now`, `resume`) |
@@ -182,6 +182,12 @@ branch and merge it when it is done.
 AutoCode drafts a revised plan, which comes back for approval under a new token.
 `follow-up` asks a finished run for the next change: it goes back through
 Requirements and the plan on the same branch, like the first request.
+When earlier turns in your coding session already investigated a bug or inspected
+code before calling AutoCode, `--context TEXT` or `--context-file PATH` on `start`
+and `follow-up` (MCP `context`) hands those reproduction outputs, stack traces,
+`path:line` notes and root-cause hypotheses to Requirements and the Planner
+separately from `brief`, so AutoCode saves the rediscovery without recording
+unconfirmed outer-agent hypotheses as requirements you stated.
 
 ## MCP server
 

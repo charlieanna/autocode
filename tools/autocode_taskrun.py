@@ -189,6 +189,7 @@ class TaskRun:
         *,
         options=(),
         start_options=(),
+        agent_context: str | None = None,
         command=AUTOCODE,
         env=None,
         timeout=None,
@@ -216,6 +217,7 @@ class TaskRun:
                 "--no-chat",
                 *run.options,
                 *start_options,
+                *((f"--agent-context={agent_context}",) if agent_context is not None else ()),
                 *(("--new-run-dir", str(Path(run_dir).absolute())) if run_dir is not None else ()),
                 advancing=True,
                 with_run_dir=False,
@@ -1052,9 +1054,10 @@ class TaskRun:
     def feedback(self, text: str) -> dict:
         return self._act("feedback", "--feedback", text)
 
-    def follow_up(self, text: str) -> dict:
+    def follow_up(self, text: str, *, agent_context: str | None = None) -> dict:
         """Say the next thing to a finished run; continue it afterwards."""
-        return self._act("follow-up", "--follow-up", text)
+        extra = (f"--agent-context={agent_context}",) if agent_context is not None else ()
+        return self._act("follow-up", "--follow-up", text, *extra)
 
     def _act(self, name: str, *args: str, secret_env: dict[str, str] | None = None) -> dict:
         """User actions exit 0 once saved; anything else means AutoCode rejected them."""

@@ -13,11 +13,13 @@ if TYPE_CHECKING:
     from .autocode_run_state import RunState
 
 try:
+    from . import autocode_agent_context as agent_context
     from . import autocode_changed_code_review as changed_code_review
     from . import autocode_execution_prompt as execution_prompt
     from . import autocode_prompt_layout as prompt_layout
     from . import autocode_prompts as prompts
 except ImportError:
+    import autocode_agent_context as agent_context
     import autocode_changed_code_review as changed_code_review
     import autocode_execution_prompt as execution_prompt
     import autocode_prompt_layout as prompt_layout
@@ -163,6 +165,8 @@ def context_packet(state: RunState, stage, state_path, *, response_schema=None):
         import autocode_project_notes_lifecycle as project_notes
     if notes := project_notes.for_stage(state, stage):
         base["project_notes"] = notes  # what earlier runs learned about the repository (#2943)
+    if outer_context := agent_context.for_stage(state, stage):
+        base["outer_agent_context"] = outer_context
     current = source_scope.snapshot(Path(state["workspace"]), state, base_snapshot=support.snapshot)
     base.update(
         workspace=state["workspace"],
@@ -461,6 +465,8 @@ def context_packet(state: RunState, stage, state_path, *, response_schema=None):
             instruction += support.REVIEW_DECISIONS
     if base.get("project_notes"):
         instruction += project_notes.RULE
+    if base.get("outer_agent_context"):
+        instruction += agent_context.RULE
     # No previous transcripts or history array is forwarded; exact goals are never truncated.
     contract_milestones = ((state.get("goal_contract") or {}).get("body") or {}).get("milestones")
     single_trivial_milestone = (

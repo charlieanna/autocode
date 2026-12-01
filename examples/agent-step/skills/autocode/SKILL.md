@@ -52,8 +52,20 @@ inventing no choice they did not make—rather than passing only their final sho
 trigger (such as *"run this with AutoCode"*). Anything stated in the brief is
 recorded as specified in source so Requirements does not ask it again.
 
+When earlier turns in your conversation also investigated a bug, ran
+reproductions, inspected stack traces or analyzed code before the person asked
+AutoCode to take over (for example, the person asked you to analyze why a bug
+happens and then said *"call AutoCode to fix the issue"*), pass those findings
+with `--context` (or `--context-file PATH` for multi-line notes): observed
+symptoms, exact reproduction commands and outputs, stack traces, `path:line`
+findings and your root-cause hypotheses. Keep `--context` separate from `brief`:
+`brief` holds only what the person asked for or confirmed, while `--context`
+gives Requirements and the Planner your investigation notes without recording
+unconfirmed hypotheses or implementation choices as user-stated requirements.
+
 ```sh
 $STEP start "THE PERSON'S REQUEST AND AGREED DECISIONS"
+$STEP start "THE PERSON'S REQUEST AND AGREED DECISIONS" --context "OBSERVED REPRO, STACK TRACE, FILE:LINE NOTES AND HYPOTHESES"
 ```
 
 The run starts in the person's default run mode (`auto`: AutoCode picks the fast

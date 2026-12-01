@@ -729,6 +729,8 @@ SETTINGS_KEYS = frozenset(
         "sensitive_paths",
         "review_routing",
         "spec_first",
+        "agent_integration",
+        "agent_context",
         "requirements_triage",
         "reviewer_routing",
         "conversation_handoff",
