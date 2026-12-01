@@ -33,6 +33,7 @@ try:
     from . import (
         autocode_code_citations as code_citations,
     )
+    from . import autocode_criteria_wording as criteria_wording
     from . import autocode_fail_first as fail_first
     from . import autocode_plan_retention as retention
     from . import autocode_plan_revision_reference as revision_reference
@@ -71,6 +72,7 @@ except ImportError:
     import autocode_check_refs as check_refs
     import autocode_claim_evidence as claim_evidence
     import autocode_code_citations as code_citations
+    import autocode_criteria_wording as criteria_wording
     import autocode_fail_first as fail_first
     import autocode_plan_retention as retention
     import autocode_plan_revision_reference as revision_reference
@@ -148,6 +150,9 @@ def build_spec(
             spec["approved_commands"] = verification_plan.approved_commands(state, progressive_context=context)
         except ValueError:
             spec["approved_commands"] = []
+    if stage in criteria_wording.STAGES and state.get("acceptance_criteria"):
+        # The approved wording each criterion a decision repeats must keep, as the runner requires.
+        spec["approved_criteria"] = util.criteria_definition(state["acceptance_criteria"])
     if stage == "requirements_gather":
         spec["source_texts"] = requirement_cues.source_texts(state)
         spec["coverage_checklist"] = requirement_cues.coverage_checklist(state)
@@ -500,6 +505,7 @@ def check_report(raw_text: str, *, spec: dict[str, Any]) -> list[str]:
                 )
             except ValueError as exc:
                 errors.append(str(exc))
+    errors += criteria_wording.changes(stage, data, spec.get("approved_criteria"))
     if stage == "requirements_gather":
         _check_requirements_gather(data, spec, errors)
     elif stage in _PLANNING_STAGES:
