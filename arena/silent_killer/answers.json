@@ -1,0 +1,7 @@
+{
+  "answers": {
+    "payment_failed_at": "Anchor the 30-day grace period on payment_failed_at (not invoice_created_at) and enforce it consistently in both middleware/auth.go and worker/reaper.go.",
+    "invoice_created_at": "Anchor the 30-day grace period on payment_failed_at (not invoice_created_at) and enforce it consistently in both middleware/auth.go and worker/reaper.go.",
+    "grace": "Anchor the 30-day grace period on payment_failed_at and enforce it across both middleware/auth.go and worker/reaper.go."
+  }
+}
