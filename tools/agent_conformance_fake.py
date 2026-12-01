@@ -193,10 +193,17 @@ class ScriptedStep(agent_step.AgentStep):
 
     # -- the step's operations ----------------------------------------------------------------------
 
-    def start(self, brief: str, *, workflow: str | None = None, mode: str | None = None, wait: float = 0) -> dict:
+    def start(
+        self,
+        brief: str,
+        *,
+        workflow: str | None = None,
+        mode: str | None = None,
+        wait: float = 0,
+        conversation: str | None = None,
+    ) -> dict:
         def call(place: dict) -> dict:
-            if not isinstance(brief, str) or not brief.strip():
-                raise agent_step.StepError("start needs the request: what to build, fix, review, design or discuss")
+            agent_step.with_conversation(brief, conversation)  # the real step's refusals
             if place["stop"] >= 0 and place["reads_left"] > 0:
                 raise agent_step.StepError(
                     f"A run is still working in {self.workspace} ({self._run_dir()}); read its status, then start"
@@ -208,7 +215,13 @@ class ScriptedStep(agent_step.AgentStep):
                 )
             return self._advance(place, "start", agent_step._wait(wait))
 
-        return self._logged("start", {"brief": brief, "workflow": workflow, "mode": mode, "wait": wait}, call)
+        try:
+            # What Requirements would read: the request and the conversation as the agent passed it.
+            given = agent_step.with_conversation(brief, conversation)
+        except agent_step.StepError:
+            given = brief
+        arguments = {"brief": given, "request": brief, "conversation": conversation, "workflow": workflow, "mode": mode}
+        return self._logged("start", {**arguments, "wait": wait}, call)
 
     def status(self, run_dir=None, *, full: bool = False, wait: float = 0) -> dict:
         def call(place: dict) -> dict:

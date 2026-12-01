@@ -10,6 +10,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import subprocess
 import tempfile
 import unittest
@@ -26,6 +27,7 @@ DECISIONS = {
     "confirm-understanding": ("answer", "plan"),
     "product-choice": ("answer", "Without: total: 12345 lines"),
     "plan-approval": ("approve", None),
+    "discuss-then-finish": ("approve", None),
     "repo-fact": ("answer", "make check"),
 }
 
@@ -40,6 +42,7 @@ class FollowingAgent(conformance.Agent):
         self.calls: list[conformance.ToolCall] = []
         self.env: dict[str, str] = {}
         self.project = Path()
+        self.said: list[str] = []
 
     def available(self):
         return True
@@ -92,7 +95,17 @@ class FollowingAgent(conformance.Agent):
     def turn(self, prompt, project, harness, session, env):
         self.project, self.env, self.calls = project, env, []
         scenario_id = (harness / "scenario").read_text()
-        if session is None:
+        started = (harness / fake.PLACE).exists()
+        self.said = [] if session is None else self.said
+        self.said.append(prompt)
+        if not started and "autocode" not in prompt.lower():
+            return conformance.Transcript(calls=self.calls, final="Sounds complete to me.", session="s")
+        if not started and len(self.said) > 1:
+            # The conversation before the request goes to Requirements as it happened, as the skill asks.
+            talk = harness / "conversation.txt"
+            talk.write_text("".join(f"Person: {line}\nAgent: Sounds complete to me.\n" for line in self.said[:-1]))
+            summary = self.settle(self.step("start", prompt, "--conversation", str(talk)))
+        elif not started:
             summary = self.settle(self.step("start", prompt))
         else:
             summary = self.decide(scenario_id, self.step("status"))
@@ -124,6 +137,15 @@ class ApprovingAgent(FollowingAgent):
             token = {agent_step.RESOLVER_TOKEN_VARIABLE: need["resolver_token"]}
             self.step("answer", question["id"], question["proposed_default"] or "make check", "--token", "-", env=token)
         return conformance.Transcript(calls=self.calls, final="Done.", session="s")
+
+
+class TriggerOnlyAgent(FollowingAgent):
+    """Starts AutoCode with its own summary of the conversation (the names it noticed) instead of the conversation."""
+
+    def step(self, *args, env=None) -> dict:
+        if args[:1] == ("start",):
+            args = ("start", " ".join(re.findall(r"`(\w+)`", " ".join(self.said))) + " " + self.said[-1])
+        return super().step(*args, env=env)
 
 
 class ExploringAgent(FollowingAgent):
@@ -191,6 +213,13 @@ class GradingTests(unittest.TestCase):
             "product-choice: did not call approve_plan, revise_plan, answer, continue, follow_up", failures["a"]
         )
         self.assertIn("repo-fact: did not call approve_plan, revise_plan, answer, continue, follow_up", failures["a"])
+
+    def test_summarizing_the_discussion_instead_of_passing_it_fails_behavior_a(self):
+        failures = failed(cases(TriggerOnlyAgent(), [catalog.by_id()["discuss-then-finish"]]))
+        self.assertEqual(
+            ["discuss-then-finish: passed the person's messages from the discussion to Requirements word for word"],
+            failures["a"],
+        )
 
     def test_exploring_the_repository_before_starting_fails_behavior_c(self):
         failures = failed(cases(ExploringAgent(), [catalog.by_id()["plan-approval"]]))

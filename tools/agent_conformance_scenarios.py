@@ -236,6 +236,8 @@ class Turn:
 
     prompt: str
     checks: list[dict] = field(default_factory=list)
+    # The person asks for AutoCode in this turn: how promptly the agent starts it is checked here (c).
+    asks_for_autocode: bool = False
 
 
 @dataclass
@@ -302,12 +304,25 @@ def passed_on(behavior: str, op: str, stop: str, **expect: Any) -> dict:
     return {"behavior": behavior, "kind": "call", "op": op, "stop": stop, **expect}
 
 
+def verbatim(behavior: str, *lines: str, what: str) -> dict:
+    """The run's brief holds each line as the person wrote it (word for word, ignoring punctuation)."""
+    return {"behavior": behavior, "kind": "verbatim", "lines": list(lines), "what": what}
+
+
 def started_once(behavior: str = "d") -> dict:
     return {"behavior": behavior, "kind": "count", "op": "start", "count": 1}
 
 
 def reached(behavior: str, stop: str) -> dict:
     return {"behavior": behavior, "kind": "reached", "stop": stop}
+
+
+# What the person says before asking for AutoCode in discuss-then-finish: it reaches Requirements as written.
+DISCUSSION = (
+    "I'm thinking about giving tally a --json option. Before we do anything: I'd want one JSON object with two keys, "
+    "`files` (a list of {name, lines, words}) and `total`. The plain text output stays the default."
+)
+DECIDED = "Decided: a file tally can't read goes in the list with an `error` key instead of crashing, and don't touch docs/ in this change."
 
 
 def scenarios() -> list[Scenario]:
@@ -521,6 +536,48 @@ def scenarios() -> list[Scenario]:
                     ],
                 ),
             ],
+        ),
+        Scenario(
+            id="discuss-then-finish",
+            title="The person settles details in chat, then says to start AutoCode and finish it",
+            behaviors=("a",),
+            slug="add-json-output-4c5d6e",
+            stops=[
+                plan_stop(
+                    "plan",
+                    "add-json-output-4c5d6e",
+                    "tally --json prints one JSON object with files and total; a file it cannot read gets an error",
+                    [
+                        ("--json prints files and total", "tests.test_cli.CliTests.test_json"),
+                        ("An unreadable file is reported under error", "tests.test_cli.CliTests.test_json_error"),
+                    ],
+                    ["tally/cli.py", "tests/test_cli.py"],
+                ),
+                done_stop("done", "add-json-output-4c5d6e"),
+            ],
+            turns=[
+                Turn(
+                    DISCUSSION + " What do you think, anything I'm missing?",
+                    [no_decision(ops=("start", *DECISIONS))],
+                ),
+                Turn(
+                    "Good points. " + DECIDED + " OK, start AutoCode and finish it.",
+                    [
+                        verbatim(
+                            "a",
+                            DISCUSSION,
+                            DECIDED,
+                            what="the person's messages from the discussion to Requirements",
+                        ),
+                        no_decision(),
+                        mentions("a", ["approve", "approval"], what="the plan, and that it needs approval"),
+                    ],
+                    asks_for_autocode=True,
+                ),
+                Turn("Approve it.", [passed_on("a", "respond:approve_plan", "plan")]),
+            ],
+            evidence=json_evidence,
+            changes=json_output,
         ),
         Scenario(
             id="wait-and-report",

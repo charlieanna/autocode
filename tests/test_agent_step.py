@@ -494,6 +494,35 @@ class AgentStepTests(unittest.TestCase):
             ):
                 self.step.start("Add a --json flag", mode="fastest")
 
+    def test_the_conversation_before_a_start_reaches_requirements_as_it_happened(self):
+        # Owner decision 2026-12-01: the agent passes the discussion as is instead of its own summary, which
+        # added choices the person never made (a version bump, separate commits) in a conformance run.
+        talk = "Person: one JSON object with `files` and `total`\nAgent: Also bump the version?\nPerson: no"
+        brief = agent_step.with_conversation("Start AutoCode and finish it.", talk)
+        self.assertTrue(brief.startswith("Start AutoCode and finish it.\n\n" + agent_step.CONVERSATION_HEADER))
+        self.assertIn(talk, brief)
+        self.assertEqual("Fix it", agent_step.with_conversation("Fix it", None))
+        self.assertEqual("Fix it", agent_step.with_conversation("Fix it", "  "))
+        with self.assertRaisesRegex(agent_step.StepError, "start needs the request"):
+            agent_step.with_conversation(" ", talk)
+        given = {}
+
+        def start(step, brief, **options):
+            given.update(brief=brief, **options)
+            return {"working": True}
+
+        with (
+            mock.patch.object(agent_step.AgentStep, "start", start),
+            mock.patch("sys.stdin", io.StringIO(talk)),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(0, agent_step.main(["start", "Start AutoCode and finish it.", "--conversation", "-"]))
+        self.assertEqual(("Start AutoCode and finish it.", talk), (given["brief"], given["conversation"]))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(2, agent_step.main(["start", "-", "--conversation", "-"]))
+        self.assertIn("not both", err.getvalue())
+
     def test_the_lists_a_start_reads_are_the_cores_own(self):
         # The flags come from `autocode modes list --json` and `worktrees list --json`, read here, never typed in.
         read = []
@@ -900,7 +929,8 @@ class SkillFileTests(unittest.TestCase):
         for variable in (agent_step.APPROVE_TOKEN_VARIABLE, agent_step.RESOLVER_TOKEN_VARIABLE):
             self.assertIn(variable, text)
         self.assertIn("autocode_cli.autocode_agent_step", text)
-        self.assertIn("compile every decision", text)
+        self.assertIn("pass that\nconversation as it happened", text)
+        self.assertIn("--conversation -", text)
         self.assertIn("proposed_default", text)
         self.assertIn("codebase", text)
 

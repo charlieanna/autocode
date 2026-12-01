@@ -44,16 +44,18 @@ Add no flags: AutoCode uses the account and models the person chose in
 names them (for example `-- --engine codex`).
 
 When the person states the task directly, pass their request in their own words.
-When earlier turns in your conversation already discussed the task and settled
-requirements, edge cases, constraints or exclusions, compile every decision,
-constraint, example and out-of-scope boundary the person stated or confirmed
-into the `start` brief—preserving their exact technical names and literals and
-inventing no choice they did not make—rather than passing only their final short
-trigger (such as *"run this with AutoCode"*). Anything stated in the brief is
-recorded as specified in source so Requirements does not ask it again.
+When earlier turns of your conversation discussed the task, also pass that
+conversation as it happened: every message in order, each starting `Person:` or
+`Agent:` on its own line, the person's words exactly as they wrote them and yours
+as you wrote them. Do not summarize it or decide what it settled: Requirements
+reads it, takes what the person decided and asks them about the rest, so the
+request can stay their last ask (such as *"start AutoCode and finish it"*).
 
 ```sh
-$STEP start "THE PERSON'S REQUEST AND AGREED DECISIONS"
+$STEP start "THE PERSON'S REQUEST" --conversation - <<'CONVERSATION'
+Person: ...
+Agent: ...
+CONVERSATION
 ```
 
 The run starts in the person's default run mode (`auto`: AutoCode picks the fast

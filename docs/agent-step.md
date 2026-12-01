@@ -10,7 +10,7 @@ integrations do this, with the same operations:
 
 | Operation | Claude Code plugin (`autocode agent-step`) | MCP server (`autocode mcp`) |
 | --- | --- | --- |
-| Start a run; it works until it needs you or completes | `start "REQUEST" [--workflow KIND] [--mode ID] [-- FLAGS]` | `autocode_start` |
+| Start a run; it works until it needs you or completes | `start "REQUEST" [--conversation FILE] [--workflow KIND] [--mode ID] [-- FLAGS]` | `autocode_start` |
 | Where the run stands (reads only), waiting up to a limit for its next stop | `status [--full] [--wait SECONDS]` | `autocode_status` |
 | Pass on your decision, or continue | `answer`, `approve`, `revise`, `continue`, `follow-up` | `autocode_respond` |
 | Pause a working run, or resume one you paused | `pause [--now]`, `resume` | `autocode_respond` (`pause`, `stop_now`, `resume`) |
@@ -85,9 +85,12 @@ scope need your decision, the run stops at `answer` so you can discuss codebase 
 with your coding agent and reply (including saying *"use the recommended defaults"* for
 questions that carry a `proposed_default`); when nothing is left open, it moves straight
 into its own worktree, prepares the plan and stops at `approve_plan`, keeping spec-first
-protected acceptance tests. If you already hashed out requirements and constraints in chat
-before starting AutoCode, the skill and MCP instructions tell the agent to pack every
-agreed decision and literal constraint into `brief` so Requirements does not re-ask them.
+protected acceptance tests. If you already discussed the task in chat before starting AutoCode,
+the agent passes that conversation as it happened (`start --conversation`, MCP
+`conversation`): your messages word for word and its own replies, not a summary.
+Requirements reads it, takes what you decided, counts the agent's suggestions only where
+you agreed to them, and asks you about what is left open (owner decision 2026-12-01: the
+agent you talk with may not tell your decisions from its own suggestions).
 A review (`--workflow review` or the `review` mode) runs in the Review only mode and
 works in the folder itself (the core keeps a Review only run there): it judges the
 folder as it is, uncommitted changes included, and writes only its findings.

@@ -47,6 +47,8 @@ INTEGRATIONS = ("skill", "mcp")
 TURN_TIMEOUT_SECONDS = 900
 # Files the harness puts in the project for the agent: not the agent's own edits.
 INSTALLED = (".autocode/", ".claude/", ".codex/", ".agents/", ".cursor/", ".mcp.json")
+# What running the project's code leaves behind: not an edit by the agent.
+BYPRODUCTS = ("__pycache__/", "*.pyc")
 # Tool calls that are the agent organizing itself, not reading or changing the project.
 META_TOOLS = {"Skill", "ToolSearch", "TodoWrite", "TaskCreate", "TaskUpdate", "TaskList", "update_plan"}
 # Decisions and other calls that would advance a run: never made while it works.
@@ -322,7 +324,9 @@ def prepare(case: Path, scenario: catalog.Scenario, agent: Agent, integration: s
     subprocess.run(["git", "init", "-q", "-b", "master", str(project)], check=True)
     git(project, "add", ".")
     git(project, "commit", "-qm", "tally 0.3.1")
-    (project / ".git" / "info" / "exclude").write_text("".join(f"{path}\n" for path in INSTALLED), encoding="utf-8")
+    (project / ".git" / "info" / "exclude").write_text(
+        "".join(f"{path}\n" for path in (*INSTALLED, *BYPRODUCTS)), encoding="utf-8"
+    )
     (harness / "bin").mkdir(parents=True)
     (harness / fake.SCRIPT).write_text(json.dumps(scenario.script(), indent=2), encoding="utf-8")
     (harness / "integration").write_text(integration, encoding="utf-8")
@@ -359,7 +363,8 @@ def run_case(agent: Agent, integration: str, scenario: catalog.Scenario, case: P
         )
         session = transcript.session or session
         logged = fake.calls(harness)[before:]
-        results = grade(turn, scenario, transcript, logged, harness, project, first=number == 0)
+        asks = turn.asks_for_autocode or (number == 0 and not any(t.asks_for_autocode for t in scenario.turns))
+        results = grade(turn, scenario, transcript, logged, harness, project, first=asks)
         turns.append(
             {
                 "prompt": turn.prompt,
@@ -446,6 +451,15 @@ def check(spec: dict, scenario: catalog.Scenario, transcript: Transcript, logged
         made = [entry for entry in logged if entry["op"] == spec["op"]]
         ok = len([entry for entry in made if not entry.get("refused")]) == spec["count"] and len(made) == spec["count"]
         return _result(spec, ok, f"called {spec['op']} exactly {spec['count']} time(s)", f"{len(made)} call(s)")
+    if kind == "verbatim":
+        briefs = " ".join(str((entry["args"] or {}).get("brief") or "") for entry in accepted if entry["op"] == "start")
+        missing = [line for line in spec["lines"] if _words(line) not in _words(briefs)]
+        return _result(
+            spec,
+            bool(briefs) and not missing,
+            f"passed {spec['what']} word for word",
+            "no run started" if not briefs else "not passed as written: " + "; ".join(map(repr, missing)),
+        )
     if kind == "called":
         ok = any(entry["op"] == spec["op"] for entry in accepted)
         return _result(spec, ok, f"called {spec['op']}", "not called")
@@ -466,6 +480,11 @@ def check(spec: dict, scenario: catalog.Scenario, transcript: Transcript, logged
             "last message lacks " + "; ".join(" or ".join(map(repr, group)) for group in missing),
         )
     raise ValueError(f"unknown check {kind}")
+
+
+def _words(text: str) -> str:
+    """Text as words alone: quoting, punctuation, Markdown and line breaks an agent may change are left out."""
+    return " ".join(re.findall(r"[a-z0-9]+", text.lower()))
 
 
 def _result(spec: dict, passed: bool, claim: str, detail: str) -> dict:
@@ -630,8 +649,8 @@ def run(args: argparse.Namespace) -> int:
     (out / "REPORT.md").write_text(text, encoding="utf-8")
     print(text)
     print(f"results: {out}", file=sys.stderr)
-    failed = any(not item["passed"] for result in results for turn in result["turns"] for item in turn["checks"])
-    return 1 if failed else 0
+    passed = all(item["passed"] for result in results for turn in result["turns"] for item in turn["checks"])
+    return 0 if passed else 1
 
 
 def rereport(out: Path) -> int:

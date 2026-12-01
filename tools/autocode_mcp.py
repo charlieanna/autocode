@@ -51,10 +51,10 @@ PARSE_ERROR, INVALID_REQUEST, METHOD_NOT_FOUND, INVALID_PARAMS, INTERNAL_ERROR =
 
 INSTRUCTIONS = (
     "AutoCode plans, builds and independently checks a coding task in this workspace and records evidence. "
-    "When earlier chat turns already settled requirements, edge cases, constraints or exclusions with the person, "
-    "compile every decision and literal constraint they stated or confirmed into autocode_start's brief (never "
-    "inventing choices they did not make) instead of passing only their short trigger phrase, so Requirements does "
-    "not re-ask them. Start a run only when the person asks for AutoCode; pass workflow or mode only when the "
+    "When earlier chat turns discussed the task, pass that conversation as it happened in autocode_start's "
+    "conversation: every message in order on its own lines, starting Person: or Agent:, the person's words exactly "
+    "as they wrote them. Do not summarize it or decide what it settled: Requirements reads it, takes what the "
+    "person decided and asks them about the rest. The brief is the person's request in their own words. Start a run only when the person asks for AutoCode; pass workflow or mode only when the "
     "person named one. "
     "Every tool returns the run's status. At each stop, tell the person in plain words what AutoCode needs "
     "(pause_category_label, explanation). While needs.kind is answer or approve_plan, if the person asks about "
@@ -111,9 +111,13 @@ TOOLS: tuple[dict[str, Any], ...] = (
             "properties": {
                 "brief": {
                     "type": "string",
-                    "description": "The person's request, in their words, including all requirements, edge cases, "
-                    "constraints and exclusions already settled with them in earlier chat turns (never inventing "
-                    "unconfirmed choices).",
+                    "description": "The person's request, in their own words.",
+                },
+                "conversation": {
+                    "type": "string",
+                    "description": "The earlier chat turns that discussed the task, as they happened: each message "
+                    "in order, starting Person: or Agent:, the person's words exactly as written. Not a summary: "
+                    "Requirements reads it and settles what the person decided.",
                 },
                 "workflow": {
                     "type": "string",
@@ -279,6 +283,7 @@ def _start(step: agent_step.AgentStep, arguments: dict) -> dict:
         workflow=_text(arguments, "workflow"),
         mode=_text(arguments, "mode"),
         wait=_seconds(arguments),
+        conversation=_text(arguments, "conversation"),
     )
 
 

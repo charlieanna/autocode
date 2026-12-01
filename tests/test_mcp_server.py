@@ -227,11 +227,11 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(("autocode", ["mcp", "--workspace", "."]), (server["command"], server["args"]))
         self.assertEqual("autocode_mcp", subcommands.SUBCOMMANDS[server["args"][0]])
         self.assertIn(json.dumps(server["args"]), (ROOT / "docs" / "agent-step.md").read_text(encoding="utf-8"))
-        self.assertIn("compile every decision", mcp.INSTRUCTIONS)
+        self.assertIn("pass that conversation as it happened", mcp.INSTRUCTIONS)
         self.assertIn("proposed_default", mcp.INSTRUCTIONS)
         self.assertIn("When a question asks something the repository shows", mcp.INSTRUCTIONS)
         self.assertIn("pass it on only when the person agrees", mcp.INSTRUCTIONS)
-        self.assertIn("earlier chat turns", mcp.TOOLS[0]["inputSchema"]["properties"]["brief"]["description"])
+        self.assertIn("Not a summary", mcp.TOOLS[0]["inputSchema"]["properties"]["conversation"]["description"])
 
     def test_a_waiting_call_sends_progress_only_to_a_client_that_asked_for_it(self):
         def waits(step, *_, **__):
