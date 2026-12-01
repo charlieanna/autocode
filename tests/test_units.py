@@ -23,7 +23,12 @@ class UnitFlow(unittest.TestCase):
     new_run_engine_args = ("--engine", "codex")
 
     def select(self, name):
-        self.entry = [sys.executable, str(Path(__file__).resolve().parents[1] / "tools" / (name + ".py"))]
+        script = Path(__file__).resolve().parents[1] / "tools" / (name + ".py")
+        # A module without a script entry runs nothing and exits 0, so a test that launched one would pass its
+        # exit-code check having run no flow at all.
+        entry = 'if __name__ == "__main__"' in script.read_text(encoding="utf-8")
+        self.assertTrue(entry, f"tools/{name}.py has no script entry; launch the CLI (autocode.py) instead")
+        self.entry = [sys.executable, str(script)]
 
     def test_separate_units_plan_parallel_build_review_dependency_and_complete(self):
         self.fixture()
@@ -113,7 +118,8 @@ class ResolverFlow(unittest.TestCase):
 
     def test_autopilot_controls_all_four_units_through_repair_and_completion(self):
         self.env["AUTOCODE_FIXTURE_MODE"] = "rework"
-        self.select("autopilot")
+        # The CLI drives the controller (autopilot) through all four units; the controller is not a script (#4291).
+        self.select("autocode")
         self.launch(["Build greeting", "--chat"], 0, answers="CLI\nyes\n")
         run, state = self.saved()
         self.assertEqual("TASK_COMPLETE", state["status"])

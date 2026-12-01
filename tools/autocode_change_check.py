@@ -1,0 +1,257 @@
+"""`autocode verify`: check a change you already made, with no plan and no model call yet.
+
+    autocode verify [--workspace PATH] [--base REF] [--test-command CMD] [--timeout S] [--json]
+
+Owner decision 2026-11-30: ``verify`` is a check, not a task. Like `autocode pr` (2026-11-28) it runs
+no Planner, Builder or review stage and asks the person nothing; it writes nothing in the workspace
+except its evidence under ``.autocode/verify/``, and never pushes, opens a pull request or merges.
+Fixing what it finds is an ordinary task, planned and approved as every task is (#3010).
+
+This first part is the clean test replay. The change is everything that differs from ``--base``
+(default ``HEAD``): committed, staged, unstaged and untracked files. The runner's own proof engine
+(autocode_verify) runs the project's test suite on the base and, from the recorded diff, on the
+change, each in a scratch tree, so the person's checkout is never executed in. The report then says:
+
+- ``regressions``: tests that passed on the base and fail with the change;
+- ``failing_changed_tests``: tests the change adds or edits that fail with it;
+- ``proven_by``: changed tests that pass with the change and did not pass without it;
+- ``untested``: the change touches code and no test shows its behavior (a note, not a defect);
+- ``already_failing``: tests that failed on the base too, so the change is not blamed for them;
+- ``unverified``: what could not be established (no test command, a runner without per-test results
+  whose suite already fails, a timeout), never reported as a pass.
+
+``defects`` counts the first two; the exit code is 1 when there is one, 0 otherwise, and 2 when the
+check could not run at all. A rival-vendor review of the diff comes next (the same report gains its
+findings); the test command the engine found and its results are the evidence it will read.
+
+Layer: runtime, over the proof engine and the project settings; imports nothing above them.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+try:
+    from . import autocode_project_config as project_config
+    from . import autocode_util as util
+    from . import autocode_verify as proof
+except ImportError:
+    import autocode_project_config as project_config
+    import autocode_util as util
+    import autocode_verify as proof
+
+EVIDENCE = Path(".autocode") / "verify"
+REPORT = "report.json"
+# The proof engine's receipts for the whole suite and for the change's own tests on the candidate.
+SUITE_ON_CANDIDATE = "suite_on_candidate"
+CHANGED_ON_CANDIDATE = "regression_on_candidate"
+SHOWN = 20
+
+
+class CheckError(Exception):
+    """The check could not run: no Git checkout, an unknown base, an unreadable project setting."""
+
+
+def parser() -> argparse.ArgumentParser:
+    top = argparse.ArgumentParser(
+        prog="autocode verify",
+        description=__doc__.split("\n\n")[0],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    top.add_argument("--workspace", help="the Git checkout to check (default: the one this folder is in)")
+    top.add_argument("--base", default="HEAD", help="what the change is compared with (default: HEAD)")
+    top.add_argument(
+        "--test-command", help="the command that runs the project's tests (default: the project's, or detected)"
+    )
+    top.add_argument(
+        "--timeout", type=int, default=proof.DEFAULT_TIMEOUT, help="seconds each test run may take (default: 900)"
+    )
+    top.add_argument("--json", action="store_true", help="print the report as JSON")
+    return top
+
+
+def _toplevel(path: Path) -> Path:
+    result = subprocess.run(
+        ["git", "-C", str(path), "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=False
+    )
+    if result.returncode != 0:
+        raise CheckError(f"{path} is not in a Git checkout; `autocode verify` compares a change with a Git revision")
+    return Path(result.stdout.strip())
+
+
+def _commit(workspace: Path, ref: str) -> str:
+    result = subprocess.run(
+        ["git", "-C", str(workspace), "rev-parse", "--verify", "-q", f"{ref}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise CheckError(f"{ref} is not a commit in {workspace}")
+    return result.stdout.strip()
+
+
+def test_command(workspace: Path, given: str | None, framework) -> tuple[str | None, str]:
+    """The suite command and where it came from: the flag, the project's `test-command`, or detection."""
+    if given:
+        return given, "--test-command"
+    try:
+        configured = project_config.read(workspace).get("test-command")
+    except ValueError as error:
+        raise CheckError(str(error)) from error
+    if configured and isinstance(configured[0], str) and configured[0].strip():
+        return configured[0], configured[1]
+    if framework is not None and framework.suite:
+        return framework.suite, f"detected:{framework.name}"
+    return None, "none"
+
+
+def _results(receipt) -> dict | None:
+    results = (receipt or {}).get("results")
+    return results if isinstance(results, dict) else None
+
+
+def summarize(base_suite: dict | None, result: dict) -> dict:
+    """The person's report from the base run and the proof engine's result for the change."""
+    checks = result.get("checks") or {}
+    base_receipt = (base_suite or {}).get("receipt") or {}
+    base = _results(base_receipt)
+    suite = _results(checks.get(SUITE_ON_CANDIDATE))
+    changed = _results(checks.get(CHANGED_ON_CANDIDATE))
+    base_passed = set((base or {}).get("passed") or [])
+    base_failed = set((base or {}).get("failed") or []) | set((base or {}).get("collection_errors") or [])
+    failing = set((suite or {}).get("failed") or []) | set((suite or {}).get("collection_errors") or [])
+    regressions = sorted(failing & base_passed)
+    failing_changed = sorted(
+        (set((changed or {}).get("failed") or []) | set((changed or {}).get("collection_errors") or []))
+        - base_passed
+        - base_failed
+    )
+    unverified = list(result.get("unverified") or [])
+    suite_receipt = checks.get(SUITE_ON_CANDIDATE) or {}
+    exit_only = suite is None and base is None and suite_receipt and base_receipt
+    if exit_only and base_receipt.get("exit_code") == 0 and suite_receipt.get("exit_code") not in (0, None):
+        # A runner that names no tests: the exit codes are the only evidence, and they say the change broke it.
+        regressions = ["the test suite (it passes on the base and fails with the change; its runner names no tests)"]
+    proven = list(result.get("fail_to_pass") or [])
+    stats = result.get("stats") or {}
+    return {
+        "base": result.get("base"),
+        "changed_files": sorted({*(result.get("source_files") or []), *(result.get("test_files") or [])}),
+        "test_command": (result.get("commands") or {}).get("suite"),
+        "test_command_source": (result.get("commands") or {}).get("suite_source"),
+        "regressions": regressions,
+        "failing_changed_tests": failing_changed,
+        "proven_by": proven,
+        "untested": bool(stats.get("source_files")) and not proven,
+        "already_failing": sorted(base_failed),
+        "unverified": unverified,
+        "defects": len(regressions) + len(failing_changed),
+    }
+
+
+def check(workspace, *, base="HEAD", test_command_given=None, timeout=proof.DEFAULT_TIMEOUT, now=None) -> dict:
+    """Run the clean test replay of ``workspace``'s change against ``base``; save and return the report."""
+    workspace = _toplevel(Path(workspace))
+    base_commit = _commit(workspace, base)
+    stamp = (now or dt.datetime.now(dt.UTC)).strftime("%Y%m%dT%H%M%S%fZ")
+    evidence = workspace / EVIDENCE / stamp
+    evidence.mkdir(parents=True, exist_ok=False)
+    changes = proof.changed_files(workspace, base_commit)
+    if not changes:
+        report: dict = {
+            "base": base_commit,
+            "changed_files": [],
+            "test_command": None,
+            "test_command_source": None,
+            "regressions": [],
+            "failing_changed_tests": [],
+            "proven_by": [],
+            "untested": False,
+            "already_failing": [],
+            "unverified": [],
+            "defects": 0,
+            "nothing_to_check": True,
+        }
+    else:
+        framework = proof.detect_framework(workspace, python=proof.python_for(workspace))
+        command, source = test_command(workspace, test_command_given, framework)
+        base_suite = (
+            proof.baseline(
+                workspace, base_commit, evidence, framework=framework, suite_command=command, timeout=timeout
+            )
+            if command
+            else None
+        )
+        result = proof.verify(
+            workspace,
+            base_commit,
+            evidence,
+            framework=framework,
+            suite_command=command,
+            base_suite=base_suite,
+            timeout=timeout,
+            new_behavior=True,
+            test_only_allowed=True,
+        )
+        report = summarize(base_suite, result) | {"nothing_to_check": False}
+        if command and not report["test_command"]:
+            report["test_command"] = command
+        report["test_command_source"] = source if command else None
+    report["evidence"] = str(evidence)
+    util.atomic_json(evidence / REPORT, report)
+    return report
+
+
+def _names(names, limit=SHOWN) -> str:
+    shown = ", ".join(names[:limit])
+    return shown + (f" and {len(names) - limit} more" if len(names) > limit else "")
+
+
+def render(report: dict) -> str:
+    if report.get("nothing_to_check"):
+        return f"Nothing to check: the checkout matches {report['base'][:12]}."
+    lines = [f"Checked {len(report['changed_files'])} changed file(s) against {report['base'][:12]}."]
+    if report["test_command"]:
+        lines.append(f"Tests: {report['test_command']} ({report['test_command_source']})")
+    if report["regressions"]:
+        lines.append(f"Broken by the change: {_names(report['regressions'])}")
+    if report["failing_changed_tests"]:
+        lines.append(f"Changed tests that fail: {_names(report['failing_changed_tests'])}")
+    if report["proven_by"]:
+        lines.append(f"Tests that show the change: {_names(report['proven_by'])}")
+    elif report["untested"]:
+        lines.append("No test shows what the change does: no added or edited test fails without it.")
+    if report["already_failing"]:
+        lines.append(f"Already failing before the change: {_names(report['already_failing'])}")
+    lines.extend(f"Not established: {reason}" for reason in report["unverified"])
+    if report["defects"]:
+        lines.append(f"{report['defects']} defect(s) found.")
+    else:
+        lines.append("No defects found by the tests." if report["test_command"] else "No tests ran.")
+    lines.append(f"Evidence: {report['evidence']}")
+    return "\n".join(lines)
+
+
+def cli(argv=None) -> int:
+    args = parser().parse_args(argv)
+    try:
+        report = check(
+            Path(args.workspace) if args.workspace else Path.cwd(),
+            base=args.base,
+            test_command_given=args.test_command,
+            timeout=args.timeout,
+        )
+    except CheckError as error:
+        if args.json:
+            print(json.dumps({"error": str(error)}))
+        else:
+            print(f"autocode verify: {error}", file=sys.stderr)
+        return 2
+    print(json.dumps(report, indent=2) if args.json else render(report))
+    return 1 if report["defects"] else 0

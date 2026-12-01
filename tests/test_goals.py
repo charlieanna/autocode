@@ -27,6 +27,7 @@ import autocode_interventions as interventions
 import autocode_proof_declarations as proof_declarations
 import autocode_providers as providers
 import autocode_regression as regression
+import autocode_replay_detail as replay_detail
 import autocode_resolver_human as resolver_human
 import autocode_review_rejection as review_rejection
 import autocode_stage_context as stage_context
@@ -34,6 +35,7 @@ import autocode_support as s
 from goal_fixtures import assert_operational_wait, body, envelope, seed_greeting_workspace
 
 from .operational_fixtures import assert_operational_block, legacy_publication
+from .test_replay_detail import restore as restore_replay
 
 
 class GoalTests(unittest.TestCase):
@@ -3132,7 +3134,13 @@ class GoalTests(unittest.TestCase):
             if stage != "builder":
                 self.assertEqual(self.state["implementation"], data["implementation"])
             if stage == "review_completion":
-                self.assertEqual(self.state["validation"], data["validation"])
+                # The runner's replay bookkeeping is kept whole in the context artifact (autocode_replay_detail);
+                # put back, the reviewer was shown the validation exactly as recorded.
+                shown = data["validation"]
+                if replay_detail.MARKER in shown.get("check_replay", {}):
+                    saved = json.loads(Path(data["context_artifact"]["path"]).read_text())[replay_detail.FIELD]
+                    shown = {**shown, "check_replay": restore_replay(data, saved)}
+                self.assertEqual(self.state["validation"], shown)
 
     def test_unknown_task_milestone_or_criterion_is_rejected_transactionally(self):
         self.approve()

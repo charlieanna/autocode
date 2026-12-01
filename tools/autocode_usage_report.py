@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 try:
+    from . import autocode_catches as catches
     from . import autocode_cost_coverage as cost_coverage
     from . import autocode_quota_report as quota_report
     from . import autocode_registry as registry
@@ -26,6 +27,7 @@ try:
     from . import autocode_roles as roles
     from . import autocode_route_scoreboard as scoreboard
 except ImportError:
+    import autocode_catches as catches
     import autocode_cost_coverage as cost_coverage
     import autocode_quota_report as quota_report
     import autocode_registry as registry
@@ -40,7 +42,7 @@ PROVENANCE_ORDER: tuple[str, ...] = ("live", "unknown", "mixed", "fake")
 PLAN_SIZE_ORDER: tuple[str, ...] = ("small", "medium", "large", "unrecorded")
 INTERACTION_EVENTS: tuple[str, ...] = ("first_question", "first_plan", "first_builder")
 OUTCOME_BUCKETS: tuple[str, ...] = ("accepted", "rejected", "report_repair")
-ACTIONS: tuple[str, ...] = ("list", "report", "quota", "scoreboard")
+ACTIONS: tuple[str, ...] = ("list", "report", "quota", "scoreboard", "stats")
 
 _DEFAULT_TARGETS: dict[str, Any] = {
     "schema": 1,
@@ -1215,7 +1217,8 @@ def parser() -> argparse.ArgumentParser:
         description=(
             "Read per-run usage ledgers (`list`), aggregate outcomes, rejections, latency and targets (`report`), "
             "show where each Claude and Codex plan pool's quota went (`quota`), "
-            "or how each model did at each job on live, completed runs (`scoreboard`)."
+            "how each model did at each job on live, completed runs (`scoreboard`), "
+            "or what AutoCode's checks caught across live runs (`stats`)."
         ),
     )
     result.add_argument(
@@ -1226,7 +1229,8 @@ def parser() -> argparse.ArgumentParser:
         help=(
             "What to show: per-run ledger lines (list, default), cross-run outcome and target tables (report), "
             "burn and waste per Claude and Codex plan pool (quota), "
-            "or first-time-right and sent-back counts per job, model and level on live, completed runs (scoreboard)"
+            "first-time-right and sent-back counts per job, model and level on live, completed runs (scoreboard), "
+            "or the problems AutoCode's checks found and sent back across live runs (stats)"
         ),
     )
     result.add_argument(
@@ -1302,6 +1306,11 @@ def cli(argv: list[str] | None = None) -> int:
         rows = collect_rows(args.workspace, all_projects=args.all, since=since_date)
         board = scoreboard.build(rows, scope="all projects" if args.all else "workspace", since=args.since)
         print(json.dumps(board, indent=2) if args.json else scoreboard.format_text(board))
+        return 0
+    if args.action == "stats":
+        rows = collect_rows(args.workspace, all_projects=args.all, since=since_date)
+        card = catches.build(rows, scope="all projects" if args.all else "workspace", since=args.since)
+        print(json.dumps(card, indent=2) if args.json else catches.format_text(card))
         return 0
     if args.action == "list" and not args.all and args.since is None:
         project = args.workspace

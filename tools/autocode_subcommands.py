@@ -66,6 +66,7 @@ SUBCOMMANDS = {
     "prune-run": "autocode_prune_run",
     "merge": "autocode_merge",
     "pr": "autocode_pull_request_cli",
+    "verify": "autocode_change_check",
     "models": "model_catalogue",
     "probe": "autocode_probe_cli",
     "review": "autocode_review_cli",
