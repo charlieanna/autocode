@@ -2,9 +2,9 @@
 
 It speaks the Model Context Protocol over standard input and output
 (newline-delimited JSON-RPC 2.0) with the standard library only, so it adds no
-dependency. Five of its tools are autocode_agent_step's operations on a workspace: the one
+dependency. Six of its tools are autocode_agent_step's operations on a workspace: the one
 fixed when the server starts, or, by ``workspace``, another project the person has run
-AutoCode in (one `autocode runs --all --json` lists); the sixth lists the runs of every project:
+AutoCode in (one `autocode runs --all --json` lists); the seventh lists the runs of every project:
 
     autocode_start     start a run; it works until it needs a person or completes
     autocode_status    where a run stands: the status view's next-step fields
@@ -12,6 +12,7 @@ AutoCode in (one `autocode runs --all --json` lists); the sixth lists the runs o
     autocode_changes   what the run has changed so far, as a diff (reads only)
     autocode_evidence  the completed run's canonical evidence report
     autocode_runs      every project's runs, as `autocode runs --all --json` lists them
+    autocode_verify    check a change already made: its tests and another vendor's review, no plan
 
 Engine, model and budget flags come from the server's own command line, which
 the person configures, never from the agent's tool arguments:
@@ -74,7 +75,12 @@ INSTRUCTIONS = (
     "while working is "
     "true, nothing is needed yet; call autocode_status with wait_seconds below your tool time limit (for example "
     "50) until working is false, then act on that stop. autocode_runs lists the runs of every project on this "
-    "machine and reads only; to act on a run of another project, pass that project's folder as workspace."
+    "machine and reads only; to act on a run of another project, pass that project's folder as workspace. "
+    "When the person asks to check or verify a change already made (yours or theirs), call autocode_verify: it "
+    "is not a run and needs no plan; pass producer as your own tool when you wrote the change. It works in the "
+    "background like a run: while working is true, call autocode_verify with its check and wait_seconds. Then "
+    "tell the person the defects (report.regressions, report.failing_changed_tests, the review's findings) and "
+    "what report says was not established; fix them only if the person asks."
 )
 _WAIT = {
     "type": "number",
@@ -226,6 +232,42 @@ TOOLS: tuple[dict[str, Any], ...] = (
             "additionalProperties": False,
         },
     },
+    {
+        "name": "autocode_verify",
+        "description": "Check a change already made in the workspace, with no plan and no run: everything that "
+        "differs from base (default HEAD), uncommitted and untracked files included. It runs the project's tests on "
+        "the base and on the change in scratch copies, then has another vendor's model review the diff, and changes "
+        "nothing but its evidence. It works in the background: the call returns its check id with working true; "
+        "call again with that check (and wait_seconds) until working is false. Then report holds the tests the "
+        "change breaks (regressions), changed tests that fail, the review's findings and what was not established; "
+        "defects counts them. state failed or lost means the check did not finish: error says why.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "check": {
+                    "type": "string",
+                    "description": "Read the check this id names (from an earlier call) instead of starting one.",
+                },
+                "base": {
+                    "type": "string",
+                    "description": "The Git revision the change is compared with (default HEAD).",
+                },
+                "producer": {
+                    "type": "string",
+                    "enum": list(agent_step.PRODUCERS),
+                    "description": "The coding tool that wrote the change, so a tool of another vendor reviews it: "
+                    "your own when you made it. Default: detected, else unknown.",
+                },
+                "review": {
+                    "type": "boolean",
+                    "description": "false runs the tests only, with no model review (default true).",
+                },
+                "wait_seconds": _WAIT,
+                "workspace": _WORKSPACE,
+            },
+            "additionalProperties": False,
+        },
+    },
 )
 
 
@@ -268,6 +310,19 @@ def _changes(step: agent_step.AgentStep, arguments: dict) -> dict:
     return step.changes(_text(arguments, "run_dir"), working=working)
 
 
+def _verify(step: agent_step.AgentStep, arguments: dict) -> dict:
+    review = arguments.get("review", True)
+    if not isinstance(review, bool):
+        raise agent_step.StepError("review must be true or false")
+    return step.verify(
+        _text(arguments, "check"),
+        base=_text(arguments, "base"),
+        producer=_text(arguments, "producer"),
+        review=review,
+        wait=_seconds(arguments),
+    )
+
+
 def _runs(step: agent_step.AgentStep, arguments: dict) -> dict:
     return step.runs(_text(arguments, "show") or "active")
 
@@ -279,6 +334,7 @@ HANDLERS: dict[str, Callable[[agent_step.AgentStep, dict], dict]] = {
     "autocode_evidence": _evidence,
     "autocode_changes": _changes,
     "autocode_runs": _runs,
+    "autocode_verify": _verify,
 }
 
 

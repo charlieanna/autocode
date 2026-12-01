@@ -1,0 +1,222 @@
+"""`autocode verify`'s review by another vendor's model (autocode_change_review), with scripted tools."""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import autocode_change_check as change_check
+import autocode_change_review as change_review
+
+
+def git(root, *args):
+    subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True)
+
+
+def answer(*findings, verdict=None):
+    rows = [{"file": f, "lines": [3, 4], "severity": s, "summary": text} for f, s, text in findings]
+    blocking = any(row["severity"] == "blocking" for row in rows)
+    return {
+        "verdict": verdict or ("request_changes" if blocking else "approve"),
+        "summary": "One sentence.",
+        "findings": rows,
+    }
+
+
+class Project(unittest.TestCase):
+    def setUp(self):
+        path = os.pathsep.join([str(Path(sys.executable).parent), os.environ.get("PATH", "")])
+        self.enterContext(mock.patch.dict(os.environ, {"PATH": path}))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "project"
+        self.root.mkdir()
+        (self.root / "calc.py").write_text("def sub(a, b):\n    return a - b\n", encoding="utf-8")
+        git(self.root, "init", "-q")
+        git(self.root, "add", "-A")
+        git(self.root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base")
+        self.base = subprocess.run(
+            ["git", "-C", str(self.root), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+        (self.root / "calc.py").write_text("def sub(a, b):\n    return b - a\n", encoding="utf-8")
+        (self.root / "new.py").write_text("VALUE = 1\n", encoding="utf-8")
+        self.evidence = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.launches = []
+
+    def scripted(self, result):
+        def execute(**launch):
+            self.launches.append(launch)
+            return result
+
+        return execute
+
+    def reviewer(self, **reviewer):
+        chosen = {"provider": "codex", "label": "Codex", "model": "gpt-test", "independent": True} | reviewer
+        return lambda tool, workspace: chosen
+
+    def run_review(self, result, **options):
+        tests = {"changed_files": ["calc.py", "new.py"], "regressions": ["tests.T.test_sub"], "test_command": "t"}
+        return change_review.review(
+            self.root,
+            self.base,
+            tests,
+            self.evidence,
+            producer_given="claude",
+            choose_reviewer=options.pop("choose_reviewer", self.reviewer()),
+            execute=self.scripted(result),
+            **options,
+        )
+
+
+class ReviewTests(Project):
+    def test_blocking_findings_count_and_the_call_is_read_only_with_the_diff_and_the_test_results(self):
+        report = answer(("calc.py", "blocking", "sub(5, 3) returns -2"), ("new.py", "advisory", "unused"))
+        record = self.run_review({"report": report, "exit_code": 0, "timed_out": False})
+        self.assertEqual(
+            (1, "request_changes", "Codex", "gpt-test"),
+            (record["blocking"], record["verdict"], record["reviewer"], record["model"]),
+        )
+        self.assertEqual(report["findings"], record["findings"])
+        [launch] = self.launches
+        self.assertFalse(launch["allow_write"])
+        self.assertEqual(change_review.SCHEMA, launch["schema"])
+        self.assertEqual(self.evidence / "review", launch["directory"])
+        self.assertIn("-    return a - b\n+    return b - a", launch["prompt"])
+        self.assertIn("+VALUE = 1", launch["prompt"])  # an untracked file is part of the change
+        self.assertIn('"tests.T.test_sub"', launch["prompt"])
+        self.assertEqual("high", launch["effort"])  # Codex's launch names a level
+
+    def test_an_answer_that_does_not_fit_is_not_established_and_never_a_pass(self):
+        bad = {"verdict": "looks fine", "summary": "x", "findings": []}
+        for result in (
+            {"report": bad, "timed_out": False},
+            {"report": None, "report_error": "no final message", "timed_out": False},
+            {"report": None, "timed_out": True},
+        ):
+            with self.subTest(result=result):
+                record = self.run_review(result)
+                self.assertEqual((0, []), (record["blocking"], record["findings"]))
+                self.assertNotIn("verdict", record)
+                self.assertEqual(1, len(record["unverified"]))
+
+    def test_no_reviewer_means_no_call_and_the_reason_is_reported(self):
+        record = self.run_review({}, choose_reviewer=lambda tool, workspace: {"unavailable": "none signed in"})
+        self.assertEqual([], self.launches)
+        self.assertEqual((None, ["none signed in"]), (record["reviewer"], record["unverified"]))
+
+    def test_a_launch_failure_is_reported_not_raised(self):
+        def execute(**launch):
+            raise RuntimeError("Codex subscription probe requires ChatGPT login\nmore")
+
+        record = change_review.review(
+            self.root,
+            self.base,
+            {},
+            self.evidence,
+            producer_given="claude",
+            choose_reviewer=self.reviewer(),
+            execute=execute,
+        )
+        self.assertEqual(
+            ["The review could not run: Codex subscription probe requires ChatGPT login"], record["unverified"]
+        )
+
+    def test_a_long_diff_is_cut_at_a_file_boundary(self):
+        (self.root / "other.py").write_text("X = 2\n" * 50, encoding="utf-8")
+        whole, cut = change_review.diff_text(self.root, self.base)
+        self.assertFalse(cut)
+        part, cut = change_review.diff_text(self.root, self.base, limit=whole.index("diff --git a/other.py") + 20)
+        self.assertTrue(cut)
+        self.assertTrue(whole.startswith(part) and "other.py" not in part.split("\n")[-1])
+        self.assertNotIn("X = 2", part)
+
+
+class ChoiceTests(unittest.TestCase):
+    def test_the_producer_is_the_flag_then_the_calling_agent_then_the_projects_engine(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.assertEqual(("codex", "--producer"), change_review.producer("codex", root, {"CLAUDECODE": "1"}))
+        self.assertEqual("claude", change_review.producer(None, root, {"CLAUDECODE": "1"})[0])
+        self.assertEqual((None, "unknown"), change_review.producer(None, root, {}))
+        (root / ".autocode").mkdir()
+        (root / ".autocode" / "config.toml").write_text('engine = "codex"\n', encoding="utf-8")
+        self.assertEqual("codex", change_review.producer(None, root, {})[0])
+
+    def test_a_known_producer_is_reviewed_by_the_second_vendor_table_with_its_completion_model(self):
+        calls = []
+
+        def decide(args, tool, **checks):
+            calls.append(tool)
+            return {"provider": "agy", "label": "Antigravity CLI", "roles": {"tester": "t", "completion": "c"}}
+
+        with mock.patch.dict(os.environ, {"AUTOCODE_SECOND_VENDOR": "on"}):
+            chosen = change_review.choose("claude", "/w", decide=decide)
+            refused = change_review.choose(
+                "claude", "/w", decide=lambda *a, **k: {"unavailable": "not signed in", "roles": {}}
+            )
+        self.assertEqual(["claude"], calls)
+        self.assertEqual({"provider": "agy", "label": "Antigravity CLI", "model": "c", "independent": True}, chosen)
+        self.assertIn("not signed in", refused["unavailable"])
+
+    def test_an_unknown_producer_takes_the_first_signed_in_tool_and_says_independence_is_unknown(self):
+        facades = {
+            name: types.SimpleNamespace(LABEL=name.title(), DEFAULT_MODELS={"completion": f"{name}-model"})
+            for name in change_review.ANY_ORDER
+        }
+        signed = []
+
+        def signed_in(facade, roles, workspace):
+            signed.append(facade.LABEL)
+            if facade.LABEL == "Codex":
+                raise RuntimeError("not signed in")
+            return {}
+
+        with (
+            mock.patch.dict(os.environ, {"AUTOCODE_SECOND_VENDOR": "on"}),
+            mock.patch.object(change_review.second_vendor, "signed_in", signed_in),
+        ):
+            chosen = change_review.choose(None, "/w", resolve=facades.__getitem__, which=lambda name: name != "agy")
+        self.assertEqual(["Codex", "Claude"], signed)
+        self.assertEqual(
+            {"provider": "claude", "label": "Claude", "model": "claude-model", "independent": False}, chosen
+        )
+
+    def test_reviews_are_off_where_second_vendor_checks_are_off(self):
+        with mock.patch.dict(os.environ, {"AUTOCODE_SECOND_VENDOR": "off"}):
+            self.assertIn("switched off", change_review.choose("claude", "/w")["unavailable"])
+
+
+class VerifyWithReviewTests(Project):
+    def test_a_blocking_finding_is_a_defect_of_the_whole_check_and_is_shown(self):
+        def reviewer(workspace, base, tests, evidence, producer_given=None):
+            self.assertEqual(("codex", sorted(tests["changed_files"])), (producer_given, ["calc.py", "new.py"]))
+            return {
+                "reviewer": "Claude Code",
+                "model": "opus",
+                "independent": True,
+                "verdict": "request_changes",
+                "summary": "Swaps the operands.",
+                "blocking": 1,
+                "unverified": [],
+                "findings": [
+                    {"file": "calc.py", "lines": [2, 2], "severity": "blocking", "summary": "sub is reversed"}
+                ],
+            }
+
+        report = change_check.check(self.root, producer="codex", reviewer=reviewer)
+        self.assertEqual(1, report["defects"])
+        self.assertEqual(report, json.loads(Path(report["evidence"], change_check.REPORT).read_text()))
+        shown = change_check.render(report)
+        self.assertIn("Reviewed by Claude Code (opus).", shown)
+        self.assertIn("[blocking] calc.py:2: sub is reversed", shown)
+        self.assertIn("1 defect(s) found.", shown)
+
+    def test_no_review_runs_the_tests_only(self):
+        report = change_check.check(self.root, review=False, reviewer=lambda *a, **k: self.fail("reviewed"))
+        self.assertNotIn("review", report)
+
+
+if __name__ == "__main__":
+    unittest.main()
