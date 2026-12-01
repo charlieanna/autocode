@@ -696,6 +696,107 @@ class RecoveryPacketTests(unittest.TestCase):
         with self.assertRaisesRegex(util.Paused, "No causal progress"):
             recovery.admit_dispatch(checked, {"stage": "builder", "output": "second-builder"}, self.root, self.run)
 
+    def test_proof_finding_and_investigator_builder_rounds_are_not_retries_of_an_older_packet(self):
+        import autocode_changed_code_rework as changed_code_rework
+        import autocode_proof_findings as proof_findings
+        import autocode_proof_investigation as proof_investigation
+
+        state = self.builder_retry_state()
+        diagnosis = {"stage": "resolve", "started_at": util.now(), "output": str(self.run / "new-diagnosis.json")}
+        recovery.admit_dispatch(state, diagnosis, self.root, self.run)
+        state["stages"].append(diagnosis)
+        state["current_task"]["id"] = "T2"
+        plan = {"source_output": str(self.output), "tasks": [copy.deepcopy(state["current_task"])]}
+        recovery.finish_resolution_packet(state, state.pop("resolution_request"), plan)
+        state.update(repair_plan=plan, next_stage="builder")
+        attempt = {
+            "stage": "builder",
+            "started_at": util.now(),
+            "output": str(self.run / "granted-builder.json"),
+            "source_revision": "s1",
+            "exit_code": 0,
+        }
+        Path(attempt["output"]).write_text('{"summary": "fixed sql placeholder"}\n')
+        recovery.admit_dispatch(state, attempt, self.root, self.run)
+        state["stages"].append(attempt)
+
+        # 1) Direct proof_findings.builder_round on s1 is admitted without burning the older packet's retry.
+        proof_receipt = self.run / "proof-02.json"
+        proof_receipt.write_text('{"verdict": "FAIL"}\n')
+        state["regression_proof"] = {"verdict": "FAIL", "source_revision": "s1", "path": str(proof_receipt)}
+        proof_findings.reconcile(state, "s1", required=True, proved=False, reason="test_concurrent passed on base")
+        self.assertTrue(proof_findings.builder_round(state, "s1"))
+        direct_builder = {
+            "stage": "builder",
+            "started_at": util.now(),
+            "output": str(self.run / "proof-direct-builder.json"),
+            "source_revision": "s1",
+            "exit_code": 0,
+        }
+        Path(direct_builder["output"]).write_text('{"summary": "still missing barrier"}\n')
+        recovery.admit_dispatch(state, direct_builder, self.root, self.run)
+        self.assertNotIn("recovery_novelty", direct_builder)
+        state["stages"].append(direct_builder)
+        # Once that one direct Builder round ran, another unqueued Builder is still held.
+        with self.assertRaisesRegex(util.Paused, "No causal progress"):
+            recovery.admit_dispatch(state, {"stage": "builder", "output": "unauthorised"}, self.root, self.run)
+
+        # 2) proof_investigation's verified classification queues one guided Builder round, admitted once.
+        proof_receipt_2 = self.run / "proof-03.json"
+        proof_receipt_2.write_text('{"verdict": "FAIL"}\n')
+        state["regression_proof"] = {"verdict": "FAIL", "source_revision": "s1", "path": str(proof_receipt_2)}
+        state.update(version=3, status="RUNNING", next_stage="tester")
+        self.assertTrue(proof_investigation.route(state, "s1"))
+        req = state.pop("stuck_investigation")
+        inv_out = self.run / "proof-inv.json"
+        inv_report = {
+            "diagnosis": "Pool had 1 idle connection.",
+            "guidance": "Pre-warm 10 connections and synchronize with a start channel.",
+            "evidence_refs": req["failure_evidence"]["evidence_refs"][:1],
+        }
+        inv_out.write_text(json.dumps(inv_report))
+        fe = copy.deepcopy(req["failure_evidence"])
+        fe["regression_proof"] = copy.deepcopy(fe["diagnosis"]["regression_proof"])
+        fe["diagnosis"] = inv_report
+        proof_investigation.diagnosed(state, fe, inv_report, {"output": str(inv_out), "source_revision": "s1"}, "retry")
+        guided_builder = {"stage": "builder", "output": str(self.run / "proof-guided-builder.json"), "exit_code": 0}
+        recovery.admit_dispatch(state, guided_builder, self.root, self.run)
+        self.assertNotIn("recovery_novelty", guided_builder)
+        state["stages"].append(guided_builder)
+        with self.assertRaisesRegex(util.Paused, "No causal progress"):
+            recovery.admit_dispatch(state, {"stage": "builder", "output": "after-guided"}, self.root, self.run)
+
+        # 3) changed_code_rework's Investigator-diagnosed Builder round is likewise admitted once.
+        cc_state = copy.deepcopy(state)
+        cc_state.update(iteration=2, next_action="changed lines")
+        cc_state["regression_proof"] = {"verdict": "PASS", "source_revision": "s1"}
+        cc_state["regression_proofs"] = [
+            {
+                "kind": "changed_code_rework",
+                "action": "investigator",
+                "task_id": "T2",
+                "contract_hash": "h",
+                "contract_revision": 1,
+                "source_revision": "s1",
+                "review_output": str(self.run / "tester.json"),
+            }
+        ]
+        cc_inv = self.run / "cc-inv.json"
+        cc_inv.write_text(json.dumps(inv_report))
+        changed_code_rework.diagnosed(
+            cc_state,
+            {"record": {"output": str(self.run / "tester.json")}},
+            inv_report,
+            {"output": str(cc_inv), "source_revision": "s1"},
+            "retry",
+        )
+        cc_builder = {"stage": "builder", "output": str(self.run / "cc-guided-builder.json"), "exit_code": 0}
+        recovery.admit_dispatch(cc_state, cc_builder, self.root, self.run)
+        self.assertNotIn("recovery_novelty", cc_builder)
+        cc_state["stages"].append(cc_builder)
+        with self.assertRaisesRegex(util.Paused, "No causal progress"):
+            recovery.admit_dispatch(cc_state, {"stage": "builder", "output": "after-cc-guided"}, self.root, self.run)
+
     def test_legacy_builder_grant_consumed_without_novelty_receipt_stays_spent(self):
         for stage, timestamp in (("builder", True), ("resolve", True), ("builder", False)):
             with self.subTest(stage=stage, known_clock=timestamp):

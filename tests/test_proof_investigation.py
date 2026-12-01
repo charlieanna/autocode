@@ -172,15 +172,35 @@ class ProofInvestigationTests(unittest.TestCase):
         return stuck_job.apply(state, report, {"output": str(output), "changed_files": []}, self.root)
 
     def test_a_named_cause_sends_the_builder_its_guidance(self):
+        import autocode_decision_routes as decision_routes
+        import autocode_stage_context as stage_context
+
         state, revision = self.state()
         self.assertTrue(proof_investigation.route(state, revision))
         continuation = self.classify(state)
         self.assertEqual("builder", state["next_stage"])
         self.assertEqual("execution", continuation["diagnosis"]["failure_class"])
         self.assertIn("Round the page count up", continuation["diagnosis"]["guidance"])
+        inv_output = str(self.run / "iterations" / "002" / "stuck-investigation-01.json")
         action = autopilot.route_builder_failure(state, continuation["failure_evidence"], continuation["reason"])
+        decision_routes.diagnose_builder_rework(
+            state,
+            continuation["failure_evidence"],
+            continuation["diagnosis"],
+            {"output": inv_output, "source_revision": revision},
+            action,
+        )
         self.assertEqual(("retry", "RUNNING", "builder"), (action, state["status"], state["next_stage"]))
         self.assertNotIn("builder_failure_hold", state)
+        self.assertIn("Investigator: Round the page count up", state["next_action"])
+        state_path = self.run / "state.json"
+        state_path.write_text(json.dumps(state))
+        prompt, _metrics = stage_context.context_packet(state, "builder", state_path)
+        self.assertIn('"proof_investigation"', prompt)
+        self.assertIn("Round the page count up: (n + size - 1) // size.", prompt)
+        self.assertTrue(proof_investigation.owns_builder_round(state, revision))
+        state["stages"].append({"stage": "builder", "source_revision": revision, "exit_code": 0})
+        self.assertFalse(proof_investigation.owns_builder_round(state, revision))
 
     def test_no_cause_named_gives_the_run_back_to_the_review_it_stood_in_for(self):
         state, revision = self.state()

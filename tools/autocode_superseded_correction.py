@@ -65,12 +65,11 @@ except ImportError:
 # A runner-built draft (autocode_goal_lifecycle.UNAUTHORED_DRAFTS); plan review and approval still follow.
 ORIGIN = "superseded_tests_correction"
 KEY = "superseded_corrections"  # spelled out where the state is typed (autocode_run_state)
-_PARAMETERS = re.compile(r"\[.*\]$")
 
 
 def _test_name(test_id: str, file: str) -> str:
     """The test's own name in a runner's id, as ``supersedes`` names it for ``file``."""
-    test_id = _PARAMETERS.sub("", test_id)
+    test_id = superseded_tests.project_kinds.strip_test_parameters(test_id)
     if "::" in test_id:
         rest = test_id.split("::", 1)[1]
         return rest.split("/", 1)[0] if file.endswith(".go") else superseded_tests.own_names(rest)[0]

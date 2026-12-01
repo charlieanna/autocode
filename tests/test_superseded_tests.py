@@ -133,6 +133,45 @@ class Matching(unittest.TestCase):
             superseded.matches(grouped, "test/fee.test.js::it is not true that fifty dollars pays the fee")
         )
 
+    def test_pytest_non_package_tests_dir_and_multiline_parameters_match(self):
+        # Pytest projects without tests/__init__.py (Rich, Click, Tenacity, HTTPX) report JUnit classnames
+        # without the outer tests. segment, and decode &#10; inside parametrize brackets to literal newlines.
+        import autocode_project_kinds as project_kinds
+        import autocode_test_cases as test_cases
+
+        ansi = {"file": "tests/test_ansi.py", "test": "test_decode_issue_2688"}
+        nested = {"file": "tests/models/test_url.py", "test": "test_parse"}
+        multiline = "test_ansi::test_decode_issue_2688[\x1b[31mFound 4 errors\n-Found 4 errors in test_other]"
+        for entry, test_id in (
+            (ansi, "test_ansi::test_decode_issue_2688"),
+            (ansi, "test_ansi.TestAnsi::test_decode_issue_2688"),
+            (ansi, multiline),
+            (ansi, "pkg.tests.test_ansi::test_decode_issue_2688"),
+            (nested, "models.test_url::test_parse"),
+            (nested, "models.test_url.TestURL::test_parse"),
+            (nested, "test_url::test_parse"),
+        ):
+            with self.subTest(entry=entry, test_id=test_id):
+                self.assertTrue(superseded.matches(entry, test_id))
+        for entry, test_id in (
+            (ansi, "other.test_ansi::test_decode_issue_2688"),
+            (ansi, "other.test_ansi.TestAnsi::test_decode_issue_2688"),
+            (nested, "other.models.test_url::test_parse"),
+            (nested, "tests.other.test_url::test_parse"),
+        ):
+            with self.subTest(entry=entry, test_id=test_id):
+                self.assertFalse(superseded.matches(entry, test_id))
+        self.assertEqual(ansi, correction._entry(multiline, ["tests/test_ansi.py"]))
+        self.assertEqual("test_decode_issue_2688", test_cases.function_name(multiline))
+        self.assertEqual(
+            ["tests/test_ansi.py::test_decode_issue_2688", multiline],
+            project_kinds.original_file_tests(
+                "tests/test_ansi.py",
+                "def test_decode_issue_2688(raw):\n    assert raw\n",
+                {"complete": True, "passed": [multiline], "failed": [], "skipped": []},
+            ),
+        )
+
 
 class Excused(unittest.TestCase):
     changed = ["tests/test_shipping.py"]

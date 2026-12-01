@@ -23,10 +23,12 @@ try:
     from . import autocode_acceptance_tests as acceptance_tests
     from . import autocode_builder_failure as builder_failure
     from . import autocode_builder_policy as builder_policy
+    from . import autocode_changed_code_rework as changed_code_rework
     from . import autocode_findings as findings_ledger
     from . import autocode_goal_lifecycle as lifecycle
     from . import autocode_names as names
     from . import autocode_progressive_state as progressive_state
+    from . import autocode_proof_investigation as proof_investigation
     from . import autocode_resolver_recovery as resolver_recovery
     from . import autocode_rework_policy as rework_policy
     from . import autocode_roles as roles
@@ -39,10 +41,12 @@ except ImportError:
     import autocode_acceptance_tests as acceptance_tests
     import autocode_builder_failure as builder_failure
     import autocode_builder_policy as builder_policy
+    import autocode_changed_code_rework as changed_code_rework
     import autocode_findings as findings_ledger
     import autocode_goal_lifecycle as lifecycle
     import autocode_names as names
     import autocode_progressive_state as progressive_state
+    import autocode_proof_investigation as proof_investigation
     import autocode_resolver_recovery as resolver_recovery
     import autocode_rework_policy as rework_policy
     import autocode_roles as roles
@@ -240,3 +244,9 @@ def resolver_builder_failure(runtime, state: RunState, value, record, workspace,
     if action == "investigate" and pending:
         pending["resolver_continuation"] = {"value": copy.deepcopy(value), "record": copy.deepcopy(record)}
     return action
+
+
+def diagnose_builder_rework(state: RunState, evidence, diagnosis, investigator_record, action) -> None:
+    """Attach verified Investigator guidance to a runner-observed changed-code or regression-proof Builder rework."""
+    changed_code_rework.diagnosed(state, evidence, diagnosis, investigator_record, action)
+    proof_investigation.diagnosed(state, evidence, diagnosis, investigator_record, action)
