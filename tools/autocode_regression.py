@@ -45,6 +45,7 @@ except ImportError:
 import contextlib
 import functools
 import re
+import shlex
 
 try:
     from . import autocode_source_scope as source_scope
@@ -109,8 +110,10 @@ try:
     from . import autocode_test_parts as test_parts
     from . import autocode_test_role_inventory as role_inventory
     from . import autocode_test_support as test_support
+    from . import autocode_toolchain as toolchain
     from . import autocode_unloadable_tests as unloadable_tests
     from . import autocode_util as util
+    from . import autocode_verification_plan as verification_plan
     from . import autocode_verification_preparation as preparation
     from . import autocode_verification_schedule as schedule
     from . import autocode_verify as verify
@@ -161,8 +164,10 @@ except ImportError:
     import autocode_test_parts as test_parts
     import autocode_test_role_inventory as role_inventory
     import autocode_test_support as test_support
+    import autocode_toolchain as toolchain
     import autocode_unloadable_tests as unloadable_tests
     import autocode_util as util
+    import autocode_verification_plan as verification_plan
     import autocode_verification_preparation as preparation
     import autocode_verification_schedule as schedule
     import autocode_verify as verify
@@ -374,6 +379,53 @@ def settings(state: RunState):
 def rooted(options):
     """Leave unscoped runs' detection and verification calls unchanged."""
     return {"test_root": options["test_root"]} if options.get("test_root") else {}
+
+
+def _runner_identity(command):
+    """A test executable and its command, ignoring literal environment prefixes."""
+    words = toolchain.program_words(command)
+    if not words:
+        return None
+    program = Path(words[0]).name
+    if program.startswith("python") and words[1:2] == ["-m"] and len(words) > 2:
+        return Path(words[2]).name, ()
+    return program, tuple(words[1:2])
+
+
+def _with_approved_runner_environment(state, options):
+    """Carry approved literal test-command assignments into the runner-owned proof commands."""
+    environments = {}
+    for approved in verification_plan.approved_commands(state):
+        environment = verification_plan.command_environment(approved)
+        runner = _runner_identity(approved)
+        if not environment or runner is None:
+            continue
+        merged = environments.setdefault(runner, {})
+        for name, value in environment.items():
+            if name in merged and merged[name] != value:
+                raise ValueError(f"Approved {runner[0]} checks specify conflicting values for {name}")
+            merged[name] = value
+
+    updated = dict(options)
+    for field in ("test_command", "regression_command"):
+        command = updated.get(field)
+        if not isinstance(command, str) or not command:
+            continue
+        environment = environments.get(_runner_identity(command)) or {}
+        if not environment:
+            continue
+        existing = verification_plan.command_environment(command)
+        additions = {}
+        for name, value in environment.items():
+            if name in existing:
+                if existing[name] != value:
+                    raise ValueError(f"{field} conflicts with the approved runner environment for {name}")
+            else:
+                additions[name] = value
+        if additions:
+            prefix = shlex.join([f"{name}={value}" for name, value in sorted(additions.items())])
+            updated[field] = f"env {prefix} {command}"
+    return updated
 
 
 def _with_plan_command(options, adopted):
@@ -931,6 +983,10 @@ def _prove_once(state: RunState, workspace, run_dir, current, *, all_due=False):
         adopted = _plan_command(state, workspace, run_dir, base, all_due=all_due)
         options = _with_plan_command(options, adopted)
         command = options.get("test_command")
+    options = _with_approved_runner_environment(state, options)
+    command = options.get("test_command")
+    if command:
+        framework = verify.command_framework(command, test_report=options.get("test_report")) or framework
     unscoped = "package" not in detection and "test_root" not in detection
     try:
         from . import autocode_replay_checks as recorded_checks
@@ -1487,7 +1543,9 @@ def _proving(
     listed: dict = {}  # which file of the change lists its tests, when the proof had to look
     base = base_commit(state, workspace)
     adopted = execution_context.get("plan_command")
-    options = _with_plan_command(settings(state), adopted)
+    options = _with_approved_runner_environment(state, _with_plan_command(settings(state), adopted))
+    if command := options.get("test_command"):
+        framework = verify.command_framework(command, test_report=options.get("test_report")) or framework
     base_patch = reviewed_patch(state, workspace)
     operator = operator_patch.pinned(state)
     refused: str | dict = ""

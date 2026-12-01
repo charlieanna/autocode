@@ -22,6 +22,69 @@ class GoAliasTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("go"), "requires real Go compiler")
 class GoProductionProofTests(unittest.TestCase):
+    def test_approved_runner_environment_is_used_for_the_regression_proof(self):
+        project = Project(
+            {
+                "go.mod": "module policy\n\ngo 1.16\n",
+                "policy.go": "package policy\nfunc RetentionDays() int { return 0 }\n",
+                "policy_test.go": (
+                    'package policy\nimport ("os"; "testing")\n'
+                    "func TestPlanEnvironment(t *testing.T) { "
+                    'if os.Getenv("AUTOCODE_PLAN_ENV") != "ready" { t.Fatal("approved test environment missing") } }\n'
+                    "func TestAc1RetentionDays(t *testing.T) { "
+                    'if RetentionDays() != 30 { t.Fatal("wrong retention") } }\n'
+                ),
+            }
+        )
+        self.addCleanup(project.close)
+        project.write({"policy.go": "package policy\nfunc RetentionDays() int { return 30 }\n"})
+        state = {
+            "base_commit": project.base,
+            "settings": {
+                "regression": {
+                    "test_command": "go test -json ./...",
+                    "regression_command": "go test -run '^TestAc1RetentionDays$' ./...",
+                }
+            },
+            "iteration": 1,
+            "stages": [],
+            "history": [],
+            "current_task": {
+                "acceptance_criteria": ["AC1"],
+                "validation_plan": ["env AUTOCODE_PLAN_ENV=ready go test ./..."],
+            },
+            "goal_contract": {
+                "approval_status": "approved",
+                "body": {
+                    "task_kind": "bugfix",
+                    "acceptance_criteria": [
+                        {
+                            "id": "AC1",
+                            "criterion": "Retention defaults to 30 days",
+                            "verification_method": "test: test_ac1_retention_days — native Go behavior",
+                        }
+                    ],
+                    "milestones": [{"id": "M1"}],
+                },
+            },
+        }
+        run = project.root / ".autocode/runs/proof-environment"
+        run.mkdir(parents=True)
+
+        proof = regression.prove(state, project.root, run)
+
+        self.assertEqual("PASS", proof["verdict"], proof)
+        self.assertEqual("env AUTOCODE_PLAN_ENV=ready go test -json ./...", proof["commands"]["suite"])
+        self.assertIn("env AUTOCODE_PLAN_ENV=ready ", proof["commands"]["regression"])
+        self.assertTrue(
+            all(
+                receipt["command"].startswith("env AUTOCODE_PLAN_ENV=ready ")
+                for receipt in proof["checks"].values()
+                if "go test" in receipt.get("command", "")
+            ),
+            proof["checks"],
+        )
+
     def test_framework_survives_projection_and_unrelated_name_cannot_prove_case(self):
         # The original code has its own passing test, so the suite comparison can prove that existing
         # behavior was kept; a base with no passing test leaves that UNVERIFIED (#479).

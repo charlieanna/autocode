@@ -19,6 +19,7 @@ from pathlib import Path
 
 try:
     from . import autocode_cargo_tests as cargo_tests
+    from . import autocode_go_tests as go_tests
     from . import autocode_jest_tests as jest_tests
     from . import autocode_minitest_tests as minitest_tests
     from . import autocode_mocha_tests as mocha_tests
@@ -33,6 +34,7 @@ try:
     from . import autocode_vitest_tests as vitest_tests
 except ImportError:
     import autocode_cargo_tests as cargo_tests
+    import autocode_go_tests as go_tests
     import autocode_jest_tests as jest_tests
     import autocode_minitest_tests as minitest_tests
     import autocode_mocha_tests as mocha_tests
@@ -305,7 +307,8 @@ def narrow(framework_name, command, test_ids, *, directory=None, tree=None) -> s
     if invocation and invocation.kind == "pytest":
         names = sorted({test.rsplit("::", 1)[-1].split("[", 1)[0] for test in test_ids})
         return shlex.join([*shlex.split(command), "-k", " or ".join(names)])
-    if framework_name == "go" and command.startswith("go test ") and " -run" not in command:
+    go_invocation = go_tests.parse(command) if framework_name == "go" else None
+    if go_invocation and not any(arg == "-run" or arg.startswith("-run=") for arg in go_invocation.arguments):
         tops = {test.split("::", 1)[-1].split("/", 1)[0] for test in test_ids}
         # -run selects tests, examples and fuzz targets alike. A name it cannot select leaves no command:
         # a narrowed run that silently left a proving test out would not be the run the proof judged.
@@ -313,7 +316,16 @@ def narrow(framework_name, command, test_ids, *, directory=None, tree=None) -> s
         if not go_names or not all(re.fullmatch(r"(?:Test|Example|Fuzz)[A-Za-z0-9_]*", name) for name in go_names):
             return None
         pattern = "^(" + "|".join(go_names) + ")$"
-        return "go test -run " + shlex.quote(pattern) + " " + command[len("go test ") :]
+        return shlex.join(
+            [
+                *go_invocation.prefix,
+                go_invocation.executable,
+                "test",
+                "-run",
+                pattern,
+                *go_invocation.arguments,
+            ]
+        )
     if framework_name == "node":
         node_inv = node_tests.parse(command)
         if node_inv and not any(
