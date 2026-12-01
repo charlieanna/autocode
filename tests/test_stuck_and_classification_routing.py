@@ -1141,5 +1141,459 @@ class SharedCauseNGfsResolverBuilderClassificationTests(unittest.TestCase):
                 self.assertIn("stuck_investigation", s, f"{status} ({category}) must preserve in-force guidance")
 
 
+class _ReturningInvestigatorUnit:
+    """Presents a continuation already built by stuck_job.apply, as apply_job would return it."""
+
+    def __init__(self, continuation):
+        self._continuation = continuation
+
+    def apply_job(self, stage, state, value, record, workspace, run_dir=None, runtime=None):
+        return self._continuation
+
+
+class SharedCauseKRunnerObservedMetadataTests(unittest.TestCase):
+    """Investigator diagnosis attachment preserves the runner-observed payload on every attach path."""
+
+    def setUp(self):
+        scratch = self.enterContext(tempfile.TemporaryDirectory())
+        self.root = Path(scratch).resolve()
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        (self.root / "tablet.py").write_text("x = 1\n")
+        subprocess.run(
+            ["git", "-C", str(self.root), "-c", "user.name=T", "-c", "user.email=t@e.t", "add", "tablet.py"],
+            check=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(self.root), "-c", "user.name=T", "-c", "user.email=t@e.t", "commit", "-qm", "init"],
+            check=True,
+        )
+        self.run = self.root / ".autocode" / "runs" / "pi-1"
+        (self.run / "iterations" / "006").mkdir(parents=True)
+        self.snap = support.snapshot(self.root)
+        self.val_out = self.run / "iterations" / "006" / "validator-01.json"
+        self.val_ev = self.run / "iterations" / "006" / "validator-01.jsonl"
+        self.val_out.write_text('{"verdict": "PASS", "findings": []}')
+        self.val_ev.write_text('{"type": "turn.completed"}\n')
+        self.inv_out = self.run / "iterations" / "006" / "stuck-investigation-01.json"
+        self.assessment = {
+            "status": "FAIL",
+            "reason": "Changed product lines still need behavioral evidence: tablet.py:1",
+        }
+
+    def _state(self, queued_diagnosis):
+        state = {
+            "version": 3,
+            "workspace": str(self.root),
+            "run_dir": str(self.run),
+            "task": "Build tablet",
+            "task_id": "pi-1",
+            "status": "RUNNING",
+            "phase": "INVESTIGATING",
+            "next_stage": stuck_job.STAGE,
+            "iteration": 6,
+            "next_action": "Changed product lines still need behavioral evidence.",
+            "settings": {
+                "engine": "opencode",
+                "roles": {
+                    "builder": {"model": "m-b", "reasoning_effort": "high"},
+                    "tester": {"model": "m-t", "reasoning_effort": "high"},
+                    "completion": {"model": "m-c", "reasoning_effort": "high"},
+                    "task_planner": {"model": "m-p", "reasoning_effort": "high"},
+                },
+                "builder_retry": dict(builder_policy.DEFAULTS),
+                "limits": {},
+            },
+            "stages": [
+                {
+                    "stage": "tester",
+                    "role": "tester",
+                    "iteration": 6,
+                    "output": str(self.val_out),
+                    "events": str(self.val_ev),
+                    "source_revision": self.snap["revision"],
+                    "task_id": "task-m2",
+                    "exit_code": 0,
+                }
+            ],
+            "history": [],
+            "user_events": [],
+        }
+        goal_fixtures.approve_fixture(state, goals)
+        state["next_action"] = "Changed product lines still need behavioral evidence."
+        state["current_task"] = {
+            "id": "task-m2",
+            "kind": "implement",
+            "milestone_id": "M2",
+            "affected_paths": ["tablet.py"],
+        }
+        ev = autopilot.builder_failure.evidence(state, state["stages"][0], diagnosis=copy.deepcopy(queued_diagnosis))
+        state["stuck_investigation"] = {
+            "identity": "builder-failure:" + ev["failure_id"],
+            "mode": "builder_failure",
+            "stage": "builder",
+            "status": "PAUSED_BUILDER_CLASSIFICATION",
+            "reason": "Builder failed",
+            "phase": "EXECUTING",
+            "requested_at": "2026-11-30T15:11:00+00:00",
+            "failure_evidence": copy.deepcopy(ev),
+        }
+        state["stuck_investigations"] = [
+            {
+                "identity": "builder-failure:" + ev["failure_id"],
+                "stage": "builder",
+                "status": "PAUSED_BUILDER_CLASSIFICATION",
+                "outcome": "investigating",
+                "trigger": "builder_failure",
+            }
+        ]
+        return state, ev
+
+    def _investigator_report(self, failure_id):
+        return {
+            "diagnosis": "Evidence coverage gap on tablet.py:1.",
+            "cause": "stage_output",
+            "guidance": "Add a unit test killing the mutant on tablet.py:1.",
+            "recommendation": "retry",
+            "user_question": "",
+            "evidence_refs": [str(self.val_out)],
+            "example": "Validator omitted L1.",
+            "probe": "",
+            "untestable": "Fixture test without sandbox probe.",
+            "failure_class": "execution",
+            "failure_id": failure_id,
+        }
+
+    def _apply_continuation(self, state, continuation, record):
+        with patch.object(autopilot, "unit_module", lambda stage: _ReturningInvestigatorUnit(continuation)):
+            runner.apply_result(
+                state, "investigate_stuck", copy.deepcopy(continuation["diagnosis"]), record, self.root, self.run
+            )
+
+    def test_c1_continuation_diagnosis_preserves_regression_proof_metadata(self):
+        queued = {
+            "regression_proof": {
+                "verdict": "FAIL",
+                "failures": ["test_proof_keeps_metadata"],
+                "unverified": [],
+                "receipt": str(self.run / "proof.json"),
+                "finding_id": "pf-1",
+                "finding": "tablet.py:1 line untested",
+                "review_stage": "tester",
+            }
+        }
+        state, ev = self._state(queued)
+        inv_report = self._investigator_report(ev["failure_id"])
+        self.inv_out.write_text(json.dumps(inv_report))
+        continuation = stuck_job.apply(state, inv_report, {"output": str(self.inv_out), "changed_files": []}, self.root)
+        self.assertIsNotNone(continuation)
+        record = {
+            "stage": "investigate_stuck",
+            "role": "task_planner",
+            "iteration": 6,
+            "output": str(self.inv_out),
+            "source_revision": self.snap["revision"],
+            "changed_files": [],
+            "exit_code": 0,
+        }
+        self._apply_continuation(state, continuation, record)
+        diagnosis = continuation["failure_evidence"]["diagnosis"]
+        self.assertEqual("execution", diagnosis["failure_class"])
+        self.assertIn("Add a unit test killing the mutant on tablet.py:1.", diagnosis["guidance"])
+        self.assertEqual(queued["regression_proof"], diagnosis["regression_proof"])
+        self.assertEqual("FAIL", diagnosis["regression_proof"]["verdict"])
+        self.assertEqual(["test_proof_keeps_metadata"], diagnosis["regression_proof"]["failures"])
+        self.assertEqual("pf-1", diagnosis["regression_proof"]["finding_id"])
+        self.assertEqual("tester", diagnosis["regression_proof"]["review_stage"])
+        self.assertTrue(autopilot.builder_failure.runner_observed(continuation["failure_evidence"]))
+
+    def test_c2_continuation_diagnosis_preserves_changed_code_evidence(self):
+        queued = {
+            "changed_code_evidence": {
+                "status": "FAIL",
+                "reason": "Changed product lines still need behavioral evidence: tablet.py:1",
+                "source_revision": self.snap["revision"],
+            }
+        }
+        state, ev = self._state(queued)
+        inv_report = self._investigator_report(ev["failure_id"])
+        self.inv_out.write_text(json.dumps(inv_report))
+        continuation = stuck_job.apply(state, inv_report, {"output": str(self.inv_out), "changed_files": []}, self.root)
+        self.assertIsNotNone(continuation)
+        record = {
+            "stage": "investigate_stuck",
+            "role": "task_planner",
+            "iteration": 6,
+            "output": str(self.inv_out),
+            "source_revision": self.snap["revision"],
+            "changed_files": [],
+            "exit_code": 0,
+        }
+        self._apply_continuation(state, continuation, record)
+        diagnosis = continuation["failure_evidence"]["diagnosis"]
+        self.assertEqual("execution", diagnosis["failure_class"])
+        self.assertIn("Add a unit test killing the mutant on tablet.py:1.", diagnosis["guidance"])
+        self.assertEqual(queued["changed_code_evidence"], diagnosis["changed_code_evidence"])
+        self.assertEqual("FAIL", diagnosis["changed_code_evidence"]["status"])
+        self.assertEqual(
+            "Changed product lines still need behavioral evidence: tablet.py:1",
+            diagnosis["changed_code_evidence"]["reason"],
+        )
+        self.assertTrue(autopilot.builder_failure.runner_observed(continuation["failure_evidence"]))
+
+    def test_c3_investigate_stuck_builder_failure_launches_investigator_guided_builder_round(self):
+        import autocode_resolver_recovery as rr
+
+        queued = {
+            "regression_proof": {
+                "verdict": "FAIL",
+                "failures": ["test_proof_keeps_metadata"],
+                "unverified": [],
+                "receipt": str(self.run / "proof.json"),
+                "finding_id": "pf-1",
+                "finding": "tablet.py:1 line untested",
+                "review_stage": "tester",
+            },
+            "changed_code_evidence": {
+                "status": "FAIL",
+                "reason": "Changed product lines still need behavioral evidence: tablet.py:1",
+                "source_revision": self.snap["revision"],
+            },
+        }
+        state, ev = self._state(queued)
+        state["regression_proofs"] = [
+            {
+                "kind": "changed_code_rework",
+                "action": "investigator",
+                "task_id": "task-m2",
+                "contract_hash": state["goal_contract"]["hash"],
+                "contract_revision": state["goal_contract"]["revision"],
+                "source_revision": self.snap["revision"],
+                "review_output": str(self.val_out),
+                "assessment": copy.deepcopy(self.assessment),
+            }
+        ]
+        state["regression_proof"] = {"verdict": "PASS", "source_revision": self.snap["revision"]}
+        state["repair_plan"] = {
+            "tasks": [{"id": "task-m2", "kind": "implement", "milestone_id": "M2"}],
+            "recovery_packet": {"path": str(self.run / "stale-recovery-packet.json"), "sha256": "0" * 64},
+        }
+        inv_report = self._investigator_report(ev["failure_id"])
+        self.inv_out.write_text(json.dumps(inv_report))
+        continuation = stuck_job.apply(state, inv_report, {"output": str(self.inv_out), "changed_files": []}, self.root)
+        self.assertIsNotNone(continuation)
+        record = {
+            "stage": "investigate_stuck",
+            "role": "task_planner",
+            "iteration": 6,
+            "output": str(self.inv_out),
+            "source_revision": self.snap["revision"],
+            "changed_files": [],
+            "exit_code": 0,
+        }
+        self._apply_continuation(state, continuation, record)
+
+        # AC1 metadata preservation inside the continuation evidence.
+        diagnosis = continuation["failure_evidence"]["diagnosis"]
+        self.assertEqual(queued["regression_proof"], diagnosis["regression_proof"])
+        self.assertEqual(queued["changed_code_evidence"], diagnosis["changed_code_evidence"])
+        self.assertTrue(autopilot.builder_failure.runner_observed(continuation["failure_evidence"]))
+
+        # (a) The matching regression_proofs row gains its investigation record.
+        row = state["regression_proofs"][-1]
+        saved = row.get("investigation")
+        self.assertIsNotNone(saved)
+        self.assertEqual("Evidence coverage gap on tablet.py:1.", saved["diagnosis"])
+        self.assertEqual("Add a unit test killing the mutant on tablet.py:1.", saved["guidance"])
+        self.assertEqual([str(self.val_out)], saved["evidence_refs"])
+        self.assertEqual(str(self.inv_out), saved["output"])
+        import autocode_util as util
+
+        self.assertEqual(util.file_hash(self.inv_out), saved["sha256"])
+
+        # (b) The Investigator guidance reaches the Builder and the round is charged.
+        self.assertTrue(
+            state["next_action"].endswith("\nInvestigator: Add a unit test killing the mutant on tablet.py:1.")
+        )
+        self.assertEqual(7, state["iteration"])
+
+        # (c) The investigated row owns the Builder round, so the stale repair_plan packet never loads.
+        self.assertTrue(autopilot.changed_code_rework.owns_builder_round(state, self.snap["revision"]))
+        build_rec = {
+            "stage": "builder",
+            "output": str(self.run / "iterations" / "007" / "builder-01.json"),
+            "started_at": "2026-11-30T21:30:00+00:00",
+        }
+        with patch.object(rr, "load_packet", side_effect=AssertionError("stale recovery packet loaded")):
+            rr._dispatch_frontier(state, build_rec, self.root, self.run)
+        self.assertEqual("RUNNING", state["status"])
+        self.assertEqual("builder", state["next_stage"])
+
+    def test_c4_reconcile_diagnosis_attachment_preserves_runner_observed_metadata(self):
+        # reconcile_routable_hold: a paused hold whose saved report reconciles carries the
+        # matching changed_code_rework assessment into the attached diagnosis.
+        state, ev = self._state({"changed_code_evidence": copy.deepcopy(self.assessment)})
+        state["regression_proofs"] = [
+            {
+                "kind": "changed_code_rework",
+                "action": "investigator",
+                "task_id": "task-m2",
+                "contract_hash": state["goal_contract"]["hash"],
+                "contract_revision": state["goal_contract"]["revision"],
+                "source_revision": self.snap["revision"],
+                "review_output": str(self.val_out),
+                "assessment": copy.deepcopy(self.assessment),
+            }
+        ]
+        inv_report = self._investigator_report(ev["failure_id"])
+        self.inv_out.write_text(json.dumps(inv_report))
+        state["stuck_investigations"][-1].update(
+            outcome="paused",
+            failure_class="execution",
+            failure_id=ev["failure_id"],
+            cause="stage_output",
+            guidance=inv_report["guidance"],
+            diagnosis=inv_report["diagnosis"],
+            evidence_refs=inv_report["evidence_refs"],
+            output=str(self.inv_out),
+            reason=self.assessment["reason"],
+        )
+        state.pop("stuck_investigation", None)
+        autopilot.builder_failure.hold(state, ev, "PAUSED_BUILDER_CLASSIFICATION", self.assessment["reason"])
+        captured = {}
+
+        def route_failure(current, fev, reason):
+            captured["ev"] = fev
+            return autopilot.route_builder_failure(current, fev, reason)
+
+        self.assertTrue(
+            autopilot.builder_failure.reconcile_routable_hold(
+                state,
+                self.root,
+                route_failure=route_failure,
+                diagnose_rework=autopilot.changed_code_rework.diagnosed,
+                prior_next_action="prior",
+                enabled=True,
+            )
+        )
+        self.assertEqual("classified", state["stuck_investigations"][-1]["outcome"])
+        diagnosis = captured["ev"]["diagnosis"]
+        self.assertEqual(self.assessment, diagnosis["changed_code_evidence"])
+        self.assertEqual("execution", diagnosis["failure_class"])
+        self.assertTrue(autopilot.builder_failure.runner_observed(captured["ev"]))
+
+        # _reconcile_unqueued_hold: the prior-diagnosis reuse path restores the state's failing
+        # regression proof payload into the reused diagnosis it attaches.
+        state2, ev2 = self._state({"regression_proof": {"verdict": "FAIL", "failures": ["test_gap"]}})
+        state2.pop("stuck_investigation", None)
+        state2["stuck_investigations"] = []
+        state2["regression_proofs"] = []
+        state2["regression_proof"] = {
+            "verdict": "FAIL",
+            "failures": ["test_gap"],
+            "source_revision": self.snap["revision"],
+        }
+        build_out = self.run / "iterations" / "005" / "builder-01.json"
+        build_out.parent.mkdir(parents=True, exist_ok=True)
+        build_out.write_text("{}")
+        state2["stages"] = [
+            {
+                "stage": "builder",
+                "role": "builder",
+                "iteration": 5,
+                "output": str(build_out),
+                "source_revision": self.snap["revision"],
+                "task_id": "task-m2",
+                "exit_code": 0,
+            },
+            copy.deepcopy(state["stages"][0]),
+        ]
+        prior_report = self._investigator_report(ev2["failure_id"])
+        prior_report["diagnosis"] = "Prior coverage gap."
+        prior_report["guidance"] = "Prior guidance."
+        self.inv_out.write_text(json.dumps(prior_report))
+        m_key = builder_policy.key(state2)
+        state2["builder_retries"] = {m_key: {"failures": [str(build_out)]}}
+        state2["stuck_investigations"] = [
+            {
+                "identity": "builder-failure:earlier",
+                "trigger": "builder_failure",
+                "milestone_key": m_key,
+                "outcome": "classified",
+                "failure_class": "execution",
+                "cause": "other",
+                "diagnosis": "Prior coverage gap.",
+                "guidance": "Prior guidance.",
+                "output": str(self.inv_out),
+            }
+        ]
+        captured2 = {}
+
+        def route_failure2(current, fev, reason):
+            captured2["ev"] = fev
+            return autopilot.route_builder_failure(current, fev, reason)
+
+        self.assertTrue(
+            autopilot.builder_failure._reconcile_unqueued_hold(
+                state2,
+                {"reason": "Builder failed for tablet.py:1", "binding": copy.deepcopy(ev2["binding"])},
+                copy.deepcopy(ev2["binding"]),
+                ev2["failure_id"],
+                self.root,
+                enabled=True,
+                route_failure=route_failure2,
+                apply_resolver_continuation=None,
+                prior_next_action=None,
+            )
+        )
+        diagnosis2 = captured2["ev"]["diagnosis"]
+        self.assertEqual(state2["regression_proof"], diagnosis2["regression_proof"])
+        self.assertEqual("Prior coverage gap.", diagnosis2["diagnosis"])
+        self.assertTrue(autopilot.builder_failure.runner_observed(captured2["ev"]))
+
+        # changed_code_rework.reconcile_classified_hold: the saved report's payload attaches
+        # without dropping the changed-code assessment from the diagnosis dict.
+        state3, ev3 = self._state({"changed_code_evidence": copy.deepcopy(self.assessment)})
+        state3["regression_proofs"] = [
+            {
+                "kind": "changed_code_rework",
+                "action": "investigator",
+                "task_id": "task-m2",
+                "contract_hash": state3["goal_contract"]["hash"],
+                "contract_revision": state3["goal_contract"]["revision"],
+                "source_revision": self.snap["revision"],
+                "review_output": str(self.val_out),
+                "assessment": copy.deepcopy(self.assessment),
+            }
+        ]
+        saved_report = self._investigator_report(ev3["failure_id"])
+        saved_report["recommendation"] = "retry"
+        self.inv_out.write_text(json.dumps(saved_report))
+        state3["stuck_investigations"][-1].update(
+            outcome="classified",
+            failure_class="unknown",
+            cause="stage_output",
+            guidance=saved_report["guidance"],
+            output=str(self.inv_out),
+        )
+        state3.pop("stuck_investigation", None)
+        autopilot.builder_failure.hold(state3, ev3, "PAUSED_BUILDER_CLASSIFICATION", self.assessment["reason"])
+        captured3 = {}
+
+        def route_failure3(current, fev, reason):
+            captured3["ev"] = fev
+            return autopilot.route_builder_failure(current, fev, reason)
+
+        self.assertTrue(
+            autopilot.changed_code_rework.reconcile_classified_hold(
+                state3, self.root, route=route_failure3, prior_next_action="prior"
+            )
+        )
+        diagnosis3 = captured3["ev"]["diagnosis"]
+        self.assertEqual(self.assessment, diagnosis3["changed_code_evidence"])
+        self.assertEqual("execution", diagnosis3["failure_class"])
+        self.assertTrue(autopilot.builder_failure.runner_observed(captured3["ev"]))
+        self.assertIsNotNone(state3["regression_proofs"][-1].get("investigation"))
+
+
 if __name__ == "__main__":
     unittest.main()

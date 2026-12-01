@@ -52,6 +52,59 @@ def runner_observed(failure) -> bool:
     return isinstance(diagnosis, dict) and any(diagnosis.get(key) for key in RUNNER_OBSERVED)
 
 
+def attach_diagnosis(failure, diagnosis):
+    """Attach an Investigator diagnosis while keeping the runner-observed payload in the diagnosis.
+
+    Every site that writes a classified diagnosis into a failure_evidence record merges through here:
+    the runner-observed context (``RUNNER_OBSERVED``) already stored inside the diagnosis dict - the
+    regression proof payload proof_investigation.route() queued, or the changed-line assessment
+    changed_code_rework queued - survives to the routing and reconciliation that read it, instead of
+    being replaced wholesale by the Investigator payload. A top-level ``changed_code_evidence`` the
+    stuck job hoists for its own readers is lifted into the diagnosis when the payload lacks it.
+    """
+    if not isinstance(failure, dict) or not isinstance(diagnosis, dict):
+        return
+    existing = failure.get("diagnosis")
+    preserved = {}
+    if isinstance(existing, dict):
+        for key in RUNNER_OBSERVED:
+            if existing.get(key) is not None:
+                preserved[key] = copy.deepcopy(existing[key])
+    if "changed_code_evidence" not in preserved and isinstance(failure.get("changed_code_evidence"), dict):
+        preserved["changed_code_evidence"] = copy.deepcopy(failure["changed_code_evidence"])
+    failure["diagnosis"] = {**preserved, **copy.deepcopy(diagnosis)}
+
+
+def bound_runner_observed(state: RunState, bound) -> dict | None:
+    """The runner-observed payload the bound source's classification carried, or None.
+
+    A hold or queue rebuilds its failure evidence from the bound Builder record, so the payload the
+    original classification carried (a changed-code assessment row, or the state's failing regression
+    proof) is restored from state before the Investigator diagnosis is attached: the fresh evidence
+    stays a failure the runner observed itself, which never asks the person a question.
+    """
+    output, revision = bound.get("output"), bound.get("source_revision")
+    for row in reversed(state.get("regression_proofs") or []):
+        if (
+            isinstance(row, dict)
+            and row.get("kind") == "changed_code_rework"
+            and row.get("review_output") == output
+            and row.get("source_revision") == revision
+            and isinstance(row.get("assessment"), dict)
+            and row.get("assessment")
+        ):
+            return {"changed_code_evidence": copy.deepcopy(row["assessment"])}
+    proof = state.get("regression_proof")
+    if (
+        isinstance(proof, dict)
+        and proof.get("source_revision") == revision
+        and proof.get("verdict") in ("FAIL", "UNVERIFIED")
+        and proof.get("failures") is not None
+    ):
+        return {"regression_proof": copy.deepcopy(proof)}
+    return None
+
+
 def evidence(state: RunState, record, *, checks=(), checkpoint=None, error_class=None, diagnosis=None):
     record = copy.deepcopy(record)
     for key in ("output", "events", "diff_ref", "before_ref", "after_ref", "schema"):
@@ -599,8 +652,11 @@ def _reconcile_unqueued_hold(
     ev.pop("evidence_hashes_verified", None)
     reason = held_reason.removesuffix(_HOLD_SUFFIX)
     prior_diag = _prior_same_round_diagnosis(state, ev)
+    observed = bound_runner_observed(state, bound)
     if prior_diag is not None:
-        ev["diagnosis"] = prior_diag
+        if observed:
+            ev["diagnosis"] = observed
+        attach_diagnosis(ev, prior_diag)
         state.pop("builder_failure_hold", None)
         run_status.running(
             state,
@@ -620,6 +676,8 @@ def _reconcile_unqueued_hold(
         return False
     saved_cont = saved_resolver_continuation(state, bound.get("source_revision"))
     state.pop("builder_failure_hold", None)
+    if observed:
+        ev["diagnosis"] = observed
     if not queue(state, ev, reason, enabled=True):
         return False
     if saved_cont is not None and isinstance(state.get("stuck_investigation"), dict):
@@ -781,7 +839,10 @@ def reconcile_routable_hold(
     ev["failure_id"] = failure_id
     ev["binding"] = copy.deepcopy(bound)
     ev["evidence_refs"] = list(allowed_hashes)
-    ev["diagnosis"] = diag_payload
+    observed = bound_runner_observed(state, bound)
+    if observed:
+        ev["diagnosis"] = observed
+    attach_diagnosis(ev, diag_payload)
     reason = str(entry.get("reason") or held.get("reason") or "")
     entry["outcome"] = "classified"
     entry["failure_class"] = effective_class

@@ -329,9 +329,10 @@ def builder_evidence(assessment):
 def owns_builder_round(state: RunState, revision):
     """True when the next Builder round is this module's own changed-line repair of ``revision``.
 
-    The latest proof record is a Builder ``changed_code_rework`` of the current task and contract,
-    queued from an independent review of exactly this source, whose regression proof passed. A
-    recovery packet that the current task came from does not own that round: its incident was
+    The latest proof record is a ``changed_code_rework`` of the current task and contract, queued
+    from an independent review of exactly this source, whose regression proof passed: a Builder's
+    own round, or an Investigator-guided round whose row carries the saved investigation record.
+    A recovery packet that the current task came from does not own that round: its incident was
     fixed, and REPAIR_ROUNDS bounds this one (#2815).
     """
     rows = state.get("regression_proofs") or []
@@ -341,7 +342,7 @@ def owns_builder_round(state: RunState, revision):
     return (
         isinstance(last, dict)
         and last.get("kind") == "changed_code_rework"
-        and last.get("action") == "builder"
+        and (last.get("action") == "builder" or bool(last.get("investigation")))
         and bool(revision)
         and last.get("source_revision") == revision == proof.get("source_revision")
         and proof.get("verdict") == "PASS"
@@ -448,23 +449,28 @@ def reconcile_classified_hold(state: RunState, workspace, *, route, prior_next_a
     ev["binding"] = copy.deepcopy(bound)
     ev["evidence_refs"] = list(allowed_hashes)
     ev["changed_code_evidence"] = copy.deepcopy(rework_row.get("assessment"))
-    ev["diagnosis"] = {
-        **{
-            key: saved_report[key]
-            for key in (
-                "failure_id",
-                "evidence_refs",
-                "diagnosis",
-                "guidance",
-                "example",
-                "recommendation",
-                "cause",
-                "user_question",
-            )
-            if key in saved_report
+    # The changed-code assessment stays inside the diagnosis the routing reads: the saved report's
+    # payload merges into it through the shared attach, never over the runner-observed context.
+    builder_failure.attach_diagnosis(
+        ev,
+        {
+            **{
+                key: saved_report[key]
+                for key in (
+                    "failure_id",
+                    "evidence_refs",
+                    "diagnosis",
+                    "guidance",
+                    "example",
+                    "recommendation",
+                    "cause",
+                    "user_question",
+                )
+                if key in saved_report
+            },
+            "failure_class": effective_class,
         },
-        "failure_class": effective_class,
-    }
+    )
     reason = str((rework_row.get("assessment") or {}).get("reason") or entry.get("reason") or "")
     if not state.get("next_action"):
         state["next_action"] = prior_next_action or reason

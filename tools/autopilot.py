@@ -1141,7 +1141,8 @@ def _apply_result(runtime, state: RunState, stage, value, record, workspace, run
         continuation = unit_module(stage).apply_job(stage, state, value, record, workspace, run_dir, runtime)
         if stage == stuck.STAGE and isinstance(continuation, dict) and continuation.get("mode") == "builder_failure":
             evidence = continuation["failure_evidence"]
-            evidence["diagnosis"] = continuation["diagnosis"]
+            # The runner-observed payload the classification queued survives this attach, never replaced.
+            builder_failure.attach_diagnosis(evidence, continuation["diagnosis"])
             saved = continuation.get("resolver_continuation")
             if saved and failure_classification.classify(evidence) == "execution":
                 cast(dict, state["resolution_request"])["failure_diagnosis"] = continuation["diagnosis"]

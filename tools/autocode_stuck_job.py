@@ -1007,7 +1007,9 @@ def apply(
         fe = copy.deepcopy(request["failure_evidence"])
         if changed_code_gap:
             fe["changed_code_evidence"] = copy.deepcopy((fe.get("diagnosis") or {}).get("changed_code_evidence"))
-        fe["diagnosis"] = diag_payload
+        # The runner-observed payload the classification queued (regression_proof, changed_code_evidence)
+        # survives inside the continuation's diagnosis; the Investigator payload merges into it.
+        builder_failure.attach_diagnosis(fe, diag_payload)
         return {
             **request,
             "failure_evidence": fe,
