@@ -955,6 +955,12 @@ class SkillFileTests(unittest.TestCase):
         self.assertIn("When a question asks something the repository shows", text)
         self.assertIn("pass on a suggestion only when the person agrees", text)
 
+    def test_the_skill_says_to_write_the_step_out_in_each_command(self):
+        # Codex runs each command in a new shell: it wrote `export AUTOCODE_RESOLVER_TOKEN=... undefinedanswer`
+        # for `$STEP answer` in a conformance run (docs/agent-conformance.md).
+        text = " ".join(SKILL.read_text(encoding="utf-8").split())
+        self.assertIn("write it out in every command (`autocode agent-step status ...`)", text)
+
     def test_the_skill_says_a_plain_yes_is_passed_as_the_proposed_default(self):
         # An agent passed the person's "Yes, that matches. Go ahead." to the requirements confirmation;
         # only `plan` confirms it, so Requirements ran again and asked the same question word for word.

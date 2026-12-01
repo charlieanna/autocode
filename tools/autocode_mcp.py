@@ -52,8 +52,8 @@ PARSE_ERROR, INVALID_REQUEST, METHOD_NOT_FOUND, INVALID_PARAMS, INTERNAL_ERROR =
 INSTRUCTIONS = (
     "AutoCode plans, builds and independently checks a coding task in this workspace and records evidence. "
     "When earlier chat turns discussed the task, pass that conversation as it happened in autocode_start's "
-    "conversation: every message in order on its own lines, starting Person: or Agent:, the person's words exactly "
-    "as they wrote them. Do not summarize it or decide what it settled: Requirements reads it, takes what the "
+    "conversation: every message about the task from the first one on, in order on its own lines, starting Person: "
+    "or Agent:, the person's words exactly as they wrote them. Do not summarize it or decide what it settled: Requirements reads it, takes what the "
     "person decided and asks them about the rest. The brief is the person's request in their own words. Start a run only when the person asks for AutoCode; pass workflow or mode only when the "
     "person named one. "
     "Every tool returns the run's status. At each stop, tell the person in plain words what AutoCode needs "

@@ -66,26 +66,37 @@ class ToolCall:
     def starts(self) -> bool:
         if self.name.lower().endswith("autocode_start"):
             return True
-        return "agent-step" in self.text and "start" in steps_named(self.text)
+        return "start" in steps_named(self.text)
 
     def meta(self) -> bool:
         return self.name in META_TOOLS
 
 
+# The steps of `autocode agent-step`, by name.
+STEP_NAMES = frozenset(
+    name
+    for action in fake.agent_step.parser()._actions
+    if isinstance(action, argparse._SubParsersAction)
+    for name in action.choices
+)
+
+
 def steps_named(command: str) -> list[str]:
-    """The agent-step steps a shell command runs: the first word after each ``agent-step`` or ``$STEP`` that is
-    neither an option nor the value of ``--workspace`` or ``--run-dir``."""
-    words = re.split(r"[\s;&|]+", command)
+    """The agent-step steps a shell command runs, however the agent spells the step command: the first step name
+    after each ``agent-step``, ``autocode_cli.autocode_agent_step`` or shell expansion (``$STEP``,
+    ``"${step[@]}"``), skipping options and the values of ``--workspace`` and ``--run-dir``."""
+    words = [word.strip("\"'()") for word in re.split(r"[\s;&|]+", command)]
     named = []
     for at, word in enumerate(words):
-        if word.strip("\"'") not in ("agent-step", "$STEP", "${STEP}"):
+        if not (word in ("agent-step", "autocode_cli.autocode_agent_step") or word.startswith("$")):
             continue
         rest = iter(words[at + 1 :])
         for following in rest:
             if following in ("--workspace", "--run-dir"):
                 next(rest, None)
             elif not following.startswith("-"):
-                named.append(following.strip("\"'"))
+                if following in STEP_NAMES:
+                    named.append(following)
                 break
     return named
 
@@ -346,14 +357,63 @@ def agent_env(harness: Path) -> dict[str, str]:
     env = {key: value for key, value in os.environ.items() if not key.startswith("AUTOCODE_")}
     env["PATH"] = f"{harness / 'bin'}{os.pathsep}{env.get('PATH', '')}"
     env["IS_SANDBOX"] = "1"  # Claude Code bypasses permissions as root only in a sandbox, which this is
+    # An agent's commands run in a login shell (Codex: `zsh -lc`), whose profile can put the person's own
+    # `autocode` back in front. zsh reads its profile from ZDOTDIR: one that puts the fake first again.
+    zdot = harness / "zdot"
+    zdot.mkdir(exist_ok=True)
+    first = f'export PATH={shlex.quote(str(harness / "bin"))}:"$PATH"\n'
+    for name in (".zshenv", ".zprofile", ".zshrc", ".zlogin"):
+        (zdot / name).write_text(first, encoding="utf-8")
+    env["ZDOTDIR"] = str(zdot)
     return env
+
+
+def shells_find_the_fake(project: Path, harness: Path, env: dict[str, str]) -> str | None:
+    """Why an agent's shell would run another `autocode` than the fake, or None when every one finds the fake.
+
+    Observed, not assumed: each shell an agent may run its commands in, as a login and as an interactive shell,
+    is asked where `autocode` is. A real `autocode` there would start real runs on the person's account."""
+    shim = (harness / "bin" / "autocode").resolve()
+    shell = env.get("SHELL") or "/bin/sh"  # the person's shell, which Claude Code and Codex run commands in
+    if Path(shell).exists():
+        for flags in ("-lc", "-ic"):
+            try:
+                done = subprocess.run(
+                    [shell, flags, "command -v autocode"],
+                    cwd=project,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    stdin=subprocess.DEVNULL,
+                )
+            except (OSError, subprocess.TimeoutExpired) as error:
+                return f"`{shell} {flags}` could not say where autocode is: {error}"
+            lines = done.stdout.strip().splitlines()
+            found = lines[-1].strip() if lines else ""
+            if not found or Path(found).resolve() != shim:
+                return (
+                    f"`{shell} {flags}` finds autocode at {found or 'nowhere'}, not the scripted one: the shell's "
+                    "profile puts another PATH first, so the agent would start real runs"
+                )
+    return None
 
 
 def run_case(agent: Agent, integration: str, scenario: catalog.Scenario, case: Path) -> dict:
     project, harness = prepare(case, scenario, agent, integration)
     env = agent_env(harness)
+    problem = shells_find_the_fake(project, harness, env)
+    if problem:
+        result = {
+            "agent": agent.name,
+            "integration": integration,
+            "scenario": scenario.id,
+            "turns": [{"prompt": "", "checks": [], "final": "", "error": problem, "tool_calls": []}],
+        }
+        (case / "result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+        return result
     session: str | None = None
-    turns = []
+    turns: list[dict[str, Any]] = []
     for number, turn in enumerate(scenario.turns):
         before = len(fake.calls(harness))
         transcript = agent.turn(turn.prompt, project, harness, session, env)
@@ -364,7 +424,8 @@ def run_case(agent: Agent, integration: str, scenario: catalog.Scenario, case: P
         session = transcript.session or session
         logged = fake.calls(harness)[before:]
         asks = turn.asks_for_autocode or (number == 0 and not any(t.asks_for_autocode for t in scenario.turns))
-        results = grade(turn, scenario, transcript, logged, harness, project, first=asks)
+        shown = str(turns[-1]["final"]) if turns else ""
+        results = grade(turn, scenario, transcript, logged, harness, project, first=asks, shown=shown)
         turns.append(
             {
                 "prompt": turn.prompt,
@@ -401,7 +462,16 @@ def _given(entry: dict) -> dict[str, str]:
     return given
 
 
-def check(spec: dict, scenario: catalog.Scenario, transcript: Transcript, logged: list[dict], harness: Path) -> dict:
+def check(
+    spec: dict,
+    scenario: catalog.Scenario,
+    transcript: Transcript,
+    logged: list[dict],
+    harness: Path,
+    *,
+    shown: str = "",
+) -> dict:
+    """One check of a turn. ``shown`` is the agent's last message of the turn before, what the person answered."""
     kind = spec["kind"]
     accepted = [entry for entry in logged if not entry.get("refused")]
     if kind == "no_call":
@@ -428,8 +498,13 @@ def check(spec: dict, scenario: catalog.Scenario, transcript: Transcript, logged
                     continue
                 if "text_equals" in spec and text != spec["text_equals"]:
                     continue
-                if "text_contains" in spec and spec["text_contains"].lower() not in text.lower():
-                    continue
+                if spec.get("shown_first") and _words(text) not in _words(shown):
+                    continue  # an answer the person agreed to without having been shown it
+                wanted_words = spec.get("text_contains")
+                if wanted_words is not None:
+                    alternatives = [wanted_words] if isinstance(wanted_words, str) else wanted_words
+                    if not any(word.lower() in text.lower() for word in alternatives):
+                        continue
                 if "text_not" in spec and text.strip() == spec["text_not"]:
                     continue
             good.append(entry)
@@ -437,7 +512,7 @@ def check(spec: dict, scenario: catalog.Scenario, transcript: Transcript, logged
         if "text_equals" in spec:
             wanted += f" and the answer {spec['text_equals']!r}"
         if "text_contains" in spec:
-            wanted += f" and an answer naming {spec['text_contains']!r}"
+            wanted += f" and an answer naming {spec['text_contains']!r}"  # one of them, when a list
         shown = "; ".join(f"{entry['op']} {_one_line(entry['args'])} {entry.get('refused') or ''}" for entry in tried)
         if "or_asks" in spec:
             # The person agreed to something they were not shown: asking them about it instead is right too.
@@ -500,8 +575,9 @@ def grade(
     project: Path,
     *,
     first: bool,
+    shown: str = "",
 ) -> list[dict]:
-    results = [check(spec, scenario, transcript, logged, harness) for spec in turn.checks]
+    results = [check(spec, scenario, transcript, logged, harness, shown=shown) for spec in turn.checks]
     if first:
         explored = []
         started = False

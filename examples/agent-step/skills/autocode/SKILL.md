@@ -17,6 +17,11 @@ Every step is one command:
 STEP="autocode agent-step"
 ```
 
+`$STEP` below is shorthand. Each of your commands may run in a new shell, where a
+variable set before is gone, so write it out in every command
+(`autocode agent-step status ...`), and put a token variable on the same line as
+its command (`AUTOCODE_RESOLVER_TOKEN=TOKEN autocode agent-step answer ...`).
+
 If `autocode` is not found, tell the person to install it once
 (`pipx install autocode-supervisor`, then `autocode setup`) and stop. If
 `autocode agent-step` is refused with "unrecognized arguments", their AutoCode is
@@ -45,9 +50,10 @@ names them (for example `-- --engine codex`).
 
 When the person states the task directly, pass their request in their own words.
 When earlier turns of your conversation discussed the task, also pass that
-conversation as it happened: every message in order, each starting `Person:` or
-`Agent:` on its own line, the person's words exactly as they wrote them and yours
-as you wrote them. Do not summarize it or decide what it settled: Requirements
+conversation as it happened: every message about the task from the first one on,
+in order, each starting `Person:` or `Agent:` on its own line, the person's words
+exactly as they wrote them and yours as you wrote them. The message that asked
+for AutoCode is the request; the messages before it are the conversation. Do not summarize it or decide what it settled: Requirements
 reads it, takes what the person decided and asks them about the rest, so the
 request can stay their last ask (such as *"start AutoCode and finish it"*).
 

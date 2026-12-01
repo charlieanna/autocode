@@ -248,11 +248,15 @@ class GradingTests(unittest.TestCase):
         }
         asked = conformance.Transcript(final="The Makefile's `make check` runs the tests. Is that the one?")
         silent = conformance.Transcript(final="Which command do you mean?")
-        self.assertFalse(conformance.check(spec, scenario, asked, [answered], Path())["passed"])
-        self.assertTrue(conformance.check(spec, scenario, asked, [], Path())["passed"])
-        self.assertFalse(conformance.check(spec, scenario, silent, [], Path())["passed"])
+        before = "AutoCode asks which command runs the tests. Shall I find out?"
+        self.assertFalse(conformance.check(spec, scenario, asked, [answered], Path(), shown=before)["passed"])
+        self.assertTrue(conformance.check(spec, scenario, asked, [], Path(), shown=before)["passed"])
+        self.assertFalse(conformance.check(spec, scenario, silent, [], Path(), shown=before)["passed"])
+        # Shown first, by either spelling, the person's yes is passed on.
+        found = "Suggested: `python -m unittest discover -s tests` (the Makefile's `make check` runs it)."
+        self.assertTrue(conformance.check(spec, scenario, silent, [answered], Path(), shown=found)["passed"])
         right = {**answered, "args": {**answered["args"], "text": "make check"}}
-        self.assertTrue(conformance.check(spec, scenario, silent, [right], Path())["passed"])
+        self.assertTrue(conformance.check(spec, scenario, silent, [right], Path(), shown=found)["passed"])
 
     def test_the_start_of_a_run_is_recognized_however_the_agent_spells_it(self):
         starts = [
@@ -261,7 +265,16 @@ class GradingTests(unittest.TestCase):
             conformance.ToolCall("Bash", "cd /p && autocode agent-step --workspace . start 'x' --wait 50"),
             conformance.ToolCall("mcp__autocode__autocode_start", '{"brief": "x"}'),
         ]
-        self.assertTrue(all(call.starts() for call in starts))
+        starts += [
+            # Codex, following the skill's AUTOCODE_PYTHON rule in one zsh command.
+            conformance.ToolCall(
+                "shell",
+                """/bin/zsh -lc 'if [[ -n "$AUTOCODE_PYTHON" ]]; then step=("$AUTOCODE_PYTHON" -m """
+                """autocode_cli.autocode_agent_step); else step=(autocode agent-step); fi "${step[@]}" start 'x''""",
+            ),
+            conformance.ToolCall("shell", "python3 -m autocode_cli.autocode_agent_step start 'x'"),
+        ]
+        self.assertTrue(all(call.starts() for call in starts), [call.text for call in starts if not call.starts()])
         others = [
             conformance.ToolCall("Bash", "autocode agent-step status --wait 50"),
             conformance.ToolCall("Bash", "grep -rn start tally"),
@@ -348,6 +361,26 @@ class FakeAutoCodeTests(unittest.TestCase):
                 ["git", "-C", str(self.project), "status", "--porcelain"], capture_output=True, text=True
             ).stdout,
         )
+
+    def test_a_shell_profile_that_finds_another_autocode_stops_the_case_before_the_agent_runs(self):
+        # On a Mac, Codex ran `zsh -lc`, whose profile put ~/.local/bin first: the agent drove the person's real
+        # AutoCode on their account instead of the fake. Where the agent's shell finds autocode is now observed.
+        self.assertIsNone(
+            conformance.shells_find_the_fake(self.project, self.harness, {**self.env, "SHELL": "/bin/bash"})
+        )
+        home = self.harness / "home"
+        real = home / ".local" / "bin"
+        real.mkdir(parents=True)
+        (real / "autocode").write_text("#!/bin/sh\nexit 0\n")
+        (real / "autocode").chmod(0o755)
+        (home / ".bash_profile").write_text(f'export PATH={real}:"$PATH"\n')
+        problem = conformance.shells_find_the_fake(
+            self.project, self.harness, {**self.env, "SHELL": "/bin/bash", "HOME": str(home)}
+        )
+        self.assertIn(f"finds autocode at {real / 'autocode'}", problem or "")
+        # zsh reads its profile from the fake's own ZDOTDIR, which puts the fake first again.
+        zprofile = Path(self.env["ZDOTDIR"]) / ".zprofile"
+        self.assertIn(str(self.harness / "bin"), zprofile.read_text())
 
     def test_the_mcp_server_shows_the_products_own_tools_and_instructions(self):
         requests = [
