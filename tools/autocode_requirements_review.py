@@ -269,7 +269,7 @@ def approved_by_review(state: RunState, question_id: str) -> bool:
         return True
     handoff = current_turn_handoff(state)
     record = approach_sketch.confirmation(handoff, handoff.get("report") or {})
-    return bool(record) and record.get("question_id") == question_id
+    return record is not None and record.get("question_id") == question_id
 
 
 def _load_assumption_ledger():

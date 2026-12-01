@@ -39,6 +39,10 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **A report repair whose provider ended the call is retried, not stranded.** A read-only report repair that
+  exited without a confirmed result (a provider wrapper that exited 1) ended the run with no action, after its
+  build and proof had passed. It is now retried within the remaining report-repair allowance, as a timed-out
+  repair already was, when its source is unchanged and no completed turn may hold a result (#4339).
 - **The regression proof runs the detected suite with the environment the approved plan declares.** When every
   approved command for the detected runner starts with the same `env NAME=value` (a Go project whose tests build
   only with `GOARCH=amd64`), the proof, its run of the original code and every command derived from that suite

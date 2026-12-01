@@ -307,6 +307,63 @@ class TruncatedReviewRecoveryTests(unittest.TestCase):
         }
         return state
 
+    def ended_repair(self, *events):
+        """A read-only report repair whose provider exited 1 with no confirmed result (#4339)."""
+        state = self.timed_out_repair()
+        repair = state["active_stage"]
+        repair.update(timed_out=False, exit_code=1)
+        repair.pop("timeout_kind", None)
+        Path(repair["events"]).write_text("".join(json.dumps(event) + "\n" for event in events))
+        return state
+
+    def recover_ended(self, state, *, snapshot=None):
+        # Through the dispatch the runner uses for every stopped stage (autocode_recovery_dispatch "timeout").
+        with (
+            patch.object(support, "snapshot", return_value=snapshot or self.snapshot),
+            patch.object(recovery.interventions, "pending", return_value=[]),
+            patch.object(recovery.processes, "live_processes", return_value=[]),
+        ):
+            return recovery.automatically_recover_timed_out_stage(
+                state,
+                self.run,
+                self.root,
+                support.Paused(
+                    "PAUSED_PROVIDER_UNCERTAIN", "its model provider ended the call without a confirmed result"
+                ),
+            )
+
+    def test_a_read_only_repair_whose_provider_ended_the_call_is_retried_not_stranded(self):
+        # Run 20261201-043827-agent-34f96f: the Tester's repair exited 1 on a wrapper bug and the run ended with
+        # no action, after its build, proof and mutation check had all passed.
+        for events in ([], [{"type": "thread.started", "thread_id": "r"}, {"type": "turn.failed"}]):
+            with self.subTest(events=events):
+                state = self.ended_repair(*events)
+                self.assertTrue(self.recover_ended(state))
+                self.assertNotIn("active_stage", state)
+                self.assertEqual(("RUNNING", "REPORT_REPAIR"), (state["status"], state["phase"]))
+                self.assertEqual("review_plan", state["next_stage"])
+                # A repair that never started (no event) is refunded once, as a silent start always is.
+                charged = 1 if events else 0
+                self.assertEqual(charged, state["pending_report_repair"]["attempts"])
+
+    def test_an_ended_repair_that_may_hold_a_result_or_changed_the_source_keeps_its_own_pause(self):
+        started = {"type": "thread.started", "thread_id": "r"}
+        cases = {
+            "completed turn": ((started, {"type": "turn.completed"}), None),
+            "source changed": ((started,), {**self.snapshot, "revision": "changed"}),
+        }
+        for name, (events, snapshot) in cases.items():
+            with self.subTest(name):
+                state = self.ended_repair(*events)
+                retained = copy.deepcopy(state)
+                self.assertFalse(self.recover_ended(state, snapshot=snapshot))
+                self.assertEqual(retained, state)
+        exhausted = self.ended_repair(started)
+        exhausted["pending_report_repair"]["attempts"] = 2
+        retained = copy.deepcopy(exhausted)
+        self.assertFalse(self.recover_ended(exhausted), "a spent allowance is not retried")
+        self.assertEqual(retained, exhausted)
+
     def test_a_timed_out_edits_repair_is_retried_not_held_for_a_person(self):
         state = self.timed_out_edits_repair()
         self.assertTrue(self.recover_timeout(state))
