@@ -10,7 +10,9 @@ import json
 import unittest
 
 import autocode_criteria_wording as wording
+import autocode_goal_lifecycle as lifecycle
 import autocode_report_check as report_check
+from goal_fixtures import body as draft
 
 from . import test_findings_controller as controller
 
@@ -57,14 +59,14 @@ class ControllerTests(unittest.TestCase):
     setUp = controller.ControllerFindingsTests.setUp
     astra_decision = controller.ControllerFindingsTests.astra_decision
 
-    def apply(self, criterion):
+    def apply(self, criterion, task_criteria=("C1",)):
         self.state["acceptance_criteria"][0]["criterion"] = APPROVED
         decision = self.astra_decision("CONTINUE")
         decision["next_task"] = {
             "kind": "implement",
             "milestone_id": "M1",
             "requirements": ["Greet names"],
-            "acceptance_criteria": ["C1"],
+            "acceptance_criteria": list(task_criteria),
             "validation_plan": ["Run both cases"],
             "findings": [],
         }
@@ -93,6 +95,21 @@ class ControllerTests(unittest.TestCase):
         before["acceptance_criteria"][0]["criterion"] = APPROVED
         self.assertEqual(before, self.state)
 
+    def test_a_next_task_listing_a_criterion_by_its_wording_is_assigned_with_its_id(self):
+        record = self.apply(APPROVED, task_criteria=[UNESCAPED])
+        self.assertEqual("builder", self.state["next_stage"])
+        self.assertEqual(["C1"], self.state["current_task"]["acceptance_criteria"])
+        self.assertEqual(["C1"], record["task_criteria_named"])
+
+    def test_a_next_task_listing_no_approved_criterion_is_refused_with_the_ids_to_list(self):
+        with self.assertRaises(ValueError) as refused:
+            self.apply(APPROVED, task_criteria=["the report is right"])
+        self.assertIn(
+            "next_task.acceptance_criteria lists 'the report is right', which is not an approved criterion id; "
+            "list each criterion by its id (C1",
+            str(refused.exception),
+        )
+
     def test_report_check_names_a_changed_criterion_before_the_stage_finishes(self):
         self.state["acceptance_criteria"][0]["criterion"] = APPROVED
         for stage in ("review_completion", "review_checkpoint"):
@@ -109,6 +126,95 @@ class ControllerTests(unittest.TestCase):
                 message = "C1's criterion differs from its approved wording"
                 with self.subTest(stage=stage, refused=refused):
                     self.assertEqual(refused, any(message in error for error in errors), errors)
+
+
+# ladder-06's AC5 as approved, with the two characters backslash-r and backslash-n, and the brief around it.
+AC5 = (
+    "Given a generator of dicts and a list of records including one with 'Doe, Jane', when export is called, then "
+    "a generator input is accepted, output ends with '\\r\\n' after the last record, and the list's dicts equal "
+    "deep copies taken before the call."
+)
+BRIEF = [{"id": "AC1", "criterion": "export([]) returns the header"}, {"id": "AC5", "criterion": AC5}]
+
+
+class TaskCriteriaTests(unittest.TestCase):
+    """A task listing a criterion by its wording where its id belongs (2026-12-01, stage ablation, ladder-06).
+
+    Both report repairs of a GLM-5.3 combined review wrote AC5's full wording in
+    ``decision.next_task.acceptance_criteria``; the runner refused each with "Task criteria must reference the
+    approved brief", which did not say what to list instead, and the run paused.
+    """
+
+    def decision(self, *entries):
+        return {
+            "decision": {"status": "REWORK", "next_task": {"kind": "implement", "acceptance_criteria": list(entries)}}
+        }
+
+    def test_a_criterion_listed_by_its_approved_wording_is_listed_by_its_id(self):
+        for copied in (AC5, AC5.replace("\\r\\n", "\r\n"), f"  {AC5} "):
+            with self.subTest(copied=copied):
+                value, named = wording.name_tasks("review_checkpoint", self.decision("AC1", copied), BRIEF)
+                self.assertEqual(["AC5"], named)
+                self.assertEqual(["AC1", "AC5"], value["decision"]["next_task"]["acceptance_criteria"])
+        value, named = wording.name_tasks("review_completion", {"next_task": {"acceptance_criteria": [AC5]}}, BRIEF)
+        self.assertEqual((["AC5"], ["AC5"]), (value["next_task"]["acceptance_criteria"], named))
+
+    def test_other_entries_are_left_for_a_refusal_that_names_the_ids_to_list(self):
+        for entry in ("AC9", "export([]) returns the header and more"):
+            value = self.decision("AC1", entry)
+            self.assertEqual((value, []), wording.name_tasks("review_checkpoint", value, BRIEF))
+        self.assertEqual((self.decision(AC5), []), wording.name_tasks("tester", self.decision(AC5), BRIEF))
+        refused = wording.refusal("next_task.acceptance_criteria", ["AC1", "AC9"], BRIEF)
+        self.assertEqual(
+            "Task criteria must reference the approved brief: next_task.acceptance_criteria lists 'AC9', which is "
+            "not an approved criterion id; list each criterion by its id (AC1, AC5)",
+            refused,
+        )
+
+    def test_a_draft_first_task_listing_its_own_criterion_by_wording_lists_it_by_id(self):
+        body = {"acceptance_criteria": BRIEF, "initial_task": {"kind": "implement", "acceptance_criteria": [AC5]}}
+        named, ids = wording.name_initial_task(body)
+        self.assertEqual((["AC5"], ["AC5"]), (named["initial_task"]["acceptance_criteria"], ids))
+        self.assertEqual([AC5], body["initial_task"]["acceptance_criteria"], "the draft is not modified in place")
+
+    def test_the_planners_draft_is_installed_with_ids_and_an_unknown_entry_is_refused_before_it_finishes(self):
+        plan = draft()
+        wording_c1 = plan["acceptance_criteria"][0]["criterion"]
+        plan["initial_task"] = {
+            "objective": "Greet names",
+            "affected_paths": ["greet.py"],
+            "kind": "implement",
+            "milestone_id": "M1",
+            "requirements": ["Greet names"],
+            "acceptance_criteria": [wording_c1],
+            "validation_plan": ["python3 -m unittest"],
+        }
+        state = {"task_id": "t", "answers": {}, "user_events": []}
+        lifecycle.install_draft(state, plan, origin="plan")
+        self.assertEqual(["C1"], state["goal_contract"]["body"]["initial_task"]["acceptance_criteria"])
+        spec = report_check.build_spec(stage="draft_plan", workspace=".", schema={})
+        self.assertFalse(
+            [e for e in report_check.check_report(json.dumps({"contract": plan}), spec=spec) if "approved brief" in e]
+        )
+        plan["initial_task"]["acceptance_criteria"] = ["C1", "greets nobody"]
+        errors = report_check.check_report(json.dumps({"contract": plan}), spec=spec)
+        self.assertIn(
+            "Task criteria must reference the approved brief: initial_task.acceptance_criteria lists 'greets "
+            "nobody', which is not an approved criterion id; list each criterion by its id (C1)",
+            errors,
+        )
+        with self.assertRaises(ValueError) as refused:
+            lifecycle.install_draft(dict(state, goal_contract=None), plan, origin="plan")
+        self.assertIn("initial_task.acceptance_criteria lists 'greets nobody'", str(refused.exception))
+
+    def test_report_check_names_an_unknown_entry_and_accepts_a_wording_before_the_stage_finishes(self):
+        spec = {"stage": "review_checkpoint", "approved_criteria": BRIEF}
+        self.assertEqual([], wording.task_problems("review_checkpoint", self.decision("AC1", AC5), BRIEF))
+        problems = wording.task_problems("review_checkpoint", self.decision("AC1", "the CSV is right"), BRIEF)
+        self.assertEqual(1, len(problems))
+        self.assertIn("decision.next_task.acceptance_criteria lists 'the CSV is right'", problems[0])
+        errors = report_check.check_report(json.dumps(self.decision("the CSV is right")), spec=spec)
+        self.assertIn(problems[0].replace("'AC1', ", ""), errors)
 
 
 if __name__ == "__main__":

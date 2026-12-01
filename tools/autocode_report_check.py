@@ -336,6 +336,12 @@ def _check_planning(stage: str, data: dict[str, Any], spec: dict[str, Any], erro
             errors.append(refused)
         if refused := expected_exit.refusal(*expected_exit.contract_rows(contract)):
             errors.append(refused)
+        first = contract.get("initial_task")
+        entries = first.get("acceptance_criteria") if isinstance(first, dict) else None
+        if isinstance(entries, list) and criteria_wording.unknown(entries, contract.get("acceptance_criteria")):
+            errors.append(
+                criteria_wording.refusal("initial_task.acceptance_criteria", entries, contract["acceptance_criteria"])
+            )
     if stage == "revise_plan":
         concern_ids = [str(cid) for cid in (spec.get("concern_ids") or []) if str(cid).strip()]
         _check_revise_responses(data, concern_ids, errors)
@@ -519,6 +525,7 @@ def check_report(raw_text: str, *, spec: dict[str, Any]) -> list[str]:
             except ValueError as exc:
                 errors.append(str(exc))
     errors += criteria_wording.changes(stage, data, spec.get("approved_criteria"))
+    errors += criteria_wording.task_problems(stage, data, spec.get("approved_criteria"))
     if stage == "requirements_gather":
         _check_requirements_gather(data, spec, errors)
     elif stage in _PLANNING_STAGES:

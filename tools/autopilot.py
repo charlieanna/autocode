@@ -1123,10 +1123,8 @@ def _apply_result(runtime, state: RunState, stage, value, record, workspace, run
     except ValueError as error:
         raise runtime.support.Paused("PAUSED_STALE_VALIDATION", str(error)) from error
     support, goals, planning = runtime.support, runtime.goals, runtime.planning
-    # A criterion copied one string-escaping level apart is the approved one, not a change of criteria.
-    value, reworded = criteria_wording.admit(stage, value, state.get("acceptance_criteria"))
-    if reworded:
-        record["approved_wording_kept"] = sorted(set(record.get("approved_wording_kept", [])) | set(reworded))
+    # The approved criteria copied one escaping level apart, or listed by wording in a next task, are the approved ones.
+    value = criteria_wording.admit_report(stage, value, state.get("acceptance_criteria"), record)
     workflow, milestones, escalation = runtime.workflow, runtime.milestones, runtime.escalation
     dispatch, save_record, now = runtime.dispatch, runtime.save_record, runtime.now
     if continuation:
