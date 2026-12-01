@@ -49,7 +49,7 @@ def main():
     p.add_argument("--jobs", type=int, default=4)
     p.add_argument("--timeout-minutes", type=int, default=45)
     a = p.parse_args()
-    ids = [l.split("#")[0].strip() for l in a.list.read_text().splitlines() if l.split("#")[0].strip()]
+    ids = [line.split("#")[0].strip() for line in a.list.read_text().splitlines() if line.split("#")[0].strip()]
     (a.out / "logs").mkdir(parents=True, exist_ok=True)
     todo = [(s, pr) for s in ids for pr in PROFILES if not done(a.out, s, pr)]
     print(f"{len(todo)} runs to start", flush=True)

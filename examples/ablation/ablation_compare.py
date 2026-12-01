@@ -61,8 +61,6 @@ def score(scenario, d, arm):
             stop=None if r.get("exit") == 0 else f"exit {r.get('exit')}",
         )
     else:
-        state = d / "state.json"
-        st = json.loads(state.read_text()) if state.is_file() else {}
         cost = r.get("cost") or {}
         by = {b["stage"]: b.get("spent_usd") or 0 for b in (cost.get("breakdown") or {}).get("by_stage") or []}
         row.update(
@@ -103,7 +101,7 @@ def main():
     for extra in sys.argv[3:]:
         k, v = extra.split("=", 1)
         arms[k] = v
-    ids = [l.split("#")[0].strip() for l in lst.read_text().splitlines() if l.split("#")[0].strip()]
+    ids = [line.split("#")[0].strip() for line in lst.read_text().splitlines() if line.split("#")[0].strip()]
     cache_file = out / "scores.json"
     cache = json.loads(cache_file.read_text()) if cache_file.is_file() else {}
     table = {}
@@ -116,7 +114,7 @@ def main():
                 cache[key] = score(scenario, d, "C" if label.startswith("armc") else arm)
                 cache_file.write_text(json.dumps(cache, indent=1))
             table[(arm, s)] = cache.get(key) if d else None
-    json.dump({f"{a}:{s}": v for (a, s), v in table.items()}, open(out / "table.json", "w"), indent=1)
+    (out / "table.json").write_text(json.dumps({f"{a}:{s}": v for (a, s), v in table.items()}, indent=1))
     print(f"{'task':<36}" + "".join(f"{a:<34}" for a in arms))
     for s in ids:
         cells = []

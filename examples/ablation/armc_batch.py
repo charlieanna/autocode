@@ -46,7 +46,7 @@ p.add_argument("--jobs", type=int, default=3)
 p.add_argument("--timeout-minutes", type=int, default=45)
 p.add_argument("agent_args", nargs="*")
 a = p.parse_args()
-ids = [l.split("#")[0].strip() for l in a.list.read_text().splitlines() if l.split("#")[0].strip()]
+ids = [line.split("#")[0].strip() for line in a.list.read_text().splitlines() if line.split("#")[0].strip()]
 (a.out / "logs").mkdir(parents=True, exist_ok=True)
 todo = [s for s in ids if not done(a.out, s, a.label)]
 print(f"{len(todo)} runs to start", flush=True)
