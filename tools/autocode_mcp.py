@@ -53,9 +53,15 @@ INSTRUCTIONS = (
     "AutoCode plans, builds and independently checks a coding task in this workspace and records evidence. "
     "When earlier chat turns discussed the task, pass that conversation as it happened in autocode_start's "
     "conversation: every message about the task from the first one on, in order on its own lines, starting Person: "
-    "or Agent:, the person's words exactly as they wrote them. Do not summarize it or decide what it settled: Requirements reads it, takes what the "
-    "person decided and asks them about the rest. The brief is the person's request in their own words. Start a run, or a check, only when the person asks for AutoCode: a bug report, a request for a change or 'check this before I merge' that does not name AutoCode is yours to handle without it, and do not suggest AutoCode for it. Pass workflow or mode only when the "
-    "person named one. "
+    "or Agent:, the person's words exactly as they wrote them. Do not summarize it or decide what it settled: "
+    "Requirements reads it, takes what the person decided and asks them about the rest. The brief is the person's "
+    "request in their own words. When earlier chat turns also investigated a bug, ran reproductions, read stack "
+    "traces or analyzed code before calling AutoCode, pass those observed symptoms, reproduction commands/outputs, "
+    "file:line notes and root-cause hypotheses in context (kept separate from brief so unconfirmed hypotheses are "
+    "not recorded as requirements the person stated). Start a run, or a check, only when the person asks for "
+    "AutoCode: a bug report, a request for a change or 'check this before I merge' that does not name AutoCode is "
+    "yours to handle without it, and do not suggest AutoCode for it. Pass workflow or mode only when the person "
+    "named one. "
     "Every tool returns the run's status. At each stop, tell the person in plain words what AutoCode needs "
     "(pause_category_label, explanation). While needs.kind is answer or approve_plan, if the person asks about "
     "the codebase or discusses tradeoffs before deciding, read the repository and discuss freely in chat without "
@@ -130,6 +136,13 @@ TOOLS: tuple[dict[str, Any], ...] = (
                     "in order, starting Person: or Agent:, the person's words exactly as written. Not a summary: "
                     "Requirements reads it and settles what the person decided.",
                 },
+                "context": {
+                    "type": "string",
+                    "description": "Optional non-authoritative investigation context from earlier chat turns in your "
+                    "session: observed symptoms, reproduction commands and outputs, stack traces, inspected file:line "
+                    "notes and root-cause hypotheses. Kept separate from brief so AutoCode uses your findings without "
+                    "recording unconfirmed hypotheses as requirements the person stated.",
+                },
                 "workflow": {
                     "type": "string",
                     "enum": list(agent_step.WORKFLOWS),
@@ -194,6 +207,11 @@ TOOLS: tuple[dict[str, Any], ...] = (
                     "additionalProperties": {"type": "string"},
                     "description": "answer: each question id of needs.questions the person answered, with their "
                     "answer, all under the one token.",
+                },
+                "context": {
+                    "type": "string",
+                    "description": "follow_up: optional non-authoritative investigation context from your session "
+                    "(reproductions, stack traces, file:line notes and root-cause hypotheses), kept separate from text.",
                 },
                 "run_dir": _RUN_DIR,
                 "workspace": _WORKSPACE,
@@ -293,6 +311,7 @@ def _start(step: agent_step.AgentStep, arguments: dict) -> dict:
         _required(arguments, "brief"),
         workflow=_text(arguments, "workflow"),
         mode=_text(arguments, "mode"),
+        context=_text(arguments, "context"),
         wait=_seconds(arguments),
         conversation=_text(arguments, "conversation"),
     )
@@ -312,6 +331,7 @@ def _respond(step: agent_step.AgentStep, arguments: dict) -> dict:
         question_id=_text(arguments, "question_id"),
         text=_text(arguments, "text"),
         answers=_answers(arguments),
+        context=_text(arguments, "context"),
         run_dir=_text(arguments, "run_dir"),
         wait=_seconds(arguments),
     )

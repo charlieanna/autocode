@@ -89,6 +89,8 @@ START_FLAGS = (
     "--wrong-implementations",
     "--brief",
     "--brief-file",
+    "--agent-context",
+    "--agent-context-file",
     "--build-in-worktree",
     "--worktree-branch",
     "--builder-strong-model",

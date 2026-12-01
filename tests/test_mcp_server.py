@@ -239,6 +239,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertIn("do not revise it yourself", mcp.INSTRUCTIONS)
         self.assertIn("Start a run, or a check, only when the person asks for AutoCode", mcp.INSTRUCTIONS)
         self.assertIn("do not suggest AutoCode for it", mcp.INSTRUCTIONS)
+        self.assertIn("investigation context", mcp.TOOLS[0]["inputSchema"]["properties"]["context"]["description"])
 
     def test_a_waiting_call_sends_progress_only_to_a_client_that_asked_for_it(self):
         def waits(step, *_, **__):
@@ -283,6 +284,9 @@ class ProtocolTests(unittest.TestCase):
             "wait_seconds must be a number": self.call("autocode_status", wait_seconds=-1),
             "working must be true or false": self.call("autocode_changes", working="yes"),
             "answers must map each question id": self.call("autocode_respond", action="answer", answers={"a": 1}),
+            "context applies only to start or follow_up": self.call(
+                "autocode_respond", action="approve_plan", token="t", context="notes"
+            ),
             "workspace must be a project folder": self.call("autocode_status", workspace=" "),
         }
         for reason, result in refusals.items():

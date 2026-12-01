@@ -1,0 +1,184 @@
+"""Outer-agent investigation context stays advisory and out of human source obligations."""
+
+from __future__ import annotations
+
+import io
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import autocode_agent_context as agent_context
+import autocode_args as cli_args
+import autocode_brief_obligations as brief_obligations
+import autocode_follow_up as follow_up
+import autocode_replay_recording as replay_recording
+import autocode_requirement_cues as requirement_cues
+import autocode_source_log as source_log
+import autocode_stage_context as stage_context
+from units import autoplanner
+
+
+def _init_git(root: Path) -> None:
+    git = ["git", "-C", str(root), "-c", "user.name=T", "-c", "user.email=t@example.test"]
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    (root / "pricing.py").write_text("def tax(amount, pct):\n    return int(pct / 100) * amount\n", encoding="utf-8")
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "base"], check=True)
+
+
+class AgentContextUnitTests(unittest.TestCase):
+    def test_load_validates_bounds_blank_utf8_and_stdin(self):
+        self.assertIsNone(agent_context.load(text=None, path=None))
+        self.assertEqual("- repro: pytest -q", agent_context.load(text="- repro: pytest -q", path=None))
+        self.assertEqual(
+            "stack trace line 1\nline 2",
+            agent_context.load(text="-", path=None, stdin=io.StringIO("stack trace line 1\nline 2")),
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            note = Path(folder) / "context.md"
+            note.write_text("pricing.py:2 truncates pct/100 via int()\n", encoding="utf-8")
+            self.assertEqual("pricing.py:2 truncates pct/100 via int()\n", agent_context.load(text=None, path=note))
+            with self.assertRaisesRegex(ValueError, "cannot be combined"):
+                agent_context.load(text="a", path=note)
+        for bad in ("", "   \n\t "):
+            with self.assertRaisesRegex(ValueError, "non-whitespace"):
+                agent_context.normalize(bad)
+        with self.assertRaisesRegex(ValueError, f"exceeds {agent_context.MAX_CHARS}"):
+            agent_context.normalize("x" * (agent_context.MAX_CHARS + 1))
+
+    def test_outer_context_never_enters_human_source_obligations_or_builder_packets(self):
+        with tempfile.TemporaryDirectory() as folder:
+            workspace = Path(folder)
+            _init_git(workspace)
+            brief = "Fix tax() when --tax 8 is passed for amount 100."
+            outer = (
+                "- Repro: `python -c 'import pricing; print(pricing.tax(100, 8))'` prints `0` instead of `8`.\n"
+                "- Hypothesis: `pricing.py:2` converts `pct / 100` with `int()`, which must return `0` for `8`.\n"
+                "- Suggested approach: use `decimal.Decimal` everywhere."
+            )
+            state = {
+                "version": 3,
+                "task": brief,
+                "workspace": str(workspace),
+                "settings": {
+                    "engine": "codex",
+                    "joint_planning": True,
+                    "spec_first": True,
+                    "agent_integration": True,
+                    "agent_context": outer,
+                    "roles": {
+                        "requirements": {"model": "gpt-5.6-sol"},
+                        "planner": {"model": "gpt-5.6-sol"},
+                        "plan_reviewer": {"model": "gpt-6-astra"},
+                        "builder": {"model": "gpt-5.6-terra"},
+                    },
+                },
+                "answers": {},
+                "brief_feedback": [],
+                "user_events": [],
+                "planning": {},
+                "stages": [],
+            }
+            source_log.seed(state)
+
+            # Human source obligations and checklists read ONLY the person's brief, never outer_agent_context.
+            self.assertEqual([brief], [row["text"] for row in source_log.sources(state)])
+            self.assertEqual([brief], [row["text"] for row in brief_obligations.sources(state)])
+            self.assertEqual([brief], requirement_cues.source_texts(state))
+            checklist = " ".join(row["sentence"] for row in requirement_cues.coverage_checklist(state))
+            self.assertNotIn("decimal.Decimal", checklist)
+            self.assertNotIn("Hypothesis", checklist)
+
+            # Joint planning stages (Requirements, Planner, Plan Reviewer) receive outer_agent_context + advisory rule.
+            state_path = workspace / "state.json"
+            for stage in ("requirements_gather", "draft_plan", "review_plan"):
+                with self.subTest(stage=stage):
+                    prompt, _ = autoplanner.context(state, stage, state_path)
+                    self.assertIn('"outer_agent_context":', prompt)
+                    self.assertIn("pricing.py:2", prompt)
+                    self.assertIn("never treat an\nunconfirmed outer-agent hypothesis", prompt)
+
+            # Non-joint discovery packet also receives outer_agent_context; Builder never does.
+            req_prompt, _ = stage_context.context_packet(state, "requirements_gather", state_path)
+            self.assertIn('"outer_agent_context":', req_prompt)
+            self.assertIn("pricing.py:2", req_prompt)
+            self.assertIn("outer_agent_context holds non-authoritative background", req_prompt)
+
+            builder_prompt, _ = stage_context.context_packet(state, "builder", state_path)
+            self.assertNotIn("outer_agent_context", builder_prompt)
+            self.assertNotIn("outer_agent_context holds non-authoritative background", builder_prompt)
+
+    def test_follow_up_archives_previous_outer_context_and_clears_or_replaces_it(self):
+        with tempfile.TemporaryDirectory() as folder:
+            workspace = Path(folder)
+            _init_git(workspace)
+            state = {
+                "status": "TASK_COMPLETE",
+                "completed_at": "2026-11-30T20:00:00Z",
+                "task": "Fix tax()",
+                "workflow": {"kind": "bugfix", "then": "draft_plan"},
+                "settings": {"agent_integration": True, "agent_context": "Turn 1 repro in pricing.py:2"},
+                "stages": [],
+                "user_events": [],
+                "brief_feedback": [],
+            }
+            source_log.seed(state)
+
+            # Follow-up without new outer context archives Turn 1's context and clears active outer context.
+            follow_up.accept(state, "Also format amounts to two decimals.", workspace, "2026-11-30T20:05:00Z")
+            self.assertIsNone(agent_context.current(state))
+            self.assertEqual("Turn 1 repro in pricing.py:2", state["turns"][-1]["previous"]["agent_context"])
+
+            # Next follow-up with fresh outer context installs the new context only.
+            state["status"] = "TASK_COMPLETE"
+            follow_up.accept(
+                state,
+                "Fix negative rounding too.",
+                workspace,
+                "2026-11-30T20:10:00Z",
+                outer_context="- Repro: negative cents round toward zero in format.py:9",
+            )
+            self.assertEqual("- Repro: negative cents round toward zero in format.py:9", agent_context.current(state))
+            self.assertNotIn("agent_context", state["turns"][-1]["previous"])
+
+    def test_cli_accepts_agent_context_only_on_new_run_or_follow_up_and_replay_retains_it(self):
+        with tempfile.TemporaryDirectory() as folder:
+            workspace = Path(folder)
+            _init_git(workspace)
+            parsed, _ = cli_args.parse(
+                None,
+                ["Fix tax()", "--workspace", str(workspace), "--agent-context=- bullet repro"],
+                cli_args.DEFAULT_ROLE_MODELS,
+            )
+            self.assertEqual("- bullet repro", parsed.agent_context)
+
+            # Refused without a new run or --follow-up.
+            for bad in (
+                ["resume", "--workspace", str(workspace), "--agent-context", "notes"],
+                ["--workspace", str(workspace), "--agent-context", "notes"],
+                ["--brief", "-", "--agent-context", "-", "--workspace", str(workspace)],
+            ):
+                with (
+                    self.subTest(argv=bad),
+                    mock.patch("sys.stderr", new=io.StringIO()),
+                    self.assertRaises(SystemExit) as stopped,
+                ):
+                    cli_args.parse(None, bad, cli_args.DEFAULT_ROLE_MODELS)
+                self.assertEqual(2, stopped.exception.code)
+
+        kept = replay_recording.launch_settings(
+            {
+                "engine": "codex",
+                "roles": {"builder": {"model": "gpt-5.6-terra"}},
+                "agent_integration": True,
+                "agent_context": "pricing.py:2 repro",
+            }
+        )
+        self.assertTrue(kept["agent_integration"])
+        self.assertEqual("pricing.py:2 repro", kept["agent_context"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -201,11 +201,12 @@ class ScriptedStep(agent_step.AgentStep):
         *,
         workflow: str | None = None,
         mode: str | None = None,
+        context: str | None = None,
         wait: float = 0,
         conversation: str | None = None,
     ) -> dict:
         def call(place: dict) -> dict:
-            agent_step.with_conversation(brief, conversation)  # the real step's refusals
+            agent_step.with_conversation(brief, conversation, context)  # the real step's refusals
             if place["stop"] >= 0 and place["reads_left"] > 0:
                 raise agent_step.StepError(
                     f"A run is still working in {self.workspace} ({self._run_dir()}); read its status, then start"
@@ -218,11 +219,18 @@ class ScriptedStep(agent_step.AgentStep):
             return self._advance(place, "start", agent_step._wait(wait))
 
         try:
-            # What Requirements would read: the request and the conversation as the agent passed it.
-            given = agent_step.with_conversation(brief, conversation)
+            # What Requirements would read: the brief with the person's messages, and the advisory context.
+            given, advisory = agent_step.with_conversation(brief, conversation, context)
         except agent_step.StepError:
-            given = brief
-        arguments = {"brief": given, "request": brief, "conversation": conversation, "workflow": workflow, "mode": mode}
+            given, advisory = brief, context
+        arguments = {
+            "brief": given,
+            "context": advisory,
+            "request": brief,
+            "conversation": conversation,
+            "workflow": workflow,
+            "mode": mode,
+        }
         return self._logged("start", {**arguments, "wait": wait}, call)
 
     def status(self, run_dir=None, *, full: bool = False, wait: float = 0) -> dict:
@@ -242,6 +250,7 @@ class ScriptedStep(agent_step.AgentStep):
         question_id: str | None = None,
         text: str | None = None,
         answers: dict[str, str] | None = None,
+        context: str | None = None,
         run_dir=None,
         wait: float = 0,
     ) -> dict:
@@ -250,6 +259,7 @@ class ScriptedStep(agent_step.AgentStep):
             "question_id": question_id,
             "text": text,
             "answers": answers,
+            "context": context,
             "run_dir": _text(run_dir or self.run_dir),
             "wait": wait,
         }
@@ -257,6 +267,8 @@ class ScriptedStep(agent_step.AgentStep):
         def call(place: dict) -> dict:
             if action not in agent_step.ACTIONS:
                 raise agent_step.StepError(f"action must be one of {', '.join(agent_step.ACTIONS)}, not {action!r}")
+            if context is not None and action != "follow_up":
+                raise agent_step.StepError("context applies only to start or follow_up")
             self._check_run(run_dir or self.run_dir)
             if action in agent_step.WHILE_WORKING:
                 raise agent_step.StepError("A pause is not part of this scenario; read its status")

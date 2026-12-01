@@ -61,11 +61,23 @@ for AutoCode is the request; the messages before it are the conversation. Do not
 reads it, takes what the person decided and asks them about the rest, so the
 request can stay their last ask (such as *"start AutoCode and finish it"*).
 
+When earlier turns in your conversation also investigated a bug, ran
+reproductions, inspected stack traces or analyzed code before the person asked
+AutoCode to take over (for example, the person asked you to analyze why a bug
+happens and then said *"call AutoCode to fix the issue"*), pass those findings
+with `--context` (or `--context-file PATH` for multi-line notes): observed
+symptoms, exact reproduction commands and outputs, stack traces, `path:line`
+findings and your root-cause hypotheses. Keep `--context` separate from `brief`:
+`brief` holds only what the person asked for or confirmed, while `--context`
+gives Requirements and the Planner your investigation notes without recording
+unconfirmed hypotheses or implementation choices as user-stated requirements.
+
 ```sh
 $STEP start "THE PERSON'S REQUEST" --conversation - <<'CONVERSATION'
 Person: ...
 Agent: ...
 CONVERSATION
+$STEP start "THE PERSON'S REQUEST" --context "OBSERVED REPRO, STACK TRACE, FILE:LINE NOTES AND HYPOTHESES"
 ```
 
 The run starts in the person's default run mode (`auto`: AutoCode picks the fast

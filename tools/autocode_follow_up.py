@@ -79,6 +79,7 @@ import uuid
 from pathlib import Path
 
 try:
+    from . import autocode_agent_context as agent_context
     from . import autocode_contract_identity as identity
     from . import autocode_planning_cycle as planning_cycle
     from . import autocode_source_log as source_log
@@ -86,6 +87,7 @@ try:
     from . import autocode_util as util
     from . import autocode_workflows as workflows
 except ImportError:
+    import autocode_agent_context as agent_context
     import autocode_contract_identity as identity
     import autocode_planning_cycle as planning_cycle
     import autocode_source_log as source_log
@@ -131,7 +133,7 @@ REOPENING = (
 )
 
 
-def accept(state: RunState, text: str, workspace, now: str) -> None:
+def accept(state: RunState, text: str, workspace, now: str, *, outer_context: str | None = None) -> None:
     """Record ``text`` as the next turn and reopen the finished run at its first stage.
 
     Raises ValueError, leaving ``state`` unchanged, when the run is not finished or the
@@ -145,6 +147,7 @@ def accept(state: RunState, text: str, workspace, now: str) -> None:
             "Answer its question (--answer or --delegate), approve or correct it "
             "(--approve-goal or --feedback), or resume it (--resume-paused) instead"
         )
+    normalized_context = agent_context.normalize(outer_context)
     # The stage the run's first request went to once its job was named. A follow-up that skipped
     # requirements gathering changed the saved one, so it is kept from the first turn.
     first = (state.get("turns") or [{}])[0].get("previous", {}).get("first_stage")
@@ -189,6 +192,7 @@ def accept(state: RunState, text: str, workspace, now: str) -> None:
     # The turn record below is where this turn's finished result is retained
     # (previous.chat_response); keeping it on the event too recorded it twice.
     source_log.save_feedback(state, event, retain=False)
+    agent_context.advance_turn(state, previous, normalized_context)
     state.setdefault("turns", []).append(
         {
             "at": now,

@@ -157,7 +157,7 @@ SCENARIO_SELECTION_INPUTS = {
 RESOURCE_CONSUMERS: tuple[tuple[str, tuple[str, ...]], ...] = (
     # The agent integrations drive real CLI runs through subprocesses, which import discovery misses.
     *(
-        (path, ("tests.test_agent_step", "tests.test_mcp_server"))
+        (path, ("tests.test_agent_context", "tests.test_agent_step", "tests.test_mcp_server"))
         for path in (
             ".github/workflows/tests.yml",
             ".claude-plugin/marketplace.json",
@@ -165,7 +165,9 @@ RESOURCE_CONSUMERS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "examples/agent-step/mcp.json",
             "examples/agent-step/skills/autocode/SKILL.md",
             "tools/autocode_agent_background.py",
+            "tools/autocode_agent_context.py",
             "tools/autocode_agent_step.py",
+            "tools/prompts/fragments/agent-context/advisory.md",
             "tools/autocode_client_actions.py",
             "tools/autocode_mcp.py",
             "tools/autocode_run_view.py",

@@ -10,7 +10,7 @@ integrations do this, with the same operations:
 
 | Operation | Claude Code plugin (`autocode agent-step`) | MCP server (`autocode mcp`) |
 | --- | --- | --- |
-| Start a run; it works until it needs you or completes | `start "REQUEST" [--conversation FILE] [--workflow KIND] [--mode ID] [-- FLAGS]` | `autocode_start` |
+| Start a run; it works until it needs you or completes | `start "REQUEST" [--conversation FILE] [--context TEXT \| --context-file PATH] [--workflow KIND] [--mode ID] [-- FLAGS]` | `autocode_start` |
 | Where the run stands (reads only), waiting up to a limit for its next stop | `status [--full] [--wait SECONDS]` | `autocode_status` |
 | Pass on your decision, or continue | `answer`, `approve`, `revise`, `continue`, `follow-up` | `autocode_respond` |
 | Pause a working run, or resume one you paused | `pause [--now]`, `resume` | `autocode_respond` (`pause`, `stop_now`, `resume`) |
@@ -88,8 +88,10 @@ into its own worktree, prepares the plan and stops at `approve_plan`, keeping sp
 protected acceptance tests. If you already discussed the task in chat before starting AutoCode,
 the agent passes that conversation as it happened (`start --conversation`, MCP
 `conversation`): your messages word for word and its own replies in short, not a summary.
-Requirements reads it, takes what you decided, counts the agent's suggestions only where
-you agreed to them, and asks you about what is left open (owner decision 2026-12-01: the
+Your messages join the request, as yours; the whole conversation, the agent's replies with
+them, joins the advisory context (`--context`, below), so no suggestion of the agent's is
+recorded as something you asked for. Requirements reads both, takes what you decided,
+counts the agent's suggestions only where you agreed to them, and asks you about what is left open (owner decision 2026-12-01: the
 agent you talk with may not tell your decisions from its own suggestions). Saying
 *"start AutoCode and finish it"* (or *"take it as far as you can"*) settles AutoCode's
 questions with their recommended answers, which the agent names for you, and stops at
@@ -196,6 +198,12 @@ branch and merge it when it is done.
 AutoCode drafts a revised plan, which comes back for approval under a new token.
 `follow-up` asks a finished run for the next change: it goes back through
 Requirements and the plan on the same branch, like the first request.
+When earlier turns in your coding session already investigated a bug or inspected
+code before calling AutoCode, `--context TEXT` or `--context-file PATH` on `start`
+and `follow-up` (MCP `context`) hands those reproduction outputs, stack traces,
+`path:line` notes and root-cause hypotheses to Requirements and the Planner
+separately from `brief`, so AutoCode saves the rediscovery without recording
+unconfirmed outer-agent hypotheses as requirements you stated.
 
 ## MCP server
 
