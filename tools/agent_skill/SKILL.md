@@ -1,0 +1,256 @@
+---
+name: autocode
+description: Hand a coding task, or a change you already made, to AutoCode in this repository and report what it needs and what it verified. Use when the person asks to run something with AutoCode, to have AutoCode plan and build a change, or to verify a change with AutoCode's independent review. AutoCode plans, builds and checks; the person approves its plan and answers its questions.
+---
+
+# AutoCode
+
+AutoCode runs a coding task in this repository through planning, the person's
+plan approval, building and independent checks, and records the evidence. Your
+part: start it when the person asks, show them clearly where it stands at every
+stop, pass on their decisions exactly, and report its evidence. AutoCode's
+decisions are the person's, never yours.
+
+Every step is one command:
+
+```sh
+STEP="autocode agent-step"
+```
+
+If `autocode` is not found, tell the person to install it once
+(`pipx install autocode-supervisor`, then `autocode setup`) and stop. If
+`autocode agent-step` is refused with "unrecognized arguments", their AutoCode is
+older than this skill: ask them to update it (`pipx upgrade autocode-supervisor`,
+or `brew upgrade autocode`) and stop. If
+`AUTOCODE_PYTHON` is set, use `STEP="$AUTOCODE_PYTHON -m autocode_cli.autocode_agent_step"`
+instead. In Codex, run the steps outside its sandbox, which refuses the model processes they
+start and supervise, or use AutoCode's MCP server instead (`codex mcp add autocode -- autocode mcp`).
+
+Each step prints one JSON summary of the run: `run_dir`, `working`, `status`,
+`done`, `pause_category_label`, `needs`, `next_command`, `progress`,
+`explanation`, `worktree` (where the run changes files), `pause` (the pause a
+working run offers), `pull_request` (a finished run's pull request step), and `plan`
+while a plan waits for approval. A step that is
+refused exits 1 and says why on stderr. Run steps from the repository root, or
+add `--workspace PATH`. After a start, add `--run-dir RUN` with the `run_dir` it
+printed to every later step (for example `$STEP status --run-dir RUN --wait 50`): once
+the workspace has an earlier run, a step without it is refused.
+
+## Start
+
+Start only when the person asked for AutoCode: it uses their model account.
+Add no flags: AutoCode uses the account and models the person chose in
+`autocode setup`. Add engine or model flags after `--` only when the person
+names them (for example `-- --engine codex`).
+
+When the person states the task directly, pass their request in their own words.
+When earlier turns in your conversation already discussed the task and settled
+requirements, edge cases, constraints or exclusions, compile every decision,
+constraint, example and out-of-scope boundary the person stated or confirmed
+into the `start` brief—preserving their exact technical names and literals and
+inventing no choice they did not make—rather than passing only their final short
+trigger (such as *"run this with AutoCode"*). Anything stated in the brief is
+recorded as specified in source so Requirements does not ask it again.
+
+When earlier turns in your conversation also investigated a bug, ran
+reproductions, inspected stack traces or analyzed code before the person asked
+AutoCode to take over (for example, the person asked you to analyze why a bug
+happens and then said *"call AutoCode to fix the issue"*), pass those findings
+with `--context` (or `--context-file PATH` for multi-line notes): observed
+symptoms, exact reproduction commands and outputs, stack traces, `path:line`
+findings and your root-cause hypotheses. Keep `--context` separate from `brief`:
+`brief` holds only what the person asked for or confirmed, while `--context`
+gives Requirements and the Planner your investigation notes without recording
+unconfirmed hypotheses or implementation choices as user-stated requirements.
+
+```sh
+$STEP start "THE PERSON'S REQUEST AND AGREED DECISIONS"
+$STEP start "THE PERSON'S REQUEST AND AGREED DECISIONS" --context "OBSERVED REPRO, STACK TRACE, FILE:LINE NOTES AND HYPOTHESES"
+```
+
+The run starts in the person's default run mode (`auto`: AutoCode picks the fast
+or slow lane from the first plan). Add `--mode ID` only when the person chose
+another: `full` (Slow lane), `fast` (Fast lane), `plan` (Plan only: it ends at
+the accepted plan) or `review` (Review only: it changes nothing). `autocode modes
+list` describes each. A run works in a worktree and branch of its own (`worktree`
+says where), so the person's folder is not changed; a review (Review only) works in
+the folder, since it judges the folder's uncommitted changes and writes only its
+findings. When Requirements finds no open questions, unconfirmed assumptions or
+approach forks, the run advances straight into planning and stops at `approve_plan`
+while keeping spec-first protected acceptance tests.
+
+If the start is refused, show the person the reason and suggest `autocode doctor`,
+which names the fix for each problem.
+
+The step returns at once: the run works in the background, and `working` is
+true until it stops. Tell the person in one line that AutoCode has started and
+is gathering requirements. Then wait for the stop with a limit shorter than your
+own command time limit, and repeat while `working` is still true:
+
+```sh
+$STEP status --wait 50
+```
+
+While you wait, report `progress` only when it changes (for example
+"Planner working"), in one short line. Every advancing step (`approve`,
+`revise`, `answer`, `continue`, `follow-up`) also returns at once and takes the
+same `--wait SECONDS`. While `working` is true there is nothing to decide yet,
+and a step that would advance the run is refused.
+
+If the person asks you to pause the working run, take the pause `pause` offers:
+the current step finishes and is saved, then the run stops. `--now` ends the
+running step at once instead (its `pause.stop_now`). Resume it later with
+`$STEP resume` when they say so.
+
+```sh
+$STEP pause
+```
+
+If the person asks what the run has changed, show them the diff (it reads only, so it
+works while the run works too; `--working` shows what the running Builder has changed):
+
+```sh
+$STEP changes
+```
+
+## At every stop
+
+A stop is a summary with `working` false. Say in plain words what AutoCode needs
+(`pause_category_label`, `explanation`). While parked at `answer` or
+`approve_plan`, if the person asks questions about the codebase, explores
+tradeoffs or discusses options before deciding, inspect the repository and talk
+it through freely in chat without advancing the run; run `$STEP answer`,
+`$STEP approve` or `$STEP revise` only once the person states their decision.
+Then, by `needs.kind`:
+
+- `answer`: show each question in `needs.questions` as a short numbered list of
+  its `options`, marking the `proposed_default` as recommended, and say they can
+  also answer in their own words or ask you about the codebase tradeoffs first.
+  Do not choose for them. Pass on the person's answer to one question, with
+  `needs.resolver_token` from the summary they saw:
+
+  ```sh
+  AUTOCODE_RESOLVER_TOKEN=TOKEN $STEP answer QUESTION_ID "THEIR ANSWER" --token -
+  ```
+
+  When the person answers several questions of the same list, pass them in one step,
+  under the same token: `answer ID "ANSWER" --and ID2 "ANSWER2" --token -`. When
+  the person explicitly tells you to use the recommended defaults (for example,
+  *"use the recommended defaults"*, or *"default for #1, do X for #2"*), expand
+  each named question's non-empty `proposed_default` into that `answer` call; if
+  a question's `proposed_default` is empty, ask the person for that answer rather
+  than guessing. The questions left come back under a new token; show them the
+  same way.
+
+  When the person takes the recommended answer, or only confirms ("yes", "that's
+  right") a question that asks them to confirm what AutoCode understood, pass the
+  question's `proposed_default` exactly (for that confirmation it is `plan`). Any
+  other words are read as a change: AutoCode works on them again and asks once more.
+- `approve_plan`: show the person `plan` as it is (it is already written for
+  them), then ask: approve it, or say what to change. Approve only when the
+  person says to approve this plan, with `needs.token` from the summary they read:
+
+  ```sh
+  AUTOCODE_APPROVE_GOAL_TOKEN=TOKEN $STEP approve -
+  ```
+
+  If they want changes instead, pass on their words; AutoCode drafts a revised
+  plan and shows it for approval under a new token:
+
+  ```sh
+  $STEP revise "WHAT THEY WANT CHANGED, IN THEIR WORDS"
+  ```
+
+- `continue`: nothing is needed from anyone:
+
+  ```sh
+  $STEP continue
+  ```
+
+- `resume` after a pause the person asked for (`status` `PAUSED_INTERVENTION`):
+  resume only when the person says to. Any other `resume` is the person's, below.
+
+  ```sh
+  $STEP resume
+  ```
+
+- Anything else (a review, a recovery, a budget): it is the person's.
+  Explain it in plain words, show them `next_command` as the command they can
+  run in a terminal, and stop.
+
+A refused step changes nothing. If AutoCode rejects a token, read `$STEP status`
+again and show the person the current stop.
+
+## When it is done
+
+When `done` is true, report the evidence:
+
+```sh
+$STEP evidence --markdown
+```
+
+Summarize in a few lines: what was built, each acceptance criterion and how it
+was checked, any findings, and anything not verified. The change is on the run's
+own branch, in the worktree `worktree.path` names (`worktree.branch`); the
+person's folder is not changed. Tell the person to read the branch's diff
+(`$STEP changes`) before merging it: the evidence is not proof.
+
+When `workflow` is `discuss` (the person asked a question, such as why something
+is broken, and nothing was to be changed), there is no branch or diff: give the
+person the report's **Answer** in full, with the files it cites and anything it
+says it could not settle.
+
+When `pull_request` is offered (the project's remote is on GitHub) and the person asks
+for a pull request, open it: the step pushes the run's branch and opens a draft pull
+request with the run's evidence, or updates the one it opened, and merges nothing.
+Give them the `url` it prints:
+
+```sh
+$STEP pr
+```
+
+If the person then asks for another change to the same work, send it as a
+follow-up; it is planned and approved like the first request, on the same branch:
+
+```sh
+$STEP follow-up "THEIR NEXT REQUEST"
+```
+
+## Verify a change you made
+
+When the person asks to check or verify a change already made (yours or theirs,
+uncommitted or on a branch), run a check. It is not a run: no plan, no approval,
+and it changes no file. It runs the project's tests on `HEAD` and on the change,
+then has another vendor's model review the diff. Name your own tool with
+`--producer` (`claude`, `codex`, `agy` or `gemini`) when you wrote the change, so
+the reviewer is of another vendor; add `--base REF` to compare with a branch.
+
+```sh
+$STEP verify --producer claude --wait 50
+```
+
+It works in the background like a run: while `working` is true, read it again by
+the `check` it printed:
+
+```sh
+$STEP verify --check CHECK --wait 50
+```
+
+When `state` is `done`, report `defects` and, from `report`: the tests the change
+breaks (`regressions`), changed tests that fail (`failing_changed_tests`), the
+review's `findings` with their file and line, and what it could not establish
+(`unverified`, and `review.unverified`). Say plainly when no test shows the change
+(`untested`). `failed` means it could not check: show `error`. Fix what it found
+only when the person asks; a fix is a new task.
+
+For a longer, planned review, start a review run instead
+(`$STEP start "Review the uncommitted change ..." --workflow review`); its plan
+needs the person's approval like any other.
+
+## Never
+
+- approve, revise, answer, continue, pause, resume, follow up or open a pull request
+  on your own judgment, or pick an option or a run mode for the person;
+- edit files in the workspace while a run is working in it;
+- run `autocode` commands that make the person's decisions (`--approve-goal`,
+  `--answer`, `--resume-paused`, ...) unless the person asked you to run that exact command.

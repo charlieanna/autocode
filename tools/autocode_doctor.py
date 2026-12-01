@@ -61,6 +61,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 try:
+    from . import autocode_agent_clients as agent_clients
     from . import autocode_capability_startup as capability_startup
     from . import autocode_captured_process as captured
     from . import autocode_connected_engine as connected_engine
@@ -72,6 +73,7 @@ try:
     from . import autocode_tool_containment as tool_containment
     from . import autocode_util as util
 except ImportError:  # direct-script mode has no package parent
+    import autocode_agent_clients as agent_clients
     import autocode_capability_startup as capability_startup
     import autocode_captured_process as captured
     import autocode_connected_engine as connected_engine
@@ -1091,7 +1093,24 @@ def all_checks(
         project_settings(workspace)[0],
         user_settings_check(),
         project_memory_check(workspace),
+        agents_check(which),
     ]
+
+
+def agents_check(which=shutil.which, plan=None) -> Check:
+    """Whether the coding agents found here (Claude Code, Codex, Cursor) have AutoCode's skill and MCP
+    server (#4299). A missing one is a warning, never a failure: AutoCode runs without them, and only
+    `autocode setup` adds them, after asking."""
+    try:
+        changes = (plan or agent_clients.plan)(which=which)
+    except OSError as error:
+        return Check("agents", WARN, f"the coding agents on this machine could not be checked: {error}")
+    if not changes:
+        return Check("agents", OK, "no Claude Code, Codex or Cursor found; nothing to add AutoCode to")
+    detail = "; ".join(line[2:] for line in agent_clients.summary(changes).splitlines())
+    if all(change.state == agent_clients.PRESENT for change in changes):
+        return Check("agents", OK, detail)
+    return Check("agents", WARN, detail, "run `autocode setup` to add AutoCode to them (it asks first)")
 
 
 def user_settings_check() -> Check:

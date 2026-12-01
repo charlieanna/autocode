@@ -117,6 +117,30 @@ takes is unknown. A client that resets its tool timeout on progress can then wai
 longer than that timeout in one call; any client can show the line to the person.
 A call without a token gets no notifications.
 
+## Add AutoCode to your agents with setup
+
+`autocode setup` does this once for every coding agent it finds. In a terminal it lists
+Claude Code, Codex and Cursor where it finds them, says whether each already has
+AutoCode, then lists every change it would make and asks once before making any:
+
+- **Claude Code:** the skill in `~/.claude/skills/autocode` (`$CLAUDE_CONFIG_DIR/skills`
+  when that is set; nothing when the plugin below already carries it), and the MCP server
+  at user scope, through Claude Code's own `claude mcp add --scope user autocode -- autocode mcp`.
+- **Codex:** the skill in `~/.agents/skills/autocode`, the user skills folder Codex and other
+  agents read, and the MCP server, through `codex mcp add autocode -- autocode mcp`.
+- **Cursor:** the MCP server in `~/.cursor/mcp.json`, keeping every other entry there. A file
+  that is not a JSON object is reported and left as it is.
+
+The MCP entries name `autocode` by its full path, since an app opened from the desktop may not
+have your shell's `PATH`. The skill written is the one your installed AutoCode ships, so after an
+upgrade `autocode setup` offers to replace an older copy. Restart an agent that was already open
+so it loads AutoCode. `autocode setup --json` and a setup run outside a terminal change nothing in
+your agents; `--json` reports each change as `agents`. `autocode doctor` shows whether each agent
+it finds has AutoCode (its `agents` line) and names `autocode setup` when one does not.
+
+The agent starts AutoCode only when you ask for it by name: the skill says so, and a run uses your
+model account.
+
 ## Claude Code plugin
 
 Install the `autocode` CLI once (`pipx install autocode-supervisor`, then

@@ -1,8 +1,95 @@
 # AutoCode
 
-Use AutoCode from the coding agent you already work in. Hand it a task or an
-existing patch. AutoCode gathers requirements, presents a plan for your approval,
-and reports what changed and how it was independently checked.
+AutoCode runs your coding agent and won't say "done" without evidence. Use it from
+the coding agent you already work in: Claude Code, Codex or Cursor. Hand it a task
+or a change you already made. AutoCode gathers requirements, presents a plan for
+your approval, builds on a branch of its own, and reports what changed and how it
+was independently checked.
+
+## Use AutoCode inside Claude Code, Codex or Cursor
+
+**1. Install once.** You need macOS or Linux (Windows through WSL), Python 3.11+,
+Git and [pipx](https://pipx.pypa.io/), or Homebrew.
+
+```sh
+pipx install autocode-supervisor    # or: brew install charlieanna/tap/autocode
+pipx ensurepath                     # pipx only; then open a new terminal
+autocode setup
+```
+
+`autocode setup` connects the account AutoCode's own stages run on (a Claude
+subscription, a ChatGPT login, or an API key in OpenCode or Kilo) and asks which
+model each stage uses. It then lists the coding agents it finds and asks before
+adding AutoCode's skill and MCP server to them: the skill in
+`~/.claude/skills/autocode` and `~/.agents/skills/autocode`, and the MCP server in
+Claude Code, Codex and Cursor. Nothing is added there unless you say yes.
+
+**2. Ask for AutoCode by name in your agent**, in a Git repository:
+
+> Use AutoCode to fix the incorrect result when submitting an order.
+
+> Use AutoCode to verify my current change.
+
+In Claude Code you can also type `/autocode` followed by the task. Your agent
+starts AutoCode only when you ask for it by name, because a run uses your model
+account. It shows you AutoCode's questions and plan in the chat and passes on only
+your answers and approval; nothing is built before you approve the plan. The change
+is made on its own branch in a worktree, so your folder is not changed.
+
+**3. Optional.** `autocode demo` is an offline tour with no sign-in or model spend:
+it shows rejected evidence, a completion refusal and a verified result.
+`autocode board` shows which tasks are working or need you, across projects.
+
+PyPI and Homebrew install the latest tagged release ([changelog](CHANGELOG.md)),
+while this documentation follows master. For fixes merged after that tag, use the
+[master or development-checkout installation](docs/install.md#advanced-install-from-a-checkout).
+Linux provides kernel-enforced provider process ownership; macOS uses portable
+supervision with reduced cleanup guarantees. See the
+[host and installation guide](docs/install.md) and the
+[release verification record](docs/bugs/2026-10-27-release-installation.md).
+
+### Adding AutoCode to an agent by hand
+
+`autocode setup` does this for you. To do it yourself, or for another agent:
+
+```text
+/plugin install autocode --marketplace charlieanna/autocode    # in Claude Code
+codex mcp add autocode -- autocode mcp                         # for Codex, from a shell
+```
+
+For Cursor, add `{"mcpServers": {"autocode": {"command": "autocode", "args": ["mcp"]}}}`
+to `~/.cursor/mcp.json`, or to `.cursor/mcp.json` in one project. Other agents that
+read skills (Antigravity, Gemini CLI and others) can install the same skill with
+`npx skills add charlieanna/autocode`, or with
+`gh skill install charlieanna/autocode autocode` (GitHub CLI 2.90 or later). Every
+route needs the `autocode` command installed as above. See
+[AutoCode inside your coding agent](docs/agent-step.md).
+
+## Reliability
+
+AutoCode does not report completion without evidence. Live sweeps on the
+three-case portfolio (small new application, feature in an existing project,
+bug fix) are recorded in [docs/reliability-table.md](docs/reliability-table.md)
+and [RELIABILITY.md](RELIABILITY.md). Fake-provider rows are kept separate
+and never mixed with these. The table is generated, never edited by hand:
+
+```sh
+python tools/reliability_table.py docs/reliability-sweeps.json
+```
+
+| Date | Profile | Runs | Passed | False completions |
+| --- | --- | ---: | ---: | ---: |
+| 2026-11-29 | claude-tiers | 12 | 10 | 0 |
+| 2026-11-24 | claude-tiers | 8 | 8 | 0 |
+| 2026-11-23 | claude-tiers | 1 | 1 | 0 |
+| 2026-11-23 | claude-tiers | 4 | 3 | 0 |
+| 2026-10-08 | glm53-mimo | 3 | 2 | 0 |
+| 2026-10-08 | glm53-mimo | 1 | 1 | 0 |
+| 2026-10-07 | glm53-openai | 3 | 2 | 0 |
+| 2026-10-04 | claude-tiers | 9 | 8 | 0 |
+| 2026-10-01 | glm53-openai | 3 | 1 | 1 |
+| 2026-10-01 | glm53-openai | 3 | 1 | 0 |
+| 2026-10-10 | native-glm53-latency | 1 | 0 | 0 |
 
 ## Documentation
 
@@ -15,65 +102,12 @@ reviewed change in about ten minutes. Then read these five guides: [install Auto
 [review the plan in a pull request](docs/issues.md#reviewing-the-plan-in-a-pull-request).
 The site has search, deeper guides and a version selector; `latest` follows master.
 
-## Install and start
+## Reference: the command line
 
-Requires Python 3.11+, Git and [pipx](https://pipx.pypa.io/). Linux provides
-kernel-enforced provider process ownership. macOS uses portable supervision
-with reduced cleanup guarantees; Windows uses WSL. See the
-[host and installation guide](docs/install.md) before the first task.
+Everything your agent does through AutoCode is also a command, for scripts, CI and
+the terminal. The [CLI reference](docs/cli.md) covers every option.
 
-Install once, then use AutoCode from any project:
-
-```sh
-pipx install autocode-supervisor
-pipx ensurepath
-# Open a new terminal after ensurepath.
-autocode --version
-autocode demo
-```
-
-Or install the published release with Homebrew:
-
-```sh
-brew install charlieanna/tap/autocode
-```
-
-The demo uses no account or model spend. It shows rejected evidence, a
-completion refusal and a verified result. PyPI and Homebrew install the latest
-tagged release ([changelog](CHANGELOG.md)), while this documentation follows master.
-For fixes merged after that tag, use the [master or development-checkout
-installation](docs/install.md#advanced-install-from-a-checkout). See the
-[release verification record](docs/bugs/2026-10-27-release-installation.md) for
-what was checked and the limits of that evidence.
-
-Run `autocode setup` once. It checks Claude Code, Codex, Antigravity CLI, Gemini CLI,
-OpenCode and Kilo, installs OpenCode if you have no hub yet, offers each one's own sign-in, and says
-which one your tasks will use.
-
-### Start from Claude Code, Codex or Cursor
-
-Already working in Claude Code, Codex or Cursor? Drive AutoCode from there: brainstorm
-in chat, hand the task to AutoCode, discuss any code-grounded questions it raises, and
-approve the plan ([AutoCode inside your coding agent](docs/agent-step.md)).
-
-```text
-/plugin install autocode --marketplace charlieanna/autocode    # in Claude Code
-codex mcp add autocode -- autocode mcp                         # for Codex, from a shell
-```
-
-For Cursor, add `{"mcpServers": {"autocode": {"command": "autocode", "args": ["mcp", "--workspace", "."]}}}` to `.cursor/mcp.json`.
-
-Other agents that read skills (Cursor, Antigravity, Gemini CLI and others) can install the same skill
-from this repository with `npx skills add charlieanna/autocode`, or with
-`gh skill install charlieanna/autocode autocode` (GitHub CLI 2.90 or later). Every route needs the
-`autocode` command installed as above.
-
-Then ask, in a Git repository: *"Use AutoCode to fix the incorrect result when
-submitting an order."*
-
-Use `autocode board` to see which tasks are working or need your attention across projects.
-
-### Start from a terminal
+### Run a task from a terminal
 
 Choose a connected engine or use the configured default. For example, with a logged-in Codex CLI:
 
@@ -84,8 +118,7 @@ autocode "Fix the incorrect result when submitting an order" --engine codex
 ```
 
 Answer the questions, read the plan and its exclusions, then approve it. AutoCode
-builds and checks the change, and stops when it needs your decision. Reopen the
-same project with `autocode resume`; use `autocode --status` to see what it needs.
+builds and checks the change, and stops when it needs your decision.
 
 For Claude Code use `--engine claude`. Without an explicit choice, the existing
 configured/default route applies: OpenCode when it is installed; otherwise the
@@ -94,7 +127,32 @@ first connected of Claude Code, Codex and Kilo, which the run names as
 (`kilo auth login`); AutoCode's own direct API-key connection is retired. The [installation guide](docs/install.md) covers
 sign-in, a new Git project, route checks and common setup errors.
 
-## Stage models and dynamic reasoning effort
+To check a change you already made, with no plan and no run, use `autocode verify`.
+
+When a run stops for input, continue it from the project or its task worktree:
+
+```sh
+autocode --status    # what the run needs
+autocode resume      # continue it, acknowledging a pause (no --resume-paused needed)
+```
+
+AutoCode acts on the only unfinished run there. With several, it lists them and
+changes nothing; name one with `--run-dir`, which works from any directory:
+
+```sh
+autocode --run-dir /path/to/run --status
+autocode --run-dir /path/to/run --chat
+```
+
+The [workflow guide](docs/workflow.md) explains questions, plan approval and
+review. The [CLI reference](docs/cli.md) covers answers, approvals and recovery.
+
+For browser, Figma or strict test prerequisites, add
+`--task-preflight qualification/preflight.json`. The [preflight guide](docs/task-preflight.md)
+covers worker permissions, design inputs, named collection and proof setup.
+Failed prerequisites pause before model dispatch; readiness never replaces verification.
+
+### Stage models and dynamic reasoning effort
 
 Choose each stage's model and reasoning ceiling once per backend (`claude`,
 `codex`, `opencode`, `kilocode`); AutoCode keeps the choices in
@@ -157,7 +215,7 @@ autocode stages set --backend claude \
 See [choosing each stage's model](docs/models.md#choosing-each-stages-model) and
 [default models and escalation](docs/models.md#default-models) for details.
 
-## A bug that turns out to span repositories
+### A bug that turns out to span repositories
 
 On a supported Linux host, open terminal chat. This flow needs current master,
 not the published **0.8.2** release, so use the [master or development-checkout
@@ -180,56 +238,7 @@ exact candidate trees. Separate green repository tests cannot finish this flow.
 PRs are never merged automatically. See [TUI setup](docs/multi-repo.md#automatic-bug-fixes-from-terminal-chat)
 and [verification limits](docs/multi-repo.md#verification-and-current-limits).
 
-## Reliability
-
-AutoCode does not report completion without evidence. Live sweeps on the
-three-case portfolio (small new application, feature in an existing project,
-bug fix) are recorded in [docs/reliability-table.md](docs/reliability-table.md)
-and [RELIABILITY.md](RELIABILITY.md). Fake-provider rows are kept separate
-and never mixed with these. The table is generated, never edited by hand:
-
-```sh
-python tools/reliability_table.py docs/reliability-sweeps.json
-```
-
-| Date | Profile | Runs | Passed | False completions |
-| --- | --- | ---: | ---: | ---: |
-| 2026-11-29 | claude-tiers | 12 | 10 | 0 |
-| 2026-11-24 | claude-tiers | 8 | 8 | 0 |
-| 2026-11-23 | claude-tiers | 1 | 1 | 0 |
-| 2026-11-23 | claude-tiers | 4 | 3 | 0 |
-| 2026-10-08 | glm53-mimo | 3 | 2 | 0 |
-| 2026-10-08 | glm53-mimo | 1 | 1 | 0 |
-| 2026-10-07 | glm53-openai | 3 | 2 | 0 |
-| 2026-10-04 | claude-tiers | 9 | 8 | 0 |
-| 2026-10-01 | glm53-openai | 3 | 1 | 1 |
-| 2026-10-01 | glm53-openai | 3 | 1 | 0 |
-| 2026-10-10 | native-glm53-latency | 1 | 0 | 0 |
-
-When a run stops for input, continue it from the project or its task worktree:
-
-```sh
-autocode --status    # what the run needs
-autocode resume      # continue it, acknowledging a pause (no --resume-paused needed)
-```
-
-AutoCode acts on the only unfinished run there. With several, it lists them and
-changes nothing; name one with `--run-dir`, which works from any directory:
-
-```sh
-autocode --run-dir /path/to/run --status
-autocode --run-dir /path/to/run --chat
-```
-
-The [workflow guide](docs/workflow.md) explains questions, plan approval and
-review. The [CLI reference](docs/cli.md) covers answers, approvals and recovery.
-
-For browser, Figma or strict test prerequisites, add
-`--task-preflight qualification/preflight.json`. The [preflight guide](docs/task-preflight.md)
-covers worker permissions, design inputs, named collection and proof setup.
-Failed prerequisites pause before model dispatch; readiness never replaces verification.
-
-## Build from a Figma design
+### Build from a Figma design
 
 This path requires native Codex, ChatGPT login and the connected Figma plugin
 available to Codex CLI sessions.
@@ -251,7 +260,7 @@ Implementation reviews use [current browser capture bundles](docs/visual-capture
 `autocode visual-capture --config capture.json` records the rendered implementation
 and its inputs before an independent reviewer judges the images.
 
-## Give one component its own design
+### Give one component its own design
 
 For an architecture with `components.json`, `dependency_trace.json` and
 `contracts/*.schema.json`, add one of these fields to the relevant component:
