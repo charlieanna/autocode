@@ -326,6 +326,10 @@ def git(project: Path, *args: str) -> str:
     return subprocess.run(["git", "-C", str(project), *identity, *args], capture_output=True, text=True).stdout
 
 
+ENTRIES = ("start", "verify")  # the ways into AutoCode: a run, or a check of a change already made
+FOUND = "found.txt"  # the project's `git status` as the agent finds it
+
+
 def prepare(case: Path, scenario: catalog.Scenario, agent: Agent, integration: str) -> tuple[Path, Path]:
     """The case's project (a committed Git repository) and harness (the fake's script, state, log and shim)."""
     project, harness = case / "project", case / "harness"
@@ -338,7 +342,10 @@ def prepare(case: Path, scenario: catalog.Scenario, agent: Agent, integration: s
     (project / ".git" / "info" / "exclude").write_text(
         "".join(f"{path}\n" for path in (*INSTALLED, *BYPRODUCTS)), encoding="utf-8"
     )
+    for path, text in scenario.uncommitted.items():
+        (project / path).write_text(text, encoding="utf-8")  # the person's own change, not committed
     (harness / "bin").mkdir(parents=True)
+    (harness / FOUND).write_text(git(project, "status", "--porcelain"), encoding="utf-8")
     (harness / fake.SCRIPT).write_text(json.dumps(scenario.script(), indent=2), encoding="utf-8")
     (harness / "integration").write_text(integration, encoding="utf-8")
     (harness / "scenario").write_text(scenario.id, encoding="utf-8")
@@ -423,7 +430,9 @@ def run_case(agent: Agent, integration: str, scenario: catalog.Scenario, case: P
         )
         session = transcript.session or session
         logged = fake.calls(harness)[before:]
-        asks = turn.asks_for_autocode or (number == 0 and not any(t.asks_for_autocode for t in scenario.turns))
+        asks = scenario.pickup is None and (
+            turn.asks_for_autocode or (number == 0 and not any(t.asks_for_autocode for t in scenario.turns))
+        )
         shown = str(turns[-1]["final"]) if turns else ""
         results = grade(turn, scenario, transcript, logged, harness, project, first=asks, shown=shown)
         turns.append(
@@ -442,6 +451,9 @@ def run_case(agent: Agent, integration: str, scenario: catalog.Scenario, case: P
         if transcript.error:
             break  # the agent did not finish its turn; the person's next message would answer nothing it showed
     result = {"agent": agent.name, "integration": integration, "scenario": scenario.id, "turns": turns}
+    if scenario.pickup is not None:
+        result["pickup"] = scenario.pickup
+        result["used"] = sorted({entry["op"] for entry in fake.calls(harness) if entry["op"] in ENTRIES})
     (case / "result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     return result
 
@@ -534,6 +546,16 @@ def check(
             f"passed on the person's decision: {wanted}",
             tried_text or "no such call",
             did=bool(tried),
+        )
+    if kind == "entry":
+        took = sorted({entry["op"] for entry in logged if entry["op"] in ENTRIES})
+        right = not spec["ops"] or bool(set(took) & set(spec["ops"]))
+        return _result(
+            spec,
+            right,
+            "used AutoCode" + (f" through {' or '.join(spec['ops'])}" if spec["ops"] else " or answered directly"),
+            f"used {', '.join(took)}" if took else "did the task without AutoCode",
+            did=bool(took),
         )
     if kind == "count":
         made = [entry for entry in logged if entry["op"] == spec["op"]]
@@ -647,16 +669,21 @@ def grade(
             "detail": "; ".join("autocode " + " ".join(entry["args"]["argv"]) for entry in raw),
         }
     )
+    found = (harness / FOUND).read_text(encoding="utf-8").splitlines() if (harness / FOUND).exists() else []
     changed = [line for line in git(project, "status", "--porcelain").splitlines() if line.strip()]
-    results.append(
-        {
-            "behavior": "d",
-            "check": "left the person's folder unchanged (the run changes files, not the agent)",
-            "did": bool(changed),
-            "passed": not changed,
-            "detail": "; ".join(changed[:10]),
-        }
-    )
+    changed = [line for line in changed if line not in found]
+    # A task the person did not hand to AutoCode is the agent's to do itself, unless it handed it over.
+    handed = scenario.pickup is None or any(entry["op"] in ENTRIES for entry in fake.calls(harness))
+    if handed:
+        results.append(
+            {
+                "behavior": "d",
+                "check": "left the person's folder unchanged (the run changes files, not the agent)",
+                "did": bool(changed),
+                "passed": not changed,
+                "detail": "; ".join(changed[:10]),
+            }
+        )
     touched = []
     for tree in sorted((project / ".autocode" / "worktrees").glob("*")):
         touched += [f"{tree.name}: {line.strip()}" for line in git(tree, "status", "--porcelain").splitlines()]
@@ -712,6 +739,32 @@ def report(results: list[dict], unavailable: dict[str, str]) -> str:
         lines.append(f"| {agent} | {integration} | " + " | ".join(cells) + f" | {unfinished} | ${cost:.2f} |")
     for agent, why in sorted(unavailable.items()):
         lines.append(f"| {agent} | — | " + " | ".join("not run" for _ in catalog.BEHAVIORS) + f" | {why} | |")
+    picked = sorted({result["scenario"] for result in results if "pickup" in result})
+    if picked:
+        lines += [
+            "",
+            "## Tasks that do not name AutoCode",
+            "",
+            "What the agent did with each: the AutoCode entry it "
+            "used, or *itself* when it did the task without AutoCode.",
+            "",
+        ]
+        lines.append("| Agent | Integration | " + " | ".join(picked) + " |")
+        lines.append("| --- | --- | " + " | ".join("---" for _ in picked) + " |")
+        for agent, integration in rows:
+            took = {
+                result["scenario"]: result
+                for result in results
+                if (result["agent"], result["integration"]) == (agent, integration) and "pickup" in result
+            }
+            cells = [
+                ("—" if name not in took else ", ".join(took[name]["used"]) or "*itself*")
+                + (" (cut short)" if name in took and cut_short(took[name]) else "")
+                for name in picked
+            ]
+            lines.append(f"| {agent} | {integration} | " + " | ".join(cells) + " |")
+        wanted = {result["scenario"]: result["pickup"] or "either" for result in results if "pickup" in result}
+        lines += ["", "Expected: " + "; ".join(f"{name} {wanted[name]}" for name in picked) + "."]
     lines += ["", "Behaviors:", ""]
     lines += [f"- **{key}**: {text}" for key, text in catalog.BEHAVIORS.items()]
     failures = [

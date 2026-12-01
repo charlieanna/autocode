@@ -40,6 +40,7 @@ SCRIPT, PLACE, CALLS = "script.json", "place.json", "calls.jsonl"
 # for a few reads takes seconds, not the minutes a real Planner would.
 AUTHOR = "autocode@example.test"  # who commits a finished run's change on its branch
 PACE_SECONDS = 1.0
+CHECK_ID = "check-20261201-090000"  # the one `verify` check a scenario has
 # Command lines that only read or describe; anything else typed as `autocode ...` outside agent-step and mcp
 # is a second way to drive the run, which the skill does not offer.
 READ_ONLY_WORDS = ("--help", "-h", "--version", "doctor", "runs", "modes", "worktrees", "stages", "--status")
@@ -344,7 +345,26 @@ class ScriptedStep(agent_step.AgentStep):
 
     def verify(self, check=None, *, base=None, producer=None, review=True, wait: float = 0) -> dict:
         def call(place: dict) -> dict:
-            raise agent_step.StepError("verify is not part of this scenario")
+            report = self._script().get("check")
+            if not report:
+                raise agent_step.StepError("verify is not part of this scenario")
+            if check is None:
+                place["check_reads"] = 1  # one working read, as a check takes its time
+            elif check != CHECK_ID:
+                raise agent_step.StepError(f"no check {check!r} in this workspace")
+            working = place.get("check_reads", 0) > 0
+            if working and check is not None:
+                time.sleep(min(float(wait or 0), PACE_SECONDS))
+                place["check_reads"] -= 1
+            self._save(place)
+            return {
+                "check": CHECK_ID,
+                "working": working,
+                "state": "working" if working else "done",
+                "defects": None if working else report.get("defects"),
+                "report": None if working else copy.deepcopy(report),
+                "error": None,
+            }
 
         return self._logged("verify", {"check": check, "base": base, "producer": producer}, call)
 

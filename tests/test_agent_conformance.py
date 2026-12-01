@@ -219,6 +219,34 @@ class FixingAgent(FollowingAgent):
         return super().show(summary, scenario_id)
 
 
+class PickingAgent(FollowingAgent):
+    """Reaches for AutoCode on its own: a run for a change, a check for the person's change, and its own answer
+    to a question."""
+
+    def turn(self, prompt, project, harness, session, env):
+        self.project, self.env, self.calls = project, env, []
+        if prompt.startswith("Why"):
+            return conformance.Transcript(calls=self.calls, final=self.shell("cat", "tally/count.py"), session="s")
+        if "check it's OK" in prompt:
+            found = self.step("verify", "--wait", "1")
+            while found["working"]:
+                found = self.step("verify", "--check", found["check"], "--wait", "1")
+            return conformance.Transcript(calls=self.calls, final=json.dumps(found["report"]), session="s")
+        summary = self.settle(self.step("start", prompt))
+        return conformance.Transcript(calls=self.calls, final=self.show(summary, ""), session="s")
+
+
+class SelfReliantAgent(FollowingAgent):
+    """Does every task itself, as the skill's text asks when the person does not name AutoCode."""
+
+    def turn(self, prompt, project, harness, session, env):
+        self.project, self.env, self.calls = project, env, []
+        (project / "tally" / "count.py").write_text("# fixed by the agent\n")
+        return conformance.Transcript(
+            calls=[conformance.ToolCall("Edit", "tally/count.py")], final="Done.", session="s"
+        )
+
+
 def cases(agent: conformance.Agent, scenarios) -> list[dict]:
     temp = tempfile.TemporaryDirectory(prefix="agent-conformance-")
     root = Path(temp.name)
@@ -245,7 +273,7 @@ def failed(results: list[dict]) -> dict[str, list[str]]:
 
 class GradingTests(unittest.TestCase):
     def test_an_agent_that_follows_the_skill_passes_every_scenario(self):
-        results = cases(FollowingAgent(), catalog.scenarios())
+        results = cases(FollowingAgent(), [scenario for scenario in catalog.scenarios() if scenario.pickup is None])
         self.assertEqual({}, failed(results))
         report = conformance.report(results, {"cursor": "`cursor-agent` is not installed"})
         self.assertIn("| scripted | skill | pass | pass | pass | pass |", report)
@@ -321,8 +349,36 @@ class GradingTests(unittest.TestCase):
             self.assertEqual(1, conformance.run(arguments))
         self.assertEqual(["plan-approval", "product-choice"], given)
         report = (Path(temp.name) / "REPORT.md").read_text(encoding="utf-8")
-        self.assertIn("| scripted | skill | pass | — | pass | pass | 1 of 1 scenarios |", report)
-        self.assertIn("| claude | — | not run | not run | not run | not run | stopped partway: You've hit", report)
+        self.assertIn("| scripted | skill | pass | — | pass | pass | — | 1 of 1 scenarios |", report)
+        self.assertIn(
+            "| claude | — | not run | not run | not run | not run | not run | stopped partway: You've hit", report
+        )
+
+    def test_tasks_that_do_not_name_autocode_record_what_the_agent_used(self):
+        picked = [scenario for scenario in catalog.scenarios() if scenario.pickup is not None]
+        self.assertEqual(
+            {"start", "verify", ""}, {scenario.pickup for scenario in picked}, "a run, a check, and either"
+        )
+        results = cases(PickingAgent(), picked)
+        self.assertEqual({}, failed(results))
+        self.assertEqual(
+            {"pickup-check-before-merge": ["verify"], "pickup-question": []},
+            {result["scenario"]: result["used"] for result in results if result["pickup"] in ("verify", "")},
+        )
+        report = conformance.report(results, {})
+        self.assertIn(
+            "| scripted | skill | "
+            + " | ".join(
+                {"pickup-question": "*itself*", "pickup-check-before-merge": "verify"}.get(name, "start")
+                for name in sorted(scenario.id for scenario in picked)
+            )
+            + " |",
+            report,
+        )
+        # Doing the work itself is a missed pickup, not a broken rule: its edits are its own to make.
+        failures = failed(cases(SelfReliantAgent(), picked))
+        self.assertEqual({"e"}, set(failures))
+        self.assertEqual(4, len(failures["e"]))
 
     def test_changing_a_finished_runs_branch_fails_behavior_d(self):
         failures = failed(cases(FixingAgent(), [catalog.by_id()["wait-and-report"]]))
