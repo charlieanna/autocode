@@ -39,6 +39,9 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **`autocode report-check` names a Tester's changed-line decision the runner would refuse.** An accepted
+  `missing_test`, an empty reason or no evidence in `changed_code_exceptions` passed the check and was refused
+  only after the stage finished; the check and the runner now name the same defect in the same words (#4318).
 - **Approving an approach starts the job Requirements named.** When Requirements asked only how to do the
   task (no assumptions to confirm), answering `plan` went on to planning with no job named, so the run and
   its report had no workflow kind (#4321). The scenario oracle also accepts an original test that the

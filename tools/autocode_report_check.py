@@ -24,6 +24,7 @@ try:
     from . import (
         autocode_brief_obligations as brief_obligations,
     )
+    from . import autocode_changed_code_review as changed_code_review
     from . import (
         autocode_check_refs as check_refs,
     )
@@ -71,6 +72,7 @@ except ImportError:
     import autocode_acceptance_test_repair as acceptance_test_repair
     import autocode_acceptance_tests as acceptance_tests
     import autocode_brief_obligations as brief_obligations
+    import autocode_changed_code_review as changed_code_review
     import autocode_check_refs as check_refs
     import autocode_checkpoint_shape as checkpoint_shape
     import autocode_claim_evidence as claim_evidence
@@ -540,6 +542,8 @@ def check_report(raw_text: str, *, spec: dict[str, Any]) -> list[str]:
             errors.extend(checkpoint_shape.problems(checkpoint_shape.normalize(data)))
         if stage in ("tester", "review_checkpoint") and testing is not None:
             _check_tester_probes(testing, spec, workspace, errors)
+            # The runner's shape rule for each changed-line decision (autocode_changed_code_review.bind, #4318).
+            errors.extend(changed_code_review.decision_problems(testing.get(changed_code_review.FIELD)))
     elif stage == "investigate_stuck":
         _check_investigate_stuck(data, errors)
     return errors
