@@ -29,11 +29,12 @@ start and supervise, or use AutoCode's MCP server instead (`codex mcp add autoco
 Each step prints one JSON summary of the run: `run_dir`, `working`, `status`,
 `done`, `pause_category_label`, `needs`, `next_command`, `progress`,
 `explanation`, `worktree` (where the run changes files), `pause` (the pause a
-working run offers), `pull_request` (a finished run's pull request step), and `plan`
-while a plan waits for approval. A step that is
+working run offers), `pull_request` (a finished run's pull request step), `token`
+(the token the stop's step takes, for an answer or an approval alike, with `token_variable`,
+the variable a `-` reads it from), and `plan` while a plan waits for approval. A step that is
 refused exits 1 and says why on stderr. Run steps from the repository root, or
 add `--workspace PATH`. After a start, add `--run-dir RUN` with the `run_dir` it
-printed to every later step (for example `$STEP status --run-dir RUN --wait 50`): once
+printed to every later step (for example `$STEP status --run-dir RUN --wait 25`): once
 the workspace has an earlier run, a step without it is refused.
 
 ## Start
@@ -88,8 +89,16 @@ is gathering requirements. Then wait for the stop with a limit shorter than your
 own command time limit, and repeat while `working` is still true:
 
 ```sh
-$STEP status --wait 50
+$STEP status --wait 25
 ```
+
+Pick the wait from your own limit, a few seconds under it: Cursor moves a shell
+command to the background after 30 seconds, so `--wait 25` there; Claude Code's
+Bash tool allows two minutes by default, so up to `--wait 100`. A Planner or
+Builder can take several minutes, so expect to repeat the wait. If your client
+has AutoCode's MCP server (`autocode mcp`), its `autocode_status` tool takes the
+same wait as `wait_seconds`, free of the shell's limit (keep it under the
+client's own tool-call limit).
 
 While you wait, report `progress` only when it changes (for example
 "Planner working"), in one short line. Every advancing step (`approve`,
