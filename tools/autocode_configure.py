@@ -28,6 +28,7 @@ from urllib.parse import parse_qs, urlparse
 try:
     from . import autocode_acceptance_tests as acceptance_tests
     from . import autocode_adaptive_planning as adaptive
+    from . import autocode_agent_context as agent_context
     from . import autocode_allowed_models as allowed_models
     from . import autocode_auto_lane as auto_lane
     from . import autocode_base_patch as operator_patch
@@ -70,6 +71,7 @@ try:
 except ImportError:
     import autocode_acceptance_tests as acceptance_tests
     import autocode_adaptive_planning as adaptive
+    import autocode_agent_context as agent_context
     import autocode_allowed_models as allowed_models
     import autocode_auto_lane as auto_lane
     import autocode_base_patch as operator_patch
@@ -524,6 +526,7 @@ def _new_run_policy_settings(settings, args, joint: bool, v2: bool, *, task: str
         settings[requirements_review.SETTING] = True
     if requirements_review.new_run_agent_setting():
         settings[requirements_review.AGENT_SETTING] = True
+    agent_context.configure_new_run(settings, args)
     if plan_only.new_run_setting(args, joint):
         settings[plan_only.SETTING] = True
     if review_only.new_run_setting(args, joint):

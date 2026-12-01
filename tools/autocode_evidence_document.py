@@ -381,6 +381,15 @@ def text(value):
     )
 
 
+def literal_block(value):
+    """``value`` as a fenced block shown as written: a model's text keeps its own lines and code, and none of
+    it is read as this report's Markdown (a heading or a table row in it stays text)."""
+    value = str(value).replace("\r", "")
+    longest = max((len(run) for run in re.findall(r"`+", value)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return [fence + "text", value, fence]
+
+
 def code(value):
     """``value`` as one inline code span. A code span's content is literal (no emphasis, HTML or escapes), so a
     path such as ``pkg/__init__.py`` or code such as ``a*b`` shows as written: only the fence must be longer
@@ -681,6 +690,7 @@ def _render(document):
             f"Outcome: {text(job['outcome'])}. {text(job['summary'])}.",
             f"Artifact: {text(job['artifact'])} ({text(job['artifact_sha256'])}).",
             "",
+            *(["### Answer", "", *literal_block(job["answer"]), ""] if job.get("answer") else []),
         ]
     for row in document["criteria"]:
         status = f"{row['status'] or 'no outcome recorded'}, validator: {row['validator_status'] or 'unchecked'}"

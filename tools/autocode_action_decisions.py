@@ -417,7 +417,9 @@ def apply_user_action(runner, args, parser, state: RunState, state_path, run_dir
             )
         requirements_chat.adopt_reply(candidate)
         if args.follow_up is not None:
-            follow_up.accept(candidate, args.follow_up, workspace, runner.now())
+            follow_up.accept(
+                candidate, args.follow_up, workspace, runner.now(), outer_context=getattr(args, "agent_context", None)
+            )
         if args.edit_goal:
             refusal = pause_authority.correction_refusal(candidate, "An edited goal")
             if refusal:

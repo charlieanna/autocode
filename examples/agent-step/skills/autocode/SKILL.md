@@ -52,8 +52,20 @@ inventing no choice they did not make—rather than passing only their final sho
 trigger (such as *"run this with AutoCode"*). Anything stated in the brief is
 recorded as specified in source so Requirements does not ask it again.
 
+When earlier turns in your conversation also investigated a bug, ran
+reproductions, inspected stack traces or analyzed code before the person asked
+AutoCode to take over (for example, the person asked you to analyze why a bug
+happens and then said *"call AutoCode to fix the issue"*), pass those findings
+with `--context` (or `--context-file PATH` for multi-line notes): observed
+symptoms, exact reproduction commands and outputs, stack traces, `path:line`
+findings and your root-cause hypotheses. Keep `--context` separate from `brief`:
+`brief` holds only what the person asked for or confirmed, while `--context`
+gives Requirements and the Planner your investigation notes without recording
+unconfirmed hypotheses or implementation choices as user-stated requirements.
+
 ```sh
 $STEP start "THE PERSON'S REQUEST AND AGREED DECISIONS"
+$STEP start "THE PERSON'S REQUEST AND AGREED DECISIONS" --context "OBSERVED REPRO, STACK TRACE, FILE:LINE NOTES AND HYPOTHESES"
 ```
 
 The run starts in the person's default run mode (`auto`: AutoCode picks the fast
@@ -182,6 +194,11 @@ was checked, any findings, and anything not verified. The change is on the run's
 own branch, in the worktree `worktree.path` names (`worktree.branch`); the
 person's folder is not changed. Tell the person to read the branch's diff
 (`$STEP changes`) before merging it: the evidence is not proof.
+
+When `workflow` is `discuss` (the person asked a question, such as why something
+is broken, and nothing was to be changed), there is no branch or diff: give the
+person the report's **Answer** in full, with the files it cites and anything it
+says it could not settle.
 
 When `pull_request` is offered (the project's remote is on GitHub) and the person asks
 for a pull request, open it: the step pushes the run's branch and opens a draft pull

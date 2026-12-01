@@ -147,6 +147,9 @@ def build_spec(
             state, workspace, record={"events": str(events_path)} if events_path else None
         )
     if stage in ("tester", "review_checkpoint"):
+        # Design or visual evidence verifies citations besides checks and receipts (autocode_design_coverage).
+        settings = state.get("settings") or {}
+        spec["design_evidence"] = bool(settings.get("design_manifest") or settings.get("figma_file"))
         # The approved required commands, so a PASS criterion citing only them is refused here as the runner
         # refuses it (autocode_tester_probes), on either Tester route.
         try:
@@ -432,13 +435,17 @@ def _check_tester_probes(data: dict[str, Any], spec: dict[str, Any], workspace: 
         errors.append(str(exc))
 
 
-def _check_evidence_binding(stage: str, data: dict[str, Any], errors: list[str]) -> None:
+def _check_evidence_binding(stage: str, data: dict[str, Any], spec: dict[str, Any], errors: list[str]) -> None:
     """The final evidence-binding gate's decision and message (autopilot.apply_review_result, #3891), for the
     criterion event citations decidable before the runner binds the checks. That gate reads the Tester's
     report and a review_checkpoint's ``validation``."""
-    target = _testing_report(stage, data) if stage in ("tester", "review_checkpoint") else None
+    target = _testing_report(stage, data) if stage in check_refs.TESTING_STAGES else None
     if isinstance(target, dict):
         errors.extend(check_refs.unbound_message(*row) for row in check_refs.public_unbound_events(target))
+        if spec.get("design_evidence") is False and spec.get("workspace"):
+            # A named file the gate refuses, as it does in a run without design or visual evidence.
+            files = check_refs.public_unbound_files(target, Path(spec["workspace"]))
+            errors.extend(check_refs.unbound_message(*row) for row in files)
 
 
 def _check_claims(stage: str, data: dict[str, Any], spec: dict[str, Any], workspace: Path, errors: list[str]):
@@ -519,7 +526,7 @@ def check_report(raw_text: str, *, spec: dict[str, Any]) -> list[str]:
     elif stage in _VALIDATOR_STAGES or stage == "review_plan":
         # A combined review lists its checks under ``validation``, so its check:<n> citations number those.
         _check_validator(testing if testing is not None else data, workspace, errors)
-        _check_evidence_binding(stage, data, errors)
+        _check_evidence_binding(stage, data, spec, errors)
         _check_claims(stage, data, spec, workspace, errors)
         if stage == "review_checkpoint":
             # The runner's rules between the combined review's halves (autocode_workflow.apply_checkpoint).

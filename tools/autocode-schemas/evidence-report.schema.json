@@ -889,6 +889,11 @@
             "null"
           ]
         },
+        "answer": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A discussion's answer, as Requirements gave it; absent for every other job."
+        },
         "mutation_check": {
           "type": [
             "object",

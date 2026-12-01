@@ -1250,6 +1250,8 @@ def workflow_result(state: RunState):
                 else "Analyst answer recorded"  # saved by an earlier runtime's Analyst
             )
             + "; code correctness is not established by an answer",
+            # The answer itself, so a client reading only the evidence report (agent-step, MCP) can show it.
+            **({"answer": row["answer"]} if isinstance(row.get("answer"), str) and row["answer"] else {}),
         }
     return None
 
