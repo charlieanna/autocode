@@ -26,6 +26,12 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **A task that lists a criterion by its wording is assigned with the criterion's id.** A review's next task
+  (and a plan's first task) lists the criteria it owns by id. One that wrote a criterion's full approved wording
+  there was refused with "Task criteria must reference the approved brief", which did not say what to list, and a
+  run paused after its report repairs repeated the same answer. That wording now names its criterion; any other
+  entry is refused with the approved ids to list, and `autocode report-check` names it before the stage finishes.
+
 - **A combined review's file citations are tidied and named as a separate Tester's are.** A file cited beside a
   listed check (`README.md` next to `check:8`) is dropped before the evidence gate on the fast lane's combined
   review too, not only on a separate Tester's report; `autocode report-check` now names a criterion that cites only

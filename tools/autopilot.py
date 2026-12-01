@@ -1127,6 +1127,10 @@ def _apply_result(runtime, state: RunState, stage, value, record, workspace, run
     value, reworded = criteria_wording.admit(stage, value, state.get("acceptance_criteria"))
     if reworded:
         record["approved_wording_kept"] = sorted(set(record.get("approved_wording_kept", [])) | set(reworded))
+    # A next task listing a criterion by its approved wording lists it by its id.
+    value, named = criteria_wording.name_tasks(stage, value, state.get("acceptance_criteria"))
+    if named:
+        record["task_criteria_named"] = sorted(set(record.get("task_criteria_named", [])) | set(named))
     workflow, milestones, escalation = runtime.workflow, runtime.milestones, runtime.escalation
     dispatch, save_record, now = runtime.dispatch, runtime.save_record, runtime.now
     if continuation:
