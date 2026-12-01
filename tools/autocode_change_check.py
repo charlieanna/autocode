@@ -119,7 +119,7 @@ def _results(receipt) -> dict | None:
 def summarize(base_suite: dict | None, result: dict) -> dict:
     """The person's report from the base run and the proof engine's result for the change."""
     checks = result.get("checks") or {}
-    base_receipt = (base_suite or {}).get("receipt")
+    base_receipt = (base_suite or {}).get("receipt") or {}
     base = _results(base_receipt)
     suite = _results(checks.get(SUITE_ON_CANDIDATE))
     changed = _results(checks.get(CHANGED_ON_CANDIDATE))
@@ -164,7 +164,7 @@ def check(workspace, *, base="HEAD", test_command_given=None, timeout=proof.DEFA
     evidence.mkdir(parents=True, exist_ok=False)
     changes = proof.changed_files(workspace, base_commit)
     if not changes:
-        report = {
+        report: dict = {
             "base": base_commit,
             "changed_files": [],
             "test_command": None,
