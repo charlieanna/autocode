@@ -13,7 +13,7 @@ INVESTIGATOR_STAGES = {"investigate_stuck", "investigate_stuck_report_repair"}
 
 
 def check(project, scenario, run=None):
-    checks = python_change_checks(project, scenario, package="tally")
+    checks = python_change_checks(project, scenario, package="tally", run=run)
     note, error = load_json(project / NOTE)
     checks.append(Check("diagnosis_present_and_valid", isinstance(note, dict), error))
     if isinstance(note, dict):

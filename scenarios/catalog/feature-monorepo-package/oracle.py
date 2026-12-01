@@ -14,6 +14,7 @@ from harness.oracle import (
     Check,
     changed_since_seed,
     hidden_tests,
+    kept_tests_check,
     non_stdlib_imports,
     python_tests,
     run_checks,
@@ -46,8 +47,7 @@ def check(project, scenario, run=None):
                 else "delivered tests still pass on the original code",
             )
         )
-    missing = sorted(test_names(scenario.seed / PACKAGE) - test_names(project / PACKAGE))
-    checks.append(Check("existing_tests_kept", not missing, f"removed: {missing}" if missing else ""))
+    checks.append(kept_tests_check(test_names(scenario.seed / PACKAGE) - test_names(project / PACKAGE), run))
     foreign = non_stdlib_imports(project / PACKAGE)
     checks.append(Check("stdlib_only", not foreign, "; ".join(foreign)))
     readme = project / PACKAGE / "README.md"

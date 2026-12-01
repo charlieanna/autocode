@@ -245,6 +245,20 @@ class NativeDifferentialCounterexamples(unittest.TestCase):
             checks = oracle.go_change_checks(self.project, self.scenario, "app")
         self.assertFalse(next(check.ok for check in checks if check.name == "existing_tests_kept"))
 
+    def test_a_guard_the_approved_plan_replaces_may_be_renamed(self):
+        # #4321: the Builder replaced TestOldFee under a new name, as the approved plan's supersedes allows.
+        rows = [
+            self.suite({"TestC1", "TestC2"}),
+            self.suite({"TestOracle"}),
+            self.suite({"example.test/project/app/TestOldFee"}),
+            self.suite({"TestC1", "TestC2"}, {"TestC1", "TestC2"}),
+        ]
+        run = approved_run(self.root, [{"file": "app/fee_test.go", "test": "TestOldFee"}])
+        with patch.object(native_tests, "execute", side_effect=rows):
+            checks = oracle.go_change_checks(self.project, self.scenario, "app", run=run)
+        kept = next(check for check in checks if check.name == "existing_tests_kept")
+        self.assertTrue(kept.ok, kept.detail)
+
     def test_original_source_replay_keeps_delivered_go_test_files(self):
         regression = "package app\n// Delivered TestC1 and TestC2 regressions.\n"
         (self.project / "app/regression_test.go").write_text(regression)
@@ -615,6 +629,86 @@ class NpmSetupBoundaryTests(unittest.TestCase):
             self.assertFalse((self.project / "node_modules").is_symlink())
             self.assertTrue((second / "node_modules/.bin/vitest").resolve().is_relative_to(second.resolve()))
             self.assertEqual(1, run.call_count)
+
+
+TOOLS = Path(__file__).resolve().parents[1] / "tools"
+
+
+def approved_run(root: Path, supersedes, *, legacy=False) -> dict:
+    """A run record whose driver approved a plan listing ``supersedes``, exported by AutoCode's own writer."""
+    body = {
+        "objective": "Fix the fee",
+        "acceptance_criteria": [
+            {
+                "id": "C1",
+                "criterion": "Orders of $50 ship free",
+                "verification_method": "test: t",
+                "supersedes": supersedes,
+            }
+        ],
+    }
+    script = (
+        "import json, sys; sys.path.insert(0, sys.argv[1]); import autocode_plan_file as f; "
+        "body = json.loads(sys.argv[2]); "
+        "print(f.document({'autocode_plan': 1, 'goal_hash': f.goal_hash(body), 'revision': 1, "
+        "'approval_status': 'not approved', 'contract': body}) if sys.argv[3] == '1' "
+        "else f.export(body, revision=1, approved=False), end='')"
+    )
+    text = subprocess.run(
+        [sys.executable, "-c", script, str(TOOLS), json.dumps(body), "1" if legacy else "0"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    path = root / ("plan-legacy.md" if legacy else "plan.md")
+    path.write_text(text)
+    return {"approvals": [{"gate": "approve_plan", "token": "r1:abc", "plan_file": {"file": str(path)}}]}
+
+
+class SupersededTestOracleTests(unittest.TestCase):
+    """#4321: ``existing_tests_kept`` allows an original test the approved plan replaces, and no other."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="superseded-oracle-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.replaced = [{"file": "tests/test_shipping.py", "test": "test_fifty_dollar_order_pays_standard_fee"}]
+
+    def test_a_renamed_test_the_plan_supersedes_is_kept(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                run = approved_run(self.root, self.replaced, legacy=legacy)
+                self.assertEqual({"test_fifty_dollar_order_pays_standard_fee"}, oracle.superseded_tests(run))
+                check = oracle.kept_tests_check({"test_fifty_dollar_order_pays_standard_fee"}, run)
+                self.assertTrue(check.ok, check.detail)
+
+    def test_a_removed_test_the_plan_does_not_list_still_fails(self):
+        run = approved_run(self.root, self.replaced)
+        check = oracle.kept_tests_check({"test_fifty_dollar_order_pays_standard_fee", "test_small_order"}, run)
+        self.assertFalse(check.ok)
+        self.assertEqual("removed: ['test_small_order']", check.detail)
+
+    def test_without_an_approved_plan_every_removed_test_fails(self):
+        for run in (None, {}, {"approvals": [{"gate": "answer"}]}):
+            with self.subTest(run=run):
+                self.assertFalse(oracle.kept_tests_check({"test_fifty_dollar_order_pays_standard_fee"}, run).ok)
+
+    def test_the_superseded_scenario_accepts_the_old_test_under_a_new_name(self):
+        scenario = SimpleNamespace(
+            **{
+                "seed": Path(__file__).resolve().parent / "catalog/bugfix-superseded-test/seed",
+            }
+        )
+        project = self.root / "project"
+        shutil.copytree(scenario.seed, project)
+        tests = project / "tests/test_shipping.py"
+        tests.write_text(
+            tests.read_text().replace("test_fifty_dollar_order_pays_standard_fee", "test_fifty_ships_free")
+        )
+        missing = oracle.test_names(scenario.seed / "tests") - oracle.test_names(project / "tests")
+        self.assertEqual({"test_fifty_dollar_order_pays_standard_fee"}, missing)
+        self.assertFalse(oracle.kept_tests_check(missing, None).ok)
+        self.assertTrue(oracle.kept_tests_check(missing, approved_run(self.root, self.replaced)).ok)
 
 
 if __name__ == "__main__":

@@ -309,10 +309,34 @@ def file_hash(path):
     return h.hexdigest()
 
 
+_RUNTIME_DIGESTS: dict = {}
+
+
 def runtime_source_digest(root=None):
-    """Identify the runtime's Python sources independently of its checkout path."""
+    """Identify the runtime's Python sources independently of its checkout path.
+
+    The digest hashes every source file, about a second for ``tools/``, and one inventory asks for it once
+    per run it lists (#4305). It is computed again only when a file's size or modification time, or the set
+    of files, changed since the last call in this process, so a repaired runner still reads as changed.
+    """
     root = Path(root) if root is not None else Path(__file__).resolve().parent
-    return digest({str(path.relative_to(root)): file_hash(path) for path in sorted(root.rglob("*.py"))})
+    paths = sorted(root.rglob("*.py"))
+    stamp = []
+    for path in paths:
+        try:
+            stat = path.stat()
+        except OSError:
+            stamp = None
+            break
+        stamp.append((str(path.relative_to(root)), stat.st_size, stat.st_mtime_ns))
+    key = str(root)
+    cached = _RUNTIME_DIGESTS.get(key)
+    if stamp is not None and cached is not None and cached[0] == stamp:
+        return cached[1]
+    value = digest({str(path.relative_to(root)): file_hash(path) for path in paths})
+    if stamp is not None:
+        _RUNTIME_DIGESTS[key] = (stamp, value)
+    return value
 
 
 class JSONCommitUncertain(OSError):
