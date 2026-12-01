@@ -929,6 +929,16 @@ class SkillFileTests(unittest.TestCase):
         self.assertIn("pass the question's `proposed_default` exactly", text)
         self.assertIn(f"(for that confirmation it is `{review.APPROVE}`)", text)
 
+    def test_the_skills_waits_fit_the_shortest_client_shell_limit(self):
+        # #4306: every `--wait 50` from Cursor went to the background, which moves a shell command there after
+        # 30 seconds. The waits the skill shows fit under it, and it says how to pick one for another client.
+        text = " ".join(SKILL.read_text(encoding="utf-8").split())
+        waits = [int(value) for value in re.findall(r"\$STEP status [^`]*--wait (\d+)", text)]
+        self.assertTrue(waits)
+        self.assertLess(max(waits), 30, waits)
+        self.assertIn("Cursor moves a shell command to the background after 30 seconds", text)
+        self.assertIn("`wait_seconds`", text)
+
     def test_the_plugin_marketplace_installs_this_skill(self):
         # `/plugin install autocode --marketplace charlieanna/autocode` reads the repository's marketplace,
         # whose one plugin is the directory that holds this skill.

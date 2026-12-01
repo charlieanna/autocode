@@ -99,6 +99,10 @@ process, and returns at once with `working: true`. While `working` is true the
 other fields describe a run still at work: there is nothing to decide yet. Read
 the status again, with a wait (`--wait SECONDS`, MCP `wait_seconds`) shorter than
 the agent's own tool time limit, until `working` is false, then act on that stop.
+For example, Cursor moves a shell command to the background after 30 seconds, so
+`--wait 25` there; Claude Code's Bash tool allows two minutes by default, so up to
+`--wait 100`. The MCP route is free of the shell's limit; keep `wait_seconds` under
+the client's own tool-call limit.
 Every advancing call takes the same wait, so a short task can still finish in one
 call. While a run works, a call that would advance it again, its evidence, and a
 new start in the same workspace are refused, never queued. The background process
@@ -148,7 +152,7 @@ the reason on stderr:
 ```sh
 STEP="autocode agent-step"
 $STEP start "Add a --json flag to the report command"
-$STEP status --wait 50
+$STEP status --wait 25
 AUTOCODE_RESOLVER_TOKEN=TOKEN $STEP answer QUESTION_ID "Use snake_case keys" --token -
 $STEP revise "Keep the old text output as the default"
 AUTOCODE_APPROVE_GOAL_TOKEN=TOKEN $STEP approve -

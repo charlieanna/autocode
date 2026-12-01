@@ -35,7 +35,7 @@ next stop, so an agent can wait within its own tool time limit. A call that woul
 advance a run while its process works is refused, never queued.
 
     autocode agent-step start "Fix the off-by-one in pager.py"
-    autocode agent-step status --wait 50
+    autocode agent-step status --wait 25
     AUTOCODE_APPROVE_GOAL_TOKEN=... autocode agent-step approve -
     autocode agent-step evidence --markdown
 
