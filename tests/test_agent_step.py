@@ -593,6 +593,36 @@ class AgentStepTests(unittest.TestCase):
                 with self.subTest(given=given), self.assertRaisesRegex(agent_step.StepError, "answer needs"):
                     self.step.respond("answer", token="t", question_id="a", text="yes" if given else None, **given)
 
+    def test_a_decision_waits_out_a_controller_still_exiting_at_the_stop_it_saved(self):
+        # #4330: status showed WAITING_FOR_USER while the controller that saved it was still exiting, and the
+        # answer was refused with "Existing run process 13130 is active"; seconds later the same answer worked.
+        view = {"status": "WAITING_FOR_USER", "done": False, "needs": {"kind": "answer", "resolver_token": "t"}}
+        busy = taskrun.TaskRunError(
+            "answer exited 2: autocode: Existing run process 13130 is active; leave it untouched", None
+        )
+        left = {**view, "needs": {**view["needs"], "resolver_token": "t2"}}
+        with (
+            mock.patch.object(taskrun.TaskRun, "status", return_value=view),
+            mock.patch.object(taskrun.TaskRun, "answer_many", side_effect=[busy, busy, left]) as answered,
+            mock.patch.object(agent_step.time, "sleep") as slept,
+        ):
+            summary = self.step.respond("answer", token="t", question_id="a", text="yes")
+        self.assertEqual(3, answered.call_count)
+        self.assertEqual(2, slept.call_count)
+        self.assertEqual("t2", summary["needs"]["resolver_token"])
+        # Any other refusal, and a process that does not go within the grace period, are refused as before.
+        stale = taskrun.TaskRunError("answer exited 2: the exact current AutoResolver request and token", None)
+        for error, expected in ((stale, "exact current"), (busy, "is active")):
+            with (
+                self.subTest(error=str(error)),
+                mock.patch.object(taskrun.TaskRun, "status", return_value=view),
+                mock.patch.object(taskrun.TaskRun, "answer_many", side_effect=error),
+                mock.patch.object(agent_step.time, "sleep"),
+                mock.patch.object(agent_step.time, "monotonic", side_effect=[0.0, *([999.0] * 5)]),
+                self.assertRaisesRegex(agent_step.StepError, expected),
+            ):
+                self.step.respond("answer", token="t", question_id="a", text="yes")
+
     def test_a_finished_run_opens_its_pull_request_only_by_the_views_own_step(self):
         command = ["pr", "--workspace", str(self.workspace), "--run-dir", str(self.run_dir), "--open", "--json"]
         offer = {"branch": "autocode/x", "repository": "o/r", "url": None, "label": "Open pull request"}
