@@ -1,8 +1,8 @@
 """A long-lived local helper that answers source snapshots and read-only CLI views (#1707, #3618).
 
 Every AutoCode process used to cold-import the full CLI (~80 modules) and fingerprint the workspace
-from scratch. With ``AUTOCODE_SOURCE_HOST=1`` (set by the VS Code client and terminal chat unless the
-environment already sets it), eligible read-only CLI queries and workspace snapshots talk to a
+from scratch. With ``AUTOCODE_SOURCE_HOST=1`` (set by the terminal chat unless the environment already
+sets it), eligible read-only CLI queries and workspace snapshots talk to a
 per-user helper over a private ``0700`` Unix socket instead.
 
 A host serves one code version (a digest of ``tools/`` and ``pyproject.toml``) and one Git environment,

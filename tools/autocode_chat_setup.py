@@ -1,14 +1,13 @@
 """What a new terminal chat starts with, and the backends it can use: /mode, /engine and /connect.
 
-The full-screen chat (autocode_chat_client) offers what the VS Code extension's mode
-picker, engine picker and Connections view offer, from the same reads:
-`autocode modes list --json` and `autocode connections list --json`. This module is
+The full-screen chat (autocode_chat_client) offers the run modes, engines and
+connections from the CLI's own listings: `autocode modes list --json` and
+`autocode connections list --json`. This module is
 pure: it turns those listings and the person's choice into text and into the start
 flags of the next new chat, and never runs anything. A choice applies to new chats
 only; a saved run keeps the flow and the engine it started with.
 
-The engine rules are the extension's (vscode-extension/src/settings.ts `applyEngine`):
-`--engine` names the engine; `codex` takes no provider, and `claude` is the built-in
+The engine rules: `--engine` names the engine; `codex` takes no provider, and `claude` is the built-in
 Claude Code connection, so the provider moves with it. "Use for new chats" on a
 connection sets `--provider` to that connection.
 """

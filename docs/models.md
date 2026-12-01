@@ -741,7 +741,7 @@ on the first of them straight away. A Builder route pinned while the milestone w
 not overridden; the run pauses instead.
 
 An implementation attempt with no source changes is no progress, not a build candidate.
-The dashboard's named milestone checkpoints distinguish recorded implementation/tool
+Named milestone checkpoints distinguish recorded implementation/tool
 activity from independent verification; tool completions alone never verify criteria.
 
 ## Explicit model selection

@@ -2,7 +2,7 @@
 
 The exact job retry that followed it is covered for the jobs that remain in tests/test_job_failure_recovery.py
 and tests/test_job_route.py; this run fails at the Planner, the first stage every task now takes (#3010).
-The run itself comes from tests/provider_auth_fixture.py, which the VS Code Extension Host suite also uses."""
+The run itself comes from tests/provider_auth_fixture.py."""
 
 from __future__ import annotations
 

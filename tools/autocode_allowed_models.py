@@ -4,7 +4,7 @@ Owner request 2026-11-17: an account can serve hundreds of models (a gateway lis
 AutoCode offered every one of them at setup, measured from them and fell back to them. The person
 now says once which models AutoCode may use on a backend. From then on:
 
-- every stage list (``autocode setup``, ``autocode stages``, Stage models in VS Code) offers only
+- every stage list (``autocode setup``, ``autocode stages``) offers only
   those models, and a stage choice outside them is refused (``autocode_stage_choices.offers``);
 - measuring a stage (``autocode_stage_probe``) ticks and offers only those models;
 - automatic selection and model-stop recovery choose only among them (``autocode_configure``,
