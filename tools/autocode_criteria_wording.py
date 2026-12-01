@@ -185,3 +185,13 @@ def task_problems(stage: str, value: Any, approved_criteria: Any) -> list[str]:
         if isinstance(entries, list) and unknown(entries, approved_criteria):
             found.append(refusal(where, entries, approved_criteria))
     return found
+
+
+def admit_report(stage: str, value: Any, approved_criteria: Any, record: dict) -> Any:
+    """``value`` after ``admit`` and ``name_tasks``, noting on the stage's ``record`` the ids each one read."""
+    value, reworded = admit(stage, value, approved_criteria)
+    value, named = name_tasks(stage, value, approved_criteria)
+    for key, ids in (("approved_wording_kept", reworded), ("task_criteria_named", named)):
+        if ids:
+            record[key] = sorted(set(record.get(key, [])) | set(ids))
+    return value
