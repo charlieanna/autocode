@@ -35,7 +35,7 @@ from tests.test_taskrun import DEFAULT_LANE_OPTIONS as FIXTURE_OPTIONS
 ROOT = Path(__file__).resolve().parents[1]
 STEP = ROOT / "tools" / "autocode_agent_step.py"
 SKILL = ROOT / "examples" / "agent-step" / "skills" / "autocode" / "SKILL.md"
-INTEGRATIONS = ("autocode_agent_step", "autocode_mcp", "autocode_agent_background")
+INTEGRATIONS = ("autocode_agent_step", "autocode_mcp", "autocode_agent_background", "autocode_agent_check")
 # Long enough for a fixture run's work to its next stop; the call itself returns at that stop.
 WAIT = "250"
 

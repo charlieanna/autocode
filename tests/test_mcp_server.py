@@ -29,6 +29,7 @@ TOOL_NAMES = [
     "autocode_evidence",
     "autocode_changes",
     "autocode_runs",
+    "autocode_verify",
 ]
 
 
