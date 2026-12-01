@@ -159,6 +159,10 @@ class JudgingTests(unittest.TestCase):
             "go test -run '^(ExampleDecode|FuzzParse|TestA)$' ./...",
             stability.narrow("go", "go test ./...", ["m::TestA/sub", "m::ExampleDecode", "m::FuzzParse"]),
         )
+        self.assertEqual(
+            "env GOARCH=amd64 go test -run '^(TestA)$' -json ./...",
+            stability.narrow("go", "env GOARCH=amd64 go test -json ./...", ["example.com/m::TestA/sub"]),
+        )
         self.assertIsNone(stability.narrow("go", "go test ./...", ["m::TestA", "m::BenchmarkA"]))
         self.assertIn("--test-name-pattern", stability.narrow("node", "node --test test/a.test.js", ["a::adds"]))
         self.assertTrue(stability.narrow("vitest", "npx vitest run", ["a.test.ts::adds"]).endswith("-t adds"))

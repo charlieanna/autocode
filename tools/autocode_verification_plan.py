@@ -295,6 +295,21 @@ def commands(method, *, runs=None):
     return [text] if runs(text) and not any(p.search(bare) for p in (PROSE, SENTENCE, NOTE)) else []
 
 
+def command_environment(command):
+    """Literal leading environment assignments in a command, without interpreting shell expressions."""
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return {}
+    if words and words[0] in ENV_WORDS:
+        words = words[1:]
+    environment = {}
+    while words and ASSIGNMENT.fullmatch(words[0]):
+        name, value = words.pop(0).split("=", 1)
+        environment[name] = value
+    return environment
+
+
 def approved_commands(state: RunState, *, progressive_context=None):
     """Select ordinary checks or the authoritative, normalized cumulative checklist.
 

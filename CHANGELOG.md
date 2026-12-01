@@ -33,34 +33,9 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
-- **A combined review's file citations are tidied and named as a separate Tester's are.** A file cited beside a
-  listed check (`README.md` next to `check:8`) is dropped before the evidence gate on the fast lane's combined
-  review too, not only on a separate Tester's report; `autocode report-check` now names a criterion that cites only
-  files the runner did not verify, and the runner names every such citation at once instead of one per repair.
-
-- **A combined review whose two halves disagree is named by `autocode report-check`.** The fast lane's single review
-  returns the Tester's report and the Completion Reviewer's decision together, and the runner refuses one whose
-  halves disagree on a pending question for the person or whose escalation to the separate Tester is malformed.
-  report-check now names those before the review finishes, and text left in an escalation that was not requested
-  is dropped instead of refusing the whole review.
-
-- **On the fast lane, a change whose regression proof fails goes straight back to the Builder.** With the combined
-  review (the fast lane, and Auto's fast lane), a failing proof used to wait for the combined review to relay it,
-  which often ended in a pause. It now goes to the Builder once, and then to the failure Investigator, before the
-  combined review, as it already did before a separate Tester.
-
-- **A plan that lists a check its own criteria say must fail is sent back to its author.** A plan that says
-  `go run ./cmd/contains 10 20 20` "exits 1" and also lists that bare command as a check (which the runner replays as
-  a check that must exit 0) is refused when the Planner, Completion Reviewer or Resolver writes it, and
-  `autocode report-check` names it, with the form the runner asserts ("run `X` and assert exit 1"). Before, the
-  approved plan refused every review of correct code, and the run paused.
-
-- **A review that copies a criterion with its escapes decoded is no longer refused as a criteria change.** A
-  stage that repeats an approved acceptance criterion with `\n` written as a newline (or `\"` as `"`) is read
-  with the approved wording, and the stage records which ones. `autocode report-check` now names a criterion
-  whose wording really differs, so the stage copies it again before it finishes; the runner still refuses a
-  real change, and its message names the stage that made it.
-
+- **Regression proofs preserve approved runner environments.** Go and other runner-owned proof
+  commands now retain literal leading environment assignments from the approved test command,
+  including when stability checks narrow the Go test selection.
 - **A task no longer stalls when one of the project's existing tests already fails before the change, on Go, node:test, Jest, Vitest and JUnit-report projects.** The check that the change kept every original test passing excused such a test only on Python: it compared the unchanged code's raw output with the change's per-test report, which never matched. It now runs the unchanged code the same way and compares test by test, so a test that fails there too (cobra's `TestFailGenFishCompletionFile` when tests run as root) is recorded as already failing, while a test that passed before and fails, skips or goes missing with the change still blocks it.
 
 ### Removed

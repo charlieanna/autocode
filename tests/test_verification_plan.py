@@ -129,6 +129,15 @@ PROBES = [
 
 
 class CommandsTests(unittest.TestCase):
+    def test_command_environment_reads_only_literal_leading_assignments(self):
+        self.assertEqual(
+            {"GOARCH": "amd64", "GOTOOLCHAIN": "go1.26.8"},
+            plan.command_environment("env GOARCH=amd64 GOTOOLCHAIN=go1.26.8 go test ./..."),
+        )
+        self.assertEqual({"GOWORK": "off"}, plan.command_environment("GOWORK=off go test ./..."))
+        self.assertEqual({}, plan.command_environment("go test ./... GOARCH=amd64"))
+        self.assertEqual({}, plan.command_environment("env GOPATH=$HOME/go go test ./..."))
+
     def test_explicit_commands_are_extracted_but_prose_and_test_names_are_not(self):
         for text, expected in (
             ("python3 -m unittest test_greet.py", ["python3 -m unittest test_greet.py"]),
