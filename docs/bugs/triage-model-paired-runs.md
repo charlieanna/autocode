@@ -6,7 +6,9 @@ Tester, Completion Reviewer, Resolver, Investigator). The owner's rule is to cha
 concrete proof, so this was measured before anything in AutoCode chose models this way.
 
 **Result: no. Triage-picked routes did worse than the fixed routes on every measure.** Nothing in AutoCode
-picks models this way; the harness step that measured it stays (`scenarios/harness/triage.py`).
+picks models this way; the harness step that measured it stays (`scenarios/harness/triage.py`). A second
+measurement, where triage could only raise a stage above its fixed route (below, on Gemini through agy), made no
+difference to correctness and cost more.
 
 ## Setup
 
@@ -52,6 +54,48 @@ slower and dearer, since its drafts took more review rounds. The 5 runs with a s
   recovery's binding went stale when the Resolver first launched (PAUSED_STALE_HANDOFF). It is fixed in #4276.
   Counting that run as correct still leaves triage at 14/28.
 - One run per task per arm; the ranges above overlap only at their edges.
+
+## Raise-only triage on Gemini (agy), 2026-11-30
+
+The owner then asked whether triage helps when it may only raise a stage, never lower it, and to measure it on
+models other than Claude. The same 28 tasks ran once per arm through the Antigravity CLI (`agy`) on the owner's
+Mac, both arms in one batch on the same AutoCode revision.
+
+- **Fixed routes** (`agy-tiers`, slow lane): Requirements, Planner and Builder on gemini-4-hydrogen; Plan
+  Reviewer, Tester, Completion Reviewer, Task Planner and Investigator on gemini-4-neon; all at medium.
+- **Raise-only triage** (`agy-tiers-triage-raise`): the same, then right after Requirements gemini-4-neon (high)
+  read the request and Requirements' understanding and could move any later stage to a stronger model or level
+  (`floor`: a pick below the fixed route is refused). Every answer parsed with no problems.
+
+| | Fixed routes | Raise-only triage |
+| --- | --- | --- |
+| Scenario PASS | 21/28 | 21/28 |
+| Product checks all pass (process checks and `workflow_recognized` left out) | 25/28 | 25/28 |
+| Wall time, all 28 | 5.2 h | 6.3 h |
+| Median wall time | 9.8 min | 10.8 min |
+| List-price estimate | $49.07 | $58.47 |
+
+- **Triage raised only 2 of 28 runs** (cache-numeric-deadline: Planner and Builder to gemini-4-argon; ladder-03:
+  Planner and Builder to high). Cache-numeric passed in both arms but took 35.5 min against 9.6; ladder-03 ran
+  out of the 45-minute harness limit in both arms. In the other 26 runs the arms ran identical routes, so their
+  differences (stale-prices, outbox-query-limit, duplicate-on-timeout, hidden-assumptions, vitest-ledger,
+  go-interval-boundary) are run-to-run variance, not triage.
+- **Cost is an estimate.** agy is a subscription, so AutoCode recorded no price; the figure is each stage's
+  recorded tokens at Google's paid list prices (gemini-4-hydrogen $1.50 / $0.075 cached / $7.50 output, gemini-4-neon
+  $3 / $0.15 / $15 per 1M tokens), without the triage call.
+- **Misses in both arms that are not the models':** `workflow_recognized` failed on 4 completed runs whose status
+  view named no workflow; `existing_tests_kept` failed on bugfix-superseded-test, where the plan listed the old test
+  in `supersedes` and the Builder renamed it, which the 2026-11-13 decision allows and the oracle does not yet;
+  refund-window and stock-refusals passed every check but needed no Resolver, so they count as not exercised.
+- **An AutoCode defect it found:** in one go-interval-boundary run the plan named a check command that is meant to
+  exit 1 (`go run ./cmd/contains 10 20 20`), and the run paused on `PAUSED_INVALID_OUTPUT` after one Investigator
+  call instead of repairing the plan.
+
+**Result: raise-only triage is not worth adding either.** It rarely raised anything, the runs it raised did not
+get more correct, and it added a model call and about a fifth to time and cost.
+
+Evidence: the run directories are kept on the owner's Mac under `~/agy-triage-runs/`, each with `result.json`,
+`steps.jsonl` and, for triage, `triage.json`.
 
 ## Evidence
 
