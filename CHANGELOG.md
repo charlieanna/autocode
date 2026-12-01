@@ -27,6 +27,10 @@ PR template asks for an entry here; a change without one is incomplete.
 ### Fixed
 
 - **Agent-client rough edges from a Cursor run** ([agent step](docs/agent-step.md)): right after an answer or approval, `agent-step` no longer hands back the saved checkpoint's `--no-chat` command (which would start a second controller) while its background work picks the run up; it says the run continues in the background (#4302). A running run's status view no longer shows the stop reason of the question it just settled (#4303). `autocode doctor` no longer says "not ready" for a Codex billing override when new runs don't use the Codex engine; it is a warning (#4304). The skill's wait examples fit Cursor's 30-second shell limit and say how to pick a wait for each client (#4306). An `agent-step` summary names the stop's token as `token`, with the variable a `-` reads it from, for an answer or an approval alike (#4317), and `answer` takes the `QUESTION_ID=TEXT` and `--resolver-token` shape the view's `next_command` writes (#4314). A decision passed on while the controller that saved the stop is still exiting waits for it, instead of being refused with "Existing run process N is active" (#4330). The protected-test check no longer blames a change for a package or module that did not build or import on the unchanged base either (Go's `[build failed]`, a Python module that does not import), which ended runs (#4326).
+- **On the fast lane, a change whose regression proof fails goes straight back to the Builder.** With the combined
+  review (the fast lane, and Auto's fast lane), a failing proof used to wait for the combined review to relay it,
+  which often ended in a pause. It now goes to the Builder once, and then to the failure Investigator, before the
+  combined review, as it already did before a separate Tester.
 
 - **A plan that lists a check its own criteria say must fail is sent back to its author.** A plan that says
   `go run ./cmd/contains 10 20 20` "exits 1" and also lists that bare command as a check (which the runner replays as
