@@ -83,6 +83,11 @@ SUMMARY_FIELDS = (
     # A done run's pull-request step (branch, repository, url, label); null until one is offered.
     "pull_request",
 )
+# What a working run's summary says in place of the view's stop explanation (#4302).
+WORKING_EXPLANATION = (
+    "AutoCode is continuing this run in the background. Run nothing for it: wait for its next stop "
+    "(status --wait) and act on that."
+)
 # What respond() can do. approve_plan, answer, continue and resume are each the needs.kind they answer;
 # revise_plan sends the person's changes to a plan waiting for approval (needs.kind approve_plan),
 # follow_up asks a finished run for the next change on the same branch, pause and stop_now take the
@@ -486,6 +491,10 @@ class AgentStep:
         summary["explanation"] = (view.get("explanation") or {}).get("explanation")
         # True while the background work goes on: the view's stop fields are not a stop to act on yet.
         summary["working"] = working
+        if working:
+            # The saved run reads as a checkpoint nothing runs until its next_command, because the background
+            # process has not picked it up yet; that command would start a second controller (#4302).
+            summary.update(next_command=None, explanation=WORKING_EXPLANATION)
         if not working and (view.get("needs") or {}).get("kind") == "approve_plan":
             summary["plan"] = _call(run.show_goal)
         if full:

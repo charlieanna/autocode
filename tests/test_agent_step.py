@@ -314,6 +314,9 @@ class SkillCommandLineTests(StepCommandLine):
         )
         self.assertEqual(planned["run_dir"], approved["run_dir"])
         self.assertTrue(approved["working"], approved)  # the approval is saved; the build works in the background
+        # #4302: not the saved checkpoint's "nothing runs it" and its --no-chat command, a second controller.
+        self.assertIsNone(approved["next_command"], approved)
+        self.assertIn("continuing this run in the background", approved["explanation"], approved)
         done = self.summary("status", "--wait", WAIT)
         self.assertEqual(("TASK_COMPLETE", True, False), (done["status"], done["done"], done["working"]), done)
         self.assertEqual({"agent-step"}, callers(done["run_dir"]))
