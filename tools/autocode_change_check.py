@@ -1,13 +1,14 @@
-"""`autocode verify`: check a change you already made, with no plan and no model call yet.
+"""`autocode verify`: check a change you already made, with no plan.
 
-    autocode verify [--workspace PATH] [--base REF] [--test-command CMD] [--timeout S] [--json]
+    autocode verify [--workspace PATH] [--base REF] [--test-command CMD] [--timeout S]
+                    [--producer TOOL] [--no-review] [--json]
 
 Owner decision 2026-11-30: ``verify`` is a check, not a task. Like `autocode pr` (2026-11-28) it runs
 no Planner, Builder or review stage and asks the person nothing; it writes nothing in the workspace
 except its evidence under ``.autocode/verify/``, and never pushes, opens a pull request or merges.
 Fixing what it finds is an ordinary task, planned and approved as every task is (#3010).
 
-This first part is the clean test replay. The change is everything that differs from ``--base``
+The first part is the clean test replay. The change is everything that differs from ``--base``
 (default ``HEAD``): committed, staged, unstaged and untracked files. The runner's own proof engine
 (autocode_verify) runs the project's test suite on the base and, from the recorded diff, on the
 change, each in a scratch tree, so the person's checkout is never executed in. The report then says:
@@ -20,9 +21,10 @@ change, each in a scratch tree, so the person's checkout is never executed in. T
 - ``unverified``: what could not be established (no test command, a runner without per-test results
   whose suite already fails, a timeout), never reported as a pass.
 
-``defects`` counts the first two; the exit code is 1 when there is one, 0 otherwise, and 2 when the
-check could not run at all. A rival-vendor review of the diff comes next (the same report gains its
-findings); the test command the engine found and its results are the evidence it will read.
+``defects`` counts the first two. The second part is one read-only review of the diff and those
+results by another vendor's model (autocode_change_review); its blocking findings count as defects
+too, and a review that could not run or answered out of format is reported as not established. The
+exit code is 1 when there is a defect, 0 otherwise, and 2 when the check could not run at all.
 
 Layer: runtime, over the proof engine and the project settings; imports nothing above them.
 """
@@ -37,10 +39,12 @@ import sys
 from pathlib import Path
 
 try:
+    from . import autocode_change_review as change_review
     from . import autocode_project_config as project_config
     from . import autocode_util as util
     from . import autocode_verify as proof
 except ImportError:
+    import autocode_change_review as change_review
     import autocode_project_config as project_config
     import autocode_util as util
     import autocode_verify as proof
@@ -71,6 +75,12 @@ def parser() -> argparse.ArgumentParser:
     top.add_argument(
         "--timeout", type=int, default=proof.DEFAULT_TIMEOUT, help="seconds each test run may take (default: 900)"
     )
+    top.add_argument(
+        "--producer",
+        choices=change_review.TOOLS,
+        help="the tool that wrote the change, so another vendor reviews it (default: the calling agent or the project's)",
+    )
+    top.add_argument("--no-review", action="store_true", help="run the tests only, with no model review")
     top.add_argument("--json", action="store_true", help="print the report as JSON")
     return top
 
@@ -155,8 +165,19 @@ def summarize(base_suite: dict | None, result: dict) -> dict:
     }
 
 
-def check(workspace, *, base="HEAD", test_command_given=None, timeout=proof.DEFAULT_TIMEOUT, now=None) -> dict:
-    """Run the clean test replay of ``workspace``'s change against ``base``; save and return the report."""
+def check(
+    workspace,
+    *,
+    base="HEAD",
+    test_command_given=None,
+    timeout=proof.DEFAULT_TIMEOUT,
+    now=None,
+    review=True,
+    producer=None,
+    reviewer=change_review.review,
+) -> dict:
+    """Run the clean test replay of ``workspace``'s change against ``base``, then the review by another
+    vendor's model unless ``review`` is False; save and return the report."""
     workspace = _toplevel(Path(workspace))
     base_commit = _commit(workspace, base)
     stamp = (now or dt.datetime.now(dt.UTC)).strftime("%Y%m%dT%H%M%S%fZ")
@@ -203,6 +224,9 @@ def check(workspace, *, base="HEAD", test_command_given=None, timeout=proof.DEFA
         if command and not report["test_command"]:
             report["test_command"] = command
         report["test_command_source"] = source if command else None
+        if review:
+            report["review"] = reviewer(workspace, base_commit, report, evidence, producer_given=producer)
+            report["defects"] += report["review"]["blocking"]
     report["evidence"] = str(evidence)
     util.atomic_json(evidence / REPORT, report)
     return report
@@ -230,8 +254,20 @@ def render(report: dict) -> str:
     if report["already_failing"]:
         lines.append(f"Already failing before the change: {_names(report['already_failing'])}")
     lines.extend(f"Not established: {reason}" for reason in report["unverified"])
+    reviewed = report.get("review") or {}
+    if reviewed.get("reviewer"):
+        same = "" if reviewed.get("independent") else ", the vendor that wrote the change is not known"
+        lines.append(f"Reviewed by {reviewed['reviewer']} ({reviewed['model']}{same}).")
+        for row in reviewed.get("findings") or []:
+            where = f"{row['file']}:{row['lines'][0]}" if row["lines"][0] else row["file"]
+            lines.append(f"  [{row['severity']}] {where}: {row['summary']}")
+        if reviewed.get("summary"):
+            lines.append(f"  {reviewed['summary']}")
+    lines.extend(f"Not established: {reason}" for reason in reviewed.get("unverified") or [])
     if report["defects"]:
         lines.append(f"{report['defects']} defect(s) found.")
+    elif reviewed.get("verdict"):
+        lines.append("No defects found by the tests or the review.")
     else:
         lines.append("No defects found by the tests." if report["test_command"] else "No tests ran.")
     lines.append(f"Evidence: {report['evidence']}")
@@ -246,6 +282,8 @@ def cli(argv=None) -> int:
             base=args.base,
             test_command_given=args.test_command,
             timeout=args.timeout,
+            review=not args.no_review,
+            producer=args.producer,
         )
     except CheckError as error:
         if args.json:

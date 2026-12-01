@@ -1,0 +1,243 @@
+"""The second half of `autocode verify`: one read-only review of the change by another vendor's model.
+
+Owner decision 2026-11-30 (AGENTS.md, "Verify a change" needs no plan): after the clean test replay
+(autocode_change_check), one model call reads the diff and the replay's results and reports the defects
+the change introduces. It is a check, not a stage: it plans nothing, edits nothing, and asks nothing.
+
+Which model reviews is decided here, never asked. The tool that wrote the change (``producer``) is the
+one the person names with ``--producer``, else the agent that started this command when it says so in
+its environment (Claude Code sets ``CLAUDECODE=1`` for the commands it runs), else the project's
+``engine`` setting. The reviewer is the first signed-in tool of another vendor for that producer, by the
+same table and sign-in checks a run's second-vendor checks use (autocode_second_vendor), with that
+tool's Completion Reviewer model. With no producer known, the first signed-in of the four tools reviews,
+and the report says the reviewer's independence is unknown. With none signed in, no call is made and
+the report says why; the test replay still stands.
+
+The call goes through the same bounded, supervised single-launch path as the model-access preflight
+(provider_conformance_transport.execute), read-only, with its events, prompt, schema and answer saved
+under the check's evidence directory. An answer that does not fit SCHEMA is reported as not established,
+never as a pass, and is not retried.
+
+Layer: runtime, over the provider facades and the second-vendor table; imports nothing above them.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import types
+from collections.abc import Callable, Mapping
+from pathlib import Path
+
+try:
+    from . import autocode_project_config as project_config
+    from . import autocode_prompts as prompts
+    from . import autocode_providers as providers
+    from . import autocode_second_vendor as second_vendor
+    from . import autocode_util as util
+    from . import provider_conformance_transport as transport
+except ImportError:
+    import autocode_project_config as project_config
+    import autocode_prompts as prompts
+    import autocode_providers as providers
+    import autocode_second_vendor as second_vendor
+    import autocode_util as util
+    import provider_conformance_transport as transport
+
+TOOLS = ("claude", "codex", "agy", "gemini")
+# A reviewer with no known producer: the tools in the order a run with no backend named takes them.
+ANY_ORDER = ("codex", "claude", "agy", "gemini")
+ROLE = "completion"
+TIMEOUT_SECONDS = 900
+# The diff the prompt carries, in characters; a longer one is cut at a file boundary and the prompt says so.
+MAX_DIFF = 200_000
+SCHEMA = util.model_output_schema(
+    {
+        "type": "object",
+        "properties": {
+            "verdict": {"type": "string", "enum": ["approve", "request_changes"]},
+            "summary": {"type": "string"},
+            "findings": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "file": {"type": "string"},
+                        "lines": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2},
+                        "severity": {"type": "string", "enum": ["blocking", "advisory"]},
+                        "summary": {"type": "string"},
+                    },
+                },
+            },
+        },
+    }
+)
+
+
+def producer(given: str | None, workspace, environ: Mapping[str, str] | None = None) -> tuple[str | None, str]:
+    """The tool that wrote the change and how that is known: the flag, the calling agent, or the project."""
+    environ = os.environ if environ is None else environ
+    if given:
+        return given, "--producer"
+    if environ.get("CLAUDECODE") == "1":
+        return "claude", "started from Claude Code"
+    try:
+        engine = project_config.read(workspace).get("engine")
+    except ValueError:
+        engine = None
+    if engine and engine[0] in TOOLS:
+        return str(engine[0]), f"the project's engine ({engine[1]})"
+    return None, "unknown"
+
+
+def choose(
+    producer_tool: str | None,
+    workspace,
+    *,
+    decide: Callable = second_vendor.decide,
+    resolve: Callable = providers.resolve,
+    which: Callable | None = None,
+) -> dict:
+    """``{"provider", "label", "model", "independent"}`` for the reviewer, or ``{"unavailable": reason}``."""
+    if os.environ.get(second_vendor.OFF_SWITCH, "").strip().lower() == "off":
+        # The test suites switch second-vendor checks off: a real signed-in tool must never review a fixture.
+        return {"unavailable": f"Reviews by another vendor are switched off here ({second_vendor.OFF_SWITCH}=off)"}
+    args = types.SimpleNamespace()
+    checks = {} if which is None else {"which": which}
+    if producer_tool:
+        decision = decide(args, producer_tool, workspace=workspace, resolve=resolve, **checks)
+        if decision and decision.get("roles"):
+            model = decision["roles"].get(ROLE) or next(iter(decision["roles"].values()))
+            return {"provider": decision["provider"], "label": decision["label"], "model": model, "independent": True}
+        reason = (decision or {}).get("unavailable") or "no tool of another vendor is installed and signed in"
+        label = getattr(resolve(producer_tool), "LABEL", producer_tool)
+        return {"unavailable": f"No second vendor can review a change {label} wrote: {reason}"}
+    found = which or shutil.which
+    for name in ANY_ORDER:
+        if not found(name):
+            continue
+        facade = resolve(name)
+        model = facade.DEFAULT_MODELS.get(ROLE)
+        if not model:
+            continue
+        try:
+            second_vendor.signed_in(facade, {ROLE: model}, workspace)
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+            continue
+        return {"provider": name, "label": getattr(facade, "LABEL", name), "model": model, "independent": False}
+    return {"unavailable": "No Claude Code, Codex, Antigravity CLI or Gemini CLI is installed and signed in"}
+
+
+def diff_text(workspace, base: str, limit: int = MAX_DIFF) -> tuple[str, bool]:
+    """The change as a unified diff against ``base``, untracked files included, and whether it was cut."""
+    with tempfile.TemporaryDirectory(prefix="autocode-verify-") as scratch:
+        env = util.git_environment({"GIT_INDEX_FILE": str(Path(scratch) / "index")})
+
+        def git(*args, text=False):
+            return subprocess.run(
+                ["git", "-C", str(workspace), *args],
+                env=env,
+                check=True,
+                capture_output=True,
+                text=text,
+                errors="replace" if text else None,
+            ).stdout
+
+        git("read-tree", base)
+        git("add", "-A", "--", ".", ":(exclude).autocode")
+        text = git("diff", "--cached", "--no-color", "--no-ext-diff", base, "--", ".", text=True)
+    if len(text) <= limit:
+        return text, False
+    cut = text.rfind("\ndiff --git ", 0, limit)
+    return text[: cut if cut > 0 else limit], True
+
+
+def prompt(tests: dict, base: str, diff: str, cut: bool) -> str:
+    shown = {key: tests.get(key) for key in ("test_command", "regressions", "failing_changed_tests", "proven_by")}
+    shown |= {key: tests.get(key) for key in ("untested", "already_failing", "unverified")}
+    return prompts.get("verify-review.md").format(
+        tests=json.dumps(shown, indent=2),
+        base=base,
+        files=", ".join(tests.get("changed_files") or []),
+        diff=diff,
+        cut="\nThe diff above is cut to fit; read the remaining changed files in the repository.\n" if cut else "",
+    )
+
+
+def judge(answer) -> tuple[dict | None, str | None]:
+    """The answer when it fits SCHEMA, else None and why."""
+    try:
+        util.validate_schema(answer, SCHEMA)
+    except ValueError as error:
+        return None, f"The review's answer does not fit its format: {error}"
+    return answer, None
+
+
+def review(
+    workspace,
+    base: str,
+    tests: dict,
+    evidence: Path,
+    *,
+    producer_given: str | None = None,
+    environ: Mapping[str, str] | None = None,
+    timeout: int = TIMEOUT_SECONDS,
+    choose_reviewer: Callable = choose,
+    execute: Callable = transport.execute,
+) -> dict:
+    """Run the review and return its part of the report; every outcome is recorded, none is a question."""
+    tool, known_by = producer(producer_given, workspace, environ)
+    reviewer = choose_reviewer(tool, workspace)
+    record = {"producer": tool, "producer_known_by": known_by}
+    if reviewer.get("unavailable"):
+        return record | {"reviewer": None, "findings": [], "blocking": 0, "unverified": [reviewer["unavailable"]]}
+    record |= {
+        "reviewer": reviewer["label"],
+        "provider": reviewer["provider"],
+        "model": reviewer["model"],
+        "independent": reviewer["independent"],
+    }
+    diff, cut = diff_text(workspace, base)
+    directory = evidence / "review"
+    adapter = transport.adapter_for(reviewer["provider"]) if execute is transport.execute else None
+    try:
+        result = execute(
+            adapter=adapter,
+            workspace=Path(workspace),
+            directory=directory,
+            model=reviewer["model"],
+            # Codex's own launch names a level; the other tools use their model's default.
+            effort="high" if reviewer["provider"] == "codex" else None,
+            session=None,
+            allow_write=False,
+            prompt=prompt(tests, base, diff, cut),
+            schema=SCHEMA,
+            env=dict(os.environ if environ is None else environ),
+            timeout=timeout,
+            supervised=True,
+            role=ROLE,
+        )
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        reason = str(error).splitlines()[0] if str(error) else type(error).__name__
+        return record | {"findings": [], "blocking": 0, "unverified": [f"The review could not run: {reason}"]}
+    problem: str | None
+    if result.get("timed_out"):
+        problem = f"The review took longer than {timeout} seconds"
+    elif result.get("report_error") or result.get("report") is None:
+        problem = f"The review gave no readable answer: {result.get('report_error') or 'none'}"
+    else:
+        answer, problem = judge(result["report"])
+        if answer is not None:
+            findings = answer["findings"]
+            return record | {
+                "verdict": answer["verdict"],
+                "summary": answer["summary"],
+                "findings": findings,
+                "blocking": sum(1 for row in findings if row["severity"] == "blocking"),
+                "unverified": [],
+                "evidence": str(directory),
+            }
+    return record | {"findings": [], "blocking": 0, "unverified": [problem], "evidence": str(directory)}
