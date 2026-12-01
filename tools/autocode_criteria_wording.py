@@ -48,7 +48,7 @@ def _reworded(rows: Any, approved: dict[str, str]) -> tuple[Any, list[str]]:
         return rows, []
     kept, out = [], []
     for row in rows:
-        wording = approved.get(row.get("id")) if isinstance(row, dict) else None
+        wording = approved.get(str(row.get("id"))) if isinstance(row, dict) else None
         copied = row.get("criterion") if isinstance(row, dict) else None
         if isinstance(wording, str) and isinstance(copied, str) and copied != wording and same(copied, wording):
             row = {**row, "criterion": wording}
