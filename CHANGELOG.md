@@ -11,12 +11,21 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Added
 
+- **Agent conformance check.** `tools/agent_conformance.py` runs Claude Code, Codex or Cursor headless
+  against a scripted AutoCode (the real agent-step command line and MCP server, answering at once) and
+  checks that the agent stops for the person's questions and plan, looks up repository facts, starts
+  promptly and waits while a run works ([Agent conformance](docs/agent-conformance.md)).
+
 - **`autocode usage stats`: what AutoCode's checks caught.** Across your live runs it counts the
   problems the Tester, Completion Reviewer and runner checks found and the Builder fixed, plans and
   Builder work sent back, regression proofs that refused a change, and answers that cited checks
   that never ran ([What the checks caught](docs/cost-reporting.md#what-the-checks-caught)).
 
 ### Changed
+
+- **Questions the repository answers.** The skill and the MCP instructions tell the agent to look up a fact
+  the repository shows (such as the test command), show it beside AutoCode's question and pass it on only
+  when you agree.
 
 - **Smaller Completion Reviewer prompts.** The runner's bookkeeping for each replayed check (loaded
   modules, the supervising process tree, scheduling detail) and the protected-test file inventories now
