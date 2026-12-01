@@ -161,6 +161,7 @@ RESOURCE_CONSUMERS: tuple[tuple[str, tuple[str, ...]], ...] = (
         for path in (
             ".github/workflows/tests.yml",
             ".claude-plugin/marketplace.json",
+            "skills.sh.json",
             "examples/agent-step/mcp.json",
             "examples/agent-step/skills/autocode/SKILL.md",
             "tools/autocode_agent_background.py",
@@ -692,6 +693,8 @@ RESOURCE_CONSUMERS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("scenarios/harness/person_answers.py", ("tests.test_scenario_person_answers",)),
     ("tools/autocode_requirements_handoff.py", ("tests.test_requirements_citation_cli",)),
     ("scripts/homebrew_formula.py", ("tests.test_homebrew_formula",)),
+    ("scripts/release_notes.py", ("tests.test_release_notes",)),
+    (".github/workflows/publish.yml", ("tests.test_release_notes",)),
     ("scripts/run_linux_fake.py", ("tests.test_linux_fake_container",)),
     ("scripts/linux-fake.Dockerfile", ("tests.test_linux_fake_container",)),
     (

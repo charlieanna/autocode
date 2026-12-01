@@ -23,7 +23,8 @@ import autocode_taskrun as taskrun
 
 from tests.test_agent_step import fixture_workspace
 from tests.test_fast_lane import PLAN_REVIEWS, REVIEWS, draft
-from tests.test_taskrun import BRIEF, FIXTURE_OPTIONS
+from tests.test_taskrun import BRIEF
+from tests.test_taskrun import DEFAULT_LANE_OPTIONS as FIXTURE_OPTIONS
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "supervised provider requires supported Linux")
@@ -51,9 +52,14 @@ class AutoLaneCliTests(unittest.TestCase):
         self.assertEqual(0, result.returncode, result.stderr)
         return json.loads(result.stdout)["view"]
 
-    def start(self, clarity):
+    def start(self, clarity, lane=("--auto-lane",)):
         started = self.cli(
-            "--brief", BRIEF, *FIXTURE_OPTIONS, "--in-place", "--auto-lane", env={"LIVE_FIXTURE_CLARITY": clarity}
+            "--brief",
+            BRIEF,
+            *FIXTURE_OPTIONS,
+            "--in-place",
+            *lane,
+            env={"LIVE_FIXTURE_CLARITY": clarity},
         )
         self.assertEqual(2, started.returncode, started.stdout + started.stderr)
         self.run_dir = next((self.workspace / ".autocode/runs").iterdir())
@@ -90,6 +96,19 @@ class AutoLaneCliTests(unittest.TestCase):
         self.assertEqual(["review_checkpoint"], [stage for stage in stages if stage in REVIEWS])
         self.assertFalse(set(PLAN_REVIEWS) & set(stages))
         self.assertIn("regression_proof", stages, "the regression proof still runs")
+
+    def test_a_command_line_run_that_names_no_lane_lets_autocode_pick_it(self):
+        self.start("clear", lane=())
+        chosen = self.state()["settings"]["auto_lane"]
+        self.assertEqual(("fast", []), (chosen["lane"], chosen["reasons"]))
+        self.assertEqual(["requirements_gather", "draft_plan"], [row["stage"] for row in self.state()["stages"]])
+
+    def test_no_auto_lane_keeps_a_small_clear_plan_on_the_slow_lane(self):
+        self.start("clear", lane=("--no-auto-lane",))
+        state = self.state()
+        self.assertNotIn("auto_lane", state["settings"])
+        self.assertEqual("separate", state["settings"]["review_routing"])
+        self.assertIn("review_plan", [row["stage"] for row in state["stages"]])
 
     def test_a_request_not_judged_clear_takes_the_slow_lane(self):
         shown = self.start("vague")
@@ -210,7 +229,7 @@ class ConfiguredTests(unittest.TestCase):
         self.assertIsNone(parser.parse_args([]).auto_lane)
         self.assertTrue(parser.parse_args(["--auto-lane"]).auto_lane)
         self.assertEqual({"auto_lane": {"enabled": True, "lane": None}}, auto_lane.new_run_settings({}, True))
-        self.assertEqual({}, auto_lane.new_run_settings({}, None))
+        self.assertEqual({}, auto_lane.new_run_settings({}, False))
         for refusal, pattern in (
             ({"fast_requested": True}, "--fast-lane"),
             ({"fast_requested": False}, "--fast-lane"),
@@ -222,6 +241,22 @@ class ConfiguredTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "new-run choice"):
             auto_lane.configured({}, True, started=True)
         self.assertTrue(auto_lane.configured({"auto_lane": {"enabled": True}}, None, started=True))
+
+    def test_a_new_run_naming_no_lane_takes_auto_unless_the_person_chose_otherwise(self):
+        undecided = {"auto_lane": {"enabled": True, "lane": None}}
+        self.assertEqual(undecided, auto_lane.new_run_settings({}, None))
+        for choice in (
+            {"fast_requested": True},
+            {"fast_requested": False},
+            {"review_requested": "combined"},
+            {"checkpoints": True},
+            {"other_mode": True},
+        ):
+            with self.subTest(choice=choice):
+                self.assertEqual({}, auto_lane.new_run_settings({}, None, **choice), "the person's choice stays exact")
+        self.assertFalse(auto_lane.configured({}, None, started=True), "a saved run without it keeps its lane")
+        slow = next(mode for mode in run_modes.view()["modes"] if mode["id"] == "full")
+        self.assertIn("--no-auto-lane", slow["start_args"], "the Slow lane mode names its lane")
 
     def test_auto_is_the_run_mode_a_client_offers_first(self):
         listed = run_modes.view()

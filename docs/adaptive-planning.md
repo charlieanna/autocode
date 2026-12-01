@@ -179,7 +179,9 @@ size of the effect, not its spread.
 
 `--auto-lane` (new runs only, owner decision 2026-11-29) lets AutoCode pick the lane, so a person who does not
 know or care how small the task is never has to. The agent integration and terminal chat offer it as the **Auto** run mode,
-the default; the **Slow lane** and **Fast lane** stay exactly as above when the person picks one.
+the default, and a new run from the command line takes it too unless it names its own lane, review routing,
+milestone checkpoints, Plan only, Review only or a conversation session, whose handoff needs the Plan Reviewer (owner request 2026-11-29); `--no-auto-lane` keeps the slow lane.
+The **Slow lane** and **Fast lane** stay exactly as above when the person picks one.
 
 The Planner's first complete draft decides, once per run, from facts read from the run and never asked of a
 model (`tools/autocode_auto_lane.py`):

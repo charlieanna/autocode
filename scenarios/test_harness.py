@@ -334,7 +334,8 @@ class DriverFlagTests(unittest.TestCase):
             driver.run_dir = Path(root) / "saved-run"
             driver.call("resume", "--resume-paused")
         first, then = (call.args[0] for call in launch.call_args_list)
-        self.assertEqual(flags, first[first.index("--no-chat") + 1 :])
+        # The new run names its lane (harness.driver.named_lane); the saved run keeps its own.
+        self.assertEqual([*flags, "--no-auto-lane"], first[first.index("--no-chat") + 1 :])
         # The CLI refuses --builder-strong-model, --workflow and --package on a saved run, so a resume never
         # repeats them.
         self.assertEqual(

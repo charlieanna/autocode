@@ -147,6 +147,56 @@ class KiloFamilyTests(unittest.TestCase):
         self.assertEqual('{"planner": {"model": "glm"}}', triage.kilo_text(events + "\nnot json"))
 
 
+class AgyFamilyTests(unittest.TestCase):
+    def setUp(self):
+        self.family = triage.AGY
+        flags, env = driver.live_setup("agy-tiers-triage-raise")
+        self.assertIn("agy", flags)
+        self.assertEqual(self.family, triage.family_of(triage.configured(env)))
+        self.routes = triage.current(flags, self.family)
+        self.stages = triage.STAGES["requirements"]
+
+    def check(self, floor=False, **changed):
+        every = {stage: dict(self.routes[stage]) for stage in self.stages}
+        every.update({stage: {"model": model, "level": level} for stage, (model, level) in changed.items()})
+        return triage.problems(every, self.stages, self.routes, floor=floor, family=self.family)
+
+    def test_autocode_s_agy_routes_keep_every_rule(self):
+        self.assertEqual({"model": "hydrogen", "level": "medium"}, self.routes["builder"])
+        self.assertEqual({"model": "neon", "level": "medium"}, self.routes["tester"])
+        self.assertEqual([], self.check(floor=True))
+
+    def test_a_checker_runs_a_stronger_gemini_tier(self):
+        self.assertEqual(
+            ["plan_reviewer on argon checks planner on carbon: a checker must be stronger"],
+            self.check(planner=("carbon", "medium"), plan_reviewer=("argon", "high")),
+        )
+        self.assertEqual([], self.check(planner=("carbon", "medium"), plan_reviewer=("neon", "high")))
+
+    def test_raise_only_counts_xhigh_above_high(self):
+        self.assertEqual([], self.check(floor=True, tester=("neon", "xhigh")))
+        self.assertEqual(
+            ["builder: flash/high is below its route hydrogen/medium"],
+            self.check(floor=True, builder=("flash", "high")),
+        )
+        self.assertTrue(
+            triage.lowered({"model": "neon", "level": "high"}, {"model": "neon", "level": "xhigh"}, self.family)
+        )
+        self.assertEqual(
+            ["builder: level 'xhigh' is not one of low, medium, high"], self.check(builder=("argon", "xhigh"))
+        )
+
+    def test_the_reply_is_read_from_agy_stream_json(self):
+        rows = [
+            {"event": "init", "init": {"permission_mode": "request-review"}},
+            {"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": '{"a"'}},
+            {"event": "result", "result": {"status": "SUCCESS", "response": '{"builder": 1}\n'}},
+        ]
+        text = triage.agy_text("\n".join(json.dumps(row) for row in rows))
+        self.assertEqual({"builder": 1}, triage._answer(text))
+        self.assertEqual('{"a"', triage.agy_text(json.dumps(rows[1])))
+
+
 class MomentTests(unittest.TestCase):
     def test_triage_after_requirements_waits_for_an_open_question(self):
         at = triage.Triage({"at": "requirements"}, Path("."))

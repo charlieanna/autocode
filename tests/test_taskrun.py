@@ -39,7 +39,8 @@ BRIEF = (
     "stderr and exits 2. Deliver greet.py, test_greet.py with regression tests, and a short README.md. "
     "Python standard library only."
 )
-FIXTURE_OPTIONS = (
+# A run that names no lane: AutoCode picks one (Auto, the default since 2026-11-29). Tests of that default use it.
+DEFAULT_LANE_OPTIONS = (
     "--evidence-provenance",
     "fake",
     "--engine",
@@ -58,6 +59,9 @@ FIXTURE_OPTIONS = (
     "--plan-reviewer-model",
     "gpt-6-astra",
 )
+# The fixture runs these tests were written for: the slow lane, every planning review. A clear one-milestone plan would
+# otherwise take the fast lane under Auto and skip the Plan Reviewer those tests check (tests.test_auto_lane covers Auto).
+FIXTURE_OPTIONS = (*DEFAULT_LANE_OPTIONS, "--no-auto-lane")
 
 
 class RunViewTests(unittest.TestCase):
@@ -1721,7 +1725,7 @@ class TaskRunTests(unittest.TestCase):
             run = taskrun.TaskRun.start(
                 self.workspace,
                 BRIEF,
-                options=("--evidence-provenance", "fake", "--engine", "codex"),
+                options=("--evidence-provenance", "fake", "--engine", "codex", "--no-auto-lane"),
                 env=self.env,
                 timeout=60,
             )

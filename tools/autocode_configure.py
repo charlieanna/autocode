@@ -843,6 +843,13 @@ def _new_review_settings(settings, args):
             fast_requested=getattr(args, "fast_lane", None),
             review_requested=getattr(args, "review_routing", None),
             checkpoints=bool(getattr(args, "milestone_checkpoints", False)),
+            # A conversation session hands off only an independently reviewed plan (autocode_conversation_session),
+            # so it keeps the slow lane like Plan only and Review only keep theirs.
+            other_mode=bool(
+                getattr(args, "plan_only", None)
+                or getattr(args, "review_only", None)
+                or getattr(args, "conversation_session", None)
+            ),
         )
     )
 

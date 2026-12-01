@@ -63,25 +63,38 @@ def add_argument(parser) -> None:
         FLAG,
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="New runs: AutoCode picks the lane. A small, clear first plan takes the fast lane (no Plan Reviewer "
-        "call, one combined review); any other plan takes the slow lane. The choice and its reasons are recorded "
-        "and disclosed in the plan you approve",
+        help="New runs, the default: AutoCode picks the lane. A small, clear first plan takes the fast lane (no Plan "
+        "Reviewer call, one combined review); any other plan takes the slow lane. The choice and its reasons are "
+        "recorded and disclosed in the plan you approve. A run that names --fast-lane, --review-routing, "
+        "--milestone-checkpoints, --plan-only or --review-only keeps that choice; --no-auto-lane keeps the slow lane",
     )
 
 
 def configured(
-    settings: dict, requested, *, started: bool, fast_requested=None, review_requested=None, checkpoints=False
+    settings: dict,
+    requested,
+    *,
+    started: bool,
+    fast_requested=None,
+    review_requested=None,
+    checkpoints=False,
+    other_mode=False,
 ) -> bool:
     """Whether the run lets AutoCode pick the lane. A saved run keeps its choice; a new run takes the flag.
 
-    The person's own lane or review choice stays exact, so the flag refuses ``--fast-lane``, ``--review-routing``
-    and explicit milestone checkpoints beside it.
+    Auto is a new run's default (owner decision 2026-11-29): a run that names no lane lets AutoCode pick it.
+    The person's own lane, review routing, milestone checkpoints or another mode (``other_mode``: Plan only,
+    Review only) stays exact, so the default leaves such a run on its choice, and the flag refuses
+    ``--fast-lane``, ``--review-routing`` and explicit milestone checkpoints beside it. ``--no-auto-lane`` keeps
+    the slow lane.
     """
     saved = bool(settings.get(SETTING))
     if started:
         if requested is not None and bool(requested) != saved:
             raise ValueError(f"{FLAG} is a new-run choice; a saved run keeps its lane")
         return saved
+    if requested is None:
+        return fast_requested is None and review_requested is None and not checkpoints and not other_mode
     if not requested:
         return False
     if fast_requested is not None:

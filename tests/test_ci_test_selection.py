@@ -707,6 +707,7 @@ class DynamicDependenciesTests(unittest.TestCase):
         for path in (
             ".github/workflows/tests.yml",
             ".claude-plugin/marketplace.json",
+            "skills.sh.json",
             "examples/agent-step/mcp.json",
             "examples/agent-step/skills/autocode/SKILL.md",
             "tools/autocode_agent_background.py",

@@ -53,7 +53,8 @@ MODES = (
             "prepared, reviewed and shown to you for approval before anything is built. After the build "
             "a Tester and then a Completion Reviewer check the work."
         ),
-        "start_args": ["--joint-planning", "--spec-first"],
+        # The slow lane the person picks: Auto is a new run's default, so this mode names its lane.
+        "start_args": ["--joint-planning", "--spec-first", "--no-auto-lane"],
         "spend_confirmation": "planning",
     },
     {

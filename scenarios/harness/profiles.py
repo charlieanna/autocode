@@ -413,6 +413,31 @@ PROFILES["kilo-tiers-triage-raise"] = {
     **PROFILES["kilo-tiers"],
     "triage": {"at": "requirements", "family": "kilo", "model": "openai/gpt-5.6-sol", "floor": True},
 }
+# Antigravity CLI (agy) on a signed-in Google account, Gemini models only: AutoCode's own agy routes
+# (tools/providers/agy.py DEFAULT_MODELS: Gemini 4 Hydrogen drafts and builds, Gemini 4 Neon reviews, tests and
+# completes, all at medium), the Investigator on Neon.
+PROFILES["agy-tiers"] = {
+    "provider": "agy",
+    "models": {
+        "requirements": "gemini-4-hydrogen",
+        "planner": "gemini-4-hydrogen",
+        "reviewer": "gemini-4-neon",
+        "builder": "gemini-4-hydrogen",
+        "validator": "gemini-4-neon",
+        "resolver": "gemini-4-neon",
+        "completion": "gemini-4-neon",
+    },
+    "effort": {
+        stage: "medium"
+        for stage in ("requirements", "planner", "reviewer", "builder", "validator", "resolver", "completion")
+    },
+    "extra": ["--max-stage-seconds", "1200", "--investigator-model", "gemini-4-neon"],
+}
+# Raise-only triage on the agy routes, asked of Gemini 4 Neon through agy.
+PROFILES["agy-tiers-triage-raise"] = {
+    **PROFILES["agy-tiers"],
+    "triage": {"at": "requirements", "family": "agy", "model": "gemini-4-neon", "floor": True},
+}
 
 # Ablation arm B (owner request 2026-11-30): a lean flow on the claude-tiers routes. Requirements, the Planner and
 # the Builder as in claude-tiers, with no Plan Reviewer on the first draft and one combined testing/completion

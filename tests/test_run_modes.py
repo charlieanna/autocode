@@ -46,7 +46,7 @@ class RunModeListTests(unittest.TestCase):
             self.assertEqual({"id", "label", "description", "start_args", "spend_confirmation"}, set(mode))
             self.assertTrue(all(word.startswith("--") for word in mode["start_args"]), mode)
             self.assertNotIn("--no-spec-first", mode["start_args"], "no mode skips the Requirements conversation")
-        self.assertEqual(["--joint-planning", "--spec-first"], listed["modes"][1]["start_args"])
+        self.assertEqual(["--joint-planning", "--spec-first", "--no-auto-lane"], listed["modes"][1]["start_args"])
         self.assertEqual(["planning"] * 5, [mode["spend_confirmation"] for mode in listed["modes"]])
 
     def test_a_listed_mode_cannot_be_changed_through_the_view(self):
