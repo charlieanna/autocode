@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 try:
     from . import autocode_acceptance_tests_job as acceptance_tests_job
     from . import autocode_builder_policy as builder_policy
+    from . import autocode_execution_rejection_retry as execution_rejection_retry
     from . import autocode_goals as goals
     from . import autocode_report_repair_queue as report_repair_queue
     from . import autocode_resolve_repair_job as resolve_repair_job
@@ -36,6 +37,7 @@ try:
 except ImportError:
     import autocode_acceptance_tests_job as acceptance_tests_job
     import autocode_builder_policy as builder_policy
+    import autocode_execution_rejection_retry as execution_rejection_retry
     import autocode_goals as goals
     import autocode_report_repair_queue as report_repair_queue
     import autocode_resolve_repair_job as resolve_repair_job
@@ -163,5 +165,9 @@ def reroute(state: RunState, record: dict, error: Exception) -> bool:
         )
         return True
     if kind == "missing_execution" and stage in EXECUTION_STAGES:
+        if stage in execution_rejection_retry.TESTER_STAGES and execution_rejection_retry.queue_tester_rerun(
+            state, record, error
+        ):
+            return True
         return resolve_repair_job.queue_missing_execution(state, record, error)
     return False

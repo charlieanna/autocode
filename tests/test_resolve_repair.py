@@ -561,7 +561,8 @@ class ResolveRepairTests(unittest.TestCase):
         self.assertEqual("resolve_repair", self.state["next_stage"])
         self.assertEqual("PAUSED_BUILDER_RETRY_LIMIT", self.state["resolve_repair_request"]["pause_status"])
 
-        # missing_execution routes directly to resolve_repair, and rerun is bounded to 1 per revision
+        # missing_execution on the tester route goes to one fresh full tester retry carrying the
+        # rejection text (its stage has the tools to run the missing probe), not to resolve_repair
         self.state.pop("resolve_repair_request", None)
         self.state["builder_retries"] = {}
         self.state["next_stage"] = "tester"
@@ -569,6 +570,21 @@ class ResolveRepairTests(unittest.TestCase):
         miss_err = ValueError("Technically passing validation lacks successful executed checks")
         self.assertEqual("missing_execution", repair_triage.classify_rejection(self.state, tester_unrun, miss_err))
         self.assertTrue(rejection_route.reroute(self.state, tester_unrun, miss_err, lambda *a, **k: None))
+        self.assertEqual("tester", self.state["next_stage"])
+        self.assertIn("lacks successful executed checks", self.state["next_action"])
+        self.assertNotIn("resolve_repair_request", self.state)
+        reruns = [row for row in self.state["resolve_repair_history"] if row.get("kind") == "missing_execution"]
+        self.assertEqual(1, len(reruns))
+        self.assertEqual("tester", reruns[0]["stage"])
+        # Second missing_execution on same stage & source_revision is refused
+        before = copy.deepcopy(self.state)
+        self.assertFalse(rejection_route.reroute(self.state, tester_unrun, miss_err, lambda *a, **k: None))
+        self.assertEqual(before, self.state)
+        self.assertFalse(resolve_repair_job.queue_missing_execution(self.state, tester_unrun, miss_err))
+
+        # Other execution stages (builder) keep the resolver diagnosis path and its rerun action
+        builder_unrun = self._stage_files("builder-unrun", stage="builder", role="builder", report_obj={}, commands=[])
+        self.assertTrue(rejection_route.reroute(self.state, builder_unrun, miss_err, lambda *a, **k: None))
         self.assertEqual("resolve_repair", self.state["next_stage"])
         rt, _ = self._stub_runtime()
         autopilot.apply_result(
@@ -576,7 +592,7 @@ class ResolveRepairTests(unittest.TestCase):
             self.state,
             "resolve_repair",
             {
-                "diagnosis": "Tester never ran pytest",
+                "diagnosis": "Builder never ran the build commands",
                 "action": "rerun_missing_execution",
                 "repaired_report_json": "",
                 "guidance": "Run pytest -q from repo root.",
@@ -590,9 +606,7 @@ class ResolveRepairTests(unittest.TestCase):
             self.root,
             self.run_dir,
         )
-        self.assertEqual("tester", self.state["next_stage"])
-        # Second missing_execution on same stage & source_revision is refused
-        self.assertFalse(resolve_repair_job.queue_missing_execution(self.state, tester_unrun, miss_err))
+        self.assertEqual("builder", self.state["next_stage"])
 
     def test_triage_leaves_a_false_report_to_its_route_and_bounds_builder_send_backs(self):
         # A check reported as passing that fails the clean replay is a false report, not a failing
