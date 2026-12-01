@@ -81,6 +81,8 @@ INSTRUCTIONS = (
     "Do not change or commit in the run's worktree or on its branch, even after it completes: report what you "
     "find, and a fix is a follow-up or a new task the person asks for. "
     "When a finished run offers pull_request, open it with action open_pr only when the person asks. "
+    "When a finished run's workflow is discuss (a question answered, nothing changed), give the person the "
+    "Answer in autocode_evidence in full, with the files it cites and what it could not settle. "
     "The run works in the background: "
     "while working is "
     "true, nothing is needed yet; call autocode_status with wait_seconds below your tool time limit (for example "

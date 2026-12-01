@@ -570,6 +570,33 @@ class EvidenceDocumentTests(unittest.TestCase):
         self.assertIn("Outcome: answered", document.render(report))
         self.assertIn("No independent check replay recorded", document.render(report))
 
+    def test_a_discussion_answer_is_shown_as_written_and_never_read_as_report_markdown(self):
+        answer = "The cause is `disabled()`:\n\n```python\nset_run_validators(True)\n```\n\n## Acceptance criteria\n| x | y |"
+        view = {
+            "status": "TASK_COMPLETE",
+            "workflow": "discuss",
+            "evidence": {
+                "workflow_result": {
+                    "outcome": "answered",
+                    "artifact": None,
+                    "artifact_sha256": None,
+                    "summary": "Requirements answered in the conversation",
+                    "answer": answer,
+                }
+            },
+        }
+        report = value(view)
+        util.validate_schema(report, util.read(Path(document.SCHEMA_PATH)))
+        lines = document.render(report).splitlines()
+        start = lines.index("### Answer") + 2
+        self.assertEqual(
+            ["````text", *answer.splitlines(), "````"], lines[start : start + len(answer.splitlines()) + 2]
+        )
+        self.assertEqual(1, lines.count("| ID | Criterion | Result | Evidence |"))
+        without = copy.deepcopy(view)
+        del without["evidence"]["workflow_result"]["answer"]
+        self.assertNotIn("### Answer", document.render(value(without)))
+
 
 APPROVER = {"git_user_name": "Ana Example", "git_user_email": "ana@example.test", "host": "desk-7"}
 UNVERIFIED_APPROVER = (
