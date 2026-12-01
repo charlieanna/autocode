@@ -18,6 +18,12 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Changed
 
+- **A question asked through a coding agent now comes back with its answer.** When you ask AutoCode a
+  question through `autocode agent-step` or `autocode mcp` ("why does this test fail? don't change
+  anything"), Requirements answers it and nothing is changed. The evidence report those clients read now
+  carries that answer under "Answer" in its Workflow result; before, it said only "Outcome: answered", so
+  the agent had nothing to show you. The skill and MCP instructions say to give you the answer in full.
+
 - **Smaller Completion Reviewer prompts.** The runner's bookkeeping for each replayed check (loaded
   modules, the supervising process tree, scheduling detail) and the protected-test file inventories now
   sit in the run's hash-pinned context artifact instead of inline. Every verdict, exit code, test result

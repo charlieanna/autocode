@@ -183,6 +183,11 @@ own branch, in the worktree `worktree.path` names (`worktree.branch`); the
 person's folder is not changed. Tell the person to read the branch's diff
 (`$STEP changes`) before merging it: the evidence is not proof.
 
+When `workflow` is `discuss` (the person asked a question, such as why something
+is broken, and nothing was to be changed), there is no branch or diff: give the
+person the report's **Answer** in full, with the files it cites and anything it
+says it could not settle.
+
 When `pull_request` is offered (the project's remote is on GitHub) and the person asks
 for a pull request, open it: the step pushes the run's branch and opens a draft pull
 request with the run's evidence, or updates the one it opened, and merges nothing.

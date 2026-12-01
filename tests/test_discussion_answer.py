@@ -17,10 +17,14 @@ from pathlib import Path
 from unittest import mock
 
 import autocode_discussion_answer as discussion_answer
+import autocode_evidence_document as evidence_document
+import autocode_evidence_provenance as evidence_provenance
 import autocode_report_check as report_check
 import autocode_requirements_answer as requirements_answer
 import autocode_requirements_faults as requirements_faults
 import autocode_requirements_handoff as handoff
+import autocode_run_view as run_view
+import autocode_util as util
 
 TASK = (
     "Read-only review: determine whether the DK worker stages nameserver writes "
@@ -180,6 +184,23 @@ class AcceptanceGateTests(unittest.TestCase):
             {"claim": FINDING, "source": "app/worker.py:40-52", "example": "", "probe": ""}, state["answer"]["evidence"]
         )
         self.assertIn(FINDING, requirements_answer.render(state))
+
+    def test_the_evidence_report_an_agent_reads_carries_the_answer(self):
+        # agent-step `evidence` and MCP autocode_evidence hand a client only this report; before, it said
+        # "Outcome: answered" and the client had no answer to show the person.
+        state = self.accept(answered())
+        result = run_view.workflow_result(state)
+        self.assertEqual(state["answer"]["answer"], result["answer"])
+        report = evidence_document.build(
+            {"status": "TASK_COMPLETE", "workflow": "discuss", "evidence": {"workflow_result": result}},
+            run_identity="run",
+            completed_at=None,
+            provenance=evidence_provenance.configured({}),
+            binding="bound",
+        )
+        util.validate_schema(report, util.read(Path(evidence_document.SCHEMA_PATH)))
+        markdown = evidence_document.render(report)
+        self.assertIn(FINDING, markdown.split("### Answer", 1)[1].split("## Acceptance criteria", 1)[0])
 
     def test_supported_negative_finding_completes(self):
         for statement in (
