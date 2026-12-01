@@ -28,6 +28,18 @@ PR template asks for an entry here; a change without one is incomplete.
 
 - **Agent-client rough edges from a Cursor run** ([agent step](docs/agent-step.md)): right after an answer or approval, `agent-step` no longer hands back the saved checkpoint's `--no-chat` command (which would start a second controller) while its background work picks the run up; it says the run continues in the background (#4302). A running run's status view no longer shows the stop reason of the question it just settled (#4303). `autocode doctor` no longer says "not ready" for a Codex billing override when new runs don't use the Codex engine; it is a warning (#4304). The skill's wait examples fit Cursor's 30-second shell limit and say how to pick a wait for each client (#4306). An `agent-step` summary names the stop's token as `token`, with the variable a `-` reads it from, for an answer or an approval alike (#4317), and `answer` takes the `QUESTION_ID=TEXT` and `--resolver-token` shape the view's `next_command` writes (#4314). A decision passed on while the controller that saved the stop is still exiting waits for it, instead of being refused with "Existing run process N is active" (#4330). The protected-test check no longer blames a change for a package or module that did not build or import on the unchanged base either (Go's `[build failed]`, a Python module that does not import), which ended runs (#4326).
 
+- **A plan that lists a check its own criteria say must fail is sent back to its author.** A plan that says
+  `go run ./cmd/contains 10 20 20` "exits 1" and also lists that bare command as a check (which the runner replays as
+  a check that must exit 0) is refused when the Planner, Completion Reviewer or Resolver writes it, and
+  `autocode report-check` names it, with the form the runner asserts ("run `X` and assert exit 1"). Before, the
+  approved plan refused every review of correct code, and the run paused.
+
+- **A review that copies a criterion with its escapes decoded is no longer refused as a criteria change.** A
+  stage that repeats an approved acceptance criterion with `\n` written as a newline (or `\"` as `"`) is read
+  with the approved wording, and the stage records which ones. `autocode report-check` now names a criterion
+  whose wording really differs, so the stage copies it again before it finishes; the runner still refuses a
+  real change, and its message names the stage that made it.
+
 - **A task no longer stalls when one of the project's existing tests already fails before the change, on Go, node:test, Jest, Vitest and JUnit-report projects.** The check that the change kept every original test passing excused such a test only on Python: it compared the unchanged code's raw output with the change's per-test report, which never matched. It now runs the unchanged code the same way and compares test by test, so a test that fails there too (cobra's `TestFailGenFishCompletionFile` when tests run as root) is recorded as already failing, while a test that passed before and fails, skips or goes missing with the change still blocks it.
 
 ### Removed
