@@ -494,6 +494,57 @@ class AgentStepTests(unittest.TestCase):
             ):
                 self.step.start("Add a --json flag", mode="fastest")
 
+    def test_ac1_start_only_flags_only_on_start(self):
+        # drive() passed AgentStep.options as the run's own, so the first advance re-sent start-only
+        # flags such as --role-transport tester=agy and the CLI refused them ("saved tools are
+        # immutable"). They belong to the start invocation alone, through start_options.
+        invocations = []
+
+        class Proc:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        def invoke(name, *args, **_):
+            invocations.append((name, args))
+            if name == "start":  # the launch saves the run at the destination the request names
+                requested = Path(args[args.index("--new-run-dir") + 1])
+                requested.mkdir(parents=True, exist_ok=True)
+                (requested / "state.json").write_text("{}", encoding="utf-8")
+            return Proc()
+
+        seen = []
+
+        def status(*_, **__):
+            seen.append(1)
+            if len(seen) == 1:  # a plain continue: the ordinary relaunch, which re-sends the run's options
+                return {
+                    "status": "WORKING",
+                    "done": False,
+                    "next_stage": "tester",
+                    "iteration": 1,
+                    "phase": "build",
+                    "needs": {"kind": "continue"},
+                }
+            return {"status": "TASK_COMPLETE", "done": True, "needs": None}
+
+        step = agent_step.AgentStep(self.workspace, ("--role-transport", "tester=agy"), spawn=agent_step.in_process)
+        with (
+            mock.patch.object(taskrun.TaskRun, "_invoke", side_effect=invoke),
+            mock.patch.object(taskrun.TaskRun, "status", side_effect=status),
+            mock.patch.object(agent_step.AgentStep, "_list", side_effect=self.listed),
+        ):
+            summary = step.start("Fix it")
+        starts = [args for name, args in invocations if name == "start"]
+        advances = [args for name, args in invocations if name == "advance"]
+        self.assertEqual(1, len(starts), invocations)
+        self.assertEqual(1, len(advances), invocations)
+        self.assertIn("--role-transport", starts[0])
+        self.assertIn("tester=agy", starts[0])
+        self.assertIn("--build-in-worktree", starts[0])  # the mode's and place's start args ride along
+        self.assertEqual(("--no-chat",), advances[0])  # the run's stored options are empty: no start-only flag
+        self.assertEqual("stopped", summary["background"]["state"])
+
     def test_the_lists_a_start_reads_are_the_cores_own(self):
         # The flags come from `autocode modes list --json` and `worktrees list --json`, read here, never typed in.
         read = []
