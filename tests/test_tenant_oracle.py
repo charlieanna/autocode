@@ -38,8 +38,10 @@ class TenantDocumentationOracleTests(unittest.TestCase):
             )
             behavior = oracle.Check("behavior_control", False, "retained failure")
             with mock.patch.object(oracle, "python_change_checks", return_value=[behavior]) as check_behavior:
-                result = oracle.check(project, SCENARIO, {"view": {"workflow": "build"}})
-            check_behavior.assert_called_once_with(project, SCENARIO, "app")
+                run = {"view": {"workflow": "build"}}
+                result = oracle.check(project, SCENARIO, run)
+            # The run is passed on, so a test the approved plan replaces is not counted as lost.
+            check_behavior.assert_called_once_with(project, SCENARIO, "app", run=run)
             self.assertIs(result[0], behavior)
             self.assertEqual(result[-1].name, "workflow_recognized")
             self.assertTrue(result[-1].ok)
