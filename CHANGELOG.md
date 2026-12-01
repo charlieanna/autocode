@@ -26,6 +26,11 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **On the fast lane, a change whose regression proof fails goes straight back to the Builder.** With the combined
+  review (the fast lane, and Auto's fast lane), a failing proof used to wait for the combined review to relay it,
+  which often ended in a pause. It now goes to the Builder once, and then to the failure Investigator, before the
+  combined review, as it already did before a separate Tester.
+
 - **A plan that lists a check its own criteria say must fail is sent back to its author.** A plan that says
   `go run ./cmd/contains 10 20 20` "exits 1" and also lists that bare command as a check (which the runner replays as
   a check that must exit 0) is refused when the Planner, Completion Reviewer or Resolver writes it, and
