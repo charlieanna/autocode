@@ -1881,13 +1881,21 @@ def _proving(
             + [Path(dependencies["dependencies_from"]) / path for path in result.get("ignored_test_files") or []],
         )
         named = [test for key in ("fail_to_pass", "pass_to_pass", "not_run_on_base") for test in proof.get(key) or []]
+        # An existing test in a file the change leaves alone that failed on the base suite and passes now.
+        restored = untouched(
+            result.get("suite_fail_to_pass") or [],
+            [Path(workspace) / path for path in changed]
+            + [Path(dependencies["dependencies_from"]) / path for path in result.get("ignored_test_files") or []],
+        )
         # A node:test id names its file relative to where its command ran: a package's own commands run there.
         package, commands = package_scope.of(state.get("settings")), proof.get("commands") or {}
         targeted = commands.get("regression") or commands.get("suite")
         refused = (
             {
                 **wrapped_runner.refusals(package_scope.ids_root(workspace, package, targeted), named),
-                **wrapped_runner.refusals(package_scope.ids_root(workspace, package, commands.get("suite")), suite),
+                **wrapped_runner.refusals(
+                    package_scope.ids_root(workspace, package, commands.get("suite")), [*suite, *restored]
+                ),
             }
             if due
             else {}
@@ -1906,6 +1914,7 @@ def _proving(
             [case for case in due if case["id"] not in follow_up_ids],
             refused,
             suite_passing=suite,
+            suite_restored=restored,
             failing=result.get("failed_on_candidate") or [],
             ignored=result.get("ignored_test_files") or [],
             by_id=bool(result.get("no_test_changed")),
@@ -2098,7 +2107,17 @@ CHANGED_GUARD = (
 
 
 def check_cases(
-    proof, cases, refused=None, *, suite_passing=(), failing=(), ignored=(), by_id=False, incomplete=False, others=()
+    proof,
+    cases,
+    refused=None,
+    *,
+    suite_passing=(),
+    suite_restored=(),
+    failing=(),
+    ignored=(),
+    by_id=False,
+    incomplete=False,
+    others=(),
 ):
     """Each English test case needs a test named after it.
 
@@ -2129,6 +2148,12 @@ def check_cases(
     bug fix). ``incomplete``: the suite run on the original code with the
     change's test files did not finish, so a preserve case that names its test
     and is left without one is unproven rather than refuted.
+
+    ``suite_restored`` is the whole suite's tests that failed on the pristine base and pass on the candidate,
+    in files the change leaves alone (untouched): a restore case that names its test exactly, and has none in
+    fail_to_pass, may be proven by one (the fix also changed another test file, so the targeted run has no flip
+    of its own). A case matched by its id alone never is, a refused test never is, and with any ``ignored``
+    file the whole suite is not consulted, as for a preserve case.
 
     ``others`` are the guard suites of other projects (autocode_companion_suites.guard_suites, as
     _run_guard_suites reports them): a preserve case that names its test exactly and has none in the proof's
@@ -2162,6 +2187,7 @@ def check_cases(
         *(proof.get("pass_to_pass") or []),
         *(proof.get("not_run_on_base") or []),
         *suite_passing,
+        *suite_restored,
         *failing,
         *refused,
     ]
@@ -2202,6 +2228,16 @@ def check_cases(
                     f"Test case {case['id']}'s test {', '.join(found)} did not pass on the original code and passes "
                     f"with the change in the suite of {other['where']} (`{other['command']}`), which the proof's "
                     "suite cannot run"
+                ]
+    restored = usable(suite_restored)
+    for case in restore:
+        if case.get("test_name") and not proof["case_tests"][case["id"]] and not ignored:
+            found = test_cases.match_cases([case], restored, framework=framework)[case["id"]]
+            if found:
+                proof["case_tests"][case["id"]] = found
+                proof["notes"] = list(proof.get("notes") or []) + [
+                    f"Test case {case['id']}'s test {', '.join(found)} did not pass on the original code and passes "
+                    "with the change in the suite run, in a file the change leaves alone"
                 ]
     suite_ids = usable(suite_passing)
     for case in preserve:

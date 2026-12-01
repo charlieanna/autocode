@@ -1,6 +1,7 @@
 """The failed-verification summary a Builder reads (autocode_verify_result.feedback)."""
 
 import unittest
+from types import SimpleNamespace
 
 import autocode_verify as verify
 import autocode_verify_result as verify_result
@@ -52,6 +53,38 @@ class FeedbackCase(unittest.TestCase):
         self.assertNotIn("Note:", text)
         self.assertNotIn("Fail-to-pass", text)
         self.assertNotIn("- FAIL", text)
+
+    def test_ac9_assembled_result_carries_suite_fail_to_pass(self):
+        run = SimpleNamespace(
+            proof={"fail_to_pass": ["t.New.added"], "suite_fail_to_pass": ["tests/test_old.py::test_x"]},
+            base_suite=None,
+            base="abc123",
+            base_patch=None,
+            changes={"greet.py": "modified"},
+            commands={
+                "suite": "python -m unittest",
+                "suite_source": "detected",
+                "regression": "x",
+                "regression_source": "y",
+            },
+            framework=None,
+            fail=[],
+            unverified=[],
+            notes=[],
+            review_reasons=[],
+            existing_guards=False,
+            checks={},
+        )
+        result = verify_result.assemble(
+            run,
+            verdict=verify.PASS,
+            source_revision="abc123",
+            test_files=["tests/test_old.py"],
+            source_files=["greet.py"],
+            stats={},
+            ignored_test_files=[],
+        )
+        self.assertEqual(["tests/test_old.py::test_x"], result["suite_fail_to_pass"])
 
     def test_verify_keeps_its_public_name(self):
         self.assertIs(verify_result.feedback, verify.feedback)
