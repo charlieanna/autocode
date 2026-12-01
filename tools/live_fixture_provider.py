@@ -362,6 +362,10 @@ def _planning_contract(repair_error: str = "") -> dict:
 
 
 def _write_files() -> list[str]:
+    if os.environ.get("LIVE_FIXTURE_FIRST_BUILD_UNTESTED") == "1" and not Path("greet.py").exists():
+        # The first Builder source ships the code without its tests, so its regression proof fails.
+        Path("greet.py").write_text(GREET_PY)
+        return ["greet.py"]
     Path("greet.py").write_text(GREET_PY)
     Path("test_greet.py").write_text(_fixture_tests())
     Path("README.md").write_text(README_MD)

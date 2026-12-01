@@ -255,12 +255,13 @@ def _reconcile_preservation_review(state: RunState, workspace, run_dir):
 
 
 def _proof_routing(state: RunState) -> bool:
-    """Runs whose unproven regression is carried by a runner finding (autocode_proof_findings)."""
-    try:
-        from . import autocode_workflow as workflow
-    except ImportError:
-        import autocode_workflow as workflow
-    return state.get("version", 2) >= 3 and not workflow.enabled(state)
+    """Runs whose unproven regression is carried by a runner finding (autocode_proof_findings).
+
+    The combined review (``--review-routing combined``, the fast lane) is one of them: its checkpoint stands in
+    for the Tester, so a proof that does not pass goes to the Builder before it as before a Tester (#4211). It was
+    left out, and a fast-lane run's failing proof waited for the combined review to relay it (2026-12-01).
+    """
+    return state.get("version", 2) >= 3
 
 
 def _reconcile_proof_finding(state: RunState, workspace):

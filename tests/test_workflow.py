@@ -419,7 +419,13 @@ class WorkflowSubprocessTests(unittest.TestCase):
             for r in state["stages"]
             if r["stage"] in ("builder", "tester", "review_completion", "review_checkpoint")
         ]
-        self.assertEqual(["builder", "review_checkpoint", "builder", "review_checkpoint"], stages)
+        # The first source has no regression test, so its proof fails and goes straight back to the Builder
+        # before the checkpoint, as it does before a Tester (#4211); the checkpoint then asks for rework.
+        self.assertEqual(["builder", "builder", "review_checkpoint", "builder", "review_checkpoint"], stages)
+        ledger = [
+            row for row in state["findings_ledger"] if row.get("source") == "runner" and row.get("builder_rounds")
+        ]
+        self.assertEqual((1, "resolved"), (len(ledger[0]["builder_rounds"]), ledger[0]["status"]))
 
     def test_provider_quota_keeps_checkpoint_and_does_not_call_sol(self):
         run = self.prepare("no-human")
