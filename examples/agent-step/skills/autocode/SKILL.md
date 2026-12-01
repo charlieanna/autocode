@@ -29,8 +29,9 @@ start and supervise, or use AutoCode's MCP server instead (`codex mcp add autoco
 Each step prints one JSON summary of the run: `run_dir`, `working`, `status`,
 `done`, `pause_category_label`, `needs`, `next_command`, `progress`,
 `explanation`, `worktree` (where the run changes files), `pause` (the pause a
-working run offers), `pull_request` (a finished run's pull request step), and `plan`
-while a plan waits for approval. A step that is
+working run offers), `pull_request` (a finished run's pull request step), `token`
+(the token the stop's step takes, for an answer or an approval alike, with `token_variable`,
+the variable a `-` reads it from), and `plan` while a plan waits for approval. A step that is
 refused exits 1 and says why on stderr. Run steps from the repository root, or
 add `--workspace PATH`. After a start, add `--run-dir RUN` with the `run_dir` it
 printed to every later step (for example `$STEP status --run-dir RUN --wait 25`): once

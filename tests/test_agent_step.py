@@ -222,11 +222,24 @@ class SkillCommandLineTests(StepCommandLine):
         self.assertIn("exact current AutoResolver request and token", stale.stderr)
         self.assertEqual(asked["needs"], self.summary("status")["needs"])
 
-        token = {"AUTOCODE_RESOLVER_TOKEN": asked["needs"]["resolver_token"]}
+        # #4317: one `token` field names the token whatever the stop, and where '-' reads it from. #4314: the
+        # answer takes the QUESTION_ID=TEXT and --resolver-token shapes the view's next_command writes.
+        self.assertEqual(
+            (asked["needs"]["resolver_token"], "AUTOCODE_RESOLVER_TOKEN"), (asked["token"], asked["token_variable"])
+        )
         planned = self.summary(
-            "answer", question["id"], question["options"][0], "--token", "-", "--wait", WAIT, env=token
+            "answer",
+            f"{question['id']}={question['options'][0]}",
+            "--resolver-token",
+            "-",
+            "--wait",
+            WAIT,
+            env={asked["token_variable"]: asked["token"]},
         )
         self.assertEqual("approve_plan", planned["needs"]["kind"], planned)
+        self.assertEqual(
+            (planned["needs"]["token"], "AUTOCODE_APPROVE_GOAL_TOKEN"), (planned["token"], planned["token_variable"])
+        )
         self.assertEqual("your_decision", planned["pause_category"])
         self.assertIn("Approval token: " + planned["needs"]["token"], planned["plan"])
         self.assertIn("--approve-goal", planned["next_command"])
@@ -237,11 +250,10 @@ class SkillCommandLineTests(StepCommandLine):
         worktree = in_own_worktree(self, planned, self.workspace)
         self.assertFalse((worktree / "greet.py").exists(), "nothing is built before the person approves")
 
-        done = self.summary(
-            "approve", "-", "--wait", WAIT, env={"AUTOCODE_APPROVE_GOAL_TOKEN": planned["needs"]["token"]}
-        )
+        done = self.summary("approve", "-", "--wait", WAIT, env={planned["token_variable"]: planned["token"]})
         self.assertEqual(("TASK_COMPLETE", True, False), (done["status"], done["done"], done["working"]), done)
         self.assertIsNone(done["next_command"])
+        self.assertEqual((None, None), (done["token"], done["token_variable"]))
         self.assertNotIn("plan", done)
         state = json.loads((Path(done["run_dir"]) / "state.json").read_text(encoding="utf-8"))
         self.assertTrue(state["settings"]["spec_first"])
@@ -880,6 +892,30 @@ class WhereOptionsTests(unittest.TestCase):
         self.assertEqual(("RUN", "W"), (before.run_dir, before.workspace))
         self.assertEqual((None, "."), (parse(["evidence"]).run_dir, parse(["evidence"]).workspace))
         self.assertEqual("LATER", parse(["--run-dir", "EARLIER", "changes", "--run-dir", "LATER"]).run_dir)
+
+    def test_an_answer_takes_the_shape_the_views_next_command_writes(self):
+        # #4314: an agent adapting next_command's `--answer ID=ANSWER --resolver-token -` was refused with
+        # "the following arguments are required: question_id, text".
+        given = []
+        for argv, expected in (
+            (["answer", "decision-1=Run it with GOARCH=amd64", "--resolver-token", "t"], "Run it with GOARCH=amd64"),
+            (["answer", "decision-1", "Yes", "--token", "t"], "Yes"),
+        ):
+            with (
+                self.subTest(argv=argv),
+                mock.patch.object(agent_step.AgentStep, "respond", return_value={}) as respond,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(0, agent_step.main(argv))
+                given.append(respond.call_args.kwargs)
+                self.assertEqual(
+                    ("t", "decision-1", expected), (given[-1]["token"], given[-1]["question_id"], given[-1]["text"])
+                )
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), mock.patch.object(agent_step.AgentStep, "respond") as respond:
+            self.assertEqual(2, agent_step.main(["answer", "decision-1", "--token", "t"]))
+        respond.assert_not_called()
+        self.assertIn("QUESTION_ID=TEXT", err.getvalue())
 
     def test_a_run_named_after_the_step_is_the_run_acted_on(self):
         with tempfile.TemporaryDirectory() as folder:

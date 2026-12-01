@@ -33,6 +33,12 @@ offers) and `pull_request` (a finished run's pull request step), with the `progr
 waits for approval, the `plan` as `autocode --show-goal` prints it. The agent
 shows you these at each stop.
 
+The summary's `token` is the token the stop's step takes, whichever the stop (`needs.token`
+for an approval, `needs.resolver_token` for an answer), and `token_variable` names the
+environment variable a `-` reads it from; both are null while the run works or needs no token.
+`answer` also takes `QUESTION_ID=TEXT` and `--resolver-token`, the shape the view's
+`next_command` writes.
+
 - **Plan approval** (`needs.kind` `approve_plan`) takes `needs.token` from the view
   whose plan you approved. Approval authorizes AutoCode to change files, so the
   agent approves only when you say so; a token from an older plan is refused.
