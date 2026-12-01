@@ -26,6 +26,12 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **A review that copies a criterion with its escapes decoded is no longer refused as a criteria change.** A
+  stage that repeats an approved acceptance criterion with `\n` written as a newline (or `\"` as `"`) is read
+  with the approved wording, and the stage records which ones. `autocode report-check` now names a criterion
+  whose wording really differs, so the stage copies it again before it finishes; the runner still refuses a
+  real change, and its message names the stage that made it.
+
 - **A task no longer stalls when one of the project's existing tests already fails before the change, on Go, node:test, Jest, Vitest and JUnit-report projects.** The check that the change kept every original test passing excused such a test only on Python: it compared the unchanged code's raw output with the change's per-test report, which never matched. It now runs the unchanged code the same way and compares test by test, so a test that fails there too (cobra's `TestFailGenFishCompletionFile` when tests run as root) is recorded as already failing, while a test that passed before and fails, skips or goes missing with the change still blocks it.
 
 ### Removed
