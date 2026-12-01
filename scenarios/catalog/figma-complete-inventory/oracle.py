@@ -42,7 +42,7 @@ def check(project, scenario):
     # the same CLI an operator uses, in a scratch workspace with model calls refused.
     with scratch_copy(project) as copy:
         subprocess.run(["git", "init", "-q", str(copy)], check=True)
-        subprocess.run(["git", "-C", str(copy), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(copy), "add", "-A", "--force"], check=True)
         subprocess.run(
             [
                 "git",

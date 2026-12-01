@@ -1,7 +1,7 @@
 """Validate a conversation transfer under the task lock before any stage runs.
 
 Handoff ingestion writes conversation_handoff: its immutable source pointer
-lets the dashboard find the runner-owned conversation journal. A handoff contains
+lets a client find the runner-owned conversation journal. A handoff contains
 draft context and delivery receipts, never a goal approval. Validated explicit
 Build actions append their separate audit record to the existing user_events.
 """
@@ -83,7 +83,7 @@ def ingest(state: RunState, run_dir, workspace, source, *, existing_run=False, c
 
 
 def require_expected_goal(state: RunState, expected, *, token_for, is_approved):
-    """Reject a stale dashboard Build request without changing any state."""
+    """Reject a stale Build request without changing any state."""
     if expected is None:
         return
     contract = state.get("goal_contract")

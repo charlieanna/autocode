@@ -79,6 +79,11 @@ PR template asks for an entry here; a change without one is incomplete.
   macOS app started the controller as a script (both removed in #3109); run `autocode`
   instead. The docs no longer mention `autocode dashboard --provider` or the dashboard's
   model pickers.
+- **Code that only the retired browser dashboard used.** Its Planner draft contract and
+  `continuous-planner-contract.schema.json`, its conversation dispatch writers and route checks,
+  its role catalogue, the `updated_at` run-state key and a loader path for `providers/opencode.py`
+  are gone. Conversation handoffs and journals the dashboard saved still load and validate, and
+  `--conversation-handoff` works as before.
 
 ### Fixed
 

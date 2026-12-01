@@ -1,6 +1,6 @@
 """Saved recovery facts and exact-pause identity; no execution or file access.
 
-The public status view and dashboard use this projection. Actions describe the
+The public status view uses this projection. Actions describe the
 existing CLI controls, not permission to execute them. The runner rechecks its
 normal approval, liveness, scope and allowance gates under its lock.
 """

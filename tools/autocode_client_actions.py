@@ -1,7 +1,7 @@
 """Reading a status view's named actions, for a client that shows them to a person.
 
-A human-facing client (the terminal chat, the VS Code extension, the browser
-dashboard) takes only the action the status view names: ``view["next_command"]``,
+A human-facing client (the terminal chat, the channel bridge) takes only the
+action the status view names: ``view["next_command"]``,
 the optional ``view["chat"]["input"]`` message offer and the optional
 ``view["pause"]["next_command"]`` (docs/task-run.md), and a saved code step's
 ``compare`` and ``restore`` actions (``view["code_checkpoints"]``), and for a run in a change set
@@ -10,9 +10,9 @@ the view leaves to a person: a ``QUESTION=ANSWER`` or ``QUESTION=MODEL`` slot, a
 ``QUESTION=EFFORT`` slot limited to the levels ``needs.effort`` declares, or the one
 typed number a recovery offers. A command the client cannot take from the
 view alone is a ``ClientGap``, to fix in the CLI or the view, never to work around
-in the client. These are the rules ``vscode-extension/src/core/next-command.ts``
-and the headless conformance client (``scenarios/harness/conformance.py``) follow;
-the three must agree, so a person sees the same choices in every client.
+in the client. The headless conformance client (``scenarios/harness/conformance.py``)
+follows the same rules; the two must agree, so a person sees the same choices in every
+client.
 
 Pure functions over the view's JSON. Standard library only; nothing here imports
 AutoCode, reads ``state.json`` or launches a process.

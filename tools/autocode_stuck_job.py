@@ -1007,6 +1007,8 @@ def apply(
         fe = copy.deepcopy(request["failure_evidence"])
         if changed_code_gap:
             fe["changed_code_evidence"] = copy.deepcopy((fe.get("diagnosis") or {}).get("changed_code_evidence"))
+        if proof:
+            fe["regression_proof"] = copy.deepcopy(proof)
         fe["diagnosis"] = diag_payload
         return {
             **request,

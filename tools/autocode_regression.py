@@ -44,7 +44,6 @@ except ImportError:
 
 import contextlib
 import functools
-import re
 
 try:
     from . import autocode_source_scope as source_scope
@@ -2090,7 +2089,7 @@ def untouched(test_ids, files):
 def _variant(test):
     """The test a variant belongs to: its file or module and its own function, without parameters, a Go
     subtest, or the class that runs it (a mixin's test that two classes run is one test)."""
-    test = re.sub(r"\[.*\]$", "", test)
+    test = superseded_tests.project_kinds.strip_test_parameters(test)
     if "::" in test:
         container = test.split("::", 1)[0]
     else:

@@ -8,9 +8,8 @@ providers/opencode.py enforces), ``codex login status`` (autocode_support),
 launching it, and the model list a new run checks its default routes against
 (``opencode models``, as `autocode models` does; it can take up to a minute).
 It never reads credentials. OpenCode 1.x and 2.x both count as a ready engine;
-strict tool containment stays qualified only for OpenCode 1.18.33. The dashboard's
-setup screen (issue #36) is meant to show the same checks, so ``--json`` prints
-them as data.
+strict tool containment stays qualified only for OpenCode 1.18.33. ``--json``
+prints the same checks as data for a client or coding agent.
 
 Doctor passes only when the engine a new run uses is ready, resolved as the
 runner resolves it (autocode_configure): ``--engine codex`` runs Codex; without

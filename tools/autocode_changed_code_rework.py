@@ -225,6 +225,16 @@ def route(state: RunState, record, *, investigation_enabled, rejected=()):
     return True
 
 
+def _non_abandoned_builders(state: RunState) -> int:
+    return sum(
+        1
+        for item in (state.get("stages") or [])
+        if isinstance(item, dict)
+        and (item.get("original_stage") or item.get("stage")) == "builder"
+        and not item.get("abandoned")
+    )
+
+
 def diagnosed(state: RunState, evidence, diagnosis, investigator_record, action):
     """Carry a verified diagnosis into the exact Builder repair it classifies."""
     if action not in ("retry", "escalate"):
@@ -242,6 +252,7 @@ def diagnosed(state: RunState, evidence, diagnosis, investigator_record, action)
             "evidence_refs": diagnosis["evidence_refs"],
             "output": investigator_record["output"],
             "sha256": util.file_hash(investigator_record["output"]),
+            "prior_builders": _non_abandoned_builders(state),
         }
         state["next_action"] += "\nInvestigator: " + diagnosis["guidance"]
         state["iteration"] += 1
@@ -330,18 +341,28 @@ def owns_builder_round(state: RunState, revision):
     """True when the next Builder round is this module's own changed-line repair of ``revision``.
 
     The latest proof record is a Builder ``changed_code_rework`` of the current task and contract,
-    queued from an independent review of exactly this source, whose regression proof passed. A
-    recovery packet that the current task came from does not own that round: its incident was
-    fixed, and REPAIR_ROUNDS bounds this one (#2815).
+    queued from an independent review of exactly this source, whose regression proof passed (or its
+    one Investigator-classified continuation before the Builder runs). A recovery packet that the
+    current task came from does not own that round: its incident was fixed, and REPAIR_ROUNDS bounds
+    this one (#2815).
     """
     rows = state.get("regression_proofs") or []
     last = rows[-1] if rows else {}
     task, contract = state.get("current_task") or {}, state.get("goal_contract") or {}
     proof = state.get("regression_proof") or {}
+    inv = last.get("investigation") if isinstance(last, dict) else None
+    action_owned = isinstance(last, dict) and (
+        last.get("action") == "builder"
+        or (
+            last.get("action") == "investigator"
+            and isinstance(inv, dict)
+            and inv.get("prior_builders") == _non_abandoned_builders(state)
+            and guidance(state, revision) is not None
+        )
+    )
     return (
-        isinstance(last, dict)
+        action_owned
         and last.get("kind") == "changed_code_rework"
-        and last.get("action") == "builder"
         and bool(revision)
         and last.get("source_revision") == revision == proof.get("source_revision")
         and proof.get("verdict") == "PASS"

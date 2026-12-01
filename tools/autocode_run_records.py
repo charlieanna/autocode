@@ -173,7 +173,7 @@ def normalize_human_boundary(state: RunState, run_dir):
         proposal = state.get(resolver_human.PRIVATE)
     elif not proposal and not member_request and not refused_operational and waiting:
         # Explicit locked reconciliation of legacy decisions. Read-only status
-        # and dashboard projections never enter this writer path.
+        # projections never enter this writer path.
         request = copy.deepcopy(state.get("user_request") or {})
         questions = copy.deepcopy(state.get("pending_questions") or [])
         origin = {"stage": "legacy_decision_reconciliation"}

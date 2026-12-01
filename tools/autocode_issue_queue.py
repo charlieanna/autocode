@@ -13,8 +13,8 @@ and it starts the next one only while fewer than K of the project's issue runs a
 (`autocode runs`' own "working" bucket). A run waiting for a person uses no model, so it does not hold a
 slot: ten issues can all be waiting for their plans to be approved while at most K use models. A
 person's answer or approval continues its own run whatever the limit; the queue gates only new starts.
-It exits once every queued issue has started. A queue whose scheduler stopped (VS Code closed, the
-terminal ended) names `queue run` as its `next_command`, so any client can resume it.
+It exits once every queued issue has started. A queue whose scheduler stopped (the terminal ended, the
+host restarted) names `queue run` as its `next_command`, so any client can resume it.
 
 A layer over the task-run interface (docs/task-run.md): it starts runs only through `autocode issue
 start`, counts them only through `autocode runs --json`, and never reads a run's saved state. It decides

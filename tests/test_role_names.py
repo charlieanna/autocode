@@ -5,10 +5,11 @@ import copy
 import inspect
 import unittest
 
+import autocode_roles as roles
 import autocode_status
 import autopilot
 from autocode_jobs import STAGES
-from autocode_role_names import CATALOGUE, ROLES, role_name
+from autocode_role_names import STAGE_ALIASES, role_name
 from units.autoplanner import V2_STAGE_ROLES
 
 
@@ -25,7 +26,8 @@ class RoleNamesTests(unittest.TestCase):
                             for item in value.elts
                             if isinstance(item, ast.Constant) and isinstance(item.value, str)
                         )
-        self.assertFalse(declared - set(ROLES), "A dispatched job must never leak an internal name")
+        named = set(roles.STAGE_JOB) | set(STAGE_ALIASES)
+        self.assertFalse(declared - named, "A dispatched job must never leak an internal name")
         for stage in declared:
             with self.subTest(stage=stage):
                 self.assertTrue(role_name(stage))
@@ -64,20 +66,6 @@ class RoleNamesTests(unittest.TestCase):
             self.assertEqual(expected, role_name("review_checkpoint_report_repair", mode))
         self.assertEqual("Completion Reviewer", role_name("review_checkpoint"))
 
-    def test_registry_is_presentation_data_only(self):
-        self.assertEqual({"roles", "aliases", "stages", "modes"}, set(CATALOGUE))
-        for entry in CATALOGUE["stages"].values():
-            self.assertEqual({"role", "activity"}, set(entry))
-
-    def test_browser_names_are_derived_from_the_canonical_job_catalogue(self):
-        import autocode_roles as roles
-
-        for stage in roles.STAGE_JOB:
-            for mode in (None, *roles.VALIDATION_ROUTING_MODES, "glm_final_audit_v2"):
-                expected = roles.screen_name(stage, {"settings": {"workflow": {"mode": mode}}})
-                actual = CATALOGUE["modes"].get(mode, {}).get(stage) or CATALOGUE["stages"][stage]
-                self.assertEqual(expected, actual["role"])
-
     def test_v2_plan_revision_keeps_its_planner_identity(self):
         from units.autoplanner import V2_STAGES
 
@@ -91,5 +79,5 @@ class RoleNamesTests(unittest.TestCase):
         self.assertEqual(set(expected), set(V2_STAGES))
         for stage, speaker in expected.items():
             with self.subTest(stage=stage):
-                self.assertEqual(speaker, CATALOGUE["stages"][stage]["role"])
+                self.assertEqual(speaker, role_name(stage))
                 self.assertEqual(speaker, role_name(stage + "_report_repair"))
