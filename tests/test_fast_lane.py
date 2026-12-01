@@ -92,6 +92,24 @@ class FastLaneCliTests(unittest.TestCase):
         self.assertIn("regression_proof", stages, "the regression proof still runs")
         self.assertEqual("PASS", state["validation"]["verdict"])
 
+    def test_a_source_whose_proof_fails_goes_back_to_the_builder_before_the_combined_review(self):
+        # A fast-lane run's failing proof waited for the combined review to relay it (stage ablation, 2026-12-01):
+        # the Builder round that precedes a Tester (#4211) did not precede the combined review.
+        shown = self.start("clear")
+        env = {"AUTOCODE_APPROVE_GOAL_TOKEN": shown["needs"]["token"], "LIVE_FIXTURE_FIRST_BUILD_UNTESTED": "1"}
+        approved = self.cli("--run-dir", str(self.run_dir), "--approve-goal", "-", env=env)
+        self.assertEqual(0, approved.returncode, approved.stdout + approved.stderr)
+        done = self.cli("--run-dir", str(self.run_dir), "--no-chat", env=env)
+        self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+        state = json.loads((self.run_dir / "state.json").read_text())
+        self.assertEqual("TASK_COMPLETE", state["status"])
+        work = [stage for stage in self.stages() if stage in ("builder", *REVIEWS)]
+        self.assertEqual(["builder", "builder", "review_checkpoint"], work)
+        (row,) = [
+            row for row in state["findings_ledger"] if row.get("source") == "runner" and row.get("builder_rounds")
+        ]
+        self.assertEqual((1, "resolved"), (len(row["builder_rounds"]), row["status"]))
+
     def test_a_request_requirements_did_not_judge_clear_still_skips_the_plan_review_the_person_chose_to_skip(self):
         shown = self.start("vague")
         self.assertEqual("approve_plan", shown["needs"]["kind"], shown["needs"])
