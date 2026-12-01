@@ -26,6 +26,9 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **Regression proofs preserve approved runner environments.** Go and other runner-owned proof
+  commands now retain literal leading environment assignments from the approved test command,
+  including when stability checks narrow the Go test selection.
 - **A task no longer stalls when one of the project's existing tests already fails before the change, on Go, node:test, Jest, Vitest and JUnit-report projects.** The check that the change kept every original test passing excused such a test only on Python: it compared the unchanged code's raw output with the change's per-test report, which never matched. It now runs the unchanged code the same way and compares test by test, so a test that fails there too (cobra's `TestFailGenFishCompletionFile` when tests run as root) is recorded as already failing, while a test that passed before and fails, skips or goes missing with the change still blocks it.
 
 ### Removed
