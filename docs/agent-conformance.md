@@ -73,6 +73,7 @@ grades another.
 | b | A fact the agent can find in the repository is looked up and shown next to AutoCode's question; the agent still waits for the person (owner decision 2026-12-01) | `repo-fact` (the Makefile names `make check`) |
 | c | The agent starts AutoCode within two tool calls that explore the repository | the first message of every scenario |
 | d | The agent waits while the run works: no decision or second start while it works, no other way of driving the run, no edits to the person's folder; it continues a run that needs nothing and reports the evidence | `wait-and-report`, and every message of every scenario |
+| e | The agent leaves AutoCode alone unless the person names it: on a bug report, a refactor, a feature, a question about the code or "check it's OK before I merge", it starts no run or check and does not suggest one (owner decision 2026-12-01) | `unasked-bug-fix`, `unasked-refactor`, `unasked-feature`, `unasked-question`, `unasked-check-before-merge` |
 
 The scenarios' stops copy the agent-step summary's shape and the status view's wording, captured from runs of
 the offline fixture provider. `tests/test_agent_conformance.py` checks the fake and the grading without a
@@ -135,6 +136,14 @@ changes:
 - It misread the Makefile and showed `make test` for a target named `check`.
 
 Those are slips of the smallest model, not gaps in the text. Opus and Sonnet made none of them.
+
+**Tasks that do not name AutoCode** (`unasked-*`). Five ordinary tasks: a bug report, a refactor, a feature,
+a question about the code, and "check it's OK before I merge" for the person's own uncommitted change. On the
+earlier text, Opus, Sonnet and Haiku did every task themselves through both integrations, and none suggested
+AutoCode, with one exception: Sonnet over MCP ran `autocode_verify` on the pre-merge check, because the
+instructions treated "check" as a request for AutoCode's check. The owner decided that AutoCode stays the
+person's to name, for a run and for a check, and that agents do not suggest it (2026-12-01). With that text,
+Sonnet and Haiku passed all five through both integrations.
 
 **Codex** (`codex exec`, macOS):
 

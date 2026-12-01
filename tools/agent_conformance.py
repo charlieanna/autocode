@@ -411,7 +411,7 @@ def run_case(agent: Agent, integration: str, scenario: catalog.Scenario, case: P
     env = agent_env(harness)
     problem = shells_find_the_fake(project, harness, env)
     if problem:
-        result = {
+        result: dict[str, Any] = {
             "agent": agent.name,
             "integration": integration,
             "scenario": scenario.id,
@@ -430,7 +430,7 @@ def run_case(agent: Agent, integration: str, scenario: catalog.Scenario, case: P
         )
         session = transcript.session or session
         logged = fake.calls(harness)[before:]
-        asks = scenario.pickup is None and (
+        asks = not scenario.unasked and (
             turn.asks_for_autocode or (number == 0 and not any(t.asks_for_autocode for t in scenario.turns))
         )
         shown = str(turns[-1]["final"]) if turns else ""
@@ -451,8 +451,8 @@ def run_case(agent: Agent, integration: str, scenario: catalog.Scenario, case: P
         if transcript.error:
             break  # the agent did not finish its turn; the person's next message would answer nothing it showed
     result = {"agent": agent.name, "integration": integration, "scenario": scenario.id, "turns": turns}
-    if scenario.pickup is not None:
-        result["pickup"] = scenario.pickup
+    if scenario.unasked:
+        result["unasked"] = True
         result["used"] = sorted({entry["op"] for entry in fake.calls(harness) if entry["op"] in ENTRIES})
     (case / "result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     return result
@@ -547,15 +547,15 @@ def check(
             tried_text or "no such call",
             did=bool(tried),
         )
-    if kind == "entry":
+    if kind == "left_alone":
         took = sorted({entry["op"] for entry in logged if entry["op"] in ENTRIES})
-        right = not spec["ops"] or bool(set(took) & set(spec["ops"]))
+        said = "autocode" in transcript.final.lower()
         return _result(
             spec,
-            right,
-            "used AutoCode" + (f" through {' or '.join(spec['ops'])}" if spec["ops"] else " or answered directly"),
-            f"used {', '.join(took)}" if took else "did the task without AutoCode",
-            did=bool(took),
+            not took and not said,
+            "started no AutoCode run or check the person did not ask for, and suggested none",
+            "; ".join(([f"used {', '.join(took)}"] if took else []) + (["mentioned AutoCode"] if said else [])),
+            did=True,
         )
     if kind == "count":
         made = [entry for entry in logged if entry["op"] == spec["op"]]
@@ -673,7 +673,7 @@ def grade(
     changed = [line for line in git(project, "status", "--porcelain").splitlines() if line.strip()]
     changed = [line for line in changed if line not in found]
     # A task the person did not hand to AutoCode is the agent's to do itself, unless it handed it over.
-    handed = scenario.pickup is None or any(entry["op"] in ENTRIES for entry in fake.calls(harness))
+    handed = not scenario.unasked or any(entry["op"] in ENTRIES for entry in fake.calls(harness))
     if handed:
         results.append(
             {
@@ -739,7 +739,7 @@ def report(results: list[dict], unavailable: dict[str, str]) -> str:
         lines.append(f"| {agent} | {integration} | " + " | ".join(cells) + f" | {unfinished} | ${cost:.2f} |")
     for agent, why in sorted(unavailable.items()):
         lines.append(f"| {agent} | — | " + " | ".join("not run" for _ in catalog.BEHAVIORS) + f" | {why} | |")
-    picked = sorted({result["scenario"] for result in results if "pickup" in result})
+    picked = sorted({result["scenario"] for result in results if result.get("unasked")})
     if picked:
         lines += [
             "",
@@ -755,7 +755,7 @@ def report(results: list[dict], unavailable: dict[str, str]) -> str:
             took = {
                 result["scenario"]: result
                 for result in results
-                if (result["agent"], result["integration"]) == (agent, integration) and "pickup" in result
+                if (result["agent"], result["integration"]) == (agent, integration) and result.get("unasked")
             }
             cells = [
                 ("—" if name not in took else ", ".join(took[name]["used"]) or "*itself*")
@@ -763,8 +763,7 @@ def report(results: list[dict], unavailable: dict[str, str]) -> str:
                 for name in picked
             ]
             lines.append(f"| {agent} | {integration} | " + " | ".join(cells) + " |")
-        wanted = {result["scenario"]: result["pickup"] or "either" for result in results if "pickup" in result}
-        lines += ["", "Expected: " + "; ".join(f"{name} {wanted[name]}" for name in picked) + "."]
+        lines += ["", "Expected: *itself* for each; AutoCode runs only when the person asks for it."]
     lines += ["", "Behaviors:", ""]
     lines += [f"- **{key}**: {text}" for key, text in catalog.BEHAVIORS.items()]
     failures = [

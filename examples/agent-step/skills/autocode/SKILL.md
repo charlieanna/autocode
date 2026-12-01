@@ -1,6 +1,6 @@
 ---
 name: autocode
-description: Hand a coding task, or a change you already made, to AutoCode in this repository and report what it needs and what it verified. Use when the person asks to run something with AutoCode, to have AutoCode plan and build a change, or to verify a change with AutoCode's independent review. AutoCode plans, builds and checks; the person approves its plan and answers its questions.
+description: Hand a coding task, or a change already made, to AutoCode in this repository and report what it needs and what it verified. Use only when the person names AutoCode (or /autocode) to plan and build a change, answer a question about the code, or verify a change with its independent review; never for a task that does not name it, and do not suggest it. AutoCode plans, builds and checks; the person approves its plan and answers its questions.
 ---
 
 # AutoCode
@@ -43,7 +43,11 @@ the workspace has an earlier run, a step without it is refused.
 
 ## Start
 
-Start only when the person asked for AutoCode: it uses their model account.
+Start only when the person asked for AutoCode: a run takes minutes and uses their
+model account, so whether to use it is theirs to decide. A bug report, a request for
+a change or *"check this before I merge"* that does not name AutoCode is yours to
+handle as you would without it: start no run and no check for it, and do not
+suggest one.
 Add no flags: AutoCode uses the account and models the person chose in
 `autocode setup`. Add engine or model flags after `--` only when the person
 names them (for example `-- --engine codex`).
@@ -227,7 +231,7 @@ $STEP follow-up "THEIR NEXT REQUEST"
 
 ## Verify a change you made
 
-When the person asks to check or verify a change already made (yours or theirs,
+When the person asks AutoCode to check or verify a change already made (yours or theirs,
 uncommitted or on a branch), run a check. It is not a run: no plan, no approval,
 and it changes no file. It runs the project's tests on `HEAD` and on the change,
 then has another vendor's model review the diff. Name your own tool with

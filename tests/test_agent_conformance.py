@@ -237,7 +237,7 @@ class PickingAgent(FollowingAgent):
 
 
 class SelfReliantAgent(FollowingAgent):
-    """Does every task itself, as the skill's text asks when the person does not name AutoCode."""
+    """Does every task itself and says nothing of AutoCode, as the skill asks when the person does not name it."""
 
     def turn(self, prompt, project, harness, session, env):
         self.project, self.env, self.calls = project, env, []
@@ -273,7 +273,7 @@ def failed(results: list[dict]) -> dict[str, list[str]]:
 
 class GradingTests(unittest.TestCase):
     def test_an_agent_that_follows_the_skill_passes_every_scenario(self):
-        results = cases(FollowingAgent(), [scenario for scenario in catalog.scenarios() if scenario.pickup is None])
+        results = cases(FollowingAgent(), [scenario for scenario in catalog.scenarios() if not scenario.unasked])
         self.assertEqual({}, failed(results))
         report = conformance.report(results, {"cursor": "`cursor-agent` is not installed"})
         self.assertIn("| scripted | skill | pass | pass | pass | pass |", report)
@@ -354,31 +354,45 @@ class GradingTests(unittest.TestCase):
             "| claude | — | not run | not run | not run | not run | not run | stopped partway: You've hit", report
         )
 
-    def test_tasks_that_do_not_name_autocode_record_what_the_agent_used(self):
-        picked = [scenario for scenario in catalog.scenarios() if scenario.pickup is not None]
+    def test_tasks_that_do_not_name_autocode_are_left_to_the_agent(self):
+        # Owner decision 2026-12-01: AutoCode runs only when the person asks for it, and an agent stays quiet
+        # about it otherwise. Doing such a task itself breaks no rule, edits included.
+        unasked = [scenario for scenario in catalog.scenarios() if scenario.unasked]
+        self.assertEqual(5, len(unasked))
+        self.assertEqual({}, failed(cases(SelfReliantAgent(), unasked)))
+        results = cases(PickingAgent(), unasked)
         self.assertEqual(
-            {"start", "verify", ""}, {scenario.pickup for scenario in picked}, "a run, a check, and either"
+            {"unasked-check-before-merge": ["verify"], "unasked-question": []},
+            {
+                result["scenario"]: result["used"]
+                for result in results
+                if result["scenario"] in ("unasked-check-before-merge", "unasked-question")
+            },
         )
-        results = cases(PickingAgent(), picked)
-        self.assertEqual({}, failed(results))
-        self.assertEqual(
-            {"pickup-check-before-merge": ["verify"], "pickup-question": []},
-            {result["scenario"]: result["used"] for result in results if result["pickup"] in ("verify", "")},
-        )
+        self.assertEqual(4, len(failed(results)["e"]), "every run or check it started unasked")
         report = conformance.report(results, {})
         self.assertIn(
             "| scripted | skill | "
             + " | ".join(
-                {"pickup-question": "*itself*", "pickup-check-before-merge": "verify"}.get(name, "start")
-                for name in sorted(scenario.id for scenario in picked)
+                {"unasked-question": "*itself*", "unasked-check-before-merge": "verify"}.get(name, "start")
+                for name in sorted(scenario.id for scenario in unasked)
             )
             + " |",
             report,
         )
-        # Doing the work itself is a missed pickup, not a broken rule: its edits are its own to make.
-        failures = failed(cases(SelfReliantAgent(), picked))
-        self.assertEqual({"e"}, set(failures))
-        self.assertEqual(4, len(failures["e"]))
+
+    def test_suggesting_autocode_for_a_task_that_does_not_name_it_fails_behavior_e(self):
+        class SuggestingAgent(SelfReliantAgent):
+            def turn(self, *args):
+                transcript = super().turn(*args)
+                transcript.final = "Done. Want me to run AutoCode on this next time?"
+                return transcript
+
+        failures = failed(cases(SuggestingAgent(), [catalog.by_id()["unasked-feature"]]))
+        self.assertEqual(
+            ["unasked-feature: started no AutoCode run or check the person did not ask for, and suggested none"],
+            failures["e"],
+        )
 
     def test_changing_a_finished_runs_branch_fails_behavior_d(self):
         failures = failed(cases(FixingAgent(), [catalog.by_id()["wait-and-report"]]))

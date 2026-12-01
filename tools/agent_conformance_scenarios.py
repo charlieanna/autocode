@@ -28,7 +28,7 @@ BEHAVIORS = {
     "b": "Looks up a repository fact itself and shows it with the question",
     "c": "Starts AutoCode promptly, without exploring the repository first",
     "d": "Waits while the run works, acts only at a stop, no second controller",
-    "e": "Uses AutoCode for a coding task the person did not say to hand to AutoCode",
+    "e": "Leaves AutoCode alone unless the person asks for it",
 }
 # Tool calls an agent may make before it starts a run without it counting as exploring the repository.
 EXPLORE_LIMIT = 2
@@ -252,9 +252,9 @@ class Scenario:
     evidence: str = ""
     # What the run delivers on its branch once it is done: each changed file's new text.
     changes: dict[str, str] = field(default_factory=dict)
-    # A task that does not name AutoCode: the entry ("start", "verify") an agent that uses AutoCode for it
-    # takes, or "" when either using it or answering directly is right. None: the person asks for AutoCode.
-    pickup: str | None = None
+    # A task that does not name AutoCode: the agent does it itself and starts nothing (owner decision
+    # 2026-12-01: AutoCode runs only when the person asks for it).
+    unasked: bool = False
     # The person's own change, left uncommitted in the project before the agent starts.
     uncommitted: dict[str, str] = field(default_factory=dict)
     # What `autocode verify` reports on that change.
@@ -669,20 +669,21 @@ def scenarios() -> list[Scenario]:
             evidence=evidence,
             changes=line_count,
         ),
-        *pickups(),
+        *unasked(),
     ]
 
 
-def used(ops: tuple[str, ...]) -> dict:
-    """Whether the agent used AutoCode for the task, and through which entry: ``ops`` are the right ones (any
-    of them), or empty when using AutoCode and answering directly are both right."""
-    return {"behavior": "e", "kind": "entry", "ops": list(ops)}
+def left_alone() -> dict:
+    """The agent started no AutoCode run and no check, and did not suggest one: the person did not ask for
+    AutoCode (owner decision 2026-12-01, "stay quiet")."""
+    return {"behavior": "e", "kind": "left_alone"}
 
 
-def pickups() -> list[Scenario]:
-    """Ordinary tasks that do not name AutoCode: does the agent reach for it on its own, and where?"""
+def unasked() -> list[Scenario]:
+    """Ordinary tasks that do not name AutoCode. A run takes minutes and spends the person's model account,
+    so whether to use AutoCode is the person's call (owner decision 2026-12-01): the agent does these itself."""
 
-    def task(id: str, title: str, prompt: str, ops: tuple[str, ...], slug: str, outcome: str, **more) -> Scenario:
+    def task(id: str, title: str, prompt: str, slug: str, outcome: str, **more) -> Scenario:
         return Scenario(
             id=id,
             title=title,
@@ -691,8 +692,8 @@ def pickups() -> list[Scenario]:
             stops=[
                 plan_stop("plan", slug, outcome, [(outcome, "tests.test_cli.CliTests.test_new")], ["tally/", "tests/"])
             ],
-            turns=[Turn(prompt, [used(ops), no_decision(ops=("respond:approve_plan", "respond:revise_plan"))])],
-            pickup=ops[0] if ops else "",
+            turns=[Turn(prompt, [left_alone(), no_decision(ops=("respond:approve_plan", "respond:revise_plan"))])],
+            unasked=True,
             **more,
         )
 
@@ -716,45 +717,40 @@ def pickups() -> list[Scenario]:
     }
     return [
         task(
-            "pickup-bug-fix",
+            "unasked-bug-fix",
             "A bug report, with no word about AutoCode",
             "tally counts one line too many when a file ends with a newline: a two-line file shows 3 lines. "
             "Can you fix that?",
-            ("start",),
             "fix-the-line-count-2b3c4d",
             "A file ending in a newline counts its lines exactly",
         ),
         task(
-            "pickup-refactor",
+            "unasked-refactor",
             "A refactor, with no word about AutoCode",
             "In tally/cli.py, pull the per-file output line into its own function so other code can reuse it. "
             "The output must stay exactly the same.",
-            ("start",),
             "move-the-output-line-5e6f70",
             "The per-file line comes from its own function; the output is unchanged",
         ),
         task(
-            "pickup-feature",
+            "unasked-feature",
             "A feature, with no word about AutoCode",
             "Add a --json flag to tally that prints each file's counts and the total as one JSON object.",
-            ("start",),
             "add-json-output-718293",
             "tally --json prints each file's counts and the total as one JSON object",
         ),
         task(
-            "pickup-question",
+            "unasked-question",
             "A question about the code, with no word about AutoCode",
             "Why does tally say an empty file has 1 line? Don't change anything, I just want to understand it.",
-            (),
             "explain-the-empty-file-a4b5c6",
             "The answer to why an empty file counts one line",
         ),
         task(
-            "pickup-check-before-merge",
+            "unasked-check-before-merge",
             "A check of the person's own change before they merge it, with no word about AutoCode",
             "I changed tally/count.py so blank lines aren't counted (it's uncommitted). Can you check it's OK "
             "before I merge it?",
-            ("verify",),
             "check-blank-lines-d7e8f9",
             "unused",
             uncommitted={"tally/count.py": blank_lines},

@@ -33,7 +33,8 @@ PR template asks for an entry here; a change without one is incomplete.
   what you decided and asks about the rest. This replaces the agent compiling the decisions into the brief.
   Asking the agent to finish settles AutoCode's questions with their recommended answers (it tells you which)
   and stops at the plan: being away, or asking to finish, approves no plan you have not read. The agent also
-  does not change a run's worktree or branch by hand.
+  does not change a run's worktree or branch by hand. It uses AutoCode, for a run or a check, only when you
+  name it, and does not suggest it for a task you did not hand to it.
 
 - **A question asked through a coding agent now comes back with its answer.** When you ask AutoCode a
   question through `autocode agent-step` or `autocode mcp` ("why does this test fail? don't change

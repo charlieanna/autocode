@@ -154,7 +154,11 @@ The plugin adds the AutoCode skill
 ([`examples/agent-step/skills/autocode`](../examples/agent-step/skills/autocode/SKILL.md)).
 Ask for AutoCode in your own words in a Git repository, for example *"Use AutoCode to
 add a --json flag to the report command"*; Claude starts the run, shows you its
-questions and plan, and passes on only your answers and approval. Without the plugin,
+questions and plan, and passes on only your answers and approval. The agent uses AutoCode
+only when you name it, for a run or for a check: a bug report, a request for a change or
+*"check this before I merge"* that does not name AutoCode is the agent's own to handle, and
+it does not suggest AutoCode for it (owner decision 2026-12-01: a run takes minutes and
+uses your model account, so whether to use it is yours). Without the plugin,
 copy that directory to `.claude/skills/autocode` in a project or `~/.claude/skills/autocode`.
 
 The skill runs `autocode agent-step`, so it needs only `autocode` on `PATH`. It adds no

@@ -968,6 +968,14 @@ class SkillFileTests(unittest.TestCase):
         self.assertIn("has not approved a plan they have not read: leave it waiting for them", text)
         self.assertIn("change or commit in a run's worktree or on its branch, even after it completes", text)
 
+    def test_the_skill_says_a_task_that_does_not_name_autocode_is_the_agents_own(self):
+        # Owner decision 2026-12-01: AutoCode runs only when the person asks for it; agents do not suggest it.
+        text = " ".join(SKILL.read_text(encoding="utf-8").split())
+        self.assertIn("that does not name AutoCode is yours to handle as you would without it", text)
+        self.assertIn("start no run and no check for it, and do not suggest one", text)
+        self.assertIn("When the person asks AutoCode to check or verify a change", text)
+        self.assertIn("Use only when the person names AutoCode (or /autocode)", text)
+
     def test_the_skill_says_finish_it_settles_the_recommended_answers_and_stops_at_the_plan(self):
         # Owner decision 2026-12-01: "start AutoCode and finish it" settles questions, the plan stays the person's.
         text = " ".join(SKILL.read_text(encoding="utf-8").split())
