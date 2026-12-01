@@ -35,12 +35,8 @@ import time
 import uuid
 from pathlib import Path
 
-if __package__:
-    from .opencode_events import _command_exit as _command_exit
-    from .opencode_events import _session_parts, normalized_events
-else:  # The dashboard also loads this file directly without a package.
-    from providers.opencode_events import _command_exit as _command_exit
-    from providers.opencode_events import _session_parts, normalized_events
+from .opencode_events import _command_exit as _command_exit
+from .opencode_events import _session_parts, normalized_events
 
 # os and shutil stay imported: the autocode_opencode compatibility shim star-exports
 # them, and existing tests patch oc.os / oc.shutil to fake the process environment.
