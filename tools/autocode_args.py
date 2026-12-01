@@ -26,6 +26,7 @@ from pathlib import Path
 
 try:
     from . import autocode_acceptance_tests as acceptance_tests
+    from . import autocode_agent_context as agent_context
     from . import autocode_cli_surface as cli_surface
     from . import autocode_compact_planning as compact_planning
     from . import autocode_conversation_args as conversation_args
@@ -57,6 +58,7 @@ try:
     from .autocode_control_tokens import resolve_placeholders, validate_recovery_selector
 except ImportError:
     import autocode_acceptance_tests as acceptance_tests
+    import autocode_agent_context as agent_context
     import autocode_cli_surface as cli_surface
     import autocode_compact_planning as compact_planning
     import autocode_conversation_args as conversation_args
@@ -169,6 +171,7 @@ def build_parser(unit, default_models) -> argparse.ArgumentParser:
     brief_input = parser.add_mutually_exclusive_group()
     brief_input.add_argument("--brief", help="Task text; use - to read literal UTF-8 text from stdin")
     brief_input.add_argument("--brief-file", type=Path, help="Read literal UTF-8 task text from this file")
+    agent_context.add_arguments(parser)
     parser.add_argument("--workspace", type=Path, default=Path.cwd(), help="Project directory (default: current)")
     related_profile.add_arguments(parser)
     parser.add_argument(
@@ -720,6 +723,9 @@ def parse(unit, argv, default_models):
         ):
             parser.error("--reconcile-only requires a saved run and cannot combine with other actions or settings")
     related_profile.validate_arguments(args, parser)
+    agent_context.validate_arguments(
+        args, parser, resume_only=resume_only, new_run_inputs=NEW_RUN_INPUTS, stdin=sys.stdin
+    )
     try:
         args.task = task_input.load(args.task, brief=args.brief, brief_file=args.brief_file, stdin=sys.stdin)
     except (OSError, UnicodeError, ValueError) as error:

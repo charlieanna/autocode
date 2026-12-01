@@ -228,8 +228,10 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual("autocode_mcp", subcommands.SUBCOMMANDS[server["args"][0]])
         self.assertIn(json.dumps(server["args"]), (ROOT / "docs" / "agent-step.md").read_text(encoding="utf-8"))
         self.assertIn("compile every decision", mcp.INSTRUCTIONS)
+        self.assertIn("context", mcp.INSTRUCTIONS)
         self.assertIn("proposed_default", mcp.INSTRUCTIONS)
         self.assertIn("earlier chat turns", mcp.TOOLS[0]["inputSchema"]["properties"]["brief"]["description"])
+        self.assertIn("investigation context", mcp.TOOLS[0]["inputSchema"]["properties"]["context"]["description"])
 
     def test_a_waiting_call_sends_progress_only_to_a_client_that_asked_for_it(self):
         def waits(step, *_, **__):
@@ -274,6 +276,9 @@ class ProtocolTests(unittest.TestCase):
             "wait_seconds must be a number": self.call("autocode_status", wait_seconds=-1),
             "working must be true or false": self.call("autocode_changes", working="yes"),
             "answers must map each question id": self.call("autocode_respond", action="answer", answers={"a": 1}),
+            "context applies only to start or follow_up": self.call(
+                "autocode_respond", action="approve_plan", token="t", context="notes"
+            ),
             "workspace must be a project folder": self.call("autocode_status", workspace=" "),
         }
         for reason, result in refusals.items():

@@ -54,8 +54,11 @@ INSTRUCTIONS = (
     "When earlier chat turns already settled requirements, edge cases, constraints or exclusions with the person, "
     "compile every decision and literal constraint they stated or confirmed into autocode_start's brief (never "
     "inventing choices they did not make) instead of passing only their short trigger phrase, so Requirements does "
-    "not re-ask them. Start a run only when the person asks for AutoCode; pass workflow or mode only when the "
-    "person named one. "
+    "not re-ask them. When earlier chat turns also investigated a bug, ran reproductions, read stack traces or "
+    "analyzed code before calling AutoCode, pass those observed symptoms, reproduction commands/outputs, file:line "
+    "notes and root-cause hypotheses in context (kept separate from brief so unconfirmed hypotheses are not recorded "
+    "as requirements the person stated). Start a run only when the person asks for AutoCode; pass workflow or mode "
+    "only when the person named one. "
     "Every tool returns the run's status. At each stop, tell the person in plain words what AutoCode needs "
     "(pause_category_label, explanation). While needs.kind is answer or approve_plan, if the person asks about "
     "the codebase or discusses tradeoffs before deciding, read the repository and discuss freely in chat without "
@@ -113,7 +116,14 @@ TOOLS: tuple[dict[str, Any], ...] = (
                     "type": "string",
                     "description": "The person's request, in their words, including all requirements, edge cases, "
                     "constraints and exclusions already settled with them in earlier chat turns (never inventing "
-                    "unconfirmed choices).",
+                    "unconfirmed choices or mixing in your own code hypotheses).",
+                },
+                "context": {
+                    "type": "string",
+                    "description": "Optional non-authoritative investigation context from earlier chat turns in your "
+                    "session: observed symptoms, reproduction commands and outputs, stack traces, inspected file:line "
+                    "notes and root-cause hypotheses. Kept separate from brief so AutoCode uses your findings without "
+                    "recording unconfirmed hypotheses as requirements the person stated.",
                 },
                 "workflow": {
                     "type": "string",
@@ -179,6 +189,11 @@ TOOLS: tuple[dict[str, Any], ...] = (
                     "additionalProperties": {"type": "string"},
                     "description": "answer: each question id of needs.questions the person answered, with their "
                     "answer, all under the one token.",
+                },
+                "context": {
+                    "type": "string",
+                    "description": "follow_up: optional non-authoritative investigation context from your session "
+                    "(reproductions, stack traces, file:line notes and root-cause hypotheses), kept separate from text.",
                 },
                 "run_dir": _RUN_DIR,
                 "workspace": _WORKSPACE,
@@ -278,6 +293,7 @@ def _start(step: agent_step.AgentStep, arguments: dict) -> dict:
         _required(arguments, "brief"),
         workflow=_text(arguments, "workflow"),
         mode=_text(arguments, "mode"),
+        context=_text(arguments, "context"),
         wait=_seconds(arguments),
     )
 
@@ -296,6 +312,7 @@ def _respond(step: agent_step.AgentStep, arguments: dict) -> dict:
         question_id=_text(arguments, "question_id"),
         text=_text(arguments, "text"),
         answers=_answers(arguments),
+        context=_text(arguments, "context"),
         run_dir=_text(arguments, "run_dir"),
         wait=_seconds(arguments),
     )
