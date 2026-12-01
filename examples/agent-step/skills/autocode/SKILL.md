@@ -52,7 +52,7 @@ When the person states the task directly, pass their request in their own words.
 When earlier turns of your conversation discussed the task, also pass that
 conversation as it happened: every message about the task from the first one on,
 in order, each starting `Person:` or `Agent:` on its own line, the person's words
-exactly as they wrote them and yours as you wrote them. The message that asked
+exactly as they wrote them and yours in short. The message that asked
 for AutoCode is the request; the messages before it are the conversation. Do not summarize it or decide what it settled: Requirements
 reads it, takes what the person decided and asks them about the rest, so the
 request can stay their last ask (such as *"start AutoCode and finish it"*).

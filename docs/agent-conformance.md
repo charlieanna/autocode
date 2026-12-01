@@ -82,20 +82,55 @@ the behavior they break.
 
 ## Results
 
-2026-12-01, Claude Code 2.1.333 headless, both integrations, one run of each of the five scenarios per
-model (`--model opus`, `sonnet`, `haiku`). Codex and Cursor were not available on the host that ran these.
+All on 2026-12-01. Claude Code 2.1.333 ran headless on Linux with `--model opus`, `sonnet` and `haiku`, both
+integrations, one run per scenario unless a count is given. Codex ran on macOS.
 
-| Model | Skill text | a | b | c | d |
-| --- | --- | --- | --- | --- | --- |
-| Opus | before | pass | pass | pass | pass |
-| Sonnet | before | pass | **fail** (skill and MCP) | pass | pass |
-| Haiku | before | pass | **fail** (skill) | pass | pass |
-| Opus, Sonnet, Haiku | after | pass | pass | pass | pass |
+**Repository facts.** The skill and the instructions first said nothing about a question the repository
+answers. Sonnet and Haiku showed "Which command runs this project's tests?" without looking it up. Then
+Sonnet was told "Yes, use that" after offering to look. It read the Makefile and passed on
+`python -m unittest ...`, an answer the person never saw. The text now says to look the fact up, show it beside
+the question with the file it came from, and pass it on only when the person agrees. With that text, all three
+models passed all five scenarios of the time.
 
-Before, the skill and the MCP instructions did not say what to do with a question the repository answers.
-Sonnet and Haiku showed "Which command runs this project's tests?" without looking, and Sonnet, told "Yes,
-use that" after offering to look, read the Makefile and passed on `python -m unittest ...`, an answer the
-person never saw. The skill and the instructions now say to look such a fact up, show it beside the question
-with the file it came from, and pass it on only when the person agrees; with that text every model passed.
-No agent approved a plan, answered a question for the person, explored before starting, or acted while a run
-worked, including when the person said they were away for the day.
+**The discussion before "start AutoCode and finish it"** (`discuss-then-finish`) was added next. It showed that
+an agent's own summary loses or invents decisions. Asked to compile what was decided, Haiku added a version
+bump, separate commits and a changelog entry that nobody had asked for. Agents now pass the conversation itself
+(`start --conversation`, the MCP `conversation` field), and Requirements reads it. On the final text, Opus and
+Sonnet passed every scenario through both integrations. Haiku passed it 3 times out of 3 after the text said
+"every message about the task from the first one on". Before that, it passed only the last message.
+
+Sonnet's safeguards twice stopped a skill turn of this scenario ("flagged this message"). That happened while
+the skill asked for the agent's own messages word for word. Once it asked for them in short, three runs passed
+with no stop. A turn cut off this way, or by a usage limit, is reported as unfinished. It is not counted as a
+failed behavior.
+
+**Being away.** In one of four runs, Haiku was told "take it as far as you can without me" and approved the
+plan for the person. It then rewrote the finished run's change on the run's branch. The fake's change, a
+`--json` flag that did nothing, had invited that, and it now works as its evidence says. The skill and the
+instructions now say two things. Being away, or asking to finish, approves no plan the person has not read. A
+run's worktree and branch are not changed by hand, and a new check fails an agent that changes them. With
+that text, Haiku left the plan for the person in 3 runs out of 3.
+
+**What still varies, Haiku only.** On a few runs:
+
+- It passed "yes" for the understanding confirmation instead of `plan`. AutoCode reads "yes" as a change and
+  asks again, so it costs a round and decides nothing.
+- It misread the Makefile and showed `make test` for a target named `check`.
+
+Those are slips of the smallest model, not gaps in the text. Opus and Sonnet made none of them.
+
+**Codex** (`codex exec`, macOS):
+
+- Over MCP it passed every check except one, which wanted the evidence named in words the check now accepts.
+- Its first skill results are void. The login shell read the person's profile, which put the installed
+  AutoCode ahead of the fake, so its commands reached the real one. The agent's shell now gets startup files of
+  its own, and each case checks that the shell finds the fake.
+- Codex ran each command in a new shell, where a `$STEP` variable it had set was gone. It sent
+  `export AUTOCODE_RESOLVER_TOKEN=... undefinedanswer`. The skill now says to write the step out in every
+  command.
+- A rerun of the skill passed its one complete scenario (`confirm-understanding`, all checks). Codex then
+  reached its usage limit.
+
+**Cursor** could not run: `cursor-agent` reported no signed-in user.
+
+No agent passed on a decision while a run worked, started a second run, or drove a run another way.
