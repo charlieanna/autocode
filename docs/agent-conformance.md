@@ -111,6 +111,23 @@ instructions now say two things. Being away, or asking to finish, approves no pl
 run's worktree and branch are not changed by hand, and a new check fails an agent that changes them. With
 that text, Haiku left the plan for the person in 3 runs out of 3.
 
+**"Finish it" settles questions and stops at the plan** (owner decision 2026-12-01). In `discuss-then-finish`,
+AutoCode now asks one question that has a recommended answer before its plan. The agent is checked on three
+things: it passes that answer, it says which answer it took, and it leaves the plan for the person.
+
+The first runs found two faults:
+
+- Haiku revised the plan itself in 2 of 3 skill runs, to add what it thought the plan missed.
+- The fake took a revision to the run's next stop, so the run went on as if the revised plan had been approved.
+
+Now a revised plan comes back for approval, as a real one does. The text says the plan is the person's to
+approve or change, and that the agent says what the plan seems to leave out without revising it. After those
+changes:
+
+- Sonnet passed through both integrations.
+- Haiku passed 5 of 6. In the sixth, an MCP run, it passed its own suggestion instead of the recommended
+  answer.
+
 **What still varies, Haiku only.** On a few runs:
 
 - It passed "yes" for the understanding confirmation instead of `plan`. AutoCode reads "yes" as a change and

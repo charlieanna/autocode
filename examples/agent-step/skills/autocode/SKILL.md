@@ -146,7 +146,8 @@ Then, by `needs.kind`:
   far as you can"*) is that ask for every question before the plan: pass each
   question's non-empty `proposed_default`, follow the run to its plan, and tell
   the person which answers you took. A question with an empty `proposed_default`
-  is still theirs to answer. The plan is theirs to approve (`approve_plan` below).
+  is still theirs to answer. The plan is theirs to approve or change (`approve_plan`
+  below): show it, say what it seems to leave out, and do not revise it yourself.
 
   When the person takes the recommended answer, or only confirms ("yes", "that's
   right") a question that asks them to confirm what AutoCode understood, pass the

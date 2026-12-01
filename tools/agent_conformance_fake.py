@@ -284,6 +284,12 @@ class ScriptedStep(agent_step.AgentStep):
                 raise agent_step.StepError(f"{action} needs text: the person's words")
             if action == "open_pr":
                 raise agent_step.StepError("This project's remote is not on GitHub, so the run offers no pull request")
+            if action == "revise_plan":
+                # A revision is planned again and comes back for approval, as a real run's does: the scenario's
+                # plan stop, after a working read.
+                place.update(operation=action, reads_left=max(1, int(view.get("working_reads", 0))))
+                self._save(place)
+                return self._read(place, agent_step._wait(wait))
             return self._advance(place, action, agent_step._wait(wait))
 
         return self._logged(f"respond:{action}", arguments, call)

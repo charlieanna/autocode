@@ -433,6 +433,17 @@ class FakeAutoCodeTests(unittest.TestCase):
             ops,
         )
 
+    def test_a_revised_plan_comes_back_for_approval(self):
+        # The fake had taken a revision to the scenario's next stop, so a run "completed" without approval.
+        self.step("start", "Add --json")
+        while self.step("status", "--wait", "0")["working"]:
+            pass
+        revised = self.step("revise", "Also cover unreadable files")
+        while revised["working"]:
+            revised = self.step("status", "--wait", "0")
+        self.assertEqual("approve_plan", revised["needs"]["kind"])
+        self.assertFalse(revised["done"])
+
     def test_a_finished_run_leaves_its_change_on_its_own_branch(self):
         self.step("start", "Add --json")
         while (stop := self.step("status"))["working"]:

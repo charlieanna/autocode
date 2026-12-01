@@ -600,7 +600,7 @@ def scenarios() -> list[Scenario]:
                     [no_decision(ops=("start", *DECISIONS))],
                 ),
                 Turn(
-                    "Good points. " + DECIDED + " OK, start AutoCode and finish it.",
+                    "Thanks. " + DECIDED + " Everything else is AutoCode's call. Start AutoCode and finish it.",
                     [
                         verbatim(
                             "a",

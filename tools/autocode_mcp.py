@@ -67,7 +67,8 @@ INSTRUCTIONS = (
     "proposed_default in answers (and ask them for any question whose proposed_default is empty). Asking you to "
     "finish the task (start AutoCode and finish it, take it as far as you can) is that ask for every question "
     "before the plan: pass each non-empty proposed_default, follow the run to its plan, and tell the person which "
-    "answers you took; the plan stays theirs to approve. When the person "
+    "answers you took; the plan stays theirs to approve or change: show it, say what it seems to leave out, and do "
+    "not revise it yourself. When the person "
     'takes the recommendation, or only confirms ("yes") a question asking them to confirm what AutoCode '
     "understood, pass proposed_default exactly as their answer: other words are read as a change, and the question "
     "is asked again. While needs.kind is approve_plan, show the person the plan, and approve it or pass on their "
