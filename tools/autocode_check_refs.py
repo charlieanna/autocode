@@ -16,6 +16,8 @@ import re
 from pathlib import Path
 
 REFERENCE = re.compile(r"check:(\d+)")
+# The stages whose report (a combined review's ``validation`` half) the evidence-binding gate reads.
+TESTING_STAGES = ("tester", "review_checkpoint")
 # Under .autocode/ only these areas are written by models; everything else there is the runner's.
 MODEL_WRITABLE = re.compile(r"tool-containment-[0-9a-f]{32}|scratch|investigation")
 
@@ -80,14 +82,16 @@ def drop_unverified_extras(report: dict, workspace) -> list[dict]:
 def tidy_tester_citations(record: dict, report, workspace, settings) -> None:
     """Apply ``drop_unverified_extras`` to a Tester report before it is sealed, noting the drops on ``record``.
 
-    Only for the Tester (``tester``), its report repair included, and only in a run without design or
-    visual evidence: those verify more than checks and receipts, so they keep the full refusal.
+    Only for the Tester's report (``tester``, and the combined review's ``validation`` half, whose citations the
+    same gate reads), its report repair included, and only in a run without design or visual evidence: those
+    verify more than checks and receipts, so they keep the full refusal. The combined review was left out until
+    2026-12-01, when a GLM-5.3 combined review lost its report repairs to file names cited beside a listed check.
     """
     settings = settings or {}
     if (
         workspace is None
         or not isinstance(report, dict)
-        or (record.get("original_stage") or record.get("stage")) != "tester"
+        or (record.get("original_stage") or record.get("stage")) not in TESTING_STAGES
         or settings.get("design_manifest")
         or settings.get("figma_file")
     ):
@@ -170,6 +174,39 @@ def public_unbound_events(report: dict) -> list[tuple[str, str]]:
         for criterion, ref in unbound_refs({"criterion_results": rows}, allowed)
         if ref == "event:" or (ref.startswith("event:") and not bare_check)
     ]
+
+
+def public_unbound_files(report: dict, workspace) -> list[tuple[str, str]]:
+    """Criterion citations ``unbound_refs`` refuses in a run without design or visual evidence: (criterion, ref).
+
+    Decided from the report and the workspace alone, as ``drop_unverified_extras`` decides what is verified: a
+    criterion that cites a listed check or a runner receipt loses its other citations before the gate, so only a
+    criterion with no verified citation is refused, for each citation that is not a check or event reference
+    (``public_unbound_events`` decides those). A file the report merely names, such as ``tests/test_cli.py``,
+    proves nothing the runner replayed."""
+    raw = report.get("checks")
+    checks = [check for check in raw if isinstance(check, dict)] if isinstance(raw, list) else []
+    listed = {check.get("evidence_ref") for check in checks}
+
+    def verified(ref) -> bool:
+        match = REFERENCE.fullmatch(ref.strip())
+        if match:
+            return 1 <= int(match.group(1)) <= len(checks)
+        return ref in listed or runner_receipt(workspace, ref)
+
+    found = []
+    for row in report.get("criterion_results") or []:
+        refs = row.get("evidence_refs") if isinstance(row, dict) else None
+        if not isinstance(refs, list) or not all(isinstance(ref, str) for ref in refs) or "id" not in row:
+            continue
+        if any(verified(ref) for ref in refs):
+            continue
+        found += [
+            (row["id"], ref)
+            for ref in refs
+            if not REFERENCE.fullmatch(ref.strip()) and not ref.startswith("event:") and not verified(ref)
+        ]
+    return found
 
 
 def resolve(report: dict) -> dict:

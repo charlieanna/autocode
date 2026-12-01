@@ -374,6 +374,31 @@ class TesterParityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Criterion AC1 cites evidence the runner did not verify"):
             self.apply(report)
 
+    def test_named_files_with_nothing_verified_beside_them_are_named_together_before_and_at_the_gate(self):
+        # ladder-01 (GLM-5.3 combined review, 2026-12-01): report-check said OK, and the gate refused one file per
+        # repair (README.md, tests/__init__.py, tests/test_cli.py) until the repairs ran out.
+        report = validator_report(
+            [TYPED_CHECK], AC4=["check:1", "README.md"], AC5=["tests/__init__.py", "tests/test_cli.py"]
+        )
+        spec = report_check.build_spec(stage="review_checkpoint", workspace=self.root, schema={}, state=self.state)
+        errors = "\n".join(report_check.check_report(json.dumps({"validation": report}), spec=spec))
+        self.assertIn("Criterion AC5 cites evidence the runner did not verify ('tests/__init__.py')", errors)
+        self.assertIn("Criterion AC5 cites evidence the runner did not verify ('tests/test_cli.py')", errors)
+        self.assertNotIn("README.md", errors, "dropped beside a verified check before the gate")
+        with self.assertRaises(ValueError) as refused:
+            self.apply(validator_report([TYPED_CHECK], AC5=["tests/__init__.py", "tests/test_cli.py"]))
+        self.assertIn("('tests/__init__.py')", str(refused.exception))
+        self.assertIn("('tests/test_cli.py')", str(refused.exception))
+        design = report_check.build_spec(
+            stage="review_checkpoint",
+            workspace=self.root,
+            schema={},
+            state={**self.state, "settings": {"figma_file": "https://figma.example/f"}},
+        )
+        self.assertNotIn(
+            "tests/test_cli.py", "\n".join(report_check.check_report(json.dumps({"validation": report}), spec=design))
+        )
+
     def test_the_binding_flag_reads_a_checkpoint_validation_and_only_the_gated_stages(self):
         report = validator_report([TYPED_CHECK], AC1=["event:item_9"])
         checkpoint = report_check.build_spec(stage="review_checkpoint", workspace=self.root, schema={})

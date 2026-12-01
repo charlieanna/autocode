@@ -18,6 +18,12 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Changed
 
+- **A question asked through a coding agent now comes back with its answer.** When you ask AutoCode a
+  question through `autocode agent-step` or `autocode mcp` ("why does this test fail? don't change
+  anything"), Requirements answers it and nothing is changed. The evidence report those clients read now
+  carries that answer under "Answer" in its Workflow result; before, it said only "Outcome: answered", so
+  the agent had nothing to show you. The skill and MCP instructions say to give you the answer in full.
+
 - **Smaller Completion Reviewer prompts.** The runner's bookkeeping for each replayed check (loaded
   modules, the supervising process tree, scheduling detail) and the protected-test file inventories now
   sit in the run's hash-pinned context artifact instead of inline. Every verdict, exit code, test result
@@ -27,6 +33,17 @@ PR template asks for an entry here; a change without one is incomplete.
 ### Fixed
 
 - **Agent-client rough edges from a Cursor run** ([agent step](docs/agent-step.md)): right after an answer or approval, `agent-step` no longer hands back the saved checkpoint's `--no-chat` command (which would start a second controller) while its background work picks the run up; it says the run continues in the background (#4302). A running run's status view no longer shows the stop reason of the question it just settled (#4303). `autocode doctor` no longer says "not ready" for a Codex billing override when new runs don't use the Codex engine; it is a warning (#4304). The skill's wait examples fit Cursor's 30-second shell limit and say how to pick a wait for each client (#4306). An `agent-step` summary names the stop's token as `token`, with the variable a `-` reads it from, for an answer or an approval alike (#4317), and `answer` takes the `QUESTION_ID=TEXT` and `--resolver-token` shape the view's `next_command` writes (#4314). A decision passed on while the controller that saved the stop is still exiting waits for it, instead of being refused with "Existing run process N is active" (#4330). The protected-test check no longer blames a change for a package or module that did not build or import on the unchanged base either (Go's `[build failed]`, a Python module that does not import), which ended runs (#4326).
+- **A combined review's file citations are tidied and named as a separate Tester's are.** A file cited beside a
+  listed check (`README.md` next to `check:8`) is dropped before the evidence gate on the fast lane's combined
+  review too, not only on a separate Tester's report; `autocode report-check` now names a criterion that cites only
+  files the runner did not verify, and the runner names every such citation at once instead of one per repair.
+
+- **A combined review whose two halves disagree is named by `autocode report-check`.** The fast lane's single review
+  returns the Tester's report and the Completion Reviewer's decision together, and the runner refuses one whose
+  halves disagree on a pending question for the person or whose escalation to the separate Tester is malformed.
+  report-check now names those before the review finishes, and text left in an escalation that was not requested
+  is dropped instead of refusing the whole review.
+
 - **On the fast lane, a change whose regression proof fails goes straight back to the Builder.** With the combined
   review (the fast lane, and Auto's fast lane), a failing proof used to wait for the combined review to relay it,
   which often ended in a pause. It now goes to the Builder once, and then to the failure Investigator, before the

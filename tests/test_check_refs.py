@@ -122,11 +122,14 @@ class CheckRefsTests(unittest.TestCase):
         self.assertEqual(["check:2", "README.md"], report["end_to_end_result"]["evidence_refs"])
 
     def test_only_a_tester_report_without_design_evidence_is_tidied(self):
+        # The combined review's validation half is the Tester's report under the same gate (2026-12-01).
         workspace = self.workspace()
         for record, settings, tidied in (
             ({"stage": "tester"}, {}, True),
             ({"stage": "tester_report_repair", "original_stage": "tester"}, None, True),
-            ({"stage": "review_checkpoint"}, {}, False),
+            ({"stage": "review_checkpoint"}, {}, True),
+            ({"stage": "review_checkpoint_report_repair", "original_stage": "review_checkpoint"}, {}, True),
+            ({"stage": "review_completion"}, {}, False),
             ({"stage": "tester"}, {"design_manifest": {"manifest_hash": "h"}}, False),
             ({"stage": "tester"}, {"figma_file": "https://figma.example/file"}, False),
         ):
@@ -139,6 +142,20 @@ class CheckRefsTests(unittest.TestCase):
                     [{"criterion": "AC1", "ref": "hello.txt"}] if tidied else None,
                     record.get("dropped_evidence_refs"),
                 )
+
+    def test_a_named_file_is_refused_before_binding_only_where_nothing_verified_stands_beside_it(self):
+        # ladder-01, GLM-5.3 combined review (2026-12-01): AC5 cited only test files and lost three repairs.
+        workspace = self.workspace()
+        report = self.report(["tests/__init__.py", "tests/test_cli.py"])
+        report["criterion_results"] += [
+            {"id": "AC2", "status": "PASS", "evidence_refs": ["check:1", "README.md"]},
+            {"id": "AC3", "status": "PASS", "evidence_refs": [".autocode/runs/r/activity.jsonl", "notes.txt"]},
+            {"id": "AC4", "status": "PASS", "evidence_refs": ["event:", "check:9"]},
+        ]
+        self.assertEqual(
+            [("AC1", "tests/__init__.py"), ("AC1", "tests/test_cli.py")],
+            check_refs.public_unbound_files(report, workspace),
+        )
 
     def test_runner_receipts_exclude_model_writable_areas(self):
         workspace = self.workspace()
