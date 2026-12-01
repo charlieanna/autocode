@@ -33,11 +33,8 @@ try:
     from . import (
         autocode_code_citations as code_citations,
     )
-<<<<<<< Updated upstream
     from . import autocode_criteria_wording as criteria_wording
-=======
     from . import autocode_expected_exit_conflicts as expected_exit
->>>>>>> Stashed changes
     from . import autocode_fail_first as fail_first
     from . import autocode_plan_retention as retention
     from . import autocode_plan_revision_reference as revision_reference
@@ -76,11 +73,8 @@ except ImportError:
     import autocode_check_refs as check_refs
     import autocode_claim_evidence as claim_evidence
     import autocode_code_citations as code_citations
-<<<<<<< Updated upstream
     import autocode_criteria_wording as criteria_wording
-=======
     import autocode_expected_exit_conflicts as expected_exit
->>>>>>> Stashed changes
     import autocode_fail_first as fail_first
     import autocode_plan_retention as retention
     import autocode_plan_revision_reference as revision_reference

@@ -26,6 +26,12 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **A plan that lists a check its own criteria say must fail is sent back to its author.** A plan that says
+  `go run ./cmd/contains 10 20 20` "exits 1" and also lists that bare command as a check (which the runner replays as
+  a check that must exit 0) is refused when the Planner, Completion Reviewer or Resolver writes it, and
+  `autocode report-check` names it, with the form the runner asserts ("run `X` and assert exit 1"). Before, the
+  approved plan refused every review of correct code, and the run paused.
+
 - **A review that copies a criterion with its escapes decoded is no longer refused as a criteria change.** A
   stage that repeats an approved acceptance criterion with `\n` written as a newline (or `\"` as `"`) is read
   with the approved wording, and the stage records which ones. `autocode report-check` now names a criterion
