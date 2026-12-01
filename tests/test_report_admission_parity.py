@@ -384,6 +384,26 @@ class TesterParityTests(unittest.TestCase):
             [error for error in report_check.check_report(json.dumps(report), spec=completion) if UNVERIFIED in error]
         )
 
+    def test_a_combined_review_numbers_its_check_citations_from_its_validation_checks(self):
+        # The combined review lists its checks under validation (the runner applies that object as the
+        # Tester's report), so check:1 there names its first check. report-check read a top-level "checks"
+        # the schema forbids, refused every citation, and a GLM Tester spent its whole stage retrying.
+        checkpoint = report_check.build_spec(stage="review_checkpoint", workspace=self.root, schema={})
+        cited = {"validation": validator_report([TYPED_CHECK], AC1=["check:1"])}
+        errors = report_check.check_report(json.dumps(cited), spec=checkpoint)
+        self.assertFalse([error for error in errors if "names no listed check" in error], errors)
+        beyond = {"validation": validator_report([TYPED_CHECK], AC1=["check:2"])}
+        self.assertIn(
+            "Evidence check:2 names no listed check; checks are numbered from 1",
+            report_check.check_report(json.dumps(beyond), spec=checkpoint),
+        )
+        failing = {"validation": validator_report([{**TYPED_CHECK, "exit_code": 1}], AC1=["check:1"])}
+        failing["validation"]["status"] = "PASS"
+        self.assertIn(
+            "Passing validation cites check:1 with nonzero exit_code 1",
+            report_check.check_report(json.dumps(failing), spec=checkpoint),
+        )
+
     def test_ac19_report_check_bare_event_check_flags_only_bare_criterion_event(self):
         cases = {"check": (["check:1"], False), "concrete": (["event:item_9"], False), "bare": (["event:"], True)}
         for name, (refs, flagged) in cases.items():

@@ -343,6 +343,15 @@ def _iter_evidence_strings(data: Any) -> list[str]:
     return found
 
 
+def _testing_report(stage: str, data: dict[str, Any]) -> dict[str, Any] | None:
+    """The report a stage's testing gates read: a combined review's ``validation`` (the runner splits it out
+    as the Tester's report), the whole report for every other stage. None when a combined review has none."""
+    if stage == "review_checkpoint":
+        validation = data.get("validation")
+        return validation if isinstance(validation, dict) else None
+    return data
+
+
 def _check_validator(data: dict[str, Any], workspace: Path, errors: list[str]) -> None:
     raw_checks = data.get("checks")
     checks: list[Any] = raw_checks if isinstance(raw_checks, list) else []
@@ -416,7 +425,7 @@ def _check_evidence_binding(stage: str, data: dict[str, Any], errors: list[str])
     """The final evidence-binding gate's decision and message (autopilot.apply_review_result, #3891), for the
     criterion event citations decidable before the runner binds the checks. That gate reads the Tester's
     report and a review_checkpoint's ``validation``."""
-    target = data.get("validation") if stage == "review_checkpoint" else data if stage == "tester" else None
+    target = _testing_report(stage, data) if stage in ("tester", "review_checkpoint") else None
     if isinstance(target, dict):
         errors.extend(check_refs.unbound_message(*row) for row in check_refs.public_unbound_events(target))
 
@@ -479,8 +488,9 @@ def check_report(raw_text: str, *, spec: dict[str, Any]) -> list[str]:
     errors: list[str] = []
     workspace_raw = str(spec.get("workspace") or "")
     workspace = Path(workspace_raw) if workspace_raw else Path()
+    testing = _testing_report(stage, data)
     if stage in acceptance_test_repair.ALL_STAGES:
-        target = data.get("validation") if stage == "review_checkpoint" else data
+        target = testing
         if isinstance(target, dict):
             try:
                 acceptance_test_repair.validate_report(
@@ -495,13 +505,12 @@ def check_report(raw_text: str, *, spec: dict[str, Any]) -> list[str]:
     elif stage in _PLANNING_STAGES:
         _check_planning(stage, data, spec, errors)
     elif stage in _VALIDATOR_STAGES or stage == "review_plan":
-        _check_validator(data, workspace, errors)
+        # A combined review lists its checks under ``validation``, so its check:<n> citations number those.
+        _check_validator(testing if testing is not None else data, workspace, errors)
         _check_evidence_binding(stage, data, errors)
         _check_claims(stage, data, spec, workspace, errors)
-        if stage == "tester":
-            _check_tester_probes(data, spec, workspace, errors)
-        elif stage == "review_checkpoint" and isinstance(data.get("validation"), dict):
-            _check_tester_probes(data["validation"], spec, workspace, errors)
+        if stage in ("tester", "review_checkpoint") and testing is not None:
+            _check_tester_probes(testing, spec, workspace, errors)
     elif stage == "investigate_stuck":
         _check_investigate_stuck(data, errors)
     return errors
