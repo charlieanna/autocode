@@ -11,6 +11,12 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Added
 
+- **`autocode setup` offers to add AutoCode to Claude Code, Codex and Cursor (#4299).** In a terminal it lists
+  the coding agents it finds and asks once before adding AutoCode's skill (`~/.claude/skills/autocode`,
+  `~/.agents/skills/autocode`) and MCP server (`claude mcp add --scope user`, `codex mcp add`,
+  `~/.cursor/mcp.json`), so you can ask for AutoCode by name in the agent you already use. `--json` reports
+  the changes as `agents` and makes none; `autocode doctor` shows an `agents` line
+  ([what it adds](docs/agent-step.md#add-autocode-to-your-agents-with-setup)). The README now starts there.
 - **Outer-agent investigation context handoff (`--agent-context`, `agent-step --context`, MCP `context`).** When a coding session in Antigravity, Cursor, Claude Code or Codex analyzes a bug or inspects code before handing off to AutoCode, it can pass observed reproductions, stack traces, `path:line` notes and root-cause hypotheses in `context` alongside the person's own request in `brief` ([agent step](docs/agent-step.md)). Planning stages receive the findings as advisory `outer_agent_context` to avoid rediscovery while keeping human requirement obligations uncontaminated by unconfirmed model hypotheses.
 - **`autocode usage stats`: what AutoCode's checks caught.** Across your live runs it counts the
   problems the Tester, Completion Reviewer and runner checks found and the Builder fixed, plans and
