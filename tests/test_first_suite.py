@@ -384,6 +384,111 @@ class ExistingFailingTestRepairTests(unittest.TestCase):
         self.assertTrue(any("passing-test evidence" in text for text in result["unverified"]), result)
 
 
+class H19SuiteFailToPassTests(unittest.TestCase):
+    """A repair that also edits a test file: the untouched test the base suite failed is recorded (H19)."""
+
+    BUGGY = "import sys\nif len(sys.argv) != 2:\n    raise SystemExit(2)\nprint('Hello, ' + sys.argv[1])\n"
+    FIXED = (
+        "import sys\nif len(sys.argv) != 2 or not sys.argv[1].strip():\n    raise SystemExit(2)\n"
+        "print('Hello, ' + sys.argv[1])\n"
+    )
+    RUN_CLI = (
+        "import subprocess, sys, unittest\n\n\nclass GreetingTests(unittest.TestCase):\n"
+        "    def run_cli(self, *args):\n"
+        "        return subprocess.run([sys.executable, 'greet.py', *args], capture_output=True, text=True)\n\n"
+    )
+
+    def test_ac7_untouched_file_test_is_recorded_as_suite_fail_to_pass_end_to_end(self):
+        project = Project(
+            {
+                "greet.py": self.BUGGY,
+                "test_blank.py": self.RUN_CLI
+                + "    def test_blank(self):\n        self.assertEqual(2, self.run_cli(' ').returncode)\n",
+                "test_greet.py": self.RUN_CLI
+                + "    def test_hello(self):\n        self.assertEqual('Hello, Ada\\n', self.run_cli('Ada').stdout)\n",
+            }
+        )
+        self.addCleanup(project.close)
+        project.write(
+            {
+                "greet.py": self.FIXED,
+                "test_greet.py": project.root.joinpath("test_greet.py").read_text()
+                + "    def test_blank_strips(self):\n        self.assertEqual(2, self.run_cli('  ').returncode)\n",
+            }
+        )
+        command = f"{sys.executable} -m unittest discover -v"
+        framework = verify.command_framework(command)
+        base = verify.baseline(
+            project.root, project.base, project.evidence, framework=framework, suite_command=command, timeout=60
+        )
+        self.assertNotEqual("passing", base["health"], base)
+        result = verify.verify(
+            project.root,
+            project.base,
+            project.evidence,
+            framework=framework,
+            suite_command=command,
+            base_suite=base,
+            timeout=60,
+        )
+        self.assertEqual(verify.PASS, result["verdict"], result)
+        self.assertEqual(["test_greet.GreetingTests.test_blank_strips"], result["fail_to_pass"])
+        self.assertEqual(["test_blank.GreetingTests.test_blank"], result["suite_fail_to_pass"])
+
+    def results(self, *, complete=True, timed_out=False, established=True):
+        receipt = {
+            "timed_out": timed_out,
+            "results": {
+                "complete": complete,
+                "passed": ["t.Kept.ok"],
+                "failed": ["t.Old.fixed", "t.Coll.bad"],
+                "collection_errors": ["t.Coll.bad"],
+            },
+        }
+        if not established:
+            receipt["source_binding_required"] = True
+        return receipt
+
+    def guards(self, base_suite, on_candidate, proof):
+        first_suite.suite_guards(on_candidate, base_suite, proof, unchanged=False, with_tests=None)
+        return proof
+
+    def test_ac11_suite_fail_to_pass_needs_complete_source_established_receipts(self):
+        on_candidate = {
+            "timed_out": False,
+            "results": {"complete": True, "passed": ["t.Kept.ok", "t.Old.fixed"], "failed": []},
+        }
+        base_suite = {"command": "the suite command", "receipt": self.results()}
+        proof = self.guards(base_suite, on_candidate, {})
+        self.assertEqual(["t.Old.fixed"], proof["suite_fail_to_pass"])
+        passing = {
+            "timed_out": False,
+            "results": {"complete": True, "passed": ["t.Kept.ok", "t.Old.fixed"], "failed": []},
+        }
+        refused = [
+            ("base incomplete", {"command": "the suite command", "receipt": self.results(complete=False)}, passing),
+            ("base timed out", {"command": "the suite command", "receipt": self.results(timed_out=True)}, passing),
+            (
+                "base unestablished",
+                {"command": "the suite command", "receipt": self.results(established=False)},
+                passing,
+            ),
+            (
+                "candidate incomplete",
+                base_suite,
+                {"timed_out": False, "results": {"complete": False, "passed": ["t.Old.fixed"], "failed": []}},
+            ),
+            ("candidate timed out", base_suite, {**passing, "timed_out": True}),
+            ("candidate unestablished", base_suite, {**passing, "source_binding_required": True}),
+        ]
+        for label, base, candidate in refused:
+            with self.subTest(label=label):
+                proof = self.guards(base, candidate, {})
+                self.assertNotIn("suite_fail_to_pass", proof)
+        proof = self.guards(base_suite, {**passing, "source_binding_required": True}, {})
+        self.assertTrue(proof["guard_run_incomplete"])
+
+
 class RepairedByFlipTests(unittest.TestCase):
     """Repair evidence for a change that also changed tests (autocode_first_suite.repaired_by_flip)."""
 

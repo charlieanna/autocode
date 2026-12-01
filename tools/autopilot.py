@@ -37,6 +37,7 @@ try:
     from . import autocode_completion as completion_gate
     from . import autocode_completion_result as completion_result
     from . import autocode_compound_exit as compound_exit
+    from . import autocode_criteria_wording as criteria_wording
     from . import autocode_decision_routes as decision_routes
     from . import autocode_design_coverage as design_coverage
     from . import autocode_efficiency as efficiency
@@ -70,6 +71,7 @@ try:
     from . import autocode_rework_policy as rework_policy
     from . import autocode_risk_findings as risk_findings
     from . import autocode_risk_obligations as risk_obligations
+    from . import autocode_roles as roles
     from . import autocode_route_ladder as route_ladder
     from . import autocode_stuck_job as stuck
     from . import autocode_support as support
@@ -99,6 +101,7 @@ except ImportError:
     import autocode_completion as completion_gate
     import autocode_completion_result as completion_result
     import autocode_compound_exit as compound_exit
+    import autocode_criteria_wording as criteria_wording
     import autocode_decision_routes as decision_routes
     import autocode_design_coverage as design_coverage
     import autocode_efficiency as efficiency
@@ -132,6 +135,7 @@ except ImportError:
     import autocode_rework_policy as rework_policy
     import autocode_risk_findings as risk_findings
     import autocode_risk_obligations as risk_obligations
+    import autocode_roles as roles
     import autocode_route_ladder as route_ladder
     import autocode_stuck_job as stuck
     import autocode_support as support
@@ -1118,6 +1122,10 @@ def _apply_result(runtime, state: RunState, stage, value, record, workspace, run
     except ValueError as error:
         raise runtime.support.Paused("PAUSED_STALE_VALIDATION", str(error)) from error
     support, goals, planning = runtime.support, runtime.goals, runtime.planning
+    # A criterion copied one string-escaping level apart is the approved one, not a change of criteria.
+    value, reworded = criteria_wording.admit(stage, value, state.get("acceptance_criteria"))
+    if reworded:
+        record["approved_wording_kept"] = sorted(set(record.get("approved_wording_kept", [])) | set(reworded))
     workflow, milestones, escalation = runtime.workflow, runtime.milestones, runtime.escalation
     dispatch, save_record, now = runtime.dispatch, runtime.save_record, runtime.now
     if continuation:
@@ -1206,7 +1214,8 @@ def _apply_result(runtime, state: RunState, stage, value, record, workspace, run
         if old and definitions != support.criteria_definition(old):
             raise support.Paused(
                 "PAUSED_CRITERIA_CHANGE",
-                "The Plan Reviewer proposed a criteria change; previous revision remains authoritative",
+                f"The {roles.screen_name(stage, state)} changed the approved acceptance criteria; "
+                "the approved revision remains authoritative",
             )
         state["acceptance_criteria"] = value["acceptance_criteria"]
         state["criteria_revision"] = support.digest(definitions)
