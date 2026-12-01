@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import argparse
 import io
+import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -209,7 +211,9 @@ def ingest(args, store: Store):
     positive = evaluate(case, args.reference.resolve(), args.oracle_timeout)
     if all(r["ok"] for r in negative) or not all(r["ok"] for r in positive):
         raise ArenaError("oracle controls failed: frozen baseline must fail and reference must pass")
-    write_json(directory / "controls.json", {"negative": negative, "positive": positive})
+    maint_stats = policy.tree_impl_stats(control, args.reference.resolve())
+    case.update(maint_stats)
+    write_json(directory / "controls.json", {"negative": negative, "positive": positive, **maint_stats})
     store.add(case)
     return {"case": args.id, "sha256": case["sha256"], "controls": "PASS"}
 
@@ -232,6 +236,7 @@ RUNNER_VALUES = (
     "investigator-model",
     "test-command",
     "max-iterations",
+    "max-cost-usd",
 )
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 EFFORT_FLAGS = (
@@ -254,6 +259,25 @@ def _dest(name: str) -> str:
     return names.flag("--" + name).removeprefix("--").replace("-", "_")
 
 
+def _split_start_options(options: tuple[str, ...]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Separate start-only flags (--role-transport) from persistent advance options."""
+    persistent: list[str] = []
+    start_only: list[str] = []
+    idx = 0
+    while idx < len(options):
+        item = options[idx]
+        if item == "--role-transport" and idx + 1 < len(options):
+            start_only.extend((item, options[idx + 1]))
+            idx += 2
+        elif item.startswith("--role-transport="):
+            start_only.append(item)
+            idx += 1
+        else:
+            persistent.append(item)
+            idx += 1
+    return tuple(persistent), tuple(start_only)
+
+
 def runner_options(options) -> argparse.Namespace:
     """Check the runner options an attempt forwards; ArenaError for an unsupported flag or value."""
     config = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
@@ -263,6 +287,7 @@ def runner_options(options) -> argparse.Namespace:
         config.add_argument(*names.spellings("--" + name), dest=_dest(name), choices=EFFORTS)
     # An old route name (astra) names its renamed route, as the runner's own flag takes it.
     config.add_argument("--pin-model-role", action="append", type=names.current_route, choices=PIN_ROLES)
+    config.add_argument("--role-transport", action="append", default=[])
     config.add_argument("--joint-planning", action="store_true")
     try:
         selected, unknown = config.parse_known_args(list(options))
@@ -270,20 +295,286 @@ def runner_options(options) -> argparse.Namespace:
         raise ArenaError(str(error)) from error
     if unknown:
         raise ArenaError(f"unsupported runner option: {unknown[0]}")
+    if selected.max_cost_usd is not None:
+        try:
+            cost_val = float(selected.max_cost_usd)
+        except ValueError as error:
+            raise ArenaError(f"invalid --max-cost-usd value: {selected.max_cost_usd}") from error
+        if cost_val < 0 or cost_val != cost_val or cost_val == float("inf"):
+            raise ArenaError(f"invalid --max-cost-usd value: {selected.max_cost_usd}")
     return selected
+
+
+_NO_DEFAULT_RE = re.compile(
+    r"^\s*no\s+(?:proposed\s+|recommended\s+)?default"
+    r"(?:\s*[.;:!?—–-]|\s*$|\s+(?:is\s+)?"
+    r"(?:available|provided|specified|selected|offered)\b)",
+    re.I,
+)
+
+
+def _fallback_question_default(question: dict) -> str | None:
+    """Return a concrete proposed default or first option without mistaking 'no default' prose."""
+    default = question.get("proposed_default")
+    if isinstance(default, str) and default.strip() and not _NO_DEFAULT_RE.match(default):
+        return default
+    for option in question.get("options") or ():
+        if isinstance(option, str) and option.strip() and not _NO_DEFAULT_RE.match(option):
+            return option
+    return None
+
+
+def _load_answers(path: Path | None) -> dict:
+    if path is None:
+        return {}
+    data = read_json(path)
+    return data
+
+
+def _pick_answer(answers: dict, question: dict) -> str | None:
+    if not answers:
+        return None
+    raw_map = answers.get("answers")
+    mapping: dict[str, Any] = raw_map if isinstance(raw_map, dict) else answers
+    qid = str(question.get("id") or "")
+    prompt_text = str(question.get("prompt") or question.get("question") or "")
+    if qid and isinstance(mapping.get(qid), str):
+        return str(mapping[qid])
+    for key, val in mapping.items():
+        if key == "default" or not isinstance(val, str):
+            continue
+        if key.lower() in prompt_text.lower():
+            return val
+    ans_default = answers.get("default")
+    default = ans_default if isinstance(ans_default, str) else mapping.get("default")
+    return default if isinstance(default, str) else None
+
+
+def _run_external_agent(
+    workspace: Path,
+    prompt: str,
+    *,
+    agent_cmd: str | None,
+    agent_model: str | None,
+    timeout: int,
+    is_review: bool = False,
+) -> tuple[str, dict | None, float | None]:
+    """Run a single-model CLI (Arm A or Arm B review turn) in ``workspace``."""
+    env = dict(os.environ)
+    env["AUTOCODE_BENCH_PROMPT"] = prompt
+    env["AUTOCODE_BENCH_REVIEW"] = "1" if is_review else "0"
+    stdin_prompt: str | None = None
+    if agent_cmd:
+        parts = shlex.split(agent_cmd)
+        parts = [p.replace("{workspace}", str(workspace)) for p in parts]
+        if "{stdin}" in parts:
+            cmd = [p for p in parts if p != "{stdin}"]
+            stdin_prompt = prompt
+        elif any("{prompt}" in p for p in parts):
+            cmd = [p.replace("{prompt}", prompt) for p in parts]
+        else:
+            cmd = [*parts, prompt]
+    else:
+        cmd = ["claude", "-p", prompt, "--output-format", "json", "--dangerously-skip-permissions"]
+        if agent_model:
+            cmd.extend(["--model", agent_model])
+    proc = subprocess.run(
+        cmd,
+        cwd=workspace,
+        env=env,
+        input=stdin_prompt,
+        stdin=None if stdin_prompt is not None else subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    usage: dict | None = None
+    cost_usd: float | None = None
+    is_error = False
+    stdout = proc.stdout.strip()
+    if stdout:
+        events: list[dict] = []
+        try:
+            payload = json.loads(stdout)
+            if isinstance(payload, dict) and isinstance(payload.get("part"), dict):
+                events = [payload]
+            elif isinstance(payload, dict):
+                usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else payload
+                cost_usd = policy.extract_cost_usd(payload) or policy.extract_cost_usd(usage)
+                is_error = bool(payload.get("is_error"))
+        except json.JSONDecodeError:
+            for line in stdout.splitlines():
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    ev = json.loads(line)
+                    if isinstance(ev, dict):
+                        events.append(ev)
+                except json.JSONDecodeError:
+                    continue
+        if events:
+            step_costs = []
+            in_tok = cached_tok = out_tok = 0
+            inferred_model = agent_model
+            if not inferred_model and agent_cmd:
+                parts = shlex.split(agent_cmd)
+                for idx, part in enumerate(parts):
+                    if part in ("-m", "--model") and idx + 1 < len(parts):
+                        inferred_model = parts[idx + 1]
+                    elif part.startswith("--model="):
+                        inferred_model = part.split("=", 1)[1]
+            for ev in events:
+                if ev.get("type") == "error":
+                    is_error = True
+                raw_part = ev.get("part")
+                ev_part: dict[str, Any] = raw_part if isinstance(raw_part, dict) else {}
+                raw_cost = ev_part.get("cost")
+                if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool):
+                    step_costs.append(float(raw_cost))
+                raw_tokens = ev_part.get("tokens")
+                tokens: dict[str, Any] = raw_tokens if isinstance(raw_tokens, dict) else {}
+                raw_cache = tokens.get("cache")
+                cache: dict[str, Any] = raw_cache if isinstance(raw_cache, dict) else {}
+                t_in = tokens.get("input")
+                c_read = cache.get("read")
+                c_write = cache.get("write")
+                t_out = tokens.get("output")
+                t_reas = tokens.get("reasoning")
+                raw_in = t_in if isinstance(t_in, int) else 0
+                cache_read = c_read if isinstance(c_read, int) else 0
+                cache_write = c_write if isinstance(c_write, int) else 0
+                in_tok += raw_in + cache_read + cache_write
+                cached_tok += cache_read
+                raw_out = t_out if isinstance(t_out, int) else 0
+                reas_out = t_reas if isinstance(t_reas, int) else 0
+                out_tok += raw_out + reas_out
+            usage = {
+                "events": len(events),
+                "input_tokens": in_tok,
+                "cached_input_tokens": cached_tok,
+                "output_tokens": out_tok,
+            }
+            if inferred_model:
+                usage["model"] = inferred_model
+            reported_sum = round(sum(step_costs), 6) if step_costs else None
+            if reported_sum and reported_sum > 0:
+                cost_usd = reported_sum
+                usage["spent_usd"] = cost_usd
+            else:
+                cost_usd = policy.extract_cost_usd(usage)
+                if cost_usd is not None:
+                    usage["spent_usd"] = cost_usd
+                elif reported_sum is not None:
+                    cost_usd = reported_sum
+                    usage["spent_usd"] = cost_usd
+    status = "COMPLETE" if proc.returncode == 0 and not is_error else "FAIL"
+    return status, usage, cost_usd
+
+
+def _review_prompt(task: str, diff_text: str) -> str:
+    return (
+        "Review the following candidate patch in a fresh context against the original task.\n"
+        "Check specifically for: concurrency/lost-update races, backward-incompatible schema migrations, "
+        "weakened or mocked-away test assertions, ambiguous timestamp/business-rule handling, and "
+        "cross-package contract drift.\n"
+        "Fix any defects you find directly in the repository, run the test suite, and verify.\n\n"
+        f"Original task:\n{task}\n\n"
+        f"Candidate diff:\n```diff\n{diff_text}\n```\n"
+    )
+
+
+def _detect_upstream_catch(run_dir: Path, current: str | None) -> str | None:
+    """Detect upstream catches from the public activity.jsonl log when Requirements did not pause."""
+    if current:
+        return current
+    log_path = run_dir / "activity.jsonl"
+    if not log_path.is_file():
+        return None
+    role_counts: dict[str, int] = {}
+    for line in log_path.read_text(errors="replace").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if ev.get("event") == "stage_finished" and isinstance(ev.get("role"), str):
+            role = ev["role"]
+            role_counts[role] = role_counts.get(role, 0) + 1
+    if role_counts.get("planner", 0) > 1:
+        return "plan_reviewer"
+    if role_counts.get("builder", 0) > 1:
+        return "tester"
+    return None
+
+
+def _drive_autocode_run(run: TaskRun, args, directory: Path, answers: dict) -> tuple[dict, int, float, str | None]:
+    """Advance an AutoCode TaskRun, handling plan/requirements approvals and scripted NEEDS_INPUT answers."""
+    intervention_count = 0
+    intervention_seconds = 0.0
+    upstream_catch_stage: str | None = None
+    view = run.advance_until_input()
+    for _ in range(12):
+        need = view.get("needs") or {}
+        kind = need.get("kind")
+        if kind == "approve_plan" and args.approve_benchmark_plans:
+            (directory / "approved-plan.txt").write_text(run.show_goal())
+            run.approve_plan(need["token"])
+            view = run.advance_until_input()
+            continue
+        if kind == "answer":
+            questions = need.get("questions") or []
+            picked: dict[str, str] = {}
+            answered_ambiguity = False
+            for q in questions:
+                qid = str(q.get("id") or "")
+                if qid.startswith("requirements-review-") and args.approve_benchmark_plans:
+                    (directory / "approved-requirements.txt").write_text(str(q.get("question") or ""))
+                    picked[qid] = str(q.get("proposed_default") or "plan")
+                else:
+                    ans = _pick_answer(answers, q) if answers else None
+                    if (
+                        ans is None
+                        and args.approve_benchmark_plans
+                        and need.get("resolver_scope") not in ("blocker", "operational_exhaustion")
+                        and not need.get("route")
+                        and not need.get("effort")
+                    ):
+                        ans = _fallback_question_default(q)
+                    if ans is not None and qid:
+                        picked[qid] = ans
+                        answered_ambiguity = True
+            if not picked or len(picked) != len(questions):
+                break
+            if answered_ambiguity:
+                intervention_count += 1
+                intervention_seconds += 15.0
+                upstream_catch_stage = upstream_catch_stage or "requirements"
+            run.answer_many(picked, resolver_token=need.get("resolver_token"))
+            view = run.advance_until_input()
+            continue
+        break
+    upstream_catch_stage = _detect_upstream_catch(Path(run.run_dir), upstream_catch_stage)
+    return view, intervention_count, intervention_seconds, upstream_catch_stage
 
 
 def attempt(args, store: Store):
     if not args.fixture and not args.i_authorize_live_model_spend:
         raise ArenaError("live attempts require --i-authorize-live-model-spend")
+    arm = getattr(args, "arm", "autocode")
+    if arm in ("single", "fresh-review") and args.fixture and not getattr(args, "agent_cmd", None):
+        raise ArenaError(f"--arm {arm} with --fixture requires --agent-cmd")
     case = store.case(args.case)
     runner = args.runner.resolve()
     options = tuple(args.option)
     selected = runner_options(options)
-    if args.fixture and (selected.engine not in (None, "codex") or selected.provider):
+    if arm == "autocode" and args.fixture and (selected.engine not in (None, "codex") or selected.provider):
         raise ArenaError("fixture runs must use the bundled Codex fixture, never another engine/provider")
-    if args.fixture and selected.engine is None:
+    if arm == "autocode" and args.fixture and selected.engine is None:
         options = ("--engine", "codex", *options)
+    answers = _load_answers(getattr(args, "answers_file", None))
     ident = uuid.uuid4().hex
     directory = store.root / "attempts" / ident
     workspace = directory / "workspace"
@@ -293,6 +584,7 @@ def attempt(args, store: Store):
         "case_id": case["id"],
         "case_sha256": case["sha256"],
         "cohort": args.cohort,
+        "arm": arm,
         "version_sha256": version_identity(runner),
         "execution_kind": "fixture" if args.fixture else "live",
         "options": list(options),
@@ -304,40 +596,85 @@ def attempt(args, store: Store):
         "elapsed_seconds": None,
         "usage": None,
         "estimated_usd": None,
+        "upstream_catch_stage": None,
+        "intervention_count": 0,
+        "intervention_seconds": 0.0,
         "failure_attribution": attribution.unknown(),
     }
     store.insert(row)  # Interrupted attempts remain visible and disqualify comparisons.
     started = time.monotonic()
     try:
         checkout(Path(case["repository"]), case["base_commit"], workspace)
-        env = {"AUTOCODE_HOME": str(directory / "registry"), "PYTHONDONTWRITEBYTECODE": "1"}
-        if args.fixture:
-            bindir = directory / "bin"
-            bindir.mkdir()
-            shutil.copy2(runner / "tools/live_fixture_provider.py", bindir / "codex")
-            (bindir / "codex").chmod(0o755)
-            env["PATH"] = f"{bindir}{os.pathsep}{os.environ['PATH']}"
-        command = (sys.executable, str(runner / "tools/autocode.py"))
-        run = TaskRun.start(
-            workspace, case["task"], command=command, options=options, env=env, timeout=args.timeout, cwd=runner
-        )
-        row["run_dir"] = str(run.run_dir)
-        view = run.advance_until_input()
-        if args.approve_benchmark_plans and (view.get("needs") or {}).get("kind") == "approve_plan":
-            (directory / "approved-plan.txt").write_text(run.show_goal())
-            run.approve_plan(view["needs"]["token"])
-            view = run.advance_until_input()
-        # Answers, human review, quota overrides and deployment are never automated.
-        write_json(directory / "status.json", view)
-        row.update(
-            runner_status=view["status"],
-            needs=view.get("needs"),
-            usage=view.get("usage"),
-            candidate_sha256=snapshot(workspace),
-        )
+        base_head = git(workspace, "rev-parse", "HEAD")
+        if arm == "autocode":
+            env = {"AUTOCODE_HOME": str(directory / "registry"), "PYTHONDONTWRITEBYTECODE": "1"}
+            if args.fixture:
+                bindir = directory / "bin"
+                bindir.mkdir()
+                shutil.copy2(runner / "tools/live_fixture_provider.py", bindir / "codex")
+                (bindir / "codex").chmod(0o755)
+                env["PATH"] = f"{bindir}{os.pathsep}{os.environ['PATH']}"
+            command = (sys.executable, str(runner / "tools/autocode.py"))
+            persist_opts, start_opts = _split_start_options(options)
+            run = TaskRun.start(
+                workspace,
+                case["task"],
+                command=command,
+                options=persist_opts,
+                start_options=start_opts,
+                env=env,
+                timeout=args.timeout,
+                cwd=runner,
+            )
+            row["run_dir"] = str(run.run_dir)
+            view, interv_count, interv_secs, catch_stage = _drive_autocode_run(run, args, directory, answers)
+            write_json(directory / "status.json", view)
+            row.update(
+                runner_status=view["status"],
+                needs=view.get("needs"),
+                usage=view.get("usage"),
+                estimated_usd=policy.extract_cost_usd(view.get("usage")),
+                intervention_count=interv_count,
+                intervention_seconds=interv_secs,
+                upstream_catch_stage=catch_stage,
+                candidate_sha256=snapshot(workspace),
+            )
+            if view["status"] in ("TASK_COMPLETE", "COMPLETE") and view.get("done") is not True:
+                raise ArenaError("runner completion is not currently accepted by its public status view")
+        else:
+            agent_cmd = getattr(args, "agent_cmd", None)
+            agent_model = getattr(args, "agent_model", None)
+            status, usage, cost_usd = _run_external_agent(
+                workspace,
+                case["task"],
+                agent_cmd=agent_cmd,
+                agent_model=agent_model,
+                timeout=args.timeout,
+                is_review=False,
+            )
+            total_cost = cost_usd
+            if arm == "fresh-review":
+                git(workspace, "add", "-N", "--", ".", timeout=BULK_GIT_TIMEOUT)
+                diff_text = git(workspace, "diff", base_head, "--", ".", timeout=BULK_GIT_TIMEOUT)
+                status, rev_usage, rev_cost = _run_external_agent(
+                    workspace,
+                    _review_prompt(case["task"], diff_text),
+                    agent_cmd=agent_cmd,
+                    agent_model=agent_model,
+                    timeout=args.timeout,
+                    is_review=True,
+                )
+                if rev_cost is not None:
+                    total_cost = (total_cost or 0.0) + rev_cost
+                usage = {"turn1": usage, "turn2_review": rev_usage}
+            row.update(
+                runner_status=status,
+                needs=None,
+                usage=usage,
+                estimated_usd=total_cost,
+                candidate_sha256=snapshot(workspace),
+            )
         row["checks"] = evaluate(case, workspace, args.oracle_timeout)
-        if view["status"] in ("TASK_COMPLETE", "COMPLETE") and view.get("done") is not True:
-            raise ArenaError("runner completion is not currently accepted by its public status view")
         # Include newly created files in the retained patch; bookkeeping is excluded.
         # `git add` applies its ignored-path advice to every pathspec it is handed, negative
         # magic ones included, so naming .autocode here aborts any run whose workspace hides
@@ -345,14 +682,21 @@ def attempt(args, store: Store):
         staged_excludes = (":(exclude).venv", ":(exclude)**/__pycache__/**")
         patch_excludes = (":(exclude).autocode", *staged_excludes)
         git(workspace, "add", "-N", "--", ".", *staged_excludes, timeout=BULK_GIT_TIMEOUT)
-        patch = git(workspace, "diff", "--binary", "HEAD", "--", ".", *patch_excludes, timeout=BULK_GIT_TIMEOUT)
+        patch = git(workspace, "diff", "--binary", base_head, "--", ".", *patch_excludes, timeout=BULK_GIT_TIMEOUT)
         patch_path = directory / "candidate.patch"
         patch_path.write_text(patch + "\n" if patch else "")
-        row.update(patch_path=str(patch_path), patch_sha256=digest(patch_path.read_bytes()))
+        cand_stats = policy.patch_impl_stats(patch)
+        impl_cmp = policy.compare_impl_stats(
+            case.get("maintainer_impl_files"),
+            case.get("maintainer_impl_loc"),
+            cand_stats["impl_files"],
+            cand_stats["impl_loc"],
+        )
+        row.update(patch_path=str(patch_path), patch_sha256=digest(patch_path.read_bytes()), **impl_cmp)
         if version_identity(runner) != row["version_sha256"]:
             raise ArenaError("runner source changed during attempt")
         store.case(args.case)  # Recheck evaluator inputs after the Builder ran.
-        row["verdict"] = policy.verdict(view["status"], row["checks"])
+        row["verdict"] = policy.verdict(row["runner_status"], row["checks"])
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, tarfile.TarError) as error:
         row.update(verdict="ERROR", error=str(error))
         if isinstance(error, TaskRunError) and error.run_dir is not None:
@@ -434,6 +778,15 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("case", help="case ID")
     run.add_argument("--cohort", required=True, help="cohort the attempt is recorded under")
     run.add_argument(
+        "--arm",
+        choices=("autocode", "single", "fresh-review"),
+        default="autocode",
+        help="execution arm: autocode (7-stage), single (Arm A), or fresh-review (Arm B)",
+    )
+    run.add_argument("--agent-cmd", help="agent command for single/fresh-review arms (default: claude)")
+    run.add_argument("--agent-model", help="model name forwarded to default single/fresh-review agent CLI")
+    run.add_argument("--answers-file", type=Path, help="JSON map of deterministic answers for NEEDS_INPUT")
+    run.add_argument(
         "--runner", type=Path, default=Path(__file__).resolve().parent.parent, help="autocode checkout to run"
     )
     run.add_argument("--option", action="append", default=[], help="repeat; use --option=--FLAG for flags")
@@ -444,6 +797,10 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("--oracle-timeout", type=int, default=60, help="seconds per oracle run (default: 60)")
     report = sub.add_parser("report", help="summarize recorded attempts")
     report.add_argument("--cohort", help="only this cohort")
+    score = sub.add_parser("scorecard", help="compute 5-metric Silent-Killer benchmark scorecard")
+    score.add_argument("--cohort", action="append", help="cohort(s) to include (repeatable; default: all)")
+    score.add_argument("--markdown", action="store_true", help="print Markdown BENCHMARK.md table")
+    score.add_argument("--out", type=Path, help="optional path to write Markdown scorecard")
     prop = sub.add_parser("propose", help="propose the next cases to run for a cohort")
     prop.add_argument("--cohort", required=True, help="cohort to propose for")
     annotate = sub.add_parser("annotate", help="append an operator's evidence-backed failure investigation")
@@ -481,6 +838,16 @@ def main(argv=None):
             result = attempt(args, store)
         elif args.action == "report":
             result = policy.summarize(store.rows(args.cohort))
+        elif args.action == "scorecard":
+            known_cases = {c["id"]: store.case(c["id"]) for c in store.cases()}
+            result = policy.scorecard(store.rows(), cohorts=args.cohort, cases=known_cases)
+            markdown = policy.format_scorecard_markdown(result)
+            if args.out is not None:
+                args.out.parent.mkdir(parents=True, exist_ok=True)
+                args.out.write_text(markdown)
+            if args.markdown:
+                print(markdown, end="")
+                return 0
         elif args.action == "propose":
             result = proposal(store, args.cohort)
             write_json(store.root / "proposals" / (digest(args.cohort.encode()) + ".json"), result)

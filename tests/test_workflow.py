@@ -6,8 +6,10 @@ import sys
 import unittest
 
 import autocode as runner
+import autocode_checkpoint_shape as checkpoint_shape
 import autocode_goal_lifecycle as lifecycle
 import autocode_goals as goals
+import autocode_report_check as report_check
 import autocode_stage_context as stage_context
 import autocode_support as s
 import autocode_workflow as workflow
@@ -160,6 +162,32 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual("task_planner", self.state["validation"]["reviewer_role"])
         self.assertEqual(1, len(self.state["stages"]))
         self.assertEqual(1, len(self.state["history"]))
+
+    def test_text_left_in_an_unrequested_escalation_is_dropped_not_refused(self):
+        # A GLM-5.3 combined review's repair was refused as "Unused Validator escalation must be empty" (2026-12-01).
+        self.enable()
+        report = self.report()
+        report["consult_sol"] = {"requested": False, "question": "None needed", "reason": "n/a"}
+        self.apply(report)
+        self.assertEqual("TASK_COMPLETE", self.state["status"])
+
+    def test_halves_that_disagree_on_the_persons_decision_are_refused_and_named_by_report_check(self):
+        self.enable()
+        report = self.report()
+        report["validation"]["user_request"] = {**report["validation"]["user_request"], "kind": "clarification"}
+        with self.assertRaisesRegex(ValueError, "Validation and decision must agree on the pending user decision"):
+            self.apply(report)
+        spec = report_check.build_spec(stage="review_checkpoint", workspace=self.root, schema={})
+        errors = report_check.check_report(json.dumps(report), spec=spec)
+        self.assertTrue(any(e.startswith(checkpoint_shape.DISAGREE) for e in errors), errors)
+        report = self.report()
+        report["consult_sol"] = {"requested": True, "question": "Check it", "reason": "Unsure"}
+        errors = report_check.check_report(json.dumps(report), spec=spec)
+        self.assertIn(checkpoint_shape.ESCALATION, errors)
+        report["consult_sol"] = {"requested": False, "question": "None needed", "reason": ""}
+        self.assertFalse(
+            [e for e in report_check.check_report(json.dumps(report), spec=spec) if "scalation" in e or "agree" in e]
+        )
 
     def test_glm_first_v1_complete_is_refused_not_rework_without_the_runner_observation(self):
         # #451 open item: under glm_first_v1 the checkpoint report holds the validation

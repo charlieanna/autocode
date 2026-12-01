@@ -27,6 +27,7 @@ try:
     from . import (
         autocode_check_refs as check_refs,
     )
+    from . import autocode_checkpoint_shape as checkpoint_shape
     from . import (
         autocode_claim_evidence as claim_evidence,
     )
@@ -71,6 +72,7 @@ except ImportError:
     import autocode_acceptance_tests as acceptance_tests
     import autocode_brief_obligations as brief_obligations
     import autocode_check_refs as check_refs
+    import autocode_checkpoint_shape as checkpoint_shape
     import autocode_claim_evidence as claim_evidence
     import autocode_code_citations as code_citations
     import autocode_criteria_wording as criteria_wording
@@ -519,6 +521,9 @@ def check_report(raw_text: str, *, spec: dict[str, Any]) -> list[str]:
         _check_validator(testing if testing is not None else data, workspace, errors)
         _check_evidence_binding(stage, data, errors)
         _check_claims(stage, data, spec, workspace, errors)
+        if stage == "review_checkpoint":
+            # The runner's rules between the combined review's halves (autocode_workflow.apply_checkpoint).
+            errors.extend(checkpoint_shape.problems(checkpoint_shape.normalize(data)))
         if stage in ("tester", "review_checkpoint") and testing is not None:
             _check_tester_probes(testing, spec, workspace, errors)
     elif stage == "investigate_stuck":
