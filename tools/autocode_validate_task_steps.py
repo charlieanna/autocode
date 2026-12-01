@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 
 try:
     from . import autocode_check_replay as check_replay
+    from . import autocode_expected_exit_conflicts as expected_exit
     from . import autocode_launch_inputs as launch_inputs
     from . import autocode_progressive_state as progressive_state
     from . import autocode_regression as regression
@@ -40,6 +41,7 @@ try:
     from . import autocode_verify as verify
 except ImportError:
     import autocode_check_replay as check_replay
+    import autocode_expected_exit_conflicts as expected_exit
     import autocode_launch_inputs as launch_inputs
     import autocode_progressive_state as progressive_state
     import autocode_regression as regression
@@ -56,7 +58,12 @@ def refuse(state: RunState, task, record, workspace, run_dir, runtime, continuat
     that fails now (``check``). The steps are not run for a Resolver task applied again after a diagnosis
     (``continuation``), under a native check owner or in progressive verification.
     """
-    verification_plan.refuse_new_plan(*verification_plan.task_rows(task, "next_task"))
+    steps, requirements = verification_plan.task_rows(task, "next_task")
+    verification_plan.refuse_new_plan(steps, requirements)
+    # A step the approved criteria say fails would be refused in every review of correct code.
+    criteria = expected_exit.contract_rows((state.get("goal_contract") or {}).get("body"))[1]
+    if refused := expected_exit.refusal(steps, criteria + steps + requirements):
+        raise ValueError(refused)
     if continuation or getattr(runtime, "native_calls", None) is not None or progressive_state.enabled(state):
         return
     check(
