@@ -17,6 +17,7 @@ try:
     from . import autocode_assumption_ledger as assumption_ledger
     from . import autocode_auto_lane as auto_lane
     from . import autocode_component_plan as component_plan
+    from . import autocode_expected_exit_conflicts as expected_exit
     from . import autocode_fail_first as fail_first
     from . import autocode_plan_defects as plan_defects
     from . import autocode_roles as roles
@@ -28,6 +29,7 @@ except ImportError:
     import autocode_assumption_ledger as assumption_ledger
     import autocode_auto_lane as auto_lane
     import autocode_component_plan as component_plan
+    import autocode_expected_exit_conflicts as expected_exit
     import autocode_fail_first as fail_first
     import autocode_plan_defects as plan_defects
     import autocode_roles as roles
@@ -458,6 +460,8 @@ def install_draft(state: RunState, body, *, origin, allow_legacy=False, changes=
             + steps,
             requirements,
         )
+        if refused := expected_exit.refusal(*expected_exit.contract_rows(body)):
+            raise ValueError(refused)
     changes = revision_guard(progressive_state.planning_revision_state(state), body, changes or [], origin)
     progressive_state.finish_draft(state)
     if queue_human and origin not in UNAUTHORED_DRAFTS:

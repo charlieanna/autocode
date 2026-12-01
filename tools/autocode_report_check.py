@@ -27,12 +27,15 @@ try:
     from . import (
         autocode_check_refs as check_refs,
     )
+    from . import autocode_checkpoint_shape as checkpoint_shape
     from . import (
         autocode_claim_evidence as claim_evidence,
     )
     from . import (
         autocode_code_citations as code_citations,
     )
+    from . import autocode_criteria_wording as criteria_wording
+    from . import autocode_expected_exit_conflicts as expected_exit
     from . import autocode_fail_first as fail_first
     from . import autocode_plan_retention as retention
     from . import autocode_plan_revision_reference as revision_reference
@@ -69,8 +72,11 @@ except ImportError:
     import autocode_acceptance_tests as acceptance_tests
     import autocode_brief_obligations as brief_obligations
     import autocode_check_refs as check_refs
+    import autocode_checkpoint_shape as checkpoint_shape
     import autocode_claim_evidence as claim_evidence
     import autocode_code_citations as code_citations
+    import autocode_criteria_wording as criteria_wording
+    import autocode_expected_exit_conflicts as expected_exit
     import autocode_fail_first as fail_first
     import autocode_plan_retention as retention
     import autocode_plan_revision_reference as revision_reference
@@ -148,6 +154,9 @@ def build_spec(
             spec["approved_commands"] = verification_plan.approved_commands(state, progressive_context=context)
         except ValueError:
             spec["approved_commands"] = []
+    if stage in criteria_wording.STAGES and state.get("acceptance_criteria"):
+        # The approved wording each criterion a decision repeats must keep, as the runner requires.
+        spec["approved_criteria"] = util.criteria_definition(state["acceptance_criteria"])
     if stage == "requirements_gather":
         spec["source_texts"] = requirement_cues.source_texts(state)
         spec["coverage_checklist"] = requirement_cues.coverage_checklist(state)
@@ -322,6 +331,8 @@ def _check_planning(stage: str, data: dict[str, Any], spec: dict[str, Any], erro
             errors.append(refused)
         if refused := verification_plan.scaffolding_refusal(spec.get("workspace") or "", contract):
             errors.append(refused)
+        if refused := expected_exit.refusal(*expected_exit.contract_rows(contract)):
+            errors.append(refused)
     if stage == "revise_plan":
         concern_ids = [str(cid) for cid in (spec.get("concern_ids") or []) if str(cid).strip()]
         _check_revise_responses(data, concern_ids, errors)
@@ -341,6 +352,15 @@ def _iter_evidence_strings(data: Any) -> list[str]:
         for item in data:
             found.extend(_iter_evidence_strings(item))
     return found
+
+
+def _testing_report(stage: str, data: dict[str, Any]) -> dict[str, Any] | None:
+    """The report a stage's testing gates read: a combined review's ``validation`` (the runner splits it out
+    as the Tester's report), the whole report for every other stage. None when a combined review has none."""
+    if stage == "review_checkpoint":
+        validation = data.get("validation")
+        return validation if isinstance(validation, dict) else None
+    return data
 
 
 def _check_validator(data: dict[str, Any], workspace: Path, errors: list[str]) -> None:
@@ -416,7 +436,7 @@ def _check_evidence_binding(stage: str, data: dict[str, Any], errors: list[str])
     """The final evidence-binding gate's decision and message (autopilot.apply_review_result, #3891), for the
     criterion event citations decidable before the runner binds the checks. That gate reads the Tester's
     report and a review_checkpoint's ``validation``."""
-    target = data.get("validation") if stage == "review_checkpoint" else data if stage == "tester" else None
+    target = _testing_report(stage, data) if stage in ("tester", "review_checkpoint") else None
     if isinstance(target, dict):
         errors.extend(check_refs.unbound_message(*row) for row in check_refs.public_unbound_events(target))
 
@@ -479,8 +499,9 @@ def check_report(raw_text: str, *, spec: dict[str, Any]) -> list[str]:
     errors: list[str] = []
     workspace_raw = str(spec.get("workspace") or "")
     workspace = Path(workspace_raw) if workspace_raw else Path()
+    testing = _testing_report(stage, data)
     if stage in acceptance_test_repair.ALL_STAGES:
-        target = data.get("validation") if stage == "review_checkpoint" else data
+        target = testing
         if isinstance(target, dict):
             try:
                 acceptance_test_repair.validate_report(
@@ -490,18 +511,21 @@ def check_report(raw_text: str, *, spec: dict[str, Any]) -> list[str]:
                 )
             except ValueError as exc:
                 errors.append(str(exc))
+    errors += criteria_wording.changes(stage, data, spec.get("approved_criteria"))
     if stage == "requirements_gather":
         _check_requirements_gather(data, spec, errors)
     elif stage in _PLANNING_STAGES:
         _check_planning(stage, data, spec, errors)
     elif stage in _VALIDATOR_STAGES or stage == "review_plan":
-        _check_validator(data, workspace, errors)
+        # A combined review lists its checks under ``validation``, so its check:<n> citations number those.
+        _check_validator(testing if testing is not None else data, workspace, errors)
         _check_evidence_binding(stage, data, errors)
         _check_claims(stage, data, spec, workspace, errors)
-        if stage == "tester":
-            _check_tester_probes(data, spec, workspace, errors)
-        elif stage == "review_checkpoint" and isinstance(data.get("validation"), dict):
-            _check_tester_probes(data["validation"], spec, workspace, errors)
+        if stage == "review_checkpoint":
+            # The runner's rules between the combined review's halves (autocode_workflow.apply_checkpoint).
+            errors.extend(checkpoint_shape.problems(checkpoint_shape.normalize(data)))
+        if stage in ("tester", "review_checkpoint") and testing is not None:
+            _check_tester_probes(testing, spec, workspace, errors)
     elif stage == "investigate_stuck":
         _check_investigate_stuck(data, errors)
     return errors

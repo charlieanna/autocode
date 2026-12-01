@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -30,12 +32,12 @@ class NamedLaneTests(unittest.TestCase):
     def test_the_driver_names_the_lane_whatever_setup_made_its_flags(self):
         # A hybrid rehearsal builds its own flags (harness/hybrid.py); the driver names the lane of every new run.
         launched = []
-        made = driver.Driver(
-            Path.cwd(), Path.cwd(), ["--joint-planning"], {}, autocode=["cli"], max_steps=9, timeout_seconds=60
-        )
+        root = Path(tempfile.mkdtemp())  # the driver logs its steps under its root, never in the checkout
+        self.addCleanup(shutil.rmtree, root, True)
+        made = driver.Driver(root, root, ["--joint-planning"], {}, autocode=["cli"], max_steps=9, timeout_seconds=60)
         with patch("harness.driver.run_cli", side_effect=lambda cmd, *a, **k: launched.append(cmd) or done):
             made.call("start", task="Build")
-            made.run_dir = Path.cwd() / "saved-run"
+            made.run_dir = root / "saved-run"
             made.call("resume", "--resume-paused")
         first, then = launched
         self.assertEqual(["--joint-planning", "--no-auto-lane"], first[first.index("--no-chat") + 1 :])

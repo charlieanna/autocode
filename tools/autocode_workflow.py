@@ -25,6 +25,7 @@ try:
     from . import autocode_acceptance_test_repair as acceptance_test_repair
     from . import autocode_acceptance_tests as acceptance_tests
     from . import autocode_changed_code_rework as changed_code_rework
+    from . import autocode_checkpoint_shape as checkpoint_shape
     from . import autocode_completion as completion_gate
     from . import autocode_design_coverage as design_coverage
     from . import autocode_findings as findings_ledger
@@ -37,6 +38,7 @@ except ImportError:
     import autocode_acceptance_test_repair as acceptance_test_repair
     import autocode_acceptance_tests as acceptance_tests
     import autocode_changed_code_rework as changed_code_rework
+    import autocode_checkpoint_shape as checkpoint_shape
     import autocode_completion as completion_gate
     import autocode_design_coverage as design_coverage
     import autocode_findings as findings_ledger
@@ -378,6 +380,8 @@ def apply_checkpoint(runner, state: RunState, value, record, workspace, run_dir)
     guard(state)
     if not enabled(state) or record.get("role") != "task_planner":
         raise ValueError("Independent checkpoint must run under the approved Plan Reviewer role")
+    # Text left in an unrequested escalation is dropped, not refused (autocode_checkpoint_shape).
+    value = checkpoint_shape.normalize(value)
     support.validate_schema(
         value,
         acceptance_test_repair.extend_schema(
@@ -399,19 +403,8 @@ def apply_checkpoint(runner, state: RunState, value, record, workspace, run_dir)
             raise ValueError(
                 "Final audit returns findings to the Builder; a Validator escalation is only Builder-requested"
             )
-    if validation["user_request"] != decision["user_request"]:
-        raise ValueError("Validation and decision must agree on the pending user decision")
-    if consult["requested"] and (
-        not consult["question"].strip()
-        or not consult["reason"].strip()
-        or decision["status"] != "CONTINUE"
-        or decision["next_task"]["kind"] != "validate"
-        or decision["user_request"]["kind"] != "none"
-    ):
-        raise ValueError("A Validator escalation requires a concrete question and a non-completion validate decision")
-
-    if not consult["requested"] and (consult["question"] or consult["reason"]):
-        raise ValueError("Unused Validator escalation must be empty")
+    if found := checkpoint_shape.problems(value):
+        raise ValueError("; ".join(found))
     stages, history = len(state.get("stages", [])), len(state.get("history", []))
     # Reuse existing validators and goal transitions transactionally. These are two
     # logical results from ONE provider call, so persist only its single receipt.

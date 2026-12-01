@@ -832,6 +832,7 @@ def suite_guards(on_candidate, base_suite, proof, *, unchanged, with_tests=None)
     if not source_established(on_candidate, *([before] if before else [])):
         proof["guard_run_incomplete"] = True
         return
+    _suite_fail_to_pass(on_candidate, base_suite, proof)
     if unchanged:
         base = ((base_suite or {}).get("receipt") or {}).get("results")
         if base and base.get("complete"):
@@ -851,6 +852,33 @@ def suite_guards(on_candidate, base_suite, proof, *, unchanged, with_tests=None)
         )
     elif with_tests is not None:
         proof["guard_run_incomplete"] = True  # a guard left without a test is then unproven, not refuted
+
+
+def _suite_fail_to_pass(on_candidate, base_suite, proof):
+    """Record ``suite_fail_to_pass``: the pristine base suite's tests that ran and failed there and pass on
+    the candidate, from complete, untimed-out, source-established receipts on both runs.
+
+    A repair that also changes a test file leaves the targeted lists empty for an existing test in another
+    file (nothing flipped in the targeted run), so this is where a restore case naming that test finds it.
+    """
+    receipt = (base_suite or {}).get("receipt") or {}
+    base = receipt.get("results") or {}
+    candidate = on_candidate.get("results") or {}
+    if not (
+        base.get("complete")
+        and not receipt.get("timed_out")
+        and not on_candidate.get("timed_out")
+        and source_established(receipt)
+    ):
+        return
+    ran_and_failed = (
+        set(base.get("failed") or [])
+        - set(base.get("collection_errors") or [])
+        - set(base.get("uncollected") or [])
+        - set(base.get("skipped") or [])
+        - set(test_setup.not_evidence(base, new_behavior=False))
+    )
+    proof["suite_fail_to_pass"] = sorted(ran_and_failed & set(candidate.get("passed") or []))
 
 
 def passed_on(base_suite, base) -> set:

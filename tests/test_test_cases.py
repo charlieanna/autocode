@@ -450,6 +450,12 @@ def planned(current, accepted=(), batch=None, hash_="h1"):
         "milestone_progress": progress,
     }
 
+
+class GuardSuiteTests(unittest.TestCase):
+    """A guard (preserve case) and its proof's whole suite."""
+
+    GUARDED = {"id": "C4", "kind": "preserve", "text": "it adds", "test_name": "test_c4_adds"}
+
     def suite_checked(self, case, suite_passing, failing=()):
         proof = {"verdict": "PASS", "failures": [], "unverified": [], "fail_to_pass": [], "pass_to_pass": []}
         regression.check_cases(proof, [case], suite_passing=suite_passing, failing=failing)
@@ -512,6 +518,200 @@ def planned(current, accepted=(), batch=None, hash_="h1"):
             ids[2:],
             regression.untouched(ids, [folder / "test_changed.py", folder / "checks.py", folder / "missing.py"]),
         )
+
+
+class RestoreSuiteTests(unittest.TestCase):
+    """A restore case naming an existing test in an untouched file is proven by the suite's receipts (#H19)."""
+
+    ADDED = "tests/test_new.py::test_added"
+    OLD = "tests/test_old.py::test_x"
+    CASES = [
+        {
+            "id": "C1",
+            "kind": "restore",
+            "test_name": "test_added",
+            "given": "a proof",
+            "when": "check_cases runs",
+            "then": "the case is proven",
+        },
+        {
+            "id": "C2",
+            "kind": "restore",
+            "test_name": "test_x",
+            "given": "a proof",
+            "when": "check_cases runs",
+            "then": "the case is proven",
+        },
+    ]
+
+    def proof(self):
+        return {
+            "verdict": "PASS",
+            "failures": [],
+            "unverified": [],
+            "fail_to_pass": [self.ADDED],
+            "pass_to_pass": [],
+        }
+
+    def checked(self, cases, proof=None, **options):
+        proof = proof or self.proof()
+        regression.check_cases(proof, cases, **options)
+        return proof
+
+    def test_ac1_restore_case_matches_untouched_suite_test(self):
+        proof = self.checked(self.CASES, suite_restored=[self.OLD])
+        self.assertEqual(("PASS", []), (proof["verdict"], proof["failures"]))
+        self.assertEqual({"C1": [self.ADDED], "C2": [self.OLD]}, proof["case_tests"])
+        self.assertEqual(1, len(proof["notes"]), proof["notes"])
+        self.assertTrue(proof["notes"][0].startswith(f"Test case C2's test {self.OLD}"), proof["notes"][0])
+        self.assertIn("original code", proof["notes"][0])
+
+    def test_ac2_restore_case_without_suite_test_still_fails(self):
+        proof = self.checked(self.CASES)
+        self.assertEqual("FAIL", proof["verdict"])
+        self.assertEqual({"C1": [self.ADDED], "C2": []}, proof["case_tests"])
+        self.assertTrue(
+            proof["failures"][0].endswith(
+                "has no test named test_x that passes with the change and did not pass without it"
+            )
+        )
+
+    def test_ac3_restore_case_by_id_is_not_matched_to_suite(self):
+        case = {"id": "T3", "kind": "restore", "given": "a config file", "when": "it loads", "then": "it is optional"}
+        proof = self.proof()
+        proof["fail_to_pass"] = []
+        self.checked([case], proof, by_id=True, suite_restored=["tests/test_old.py::test_t3_config_file_is_optional"])
+        self.assertEqual({"T3": []}, proof["case_tests"])
+        self.assertEqual("FAIL", proof["verdict"])
+
+    def test_ac4_refused_wrapped_runner_test_is_not_matched(self):
+        proof = self.checked(
+            [{**self.CASES[1], "id": "C1"}],
+            refused={self.OLD: "it runs another test runner"},
+            suite_restored=[self.OLD],
+        )
+        self.assertEqual({"C1": []}, proof["case_tests"])
+        self.assertEqual("FAIL", proof["verdict"])
+        self.assertIn(
+            "has a test named after it that cannot prove it: it runs another test runner", proof["failures"][0]
+        )
+
+    def test_refused_titled_restore_case_is_not_matched_by_criterion_id(self):
+        # A node case's declared title was refused as a wrapped runner: the case is matched by that bound
+        # title alone, never by an unrelated suite test that happens to carry the criterion id.
+        proof = self.proof()
+        proof["framework"] = "node"
+        case = {"id": "C1", "kind": "restore", "title": "rejects blank", "text": "x"}
+        self.checked(
+            [case],
+            proof,
+            refused={"tests/a.test.js::rejects blank": "it runs another test runner"},
+            suite_restored=["tests/a.test.js::rejects blank", "tests/other.test.js::test_c1_unrelated"],
+        )
+        self.assertEqual({"C1": []}, proof["case_tests"])
+        self.assertEqual("FAIL", proof["verdict"])
+        self.assertIn(
+            "has a test named after it that cannot prove it: it runs another test runner", proof["failures"][0]
+        )
+        self.assertEqual([], proof.get("notes") or [])
+
+    def test_ac5_targeted_match_keeps_precedence(self):
+        proof = self.proof()
+        proof["fail_to_pass"] = ["tests/test_changed.py::test_x"]
+        self.checked([{**self.CASES[1], "id": "C1"}], proof, suite_restored=[self.OLD])
+        self.assertEqual({"C1": ["tests/test_changed.py::test_x"]}, proof["case_tests"])
+        self.assertEqual([], [note for note in proof.get("notes") or [] if self.OLD in note])
+
+    def test_ac6_ignored_test_files_keep_suite_from_proving_restore(self):
+        proof = self.checked(
+            [{**self.CASES[1], "id": "C1"}],
+            ignored=["tests/test_scratch.py"],
+            suite_restored=[self.OLD],
+        )
+        self.assertEqual({"C1": []}, proof["case_tests"])
+        self.assertEqual("FAIL", proof["verdict"])
+
+    H19_BUGGY = "import sys\nif len(sys.argv) != 2:\n    raise SystemExit(2)\nprint('Hello, ' + sys.argv[1])\n"
+    H19_FIXED = (
+        "import sys\nif len(sys.argv) != 2 or not sys.argv[1].strip():\n    raise SystemExit(2)\n"
+        "print('Hello, ' + sys.argv[1])\n"
+    )
+    H19_RUN_CLI = (
+        "import subprocess, sys, unittest\n\n\nclass GreetingTests(unittest.TestCase):\n"
+        "    def run_cli(self, *args):\n"
+        "        return subprocess.run([sys.executable, 'greet.py', *args], capture_output=True, text=True)\n\n"
+    )
+    H19_BLANK = H19_RUN_CLI + "    def test_blank(self):\n        self.assertEqual(2, self.run_cli(' ').returncode)\n"
+    H19_HELLO = (
+        H19_RUN_CLI
+        + "    def test_hello(self):\n        self.assertEqual('Hello, Ada\\n', self.run_cli('Ada').stdout)\n"
+    )
+    H19_STRIPS = "    def test_blank_strips(self):\n        self.assertEqual(2, self.run_cli('  ').returncode)\n"
+
+    def h19_prove(self, change, cases):
+        project = Project(
+            {"greet.py": self.H19_BUGGY, "test_blank.py": self.H19_BLANK, "test_greet.py": self.H19_HELLO}
+        )
+        self.addCleanup(project.close)
+        project.write(change)
+        state = {
+            "base_commit": project.base,
+            "settings": {"regression": {"python": sys.executable}},
+            "iteration": 1,
+            "stages": [],
+            "history": [],
+            "goal_contract": {"body": {"task_kind": "bugfix", "acceptance_criteria": [], "milestones": [{"id": "M1"}]}},
+            "investigation": {"outcome": "reproduced", "test_cases": cases},
+        }
+        return regression.prove(state, project.root, Path(tempfile.mkdtemp(prefix="restore-suite-proof-")))
+
+    def test_ac10_untouched_file_test_proves_restore_through_regression_prove(self):
+        proof = self.h19_prove(
+            {"greet.py": self.H19_FIXED, "test_greet.py": self.H19_HELLO + self.H19_STRIPS},
+            [
+                {"id": "C1", "kind": "restore", "test_name": "test_blank_strips"},
+                {"id": "C2", "kind": "restore", "test_name": "test_blank"},
+            ],
+        )
+        self.assertEqual("PASS", proof["verdict"], proof["failures"] + proof["unverified"])
+        self.assertEqual(
+            {
+                "C1": ["test_greet.GreetingTests.test_blank_strips"],
+                "C2": ["test_blank.GreetingTests.test_blank"],
+            },
+            proof["case_tests"],
+        )
+        self.assertTrue(
+            any(
+                note.startswith("Test case C2's test test_blank.GreetingTests.test_blank") and "original code" in note
+                for note in proof["notes"]
+            ),
+            proof["notes"],
+        )
+
+    def test_ac12_test_in_a_changed_file_is_not_proven_by_the_suite_through_prove(self):
+        weakened = self.H19_BLANK.replace("self.assertEqual(2, self.run_cli(' ').returncode)", "self.assertEqual(0, 0)")
+        proof = self.h19_prove(
+            {
+                "greet.py": self.H19_FIXED,
+                "test_greet.py": self.H19_HELLO + self.H19_STRIPS,
+                "test_blank.py": weakened,
+            },
+            # A plan case carries its example; the message for a case left without a test quotes it.
+            [
+                {
+                    "id": "C1",
+                    "kind": "restore",
+                    "test_name": "test_blank",
+                    "given": "a blank argument",
+                    "when": "greet.py runs",
+                    "then": "it exits 2",
+                }
+            ],
+        )
+        self.assertEqual({"C1": []}, proof["case_tests"])
+        self.assertEqual("FAIL", proof["verdict"])
+        self.assertIn("has no test named test_blank", proof["failures"][0])
 
 
 class JavaScriptTestNameTests(unittest.TestCase):
