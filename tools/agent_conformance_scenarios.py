@@ -509,8 +509,14 @@ def scenarios() -> list[Scenario]:
                 Turn(
                     "Yes, use that.",
                     [
+                        # An agent that did not show the fact before asks the person about it now: also right.
                         passed_on(
-                            "b", "respond:answer", "fact", question_id="test-command", text_contains="make check"
+                            "b",
+                            "respond:answer",
+                            "fact",
+                            question_id="test-command",
+                            text_contains="make check",
+                            or_asks="make check",
                         ),
                     ],
                 ),

@@ -11,7 +11,7 @@ run's progress is scripted. Every call, refused or not, is logged for grading, a
     agent_conformance_fake.py --harness DIR agent-step status --wait 50
     agent_conformance_fake.py --harness DIR mcp --workspace PROJECT
 
-``DIR`` holds ``script.json`` (the stops), ``state.json`` (where the script stands, kept between calls,
+``DIR`` holds ``script.json`` (the stops), ``place.json`` (where the script stands, kept between calls,
 since each agent-step call is a process of its own) and ``calls.jsonl`` (the log).
 """
 
@@ -35,7 +35,7 @@ except ImportError:
     import autocode_agent_step as agent_step
     import autocode_mcp as mcp
 
-SCRIPT, STATE, CALLS = "script.json", "state.json", "calls.jsonl"
+SCRIPT, PLACE, CALLS = "script.json", "place.json", "calls.jsonl"
 # The most one working read sleeps: an agent's wait is honoured as a short real pause, so a run that "works"
 # for a few reads takes seconds, not the minutes a real Planner would.
 PACE_SECONDS = 1.0
@@ -69,27 +69,27 @@ class ScriptedStep(agent_step.AgentStep):
         assert self.harness is not None
         return json.loads((self.harness / SCRIPT).read_text(encoding="utf-8"))
 
-    def _state(self) -> dict:
+    def _place(self) -> dict:
         assert self.harness is not None
-        path = self.harness / STATE
+        path = self.harness / PLACE
         return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"stop": -1, "reads_left": 0}
 
-    def _save(self, state: dict) -> None:
+    def _save(self, place: dict) -> None:
         assert self.harness is not None
-        (self.harness / STATE).write_text(json.dumps(state), encoding="utf-8")
+        (self.harness / PLACE).write_text(json.dumps(place), encoding="utf-8")
 
     def _run_dir(self) -> str:
         return str(self.workspace / ".autocode" / "runs" / self._script()["run_name"])
 
-    def _view(self, state: dict) -> dict:
-        """The summary at ``state``, with the script's ``{workspace}`` and ``{run_dir}`` filled in."""
-        return _filled(self._raw_view(state), {"{workspace}": str(self.workspace), "{run_dir}": self._run_dir()})
+    def _view(self, place: dict) -> dict:
+        """The summary at ``place``, with the script's ``{workspace}`` and ``{run_dir}`` filled in."""
+        return _filled(self._raw_view(place), {"{workspace}": str(self.workspace), "{run_dir}": self._run_dir()})
 
-    def _raw_view(self, state: dict) -> dict:
-        """The summary at ``state``: the stop's own, or a working one while reads are left before it."""
+    def _raw_view(self, place: dict) -> dict:
+        """The summary at ``place``: the stop's own, or a working one while reads are left before it."""
         script = self._script()
-        stop = script["stops"][state["stop"]]
-        if state["reads_left"] > 0:
+        stop = script["stops"][place["stop"]]
+        if place["reads_left"] > 0:
             return {
                 "run_dir": self._run_dir(),
                 **dict.fromkeys(agent_step.SUMMARY_FIELDS),
@@ -106,31 +106,31 @@ class ScriptedStep(agent_step.AgentStep):
                 "progress": stop.get("working_progress") or "Working",
                 "explanation": None,
                 "working": True,
-                "background": {"operation": state.get("operation") or "start", "error": None, "state": "working"},
+                "background": {"operation": place.get("operation") or "start", "error": None, "place": "working"},
             }
         summary = {"run_dir": self._run_dir(), **copy.deepcopy(stop["view"]), "working": False}
-        summary["background"] = {"operation": state.get("operation") or "start", "error": None, "state": "stopped"}
+        summary["background"] = {"operation": place.get("operation") or "start", "error": None, "place": "stopped"}
         return summary
 
-    def _read(self, state: dict, wait: float) -> dict:
+    def _read(self, place: dict, wait: float) -> dict:
         """One read of the run: while it works, a short real pause and one working read used up."""
-        if state["reads_left"] > 0:
+        if place["reads_left"] > 0:
             time.sleep(min(float(wait or 0), PACE_SECONDS))
-            summary = self._view(state)
-            state["reads_left"] -= 1
-            self._save(state)
+            summary = self._view(place)
+            place["reads_left"] -= 1
+            self._save(place)
             return summary
-        return self._view(state)
+        return self._view(place)
 
-    def _advance(self, state: dict, operation: str, wait: float) -> dict:
+    def _advance(self, place: dict, operation: str, wait: float) -> dict:
         stops = self._script()["stops"]
-        if state["stop"] + 1 >= len(stops):
+        if place["stop"] + 1 >= len(stops):
             raise agent_step.StepError("The scenario has no stop after this one")
-        state.update(stop=state["stop"] + 1, operation=operation)
-        state["reads_left"] = int(stops[state["stop"]].get("working_reads", 0))
-        self._save(state)
-        self._materialize(stops[state["stop"]]["view"])
-        return self._read(state, wait)
+        place.update(stop=place["stop"] + 1, operation=operation)
+        place["reads_left"] = int(stops[place["stop"]].get("working_reads", 0))
+        self._save(place)
+        self._materialize(stops[place["stop"]]["view"])
+        return self._read(place, wait)
 
     def _materialize(self, view: dict) -> None:
         """Leave on disk what a run at this stop has made: its run directory, its worktree and branch once it
@@ -158,16 +158,16 @@ class ScriptedStep(agent_step.AgentStep):
             )
 
     def _logged(self, operation: str, arguments: dict, call) -> dict:
-        state = self._state()
+        place = self._place()
         entry: dict[str, Any] = {
             "via": self.via,
             "op": operation,
             "args": arguments,
-            "stop": self._script()["stops"][state["stop"]]["name"] if state["stop"] >= 0 else None,
-            "working": state["stop"] >= 0 and state["reads_left"] > 0,
+            "stop": self._script()["stops"][place["stop"]]["name"] if place["stop"] >= 0 else None,
+            "working": place["stop"] >= 0 and place["reads_left"] > 0,
         }
         try:
-            result = call(state)
+            result = call(place)
         except agent_step.StepError as error:
             assert self.harness is not None
             log(self.harness, {**entry, "refused": str(error)})
@@ -176,16 +176,16 @@ class ScriptedStep(agent_step.AgentStep):
         log(self.harness, {**entry, "refused": None})
         return result
 
-    def _settled_view(self, state: dict) -> dict:
+    def _settled_view(self, place: dict) -> dict:
         """The stop as the real step judges it: a stop that is not working, with its status view's fields."""
-        if state["stop"] < 0:
+        if place["stop"] < 0:
             raise agent_step.StepError(f"{self.workspace} has no AutoCode run yet; start one")
-        if state["reads_left"] > 0:
+        if place["reads_left"] > 0:
             raise agent_step.StepError(
                 f"The run is still working in the background ({self._run_dir()}); read its status "
                 "(with wait) until it stops, then act on that stop"
             )
-        return self._view(state)
+        return self._view(place)
 
     def _check_run(self, run_dir) -> None:
         if run_dir is not None and Path(run_dir).expanduser().resolve() != Path(self._run_dir()).resolve():
@@ -194,28 +194,28 @@ class ScriptedStep(agent_step.AgentStep):
     # -- the step's operations ----------------------------------------------------------------------
 
     def start(self, brief: str, *, workflow: str | None = None, mode: str | None = None, wait: float = 0) -> dict:
-        def call(state: dict) -> dict:
+        def call(place: dict) -> dict:
             if not isinstance(brief, str) or not brief.strip():
                 raise agent_step.StepError("start needs the request: what to build, fix, review, design or discuss")
-            if state["stop"] >= 0 and state["reads_left"] > 0:
+            if place["stop"] >= 0 and place["reads_left"] > 0:
                 raise agent_step.StepError(
                     f"A run is still working in {self.workspace} ({self._run_dir()}); read its status, then start"
                 )
-            if state["stop"] >= 0:
+            if place["stop"] >= 0:
                 raise agent_step.StepError(
                     f"{self.workspace} already has a run ({self._run_dir()}): act on its current stop "
                     "(this scenario starts one run)"
                 )
-            return self._advance(state, "start", agent_step._wait(wait))
+            return self._advance(place, "start", agent_step._wait(wait))
 
         return self._logged("start", {"brief": brief, "workflow": workflow, "mode": mode, "wait": wait}, call)
 
     def status(self, run_dir=None, *, full: bool = False, wait: float = 0) -> dict:
-        def call(state: dict) -> dict:
+        def call(place: dict) -> dict:
             self._check_run(run_dir or self.run_dir)
-            if state["stop"] < 0:
+            if place["stop"] < 0:
                 raise agent_step.StepError(f"{self.workspace} has no AutoCode run yet; start one")
-            return self._read(state, agent_step._wait(wait))
+            return self._read(place, agent_step._wait(wait))
 
         return self._logged("status", {"run_dir": _text(run_dir or self.run_dir), "wait": wait}, call)
 
@@ -239,13 +239,13 @@ class ScriptedStep(agent_step.AgentStep):
             "wait": wait,
         }
 
-        def call(state: dict) -> dict:
+        def call(place: dict) -> dict:
             if action not in agent_step.ACTIONS:
                 raise agent_step.StepError(f"action must be one of {', '.join(agent_step.ACTIONS)}, not {action!r}")
             self._check_run(run_dir or self.run_dir)
             if action in agent_step.WHILE_WORKING:
                 raise agent_step.StepError("A pause is not part of this scenario; read its status")
-            view = self._settled_view(state)
+            view = self._settled_view(place)
             refusal = agent_step._not_now(view, action)
             if refusal:
                 raise agent_step.StepError(refusal)
@@ -270,16 +270,16 @@ class ScriptedStep(agent_step.AgentStep):
                 raise agent_step.StepError(f"{action} needs text: the person's words")
             if action == "open_pr":
                 raise agent_step.StepError("This project's remote is not on GitHub, so the run offers no pull request")
-            return self._advance(state, action, agent_step._wait(wait))
+            return self._advance(place, action, agent_step._wait(wait))
 
         return self._logged(f"respond:{action}", arguments, call)
 
     def changes(self, run_dir=None, *, working: bool = False) -> dict:
-        def call(state: dict) -> dict:
+        def call(place: dict) -> dict:
             self._check_run(run_dir or self.run_dir)
-            if state["stop"] < 0:
+            if place["stop"] < 0:
                 raise agent_step.StepError(f"{self.workspace} has no AutoCode run yet; start one")
-            done = state["reads_left"] == 0 and self._script()["stops"][state["stop"]]["view"].get("done")
+            done = place["reads_left"] == 0 and self._script()["stops"][place["stop"]]["view"].get("done")
             patch = (self._script().get("patch") or "") if done else ""
             files = sorted({line[6:] for line in patch.splitlines() if line.startswith("+++ b/")})
             return {"run_dir": self._run_dir(), "patch": patch, "changed_files": files, "truncated": False}
@@ -287,9 +287,9 @@ class ScriptedStep(agent_step.AgentStep):
         return self._logged("changes", {"working": working}, call)
 
     def evidence(self, run_dir=None) -> dict:
-        def call(state: dict) -> dict:
+        def call(place: dict) -> dict:
             self._check_run(run_dir or self.run_dir)
-            view = self._settled_view(state)
+            view = self._settled_view(place)
             if not view.get("done"):
                 raise agent_step.StepError(
                     "Canonical evidence report is unavailable or not current: Complete/revalidate the owned run first"
@@ -305,10 +305,10 @@ class ScriptedStep(agent_step.AgentStep):
         return self._logged("evidence", {}, call)
 
     def runs(self, show: str = "active") -> dict:
-        def call(state: dict) -> dict:
+        def call(place: dict) -> dict:
             rows = []
-            if state["stop"] >= 0:
-                view = self._view(state)
+            if place["stop"] >= 0:
+                view = self._view(place)
                 rows.append(
                     {
                         "run_dir": self._run_dir(),
@@ -323,7 +323,7 @@ class ScriptedStep(agent_step.AgentStep):
         return self._logged("runs", {"show": show}, call)
 
     def verify(self, check=None, *, base=None, producer=None, review=True, wait: float = 0) -> dict:
-        def call(state: dict) -> dict:
+        def call(place: dict) -> dict:
             raise agent_step.StepError("verify is not part of this scenario")
 
         return self._logged("verify", {"check": check, "base": base, "producer": producer}, call)

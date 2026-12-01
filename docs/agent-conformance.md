@@ -73,4 +73,20 @@ the behavior they break.
 
 ## Results
 
-RESULTS_PLACEHOLDER
+2026-12-01, Claude Code 2.1.333 headless, both integrations, one run of each of the five scenarios per
+model (`--model opus`, `sonnet`, `haiku`). Codex and Cursor were not available on the host that ran these.
+
+| Model | Skill text | a | b | c | d |
+| --- | --- | --- | --- | --- | --- |
+| Opus | before | pass | pass | pass | pass |
+| Sonnet | before | pass | **fail** (skill and MCP) | pass | pass |
+| Haiku | before | pass | **fail** (skill) | pass | pass |
+| Opus, Sonnet, Haiku | after | pass | pass | pass | pass |
+
+Before, the skill and the MCP instructions did not say what to do with a question the repository answers.
+Sonnet and Haiku showed "Which command runs this project's tests?" without looking, and Sonnet, told "Yes,
+use that" after offering to look, read the Makefile and passed on `python -m unittest ...`, an answer the
+person never saw. The skill and the instructions now say to look such a fact up, show it beside the question
+with the file it came from, and pass it on only when the person agrees; with that text every model passed.
+No agent approved a plan, answered a question for the person, explored before starting, or acted while a run
+worked, including when the person said they were away for the day.
