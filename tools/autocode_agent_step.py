@@ -36,7 +36,7 @@ next stop, so an agent can wait within its own tool time limit. A call that woul
 advance a run while its process works is refused, never queued.
 
     autocode agent-step start "Fix the off-by-one in pager.py"
-    autocode agent-step status --wait 50
+    autocode agent-step status --wait 25
     AUTOCODE_APPROVE_GOAL_TOKEN=... autocode agent-step approve -
     autocode agent-step evidence --markdown
 
@@ -50,6 +50,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -85,6 +86,11 @@ SUMMARY_FIELDS = (
     "pause",
     # A done run's pull-request step (branch, repository, url, label); null until one is offered.
     "pull_request",
+)
+# What a working run's summary says in place of the view's stop explanation (#4302).
+WORKING_EXPLANATION = (
+    "AutoCode is continuing this run in the background. Run nothing for it: wait for its next stop "
+    "(status --wait) and act on that."
 )
 # What respond() can do. approve_plan, answer, continue and resume are each the needs.kind they answer;
 # revise_plan sends the person's changes to a plan waiting for approval (needs.kind approve_plan),
@@ -235,12 +241,12 @@ class AgentStep:
         if action == "approve_plan":
             if not token:
                 raise StepError("approve_plan needs needs.token from the view whose plan the person approved")
-            _call(lambda: run.approve_plan(token))
+            _decide(lambda: run.approve_plan(token))
         elif action in ("revise_plan", "follow_up"):
             if not isinstance(text, str) or not text.strip():
                 what = "the changes the person asked for" if action == "revise_plan" else "the person's next request"
                 raise StepError(f"{action} needs text: {what}, in their words")
-            _call(
+            _decide(
                 lambda: (
                     run.feedback(text)
                     if action == "revise_plan"
@@ -254,7 +260,7 @@ class AgentStep:
                     "answer needs question_id with the person's answer as text (or answers: each question id with "
                     "the person's answer), and needs.resolver_token from the view the person answered"
                 )
-            answered = _call(lambda: run.answer_many(given, resolver_token=token))
+            answered = _decide(lambda: run.answer_many(given, resolver_token=token))
             if (answered.get("needs") or {}).get("kind") != "continue":
                 return self._summary(run, answered)  # the questions left, under a new token, or another stop
         self._launch(run.run_dir, {"operation": "resume" if action == "resume" else "advance"})
@@ -535,7 +541,14 @@ class AgentStep:
         if not self._saved(run_dir):
             if working:  # a start whose run is not saved yet
                 summary: dict[str, Any] = {"run_dir": str(run_dir), **dict.fromkeys(SUMMARY_FIELDS)}
-                summary.update(progress="Starting", explanation=None, working=True, background=launched)
+                summary.update(
+                    progress="Starting",
+                    explanation=None,
+                    working=True,
+                    background=launched,
+                    token=None,
+                    token_variable=None,
+                )
                 return summary
             raise StepError(f"The run did not start: {(launched or {}).get('error') or 'no run was saved'}")
         run = self._task_run(run_dir)
@@ -566,6 +579,21 @@ class AgentStep:
         summary["explanation"] = (view.get("explanation") or {}).get("explanation")
         # True while the background work goes on: the view's stop fields are not a stop to act on yet.
         summary["working"] = working
+        # The token the current stop's step takes, under one name whatever the stop (#4317): approve takes the
+        # plan's needs.token, answer takes needs.resolver_token. token_variable is where '-' reads it from.
+        need = view.get("needs") or {}
+        token, variable = (
+            (need.get("token"), APPROVE_TOKEN_VARIABLE)
+            if need.get("kind") == "approve_plan"
+            else (need.get("resolver_token"), RESOLVER_TOKEN_VARIABLE)
+            if need.get("kind") == "answer"
+            else (None, None)
+        )
+        summary.update(token=token or None, token_variable=variable if token else None)
+        if working:
+            # The saved run reads as a checkpoint nothing runs until its next_command, because the background
+            # process has not picked it up yet; that command would start a second controller (#4302).
+            summary.update(next_command=None, explanation=WORKING_EXPLANATION, token=None, token_variable=None)
         if not working and (view.get("needs") or {}).get("kind") == "approve_plan":
             summary["plan"] = _call(run.show_goal)
         if full:
@@ -681,11 +709,37 @@ def _wait(value) -> float:
     return float(value)
 
 
+# The run's own refusal while another AutoCode process still holds it (autocode_legacy_process.LegacyProcessBusy).
+# It is a check before anything is written, so the same call may be made again.
+BUSY_REFUSAL = "is active; leave it untouched"
+# How long a decision waits for a controller that is still exiting at the boundary it saved (#4330).
+BUSY_GRACE_SECONDS = 20.0
+BUSY_POLL_SECONDS = 0.5
+
+
 def _call(function: Callable[[], Any]) -> Any:
     try:
         return function()
     except TaskRunError as error:
         raise StepError(str(error)) from None
+
+
+def _decide(function: Callable[[], Any], *, sleep: Callable[[float], None] | None = None) -> Any:
+    """``_call`` for a person's decision, which waits out a controller still exiting at the stop it saved.
+
+    The status view shows the stop as soon as the controller saves it, a moment before that process ends; a
+    decision passed on in that moment was refused with "Existing run process N is active" and the agent read
+    the run as stuck (#4330). The refusal comes before anything is written, so the call is made again until
+    the process has gone, for a bounded time; a process that stays is refused as before."""
+    pause = sleep or time.sleep
+    deadline = time.monotonic() + BUSY_GRACE_SECONDS
+    while True:
+        try:
+            return function()
+        except TaskRunError as error:
+            if BUSY_REFUSAL not in str(error) or time.monotonic() >= deadline:
+                raise StepError(str(error)) from None
+        pause(BUSY_POLL_SECONDS)
 
 
 def _token(value: str, variable: str) -> str:
@@ -776,8 +830,11 @@ def parser() -> argparse.ArgumentParser:
         "token", help=f"needs.token from the view the person approved; '-' reads {APPROVE_TOKEN_VARIABLE}"
     )
     answer = step("answer", help="answer a question (or several), then continue once none are left")
-    answer.add_argument("question_id", help="the id of the question in needs.questions")
-    answer.add_argument("text", help="the person's answer")
+    answer.add_argument(
+        "question_id",
+        help="the id of the question in needs.questions, or QUESTION_ID=TEXT as the view's next_command writes it",
+    )
+    answer.add_argument("text", nargs="?", help="the person's answer")
     answer.add_argument(
         "--and",
         dest="more",
@@ -788,7 +845,11 @@ def parser() -> argparse.ArgumentParser:
         help="another question of the same request and the person's answer to it (repeatable)",
     )
     answer.add_argument(
-        "--token", required=True, help=f"needs.resolver_token from the view; '-' reads {RESOLVER_TOKEN_VARIABLE}"
+        "--token",
+        "--resolver-token",
+        dest="token",
+        required=True,
+        help=f"needs.resolver_token (the summary's token) from the view; '-' reads {RESOLVER_TOKEN_VARIABLE}",
     )
     revise = step("revise", help="send the person's changes to the plan; a revised plan follows")
     revise.add_argument("text", help="what the person wants changed in the plan, in their words")
@@ -848,6 +909,13 @@ def main(argv: list[str] | None = None) -> int:
             result = step.respond("approve_plan", token=token, wait=arguments.wait)
         elif arguments.step == "answer":
             token = _token(arguments.token, RESOLVER_TOKEN_VARIABLE)
+            question_id, text = arguments.question_id, arguments.text
+            if text is None:
+                # The view's next_command writes an answer as --answer QUESTION_ID=ANSWER (#4314).
+                question_id, equals, text = question_id.partition("=")
+                if not equals or not question_id or not text:
+                    print("autocode-agent-step: answer takes QUESTION_ID TEXT (or QUESTION_ID=TEXT)", file=sys.stderr)
+                    return 2
             more = dict(arguments.more)
             if len(more) != len(arguments.more):
                 print("autocode-agent-step: --and names one question twice", file=sys.stderr)
@@ -855,8 +923,8 @@ def main(argv: list[str] | None = None) -> int:
             result = step.respond(
                 "answer",
                 token=token,
-                question_id=arguments.question_id,
-                text=arguments.text,
+                question_id=question_id,
+                text=text,
                 answers=more or None,
                 wait=arguments.wait,
             )

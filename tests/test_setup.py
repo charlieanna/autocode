@@ -45,6 +45,10 @@ class SetupTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         os.environ.pop("AUTOCODE_PROVIDER", None)
+        # The coding agents on the machine running the tests are not the ones a test describes.
+        agents = mock.patch.object(setup.agent_clients, "plan", return_value=[])
+        agents.start()
+        self.addCleanup(agents.stop)
 
     def test_each_backend_is_checked_and_a_missing_one_gets_its_install_command(self):
         views = {

@@ -155,6 +155,9 @@ SCENARIO_SELECTION_INPUTS = {
 # Prefixes deliberately include resource fragments, whose callers generally do
 # not contain the fragment filename. These policy tests check their own handoffs.
 RESOURCE_CONSUMERS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    # `autocode setup` writes the shipped skill, which must stay the published one (#4299).
+    ("examples/agent-step/skills/autocode/SKILL.md", ("tests.test_agent_clients",)),
+    ("tools/agent_skill/SKILL.md", ("tests.test_agent_clients",)),
     # The agent integrations drive real CLI runs through subprocesses, which import discovery misses.
     *(
         (path, ("tests.test_agent_context", "tests.test_agent_step", "tests.test_mcp_server"))

@@ -60,6 +60,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 try:
+    from . import autocode_agent_clients as agent_clients
     from . import autocode_capability_startup as capability_startup
     from . import autocode_captured_process as captured
     from . import autocode_connected_engine as connected_engine
@@ -71,6 +72,7 @@ try:
     from . import autocode_tool_containment as tool_containment
     from . import autocode_util as util
 except ImportError:  # direct-script mode has no package parent
+    import autocode_agent_clients as agent_clients
     import autocode_capability_startup as capability_startup
     import autocode_captured_process as captured
     import autocode_connected_engine as connected_engine
@@ -328,6 +330,24 @@ def codex_billing_check(*, environ=None, config_path=None) -> Check:
         "; ".join(gaps) + "; a Codex joint-planning run pauses (PAUSED_BILLING_ROUTE) rather than bill another route",
         "; ".join(fixes)
         + "; to run on API keys instead, add them in OpenCode (`opencode auth login`) or Kilo (`kilo auth login`)",
+    )
+
+
+def codex_only(check: Check) -> Check:
+    """``check`` as it stands for a new run that does not use the Codex engine (#4304).
+
+    The billing route gate pauses only a run on Codex (autocode_configure.check_subscription), and a
+    second-vendor stage never takes a Codex login the gate refuses (autocode_connections). For any other
+    run the override is worth knowing, not a reason to call the host not ready: it is a warning, as a
+    missing spare engine is not a failure (``passed``)."""
+    if check.name != "billing:codex" or check.status != MISSING:
+        return check
+    return Check(
+        check.name,
+        WARN,
+        check.detail.replace("a Codex joint-planning run pauses", "only a run on the Codex engine pauses", 1)
+        + "; a new run here does not use Codex",
+        check.fix,
     )
 
 
@@ -1058,6 +1078,8 @@ def all_checks(
         engine, origin = connected["id"], connected_origin(connected)
     if found is not None:
         found["connected"] = connected
+    if engine != "codex":
+        checks = [codex_only(check) for check in checks]
     if engine == "codex":
         verdict = engine_verdict(checks, engine, origin=origin)
     elif engine == "claude":
@@ -1090,7 +1112,24 @@ def all_checks(
         project_settings(workspace)[0],
         user_settings_check(),
         project_memory_check(workspace),
+        agents_check(which),
     ]
+
+
+def agents_check(which=shutil.which, plan=None) -> Check:
+    """Whether the coding agents found here (Claude Code, Codex, Cursor) have AutoCode's skill and MCP
+    server (#4299). A missing one is a warning, never a failure: AutoCode runs without them, and only
+    `autocode setup` adds them, after asking."""
+    try:
+        changes = (plan or agent_clients.plan)(which=which)
+    except OSError as error:
+        return Check("agents", WARN, f"the coding agents on this machine could not be checked: {error}")
+    if not changes:
+        return Check("agents", OK, "no Claude Code, Codex or Cursor found; nothing to add AutoCode to")
+    detail = "; ".join(line[2:] for line in agent_clients.summary(changes).splitlines())
+    if all(change.state == agent_clients.PRESENT for change in changes):
+        return Check("agents", OK, detail)
+    return Check("agents", WARN, detail, "run `autocode setup` to add AutoCode to them (it asks first)")
 
 
 def user_settings_check() -> Check:

@@ -1,5 +1,98 @@
 [
   {
+    "date": "2026-12-01",
+    "profile": "claude-tiers",
+    "master": "3e27ebb",
+    "mode": "live",
+    "runs": 10,
+    "passed": 1,
+    "false_completions": 0,
+    "median_minutes": 24.1,
+    "note": "Monthly hard set, first run: Django 1/2 (8/8), SymPy 0/2, pytest 0/2, TypeScript v2 0/2, Go 0/2. Causes: SymPy run 1 and Django run 2 ERROR at the sweep's 60-minute invocation limit (model error: the Haiku Builder needed repeated rounds, Django's Tester rightly rejecting wrong join ordering three times; spend not reported, about $5.71 and $6.42 from stage logs); SymPy run 2 PAUSED_INTERVENTION, model error (Builder deferred 4 of 11 criteria, oracle 4/8); pytest both WAITING_FOR_USER after 1 minute on genuine behavior questions, environment (Arena benchmark mode answers no questions); TypeScript both WAITING_FOR_USER asking for the gulp/mocha toolchain the case's note requires to build and run conformance, environment/setup (not provisioned offline; the note also names /opt/homebrew/bin/node); Go both PAUSED_INVALID_OUTPUT, AutoCode defect: the plan excluded http2/transport_test.go, whose existing expectation the required PING changes (upstream's fix edits it too), and the scope conflict paused for a person instead of returning to the Planner. docs/bugs/2026-12-01-real-repo-sweep-hard.md. 10 runs over 5 pinned real-repo cases; reported spend $20.48 (some unknown). Not passed: django-filteredrelation-join-lifecycle ERROR (None, oracle 0/0); go-http2-hung-reset-health STOPPED (PAUSED_INVALID_OUTPUT, oracle 4/6); go-http2-hung-reset-health STOPPED (PAUSED_INVALID_OUTPUT, oracle 4/6); pytest-stop-fixture-teardown STOPPED (WAITING_FOR_USER, oracle 1/12); pytest-stop-fixture-teardown STOPPED (WAITING_FOR_USER, oracle 1/12); sympy-matrix-derivatives ERROR (None, oracle 0/0); sympy-matrix-derivatives STOPPED (PAUSED_INTERVENTION, oracle 4/8); typescript-dependent-destructuring-baselines-v2 STOPPED (WAITING_FOR_USER, oracle 6/15); typescript-dependent-destructuring-baselines-v2 STOPPED (WAITING_FOR_USER, oracle 6/15).",
+    "case_costs": [
+      {
+        "case": "django-filteredrelation-join-lifecycle",
+        "run": null,
+        "estimated_usd": null,
+        "reported_usd": 4.115468,
+        "spent_usd": 4.115468,
+        "cap_usd": null
+      },
+      {
+        "case": "django-filteredrelation-join-lifecycle",
+        "run": null,
+        "estimated_usd": null,
+        "reported_usd": null,
+        "spent_usd": null,
+        "cap_usd": null
+      },
+      {
+        "case": "go-http2-hung-reset-health",
+        "run": null,
+        "estimated_usd": null,
+        "reported_usd": 2.00615,
+        "spent_usd": 2.00615,
+        "cap_usd": null
+      },
+      {
+        "case": "go-http2-hung-reset-health",
+        "run": null,
+        "estimated_usd": null,
+        "reported_usd": 2.57585,
+        "spent_usd": 2.57585,
+        "cap_usd": null
+      },
+      {
+        "case": "pytest-stop-fixture-teardown",
+        "run": null,
+        "estimated_usd": null,
+        "reported_usd": 0.155659,
+        "spent_usd": 0.155659,
+        "cap_usd": null
+      },
+      {
+        "case": "pytest-stop-fixture-teardown",
+        "run": null,
+        "estimated_usd": null,
+        "reported_usd": 0.121788,
+        "spent_usd": 0.121788,
+        "cap_usd": null
+      },
+      {
+        "case": "sympy-matrix-derivatives",
+        "run": null,
+        "estimated_usd": null,
+        "reported_usd": null,
+        "spent_usd": null,
+        "cap_usd": null
+      },
+      {
+        "case": "sympy-matrix-derivatives",
+        "run": null,
+        "estimated_usd": null,
+        "reported_usd": 8.390817,
+        "spent_usd": 8.390817,
+        "cap_usd": null
+      },
+      {
+        "case": "typescript-dependent-destructuring-baselines-v2",
+        "run": null,
+        "estimated_usd": null,
+        "reported_usd": 1.698573,
+        "spent_usd": 1.698573,
+        "cap_usd": null
+      },
+      {
+        "case": "typescript-dependent-destructuring-baselines-v2",
+        "run": null,
+        "estimated_usd": null,
+        "reported_usd": 1.420341,
+        "spent_usd": 1.420341,
+        "cap_usd": null
+      }
+    ]
+  },
+  {
     "date": "2026-11-29",
     "profile": "claude-tiers",
     "master": "91577cd",

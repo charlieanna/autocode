@@ -11,6 +11,12 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Added
 
+- **`autocode setup` offers to add AutoCode to Claude Code, Codex and Cursor (#4299).** In a terminal it lists
+  the coding agents it finds and asks once before adding AutoCode's skill (`~/.claude/skills/autocode`,
+  `~/.agents/skills/autocode`) and MCP server (`claude mcp add --scope user`, `codex mcp add`,
+  `~/.cursor/mcp.json`), so you can ask for AutoCode by name in the agent you already use. `--json` reports
+  the changes as `agents` and makes none; `autocode doctor` shows an `agents` line
+  ([what it adds](docs/agent-step.md#add-autocode-to-your-agents-with-setup)). The README now starts there.
 - **Outer-agent investigation context handoff (`--agent-context`, `agent-step --context`, MCP `context`).** When a coding session in Antigravity, Cursor, Claude Code or Codex analyzes a bug or inspects code before handing off to AutoCode, it can pass observed reproductions, stack traces, `path:line` notes and root-cause hypotheses in `context` alongside the person's own request in `brief` ([agent step](docs/agent-step.md)). Planning stages receive the findings as advisory `outer_agent_context` to avoid rediscovery while keeping human requirement obligations uncontaminated by unconfirmed model hypotheses.
 - **`autocode usage stats`: what AutoCode's checks caught.** Across your live runs it counts the
   problems the Tester, Completion Reviewer and runner checks found and the Builder fixed, plans and
@@ -39,6 +45,7 @@ PR template asks for an entry here; a change without one is incomplete.
   run paused after its report repairs repeated the same answer. That wording now names its criterion; any other
   entry is refused with the approved ids to list, and `autocode report-check` names it before the stage finishes.
 
+- **Agent-client rough edges from a Cursor run** ([agent step](docs/agent-step.md)): right after an answer or approval, `agent-step` no longer hands back the saved checkpoint's `--no-chat` command (which would start a second controller) while its background work picks the run up; it says the run continues in the background (#4302). A running run's status view no longer shows the stop reason of the question it just settled (#4303). `autocode doctor` no longer says "not ready" for a Codex billing override when new runs don't use the Codex engine; it is a warning (#4304). The skill's wait examples fit Cursor's 30-second shell limit and say how to pick a wait for each client (#4306). An `agent-step` summary names the stop's token as `token`, with the variable a `-` reads it from, for an answer or an approval alike (#4317), and `answer` takes the `QUESTION_ID=TEXT` and `--resolver-token` shape the view's `next_command` writes (#4314). A decision passed on while the controller that saved the stop is still exiting waits for it, instead of being refused with "Existing run process N is active" (#4330). The protected-test check no longer blames a change for a package or module that did not build or import on the unchanged base either (Go's `[build failed]`, a Python module that does not import), which ended runs (#4326).
 - **A combined review's file citations are tidied and named as a separate Tester's are.** A file cited beside a
   listed check (`README.md` next to `check:8`) is dropped before the evidence gate on the fast lane's combined
   review too, not only on a separate Tester's report; `autocode report-check` now names a criterion that cites only
