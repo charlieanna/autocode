@@ -4,8 +4,9 @@ A Claude Code, Codex or Cursor session starts an AutoCode run in its repository,
 reads where the run stands, passes on the person's plan approval or answer, and
 reports the evidence. The Claude Code skill (examples/agent-step) runs this
 module's command line; the MCP server (autocode_mcp) calls the same four
-operations: ``start``, ``status``, ``respond`` and ``evidence``, and lists every
-project's runs with ``runs``. Both reach a run
+operations: ``start``, ``status``, ``respond`` and ``evidence``, lists every
+project's runs with ``runs``, and checks a change already made with ``verify``
+(`autocode verify`, which is not a run, in a process of its own: autocode_agent_check). Both reach a run
 only through the task-run interface: ``TaskRun`` and the status view it returns
 (docs/task-run.md). Nothing here imports the runner or reads a run's saved state
 (AGENTS.md rule 5), and nothing outside the standard library is needed.
@@ -56,10 +57,12 @@ from typing import Any
 
 try:
     from . import autocode_agent_background as background
+    from . import autocode_agent_check as agent_check
     from . import autocode_taskrun as taskrun
     from .autocode_taskrun import TaskRun, TaskRunError
 except ImportError:
     import autocode_agent_background as background
+    import autocode_agent_check as agent_check
     import autocode_taskrun as taskrun
     from autocode_taskrun import TaskRun, TaskRunError
 
@@ -99,6 +102,8 @@ APPROVE_TOKEN_VARIABLE = "AUTOCODE_APPROVE_GOAL_TOKEN"
 RESOLVER_TOKEN_VARIABLE = "AUTOCODE_RESOLVER_TOKEN"
 # Which runs runs() lists, and the `autocode runs` flag that selects them (docs/cli.md).
 SHOWN = {"active": ("--active",), "needs": ("--needs",), "all": ()}
+# The tools `autocode verify --producer` names (autocode_change_review.TOOLS; a test keeps the two equal).
+PRODUCERS = ("claude", "codex", "agy", "gemini")
 # How long the read-only `autocode runs --all --json` may take before runs() gives up.
 RUNS_TIMEOUT_SECONDS = 60
 # The start flag of the Review only run mode (autocode_review_only.FLAG): the mode a review the agent asks for runs in.
@@ -336,6 +341,57 @@ class AgentStep:
             "markdown": report.get("markdown"),
             "markdown_path": report.get("markdown_path"),
             "json_path": report.get("json_path"),
+        }
+
+    def verify(
+        self,
+        check: str | None = None,
+        *,
+        base: str | None = None,
+        producer: str | None = None,
+        review: bool = True,
+        wait: float = 0,
+    ) -> dict:
+        """Check the change in the workspace with `autocode verify`, or read the check ``check`` names.
+
+        A check is not a run: it plans nothing, edits nothing and asks the person nothing (AGENTS.md,
+        "Verify a change" needs no plan). It replays the project's tests on ``base`` (default ``HEAD``) and
+        on the change, then has another vendor's model review it: ``producer`` is the tool that wrote the
+        change, so the reviewer is of another vendor; ``review`` False runs the tests only. It works in a
+        process of its own (autocode_agent_check) and the call returns at once, or after up to ``wait``
+        seconds, with ``working`` true until it ends; then ``report`` is the check's report and ``defects``
+        its count. Reading a check takes only its id and ``wait``.
+        """
+        wait = _wait(wait)
+        if check is not None:
+            if base is not None or producer is not None or not review:
+                raise StepError("check reads a check already started; base, producer and review are for a new one")
+        else:
+            if base is not None and (not isinstance(base, str) or not base.strip() or base.startswith("-")):
+                raise StepError("base must be a Git revision")
+            if producer is not None and producer not in PRODUCERS:
+                raise StepError(f"producer must be one of {', '.join(PRODUCERS)}, not {producer!r}")
+            command = [*taskrun.AUTOCODE, "verify", "--workspace", str(self.workspace), "--json"]
+            command += [*(("--base", base) if base else ()), *(("--producer", producer) if producer else ())]
+            command += [] if review else ["--no-review"]
+            try:
+                check = agent_check.start(self.workspace, command, {**os.environ, **self._env()}, self.spawn)
+            except OSError as error:
+                raise StepError(f"could not start the check: {error}") from None
+        report_to = self.progress
+        tick = (lambda: report_to("Checking the change")) if report_to is not None else None
+        try:
+            found = agent_check.wait(self.workspace, check, wait, tick=tick)
+        except agent_check.CheckError as error:
+            raise StepError(str(error)) from None
+        report = found["report"]
+        return {
+            "check": found["check"],
+            "working": found["state"] == "working",
+            "state": found["state"],
+            "defects": report.get("defects") if report else None,
+            "report": report,
+            "error": found["error"],
         }
 
     def runs(self, show: str = "active") -> dict:
@@ -586,8 +642,11 @@ def drive(request_path: Path) -> int:
 
 
 def in_process(argv: list[str], env: dict[str, str], log: Path) -> None:
-    """A Spawn that runs the launch here and now: for tests that stub the task-run client."""
-    drive(Path(argv[-1]))
+    """A Spawn that runs the launch, or a check's command, here and now: for tests."""
+    if Path(argv[-2]).name == Path(agent_check.__file__).name:
+        agent_check.run(Path(argv[-1]))
+    else:
+        drive(Path(argv[-1]))
     return None
 
 
@@ -675,7 +734,12 @@ def parser() -> argparse.ArgumentParser:
     step("pr", help="push a finished run's branch and open or update its draft pull request, as asked")
     changes = step("changes", help="what the run has changed so far, as a diff (reads only)")
     changes.add_argument("--working", action="store_true", help="what the running Builder has changed so far")
-    for working in (start, status, approve, revise, follow, answer, proceed, pause, resume):
+    verify = step("verify", help="check the change in the workspace: its tests and another vendor's review")
+    verify.add_argument("--check", metavar="ID", help="read the check this id names instead of starting one")
+    verify.add_argument("--base", help="what the change is compared with (default: HEAD)")
+    verify.add_argument("--producer", choices=PRODUCERS, help="the tool that wrote the change")
+    verify.add_argument("--no-review", action="store_true", help="run the tests only, with no model review")
+    for working in (start, status, approve, revise, follow, answer, proceed, pause, resume, verify):
         working.add_argument(
             "--wait",
             type=float,
@@ -739,6 +803,14 @@ def main(argv: list[str] | None = None) -> int:
             result = step.respond("open_pr")
         elif arguments.step == "changes":
             result = step.changes(working=arguments.working)
+        elif arguments.step == "verify":
+            result = step.verify(
+                arguments.check,
+                base=arguments.base,
+                producer=arguments.producer,
+                review=not arguments.no_review,
+                wait=arguments.wait,
+            )
         else:
             result = step.evidence()
             if arguments.markdown:

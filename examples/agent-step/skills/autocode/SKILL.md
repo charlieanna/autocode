@@ -201,15 +201,34 @@ $STEP follow-up "THEIR NEXT REQUEST"
 
 ## Verify a change you made
 
-To have AutoCode judge your own uncommitted change, start a review run and
-describe the change and what it should do:
+When the person asks to check or verify a change already made (yours or theirs,
+uncommitted or on a branch), run a check. It is not a run: no plan, no approval,
+and it changes no file. It runs the project's tests on `HEAD` and on the change,
+then has another vendor's model review the diff. Name your own tool with
+`--producer` (`claude`, `codex`, `agy` or `gemini`) when you wrote the change, so
+the reviewer is of another vendor; add `--base REF` to compare with a branch.
 
 ```sh
-$STEP start "Review the uncommitted change in this workspace (git diff HEAD). It should ..." --workflow review
+$STEP verify --producer claude --wait 50
 ```
 
-A review takes the same path as every task: its plan needs the person's approval
-like any other. Report `$STEP evidence --markdown` when it completes.
+It works in the background like a run: while `working` is true, read it again by
+the `check` it printed:
+
+```sh
+$STEP verify --check CHECK --wait 50
+```
+
+When `state` is `done`, report `defects` and, from `report`: the tests the change
+breaks (`regressions`), changed tests that fail (`failing_changed_tests`), the
+review's `findings` with their file and line, and what it could not establish
+(`unverified`, and `review.unverified`). Say plainly when no test shows the change
+(`untested`). `failed` means it could not check: show `error`. Fix what it found
+only when the person asks; a fix is a new task.
+
+For a longer, planned review, start a review run instead
+(`$STEP start "Review the uncommitted change ..." --workflow review`); its plan
+needs the person's approval like any other.
 
 ## Never
 

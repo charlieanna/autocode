@@ -17,9 +17,10 @@ integrations do this, with the same operations:
 | What the run has changed so far, as a diff (reads only) | `changes [--working]` | `autocode_changes` |
 | Open or update a finished run's pull request | `pr` | `autocode_respond` (`open_pr`) |
 | The completed run's evidence report | `evidence [--markdown]` | `autocode_evidence` |
+| Check a change already made: its tests and another vendor's review, with no plan | `verify [--base REF] [--producer TOOL] [--no-review] [--check ID] [--wait SECONDS]` | `autocode_verify` |
 
 Both reach a run only through the [task-run interface](task-run.md) (`TaskRun`
-and its status view), like any other integration, and use only the Python
+and its status view), and a check only through `autocode verify --json`, like any other integration, and use only the Python
 standard library: installing AutoCode is all either needs, and neither adds a
 dependency.
 
@@ -250,15 +251,27 @@ listed project as `workspace`. With the skill, the agent runs `autocode runs --a
 
 ## Verify a change you made
 
-To have AutoCode judge a change the agent already made, start a review run that
-names the change and what it should do, then read the evidence:
+To check a change the agent or the person already made, uncommitted or on a branch, the agent runs
+[`autocode verify`](cli.md#entry-points) for you: no run, no plan and no approval (owner decision
+2026-11-30). It compares everything that differs from `HEAD` (or `base`), untracked files included,
+runs the project's tests on the base and on the change in scratch copies, then has one model of another
+vendor review the diff and those results. It writes nothing in your folder but its evidence under
+`.autocode/verify/`.
 
-- skill: `$STEP start "Review the uncommitted change in this workspace (git diff HEAD). It should ..." --workflow review -- FLAGS`, then `$STEP evidence --markdown`;
-- MCP: `autocode_start` with `{"brief": "Review the uncommitted change ...", "workflow": "review"}`, then `autocode_evidence`.
+- skill: `$STEP verify --producer claude --wait 50`, then, while `working` is true,
+  `$STEP verify --check CHECK --wait 50`;
+- MCP: `autocode_verify` with `{"producer": "codex", "wait_seconds": 50}`, then with `{"check": CHECK}`.
 
-A review run takes the same path as every task (#3010): Requirements, the Planner and
-the Plan Reviewer plan what the review delivers, the person approves that plan, and the
-Builder, Tester and Completion Reviewer deliver and check it
-([the flow](workflow.md#the-flow)). `--workflow review` labels the run and its report, and,
-unless the person chose another `--mode`, starts it in the Review only mode, which writes
-nothing but `review/findings.json` and works in the folder, where the change is.
+`producer` is the tool that wrote the change: the agent passes its own when it made it, so the review
+is by another vendor (Claude Code is also recognized without it). The check works in a process of its
+own, like a run, so no call waits longer than `wait`. It ends `done` with `report` (the tests the change
+breaks as `regressions`, changed tests that fail, the review's `findings`, and what it could not
+establish as `unverified`) and `defects`, its count of the tests it breaks, failing changed tests and
+blocking findings; or `failed` with `error` when it could not check (not a Git checkout, an unknown
+base). The agent tells you the defects and fixes them only when you ask: fixing is a task, planned and
+approved like any other.
+
+A longer, planned review of a change is still a review run: `start "Review the uncommitted change ..."
+--workflow review` (MCP: `autocode_start` with `"workflow": "review"`). It takes the same path as every
+task (#3010) and starts in the Review only mode, which writes nothing but `review/findings.json`.
+
