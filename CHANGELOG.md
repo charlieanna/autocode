@@ -26,6 +26,11 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **A combined review's file citations are tidied and named as a separate Tester's are.** A file cited beside a
+  listed check (`README.md` next to `check:8`) is dropped before the evidence gate on the fast lane's combined
+  review too, not only on a separate Tester's report; `autocode report-check` now names a criterion that cites only
+  files the runner did not verify, and the runner names every such citation at once instead of one per repair.
+
 - **A combined review whose two halves disagree is named by `autocode report-check`.** The fast lane's single review
   returns the Tester's report and the Completion Reviewer's decision together, and the runner refuses one whose
   halves disagree on a pending question for the person or whose escalation to the separate Tester is malformed.
