@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import copy
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 try:
     from . import autocode_command_environment as command_environment
@@ -35,6 +36,9 @@ except ImportError:
     import autocode_plan_proof_command as plan_command
     import autocode_toolchain as toolchain
     import autocode_verification_commands as verification_commands
+
+if TYPE_CHECKING:
+    from .autocode_run_state import RunState
 
 
 def _program(command) -> str | None:
@@ -102,7 +106,7 @@ def apply(framework, environment, why=""):
     return found
 
 
-def for_run(state, framework, *, typed=None):
+def for_run(state: RunState, framework, *, typed=None):
     """The detected ``framework`` with the approved plan's environment for it; unchanged when the person
     typed the suite (``typed``) or the plan sets none."""
     if typed or framework is None:
