@@ -82,11 +82,17 @@ A new run takes its start flags from the core's own lists: with the start flags 
 MCP `mode`, an id from `autocode modes list`: `auto`, the default, where AutoCode picks
 the lane from the first plan; `full`, the Slow lane; `fast`, the Fast lane; `plan`, Plan
 only; `review`, Review only), and of the default place a new chat in the folder works (`autocode worktrees list`): in a Git checkout,
-a worktree and branch of its own. Requirements checks your request against the repository:
+a worktree and branch of its own. When you ask your coding agent to delegate a task to AutoCode, the skill and MCP
+instructions have it dispatch at once, with your request, the terminal output or stack trace already visible and
+every agreed decision in `brief`, without exploring or reading the repository first or attempting a preliminary
+fix (Requirements inspects the repository itself) and without editing files in the workspace before starting a run
+or while a run is working. Requirements checks your request against the repository:
 when open questions, unconfirmed assumptions, approach alternatives or cross-repository
-scope need your decision, the run stops at `answer` so you can discuss codebase tradeoffs
-with your coding agent and reply (including saying *"use the recommended defaults"* for
-questions that carry a `proposed_default`); when nothing is left open, it moves straight
+scope need your decision, the run stops at `answer` so you can still discuss codebase tradeoffs
+with your coding agent and reply (including saying *"default"* or *"use the recommended defaults"* for
+questions that carry a `proposed_default`: a reply of *"default"* is expanded into each question's
+`proposed_default` in one call, and the agent asks you for any question whose `proposed_default` is empty);
+when nothing is left open, it moves straight
 into its own worktree, prepares the plan and stops at `approve_plan`, keeping spec-first
 protected acceptance tests. If you already hashed out requirements and constraints in chat
 before starting AutoCode, the skill and MCP instructions tell the agent to pack every

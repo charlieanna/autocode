@@ -44,6 +44,12 @@ Add no flags: AutoCode uses the account and models the person chose in
 `autocode setup`. Add engine or model flags after `--` only when the person
 names them (for example `-- --engine codex`).
 
+When the person asks to delegate a task to AutoCode, dispatch straight to
+`$STEP start` with their request, the terminal output or stack trace already
+visible and the decisions already settled in earlier chat turns, without
+exploring or reading the repository first or attempting a preliminary fix
+beforehand: AutoCode's Requirements stage inspects the repository itself.
+
 When the person states the task directly, pass their request in their own words.
 When earlier turns in your conversation already discussed the task and settled
 requirements, edge cases, constraints or exclusions, compile every decision,
@@ -134,8 +140,11 @@ Then, by `needs.kind`:
 
 - `answer`: show each question in `needs.questions` as a short numbered list of
   its `options`, marking the `proposed_default` as recommended, and say they can
-  also answer in their own words or ask you about the codebase tradeoffs first.
-  Do not choose for them. Pass on the person's answer to one question, with
+  answer in their own words, ask you about the codebase tradeoffs first, or reply
+  *"default"* (as well as *"use the recommended defaults"*) to accept the
+  recommended defaults of every question that carries a non-empty `proposed_default`.
+  Do not choose for them: *"default"* is their reply, never one you give when they
+  say nothing. Pass on the person's answer to one question, with
   `needs.resolver_token` from the summary they saw:
 
   ```sh
@@ -144,11 +153,12 @@ Then, by `needs.kind`:
 
   When the person answers several questions of the same list, pass them in one step,
   under the same token: `answer ID "ANSWER" --and ID2 "ANSWER2" --token -`. When
-  the person explicitly tells you to use the recommended defaults (for example,
-  *"use the recommended defaults"*, or *"default for #1, do X for #2"*), expand
-  each named question's non-empty `proposed_default` into that `answer` call; if
-  a question's `proposed_default` is empty, ask the person for that answer rather
-  than guessing. The questions left come back under a new token; show them the
+  the person replies *"default"* or otherwise tells you to use the recommended
+  defaults (for example, *"use the recommended defaults"*, or *"default for #1,
+  do X for #2"*), expand each named question's non-empty `proposed_default` into
+  that single `answer` call under `needs.resolver_token`; if a question's
+  `proposed_default` is empty, ask the person for that answer rather than
+  guessing. The questions left come back under a new token; show them the
   same way.
 
   When the person takes the recommended answer, or only confirms ("yes", "that's
@@ -260,6 +270,7 @@ needs the person's approval like any other.
 
 - approve, revise, answer, continue, pause, resume, follow up or open a pull request
   on your own judgment, or pick an option or a run mode for the person;
-- edit files in the workspace while a run is working in it;
+- edit files in the workspace before starting a run or while a run is working
+  in it;
 - run `autocode` commands that make the person's decisions (`--approve-goal`,
   `--answer`, `--resume-paused`, ...) unless the person asked you to run that exact command.

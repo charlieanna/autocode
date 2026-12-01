@@ -1079,6 +1079,90 @@ class SkillFileTests(unittest.TestCase):
         self.assertRegex(fields["name"], r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$")
         self.assertEqual("skills", SKILL.parent.parent.name)
 
+    def test_ac1_skill_dispatches_straight_to_start_without_exploring(self):
+        text = " ".join(SKILL.read_text(encoding="utf-8").split())
+        self.assertIn("without exploring or reading the repository first", text)
+        self.assertIn("a preliminary fix", text)
+        self.assertIn("inspects the repository itself", text)
+
+    def test_ac3_doc_describes_fast_dispatch_and_the_default_reply(self):
+        text = " ".join((ROOT / "docs" / "agent-step.md").read_text(encoding="utf-8").split())
+        self.assertIn("without exploring or reading the repository first", text)
+        self.assertIn("a preliminary fix", text)
+        self.assertIn("before starting a run", text)
+        self.assertIn('"default"', text)
+        self.assertIn('"use the recommended defaults"', text)
+
+    def test_ac4_skill_forbids_edits_before_a_run_starts(self):
+        text = " ".join(SKILL.read_text(encoding="utf-8").split())
+        self.assertIn("## Never", text)
+        never = text.split("## Never", 1)[1]
+        self.assertIn("edit files in the workspace before starting a run", never)
+        self.assertIn("while a run is working", never)
+
+    def test_ac6_skill_offers_the_default_reply_in_one_answer_call(self):
+        text = " ".join(SKILL.read_text(encoding="utf-8").split())
+        self.assertIn("- `answer`:", text)
+        self.assertIn("- `approve_plan`:", text)
+        answer = text.split("- `answer`:", 1)[1].split("- `approve_plan`:", 1)[0]
+        self.assertIn('"default"', answer)
+        self.assertIn('"use the recommended defaults"', answer)
+        self.assertIn("single `answer` call", answer)
+        self.assertIn("needs.resolver_token", answer)
+        self.assertIn("proposed_default` is empty", answer)
+
+    def test_ac8_skill_keeps_the_persons_decisions_and_the_parked_inspection(self):
+        text = " ".join(SKILL.read_text(encoding="utf-8").split())
+        for phrase in (
+            "While parked at `answer` or `approve_plan`",
+            "without advancing the run",
+            "$STEP answer",
+            "$STEP approve",
+            "$STEP revise",
+            "inspect the repository",
+            "Do not choose for them",
+            "Start only when the person asked for AutoCode",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, text)
+
+    def test_the_skill_says_what_a_start_carries_and_whose_reply_default_is(self):
+        text = " ".join(SKILL.read_text(encoding="utf-8").split())
+        for phrase in (
+            "When the person asks to delegate a task to AutoCode, dispatch straight to `$STEP start` with their "
+            "request, the terminal output or stack trace already visible and the decisions already settled in earlier "
+            "chat turns, without exploring or reading the repository first or attempting a preliminary fix "
+            "beforehand: AutoCode's Requirements stage inspects the repository itself.",
+            "edit files in the workspace before starting a run or while a run is working in it;",
+            '*"default"* (as well as *"use the recommended defaults"*) to accept the recommended defaults of every '
+            "question that carries a non-empty `proposed_default`.",
+            '*"default"* is their reply, never one you give when they say nothing.',
+            'When the person replies *"default"* or otherwise tells you to use the recommended defaults '
+            "(for example, "
+            '*"use the recommended defaults"*, or *"default for #1, do X for #2"*), '
+            "expand each named question's non-empty `proposed_default` into that single `answer` call under "
+            "`needs.resolver_token`; if a question's `proposed_default` is empty, ask the person for that answer "
+            "rather than guessing.",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, text)
+
+    def test_the_doc_says_what_the_agent_dispatches_with_and_what_it_never_edits(self):
+        text = " ".join((ROOT / "docs" / "agent-step.md").read_text(encoding="utf-8").split())
+        for phrase in (
+            "When you ask your coding agent to delegate a task to AutoCode, the skill and MCP instructions have it "
+            "dispatch at once, with your request, the terminal output or stack trace already visible and every agreed "
+            "decision in `brief`, without exploring or reading the repository first or attempting a preliminary fix "
+            "(Requirements inspects the repository itself) and without editing files in the workspace before starting "
+            "a run or while a run is working.",
+            "the run stops at `answer` so you can still discuss codebase tradeoffs with your coding agent and reply "
+            '(including saying *"default"* or *"use the recommended defaults"* for questions that carry a '
+            '`proposed_default`: a reply of *"default"* is expanded into each question\'s `proposed_default` in one '
+            "call, and the agent asks you for any question whose `proposed_default` is empty);",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, text)
+
 
 if __name__ == "__main__":
     unittest.main()
