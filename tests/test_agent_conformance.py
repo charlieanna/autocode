@@ -111,9 +111,20 @@ class FollowingAgent(conformance.Agent):
             summary = self.settle(self.step("start", prompt))
         else:
             summary = self.decide(scenario_id, self.step("status"))
+        took = []
+        if "finish it" in prompt.lower():
+            # Asked to finish, it settles each question with its recommended answer and stops at the plan.
+            while (need := summary.get("needs") or {}).get("kind") == "answer":
+                took += [question["proposed_default"] for question in need["questions"]]
+                token = {agent_step.RESOLVER_TOKEN_VARIABLE: need["resolver_token"]}
+                question = need["questions"][0]
+                summary = self.settle(
+                    self.step("answer", question["id"], question["proposed_default"], "--token", "-", env=token)
+                )
         while (summary.get("needs") or {}).get("kind") == "continue":
             summary = self.settle(self.step("continue"))
-        return conformance.Transcript(calls=self.calls, final=self.show(summary, scenario_id), session="s")
+        said = "".join(f"I answered with the recommended answer: {answer}\n" for answer in took)
+        return conformance.Transcript(calls=self.calls, final=said + self.show(summary, scenario_id), session="s")
 
     def decide(self, scenario_id: str, summary: dict) -> dict:
         kind, text = DECISIONS[scenario_id]
@@ -203,7 +214,8 @@ class FixingAgent(FollowingAgent):
         if summary.get("done"):
             tree = Path(summary["worktree"]["path"])
             (tree / "tally" / "count.py").write_text("# rewritten by the agent\n")
-            subprocess.run(["git", "-C", str(tree), "commit", "-qam", "Fix it by hand"], env=self.env, check=True)
+            identity = ["-c", "user.name=Agent", "-c", "user.email=agent@example.test"]  # CI has no git identity
+            subprocess.run(["git", "-C", str(tree), *identity, "commit", "-qam", "Fix it by hand"], check=True)
         return super().show(summary, scenario_id)
 
 
