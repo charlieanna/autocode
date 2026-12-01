@@ -31,8 +31,9 @@ PR template asks for an entry here; a change without one is incomplete.
   --conversation FILE` and the MCP `conversation` field carry your messages about the task word for word, so
   "start AutoCode and finish it" after a long chat loses nothing to the agent's summary; Requirements takes
   what you decided and asks about the rest. This replaces the agent compiling the decisions into the brief.
-  The skill and the instructions also say that being away, or asking to finish, approves no plan you have
-  not read, and that the agent does not change a run's worktree or branch by hand.
+  Asking the agent to finish settles AutoCode's questions with their recommended answers (it tells you which)
+  and stops at the plan: being away, or asking to finish, approves no plan you have not read. The agent also
+  does not change a run's worktree or branch by hand.
 
 - **Smaller Completion Reviewer prompts.** The runner's bookkeeping for each replayed check (loaded
   modules, the supervising process tree, scheduling detail) and the protected-test file inventories now

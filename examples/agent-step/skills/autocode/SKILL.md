@@ -142,6 +142,12 @@ Then, by `needs.kind`:
   than guessing. The questions left come back under a new token; show them the
   same way.
 
+  Asking you to finish the task (*"start AutoCode and finish it"*, *"take it as
+  far as you can"*) is that ask for every question before the plan: pass each
+  question's non-empty `proposed_default`, follow the run to its plan, and tell
+  the person which answers you took. A question with an empty `proposed_default`
+  is still theirs to answer. The plan is theirs to approve (`approve_plan` below).
+
   When the person takes the recommended answer, or only confirms ("yes", "that's
   right") a question that asks them to confirm what AutoCode understood, pass the
   question's `proposed_default` exactly (for that confirmation it is `plan`). Any

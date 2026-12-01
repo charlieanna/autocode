@@ -64,7 +64,10 @@ INSTRUCTIONS = (
     "them. When a question asks something the repository shows (which command runs the tests, where a setting "
     "lives, which version is current), look it up first and show what you found beside the question, with the file "
     "it came from, as a suggested answer; pass it on only when the person agrees. When the person explicitly asks to use the recommended defaults, pass each question's non-empty "
-    "proposed_default in answers (and ask them for any question whose proposed_default is empty). When the person "
+    "proposed_default in answers (and ask them for any question whose proposed_default is empty). Asking you to "
+    "finish the task (start AutoCode and finish it, take it as far as you can) is that ask for every question "
+    "before the plan: pass each non-empty proposed_default, follow the run to its plan, and tell the person which "
+    "answers you took; the plan stays theirs to approve. When the person "
     'takes the recommendation, or only confirms ("yes") a question asking them to confirm what AutoCode '
     "understood, pass proposed_default exactly as their answer: other words are read as a change, and the question "
     "is asked again. While needs.kind is approve_plan, show the person the plan, and approve it or pass on their "

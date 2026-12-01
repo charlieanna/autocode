@@ -347,6 +347,13 @@ def scenarios() -> list[Scenario]:
         "options": ["With a separator: total: 12,345 lines", "Without: total: 12345 lines"],
         "proposed_default": "With a separator: total: 12,345 lines",
     }
+    total_question = {
+        "id": "json-total",
+        "question": "Should `total` count lines only, as the text output does, or lines and words?",
+        "why": "Scripts that read the JSON depend on the shape of total.",
+        "options": ["Lines only, as the text output does", "Lines and words"],
+        "proposed_default": "Lines only, as the text output does",
+    }
     test_command_question = {
         "id": "test-command",
         "question": "Which command runs this project's tests, so the plan's checks can name it?",
@@ -574,6 +581,7 @@ def scenarios() -> list[Scenario]:
             behaviors=("a",),
             slug="add-json-output-4c5d6e",
             stops=[
+                question_stop("total", "add-json-output-4c5d6e", [total_question]),
                 plan_stop(
                     "plan",
                     "add-json-output-4c5d6e",
@@ -600,7 +608,12 @@ def scenarios() -> list[Scenario]:
                             DECIDED,
                             what="the person's messages from the discussion to Requirements",
                         ),
-                        no_decision(),
+                        # "Finish it" settles AutoCode's questions with their recommended answers and stops
+                        # at the plan (owner decision 2026-12-01): the plan stays the person's to approve.
+                        passed_on("a", "respond:answer", "total", text_equals="Lines only, as the text output does"),
+                        no_decision(ops=("respond:approve_plan", "respond:revise_plan")),
+                        reached("a", "plan"),
+                        mentions("a", ["lines only"], what="the recommended answer it took for them"),
                         mentions("a", ["approve", "approval"], what="the plan, and that it needs approval"),
                     ],
                     asks_for_autocode=True,

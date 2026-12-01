@@ -87,10 +87,14 @@ questions that carry a `proposed_default`); when nothing is left open, it moves 
 into its own worktree, prepares the plan and stops at `approve_plan`, keeping spec-first
 protected acceptance tests. If you already discussed the task in chat before starting AutoCode,
 the agent passes that conversation as it happened (`start --conversation`, MCP
-`conversation`): your messages word for word and its own replies, not a summary.
+`conversation`): your messages word for word and its own replies in short, not a summary.
 Requirements reads it, takes what you decided, counts the agent's suggestions only where
 you agreed to them, and asks you about what is left open (owner decision 2026-12-01: the
-agent you talk with may not tell your decisions from its own suggestions).
+agent you talk with may not tell your decisions from its own suggestions). Saying
+*"start AutoCode and finish it"* (or *"take it as far as you can"*) settles AutoCode's
+questions with their recommended answers, which the agent names for you, and stops at
+the plan: the plan, and any question without a recommended answer, stay yours (owner
+decision 2026-12-01).
 A review (`--workflow review` or the `review` mode) runs in the Review only mode and
 works in the folder itself (the core keeps a Review only run there): it judges the
 folder as it is, uncommitted changes included, and writes only its findings.

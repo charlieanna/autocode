@@ -968,6 +968,12 @@ class SkillFileTests(unittest.TestCase):
         self.assertIn("has not approved a plan they have not read: leave it waiting for them", text)
         self.assertIn("change or commit in a run's worktree or on its branch, even after it completes", text)
 
+    def test_the_skill_says_finish_it_settles_the_recommended_answers_and_stops_at_the_plan(self):
+        # Owner decision 2026-12-01: "start AutoCode and finish it" settles questions, the plan stays the person's.
+        text = " ".join(SKILL.read_text(encoding="utf-8").split())
+        self.assertIn("is that ask for every question before the plan: pass each question's non-empty", text)
+        self.assertIn("The plan is theirs to approve", text)
+
     def test_the_skill_says_a_plain_yes_is_passed_as_the_proposed_default(self):
         # An agent passed the person's "Yes, that matches. Go ahead." to the requirements confirmation;
         # only `plan` confirms it, so Requirements ran again and asked the same question word for word.
