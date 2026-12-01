@@ -286,7 +286,8 @@ def _token_estimate_usd(usage: dict) -> float | None:
     if not isinstance(in_tok, int) or not isinstance(out_tok, int):
         return None
     in_rate = float(rate.get("input") or 0.0)
-    cached_rate = float(rate.get("cached_input") if rate.get("cached_input") is not None else in_rate)
+    raw_cached = rate.get("cached_input")
+    cached_rate = float(raw_cached) if isinstance(raw_cached, (int, float)) else in_rate
     out_rate = float(rate.get("output") or 0.0)
     fresh_tok = max(0, in_tok - cached_tok)
     usd = (fresh_tok * in_rate + cached_tok * cached_rate + out_tok * out_rate) / 1_000_000.0

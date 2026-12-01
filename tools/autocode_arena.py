@@ -334,17 +334,19 @@ def _load_answers(path: Path | None) -> dict:
 def _pick_answer(answers: dict, question: dict) -> str | None:
     if not answers:
         return None
-    mapping = answers.get("answers") if isinstance(answers.get("answers"), dict) else answers
+    raw_map = answers.get("answers")
+    mapping: dict[str, Any] = raw_map if isinstance(raw_map, dict) else answers
     qid = str(question.get("id") or "")
     prompt_text = str(question.get("prompt") or question.get("question") or "")
     if qid and isinstance(mapping.get(qid), str):
-        return mapping[qid]
+        return str(mapping[qid])
     for key, val in mapping.items():
         if key == "default" or not isinstance(val, str):
             continue
         if key.lower() in prompt_text.lower():
             return val
-    default = answers.get("default") if isinstance(answers.get("default"), str) else mapping.get("default")
+    ans_default = answers.get("default")
+    default = ans_default if isinstance(ans_default, str) else mapping.get("default")
     return default if isinstance(default, str) else None
 
 
@@ -425,18 +427,27 @@ def _run_external_agent(
             for ev in events:
                 if ev.get("type") == "error":
                     is_error = True
-                part = ev.get("part") if isinstance(ev.get("part"), dict) else {}
-                if isinstance(part.get("cost"), (int, float)) and not isinstance(part.get("cost"), bool):
-                    step_costs.append(float(part["cost"]))
-                tokens = part.get("tokens") if isinstance(part.get("tokens"), dict) else {}
-                cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
-                raw_in = tokens.get("input") if isinstance(tokens.get("input"), int) else 0
-                cache_read = cache.get("read") if isinstance(cache.get("read"), int) else 0
-                cache_write = cache.get("write") if isinstance(cache.get("write"), int) else 0
+                raw_part = ev.get("part")
+                ev_part: dict[str, Any] = raw_part if isinstance(raw_part, dict) else {}
+                raw_cost = ev_part.get("cost")
+                if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool):
+                    step_costs.append(float(raw_cost))
+                raw_tokens = ev_part.get("tokens")
+                tokens: dict[str, Any] = raw_tokens if isinstance(raw_tokens, dict) else {}
+                raw_cache = tokens.get("cache")
+                cache: dict[str, Any] = raw_cache if isinstance(raw_cache, dict) else {}
+                t_in = tokens.get("input")
+                c_read = cache.get("read")
+                c_write = cache.get("write")
+                t_out = tokens.get("output")
+                t_reas = tokens.get("reasoning")
+                raw_in = t_in if isinstance(t_in, int) else 0
+                cache_read = c_read if isinstance(c_read, int) else 0
+                cache_write = c_write if isinstance(c_write, int) else 0
                 in_tok += raw_in + cache_read + cache_write
                 cached_tok += cache_read
-                raw_out = tokens.get("output") if isinstance(tokens.get("output"), int) else 0
-                reas_out = tokens.get("reasoning") if isinstance(tokens.get("reasoning"), int) else 0
+                raw_out = t_out if isinstance(t_out, int) else 0
+                reas_out = t_reas if isinstance(t_reas, int) else 0
                 out_tok += raw_out + reas_out
             usage = {
                 "events": len(events),
