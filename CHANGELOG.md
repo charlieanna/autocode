@@ -39,6 +39,11 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **The regression proof runs the detected suite with the environment the approved plan declares.** When every
+  approved command for the detected runner starts with the same `env NAME=value` (a Go project whose tests build
+  only with `GOARCH=amd64`), the proof, its run of the original code and every command derived from that suite
+  now run with it, in their own processes. Before, the proof ran plain `go test`, failed to build, and Completion
+  asked the person to configure the runner, which no answer could do (#4327).
 - **`autocode report-check` names a Tester's changed-line decision the runner would refuse.** An accepted
   `missing_test`, an empty reason or no evidence in `changed_code_exceptions` passed the check and was refused
   only after the stage finished; the check and the runner now name the same defect in the same words (#4318).
