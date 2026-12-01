@@ -26,6 +26,12 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **A combined review whose two halves disagree is named by `autocode report-check`.** The fast lane's single review
+  returns the Tester's report and the Completion Reviewer's decision together, and the runner refuses one whose
+  halves disagree on a pending question for the person or whose escalation to the separate Tester is malformed.
+  report-check now names those before the review finishes, and text left in an escalation that was not requested
+  is dropped instead of refusing the whole review.
+
 - **On the fast lane, a change whose regression proof fails goes straight back to the Builder.** With the combined
   review (the fast lane, and Auto's fast lane), a failing proof used to wait for the combined review to relay it,
   which often ended in a pause. It now goes to the Builder once, and then to the failure Investigator, before the
