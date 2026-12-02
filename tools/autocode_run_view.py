@@ -384,6 +384,11 @@ def view(
         if validation_recovery.pending(saved_state)
         else no_progress_recovery.notice(saved_state)
         if no_progress_recovery.pending_legacy(saved_state)
+        # A saved stop reason describes the stop the run is in, and a RUNNING run is in none (#4303).
+        # autocode_run_status.running retires it, but many settlements still write RUNNING themselves
+        # and leave it behind; the view reads the one rule instead of each of them.
+        else None
+        if status == "RUNNING"
         else state.get("stop_reason")
     )
     observed_need = next_action.get("needs") or {}

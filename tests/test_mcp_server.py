@@ -287,6 +287,60 @@ class ProtocolTests(unittest.TestCase):
                 self.assertIn(reason, result["content"][0]["text"])
         self.assertFalse((self.workspace / ".autocode").exists(), "no refused call starts a run")
 
+    def test_ac2_instructions_dispatch_straight_to_start_without_exploring(self):
+        phrases = (
+            "without exploring or reading the repository first",
+            "a preliminary fix",
+            "inspects the repository itself",
+        )
+        for phrase in phrases:
+            with self.subTest(source="INSTRUCTIONS", phrase=phrase):
+                self.assertIn(phrase, mcp.INSTRUCTIONS)
+        (response,) = self.exchange(self.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}}))
+        instructions = response["result"]["instructions"]
+        for phrase in phrases:
+            with self.subTest(source="initialize", phrase=phrase):
+                self.assertIn(phrase, instructions)
+
+    def test_ac5_instructions_forbid_edits_before_a_run_starts(self):
+        self.assertIn("edit files", mcp.INSTRUCTIONS)
+        self.assertIn("before starting a run", mcp.INSTRUCTIONS)
+        self.assertIn("while a run is working", mcp.INSTRUCTIONS)
+
+    def test_ac7_instructions_offer_the_default_reply_in_one_answers_call(self):
+        self.assertIn('"default"', mcp.INSTRUCTIONS)
+        self.assertIn("use the recommended defaults", mcp.INSTRUCTIONS)
+        self.assertIn("one answers call", mcp.INSTRUCTIONS)
+        self.assertIn("needs.resolver_token", mcp.INSTRUCTIONS)
+        self.assertIn("proposed_default is empty", mcp.INSTRUCTIONS)
+
+    def test_ac9_instructions_keep_the_persons_decisions_and_the_parked_inspection(self):
+        for phrase in (
+            "While needs.kind is answer or approve_plan",
+            "read the repository and discuss freely",
+            "never choose for them",
+            "Start a run only when the person asks for AutoCode",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, mcp.INSTRUCTIONS)
+
+    def test_the_instructions_say_what_a_start_carries_and_whose_reply_default_is(self):
+        for phrase in (
+            "When the person asks to delegate a task to AutoCode, dispatch straight to autocode_start with their "
+            "request, the terminal output or stack trace already visible and the decisions settled in earlier chat "
+            "turns, without exploring or reading the repository first or attempting a preliminary fix beforehand: "
+            "Requirements inspects the repository itself.",
+            "Never edit files in the workspace before starting a run or while a run is working in it.",
+            'Tell the person they can reply "default" (as well as "use the recommended defaults" or their own words) '
+            "to accept the recommended defaults of every question that carries a non-empty proposed_default: "
+            '"default" is their reply, never one you give when they say nothing.',
+            'When the person replies "default" or explicitly asks to use the recommended defaults, pass each '
+            "question's non-empty proposed_default in one answers call under needs.resolver_token from the view they "
+            "saw (and ask them for any question whose proposed_default is empty).",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, mcp.INSTRUCTIONS)
+
 
 class StdioServerTests(unittest.TestCase):
     """One fake run through `python tools/autocode_mcp.py` over stdio, with the offline fixture provider."""

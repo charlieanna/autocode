@@ -389,7 +389,7 @@ status is 1 when the local run did not pass, including cleanup failure.
 ## Multiple tasks in one project
 
 New implementation tasks automatically get separate Git worktrees and branches,
-so two terminal commands or dashboard conversations can use the same project:
+so two terminal commands or agent sessions can use the same project:
 
 ```sh
 autocode "Add billing history" --workspace /path/to/project
@@ -400,8 +400,8 @@ Each task starts from the project's **committed HEAD**, on an `autocode/<task>-<
 branch under `.autocode/worktrees/`. The original checkout and its uncommitted
 changes are retained. Commit changes first if new tasks should include them.
 Dependencies and ignored environment files are not copied into the new worktree.
-The command prints the task workspace and branch; the dashboard discovers its run
-through the registry. Each worktree has its own runner lock, checkpoints, and code.
+The command prints the task workspace and branch; clients discover its run
+through the registry (`autocode runs --all`). Each worktree has its own runner lock, checkpoints, and code.
 Two writers still cannot operate on the same worktree.
 
 AutoCode's own directories (`.autocode/`, `.autocode-components/`, `.autocode-ui/`)
@@ -472,7 +472,7 @@ records (run state, logs, evidence) are copied to `.autocode/archive/<worktree>/
 first; the branch is kept. Anything else is listed with the reason it is kept.
 Worktrees an `autocode program` recorded are kept: that command is archived on the
 `archive/program` branch, and clean-up leaves what an older checkout's program owns. The
-dashboard and registry show a removed worktree's runs as `workspace_missing`.
+registry and `autocode runs` show a removed worktree's runs as `workspace_missing`.
 
 Resume from the project while the task is its only unfinished run, or from inside the
 task worktree, or name the run from anywhere:

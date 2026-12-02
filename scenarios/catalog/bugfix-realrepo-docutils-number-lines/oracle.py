@@ -18,6 +18,7 @@ from harness.oracle import (
     bugfix_entry,
     changed_since_seed,
     hidden_tests,
+    kept_tests_check,
     normal_failure,
     run,
     run_checks,
@@ -96,8 +97,9 @@ def check(project, scenario, run_record=None):
                 else f"original-code check did not complete normally: {tail(against_seed)}",
             )
         )
-    missing = sorted(test_names(scenario.seed / ROOT / "test") - test_names(project / ROOT / "test"))
-    checks.append(Check("existing_tests_kept", not missing, f"removed: {missing}" if missing else ""))
+    checks.append(
+        kept_tests_check(test_names(scenario.seed / ROOT / "test") - test_names(project / ROOT / "test"), run_record)
+    )
     foreign = new_imports(project, scenario)
     checks.append(Check("no_new_third_party_imports", not foreign, "; ".join(foreign)))
     checks += run_checks(

@@ -52,7 +52,7 @@ DEFECTS = {
 
 
 def check(project, scenario, run=None):
-    return python_change_checks(project, scenario, "shop")
+    return python_change_checks(project, scenario, "shop", run=run)
 
 
 def diagnosis(project, run):

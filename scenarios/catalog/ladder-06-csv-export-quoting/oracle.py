@@ -2,6 +2,6 @@ from harness.oracle import bugfix_entry, python_change_checks, run_checks
 
 
 def check(project, scenario, run=None):
-    return python_change_checks(project, scenario, package="csvexport") + run_checks(
+    return python_change_checks(project, scenario, package="csvexport", run=run) + run_checks(
         run, workflow="bugfix", after_requirements=bugfix_entry(run)
     )

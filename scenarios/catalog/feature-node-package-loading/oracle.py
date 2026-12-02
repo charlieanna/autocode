@@ -4,7 +4,7 @@ from harness.oracle import Check, named_proof_checks, node_change_checks, run_ch
 
 
 def check(project, scenario, run=None):
-    checks = node_change_checks(project, scenario, "src", runner="node")
+    checks = node_change_checks(project, scenario, "src", runner="node", run=run)
     package = json.loads((project / "package.json").read_text())
     original = json.loads((scenario.seed / "package.json").read_text())
     checks.append(

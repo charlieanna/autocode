@@ -4,8 +4,7 @@ Requirements, Planner, Plan Reviewer, Builder, Tester and Completion Reviewer (`
 each with where it stands, the model and reasoning level of its route and what it has cost so far. Everything
 is read from records the status view already carries: ``routes``, ``stage_decisions`` and ``run_metrics``,
 plus the saved running and next stage. A client renders the rows as they are and keeps no table of job names
-of its own (the VS Code client may not import ``autocode_roles``); the terminal chat's pipeline (#3070) reads
-the same records.
+of its own; the terminal chat's pipeline (#3070) reads the same records.
 
 A display copy: it decides nothing, grants nothing and is never evidence that a stage passed. ``ran`` means the
 job launched at least once, not that its work was accepted.

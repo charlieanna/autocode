@@ -1759,6 +1759,66 @@ class PerTestBaseFailureTests(unittest.TestCase):
             self.replay()
         self.assertNotIn("preexisting_failures", self.receipt())
 
+    @unittest.skipUnless(shutil.which("go"), "go is not installed")
+    def test_go_package_that_does_not_build_on_the_base_is_excused(self):
+        # #4326: a package that did not build on the unchanged base either (bou.ke/monkey on darwin/arm64)
+        # named no tests, so the three runs were "incomplete", fell back to whole-output comparison, and the
+        # change was blamed for `api::[build failed]` and the run ended.
+        broken = {
+            "broken/broken.go": "package broken\n\nfunc F() int { return undefinedSymbol }\n",
+            "broken/broken_test.go": 'package broken\n\nimport "testing"\n\nfunc TestF(t *testing.T) { F() }\n',
+        }
+        self.bind({**self.GO, **broken}, "go test ./...")
+        self.change(
+            {
+                "a_test.go": self.GO["a_test.go"] + self.POSITIVE_GO,
+                "layout.go": self.GO["layout.go"].replace("20", "40"),
+            }
+        )
+        self.assert_excused(
+            self.replay(), ["example.com/layout/broken::[build failed]", "example.com/layout::TestAsRoot"]
+        )
+
+    @unittest.skipUnless(shutil.which("go"), "go is not installed")
+    def test_go_package_the_change_stops_building_is_refused(self):
+        # The same mechanism refuses a package that builds on the base and not with the change.
+        extra = {
+            "other/other.go": "package other\n\nfunc G() int { return 1 }\n",
+            "other/other_test.go": 'package other\n\nimport "testing"\n\nfunc TestG(t *testing.T) { G() }\n',
+        }
+        self.bind({**self.GO, **extra}, "go test ./...")
+        self.change(
+            {
+                "a_test.go": self.GO["a_test.go"] + self.POSITIVE_GO,
+                "layout.go": self.GO["layout.go"].replace("20", "40"),
+                "other/other.go": "package other\n\nfunc G() int { return undefinedSymbol }\n",
+            }
+        )
+        with self.assertRaises(guard.commands.OriginalGateFailure):
+            self.replay()
+        self.assertNotIn("preexisting_failures", self.receipt())
+
+    def test_python_module_that_does_not_import_on_the_base_is_excused(self):
+        # The same mechanism on another runner: a unittest module that fails to import on the base too.
+        python = {
+            "layout.py": "def height():\n    return 20\n",
+            "test_a.py": "import unittest\nfrom layout import height\n\n"
+            "class A(unittest.TestCase):\n    def test_width(self):\n        self.assertGreater(height(), 0)\n",
+            "test_broken.py": "import unittest\nimport not_installed_anywhere\n\n"
+            "class B(unittest.TestCase):\n    def test_b(self):\n        pass\n",
+        }
+        self.bind(python, f"{shlex.quote(sys.executable)} -m unittest")
+        self.change(
+            {
+                "test_a.py": python["test_a.py"]
+                + "\n    def test_positive(self):\n        self.assertEqual(height(), 40)\n",
+                "layout.py": "def height():\n    return 40\n",
+            }
+        )
+        result = self.replay()
+        self.assertEqual("PASS", result["verdict"], result)
+        self.assertEqual("per_test", result["preexisting_failures"]["comparison"])
+
     # node:test, through its own reporter: the same mechanism, another runner and language.
     NODE = {
         "package.json": '{"name": "layout", "private": true, "scripts": {"test": "node --test"}}\n',

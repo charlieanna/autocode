@@ -73,7 +73,7 @@ def add_test_overlay(overlay, source, reference, base):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, target)
         hashes[str(relative)] = hashlib.sha256(path.read_bytes()).hexdigest()
-    command('git', '-C', source, 'add', '--', *(relative for _path, relative in files))
+    command('git', '-C', source, 'add', '--force', '--', *(relative for _path, relative in files))
     command('git', '-C', source, 'commit', '--quiet', '-m', 'Add evaluator-owned preservation tests',
             env={**os.environ, 'GIT_AUTHOR_NAME': 'AutoCode Arena',
                  'GIT_AUTHOR_EMAIL': 'arena@example.invalid',

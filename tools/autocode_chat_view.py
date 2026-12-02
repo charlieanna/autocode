@@ -195,7 +195,7 @@ def tester_disagreement(public) -> str:
 
 
 def notice(public, *, state: RunState | None = None):
-    """Explain the next human step without exposing the diagnostic dashboard."""
+    """Explain the next human step without exposing diagnostic detail."""
     status = public.get("status") or ""
     recovery = public.get("recovery") or {}
     if recovery.get("category") in ("blocked", "stopped"):

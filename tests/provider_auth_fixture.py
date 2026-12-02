@@ -1,18 +1,12 @@
 """An offline run whose Planner launch the provider rejects with HTTP 401 (#3860).
 
-One scripted run, shared by the CLI regression (tests/test_provider_auth_cli.py) and the
-VS Code Extension Host suite (vscode-extension/test/host), so both read the same stopped run
-rather than two copies of how to make one. No model is called: the scripted Codex provider
-answers every stage, and only its first Planner launch reports the rejected login.
-
-As a script it builds the run under ROOT and prints, as JSON, the project, the run directory,
-the argument array that runs this checkout's CLI, the environment its reads need (the run's
-registry and the empty user configuration it was started with), and the stopped status view.
+One scripted run for the CLI regression (tests/test_provider_auth_cli.py). No model is called:
+the scripted Codex provider answers every stage, and only its first Planner launch reports the
+rejected login.
 """
 
 from __future__ import annotations
 
-import json
 import sys
 from pathlib import Path
 
@@ -54,7 +48,7 @@ def _reject_once(bindir: Path, provider: Path) -> None:
     )
 
 
-def stopped_planner_run(root: Path, fault: str = REJECTED, *, inherit_homes: bool = False):
+def stopped_planner_run(root: Path, fault: str = REJECTED):
     """Start the scripted run under ``root`` and drive it until it stops at the Planner.
 
     Returns the driver (its ``run_dir`` set) and the stopped status view.
@@ -66,10 +60,7 @@ def stopped_planner_run(root: Path, fault: str = REJECTED, *, inherit_homes: boo
         (root / name).mkdir(parents=True, exist_ok=True)
     project = layout.materialize(scenario.seed, root / "project")
     flags, env = harness.fake_setup(scenario, root, scenario.reference)
-    if inherit_homes:
-        env.pop("CODEX_HOME", None)
-    else:
-        env.update(CODEX_HOME=str(root / "codex-home"))
+    env.update(CODEX_HOME=str(root / "codex-home"))
     if fault == REJECTED:
         _reject_once(root / "bin", harness.FAKE_PROVIDER)
     else:
@@ -86,32 +77,3 @@ def stopped_planner_run(root: Path, fault: str = REJECTED, *, inherit_homes: boo
         )
     driver.run_dir = candidates[-1].parent
     return driver, driver.until_stopped()
-
-
-def main(argv: list[str]) -> int:
-    inherit_homes = len(argv) == 2 and argv[1] == "--inherit-homes"
-    if len(argv) != 1 and not inherit_homes:
-        print("usage: python tests/provider_auth_fixture.py ROOT [--inherit-homes]", file=sys.stderr)
-        return 2
-    driver, view = stopped_planner_run(Path(argv[0]), inherit_homes=inherit_homes)
-    _, harness, _ = _harness()
-    print(
-        json.dumps(
-            {
-                "workspace": str(driver.project),
-                "runDir": str(driver.run_dir),
-                "cli": harness.default_autocode(),
-                "env": {
-                    name: driver.env[name]
-                    for name in ("AUTOCODE_HOME", "XDG_CONFIG_HOME", "CODEX_HOME")
-                    if name in driver.env and (name != "CODEX_HOME" or not inherit_homes)
-                },
-                "view": view,
-            }
-        )
-    )
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))

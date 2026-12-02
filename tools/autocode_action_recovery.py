@@ -625,7 +625,7 @@ def resume(runner, args, parser, state: RunState, state_path, run_dir, workspace
                         state,
                         workspace,
                         route_failure=runner.autopilot.route_builder_failure,
-                        diagnose_rework=runner.autopilot.changed_code_rework.diagnosed,
+                        diagnose_rework=runner.autopilot.decision_routes.diagnose_builder_rework,
                         apply_resolver_continuation=lambda current, diag, rev: (
                             hasattr(runner.autopilot, "apply_saved_resolver_continuation")
                             and runner.autopilot.apply_saved_resolver_continuation(

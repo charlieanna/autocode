@@ -8,17 +8,20 @@ runs. In a terminal, when neither OpenCode nor Kilo is installed, it asks which 
 with npm (OpenCode, the pinned containment-qualified release, is the first choice), or neither: the
 one question it asks before changing the machine; ``--install opencode|kilocode`` installs that hub without asking. It then offers each
 installed, signed-out backend's own sign-in, where a person connects ChatGPT, GLM, MiMo or an API
-key. It then says which backend new runs will use and, in a terminal, offers to choose the model and
-reasoning level of each stage on it (owner decision 2026-10-30, autocode_stages_cli), which every new
-task then takes. Finally it lists each stage's route, so the first task needs no flags.
+key. In a terminal it then lists the coding agents found on this machine (Claude Code, Codex, Cursor)
+and asks once whether to add AutoCode's skill and MCP server to them (autocode_agent_clients, #4299), so
+a person can ask for AutoCode by name in the agent they already use; nothing is written there without
+that answer. It then says which backend new runs will use and, in a terminal, offers to choose the
+model and reasoning level of each stage on it (owner decision 2026-10-30, autocode_stages_cli), which
+every new task then takes. Finally it lists each stage's route, so the first task needs no flags.
 
-It reads no credential and launches no model. ``--json`` and a non-terminal run ask nothing and
-install only what ``--install`` names; ``--json`` returns the same rows clients read from
-``autocode connections``, each with its named actions.
+It reads no credential and launches no model. ``--json`` and a non-terminal run ask nothing, install
+only what ``--install`` names and add AutoCode to no agent; ``--json`` returns the same rows clients
+read from ``autocode connections``, each with its named actions, and each agent change as ``agents``.
 
 Layer: interface. It composes autocode_connections (the connection view and its login action),
-autocode_connected_engine (which backend a run that names none takes) and autocode_stages_cli (the
-per-stage choice); nothing imports it.
+autocode_connected_engine (which backend a run that names none takes), autocode_agent_clients (AutoCode
+in the person's coding agents) and autocode_stages_cli (the per-stage choice); nothing imports it.
 """
 
 from __future__ import annotations
@@ -30,6 +33,7 @@ import subprocess
 import sys
 
 try:
+    from . import autocode_agent_clients as agent_clients
     from . import autocode_captured_process as captured
     from . import autocode_connected_engine as connected_engine
     from . import autocode_connections as connections
@@ -39,6 +43,7 @@ try:
     from . import autocode_stages_cli as stages_cli
     from . import autocode_tool_containment as containment
 except ImportError:
+    import autocode_agent_clients as agent_clients
     import autocode_captured_process as captured
     import autocode_connected_engine as connected_engine
     import autocode_connections as connections
@@ -464,6 +469,25 @@ def hub_note(installed, found, use) -> str | None:
     )
 
 
+def _agents() -> list:
+    """The changes that add AutoCode to the coding agents found here; none when they cannot be read."""
+    try:
+        return agent_clients.plan()
+    except OSError as error:
+        print(f"The coding agents on this machine could not be checked: {error}", file=sys.stderr)
+        return []
+
+
+def offer_agents(*, ask, out=print) -> bool:
+    """Say whether each coding agent found here has AutoCode, and offer once to add it; True when added."""
+    changes = _agents()
+    if not changes:
+        return False
+    out("")
+    out(agent_clients.summary(changes))
+    return agent_clients.offer(changes, ask=ask, out=out)
+
+
 def _interactive() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
 
@@ -477,9 +501,16 @@ def cli(argv=None) -> int:
             found = rows()
         use = new_runs_use(found)
         if args.json:
-            print(json.dumps({"version": 1, "backends": found, "new_runs_use": use}))
+            agents = [change.to_dict() for change in _agents()]
+            print(json.dumps({"version": 1, "backends": found, "new_runs_use": use, "agents": agents}))
         else:
             print(text(found, use, account_models))
+            changes = _agents()
+            if changes:
+                print()
+                print(agent_clients.summary(changes))
+                if any(change.offered for change in changes):
+                    print("Run `autocode setup` in a terminal to add AutoCode to them.")
     else:
         print(text(found, new_runs_use(found), account_models))
         try:
@@ -489,6 +520,7 @@ def cli(argv=None) -> int:
                 found, changed = rows(), True
             if _sign_in(found, ask=input, installed=installed):
                 found, changed = rows(), True
+            offer_agents(ask=input)
         except (KeyboardInterrupt, EOFError):
             print("\nAutoCode setup stopped; nothing else was changed.")
             return 130

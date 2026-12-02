@@ -37,7 +37,6 @@ except ImportError:
     import autocode_test_cases as test_cases
 
 KEY = "supersedes"
-_PARAMETERS = re.compile(r"\[.*\]$")
 
 
 def _entries(body) -> list[dict]:
@@ -192,7 +191,7 @@ def matches(entry: dict, test_id: str) -> bool:
     name, test = str(entry.get("file") or ""), str(entry.get("test") or "")
     if not name or not test:
         return False
-    test_id = _PARAMETERS.sub("", str(test_id))
+    test_id = project_kinds.strip_test_parameters(test_id)
     if "::" in test_id and name.endswith(".py") and _dotted(test_id.split("::", 1)[0]):
         # pytest's JUnit report names a case by its dotted classname (autocode_python_tests.pytest_case_names):
         # tests.test_shipping.Shipping::test_x is the unittest id tests.test_shipping.Shipping.test_x.
@@ -211,12 +210,10 @@ def matches(entry: dict, test_id: str) -> bool:
         # pytest names a test in a unittest class by its module and class, ``pkg.module.Class::test``
         # (its JUnit classname), not by its file: the same test as unittest's ``pkg.module.Class.test``.
         test_id = container + "." + rest.replace("::", ".")
-    # unittest: package.module.Class.test_name
-    module = name[:-3].replace("/", ".") if name.endswith(".py") else ""
-    if not module or not test_id.endswith("." + test):
+    # unittest / pytest JUnit: package.module.Class.test_name or module.test_name
+    if not name.endswith(".py") or not test_id.endswith("." + test):
         return False
-    owner = test_id[: -len(test) - 1]
-    return owner.startswith(module + ".") or ("." + module + ".") in owner or owner == module
+    return project_kinds.python_module_matches(test_id[: -len(test) - 1], name)
 
 
 def replaced(state: RunState):

@@ -9,7 +9,7 @@ DIAGNOSIS_FIELDS = ("observed", "reproduction", "root_cause", "affected_paths", 
 
 
 def check(project, scenario, run=None):
-    checks = python_change_checks(project, scenario, package="shop")
+    checks = python_change_checks(project, scenario, package="shop", run=run)
     note, error = load_json(project / "docs" / "bugs" / "stale-prices.json")
     checks.append(Check("diagnosis_present_and_valid", isinstance(note, dict), error))
     if isinstance(note, dict):

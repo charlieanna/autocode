@@ -33,6 +33,10 @@ level each stage runs. Every task uses that choice; change it later with
 `autocode stages choose`. If Claude Code or Codex is already signed in, setup reuses it.
 See [Providers](providers.md) and [Models](models.md).
 
+Setup then lists the coding agents it finds (Claude Code, Codex, Cursor) and asks before
+adding AutoCode's skill and MCP server to them, so you can ask for AutoCode by name there
+([what it adds](agent-step.md#add-autocode-to-your-agents-with-setup)).
+
 ## 3. Check a project
 
 AutoCode works in a Git repository. Try it on a fresh one first:
@@ -50,14 +54,14 @@ Each ✖ line names its fix.
 Use whichever you already work in. Each one shows you AutoCode's questions and plan, and
 nothing is built before you approve the plan.
 
+- **Claude Code** (terminal or desktop app), **Codex** or **Cursor**: once `autocode setup`
+  has added AutoCode to it, ask *"Use AutoCode to …"* (in Claude Code, `/autocode …` too).
+  Your agent shows you each question and the plan and passes on only your answers, plan
+  changes and approval. The change is made on a branch of its own, in a worktree: your
+  folder is not changed. Without setup, add the Claude Code plugin with
+  `/plugin install autocode --marketplace charlieanna/autocode`, or Codex's MCP server with
+  `codex mcp add autocode -- autocode mcp`.
 - **Terminal:** `autocode "your request"` opens a chat in the terminal.
-- **Claude Code** (terminal or desktop app): add the plugin once with
-  `/plugin install autocode --marketplace charlieanna/autocode`, then ask
-  *"Use AutoCode to …"*. Claude shows you each question and the plan and passes on only
-  your answers, plan changes and approval. From Claude Code or Codex the change is made
-  on a branch of its own, in a worktree, as in the other clients: your folder is not changed.
-- **Codex:** add the MCP server once with `codex mcp add autocode -- autocode mcp`, then
-  ask Codex to use the autocode tools.
 
 See [AutoCode inside your coding agent](agent-step.md) for the skill and MCP setup.
 Use [`autocode board`](task-lanes.md#watching-every-run) to see runs across projects.

@@ -140,7 +140,7 @@ def start_after_approval(state: RunState):
         or (
             not requirements_review.current_turn_has_contract(state)
             and (
-                requirements_review.confirmed_by_review(state, review_id)
+                requirements_review.approved_by_review(state, review_id)
                 or requirements_review.awaits_confirmation(state)
             )
         )

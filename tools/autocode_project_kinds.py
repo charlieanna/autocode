@@ -317,7 +317,36 @@ _JS_TEST_CALL = re.compile(
     r"\b(?:it|test)\s*(?:\.(?:only|skip|todo|concurrent))?\s*(?:\.each\s*\([^)]*\)\s*)?\(\s*(['\"])((?:\\.|(?!\1)[^\n])+)\1"
 )
 _RUBY_IT_CALL = re.compile(r"\b(?:it|specify|example)\s+(['\"])((?:\\.|(?!\1)[^\n])+)\1")
-_PARAMETERS = re.compile(r"\[.*\]$")
+_PARAMETERS = re.compile(r"\[.*\]$", re.DOTALL)
+
+
+def strip_test_parameters(test_id: str) -> str:
+    """Remove a runner's trailing ``[...]`` parameter suffix, including multiline values."""
+    return _PARAMETERS.sub("", str(test_id))
+
+
+def python_module_matches(owner: str, path: str) -> bool:
+    """Whether a runner's dotted Python owner (``pkg.module`` or ``module.Class``) belongs to ``path``.
+
+    Pytest's JUnit report drops outer directories that have no ``__init__.py`` (``test_ansi`` or
+    ``models.test_url`` for ``tests/test_ansi.py`` or ``tests/models/test_url.py``), while a workspace
+    rooted above a package prepends its ancestor modules. Either way, the module prefix of ``owner``
+    and ``path``'s module path share every trailing segment up to the shorter of the two; a conflicting
+    sibling directory (``other.test_ansi`` vs ``tests/test_ansi.py``) does not.
+    """
+    if not path.endswith(".py") or not owner:
+        return False
+    module_parts = tuple(p for p in path[:-3].removesuffix("/__init__").split("/") if p)
+    owner_parts = tuple(p for p in owner.split(".") if p)
+    if not module_parts or not owner_parts or len(owner_parts) != owner.count(".") + 1:
+        return False
+    for end in range(1, len(owner_parts) + 1):
+        if owner_parts[end - 1] != module_parts[-1]:
+            continue
+        n = min(end, len(module_parts))
+        if owner_parts[end - n : end] == module_parts[-n:]:
+            return True
+    return False
 
 
 def declared_test_names(path: str, text: str) -> list[str]:
@@ -349,7 +378,7 @@ def declared_test_ids(path: str, text: str) -> list[str]:
 
 
 def _belongs_to_file(test_id: str, path: str) -> bool:
-    clean = _PARAMETERS.sub("", str(test_id))
+    clean = strip_test_parameters(test_id)
     if "::" in clean:
         container = clean.split("::", 1)[0].strip().removeprefix("./")
         if container and (container == path or path.endswith("/" + container)):
@@ -358,9 +387,8 @@ def _belongs_to_file(test_id: str, path: str) -> bool:
             clean = clean.replace("::", ".")
         else:
             return False
-    if path.endswith(".py"):
-        module = path[:-3].replace("/", ".")
-        return clean.startswith(module + ".") or ("." + module + ".") in clean
+    if path.endswith(".py") and "." in clean:
+        return python_module_matches(clean.rsplit(".", 1)[0], path)
     return False
 
 

@@ -123,7 +123,7 @@ DEFAULT_ROLE_MODELS = {
 # run: copied from the Resolver it would run the Planner's model and stop the run at its own
 # independence check, asking the person which model to use.
 CODEX_PLAN_REVIEWER_MODELS = ("gpt-6-astra", "gpt-5.6-sol")
-# Keep the historical OpenCode default for existing saved/dashboard flows.
+# Keep the historical OpenCode default for existing saved flows.
 DEFAULT_ENGINE = "opencode"
 
 BUDGET_ARGUMENTS = {

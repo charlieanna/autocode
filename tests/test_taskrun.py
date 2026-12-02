@@ -121,6 +121,17 @@ class RunViewTests(unittest.TestCase):
         self.assertFalse(shown["done"])
         self.assertIsNone(shown.get("displayed_plan"))
 
+    def test_a_running_run_shows_no_stop_reason_left_by_the_stop_it_settled(self):
+        # #4303: after the person answered a workspace-scope question the run was RUNNING with "Planner
+        # working" and still showed the scope stop's reason, which clients show as if it were still blocked.
+        reason = "New external work needs the current repository assignment."
+        paused = {"status": "PAUSED_SCOPE_DECISION", "phase": "PAUSED_OR_BLOCKED", "stop_reason": reason}
+        self.assertEqual(reason, run_view.view(dict(paused))["stop_reason"])
+        settled = {**paused, "status": "RUNNING", "phase": "PLANNING", "next_stage": "draft_plan"}
+        shown = run_view.view(settled)
+        self.assertIsNone(shown["stop_reason"])
+        self.assertNotIn(reason, shown["explanation"])
+
     def test_explicit_report_retry_bypasses_automatic_escalation(self):
         self.assertTrue(
             action_authority.explicit_recovery_requested(

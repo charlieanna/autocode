@@ -44,7 +44,7 @@ def named_case_controls(project):
 
 def check(project, scenario, run=None):
     legacy = project / "legacy" / "Policy.cs"
-    checks = go_change_checks(project, scenario, package="policy")
+    checks = go_change_checks(project, scenario, package="policy", run=run)
     checks += named_case_controls(project)
     checks.append(
         Check(

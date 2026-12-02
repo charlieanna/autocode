@@ -8,7 +8,7 @@ changed. No provider is launched, and no Git index or user exclusion is changed 
 from __future__ import annotations
 
 # What a native snapshot must leave out, as the runner's own source snapshot does (autocode_util.snapshot): run
-# state, the dashboard's state and Python bytecode, each a path a stage may add mid-run without touching source.
+# state, the retired dashboard's state directory and Python bytecode, each a path a stage may add mid-run without touching source.
 # .autocode/ carries its own .gitignore (autocode_workspaces.keep_out_of_git); bytecode has nothing of the kind.
 EXCLUDES = ("/.autocode/", "/.autocode-ui/", "__pycache__/", "*.pyc")
 

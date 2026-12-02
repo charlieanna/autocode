@@ -113,8 +113,8 @@ The active batch is saved in
 `milestone_id`, `status`, `workspace`, and `run_dir`. Integrated batches move to
 `state.orchestration_history`, and `deferred` lists the members left to a serial build
 (worker status `SERIAL_ESCALATION`). A batch in which every member deferred moves there
-with status `DEFERRED` and nothing integrated. The dashboard labels `orchestrator` as
-runner-owned and displays saved batch/worker statuses and worktree/log locations.
+with status `DEFERRED` and nothing integrated. `orchestrator` is runner-owned (no
+model), and saved batch/worker statuses record worktree and log locations.
 Those statuses are checkpoint reports, not proof that worker processes are currently
 alive.
 
@@ -1071,9 +1071,8 @@ delegated to it.
 The task conversation also receives durable role-based progress messages: stage
 transitions, blockers with next steps, completion, and a heartbeat every 60 seconds
 while the code runner observes an active stage or Builder batch. Parallel-worker
-status changes publish immediately at checkpoints. Autocode UI shares the same
-stage-transition notifications. Updates appear in the dashboard conversation and
-terminal stderr; existing JSON stdout interfaces remain unchanged. Repeated
+status changes publish immediately at checkpoints. Updates appear on terminal
+stderr; existing JSON stdout interfaces remain unchanged. Repeated
 heartbeats replace the previous heartbeat, and the latest 100 messages are retained
 across restarts. These are local task updates, not push messages into external chat
 applications. Existing raw event logs remain available for complete history.
@@ -1244,9 +1243,8 @@ milestone criteria it was raised under, and a report closes it only if that repo
 reviewed all of those criteria. A validation of different work, or a report-only
 repair that reformats an earlier report, leaves the finding open and marks it as
 not rechecked. Findings written only as prose in `next_task.requirements`
-are not tracked. Role handoffs include `open_findings` for both reviewers, and the
-dashboard's task view shows the list with each finding's source, fix task and
-repeat count. `unresolved_findings` still holds the Tester's latest findings unchanged.
+are not tracked. Role handoffs include `open_findings` for both reviewers, listing
+each finding's source, fix task and repeat count. `unresolved_findings` still holds the Tester's latest findings unchanged.
 
 When you approve a revision that moves an acceptance criterion to another
 milestone, open findings recorded against that criterion move with it, in the
@@ -1711,8 +1709,8 @@ evidence; it is not granted for narrative churn or recycled failed calls.
 
 **Resolver is the only human-request publisher.** Other roles stage internal
 proposals. The serialized runner boundary first evaluates permitted recovery or
-the human-only decision, then issues a bound request before status, chat or the
-dashboard may present actionable controls. Draft questions remain in the sealed
+the human-only decision, then issues a bound request before status, chat or an
+agent client may present actionable controls. Draft questions remain in the sealed
 draft but are not actionable merely because a model wrote them. Read-only views
 verify receipts; they do not create authority. Project-free intake also uses the
 Resolver request-only adapter, without fabricating a run or approved contract.
@@ -1896,7 +1894,7 @@ ways on:
   `uncontained_tools_accepted` user event with the time and reason. Each such stage record says
   `uncontained_tools: true`, and the status view says `tool_containment:
   "uncontained_user_accepted"`. Only that flag sets it: no environment variable,
-  model output or dashboard default.
+  model output or client default.
 
 If the boundary was available at setup but fails at a launch (for example OpenCode
 was upgraded mid-run), the run still pauses as `PAUSED_TOOL_CONTAINMENT`; that

@@ -52,8 +52,8 @@ def hidden_class(copy, scenario, name):
     return run([sys.executable, "-m", "unittest", f"_oracle_hidden.{HIDDEN}.{name}"], copy, timeout=300)
 
 
-def file_checks(project, scenario):
-    checks = python_change_checks(project, scenario, package="envfile")
+def file_checks(project, scenario, run_record=None):
+    checks = python_change_checks(project, scenario, package="envfile", run=run_record)
     with scratch_copy(project) as copy:
         for name, label in (
             ("PersonDecisionTests", "person_decisions_in_built_behavior"),
@@ -119,7 +119,7 @@ def run_level_checks(run_record):
 
 
 def check(project, scenario, run_record=None):
-    checks = file_checks(project, scenario)
+    checks = file_checks(project, scenario, run_record)
     if run_record is None:
         return checks
     return checks + run_level_checks(run_record) + run_checks(run_record, workflow="build", plan_approved=True)

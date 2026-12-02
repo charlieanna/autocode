@@ -38,8 +38,10 @@ import re
 
 try:
     from . import autocode_progressive_state as progressive_state
+    from . import autocode_project_kinds as project_kinds
 except ImportError:
     import autocode_progressive_state as progressive_state
+    import autocode_project_kinds as project_kinds
 from typing import Any
 
 # A verification method may name the test and then say how to run it ("test: TestFoo (go test ...)").
@@ -475,7 +477,7 @@ def _test_function(test_id: str) -> str:
             return title
         named = re.findall(r"(?<![A-Za-z0-9_])[Tt]est_[A-Za-z0-9_]+", title)
         return named[-1] if named else title
-    names = re.findall(_NAME, re.sub(r"\[.*\]$", "", test_id))
+    names = re.findall(_NAME, project_kinds.strip_test_parameters(test_id))
     tests = [name for name in names if name.lower().startswith("test")]
     return tests[-1] if tests else (names[-1] if names else "")
 

@@ -44,7 +44,6 @@ except ImportError:
 
 import contextlib
 import functools
-import re
 
 try:
     from . import autocode_source_scope as source_scope
@@ -91,6 +90,7 @@ try:
     from . import autocode_package_writes as package_writes
     from . import autocode_pending_tests as pending_tests
     from . import autocode_plan_command_roles as plan_roles
+    from . import autocode_plan_environment as plan_environment
     from . import autocode_plan_proof_command as plan_command
     from . import autocode_project_suite_health as project_suite_health
     from . import autocode_proof_infrastructure as proof_infrastructure
@@ -143,6 +143,7 @@ except ImportError:
     import autocode_package_writes as package_writes
     import autocode_pending_tests as pending_tests
     import autocode_plan_command_roles as plan_roles
+    import autocode_plan_environment as plan_environment
     import autocode_plan_proof_command as plan_command
     import autocode_project_suite_health as project_suite_health
     import autocode_proof_infrastructure as proof_infrastructure
@@ -924,6 +925,8 @@ def _prove_once(state: RunState, workspace, run_dir, current, *, all_due=False):
     # A package run's suite is detected in its package and runs from there (autocode_package_scope).
     detection.update(package_scope.detection(state.get("settings")))
     framework = framework or verify.detect_framework(workspace, python=python, **detection)
+    # The approved plan's environment for the detected suite (#4327); a typed command keeps its own.
+    framework = plan_environment.for_run(state, framework, typed=command)
     adopted = None
     if framework is None and base and not command and not options.get("regression_command"):
         # No runner AutoCode knows and nothing typed: the approved plan's own test command, never a
@@ -2090,7 +2093,7 @@ def untouched(test_ids, files):
 def _variant(test):
     """The test a variant belongs to: its file or module and its own function, without parameters, a Go
     subtest, or the class that runs it (a mixin's test that two classes run is one test)."""
-    test = re.sub(r"\[.*\]$", "", test)
+    test = superseded_tests.project_kinds.strip_test_parameters(test)
     if "::" in test:
         container = test.split("::", 1)[0]
     else:
