@@ -62,6 +62,9 @@ class RunInputs:
     new_behavior: Any
     preserve: Any
     fail: Any
+    # Where a reason goes that says only that no test shows the change: ``fail``, or ``notes`` (verify's
+    # ``note_unshown``).
+    unshown: Any
     unverified: Any
     notes: Any
     review_reasons: Any

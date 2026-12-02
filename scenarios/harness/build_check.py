@@ -139,10 +139,17 @@ def check(project: Path, autocode: list[str], producer: str, timeout: int) -> di
 
 
 def problems(report: dict) -> list[str]:
-    """What the check found, one line each for the builder: broken and failing tests, the review's findings
-    and a change no test shows. An advisory finding is passed on but marked: the reviewer had no failing input."""
+    """What the check found, one line each for the builder: broken, failing and lost tests, whatever else the
+    test replay fails the change for, the review's findings and a change no test shows. An advisory finding is
+    passed on but marked: the reviewer had no failing input."""
     rows = [f"A test that passed on the original code fails with your change: {name}" for name in report["regressions"]]
     rows += [f"A test you added or changed fails: {name}" for name in report["failing_changed_tests"]]
+    # A check before #4386 had neither list.
+    rows += [
+        f"A test that passed on the original code is gone or no longer runs (removed, renamed or skipped): {name}"
+        for name in report.get("lost_tests") or []
+    ]
+    rows += [f"The test replay fails your change: {reason}" for reason in report.get("other_failures") or []]
     for finding in (report.get("review") or {}).get("findings") or []:
         line = (finding.get("lines") or [0])[0]
         where = f"{finding.get('file', '')}:{line}" if line else finding.get("file", "")

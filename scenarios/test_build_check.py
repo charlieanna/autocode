@@ -76,6 +76,8 @@ def report(**changes) -> dict:
     clean = {
         "regressions": [],
         "failing_changed_tests": [],
+        "lost_tests": [],
+        "other_failures": [],
         "proven_by": ["tests.test_pager.PagerTests.test_partial_page"],
         "untested": False,
         "unverified": [],
@@ -151,14 +153,19 @@ class FindingsTests(unittest.TestCase):
         found = report(
             regressions=["tests.test_pager.PagerTests.test_exact"],
             failing_changed_tests=["tests.test_pager.PagerTests.test_new"],
+            lost_tests=["tests.test_pager.PagerTests.test_empty"],
+            other_failures=["Existing tests were removed: tests/test_pager.py::test_empty"],
             untested=True,
-            defects=3,
+            defects=5,
             review={"findings": [BLOCKING, ADVISORY]},
         )
         self.assertEqual(
             [
                 "A test that passed on the original code fails with your change: tests.test_pager.PagerTests.test_exact",
                 "A test you added or changed fails: tests.test_pager.PagerTests.test_new",
+                "A test that passed on the original code is gone or no longer runs (removed, renamed or skipped): "
+                "tests.test_pager.PagerTests.test_empty",
+                "The test replay fails your change: Existing tests were removed: tests/test_pager.py::test_empty",
                 "pager/__init__.py:7: page_count(0, 5) is 1",
                 "pager/__init__.py: a huge size may be slow (advisory: no failing input was shown)",
                 build_check.UNTESTED,
@@ -381,6 +388,31 @@ class BaselineAgentTests(unittest.TestCase):
         self.assertEqual((0, False, []), (checked["defects"], checked["untested"], checked["regressions"]))
         self.assertTrue(checked["proven_by"])  # the fix's own regression test fails without it
         self.assertIsNone(checked["review"]["reviewer"])  # reviews by another vendor are off in tests
+
+    def test_a_wrong_fix_that_replaces_the_test_it_breaks_is_not_claimed_done(self):
+        # The scenario's own broken variant: page_count gains "+ 1", which breaks exact multiples, and the
+        # test of an exact multiple is replaced by one the wrong code passes. The check read 0 defects (#4386).
+        stubs = Stubs()
+        self.addCleanup(stubs.cleanup)
+        out = stubs.tmp / "evidence"
+        agent = f"{sys.executable} {build_check.__file__} {{project}}"
+        done = subprocess.run(
+            [sys.executable, str(RUN), "baseline", "bugfix-trivial", "--label", "armd", "--out", str(out)]
+            + ["--baseline-command", agent, "--i-authorize-live-model-spend"],
+            env=stubs.env(CLAUDE_STUB_SOLUTION=str(catalog.load("bugfix-trivial").dir / "broken" / "plus-one")),
+            capture_output=True,
+            text=True,
+        )
+        [evidence] = out.glob("*-bugfix-trivial-armd-*")
+        record = json.loads((evidence / "bugfix-trivial-baseline" / build_check.RECORD).read_text())
+        self.assertFalse(record["claimed"], done.stdout + done.stderr)
+        self.assertEqual(["build", "check-1", "repair", "check-final"], [call["step"] for call in record["calls"]])
+        final = record["calls"][-1]["report"]
+        self.assertEqual(["tests.test_pager.PagerTests.test_exact_multiple"], final["lost_tests"])
+        self.assertTrue(final["defects"])
+        told = stubs.calls("claude")[1]["prompt"]  # the repair names the test that is gone
+        self.assertIn("is gone or no longer runs", told)
+        self.assertIn("tests.test_pager.PagerTests.test_exact_multiple", told)
 
 
 if __name__ == "__main__":

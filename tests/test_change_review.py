@@ -60,6 +60,10 @@ class Project(unittest.TestCase):
 
     def run_review(self, result, **options):
         tests = {"changed_files": ["calc.py", "new.py"], "regressions": ["tests.T.test_sub"], "test_command": "t"}
+        tests |= {
+            "lost_tests": ["tests.T.test_gone"],
+            "other_failures": ["Existing tests were removed: t.py::test_gone"],
+        }
         return change_review.review(
             self.root,
             self.base,
@@ -88,6 +92,9 @@ class ReviewTests(Project):
         self.assertIn("-    return a - b\n+    return b - a", launch["prompt"])
         self.assertIn("+VALUE = 1", launch["prompt"])  # an untracked file is part of the change
         self.assertIn('"tests.T.test_sub"', launch["prompt"])
+        # What the replay found beyond a failing test (#4386) is evidence for the reviewer too.
+        self.assertIn('"tests.T.test_gone"', launch["prompt"])
+        self.assertIn("Existing tests were removed: t.py::test_gone", launch["prompt"])
         self.assertEqual("high", launch["effort"])  # Codex's launch names a level
 
     def test_an_answer_that_does_not_fit_is_not_established_and_never_a_pass(self):

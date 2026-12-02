@@ -761,6 +761,8 @@ def unasked() -> list[Scenario]:
                 "test_command_source": "Makefile",
                 "regressions": [],
                 "failing_changed_tests": [],
+                "lost_tests": [],
+                "other_failures": [],
                 "proven_by": [],
                 "untested": True,
                 "already_failing": [],

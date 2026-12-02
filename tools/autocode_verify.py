@@ -1954,6 +1954,8 @@ def _prove_regression(run: _Run, trees, test_changes, *, no_go_project, no_junit
         else None,
         base_suite_passed=lambda: first_suite.passed_on(base_suite, base),
         reloaded=lambda: first_suite.reloads(run, trees, run_suite),
+        found=proof.setdefault("named_failures", []),
+        unshown=run.unshown,
     )
 
 
@@ -2140,6 +2142,7 @@ def _preserve_suite(run: _Run, trees, *, no_go_project, no_junit_project) -> lis
         repaired=first_suite.repaired_evidence(proof, existing_failures, comparable, checks, on_candidate, run),
         quarantined=suite_flakes.for_proof(run, trees, on_candidate, comparable, (make_tree, suite, remove_tree)),
         replaced=run.replaced,
+        found=proof.setdefault("named_failures", []),
     )
     judgment.judge_retained_runner(None if untyped else base_definition, comparable, fail, unverified)
     # make_tree copies ignored test files into both trees, so a guard could rest on a test base never held.
@@ -2218,6 +2221,7 @@ def verify(
     test_side=(),
     support_from=None,
     progress=None,
+    note_unshown=False,
 ) -> dict:
     """Verify the candidate in ``workspace`` against ``base``; see module docstring.
 
@@ -2271,7 +2275,14 @@ def verify(
     (autocode_package_scope), remain unverified. Only its independently canonical detected suite may
     establish a first suite. ``package_exempt``: paths outside it that are not the change (package_writes).
     ``withheld`` test files stay out of the change (autocode_pending_tests); the base run holds ``test_side``
-    (autocode_listed_tests). ``support_from``: {"base_suite", "planned"} (autocode_test_support)."""
+    (autocode_listed_tests). ``support_from``: {"base_suite", "planned"} (autocode_test_support).
+
+    ``note_unshown`` is for a check of a change nobody planned (`autocode verify`, owner decision 2026-11-30),
+    where a change no test shows is a note and not a failure. The reasons that say only that (no test was
+    added or changed, none passes with the change, none fails without it) then go to the notes, so the
+    failures and the verdict speak of what the change breaks, and no later check is skipped as if the proof
+    had already failed (#4386). ``named_failures`` in the result lists the tests behind the failures that
+    name them (autocode_verify_judgment)."""
     workspace, run_dir = Path(workspace), Path(run_dir)
     test_root = test_roots.normalize(test_root) if test_root is not None else None
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -2304,6 +2315,7 @@ def verify(
         )
     settlement = roles.settlement_note(changes)
     notes: list[Any] = [settlement] if settlement else []
+    unshown = notes if note_unshown else fail
     review_reasons: list[Any] = []
     checks: dict[str, dict] = {}  # command receipts only
     proof: dict = {}
@@ -2342,7 +2354,7 @@ def verify(
     if removed:
         fail.append("Existing tests were removed: " + ", ".join(removed[:20]))
     if not runnable_tests and not (existing_guards or existing_failures or existing_exit) and not ambiguous:
-        (unverified if allow_no_test else fail).append(
+        (unverified if allow_no_test else unshown).append(
             "No regression test was added or changed, so the bug is not shown to be reproduced"
         )
     stray = test_roots.outside(test_root, changes) if test_root is not None else []
@@ -2373,6 +2385,7 @@ def verify(
         new_behavior=new_behavior,
         preserve=preserve,
         fail=fail,
+        unshown=unshown,
         unverified=unverified,
         notes=notes,
         review_reasons=review_reasons,
@@ -2487,7 +2500,7 @@ def verify(
                 else:
                     review_reasons.append("the regression proof rests on the whole suite's exit code")
                     if on_base["exit_code"] == 0 and not preserve:
-                        fail.append("The new tests pass on the unfixed base code, so they do not reproduce the bug")
+                        unshown.append("The new tests pass on the unfixed base code, so they do not reproduce the bug")
         elif runnable_tests and sources and not baseline_timed_out and not ambiguous:
             unverified.append("No command to run the regression tests; pass --regression-command")
 

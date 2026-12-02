@@ -118,7 +118,8 @@ INSTRUCTIONS = (
     "is not a run and needs no plan; pass producer as your own tool when you wrote the change, or person when "
     "the person did. It works in the "
     "background like a run: while working is true, call autocode_verify with its check and wait_seconds. Then "
-    "tell the person the defects (report.regressions, report.failing_changed_tests, the review's findings) and "
+    "tell the person the defects (report.regressions, report.failing_changed_tests, report.lost_tests, "
+    "report.other_failures, the review's findings) and "
     "what report says was not established; when outcome is not_checked, say the change was not checked, never "
     "that it has no defects; fix them only if the person asks."
 )
@@ -298,7 +299,9 @@ TOOLS: tuple[dict[str, Any], ...] = (
         "the base and on the change in scratch copies, then has another vendor's model review the diff, and changes "
         "nothing but its evidence. It works in the background: the call returns its check id with working true; "
         "call again with that check (and wait_seconds) until working is false. Then report holds the tests the "
-        "change breaks (regressions), changed tests that fail, the review's findings and what was not established; "
+        "change breaks (regressions), changed tests that fail, tests that passed before and are now removed, "
+        "renamed or skipped (lost_tests), whatever else the tests fail the change for (other_failures), the "
+        "review's findings and what was not established; "
         "defects counts them. state failed or lost means the check did not finish: error says why.",
         "inputSchema": {
             "type": "object",

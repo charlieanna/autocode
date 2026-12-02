@@ -13,15 +13,24 @@ The first part is the clean test replay. The change is everything that differs f
 (autocode_verify) runs the project's test suite on the base and, from the recorded diff, on the
 change, each in a scratch tree, so the person's checkout is never executed in. The report then says:
 
-- ``regressions``: tests that passed on the base and fail with the change;
+- ``regressions``: tests that passed on the base and fail with the change, a test module that no longer
+  loads among them;
 - ``failing_changed_tests``: tests the change adds or edits that fail with it;
+- ``lost_tests``: tests that passed on the base and neither pass nor fail with the change: removed,
+  renamed, skipped or no longer run;
+- ``other_failures``: whatever else the proof engine fails the change for, in its words (a suite that exits
+  nonzero though every test passes, a test script the change narrowed, tests deleted from a file);
 - ``proven_by``: changed tests that pass with the change and did not pass without it;
 - ``untested``: the change touches code and no test shows its behavior (a note, not a defect);
 - ``already_failing``: tests that failed on the base too, so the change is not blamed for them;
 - ``unverified``: what could not be established (no test command, a runner without per-test results
   whose suite already fails, a timeout), never reported as a pass.
 
-``defects`` counts the first two. ``outcome`` is what the check can say (#4362): ``defects``, ``no_defects``
+``defects`` counts the first four: every reason the engine fails the change is one of them (#4386), so a
+change it fails is never reported as holding no defect. The one exception is the owner's: a change no
+test shows is ``untested``, and the engine is told so (``note_unshown``), which also keeps that note from
+standing in for a failure where the engine skips a check once the proof has failed.
+``outcome`` is what the check can say (#4362): ``defects``, ``no_defects``
 when a test shows the change or the review read it, ``not_checked`` when neither did (no test command, or
 no test shows the change, and no review ran), and ``nothing_to_check``; ``defects`` 0 alone never means
 the change was checked. The second part is one read-only review of the diff and those
@@ -46,11 +55,13 @@ try:
     from . import autocode_project_config as project_config
     from . import autocode_util as util
     from . import autocode_verify as proof
+    from . import autocode_verify_judgment as judgment
 except ImportError:
     import autocode_change_review as change_review
     import autocode_project_config as project_config
     import autocode_util as util
     import autocode_verify as proof
+    import autocode_verify_judgment as judgment
 
 EVIDENCE = Path(".autocode") / "verify"
 REPORT = "report.json"
@@ -131,7 +142,12 @@ def _results(receipt) -> dict | None:
 
 
 def summarize(base_suite: dict | None, result: dict) -> dict:
-    """The person's report from the base run and the proof engine's result for the change."""
+    """The person's report from the base run and the proof engine's result for the change.
+
+    Every reason the engine fails the change is a defect here (#4386). The engine records the tests behind
+    the failures that name them (``named_failures``): those tests go to the lists, and a failure whose
+    tests the lists do not hold, or that names none, is passed on in the engine's words (``other_failures``).
+    """
     checks = result.get("checks") or {}
     base_receipt = (base_suite or {}).get("receipt") or {}
     base = _results(base_receipt)
@@ -140,18 +156,37 @@ def summarize(base_suite: dict | None, result: dict) -> dict:
     base_passed = set((base or {}).get("passed") or [])
     base_failed = set((base or {}).get("failed") or []) | set((base or {}).get("collection_errors") or [])
     failing = set((suite or {}).get("failed") or []) | set((suite or {}).get("collection_errors") or [])
-    regressions = sorted(failing & base_passed)
     failing_changed = sorted(
         (set((changed or {}).get("failed") or []) | set((changed or {}).get("collection_errors") or []))
         - base_passed
         - base_failed
     )
+    failures = list(result.get("failures") or [])
+    # Only a failure the engine kept speaks: it drops them all when it cannot tell which source its runner read.
+    named = [row for row in result.get("named_failures") or [] if row["reason"] in failures]
+
+    def tests(kind) -> set:
+        return {test for row in named if row["kind"] == kind for test in row["tests"]}
+
+    # A test that fails with the change and did not fail on the base: a regression, unless the change wrote it.
+    regressions = sorted((failing & base_passed) | (tests(judgment.REGRESSED) - set(failing_changed)))
+    lost = sorted(tests(judgment.LOST) - set(regressions))  # a test that could not be collected is listed once
     unverified = list(result.get("unverified") or [])
     suite_receipt = checks.get(SUITE_ON_CANDIDATE) or {}
     exit_only = suite is None and base is None and suite_receipt and base_receipt
-    if exit_only and base_receipt.get("exit_code") == 0 and suite_receipt.get("exit_code") not in (0, None):
+    suite_failed = bool(
+        exit_only and base_receipt.get("exit_code") == 0 and suite_receipt.get("exit_code") not in (0, None)
+    )
+    if suite_failed:
         # A runner that names no tests: the exit codes are the only evidence, and they say the change broke it.
         regressions = ["the test suite (it passes on the base and fails with the change; its runner names no tests)"]
+    listed = {*regressions, *failing_changed, *lost}
+    itemized = {
+        row["reason"]
+        for row in named
+        if (row["tests"] and set(row["tests"]) <= listed) or (row["kind"] == judgment.SUITE_FAILED and suite_failed)
+    }
+    other = [reason for reason in failures if reason not in itemized]
     proven = list(result.get("fail_to_pass") or [])
     stats = result.get("stats") or {}
     return {
@@ -161,11 +196,13 @@ def summarize(base_suite: dict | None, result: dict) -> dict:
         "test_command_source": (result.get("commands") or {}).get("suite_source"),
         "regressions": regressions,
         "failing_changed_tests": failing_changed,
+        "lost_tests": lost,
+        "other_failures": other,
         "proven_by": proven,
         "untested": bool(stats.get("source_files")) and not proven,
         "already_failing": sorted(base_failed),
         "unverified": unverified,
-        "defects": len(regressions) + len(failing_changed),
+        "defects": len(regressions) + len(failing_changed) + len(lost) + len(other),
     }
 
 
@@ -196,6 +233,8 @@ def check(
             "test_command_source": None,
             "regressions": [],
             "failing_changed_tests": [],
+            "lost_tests": [],
+            "other_failures": [],
             "proven_by": [],
             "untested": False,
             "already_failing": [],
@@ -223,6 +262,7 @@ def check(
             timeout=timeout,
             new_behavior=True,
             test_only_allowed=True,
+            note_unshown=True,
         )
         report = summarize(base_suite, result) | {"nothing_to_check": False}
         if command and not report["test_command"]:
@@ -264,6 +304,9 @@ def render(report: dict) -> str:
         lines.append(f"Broken by the change: {_names(report['regressions'])}")
     if report["failing_changed_tests"]:
         lines.append(f"Changed tests that fail: {_names(report['failing_changed_tests'])}")
+    if report["lost_tests"]:
+        lines.append(f"No longer passing (removed, renamed, skipped or not run): {_names(report['lost_tests'])}")
+    lines.extend(f"Fails the test check: {reason}" for reason in report["other_failures"])
     if report["proven_by"]:
         lines.append(f"Tests that show the change: {_names(report['proven_by'])}")
     elif report["untested"]:

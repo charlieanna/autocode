@@ -179,7 +179,8 @@ def diff_text(workspace, base: str, limit: int = MAX_DIFF) -> tuple[str, bool]:
 
 
 def prompt(tests: dict, base: str, diff: str, cut: bool) -> str:
-    shown = {key: tests.get(key) for key in ("test_command", "regressions", "failing_changed_tests", "proven_by")}
+    shown = {key: tests.get(key) for key in ("test_command", "regressions", "failing_changed_tests", "lost_tests")}
+    shown |= {key: tests.get(key) for key in ("other_failures", "proven_by")}
     shown |= {key: tests.get(key) for key in ("untested", "already_failing", "unverified")}
     return prompts.get("verify-review.md").format(
         tests=json.dumps(shown, indent=2),

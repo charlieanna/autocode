@@ -297,7 +297,9 @@ autocode agent-step verify --check CHECK --wait 50
 When `state` is `done` and `outcome` is `not_checked`, tell the person the change
 was not checked (no test shows it and no model reviewed it), never that it has no
 defects. Otherwise report `defects` and, from `report`: the tests the change
-breaks (`regressions`), changed tests that fail (`failing_changed_tests`), the
+breaks (`regressions`), changed tests that fail (`failing_changed_tests`), tests
+that passed before and are now removed, renamed or skipped (`lost_tests`),
+whatever else the tests fail the change for (`other_failures`), the
 review's `findings` with their file and line, and what it could not establish
 (`unverified`, and `review.unverified`). Say plainly when no test shows the change
 (`untested`). `failed` means it could not check: show `error`. Fix what it found

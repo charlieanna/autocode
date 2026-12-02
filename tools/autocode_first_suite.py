@@ -571,7 +571,7 @@ def flip(run, on_candidate) -> None:
             run.base_suite,
             failing,
             run.proof,
-            run.fail,
+            run.unshown,
             run.unverified,
             run.notes,
             run.allow_no_test,
@@ -609,6 +609,9 @@ def existing_flip(on_candidate, base_suite, failing, proof, fail, unverified, no
     ``failing`` may also hold modules the base could not load (``unloaded``, when no test file changed):
     their tests that run and pass on the candidate (``loaded``) are fail-to-pass proof as well, and are
     listed as not run on the base.
+
+    ``fail`` receives only that missing-test judgement, so the caller gives it the list a change no test
+    shows goes to (the run's ``unshown``).
     """
     if not source_established(on_candidate, (base_suite or {}).get("receipt")):
         unverified.append("Runner source resolution is not established; existing tests cannot show the repair")
@@ -742,7 +745,8 @@ def exit_flip(passes, base_suite, fail, unverified, notes, review_reasons, allow
     change: the candidate's run exited 0, and the suite's own files are the original ones or the original
     definition also passes over the new code (verify's base-definition run), so the change did not make
     the suite pass by running less of it. That is the bug reproduced by tests the project already had and
-    fixed by the change; otherwise the ordinary missing-test judgement stands.
+    fixed by the change; otherwise the ordinary missing-test judgement stands, and ``fail`` receives only
+    that (the run's ``unshown``).
     """
     if not passes:
         (unverified if allow_no_test else fail).append(
@@ -781,7 +785,7 @@ def exit_repair(run, base_definition, completed) -> None:
         and not base_definition["boundary"]
         and (held is None or (completed(held) and not held["timed_out"] and held["exit_code"] == 0))
     )
-    exit_flip(passes, run.base_suite, run.fail, run.unverified, run.notes, run.review_reasons, run.allow_no_test)
+    exit_flip(passes, run.base_suite, run.unshown, run.unverified, run.notes, run.review_reasons, run.allow_no_test)
 
 
 def repaired_evidence(proof, existing_failures, base_suite, checks, on_candidate, run=None):
