@@ -18,6 +18,7 @@ try:
     from . import autocode_auto_lane as auto_lane
     from . import autocode_component_plan as component_plan
     from . import autocode_criteria_wording as criteria_wording
+    from . import autocode_discussion_scope as discussion_scope
     from . import autocode_expected_exit_conflicts as expected_exit
     from . import autocode_fail_first as fail_first
     from . import autocode_plan_defects as plan_defects
@@ -31,6 +32,7 @@ except ImportError:
     import autocode_auto_lane as auto_lane
     import autocode_component_plan as component_plan
     import autocode_criteria_wording as criteria_wording
+    import autocode_discussion_scope as discussion_scope
     import autocode_expected_exit_conflicts as expected_exit
     import autocode_fail_first as fail_first
     import autocode_plan_defects as plan_defects
@@ -193,6 +195,10 @@ def validate_body(state: RunState, body, *, ready=False, allow_legacy=False, ori
     component_plan.validate(
         state.get("task", ""), (state.get("settings") or {}).get("regression", {}).get("test_root"), body
     )
+    if refused := discussion_scope.empty_change_set_refusal(
+        body, read_only=discussion_scope.is_read_only_discussion(state)
+    ):
+        raise ValueError(refused)
     brief_obligations.validate_body(state, body, ready=ready)
     risk_obligations.validate_body(state, body, ready=ready)
     if "initial_task" in body and not (body["initial_task"]["kind"] == "none" and body["open_blocking_questions"]):
@@ -300,6 +306,8 @@ def validate_body(state: RunState, body, *, ready=False, allow_legacy=False, ori
         # Every bug-fix checkpoint gives its proof something that can fail first, as the gate reads it (#3962).
         fail_first.refuse(state, body)
     design_plan.validate((state.get("settings") or {}).get("design_manifest"), body, ready=ready)
+    if refused := source_scope.path_refusal(body):
+        raise ValueError(refused)
 
 
 def validate_initial_task(state: RunState, body):
@@ -551,6 +559,8 @@ def install_draft(state: RunState, body, *, origin, allow_legacy=False, changes=
                 }
             )
             return
+    if not questions and discussion_scope.complete_evidenced_draft(state, body, record, origin=origin):
+        return
     if (
         joint
         and not questions
@@ -1603,6 +1613,8 @@ def assign_task(state: RunState, decision, current, *, draft_slice=None, visual_
     # A review's affected paths may describe the completed milestone, not the next
     # task. Approved ownership permits its new outputs, never the previous owner's.
     task_paths = list(decision.get("affected_paths", []))
+    if refused := source_scope.decision_path_refusal(task_paths):
+        raise ValueError(refused)
     exact_native_repair = checkpoints.visual_checkpoint.exact_repair_paths(state, current, visual_proof, decision)
     if not task_paths and spec["kind"] == "validate":
         # A validate task writes nothing; it checks what its milestone owns, or in a progressive

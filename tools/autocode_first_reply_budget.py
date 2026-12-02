@@ -115,18 +115,28 @@ class ProgressBudget:
         return None
 
 
-def handoff_spec(state: RunState) -> dict[str, Any]:
+def handoff_spec(state: RunState, *, read_only_discussion: bool = False) -> dict[str, Any]:
     """Prompt metadata advertising the per-pass exploration budget for ``requirements_gather``."""
     max_seconds, max_tool_calls = limits(state)
+    if read_only_discussion:
+        tail = (
+            "Spend them reading the relevant repository source files to answer the question directly in "
+            "`findings` with literal `source_refs` (keeping `required_behaviors: []` and `acceptance_tests: []` "
+            "when no file edits are requested)."
+        )
+    else:
+        tail = (
+            "Spend them on the code the change touches (the target module, its callers and its tests) "
+            "to find the user-visible forks to ask about together, batching independent reads; "
+            "leave exhaustive file-by-file planning exploration to `draft_plan`."
+        )
     return {
         "max_seconds": max_seconds,
         "max_tool_calls": max_tool_calls,
         "instruction": (
             f"This Requirements pass has a per-pass reply budget ({max_seconds}s wall time and "
             f"{max_tool_calls} completed tool calls) so the user receives blocking questions or a "
-            "grounded handoff promptly. Spend them on the code the change touches (the target module, its "
-            "callers and its tests) to find the user-visible forks to ask about together, batching independent "
-            "reads; leave exhaustive file-by-file planning exploration to `draft_plan`."
+            f"grounded handoff promptly. {tail}"
         ),
     }
 

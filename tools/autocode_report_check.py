@@ -36,6 +36,7 @@ try:
         autocode_code_citations as code_citations,
     )
     from . import autocode_criteria_wording as criteria_wording
+    from . import autocode_discussion_scope as discussion_scope
     from . import autocode_expected_exit_conflicts as expected_exit
     from . import autocode_fail_first as fail_first
     from . import autocode_plan_retention as retention
@@ -60,6 +61,9 @@ try:
         autocode_requirements_report as requirements_report,
     )
     from . import (
+        autocode_source_scope as source_scope,
+    )
+    from . import (
         autocode_source_trace as source_trace,
     )
     from . import autocode_superseded_tests as superseded_tests
@@ -78,6 +82,7 @@ except ImportError:
     import autocode_claim_evidence as claim_evidence
     import autocode_code_citations as code_citations
     import autocode_criteria_wording as criteria_wording
+    import autocode_discussion_scope as discussion_scope
     import autocode_expected_exit_conflicts as expected_exit
     import autocode_fail_first as fail_first
     import autocode_plan_retention as retention
@@ -89,6 +94,7 @@ except ImportError:
     import autocode_requirement_quotes as requirement_quotes
     import autocode_requirements_faults as requirements_faults
     import autocode_requirements_report as requirements_report
+    import autocode_source_scope as source_scope
     import autocode_source_trace as source_trace
     import autocode_superseded_tests as superseded_tests
     import autocode_tester_probes as tester_probes
@@ -170,6 +176,7 @@ def build_spec(
         spec["sources"] = brief_obligations.sources(state)
         # The run's coordination, which decides whether a bug fix's guard-only checkpoint is coverage (#3962).
         spec[fail_first.SPEC_KEY] = {"coordinated": fail_first.coordinated(state)}
+        spec["read_only_discussion"] = discussion_scope.is_read_only_discussion(state)
         spec["active_source_ids"] = [row["id"] for row in source_trace._turn_scoped(state, spec["sources"])]
         contract = state.get("goal_contract")
         if isinstance(contract, dict):
@@ -330,8 +337,14 @@ def _check_planning(stage: str, data: dict[str, Any], spec: dict[str, Any], erro
             refused := fail_first.report_refusal(contract, coordinated_run=bool(fail_first_context.get("coordinated")))
         ):
             errors.append(refused)
-        # The plan-contract listing rules a finished draft can catch pre-submit (#4220): the same refusals
+        # The plan-contract listing rules a finished draft can catch pre-submit (#4220, #4240): the same refusals
         # validate_body raises at install, projected as pure functions of the contract and workspace.
+        if refused := source_scope.path_refusal(contract):
+            errors.append(refused)
+        if refused := discussion_scope.empty_change_set_refusal(
+            contract, read_only=bool(spec.get("read_only_discussion"))
+        ):
+            errors.append(refused)
         if refused := superseded_tests.superseded_twice(contract.get("acceptance_criteria")):
             errors.append(refused)
         if refused := verification_plan.scaffolding_refusal(spec.get("workspace") or "", contract):
@@ -344,6 +357,11 @@ def _check_planning(stage: str, data: dict[str, Any], spec: dict[str, Any], erro
             errors.append(
                 criteria_wording.refusal("initial_task.acceptance_criteria", entries, contract["acceptance_criteria"])
             )
+    workspace = str(spec.get("workspace") or "")
+    if workspace and stage in ("draft_plan", "revise_plan") and isinstance(data.get("code_refs"), list):
+        for ref in data["code_refs"]:
+            if problem := code_citations.citation_problem(workspace, str(ref), "code_refs"):
+                errors.append(problem)
     if stage == "revise_plan":
         concern_ids = [str(cid) for cid in (spec.get("concern_ids") or []) if str(cid).strip()]
         _check_revise_responses(data, concern_ids, errors)

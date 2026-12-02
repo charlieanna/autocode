@@ -7,6 +7,7 @@ try:
     from .. import autocode_ambiguity_audit as ambiguity_audit
     from .. import autocode_catalog_context as source_catalog
     from .. import autocode_code_citations as code_citations
+    from .. import autocode_discussion_scope as discussion_scope
     from .. import autocode_gate_chat as gate_chat
     from .. import autocode_packet_events as packet_events
     from .. import autocode_plan_chat as plan_chat
@@ -24,6 +25,7 @@ except ImportError:
     import autocode_ambiguity_audit as ambiguity_audit
     import autocode_catalog_context as source_catalog
     import autocode_code_citations as code_citations
+    import autocode_discussion_scope as discussion_scope
     import autocode_gate_chat as gate_chat
     import autocode_packet_events as packet_events
     import autocode_plan_chat as plan_chat
@@ -1430,7 +1432,9 @@ def context(state: RunState, stage, state_path, *, response_schema=None):
         except ImportError:
             import autocode_first_reply_budget as first_reply_budget
             import autocode_source_log as source_log
-        packet["reply_budget"] = first_reply_budget.handoff_spec(state)
+        packet["reply_budget"] = first_reply_budget.handoff_spec(
+            state, read_only_discussion=discussion_scope.is_read_only_discussion(state)
+        )
         if linked := source_log.linked_issue_records(state):
             packet["linked_issues"] = linked
             packet["linked_issues_note"] = (
@@ -1495,7 +1499,9 @@ def context(state: RunState, stage, state_path, *, response_schema=None):
     except ImportError:
         import autocode_design_manifest as design_manifest
         import autocode_figma as figma
-    figma_instruction = figma.instructions(state["settings"]) + review_only.instruction(state)
+    figma_instruction = (
+        figma.instructions(state["settings"]) + review_only.instruction(state) + discussion_scope.instruction(state)
+    )
     manifest_context = design_manifest.planning_context(state["settings"], role=route_for(state, stage))
     if manifest_context:
         packet["design_manifest"] = manifest_context

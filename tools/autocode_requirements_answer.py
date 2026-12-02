@@ -27,9 +27,11 @@ if TYPE_CHECKING:
 
 try:
     from . import autocode_discussion_answer as discussion_answer
+    from . import autocode_discussion_scope as discussion_scope
     from . import autocode_run_status as run_status
 except ImportError:
     import autocode_discussion_answer as discussion_answer
+    import autocode_discussion_scope as discussion_scope
     import autocode_run_status as run_status
 
 STAGE = "requirements_gather"
@@ -40,13 +42,19 @@ def conversational(report: dict) -> bool:
 
     A discussion whose answer is to be written into a file describes that file in required_behaviors
     and acceptance_tests (the Requirements prompt says so), and is planned, built and verified like
-    any other change. With neither, nothing would be planned or built, so Requirements' own reply
-    answers it (answer_from_requirements)."""
-    return (
-        (report or {}).get("job") == "discuss"
-        and not report.get("required_behaviors")
-        and not report.get("acceptance_tests")
-    )
+    any other change. With neither — or when structured findings already answer a read-only
+    discussion whose behaviors/tests request no repository file write (#4240) — Requirements' own
+    reply answers it (answer_from_requirements)."""
+    if (report or {}).get("job") != "discuss":
+        return False
+    behaviors = [str(item).strip() for item in (report.get("required_behaviors") or []) if str(item).strip()]
+    tests = [str(item).strip() for item in (report.get("acceptance_tests") or []) if str(item).strip()]
+    if not behaviors and not tests:
+        return True
+    findings = discussion_answer.rows(report)
+    if not findings:
+        return False
+    return not discussion_scope.requests_workspace_write([*behaviors, *tests])
 
 
 def answers_itself(report: dict, *, known_kind, answered) -> bool:
