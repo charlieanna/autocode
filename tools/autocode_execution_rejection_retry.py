@@ -70,7 +70,7 @@ def queue_tester_rerun(state: RunState, record: dict[str, Any], error: Exception
         {
             "kind": "missing_execution",
             "stage": stage,
-            "task_id": state["current_task"]["id"],
+            "task_id": (state.get("current_task") or {})["id"],
             "contract_hash": contract_hash,
             "source_revision": revision,
             "error": str(error),
