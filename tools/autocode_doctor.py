@@ -86,10 +86,14 @@ except ImportError:  # direct-script mode has no package parent
 
 try:
     from . import autocode_providers, model_catalogue
+    from .providers import codex_sandbox
+    from .providers import command as command_provider
     from .providers import opencode as opencode_provider
 except ImportError:
     import autocode_providers
     import model_catalogue
+    from providers import codex_sandbox
+    from providers import command as command_provider
     from providers import opencode as opencode_provider
 
 OK, MISSING, WARN = "ok", "missing", "warn"
@@ -1032,6 +1036,41 @@ def builtin_opencode(engine: str | None) -> bool:
         return False
 
 
+def command_provider_persistence_checks() -> list[Check]:
+    """Warn about Codex-backed command providers that lack top-level ``-o {report}`` persistence (#4309).
+
+    A read-only stage cannot write its report file with a tool. Exposing ``-o {report}`` (or
+    ``--output-last-message {report}``) as top-level command arguments lets Codex persist the
+    model's final JSON response directly and lets AutoCode verify that persistence.
+    """
+    root = command_provider.user_config_path("discovery").parent
+    if not root.is_dir():
+        return []
+    found: list[Check] = []
+    for path in sorted(root.glob("*.toml")):
+        name = path.stem
+        if name in autocode_providers.BUILT_IN or not command_provider._NAME.fullmatch(name):
+            continue
+        try:
+            config = tomllib.loads(path.read_text())
+        except (OSError, tomllib.TOMLDecodeError):
+            continue
+        if not isinstance(config, dict):
+            continue
+        if codex_sandbox.missing_final_message_persistence(config):
+            found.append(
+                Check(
+                    f"provider-config:{name}",
+                    WARN,
+                    f"{path} invokes Codex without top-level -o {{report}} final-message persistence; "
+                    "read-only stages cannot write the report file with a tool",
+                    'expose "-o", "{report}" (or "--output-last-message", "{report}") as top-level command '
+                    'arguments, or use sandbox_adapter = "codex_artifacts" (docs/providers.md#gocode)',
+                )
+            )
+    return found
+
+
 def all_checks(
     workspace: Path,
     engine: str | None = None,
@@ -1099,6 +1138,7 @@ def all_checks(
         dependency,
         git_check(which, runner),
         *checks,
+        *command_provider_persistence_checks(),
         verdict,
         *([containment_check(containment)] if containment else []),
         *workspace_check(workspace, runner, location=location),

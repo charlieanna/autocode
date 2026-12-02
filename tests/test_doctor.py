@@ -1385,6 +1385,34 @@ class CheckLinesTests(unittest.TestCase):
         self.assertEqual("✖ engine:opencode  opencode is not on PATH", lines[0])
         self.assertIn("fix: npm install -g opencode-ai@1", lines[1])
 
+    def test_doctor_warns_for_codex_command_provider_lacking_top_level_report_flag(self):
+        # #4309: a Codex-backed command provider that hides -o {report} inside sh -c or omits it
+        # triggers a warning naming the config file and exact fix, while valid configs stay clean.
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"XDG_CONFIG_HOME": home}):
+            providers = Path(home) / "autocode" / "providers"
+            providers.mkdir(parents=True)
+            (providers / "gocode_wrapped.toml").write_text(
+                'name = "gocode_wrapped"\n'
+                'command = ["sh", "-c", "exec codex exec --sandbox \\"$1\\" -o \\"$2\\" -", "gocode", "{sandbox}", "{report}"]\n'
+                'prompt = "stdin"\n'
+            )
+            (providers / "gocode_ok.toml").write_text(
+                'name = "gocode_ok"\n'
+                'command = ["sh", "-c", "eval \\"$(gocode env)\\" && exec \\"$@\\"", "gocode", "codex", "exec", "--sandbox", "{sandbox}", "-o", "{report}", "-"]\n'
+                'prompt = "stdin"\n'
+            )
+            (providers / "custom_non_codex.toml").write_text(
+                'name = "custom_non_codex"\ncommand = ["fixture-tool", "--report", "{report}"]\nprompt = "stdin"\n'
+            )
+            checks = {c.name: c for c in doctor.command_provider_persistence_checks()}
+        self.assertEqual(["provider-config:gocode_wrapped"], list(checks))
+        warning = checks["provider-config:gocode_wrapped"]
+        self.assertEqual(doctor.WARN, warning.status)
+        self.assertIn("gocode_wrapped.toml", warning.detail)
+        self.assertIn("-o {report}", warning.detail)
+        self.assertIn('"-o", "{report}"', warning.fix)
+        self.assertTrue(doctor.passed(list(checks.values())))
+
 
 if __name__ == "__main__":
     unittest.main()

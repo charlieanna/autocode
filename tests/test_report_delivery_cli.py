@@ -30,7 +30,7 @@ class ReportDeliveryCLI(unittest.TestCase):
         for name in ("config", "codex-home"):
             (self.root / name).mkdir()
 
-    def drive(self, *, persist_final_message: bool):
+    def drive(self, *, persist_final_message: bool, omit_report_flag: bool = False):
         from harness import hybrid, profiles
         from harness.driver import Driver, default_autocode, fake_setup
         from harness.project import materialize
@@ -57,12 +57,26 @@ class ReportDeliveryCLI(unittest.TestCase):
                     "-",
                 ],
             }
+        elif omit_report_flag:
+            # A genuinely misconfigured Codex wrapper that never passes -o at all
+            # writes no report file in a read-only sandbox and must pause honestly.
+            tool = {
+                **hybrid.standin_tool(fake),
+                "command": [
+                    "sh",
+                    "-c",
+                    'exec "$0" "$1" exec --model "$2" --sandbox "$3" --output-schema "$4" -',
+                    *fake,
+                    "{model}",
+                    "{sandbox}",
+                    "{schema}",
+                ],
+            }
         else:
-            # Same shape as the broken gocode.toml: -o / schema / sandbox live only
-            # inside the sh -c string, so Autocode cannot see -o {report} and still
-            # asks for a tool write. The fake still receives those flags after expansion.
-            # $0/$1 are the stand-in interpreter and script; -o is not an argv neighbor
-            # of {report} in this template (persists_final_message stays false).
+            # Same shape as a wrapped gocode.toml: -o / schema / sandbox live inside
+            # the sh -c string, so Autocode cannot see -o {report} in top-level argv.
+            # Under #4309, read-only stages still never ask for a tool write, so the
+            # wrapper persists the final message cleanly without REPORT_WRITE.
             tool = {
                 **hybrid.standin_tool(fake),
                 "command": [
@@ -109,14 +123,22 @@ class ReportDeliveryCLI(unittest.TestCase):
         self.assertNotIn("REPORT_WRITE", state.get("answers") or {})
         self.assertFalse(any(q.get("id") == "REPORT_WRITE" for q in state.get("pending_questions") or []))
 
-    def test_tool_write_prompt_under_readonly_stops_honestly(self):
+    def test_wrapped_shell_readonly_stage_avoids_tool_write_prompt_and_completes(self):
+        # #4309: even when -o {report} is hidden inside sh -c, read-only stages must
+        # not ask the model to write the report file with a tool.
         view = self.drive(persist_final_message=False)
-        self.assertNotEqual("TASK_COMPLETE", view.get("status"), view.get("stop_reason"))
+        self.assertEqual("TASK_COMPLETE", view.get("status"), view.get("stop_reason"))
+        for report in self.discovery_reports():
+            self.assertEqual([], report.get("access_blockers") or [])
+            criteria = (report.get("contract") or {}).get("acceptance_criteria") or []
+            self.assertTrue(criteria, "discovery kept a substantive contract")
+        state = self.driver.state()
+        self.assertNotIn("REPORT_WRITE", state.get("answers") or {})
+
+    def test_missing_report_persistence_under_readonly_stops_honestly(self):
+        view = self.drive(persist_final_message=False, omit_report_flag=True)
+        self.assertEqual("PAUSED_PROVIDER_UNCERTAIN", view.get("status"), view.get("stop_reason"))
         self.assertFalse(view.get("done"))
-        # The fault planted the live empty-contract shape at least once.
-        planted = [report for report in self.discovery_reports() if report.get("access_blockers")]
-        self.assertTrue(planted, "readonly report fault did not fire")
-        self.assertTrue(any(not ((r.get("contract") or {}).get("acceptance_criteria") or []) for r in planted))
 
 
 if __name__ == "__main__":

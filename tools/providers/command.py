@@ -389,39 +389,65 @@ class CommandProvider:
             {"provider": self._config["name"], "sandbox": sandbox, "report": str(report or "")},
         )
 
-    def prompt_for_schema(self, prompt, schema, events):
+    def prompt_for_schema(self, prompt, schema, events, *, sandbox=None):
         if self.OUTPUT == "opencode_events":
-            return _opencode_events.prompt_for_schema(prompt, schema, events)
-        prompt = tool_handoff.with_capture_command(prompt)
+            return _opencode_events.prompt_for_schema(prompt, schema, events, sandbox=sandbox)
+        read_only = sandbox == "read-only"
+        properties = schema.get("properties", {}) if isinstance(schema, dict) else {}
+        needs_capture = not read_only or any(
+            name in properties for name in ("checks", "criterion_results", "commands_run", "evidence_refs")
+        )
+        if needs_capture:
+            prompt = tool_handoff.with_capture_command(prompt)
         report = str(Path(events).with_suffix(".json"))
         # Codex persists the final message when -o/{report} is in the argv (or
-        # when the codex_artifacts adapter owns sandbox policy). Otherwise the
-        # tool must write the report file itself.
+        # when the codex_artifacts adapter owns sandbox policy). In a read-only
+        # sandbox, never instruct the stage to write a report file or scratch
+        # directory that the sandbox forbids (#4309).
         final_message = self._config.get(
             "sandbox_adapter"
         ) == codex_sandbox.ADAPTER or codex_sandbox.persists_final_message(self._config.get("command") or [])
-        persistence = prompts.get("fragments/provider-command/prompt-for-schema.md") + report + "\n"
+        forbid_tool_write = final_message or (read_only and codex_sandbox.uses_readonly_sandbox(self._config))
         if final_message:
             persistence = (
                 prompts.get("fragments/provider-command/prompt-for-schema-04.md")
                 + report
                 + prompts.get("fragments/provider-command/prompt-for-schema-02.md")
             )
+            if read_only:
+                persistence += (
+                    "Do not write the report to a file, create scratch files, "
+                    "or use any file-write or patch tool in this read-only stage.\n"
+                )
+        elif forbid_tool_write:
+            persistence = (
+                "Return exactly one JSON object as your final response. "
+                "Do not write the report to a file, create scratch files, "
+                "or use any file-write or patch tool in this read-only stage. "
+                "Never mention this report file, its delivery, the sandbox or a refused write in assistant_reply "
+                "or any other text meant for the person.\n"
+            )
         else:
+            persistence = prompts.get("fragments/provider-command/prompt-for-schema.md") + report + "\n"
             scratch = str(Path(report).with_suffix("")) + "-report-scratch"
             persistence += (
                 prompts.get("fragments/provider-command/prompt-for-schema-05.md")
                 + scratch
                 + prompts.get("fragments/provider-command/prompt-for-schema-03.md")
             )
+        capture_note = (
+            prompts.get("fragments/provider-command/prompt-for-schema-06.md")
+            if needs_capture
+            else "Do not wrap it in explanation. The runner reads that file and validates every required field.\n"
+        )
         instructions = (
             "\nTOOL OUTPUT CONTRACT\n"
             + persistence
-            + prompts.get("fragments/provider-command/prompt-for-schema-06.md")
+            + capture_note
             + json.dumps(changed_code_review.prompt_order(schema), separators=(",", ":"))
             + "\n"
         )
-        if not final_message:
+        if not forbid_tool_write:
             # Keep delivery explicit after the schema, immediately before task
             # data. The handoff must remain a pure JSON object with its bytes
             # intact for the capture helper and provider adapters.

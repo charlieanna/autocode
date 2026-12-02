@@ -173,8 +173,8 @@ class Facade:
             raise recording.RecordingError("Replay model routes differ from their recording")
 
     @staticmethod
-    def prompt_for_schema(prompt, schema, events):
-        return native.prompt_for_schema(prompt, schema, events)
+    def prompt_for_schema(prompt, schema, events, *, sandbox=None):
+        return native.prompt_for_schema(prompt, schema, events, sandbox=sandbox)
 
     def final_report(self, path, **kwargs):
         if self.OUTPUT == "report_file":

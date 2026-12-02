@@ -39,6 +39,7 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **Read-only stages no longer instruct models to write files their sandbox forbids (#4309).** `CommandProvider.prompt_for_schema` (and the built-in providers' output contracts) now receive the stage's `sandbox` policy so read-only stages never receive tool-write, reporting-scratch, or `.autocode/evidence/` receipt instructions that a read-only sandbox rejects — even when a Codex wrapper hides `-o {report}` inside `sh -c`. `autocode doctor` now warns when a registered Codex command provider lacks top-level `-o {report}` final-message persistence, and rejected write/patch attempts in read-only stage logs are recorded in `sandbox_write_rejections` on the stage record and `.tools.json`.
 - **A report repair whose provider ended the call is retried, not stranded.** A read-only report repair that
   exited without a confirmed result (a provider wrapper that exited 1) ended the run with no action, after its
   build and proof had passed. It is now retried within the remaining report-repair allowance, as a timed-out

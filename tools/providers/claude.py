@@ -534,7 +534,7 @@ def launch(
     return argv, child, {"provider": NAME, "sandbox": sandbox, "report": str(report or "")}
 
 
-def prompt_for_schema(prompt, schema, events) -> str:
+def prompt_for_schema(prompt, schema, events, *, sandbox=None) -> str:
     """The stage prompt with Claude's output contract before the handoff data; the schema is the tool's."""
     prompt = tool_handoff.with_capture_command(prompt)
     prompt = tool_handoff.with_stage_events_log(prompt, events)
@@ -544,6 +544,8 @@ def prompt_for_schema(prompt, schema, events) -> str:
     contract = prompts.get("fragments/provider-claude/prompt-for-schema.md") + prompts.get(
         "fragments/provider-claude/prompt-for-schema-02.md"
     )
+    if sandbox == "read-only":
+        contract += "This stage runs read-only: do not create, edit, or patch repository or scratch files.\n"
     return prompt.replace("\nCURRENT HANDOFF DATA\n", contract + "\nCURRENT HANDOFF DATA\n", 1)
 
 

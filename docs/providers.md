@@ -487,10 +487,10 @@ config, with the exact `unset` command, and points API keys to OpenCode or Kilo
 Put `-o {report}` (or `--output-last-message {report}`) in the **command list**
 as its own argv slot, not only inside a `sh -c` string. When Autocode sees that
 slot, the stage prompt asks the model to return the JSON report as its final
-response (Codex persists it). If the flag is buried in a shell string, Autocode
-asks the model to write the report with a tool, which fails under
-`--sandbox read-only` and yields empty Requirements contracts with
-`REPORT_WRITE` blockers (docs/bugs/2026-10-12-gocode-cross-product-fixes.md).
+response (Codex persists it). `autocode doctor` warns when a registered Codex
+command provider omits top-level `-o {report}` final-message persistence, and
+read-only stages never instruct the model to write the report file with a tool
+(docs/bugs/2026-10-12-gocode-cross-product-fixes.md, #4309).
 
 ```toml
 name = "gocode"

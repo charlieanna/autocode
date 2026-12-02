@@ -652,7 +652,7 @@ def launch(
     return command, child, overrides
 
 
-def prompt_for_schema(prompt, schema, events):
+def prompt_for_schema(prompt, schema, events, *, sandbox=None):
     schema = changed_code_review.prompt_order(schema)
     properties = schema.get("properties", {})
     if "assistant_reply" in properties and not any(
@@ -675,9 +675,13 @@ def prompt_for_schema(prompt, schema, events):
         return prompt.replace("\nCURRENT HANDOFF DATA\n", instructions + "\nCURRENT HANDOFF DATA\n", 1)
     prompt = tool_handoff.with_capture_command(prompt)
     prompt = tool_handoff.with_stage_events_log(prompt, events)
+    readonly_note = (
+        "This stage runs read-only: do not create, edit, or patch repository files.\n" if sandbox == "read-only" else ""
+    )
     instructions = (
         prompts.get("fragments/provider-opencode/prompt-for-schema-02.md")
         + prompts.get("fragments/provider-opencode/prompt-for-schema.md")
+        + readonly_note
         + json.dumps(schema, separators=(",", ":"))
         + "\n"
     )

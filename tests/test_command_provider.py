@@ -500,6 +500,98 @@ class CommandProviderTests(unittest.TestCase):
             command.codex_sandbox.persists_final_message(["codex", "exec", "--output-last-message=elsewhere.json"])
         )
 
+    def test_readonly_sandbox_never_instructs_tool_write_or_scratch_even_without_argv_report_flag(self):
+        # #4309: a Codex wrapper whose -o {report} lives inside a shell string (or is omitted)
+        # must still never tell a read-only stage to write the report file or create scratch dirs.
+        wrapped = [
+            "sh",
+            "-c",
+            'exec codex exec --model "$1" --sandbox "$2" --output-schema "$3" -o "$4" -',
+            "gocode",
+            "{model}",
+            "{sandbox}",
+            "{schema}",
+            "{report}",
+        ]
+        write_config(
+            self.home,
+            "wrappedcodex",
+            f'name = "wrappedcodex"\ncommand = {json.dumps(wrapped)}\nversion_command = ["codex", "--version"]\n'
+            + ROLES,
+        )
+        provider = command.load("wrappedcodex")
+        planning_schema = {"type": "object", "properties": {"contract": {"type": "object"}}}
+        prompt = provider.prompt_for_schema(
+            "Plan\nCURRENT HANDOFF DATA\n{}", planning_schema, Path("/run/discovery-02.jsonl"), sandbox="read-only"
+        )
+        prefix = prompt.split("\nCURRENT HANDOFF DATA\n", 1)[0]
+        self.assertIn("Return exactly one JSON object as your final response", prefix)
+        self.assertIn("Do not write the report to a file", prefix)
+        self.assertNotIn("Use a permitted tool to write that JSON file", prefix)
+        self.assertNotIn("FINAL REPORT DELIVERY", prefix)
+        self.assertNotIn("-report-scratch", prefix)
+        self.assertNotIn(".autocode/evidence/", prefix)
+        self.assertNotIn("capture_command", prompt.split("\nCURRENT HANDOFF DATA\n", 1)[1])
+
+        # A read-only verification stage whose schema carries checks still keeps capture instructions,
+        # without asking to write the report file.
+        verify_schema = {"type": "object", "properties": {"checks": {"type": "array"}}}
+        verify_prompt = provider.prompt_for_schema(
+            "Verify\nCURRENT HANDOFF DATA\n{}", verify_schema, Path("/run/validator-01.jsonl"), sandbox="read-only"
+        )
+        verify_prefix = verify_prompt.split("\nCURRENT HANDOFF DATA\n", 1)[0]
+        self.assertNotIn("Use a permitted tool to write that JSON file", verify_prefix)
+        self.assertIn("capture_command", verify_prefix)
+
+        # Writable stages retain their existing delivery contract when -o {report} is absent.
+        writable = provider.prompt_for_schema(
+            "Build\nCURRENT HANDOFF DATA\n{}", verify_schema, Path("/run/builder-01.jsonl"), sandbox="workspace-write"
+        )
+        self.assertIn("FINAL REPORT DELIVERY", writable)
+        self.assertIn("Use a permitted tool to write that JSON file", writable)
+
+    def test_missing_final_message_persistence_detects_codex_wrappers_only(self):
+        self.assertTrue(
+            command.codex_sandbox.missing_final_message_persistence(
+                {
+                    "output": "report_file",
+                    "command": ["sh", "-c", 'exec codex exec --sandbox "$1" -o "$2"', "x", "{sandbox}", "{report}"],
+                }
+            )
+        )
+        self.assertTrue(
+            command.codex_sandbox.missing_final_message_persistence(
+                {
+                    "output": "report_file",
+                    "command": ["gocode", "exec", "--sandbox", "{sandbox}", "--output-schema", "{schema}", "-"],
+                }
+            )
+        )
+        self.assertFalse(
+            command.codex_sandbox.missing_final_message_persistence(
+                {
+                    "output": "report_file",
+                    "command": ["codex", "exec", "--sandbox", "{sandbox}", "-o", "{report}", "-"],
+                }
+            )
+        )
+        self.assertFalse(
+            command.codex_sandbox.missing_final_message_persistence(
+                {
+                    "output": "report_file",
+                    "command": ["fixture-tool", "--report", "{report}"],
+                }
+            )
+        )
+        self.assertFalse(
+            command.codex_sandbox.missing_final_message_persistence(
+                {
+                    "output": "opencode_events",
+                    "command": ["codex", "exec"],
+                }
+            )
+        )
+
     def test_event_output_resumes_sessions_and_reads_kilo_events(self):
         write_config(
             self.home,

@@ -26,10 +26,12 @@ if TYPE_CHECKING:
 
 try:
     from . import autocode_names as names
+    from . import autocode_sandbox_rejections as sandbox_rejections
     from .autocode_evidence_events import events
     from .autocode_receipt_auth import authenticate as _authenticate_check_receipt
 except ImportError:
     import autocode_names as names
+    import autocode_sandbox_rejections as sandbox_rejections
     from autocode_evidence_events import events
     from autocode_receipt_auth import authenticate as _authenticate_check_receipt
 
@@ -169,7 +171,11 @@ def summarize_events(path, destination):
                     "output": compact_output(item.get("aggregated_output", "")),
                 }
             )
-    atomic_json(destination, {"commands": commands, "full_log": str(path)})
+    payload: dict[str, Any] = {"commands": commands, "full_log": str(path)}
+    rejections = sandbox_rejections.extract(path)
+    if rejections:
+        payload["sandbox_write_rejections"] = rejections
+    atomic_json(destination, payload)
 
 
 def implementation_evidence_paths(refs, events_path):

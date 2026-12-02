@@ -12,6 +12,7 @@ imports ``autocode``.
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import time
@@ -48,6 +49,7 @@ try:
     from . import autocode_resolver_runtime as resolver_runtime
     from . import autocode_response_language as response_language
     from . import autocode_reviewer_fallback as reviewer_fallback
+    from . import autocode_sandbox_rejections as sandbox_rejections
     from . import autocode_source_diff as source_diff
     from . import autocode_source_scope as source_scope
     from . import autocode_stage_stops as stage_stops
@@ -87,6 +89,7 @@ except ImportError:
     import autocode_resolver_runtime as resolver_runtime
     import autocode_response_language as response_language
     import autocode_reviewer_fallback as reviewer_fallback
+    import autocode_sandbox_rejections as sandbox_rejections
     import autocode_source_diff as source_diff
     import autocode_source_scope as source_scope
     import autocode_stage_stops as stage_stops
@@ -223,13 +226,28 @@ def launch_extras(
     return extras
 
 
+def _accepts_sandbox(fn) -> bool:
+    try:
+        param = inspect.signature(fn).parameters.get("sandbox")
+    except (TypeError, ValueError):
+        return False
+    return param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+
+
 def decorate_prompt(
     state: RunState, stage, workspace, adapter, prompt, schema, events, worker_context, *, run_dir=None
 ):
     """The existing schema/containment decoration, before provider admission."""
     if not isinstance(schema, dict):
         schema = util.read(schema)
-    prompt = adapter.prompt_for_schema(prompt, schema, events)
+    sandbox = worker_context.get("sandbox")
+    if sandbox and _accepts_sandbox(adapter.prompt_for_schema):
+        prompt = adapter.prompt_for_schema(prompt, schema, events, sandbox=sandbox)
+    else:
+        prompt = adapter.prompt_for_schema(prompt, schema, events)
     current_proof = False
     if stage == "tester" and worker_context.get("tool_containment") and regression.required(state):
         current_proof = regression.complete(
@@ -626,6 +644,14 @@ def raise_for_exit(
     elif not output.is_file():
         stage_stops.refused_at_clean_exit(state, record, role, events)
         stage_stops.stopped_at_context_window(state, record, role, events)
+        rejections = sandbox_rejections.extract(events)
+        if rejections:
+            record["sandbox_write_rejections"] = rejections
+            raise support.Paused(
+                "PAUSED_UNCERTAIN_STAGE",
+                "Process exited without a report file (a read-only sandbox rejected a file write; "
+                "configure top-level -o {report} for final-message persistence)",
+            )
         raise support.Paused("PAUSED_UNCERTAIN_STAGE", "Process exited without a report file")
 
 
@@ -653,6 +679,10 @@ def record_after(state: RunState, record, workspace, base, before, events, *, sa
     summary_path = base.with_suffix(".tools.json")
     support.summarize_events(events, summary_path)
     record["tool_evidence"] = str(summary_path)
+    if not allow_write:
+        rejections = sandbox_rejections.extract(events)
+        if rejections:
+            record["sandbox_write_rejections"] = rejections
     return after
 
 

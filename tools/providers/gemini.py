@@ -546,14 +546,19 @@ def launch(
     return argv, child, {"provider": NAME, "sandbox": sandbox, "report": str(report or "")}
 
 
-def prompt_for_schema(prompt, schema, events) -> str:
+def prompt_for_schema(prompt, schema, events, *, sandbox=None) -> str:
     """The stage prompt with Gemini's output contract and the report schema before the handoff data."""
     prompt = tool_handoff.with_capture_command(prompt)
     prompt = tool_handoff.with_stage_events_log(prompt, events)
     schema = changed_code_review.prompt_order(schema)
-    contract = (
-        prompts.get("fragments/provider-gemini/prompt-for-schema.md") + json.dumps(schema, separators=(",", ":")) + "\n"
-    )
+    header = prompts.get("fragments/provider-gemini/prompt-for-schema.md")
+    if sandbox == "read-only":
+        note = "This stage runs read-only: do not create, edit, or patch repository or scratch files.\n"
+        if "\nREPORT SCHEMA" in header:
+            header = header.replace("\nREPORT SCHEMA", "\n" + note + "REPORT SCHEMA", 1)
+        else:
+            header = note + header
+    contract = header + json.dumps(schema, separators=(",", ":")) + "\n"
     return prompt.replace("\nCURRENT HANDOFF DATA\n", contract + "\nCURRENT HANDOFF DATA\n", 1)
 
 

@@ -452,6 +452,80 @@ class RecordAfterTests(unittest.TestCase):
             record,
         )
 
+    def test_decorate_prompt_passes_sandbox_when_provider_accepts_it(self):
+        received = {}
+
+        def fake_prompt(prompt, schema, events, *, sandbox=None):
+            received["sandbox"] = sandbox
+            return "decorated"
+
+        adapter = SimpleNamespace(prompt_for_schema=fake_prompt)
+        with patch.object(role_launch.provider_launch, "containment_prompt", side_effect=lambda p, *_, **__: p):
+            result = role_launch.decorate_prompt(
+                {},
+                "draft_plan",
+                "/workspace",
+                adapter,
+                "original",
+                {"type": "object"},
+                "events",
+                {"sandbox": "read-only"},
+            )
+        self.assertEqual("decorated", result)
+        self.assertEqual("read-only", received["sandbox"])
+
+    def test_record_after_records_sandbox_write_rejections_on_readonly_stages(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory) / "discovery-02"
+            events = base.with_suffix(".jsonl")
+            events.write_text(
+                "2026-11-30T23:30:29Z ERROR codex_core::tools::router: "
+                "error=patch rejected: writing is blocked by read-only sandbox; rejected by user approval settings\n"
+            )
+            save, record = MagicMock(), {}
+            with (
+                patch.object(role_launch.source_scope, "snapshot", return_value={"revision": "r1"}),
+                patch.object(role_launch.support, "changed_paths", return_value=[]),
+                patch.object(role_launch.source_diff, "write"),
+                patch.object(role_launch.support, "summarize_events"),
+            ):
+                role_launch.record_after(
+                    {}, record, "/w", base, {"revision": "r1"}, events, save=save, allow_write=False
+                )
+        self.assertEqual(1, len(record["sandbox_write_rejections"]))
+        self.assertEqual("apply_patch", record["sandbox_write_rejections"][0]["tool"])
+
+    def test_raise_for_exit_names_sandbox_write_rejection_when_report_file_missing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            events = root / "discovery-02.jsonl"
+            events.write_text(
+                "ERROR codex_core::tools::router: error=patch rejected: writing is blocked by read-only sandbox\n"
+            )
+            record = {}
+            with self.assertRaises(role_launch.support.Paused) as error:
+                role_launch.raise_for_exit(
+                    {},
+                    record,
+                    role="draft_plan",
+                    events=events,
+                    output=root / "discovery-02.json",
+                    exit_code=0,
+                    cleanup_error=None,
+                    interrupted=False,
+                    timed_out=False,
+                    engine="opencode",
+                    configured_tool="gocode",
+                    adapter=None,
+                    supports_sessions=False,
+                    route_role="planner",
+                    session=None,
+                    report_only=False,
+                )
+        self.assertEqual("PAUSED_UNCERTAIN_STAGE", error.exception.status)
+        self.assertIn("-o {report}", str(error.exception))
+        self.assertEqual(1, len(record["sandbox_write_rejections"]))
+
 
 if __name__ == "__main__":
     unittest.main()

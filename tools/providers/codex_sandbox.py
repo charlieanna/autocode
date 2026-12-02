@@ -104,6 +104,57 @@ def persists_final_message(command):
     return two_token or any(part in ("-o={report}", "--output-last-message={report}") for part in command)
 
 
+_SHELL_BASENAMES = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+_CODEX_IN_SHELL = re.compile(r"(?<![A-Za-z0-9_.-])codex(?:\.exe)?\b", re.IGNORECASE)
+
+
+def _basename(token: str) -> str:
+    return token.replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe")
+
+
+def uses_codex(config) -> bool:
+    """True when a command provider's configuration appears to invoke Codex CLI (directly or via a shell wrapper)."""
+    command = [str(part) for part in (config.get("command") or ())]
+    if any(_basename(part) == "codex" for part in command):
+        return True
+    version_command = [str(part) for part in (config.get("version_command") or ())]
+    if version_command and _basename(version_command[0]) == "codex":
+        return True
+    for i, part in enumerate(command[:-1]):
+        if _basename(part) in _SHELL_BASENAMES:
+            # Scan shell -c/-lc script argument for a codex invocation.
+            for j in range(i + 1, min(len(command) - 1, i + 4)):
+                if command[j] in ("-c", "-lc") and _CODEX_IN_SHELL.search(command[j + 1]):
+                    return True
+    has_output_schema = any(
+        (command[i] == "--output-schema" and i + 1 < len(command) and command[i + 1] == "{schema}")
+        or part == "--output-schema={schema}"
+        for i, part in enumerate(command)
+    )
+    return has_output_schema
+
+
+def uses_readonly_sandbox(config) -> bool:
+    """True when a command provider runs read-only stages under a sandbox that forbids file writes."""
+    if config.get("sandbox_adapter") == ADAPTER:
+        return True
+    command = [str(part) for part in (config.get("command") or ())]
+    if any(part == "--sandbox" or part.startswith("--sandbox=") or "{sandbox}" in part for part in command):
+        return True
+    return uses_codex(config)
+
+
+def missing_final_message_persistence(config) -> bool:
+    """True when a Codex-backed report_file command provider lacks top-level ``-o {report}`` persistence (#4309)."""
+    if config.get("output", "report_file") != "report_file":
+        return False
+    if config.get("sandbox_adapter") == ADAPTER:
+        return False
+    if not uses_codex(config):
+        return False
+    return not persists_final_message(config.get("command") or ())
+
+
 def validate(config):
     adapter = config.get("sandbox_adapter")
     slots = config.get("command", []).count(TOKEN)
