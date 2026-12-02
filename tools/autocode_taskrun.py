@@ -1151,8 +1151,7 @@ DETAIL_CHARACTERS = 800
 
 def _detail(proc) -> str:
     """The process's output for an error message, at most DETAIL_CHARACTERS long: its end, as before, but
-    a refusal's reason line comes first, since a long recovery command after it would push it out (#1032)
-    and a notice printed before it (the engine a new run takes) was read as the cause (#4357).
+    a refusal keeps its reason line first, since a long recovery command after it would push it out (#1032).
     The whole output stays on the error's ``process``."""
     stderr = _without_notice(proc.stderr)
     text = (stderr or proc.stdout or "").strip()
@@ -1165,7 +1164,7 @@ def _detail(proc) -> str:
         ),
         None,
     )
-    if reason is None or (len(text) <= DETAIL_CHARACTERS and text.startswith(reason)):
+    if reason is None or (len(text) <= DETAIL_CHARACTERS and reason in text):
         return text[-DETAIL_CHARACTERS:]
     reason = reason[:DETAIL_CHARACTERS]
     rest = text.replace(reason, "", 1).strip()

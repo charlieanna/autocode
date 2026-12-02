@@ -136,7 +136,7 @@ class QuotaRouteCliTests(unittest.TestCase):
         )
         self.assertTrue(assignment["at"])
         self.assertTrue(assignment["events"].endswith("validator-01.jsonl"))
-        self.assertEqual("continue", view["needs"]["kind"])  # the person chose; resuming is AutoCode's (#4358)
+        self.assertEqual("resume", view["needs"]["kind"])
 
         self.launch([*self.args, "--resume-paused", "--no-chat"], 0)
         _, done = self.saved()

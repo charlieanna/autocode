@@ -59,13 +59,11 @@ from typing import Any
 try:
     from . import autocode_agent_background as background
     from . import autocode_agent_check as agent_check
-    from . import autocode_open_work as open_work
     from . import autocode_taskrun as taskrun
     from .autocode_taskrun import TaskRun, TaskRunError
 except ImportError:
     import autocode_agent_background as background
     import autocode_agent_check as agent_check
-    import autocode_open_work as open_work
     import autocode_taskrun as taskrun
     from autocode_taskrun import TaskRun, TaskRunError
 
@@ -110,9 +108,8 @@ APPROVE_TOKEN_VARIABLE = "AUTOCODE_APPROVE_GOAL_TOKEN"
 RESOLVER_TOKEN_VARIABLE = "AUTOCODE_RESOLVER_TOKEN"
 # Which runs runs() lists, and the `autocode runs` flag that selects them (docs/cli.md).
 SHOWN = {"active": ("--active",), "needs": ("--needs",), "all": ()}
-# What `autocode verify --producer` names: a tool, or the person (autocode_change_review.PRODUCERS; a test
-# keeps the two equal).
-PRODUCERS = ("claude", "codex", "agy", "gemini", "person")
+# The tools `autocode verify --producer` names (autocode_change_review.TOOLS; a test keeps the two equal).
+PRODUCERS = ("claude", "codex", "agy", "gemini")
 # How long the read-only `autocode runs --all --json` may take before runs() gives up.
 RUNS_TIMEOUT_SECONDS = 60
 # Outer-agent investigation context bound (autocode_agent_context.MAX_CHARS; a test keeps the two equal).
@@ -408,9 +405,8 @@ class AgentStep:
         on the change, then has another vendor's model review it: ``producer`` is the tool that wrote the
         change, so the reviewer is of another vendor; ``review`` False runs the tests only. It works in a
         process of its own (autocode_agent_check) and the call returns at once, or after up to ``wait``
-        seconds, with ``working`` true until it ends; then ``report`` is the check's report, ``outcome`` what it
-        could say and ``defects`` its count, None when it could check nothing (``not_checked``). ``producer``
-        ``person`` says the person wrote the change. Reading a check takes only its id and ``wait``.
+        seconds, with ``working`` true until it ends; then ``report`` is the check's report and ``defects``
+        its count. Reading a check takes only its id and ``wait``.
         """
         wait = _wait(wait)
         if check is not None:
@@ -439,9 +435,7 @@ class AgentStep:
             "check": found["check"],
             "working": found["state"] == "working",
             "state": found["state"],
-            # A check that could look at nothing reports no count, so "0 defects" never stands for it (#4362).
-            "defects": report.get("defects") if report and report.get("outcome") != "not_checked" else None,
-            "outcome": report.get("outcome") if report else None,
+            "defects": report.get("defects") if report else None,
             "report": report,
             "error": found["error"],
         }
@@ -617,34 +611,10 @@ class AgentStep:
             # process has not picked it up yet; that command would start a second controller (#4302).
             summary.update(next_command=None, explanation=WORKING_EXPLANATION, token=None, token_variable=None)
         if not working and (view.get("needs") or {}).get("kind") == "approve_plan":
-            # Displaying the brief binds the plan to its token; the person reads the plan's own terms (#4363).
-            brief = _call(run.show_goal)
-            summary["plan"] = person_plan(view, run) or brief
+            summary["plan"] = _call(run.show_goal)
         if full:
             summary["view"] = view
         return summary
-
-
-def person_plan(view: dict, run: TaskRun) -> str | None:
-    """The plan waiting for approval as the person reads it: the view's ``displayed_plan.review_markdown``.
-
-    It is the plan's complete terms (what is delivered, the criteria and the tests that prove them, the tests
-    it replaces, scope and limits) without the runner's records. ``--show-goal`` also prints the run
-    directory, request ids, call counts, file hashes and a contract diff (26 KB on one small plan), so no
-    agent showed it as it was, and the person approved the agent's paraphrase (#4363). That brief stays in
-    ``status --full`` and ``--show-goal``. None when the view has no displayed plan for this token."""
-    need = view.get("needs") or {}
-    for current in (view, None):
-        if current is None:
-            try:
-                current = run.status()
-            except TaskRunError:
-                return None
-        shown = current.get("displayed_plan") or {}
-        if shown.get("review_markdown") and shown.get("token") == need.get("token"):
-            other = open_work.note(shown.get("other_open_work") or [])
-            return str(shown["review_markdown"]) + ("\n\n" + "\n".join(other) if other else "")
-    return None
 
 
 def with_conversation(brief: Any, conversation: Any = None, context: Any = None) -> tuple[str, Any]:

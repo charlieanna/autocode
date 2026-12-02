@@ -257,8 +257,7 @@ class NativeCleanupGuidanceTests(unittest.TestCase):
         state = self.state()
         state.update(status="PAUSED_STAGE_ABANDONED", active_stage=None)
         shown = run_view.view(state)
-        # Resuming after the core set the attempt aside is the core's own recovery (#4358): no person is asked.
-        self.assertEqual(("continue", "--resume-paused"), (shown["needs"]["kind"], shown["needs"]["action"]))
+        self.assertEqual("resume", shown["needs"]["kind"])
         self.assertIn("resume", [row["kind"] for row in shown["recovery"]["actions"]])
 
     def test_public_taskrun_status_preserves_held_advice_without_advancing(self):

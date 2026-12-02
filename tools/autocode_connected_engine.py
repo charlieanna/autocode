@@ -133,9 +133,7 @@ def choose(*, which=shutil.which, runner=_run, workspace=None, resolve=providers
                 "provider": provider,
                 "label": label,
                 "reason": (
-                    # "no engine is configured" read as a failure to agents and people who had run setup,
-                    # which records stage models but no default backend; this is a choice, not a fault (#4357).
-                    f"{label} is connected and is used when no default_provider is set ({absent}); "
+                    f"{label} is connected and no engine is configured ({absent}); "
                     "pass --engine or --provider, or set default_provider in ~/.config/autocode/config.toml, "
                     "to choose another"
                 ),
