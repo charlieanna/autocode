@@ -24,6 +24,8 @@ This is physical relocation only. Installed dependencies keep custody of the cop
 not denied here, which a kernel read boundary would do.
 """
 
+import os
+import shutil
 from pathlib import Path
 
 SUFFIX = ".autocode-scratch"
@@ -99,3 +101,55 @@ def source_base(root):
             workspace = external.parent / name[: -len(SUFFIX)]
             return workspace / Path(*parts[index + 1 : -1])
     return None
+
+
+def prune_empty(path):
+    """Remove empty ancestor directories up through the owning ``.autocode-scratch`` root.
+
+    Stops as soon as any directory is non-empty or cannot be removed, and never touches
+    any path outside an AutoCode scratch mirror root.
+    """
+    current = Path(path)
+    parts = current.parts
+    root_index = next(
+        (
+            index
+            for index in range(len(parts) - 1, 0, -1)
+            if parts[index].endswith(SUFFIX) and len(parts[index]) > len(SUFFIX)
+        ),
+        None,
+    )
+    if root_index is None:
+        return
+    scratch_root_dir = Path(*parts[: root_index + 1])
+    target = current if current.is_dir() else current.parent
+    while True:
+        if target != scratch_root_dir and not target.is_relative_to(scratch_root_dir):
+            break
+        try:
+            target.rmdir()
+        except OSError:
+            break
+        if target == scratch_root_dir:
+            break
+        target = target.parent
+
+
+def remove_dir(path, *, ignore_errors=False):
+    """Remove a scratch tree (restoring read-only dirs like Go's module cache) and prune empty scratch parents."""
+    target = Path(path)
+    if target.is_symlink():
+        target.unlink()
+    elif target.exists():
+        try:
+            target.chmod(target.stat().st_mode | 0o700)
+            for directory, children, _ in os.walk(target, followlinks=False):
+                for name in children:
+                    child = Path(directory) / name
+                    if not child.is_symlink():
+                        child.chmod(child.stat().st_mode | 0o700)
+        except OSError:
+            if not ignore_errors:
+                raise
+        shutil.rmtree(target, ignore_errors=ignore_errors)
+    prune_empty(target)

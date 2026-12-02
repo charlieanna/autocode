@@ -1519,9 +1519,8 @@ class TaskRunTests(unittest.TestCase):
         # only if it is per-run housekeeping (a log, a lock); a record that coordinates runs does not.
         housekeeping = {".gitignore", "runs", "usage.jsonl", "usage.lock", "writer.lock"}
         if tree:  # the project keeps only the task worktree; the run and its housekeeping are inside it
-            # worktrees.autocode-scratch holds the task worktree's proof copies, kept outside the
-            # worktree so a base check cannot read its candidate source (#4057), and outside
-            # .autocode/worktrees so that directory lists only worktrees.
+            # worktrees.autocode-scratch holds the task worktree's proof copies while they run (#4057),
+            # and is pruned once those copies are removed so no empty scratch directory stays behind.
             self.assertEqual(
                 {
                     ".gitignore",
@@ -1529,7 +1528,6 @@ class TaskRunTests(unittest.TestCase):
                     "project.json",
                     "worktree-create.lock",
                     "worktrees",
-                    "worktrees.autocode-scratch",
                 },
                 names(workspace / ".autocode"),
             )

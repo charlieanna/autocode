@@ -4,6 +4,11 @@ from __future__ import annotations
 
 import math
 
+try:
+    from . import autocode_stage_backend as stage_backend
+except ImportError:
+    import autocode_stage_backend as stage_backend
+
 
 def _mapping(value) -> dict:
     return value if isinstance(value, dict) else {}
@@ -120,9 +125,16 @@ def _route(value) -> str:
     parts = [_label(route.get("model"), "model unknown")]
     if route.get("reasoning_effort"):
         parts.append(_label(route["reasoning_effort"]))
-    parts.append(_label(route.get("provider"), "provider unreported"))
-    if route.get("engine"):
-        parts.append(_label(route["engine"]))
+    backend = route.get("backend")
+    provider = route.get("provider")
+    if isinstance(backend, str) and backend.strip():
+        parts.append(_label(backend))
+    elif isinstance(provider, str) and provider.strip():
+        parts.append(_label(stage_backend.LABELS.get(provider, provider)))
+    else:
+        parts.append("provider unreported")
+        if route.get("engine"):
+            parts.append(_label(route["engine"]))
     return " · ".join(parts)
 
 
@@ -134,6 +146,8 @@ def _attempt(row: dict, number: int) -> list[str]:
         **route,
         "model": route.get("model") or row.get("model"),
         "engine": route.get("engine") or row.get("engine"),
+        "provider": row.get("provider") or route.get("provider"),
+        "backend": row.get("backend"),
     }
     if isinstance(row.get("reasoning_effort"), str) and row["reasoning_effort"]:
         # The level the attempt launched at, which a derived tier may set below the saved route's.

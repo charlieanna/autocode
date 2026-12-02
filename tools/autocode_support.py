@@ -28,11 +28,13 @@ try:
     from . import autocode_names as names
     from . import autocode_sandbox_rejections as sandbox_rejections
     from .autocode_evidence_events import events
+    from .autocode_receipt_auth import CaptureExecutionRequired
     from .autocode_receipt_auth import authenticate as _authenticate_check_receipt
 except ImportError:
     import autocode_names as names
     import autocode_sandbox_rejections as sandbox_rejections
     from autocode_evidence_events import events
+    from autocode_receipt_auth import CaptureExecutionRequired
     from autocode_receipt_auth import authenticate as _authenticate_check_receipt
 
 # Re-export shared helpers for existing callers and test patches; retain the compact facade imports.
@@ -380,10 +382,9 @@ def verify_checks(checks, workspace, event_path, *, receipt_only=False, capture_
                 if line and compound_exit.bind(check, line, workspace, missing_exit, hidden_exit):
                     continue
             if check["evidence_ref"].startswith("event:"):
-                raise ValueError(
-                    "Check is not supported by an exact executed Validator event"
-                    + receipts.compound_hint(check.get("command"), [item.get("command") for item in tool_outputs])
-                )
+                hint = receipts.compound_hint(check.get("command"), [item.get("command") for item in tool_outputs])
+                error_type = CaptureExecutionRequired if hint else ValueError
+                raise error_type("Check is not supported by an exact executed Validator event" + hint)
         path = Path(check["evidence_ref"])
         path = path if path.is_absolute() else Path(workspace) / path
         if not path.resolve().is_relative_to(Path(workspace).resolve() / ".autocode"):

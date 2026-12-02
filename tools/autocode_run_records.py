@@ -328,6 +328,14 @@ def normalize_human_boundary(state: RunState, run_dir):
         if source and proposal["origin"]["stage"] != "resolve":
             value = read_json(Path(output))
             semantic = source.get("original_stage") or source["stage"]
+            origin_stage = proposal["origin"].get("stage")
+            # A combined checkpoint saves {"consult_sol", "validation", "decision"} in one file;
+            # pass the inner report matching the origin stage rather than the wrapper object.
+            if semantic == "review_checkpoint" and isinstance(value, dict):
+                if origin_stage == "review_completion" and isinstance(value.get("decision"), dict):
+                    value, semantic = value["decision"], "review_completion"
+                elif origin_stage == "tester" and isinstance(value.get("validation"), dict):
+                    value, semantic = value["validation"], "tester"
             autopilot.queue_resolution(
                 state, value, source, source_stage=semantic, source_report=not names.task_planner_stage(semantic)
             )

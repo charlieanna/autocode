@@ -372,6 +372,13 @@
                         ],
                         "description": "Effective effort when recorded; absent on historical attempts."
                       },
+                      "backend": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "Screen name of the backend tool that ran this attempt (Claude Code, Codex, OpenCode, Kilo, Antigravity CLI, Gemini CLI)."
+                      },
                       "stall_phase": {
                         "type": "string",
                         "enum": [
