@@ -245,7 +245,8 @@ class FleetRowsTests(unittest.TestCase):
                         entries = runs.rows(self.root)
                 row = next(item for item in entries if item["name"] == name)
                 self.assertEqual("PAUSED_CONTROLLER_EXIT", row["status"])
-                self.assertEqual("resume", row["needs"])
+                # Resuming a run whose controller exited is AutoCode's step (#4358), and it waits for someone to take it.
+                self.assertEqual("continue", row["needs"])
                 self.assertIn("--resume-paused", row["next_command"])
                 self.assertEqual(runs.NEEDS, row["bucket"])
                 self.assertEqual("available", row["availability"])

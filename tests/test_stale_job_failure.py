@@ -92,7 +92,7 @@ class StaleJobFailureTests(unittest.TestCase):
     @patch.object(run_view.status_observation, "job_retry", new=lambda *_: {"allowed": True})
     def test_status_offers_resume_for_the_later_pause_and_retry_for_the_job(self):
         need = run_view.needs(observed())
-        self.assertEqual("resume", need["kind"])
+        self.assertEqual(("continue", "--resume-paused"), (need["kind"], need["action"]))  # AutoCode's resume (#4358)
         self.assertNotIn("jr:investigator", json.dumps(need))
         current = observed()
         current["status"] = "PAUSED_JOB_FAILURE"
