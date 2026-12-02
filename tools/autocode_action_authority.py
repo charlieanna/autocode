@@ -442,6 +442,7 @@ def settle(runner, args, parser, state: RunState, state_path, run_dir, workspace
     default_budget_kind = {
         "PAUSED_ITERATION_LIMIT": "iteration_ceiling",
         "PAUSED_TIME_LIMIT": "max_seconds",
+        "PAUSED_MILESTONE_BUDGET": "milestone_max_seconds",
         "PAUSED_MILESTONE_TIME_LIMIT": "milestone_max_seconds",
     }.get(cast(str, state.get("status")))
     if (

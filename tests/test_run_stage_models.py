@@ -583,6 +583,64 @@ class InheritedStageRouteSyncTests(unittest.TestCase):
                         else:
                             sys.modules.pop(key, None)
 
+    def test_repeatable_stage_model_parser_and_atomic_planner_reviewer_swap(self):
+        # #4398: --stage-model parses repeatedly via action="append" and swaps coupled stages atomically.
+        import autocode_args
+
+        parser = autocode_args.build_parser(None, autocode_args.DEFAULT_ROLE_MODELS)
+        parsed_none = parser.parse_args(["--status"])
+        self.assertIsNone(parsed_none.stage_model)
+        parsed = parser.parse_args(
+            [
+                "--stage-model",
+                "planner",
+                "gpt-6-luna",
+                "high",
+                "--stage-model",
+                "plan_reviewer",
+                "gpt-5.6-sol",
+                "high",
+            ]
+        )
+        self.assertEqual(
+            [["planner", "gpt-6-luna", "high"], ["plan_reviewer", "gpt-5.6-sol", "high"]],
+            parsed.stage_model,
+        )
+
+        run_state = {
+            "status": "PAUSED_OUTPUT_CAP",
+            "settings": {
+                "engine": "codex",
+                "roles": {
+                    "planner": {"engine": "codex", "model": "gpt-5.6-sol", "reasoning_effort": "high"},
+                    "plan_reviewer": {"engine": "codex", "model": "gpt-6-luna", "reasoning_effort": "high"},
+                },
+            },
+            "sessions": {"planner": "p1", "plan_reviewer": "pr1"},
+            "user_events": [],
+        }
+        before = copy.deepcopy(run_state["settings"])
+        runner = _StageModelRunner(run_state)
+        self.assertEqual(
+            0,
+            action_stage_model.apply(
+                runner,
+                SimpleNamespace(stage_model=parsed.stage_model),
+                None,
+                run_state,
+                None,
+                "/tmp/run",
+                "/tmp/ws",
+                None,
+            ),
+        )
+        saved = runner.saved_state
+        self.assertEqual("gpt-6-luna", saved["settings"]["roles"]["planner"]["model"])
+        self.assertEqual("gpt-5.6-sol", saved["settings"]["roles"]["plan_reviewer"]["model"])
+        self.assertEqual("user_explicit", saved["settings"]["route_origins"]["planner"])
+        self.assertEqual("user_explicit", saved["settings"]["route_origins"]["plan_reviewer"])
+        self.assertEqual(before, quota_route.unassigned(saved, saved["settings"]))
+
 
 if __name__ == "__main__":
     unittest.main()

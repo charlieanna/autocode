@@ -412,7 +412,12 @@ def view(
         None
         if (operational_block.presentation(saved_state, include_hold=True)) or recovery_exhaustion.pending(saved_state)
         else reconciliation.offer(
-            saved_state, liveness, controller=controller, stop_pending=stop_pending, workspace=workspace
+            saved_state,
+            liveness,
+            controller=controller,
+            stop_pending=stop_pending,
+            workspace=workspace,
+            execution_inspection=execution_inspection,
         )
     )
     if reconcile is not None:
@@ -547,7 +552,7 @@ def view(
         "pause_category_label": next_action["pause_category_label"],
         "status": status,
         # The status in a person's words, as the run list words it (autocode_status_label).
-        "status_label": status_label.label(status),
+        "status_label": status_label.label(status, controller=controller),
         "next_command": next_action["next_command"],
         "liveness": stage_liveness,
         "done": status in COMPLETE and not simulated and not invalid_replay,
@@ -576,6 +581,7 @@ def view(
             needs=need,
             held_cause=pause_authority.answered_cause(saved_state),
             ready=(controller or {}).get("kind") == "ready",
+            ended=(controller or {}).get("kind") == "ended",
             internal_failure=None
             if report_incident_offer
             else operational_block.presentation(saved_state, include_hold=True),

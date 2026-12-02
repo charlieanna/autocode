@@ -2854,7 +2854,7 @@ class DesignManifestCliTests(unittest.TestCase):
         run.approve_plan(old["needs"]["token"])
         state_path = run.run_dir / "state.json"
         state = json.loads(state_path.read_text())
-        state.update(status="PAUSED_RATE_LIMIT", stop_reason="Provider rate limit fixture stop")
+        state.update(status="PAUSED_PROVIDER_CAPACITY", stop_reason="Provider capacity fixture stop")
         with patch.dict(os.environ, self.env):
             self.assertTrue(
                 resolver_runtime.record_operational_exhaustion(
@@ -2863,7 +2863,7 @@ class DesignManifestCliTests(unittest.TestCase):
             )
             runner.write_json(state_path, state)
         paused = run.status()
-        self.assertEqual("PAUSED_RATE_LIMIT", paused["status"])
+        self.assertEqual("PAUSED_PROVIDER_CAPACITY", paused["status"])
         self.assertIsNone(paused["needs"])
         self.assertIsNone(paused["next_command"])
         prompts = (self.root / "prompts.jsonl").read_text()
@@ -2881,7 +2881,7 @@ class DesignManifestCliTests(unittest.TestCase):
             run.revise_design(candidate, old["design"]["manifest_hash"], "Updated one source frame")
         held = run.resume_paused()
         self.assertEqual(old["design"]["manifest_hash"], held["design"]["manifest_hash"])
-        self.assertEqual("PAUSED_RATE_LIMIT", held["status"])
+        self.assertEqual("PAUSED_PROVIDER_CAPACITY", held["status"])
         self.assertIsNone(held["needs"])
         self.assertIsNone(held["next_command"])
         self.assertEqual(prompts, (self.root / "prompts.jsonl").read_text(), "no provider may launch past the pause")

@@ -116,8 +116,23 @@ def reconcile_checkpoint(runner, args, parser, state: RunState, state_path, run_
         return 0
     active = state.get("active_stage") or {}
     fresh = runner.supervision.observe(active.get("supervision"))
+    prior_execution = getattr(args, "_reconcile_prior_execution", None)
+    exec_to_check = prior_execution if prior_execution is not None else state.get("execution")
+    execution_inspection = None
+    if isinstance(exec_to_check, dict) and exec_to_check.get("mode") == "durable_local":
+        try:
+            from . import autocode_worker_binding as worker_binding
+        except ImportError:
+            import autocode_worker_binding as worker_binding
+        execution_inspection = worker_binding.observation(exec_to_check)
     try:
-        changed = reconciliation.decision(state, args.reconcile_only, fresh)
+        changed = reconciliation.decision(
+            state,
+            args.reconcile_only,
+            fresh,
+            prior_execution=prior_execution,
+            execution_inspection=execution_inspection,
+        )
     except ValueError as error:
         parser.error(str(error))  # Refusal must not overwrite a still-running checkpoint.
     if interrupted_review.settle(runner, state, run_dir, workspace, fresh):

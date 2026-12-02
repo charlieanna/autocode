@@ -2178,6 +2178,7 @@ class OperationalDispositionTests(unittest.TestCase):
         writer.consume_interventions = lambda state, run, workspace, **kw: stop.consume(
             state, run, workspace, write_json=writer.write_json, now=writer.now, **kw
         )
+        decided = actions.Decided()
         with patch.object(
             human, "pending_interruptions", return_value={"pending": [request], "pause_requested": False}
         ):
@@ -2191,14 +2192,112 @@ class OperationalDispositionTests(unittest.TestCase):
                     self.run / "state.json",
                     self.run,
                     self.root,
-                    actions.Decided(),
+                    decided,
                 ),
             )
         self.assertEqual([], interventions.pending(self.run))
         self.assertEqual("owner-feedback", self.state["applied_interventions"][0]["id"])
         self.assertEqual(original, disposition.incident_identity(self.state, disposition.held(self.state)))
         self.assertEqual("planning_input", disposition.decision(self.state)["kind"])
+        self.assertFalse(admission.ready(self.state, decided))
+        next_decided = actions.Decided()
+        self.assertIsNone(
+            admission.guard(
+                writer,
+                Arguments(resume_paused=True),
+                None,
+                self.state,
+                self.run / "state.json",
+                self.run,
+                self.root,
+                next_decided,
+            )
+        )
+        self.assertEqual("planning_input", next_decided.operational_selection)
         self.assertFalse(admission.ready(self.state, actions.Decided()))
+
+    def test_pre_contract_planning_resolver_operational_accepts_feedback_and_explicit_recovery_controls(self):
+        self.state.pop("active_stage")
+        self.state.pop("goal_contract", None)
+        self.state.update(
+            task_id="pre-contract-task",
+            next_stage="draft_plan",
+            user_events=[{"kind": "task", "id": "initial", "text": self.state["task"]}],
+        )
+        source_log.seed(self.state)
+        self.legacy(
+            pause="PAUSED_RESOLVER_OPERATIONAL",
+            budget=disposition.budget(self.state, "PAUSED_RESOLVER_OPERATIONAL"),
+        )
+        self.run.mkdir(parents=True, exist_ok=True)
+        request = {
+            "id": "pre-contract-fb",
+            "kind": "feedback",
+            "text": "Keep the scope narrow",
+            "order": 1,
+            "submitted_at": support.now(),
+            "observed_goal_token": None,
+            "boundary_pause_requested": True,
+        }
+        support.atomic_json(self.run / interventions.INBOX_NAME, {"version": 1, "requests": [request]})
+        writer = self.writer()
+        writer.consume_interventions = lambda state, run, workspace, **kw: stop.consume(
+            state, run, workspace, write_json=writer.write_json, now=writer.now, **kw
+        )
+        # Explicit recovery controls (e.g. --abandon-stage, --retry-failed-stage, --retry-report, --grant-recovery)
+        # are not self-deadlocked by pending feedback in the inbox (#4402).
+        with patch.object(
+            human, "pending_interruptions", return_value={"pending": [request], "pause_requested": False}
+        ):
+            retry_decided = actions.Decided()
+            state_copy = copy.deepcopy(self.state)
+            self.assertIsNone(
+                admission.guard(
+                    writer,
+                    Arguments(resume_paused=True, retry_failed_stage=True),
+                    None,
+                    state_copy,
+                    self.run / "state.json",
+                    self.run,
+                    self.root,
+                    retry_decided,
+                )
+            )
+            self.assertIn(retry_decided.operational_selection, ("failure_retry", "resolver_retry"))
+        # Plain resume first consumes the pending feedback under the pause boundary, and the
+        # subsequent resume admits via planning_input for the pre-contract PAUSED_RESOLVER_OPERATIONAL stop.
+        first_decided = actions.Decided()
+        with patch.object(
+            human, "pending_interruptions", return_value={"pending": [request], "pause_requested": False}
+        ):
+            self.assertEqual(
+                2,
+                admission.guard(
+                    writer,
+                    Arguments(resume_paused=True),
+                    None,
+                    self.state,
+                    self.run / "state.json",
+                    self.run,
+                    self.root,
+                    first_decided,
+                ),
+            )
+        self.assertEqual("planning_input", disposition.decision(self.state)["kind"])
+        second_decided = actions.Decided()
+        self.assertIsNone(
+            admission.guard(
+                writer,
+                Arguments(resume_paused=True),
+                None,
+                self.state,
+                self.run / "state.json",
+                self.run,
+                self.root,
+                second_decided,
+            )
+        )
+        self.assertEqual("planning_input", second_decided.operational_selection)
 
     def actual_grant(self, *, checked=True):
         self.state.pop("active_stage")
@@ -2556,6 +2655,8 @@ class OperationalDispositionTests(unittest.TestCase):
             milestone_checkpoints={"max_seconds": 12}, budget_origins={"milestone_max_seconds": "runner_default"}
         )
         self.legacy(pause="PAUSED_MILESTONE_BUDGET", budget=disposition.budget(self.state, "PAUSED_MILESTONE_BUDGET"))
+        # PAUSED_MILESTONE_BUDGET is an operator-adjustable limit, not terminal machinery (#4403).
+        self.assertIsNone(disposition.held(self.state))
         previous = copy.deepcopy(self.state["settings"])
         self.state["settings"]["milestone_checkpoints"]["max_seconds"] = 24
         self.state["settings"]["budget_origins"]["milestone_max_seconds"] = "user_explicit"
@@ -2594,7 +2695,6 @@ class OperationalDispositionTests(unittest.TestCase):
             actions._admit_build(writer, args, None, self.state, self.run / "state.json", self.run, self.root, decided),
         )
         self.assertEqual(before, self.state["milestone_progress"])
-        self.assertIsNotNone(disposition.held(self.state))
         args.expected_goal_token = None
         self.assertIsNone(
             actions._admit_build(writer, args, None, self.state, self.run / "state.json", self.run, self.root, decided)
@@ -2602,6 +2702,50 @@ class OperationalDispositionTests(unittest.TestCase):
         self.assertEqual({"saved": {"seconds": 0, "seconds_by_role": {}}}, self.state["milestone_progress"])
         self.assertEqual(24, self.state["settings"]["milestone_checkpoints"]["max_seconds"])
         self.assertIsNone(disposition.held(self.state))
+
+    def test_milestone_budget_with_runner_default_classifies_as_limit_and_exposes_max_milestone_seconds(self):
+        self.state.pop("active_stage")
+        contract = self.approved_contract()
+        self.state.update(
+            status="PAUSED_MILESTONE_BUDGET",
+            next_stage="builder",
+            stop_reason="Milestone active-time budget exhausted",
+            current_task={"id": "T1", "milestone_id": "M1", "contract_hash": contract["hash"]},
+            milestone_progress={
+                f"{contract['hash']}:M1": {"id": "M1", "contract_hash": contract["hash"], "seconds": 5400}
+            },
+        )
+        self.state["settings"].update(
+            milestone_checkpoints={"enabled": True, "max_seconds": 5400},
+            budget_origins={"milestone_max_seconds": "runner_default"},
+        )
+        for status in ("PAUSED_MILESTONE_BUDGET", "PAUSED_MILESTONE_TIME_LIMIT"):
+            with self.subTest(status=status):
+                proposal = {
+                    "scope": disposition.SCOPE,
+                    "origin": {
+                        "pause_status": status,
+                        "stage": "builder",
+                        "budget": disposition.budget(self.state, status),
+                    },
+                    "questions": [],
+                }
+                self.assertEqual("limit", disposition.classify(proposal))
+        self.assertTrue(
+            runtime.record_operational_exhaustion(
+                self.runner,
+                self.state,
+                self.run,
+                support.Paused("PAUSED_MILESTONE_BUDGET", "Milestone active-time budget exhausted"),
+            )
+        )
+        self.assertIsNone(disposition.held(self.state))
+        self.assertEqual("escalate", human.evaluate(self.state))
+        view = run_view.view(self.state, run_dir=str(self.run), workspace=str(self.root))
+        self.assertNotIn("AutoCode cannot continue this chat from here", str(view.get("explanation")))
+        self.assertIn("--max-milestone-seconds", str(view.get("next_command")))
+        self.assertTrue((view.get("needs") or {}).get("command_inputs"))
+        self.assertEqual("--max-milestone-seconds", view["needs"]["command_inputs"][0]["flag"])
 
     def test_existing_milestone_initialization_preserves_progressive_budgets_and_requires_resume_admission(self):
         import autocode_recovery_accounting as accounting

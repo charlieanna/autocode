@@ -92,7 +92,7 @@ def conclude(state: RunState, *, at: str, cause: str | None = None, superseded_r
     """End the run with the spent allowance as its recorded outcome; True when it ended."""
     if not _settled(state) or not spent(state):
         return False
-    used, maximum = accounting.spent(state), accounting.MAX_AUTOMATIC_RECOVERIES
+    used, maximum = accounting.spent(state), accounting.effective_maximum(state, accounting.MAX_AUTOMATIC_RECOVERIES)
     timeouts = accounting.consecutive_timeouts(state)
     last = recovery_context.exhaustion_cause(state)
     if last == recovery_context.UNKNOWN_CAUSE and startup_view.stalled_before_start(state):

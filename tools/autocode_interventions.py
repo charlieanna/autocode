@@ -308,6 +308,45 @@ def inspect(workspace: Path, run_dir: Path) -> dict[str, Any]:
     }
 
 
+def withdraw(workspace: Path, run_dir: Path, *, request_id: str) -> dict[str, Any]:
+    """Remove one unconsumed pending intervention from the inbox."""
+    if not isinstance(request_id, str) or not request_id:
+        raise InterventionError("invalid_request_id", "Request ID must be a nonempty string")
+    workspace, run_dir, _ = _target(workspace, run_dir)
+    inbox, lock = _paths(run_dir)
+    with _locked_inbox(lock):
+        document = _read_inbox(inbox)
+        match = next((item for item in document["requests"] if item.get("id") == request_id), None)
+        if match is None:
+            _, _, current_state = _target(workspace, run_dir)
+            applied = next(
+                (
+                    item
+                    for item in current_state.get("applied_interventions", [])
+                    if isinstance(item, dict) and item.get("id") == request_id
+                ),
+                None,
+            )
+            if applied is not None:
+                raise InterventionError(
+                    "already_applied", f"Intervention {request_id!r} was already consumed and cannot be withdrawn"
+                )
+            raise InterventionError("request_not_found", f"No pending intervention with request ID {request_id!r}")
+        document["requests"] = [item for item in document["requests"] if item.get("id") != request_id]
+        try:
+            util.atomic_json(inbox, document)
+        except OSError as error:
+            raise InterventionError("write_failed", f"Intervention inbox update failed: {error}") from error
+    return {
+        "version": INBOX_VERSION,
+        "operation": "withdraw",
+        "withdrawn": True,
+        "request_id": request_id,
+        "receipt": match,
+        "pending_count": len(document["requests"]),
+    }
+
+
 @contextlib.contextmanager
 def serialized(run_dir: Path):
     """Order submission against short runner commits, never provider execution."""
@@ -428,6 +467,11 @@ def cli(argv: list[str]) -> int:
     inspect_parser.add_argument("--workspace", required=True, type=Path, help="Project directory")
     inspect_parser.add_argument("--run-dir", required=True, type=Path, help="The saved run")
     inspect_parser.add_argument("--json", action="store_true", help="Print the listing as JSON")
+    withdraw_parser = commands.add_parser("withdraw", help="Remove a pending unconsumed intervention from the inbox")
+    withdraw_parser.add_argument("--workspace", required=True, type=Path, help="Project directory")
+    withdraw_parser.add_argument("--run-dir", required=True, type=Path, help="The saved run")
+    withdraw_parser.add_argument("--request-id", required=True, help="Request ID of the pending intervention to remove")
+    withdraw_parser.add_argument("--json", action="store_true", help="Print the withdrawal result as JSON")
     args = parser.parse_args(argv)
     try:
         if args.operation == "submit":
@@ -452,6 +496,8 @@ def cli(argv: list[str]) -> int:
                 context=context,
                 now=args.now,
             )
+        elif args.operation == "withdraw":
+            result = withdraw(args.workspace, args.run_dir, request_id=args.request_id)
         else:
             result = inspect(args.workspace, args.run_dir)
     except InterventionError as error:

@@ -92,19 +92,72 @@ def progress_credit(state: RunState):
     return streak.legacy_progress(state, state.get("automatic_recoveries_since_resume"))
 
 
-def record_grant(state: RunState, amount: int, request_id: str | None, spent_before: int) -> int:
-    """Lower the spent count by an already validated grant of ``amount``; return what remains counted."""
+def granted_bonus(state: RunState) -> int:
+    """Extra automatic recoveries granted beyond what lowered the spent counter in this failure episode."""
+    grants = state.get("recovery_grants")
+    if not isinstance(grants, list) or not grants:
+        return 0
+    stages = state.get("stages")
+    latest_checkpoint_index = -1
+    latest_checkpoint_time = None
+    if isinstance(stages, list):
+        for index, row in enumerate(stages):
+            if streak.saved_checkpoint(row):
+                latest_checkpoint_index = index
+                at = streak.timestamp(row.get("finished_at"))
+                if at is not None and (latest_checkpoint_time is None or at > latest_checkpoint_time):
+                    latest_checkpoint_time = at
+    bonus = 0
+    for grant in grants:
+        if not isinstance(grant, dict):
+            continue
+        extra = grant.get("bonus", 0)
+        if type(extra) is not int or extra <= 0:
+            continue
+        if latest_checkpoint_index >= 0:
+            after_stages = grant.get("after_stages")
+            if type(after_stages) is int:
+                if after_stages <= latest_checkpoint_index:
+                    continue
+            else:
+                grant_at = streak.timestamp(grant.get("at"))
+                if latest_checkpoint_time is not None and (grant_at is None or grant_at <= latest_checkpoint_time):
+                    continue
+        bonus += extra
+    return bonus
+
+
+def effective_maximum(state: RunState, maximum: int = MAX_AUTOMATIC_RECOVERIES) -> int:
+    """Automatic recovery limit for the current episode, including any active bonus grants."""
+    return maximum + granted_bonus(state)
+
+
+def record_grant(
+    state: RunState,
+    amount: int,
+    request_id: str | None,
+    spent_before: int,
+    *,
+    maximum: int = MAX_AUTOMATIC_RECOVERIES,
+) -> int:
+    """Add ``amount`` automatic recoveries to the current allowance; return what remains counted."""
+    prior_bonus = granted_bonus(state)
     remaining = max(0, spent_before - amount)
+    bonus_added = max(0, amount - spent_before)
+    remaining_allowed = max(0, (maximum + prior_bonus + bonus_added) - remaining)
+    stages = state.get("stages")
+    after_stages = len(stages) if isinstance(stages, list) else 0
     state["automatic_recoveries_since_resume"] = remaining
     state["consecutive_timeout_recoveries"] = 0
-    state.setdefault("recovery_grants", []).append(
-        {
-            "at": util.now(),
-            "actor": "user_cli",
-            "amount": amount,
-            "request_id": request_id,
-            "previous_count": spent_before,
-            "remaining_count": remaining,
-        }
-    )
+    receipt = {
+        "at": util.now(),
+        "actor": "user_cli",
+        "amount": amount,
+        "request_id": request_id,
+        "previous_count": spent_before,
+        "remaining_count": remaining,
+        "remaining_allowed": remaining_allowed,
+        **({"bonus": bonus_added, "after_stages": after_stages} if bonus_added else {}),
+    }
+    state.setdefault("recovery_grants", []).append(receipt)
     return remaining

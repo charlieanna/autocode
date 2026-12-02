@@ -627,9 +627,10 @@ def build_parser(unit, default_models) -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--stage-model",
+        action="append",
         nargs=3,
         metavar=("STAGE", "MODEL", "EFFORT"),
-        help="Change the model and reasoning level one stage runs in this saved run, between stages",
+        help="Change the model and reasoning level a stage runs in this saved run, between stages (repeatable for atomic swaps)",
     )
     parser.add_argument(
         "--feedback",

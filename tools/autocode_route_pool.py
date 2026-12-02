@@ -562,6 +562,17 @@ def _search_single(
     return None
 
 
+def role_pinned(settings: dict, role: str) -> bool:
+    """Whether ``role`` was explicitly pinned by the person (``route_origins`` or ``model_pinned``)."""
+    if not isinstance(settings, dict) or not role:
+        return False
+    origins = settings.get("route_origins")
+    if isinstance(origins, dict) and origins.get(role) == "user_explicit":
+        return True
+    role_cfg = (settings.get("roles") or {}).get(role)
+    return isinstance(role_cfg, dict) and role_cfg.get("model_pinned") is True
+
+
 def _search_paired_swap(
     pool: list[dict],
     *,
@@ -584,6 +595,8 @@ def _search_paired_swap(
     vendor = independence.same_vendor_engine(settings)
 
     def allowed_for_partner(partner_role: str, model: str) -> bool:
+        if role_pinned(settings, partner_role):
+            return False
         return _candidate_allowed(
             model,
             partner_role,
@@ -696,6 +709,9 @@ def choose(
     # A full context window needs a larger window or a smaller task. Keep the stage's selected model.
     if not dead or pause_status not in quota_route.AUTO_SWITCH_STATUSES:
         return None
+    # On PAUSED_OUTPUT_CAP, never silently rotate an explicitly pinned role away (#4396, #4397).
+    if pause_status == quota_route.OUTPUT_STATUS and role_pinned(settings, role):
+        return None
 
     selection = settings.get("route_selection") or {}
     failed_identities = {
@@ -783,6 +799,9 @@ def choose(
             return swap_cfg
 
     # Tier 3: other connected subscription models on the same backend.
+    # Never silently jump to an unrequested Tier-3 subscription model on PAUSED_OUTPUT_CAP (#4397).
+    if pause_status == quota_route.OUTPUT_STATUS and not workflow_job:
+        return None
     subscriptions = _subscription_pool(
         runtime, settings, role, workspace, selection, offers_fn=offers_fn, stages_file=stages_file
     )

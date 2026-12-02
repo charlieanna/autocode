@@ -399,10 +399,9 @@ class JsonActionCliTests(unittest.TestCase):
         self.assertEqual(0, self.invoke("--approve-goal", self.token)[0])
         approved = self.state
         for pause, category, after in (
-            # Auth stays on resume. A rate limit with no route to change is AutoCode's own recovery to settle:
-            # it stops blocked under the same status and asks the person nothing.
+            # Both auth and persistent rate limits stay resumable once their external condition clears (#4391).
             ("PAUSED_AUTH", "your_environment", ("PAUSED_AUTH", "your_environment", "resume", None)),
-            ("PAUSED_RATE_LIMIT", "model_or_provider", ("PAUSED_RATE_LIMIT", "autocode", None, "blocked")),
+            ("PAUSED_RATE_LIMIT", "model_or_provider", ("PAUSED_RATE_LIMIT", "model_or_provider", "resume", None)),
         ):
             with self.subTest(pause):
                 state = copy.deepcopy(approved)

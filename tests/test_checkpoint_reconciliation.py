@@ -91,6 +91,60 @@ class CheckpointReconciliationTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, "checkpoint changed"):
                 reconciliation.decision(changed, expected, fresh)
 
+    def test_durable_local_reconciles_only_when_service_is_confirmed_absent_and_controller_ended(self):
+        import autocode_checkpoint_reconciliation as reconciliation
+
+        state = checkpoint()
+        prior_execution = {"version": 1, "mode": "durable_local", "adapter": "systemd_user", "launch_id": "old-svc"}
+        state["execution"] = copy.deepcopy(prior_execution)
+        fresh = inspection(state["active_stage"]["supervision"], owner=False, keeper=False, provider=False)
+        # Live, unknown, or uninspected durable service stays refused.
+        for exec_obs, ctrl in (
+            (None, {"kind": "ended"}),
+            ({"checked": False, "present": None}, {"kind": "ended"}),
+            ({"checked": True, "present": True}, {"kind": "ended"}),
+            ({"checked": True, "present": False}, {"kind": "running"}),
+            ({"checked": True, "present": False}, None),
+        ):
+            with self.subTest(exec_obs=exec_obs, ctrl=ctrl):
+                view = run_view.view(
+                    state,
+                    run_dir=Path("/r"),
+                    workspace=Path("/w"),
+                    liveness=fresh,
+                    controller=ctrl,
+                    execution_inspection=exec_obs,
+                )
+                self.assertNotIn("--reconcile-only", view.get("next_command") or "")
+        # Positively absent service + ended controller offers --reconcile-only - and settles against pre-bind execution.
+        gone = {"checked": True, "present": False, "boot_matches": True}
+        view = run_view.view(
+            state,
+            run_dir=Path("/r"),
+            workspace=Path("/w"),
+            liveness=fresh,
+            controller={"kind": "ended"},
+            execution_inspection=gone,
+        )
+        command = client.named(view, Path("/w"), Path("/r"))
+        self.assertEqual(["--reconcile-only", "-"], command.argv)
+        self.assertEqual("Interrupted", view["status_label"])
+        self.assertNotIn("Work is in progress", view["explanation"]["explanation"])
+        expected_token = reconciliation.token(state)
+        # Simulate worker_binding.bind overwriting state["execution"] with a new service id before decision runs.
+        rebound = copy.deepcopy(state)
+        rebound["execution"] = {**prior_execution, "launch_id": "new-svc"}
+        changed = reconciliation.decision(
+            rebound, expected_token, fresh, prior_execution=prior_execution, execution_inspection=gone
+        )
+        self.assertEqual("PAUSED_UNCERTAIN_STAGE", changed["status"])
+        # Still refuses if fresh inspection finds the prior service still present or uninspected.
+        for bad_obs in (None, {"checked": True, "present": True}, {"checked": False, "present": None}):
+            with self.assertRaisesRegex(ValueError, "dead supervision"):
+                reconciliation.decision(
+                    rebound, expected_token, fresh, prior_execution=prior_execution, execution_inspection=bad_obs
+                )
+
 
 class CheckpointCliTests(unittest.TestCase):
     """Real CLI control calls, with no installed provider required or model launched."""

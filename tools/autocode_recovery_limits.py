@@ -348,8 +348,13 @@ def allowance_spent(state: RunState, count, maximum) -> bool:
     """The automatic recovery allowance or the consecutive-timeout limit is used up: the one rule the
     pause (``stop_reason``) and its recorded end (``autocode_recovery_exhaustion``) both read."""
     limit = state.get("settings", {}).get("limits", {}).get("no_progress_batches", 3)
+    bonus = accounting.granted_bonus(state)
+    effective_max = maximum + bonus
+    effective_limit = (limit + bonus) if limit else 0
     # A zero no-progress threshold does not disable the lifetime allowance.
-    return bool(count >= maximum or (limit and accounting.consecutive_timeouts(state) >= limit))
+    return bool(
+        count >= effective_max or (effective_limit and accounting.consecutive_timeouts(state) >= effective_limit)
+    )
 
 
 def stop_reason(state: RunState, count, maximum, *, allow_grant=True):

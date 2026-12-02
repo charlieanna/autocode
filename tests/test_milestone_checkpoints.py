@@ -1299,6 +1299,65 @@ class PendingReplanThroughTheCLI(unittest.TestCase):
         self.assertIn("milestone_checkpoint.limits.max_replans bounds such replans (null: unbounded)", instruction)
         self.assertNotIn("allows one such automatic replan", instruction)
 
+    def test_infrastructure_killed_attempts_are_excluded_from_milestone_budget(self):
+        import autocode_milestones as milestones
+
+        self.start()
+        row = milestones.progress(self.state)
+        milestones.start_building(row)
+        task_id = self.state["current_task"]["id"]
+        for record in (
+            {"task_id": task_id, "role": "builder", "duration_seconds": 300.5, "cleanup_error": "keeper exited"},
+            {"task_id": task_id, "role": "builder", "duration_seconds": 120.25, "interrupted": True, "exit_code": 0},
+            {"task_id": task_id, "role": "builder", "duration_seconds": 80.0, "exit_code": -9, "timed_out": False},
+        ):
+            milestones.account(self.state, record)
+        self.assertEqual(0, row["seconds"])
+        self.assertAlmostEqual(500.75, row["interrupted_seconds"])
+        # Real stage timeouts and normal runs still count against milestone budget.
+        milestones.account(
+            self.state,
+            {"task_id": task_id, "role": "builder", "duration_seconds": 250, "exit_code": -15, "timed_out": True},
+        )
+        self.assertEqual(250, row["seconds"])
+
+    def test_authority_step_auto_extends_paused_milestone_budget(self):
+        from types import SimpleNamespace
+
+        import autocode_action_authority as action_authority
+
+        class Args(SimpleNamespace):
+            def __getattr__(self, _name):
+                return None
+
+        state = {
+            "status": "PAUSED_MILESTONE_BUDGET",
+            "phase": "PAUSED",
+            "stop_reason": "Milestone active-time budget exhausted",
+            "next_stage": "builder",
+            "settings": {},
+        }
+        called = []
+
+        def recover(current, run_dir, workspace, kind):
+            called.append(kind)
+            return True
+
+        written = []
+        runner = SimpleNamespace(
+            recover_default_budget=recover,
+            write_json=lambda path, data: written.append(copy.deepcopy(data)),
+        )
+        args = Args(_explicit_budget_flags=set())
+        decided = Args(decision=False)
+        code = action_authority.settle(
+            runner, args, None, state, Path("/tmp/state.json"), Path("/tmp"), Path("/tmp"), decided
+        )
+        self.assertIsNone(code)
+        self.assertEqual(["milestone_max_seconds"], called)
+        self.assertEqual("RUNNING", state["status"])
+        self.assertTrue(written)
+
 
 if __name__ == "__main__":
     unittest.main()

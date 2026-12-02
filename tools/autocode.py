@@ -854,6 +854,7 @@ def run_role(
         duration_seconds=time.monotonic() - started,
         metrics=support.event_metrics(events),
         timed_out=timed_out,
+        **({"cleanup_error": cleanup_error} if cleanup_error else {}),
     )
     if timed_out:
         role_launch.record_timeout(record, activity, stage_timeout)

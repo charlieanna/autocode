@@ -106,6 +106,7 @@ KEYS: frozenset[str] = frozenset(
         "applied_interventions",
         "automatic_capacity_recoveries",
         "automatic_permission_recoveries",
+        "automatic_rate_limit_recoveries",
         "automatic_recoveries_since_resume",
         "automatic_timeout_recoveries",
         "base_commit",
@@ -515,6 +516,7 @@ class RunState(TypedDict, total=False):
     applied_interventions: Any
     automatic_capacity_recoveries: Any
     automatic_permission_recoveries: Any
+    automatic_rate_limit_recoveries: list[dict]
     automatic_recoveries_since_resume: int  # legacy name: recovery_accounting tracks failures since valid saved stage
     automatic_timeout_recoveries: list[dict]  # stage_recovery appends; recovery_accounting reads legacy spend
     builder_failure_hold: Any

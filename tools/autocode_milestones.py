@@ -196,6 +196,16 @@ def progress(state: RunState):
     )
 
 
+def _infrastructure_killed(record) -> bool:
+    """Whether a stage attempt was stopped by host/keeper infrastructure rather than active work."""
+    exit_code = record.get("exit_code")
+    return bool(
+        record.get("cleanup_error")
+        or record.get("interrupted")
+        or (type(exit_code) is int and exit_code < 0 and not record.get("timed_out"))
+    )
+
+
 def account(state: RunState, record):
     if not enabled(state):
         return
@@ -203,6 +213,9 @@ def account(state: RunState, record):
     if row is None or record.get("task_id") != cast(dict, state.get("current_task", {})).get("id"):
         return
     seconds = record.get("duration_seconds", 0) or 0
+    if _infrastructure_killed(record):
+        row["interrupted_seconds"] = round(row.get("interrupted_seconds", 0.0) + seconds, 3)
+        return
     role = attempt_route(record) or "unknown"
     row["seconds_by_role"][role] = row["seconds_by_role"].get(role, 0) + seconds
     if not building(row):

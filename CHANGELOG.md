@@ -167,6 +167,40 @@ PR template asks for an entry here; a change without one is incomplete.
 - **Faster `autocode runs --all --json` inventory (#4305).** `autocode runs` and `registry` listings now share a
   thread-safe per-listing read cache for workspace snapshots and runtime source digests, and `resolver_human`
   short-circuits cheap binding mismatches before hashing workspaces, cutting full fleet listing time from ~21s to ~7s.
+- **Milestone time budgets auto-extend consistently, ignore infrastructure kills, and expose `--max-milestone-seconds` (#4403).**
+  `PAUSED_MILESTONE_BUDGET` now triggers the same default-budget extension path as `PAUSED_MILESTONE_TIME_LIMIT`,
+  accepts fresh in-force Investigator retry guidance as progress evidence once, accounts keeper/signal-killed
+  attempts separately (`interrupted_seconds`) instead of consuming milestone active time, and classifies as an
+  adjustable `"limit"` pause instead of a terminal `"machinery"` block.
+- **Investigator completions preserve recovery streaks and `--grant-recovery` adds usable allowance (#4401).**
+  Internal recovery stages (`investigate_stuck`, `resolve_repair`, `diagnose`) no longer zero
+  `automatic_recoveries_since_resume` or `consecutive_timeout_recoveries`; `--grant-recovery N` records net
+  bonus allowance (`remaining_allowed`) even when `N` exceeds or equals `0` spent; pause refusals omit
+  `"(AutoResolver's request names how)"` when no live request exists; and the Investigator prompt forbids
+  putting internal CLI flags in `user_question`.
+- **Queued feedback no longer self-deadlocks recovery controls and can be withdrawn (#4402).** Added
+  `autocode intervention withdraw --workspace W --run-dir R --request-id ID [--json]` to cancel unconsumed
+  pending requests; allowed pre-contract `PAUSED_RESOLVER_OPERATIONAL` planning pauses to accept committed
+  `brief_feedback`; and stopped pending feedback from blocking explicit recovery flags (`--retry-report`,
+  `--retry-failed-stage`, `--abandon-stage`, `--grant-recovery`).
+- **Lost `durable_local` supervisors offer reconciliation cleanly and never report `"Working"` (#4394).**
+  When `controller.kind == "ended"` and launchd/systemd inspection positively confirms the service is gone
+  (`checked=True, present=False`) with no live processes, the status view shows `"Interrupted"` with an
+  accurate stop explanation and offers `--reconcile-only -`, validating the token against the pre-bind
+  execution snapshot.
+- **Transient HTTP 429 rate limits retry with bounded backoff and persistent 429s pause resumably (#4391).**
+  Added `autocode_rate_limit_recovery` to `RECOVERY_CHAIN` (up to 3 bounded retries per stage episode on
+  unchanged source, respecting `Retry-After` when present and falling back to 15s / 30s / 60s), and moved
+  `PAUSED_RATE_LIMIT` out of terminal operational-exhaustion holds so persistent rate limits pause resumably
+  with `--resume-paused`.
+- **Reasoning-bound `PAUSED_OUTPUT_CAP` lowers effort with truncation context and stops silent route rotation (#4396, #4397).**
+  A stage that exhausts its output cap on internal reasoning now steps down effort even when `effort_origins`
+  is `user_explicit` and injects a concrete `output_cap_reasoning` instruction into the Planner retry prompt;
+  `route_recovery` and `route_pool` refuse to swap models on reasoning-bound output caps, protect user-pinned
+  roles and paired partners from silent rotation, and skip Tier-3 subscription models on `PAUSED_OUTPUT_CAP`.
+- **`--stage-model` is repeatable for atomic coupled-role swaps (#4398).** Passing multiple
+  `--stage-model STAGE MODEL EFFORT` flags in one invocation validates verifier independence against the
+  prospective final route table and commits atomically, while rejecting duplicate stage entries without saving.
 - **`autocode verify` no longer reports "0 defects" for a change nothing checked (#4362).** On a machine with only
   Claude Code signed in, a change Claude Code wrote was never reviewed, and an untested change then read
   `defects: 0`. The first signed-in tool now reviews it when no other vendor can, and the report says it is the

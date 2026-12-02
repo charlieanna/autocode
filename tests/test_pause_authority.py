@@ -209,7 +209,8 @@ class HeldPauseTests(unittest.TestCase):
 
     def test_queued_feedback_holds_only_a_pause_it_does_not_acknowledge(self):
         for held, holds in (
-            ({"status": "PAUSED_RATE_LIMIT", "feedback": False}, True),
+            ({"status": "PAUSED_PROVIDER_CAPACITY", "feedback": False}, True),
+            ({"status": "PAUSED_RATE_LIMIT", "feedback": False}, False),
             ({"status": "PAUSED_RESOLVER", "feedback": True}, False),
             ({"status": "PAUSED_PLANNING_BUDGET"}, False),
             ({"status": "PAUSED_INVALID_OUTPUT", "feedback": False}, False),
@@ -233,8 +234,12 @@ class HeldPauseTests(unittest.TestCase):
 
     def test_the_stop_reason_promises_only_what_the_held_pause_requires(self):
         # Any pause is returned to, but only an operational one waits for its own authority: a plain
-        # --resume-paused releases an abandoned stage at once (#486 review).
-        for held, operational in (("PAUSED_RATE_LIMIT", True), ("PAUSED_STAGE_ABANDONED", False)):
+        # --resume-paused releases an abandoned stage or persistent rate limit at once (#486, #4391).
+        for held, operational in (
+            ("PAUSED_PROVIDER_CAPACITY", True),
+            ("PAUSED_STAGE_ABANDONED", False),
+            ("PAUSED_RATE_LIMIT", False),
+        ):
             with self.subTest(held=held):
                 state = {"status": held, "next_stage": "tester"}
                 stop.boundary_effects(
@@ -251,7 +256,7 @@ class HeldPauseTests(unittest.TestCase):
                 self.assertEqual(operational, "only its own authority releases it" in reason, reason)
 
     def test_a_later_intervention_keeps_the_pause_the_first_one_interrupted(self):
-        held = {"status": "PAUSED_RATE_LIMIT", "stop_reason": "Rate limited"}
+        held = {"status": "PAUSED_PROVIDER_CAPACITY", "stop_reason": "No capacity"}
         state = {"status": stop.STOP_STATUS, "pause_intent": {"acknowledged_at": None, "held_pause": held}}
         self.assertEqual(held, stop.interrupted_pause(state))
         state["pause_intent"]["acknowledged_at"] = "2026-10-06T00:00:00+00:00"
@@ -261,13 +266,13 @@ class HeldPauseTests(unittest.TestCase):
         self.assertEqual(stop.STOP_STATUS, pause_authority.INTERVENTION_STATUS)
 
     def test_a_correction_is_refused_at_the_pause_an_intervention_interrupted(self):
-        held = {"status": "PAUSED_RATE_LIMIT", "stop_reason": "Rate limited"}
+        held = {"status": "PAUSED_PROVIDER_CAPACITY", "stop_reason": "No capacity"}
         state = {
             "status": pause_authority.INTERVENTION_STATUS,
             "pause_intent": {"acknowledged_at": None, "held_pause": held},
         }
         self.assertIn(
-            "An edited goal does not acknowledge PAUSED_RATE_LIMIT",
+            "An edited goal does not acknowledge PAUSED_PROVIDER_CAPACITY",
             pause_authority.correction_refusal(state, "An edited goal"),
         )
         self.assertIn("Queued feedback is applied under the pause", pause_authority.feedback_refusal(state))
@@ -479,7 +484,7 @@ class AnsweredBlockerDecisionTests(unittest.TestCase):
             "PAUSED_OUTPUT_CAP",
             "PAUSED_CONTEXT_WINDOW",
             "PAUSED_REPORT_REPAIR_LIMIT",
-            "PAUSED_RATE_LIMIT",
+            "PAUSED_PROVIDER_CAPACITY",
             "PAUSED_REPEATED_FAILURE",
             "PAUSED_RESOLVER_OPERATIONAL",
             "PAUSED_BUILDER_RETRY_LIMIT",
@@ -521,6 +526,31 @@ class AnsweredBlockerDecisionTests(unittest.TestCase):
         self.assertFalse(pause_authority.answered_blocker_decision(state))
         self.assertIn("does not acknowledge", pause_authority.feedback_refusal(state))
         self.assertIn("does not acknowledge", pause_authority.correction_refusal(state, "An edited goal"))
+
+    def test_correction_refusal_omits_missing_resolver_request_hint(self):
+        no_request = {"status": "PAUSED_TIMEOUT_RECOVERY"}
+        refusal = pause_authority.correction_refusal(no_request, "Brief feedback")
+        self.assertIn("does not acknowledge PAUSED_TIMEOUT_RECOVERY", refusal)
+        self.assertNotIn("AutoResolver's request names how", refusal)
+        with_request = {
+            "status": "WAITING_FOR_USER",
+            pause_authority.RESOLVER_REQUEST_KEY: {"request_id": "req-live", "scope": "operational_exhaustion"},
+            "resolver": {
+                "human_escalations": {
+                    "req-live": {
+                        "status": "asked",
+                        "identity": {
+                            "proposal": {
+                                "scope": "operational_exhaustion",
+                                "origin": {"pause_status": "PAUSED_TIMEOUT_RECOVERY"},
+                            }
+                        },
+                    }
+                }
+            },
+        }
+        live_refusal = pause_authority.correction_refusal(with_request, "Brief feedback")
+        self.assertIn("AutoResolver's request names how", live_refusal)
 
 
 if __name__ == "__main__":

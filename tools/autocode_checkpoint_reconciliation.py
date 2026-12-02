@@ -58,13 +58,31 @@ def require_binding(state: RunState, expected):
         raise ValueError("The retained checkpoint changed; refresh its status before reconciling supervision")
 
 
-def offer(state: RunState, inspection, *, controller=None, stop_pending=False, workspace=None):
+def _durable_service_gone(execution_inspection) -> bool:
+    return (
+        isinstance(execution_inspection, dict)
+        and execution_inspection.get("checked") is True
+        and execution_inspection.get("present") is False
+    )
+
+
+def offer(
+    state: RunState,
+    inspection,
+    *,
+    controller=None,
+    stop_pending=False,
+    workspace=None,
+    execution_inspection=None,
+):
     active = state.get("active_stage")
     retained = state.get("status") == "PAUSED_UNCERTAIN_STAGE" and interrupted_review.proof(
         state, workspace or state.get("workspace"), inspection
     )
+    durable = (state.get("execution") or {}).get("mode") == "durable_local"
+    allowed_controllers = ("ended", "boundary") if retained else ("ended",)
     if (
-        (state.get("execution") or {}).get("mode") == "durable_local"
+        (durable and (not _durable_service_gone(execution_inspection) or controller is None))
         # A stop already applied or still in the inbox comes first: the CLI refuses to reconcile under it.
         or stop_pending
         or any(row.get("kind") == "stop" for row in state.get("applied_interventions") or [])
@@ -76,9 +94,7 @@ def offer(state: RunState, inspection, *, controller=None, stop_pending=False, w
         or type(active.get("iteration")) is not int
         or not isinstance(active.get("output"), str)
         or not active["output"]
-        or (
-            controller is not None and controller.get("kind") not in (("ended", "boundary") if retained else ("ended",))
-        )
+        or (controller is not None and controller.get("kind") not in allowed_controllers)
     ):
         return None
     try:
@@ -98,9 +114,19 @@ def offer(state: RunState, inspection, *, controller=None, stop_pending=False, w
     }
 
 
-def decision(state: RunState, expected, inspection):
-    require_binding(state, expected)
-    if offer(state, inspection) is None:
+def decision(state: RunState, expected, inspection, *, prior_execution=None, execution_inspection=None):
+    token_state = {**state, "execution": prior_execution} if prior_execution is not None else state
+    require_binding(token_state, expected)
+    durable = (token_state.get("execution") or {}).get("mode") == "durable_local"
+    if (
+        offer(
+            token_state,
+            inspection,
+            controller={"kind": "ended"} if durable else None,
+            execution_inspection=execution_inspection,
+        )
+        is None
+    ):
         raise ValueError("Reconciliation requires an unfinished checkpoint with freshly confirmed dead supervision")
     active = state["active_stage"]
     assert isinstance(active, dict)  # offer() established the retained attempt shape above.

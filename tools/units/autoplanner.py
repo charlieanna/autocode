@@ -1482,6 +1482,14 @@ def context(state: RunState, stage, state_path, *, response_schema=None):
             recovery_instruction += (
                 "Resolve contract_ref within this handoff. It points to the identical saved draft.\n"
             )
+    rc = packet.get("recovery_context")
+    if (
+        isinstance(rc, dict)
+        and rc.get("kind") == "output_cap_reasoning"
+        and isinstance(rc.get("instruction"), str)
+        and rc["instruction"].strip()
+    ):
+        recovery_instruction = "\n" + rc["instruction"].strip() + "\n" + recovery_instruction
     if stage in ("review_plan", "finalize_plan") and (grants or packet["recovery_context"]):
         packet["workspace_inventory"] = workspace_inventory(state["workspace"], state["task"], limit=20)
     if stage == "requirements_gather":
