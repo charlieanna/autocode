@@ -615,10 +615,33 @@ class AgentStep:
             # process has not picked it up yet; that command would start a second controller (#4302).
             summary.update(next_command=None, explanation=WORKING_EXPLANATION, token=None, token_variable=None)
         if not working and (view.get("needs") or {}).get("kind") == "approve_plan":
-            summary["plan"] = _call(run.show_goal)
+            # Displaying the brief binds the plan to its token; the person reads the plan's own terms (#4363).
+            brief = _call(run.show_goal)
+            summary["plan"] = person_plan(view, run) or brief
         if full:
             summary["view"] = view
         return summary
+
+
+def person_plan(view: dict, run: TaskRun) -> str | None:
+    """The plan waiting for approval as the person reads it: the view's ``displayed_plan.review_markdown``.
+
+    It is the plan's complete terms (what is delivered, the criteria and the tests that prove them, the tests
+    it replaces, scope and limits) without the runner's records. ``--show-goal`` also prints the run
+    directory, request ids, call counts, file hashes and a contract diff (26 KB on one small plan), so no
+    agent showed it as it was, and the person approved the agent's paraphrase (#4363). That brief stays in
+    ``status --full`` and ``--show-goal``. None when the view has no displayed plan for this token."""
+    need = view.get("needs") or {}
+    for current in (view, None):
+        if current is None:
+            try:
+                current = run.status()
+            except TaskRunError:
+                return None
+        shown = current.get("displayed_plan") or {}
+        if shown.get("review_markdown") and shown.get("token") == need.get("token"):
+            return str(shown["review_markdown"])
+    return None
 
 
 def with_conversation(brief: Any, conversation: Any = None, context: Any = None) -> tuple[str, Any]:

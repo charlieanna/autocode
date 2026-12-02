@@ -164,6 +164,13 @@ def subcommands(parser: argparse.ArgumentParser) -> set[str]:
     }
 
 
+def assert_person_plan(case, planned):
+    """The plan an agent shows unchanged is the plan's own terms, not the runner's brief (#4363)."""
+    case.assertIn("## Acceptance criteria", planned["plan"])
+    for internal in ("Approval token:", planned["run_dir"], "Resolver request", "sha256"):
+        case.assertNotIn(internal, planned["plan"])
+
+
 class StepCommandLine(unittest.TestCase):
     """Runs the step's command line in ``self.workspace`` with ``self.env``, as the skill does."""
 
@@ -242,7 +249,7 @@ class SkillCommandLineTests(StepCommandLine):
             (planned["needs"]["token"], "AUTOCODE_APPROVE_GOAL_TOKEN"), (planned["token"], planned["token_variable"])
         )
         self.assertEqual("your_decision", planned["pause_category"])
-        self.assertIn("Approval token: " + planned["needs"]["token"], planned["plan"])
+        assert_person_plan(self, planned)
         self.assertIn("--approve-goal", planned["next_command"])
         self.assertEqual(planned["run_dir"], asked["run_dir"])
         waiting = self.step("continue", code=1).stderr
@@ -322,7 +329,7 @@ class SkillCommandLineTests(StepCommandLine):
         planned = self.summary("status", "--wait", WAIT)
         self.assertEqual("stopped", planned["background"]["state"])
         self.assertEqual((False, "approve_plan"), (planned["working"], planned["needs"]["kind"]), planned)
-        self.assertIn("Approval token: " + planned["needs"]["token"], planned["plan"])
+        assert_person_plan(self, planned)
         approved = self.summary_within(
             30, "approve", "-", env={"AUTOCODE_APPROVE_GOAL_TOKEN": planned["needs"]["token"]}
         )
@@ -426,7 +433,7 @@ class VerifyChangeCommandLineTests(StepCommandLine):
         config_path.write_text(json.dumps(config))
         planned = self.summary("start", brief, "--workflow", "review", "--wait", WAIT, "--", *self.flags)
         self.assertEqual("approve_plan", planned["needs"]["kind"], planned)
-        self.assertIn("Approval token: " + planned["needs"]["token"], planned["plan"])
+        assert_person_plan(self, planned)
         reviewed = self.summary(
             "approve", "-", "--wait", WAIT, env={"AUTOCODE_APPROVE_GOAL_TOKEN": planned["needs"]["token"]}
         )

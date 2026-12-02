@@ -31,8 +31,11 @@ that say what happens next, unchanged: `status`, `done`, `pause_category`,
 `pause_category_label`, `needs`, `next_command`, `workflow`, `stop_reason`,
 `worktree` (where the run changes files), `pause` (the pause a working run
 offers) and `pull_request` (a finished run's pull request step), with the `progress` line, the `explanation`, the `run_dir`, and, while a plan
-waits for approval, the `plan` as `autocode --show-goal` prints it. The agent
-shows you these at each stop.
+waits for approval, the `plan`: the plan's own terms as the status view's
+`displayed_plan.review_markdown` holds them (what it delivers, each criterion and the test that
+proves it, the tests it replaces, scope and limits), with none of the runner's records. The run
+directory, request ids, hashes and the contract diff that `autocode --show-goal` also prints stay
+there and in `status --full` (#4363). The agent shows you these at each stop.
 
 The summary's `token` is the token the stop's step takes, whichever the stop (`needs.token`
 for an approval, `needs.resolver_token` for an answer), and `token_variable` names the

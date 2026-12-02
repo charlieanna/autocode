@@ -47,6 +47,13 @@ def saved_run(root: Path, project: str, name: str, **state) -> tuple[Path, Path]
     return workspace, run_dir
 
 
+def assert_person_plan(case, planned):
+    """The plan an agent shows unchanged is the plan's own terms, not the runner's brief (#4363)."""
+    case.assertIn("## Acceptance criteria", planned["plan"])
+    for internal in ("Approval token:", planned["run_dir"], "Resolver request", "sha256"):
+        case.assertNotIn(internal, planned["plan"])
+
+
 class ProtocolTests(unittest.TestCase):
     """JSON-RPC handling with no run and no provider."""
 
@@ -475,7 +482,7 @@ class StdioServerTests(unittest.TestCase):
             ("your_decision", "Your decision"), (planned["pause_category"], planned["pause_category_label"])
         )
         self.assertIn("--approve-goal", planned["next_command"])
-        self.assertIn("Approval token: " + planned["needs"]["token"], planned["plan"])
+        assert_person_plan(self, planned)
         self.assertEqual(planned["needs"], self.view("autocode_status")["needs"])
 
         self.assertIn("approve plan exited", self.refusal("autocode_respond", action="approve_plan", token="stale"))

@@ -56,6 +56,11 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **The plan an agent shows is the plan itself (#4363).** `agent-step` and the MCP server returned the plan as
+  `--show-goal` prints it: 26 KB for one small plan, with the run directory, request ids, call counts, hashes and
+  a contract diff, so agents paraphrased it and the person approved the paraphrase. `plan` is now the view's
+  `displayed_plan.review_markdown` for the token the person approves (7 KB there); the full brief stays in
+  `--show-goal` and `status --full`.
 - **A plan that replaces a test it also guards goes back to the Planner (#4363).** A plan listed two existing
   tests under one criterion's `supersedes` (the Builder may rewrite or remove them) while two guards kept them
   passing unchanged; the Plan Reviewer's note was non-blocking, so the person was shown "Replaces existing test"
