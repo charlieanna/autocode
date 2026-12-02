@@ -1981,5 +1981,152 @@ class AcceptanceTestsCliTests(unittest.TestCase):
         self.assertIsNone(view["acceptance_tests"])
 
 
+class GreenfieldManifestAndVitestGuardTests(unittest.TestCase):
+    """R2-2 (greenfield repo without manifest) and R2-7 (Vitest/JS existing guard test titles)."""
+
+    def test_greenfield_non_python_repo_without_manifest_skips_prebuild_acceptance_tests(self):
+        """R2-2: greenfield Go-with-legacy-C# (and Rust/JS/Java) without manifest skips pre-build write_acceptance_tests."""
+        with tempfile.TemporaryDirectory() as root:
+            # 1. Greenfield Go package in a workspace that only has legacy C# files (feature-go-first-package).
+            ws = Path(root) / "go-with-csharp"
+            (ws / "legacy").mkdir(parents=True)
+            (ws / "legacy" / "App.cs").write_text("class App {}\n")
+            state = approved({"C1": "test: TestC1Store"}, workspace=str(ws))
+            state["goal_contract"]["body"]["milestones"] = [
+                {
+                    "id": "M1",
+                    "acceptance_criteria": ["C1"],
+                    "affected_paths": ["go.mod", "pkg/store.go", "pkg/store_test.go"],
+                }
+            ]
+            acceptance.route(state)
+            self.assertEqual("builder", state["next_stage"], "skip pre-build when go.mod does not exist yet")
+            skipped = state[acceptance.KEY]["skipped_prebuild"]
+            self.assertEqual(["C1"], skipped["case_ids"])
+            self.assertEqual([{"language": "go", "manifests": ["go.mod"]}], skipped["missing_manifests"])
+            self.assertIn("go.mod", skipped["reason"])
+
+            # Once Builder writes go.mod, a retry of the same skipped batch stays on builder (idempotent).
+            (ws / "go.mod").write_text("module example.test/app\n\ngo 1.22\n")
+            acceptance.route(state)
+            self.assertEqual("builder", state["next_stage"])
+
+            # A fresh contract on a workspace that ALREADY has go.mod routes normally to write_acceptance_tests.
+            existing = approved({"C1": "test: TestC1Store"}, workspace=str(ws))
+            existing["goal_contract"]["body"]["milestones"] = state["goal_contract"]["body"]["milestones"]
+            acceptance.route(existing)
+            self.assertEqual(acceptance.STAGE, existing["next_stage"])
+
+            # A bugfix or a plan with guard: cases never skips pre-build even without a manifest.
+            ws_rust = Path(root) / "rust-greenfield"
+            ws_rust.mkdir()
+            for label, cases_map, task_kind in (
+                ("bugfix", {"C1": "test: test_c1_fix"}, "bugfix"),
+                ("has_guard", {"C1": "test: test_c1_new", "C2": "guard: test_c2_old"}, "build"),
+            ):
+                with self.subTest(label):
+                    st = approved(cases_map, workspace=str(ws_rust))
+                    st["goal_contract"]["body"]["task_kind"] = task_kind
+                    st["goal_contract"]["body"]["milestones"] = [
+                        {
+                            "id": "M1",
+                            "acceptance_criteria": list(cases_map),
+                            "affected_paths": ["Cargo.toml", "src/lib.rs"],
+                        }
+                    ]
+                    acceptance.route(st)
+                    self.assertEqual(acceptance.STAGE, st["next_stage"])
+
+            # Greenfield Python (no pyproject.toml) still routes to write_acceptance_tests normally.
+            ws_py = Path(root) / "py-greenfield"
+            ws_py.mkdir()
+            py_state = approved({"C1": "test: test_c1_cli"}, workspace=str(ws_py))
+            py_state["goal_contract"]["body"]["milestones"] = [
+                {"id": "M1", "acceptance_criteria": ["C1"], "affected_paths": ["app.py", "tests/test_app.py"]}
+            ]
+            acceptance.route(py_state)
+            self.assertEqual(acceptance.STAGE, py_state["next_stage"])
+
+    def test_vitest_existing_guard_title_passes_write_acceptance_tests_verdicts(self):
+        """R2-7: write_acceptance_tests accepts existing Vitest/JS guard titles instead of demanding test_<id>_..."""
+        import autocode_acceptance_tests_job as job
+
+        with tempfile.TemporaryDirectory() as root:
+            ws = Path(root) / "js-app"
+            (ws / "tests").mkdir(parents=True)
+            (ws / "package.json").write_text(json.dumps({"devDependencies": {"vitest": "^2.0.0"}}))
+            (ws / "tests" / "summary.test.ts").write_text(
+                "import { describe, it, expect } from 'vitest';\n"
+                "describe('summary', () => {\n"
+                "  it('renders default summary', () => { expect(1).toBe(1); });\n"
+                "  it('test_ac1_exports_json', () => { expect(false).toBe(true); });\n"
+                "});\n"
+            )
+            state = approved(
+                {
+                    "AC1": "test: test_ac1_exports_json",
+                    "AC2": "guard: renders default summary",
+                },
+                workspace=str(ws),
+            )
+            acceptance.route(state)
+            cases = acceptance.job_cases(state)
+            # _case exposes the guard title so the Tester knows the existing test name to cite.
+            packet_cases = {row["id"]: row for row in job.packet({**state, "task": "Add JSON export"})["cases"]}
+            self.assertEqual("renders default summary", packet_cases["AC2"]["test_name"])
+
+            value = {
+                "tests": [
+                    {"case_id": "AC1", "file": "tests/summary.test.ts", "test_name": "test_ac1_exports_json"},
+                    {"case_id": "AC2", "file": "tests/summary.test.ts", "test_name": "renders default summary"},
+                ],
+                "already_passing": [],
+                "cannot_write": [],
+                "summary": "Added AC1 test and cited existing AC2 guard.",
+                "tests_run": [],
+            }
+            run = {
+                "command": "npx vitest run tests/summary.test.ts",
+                "exit_code": 1,
+                "results": {
+                    "passed": ["tests/summary.test.ts::summary > renders default summary"],
+                    "failed": ["tests/summary.test.ts::summary > test_ac1_exports_json"],
+                    "skipped": [],
+                    "total": 2,
+                },
+            }
+            verdicts = job._verdicts(state, cases, value, ws, run)
+            self.assertEqual({"AC1": "fails", "AC2": "passes"}, verdicts)
+
+            # Also accept the full suite > title spelling for the guard.
+            value_full = copy.deepcopy(value)
+            value_full["tests"][1]["test_name"] = "summary > renders default summary"
+            self.assertEqual({"AC1": "fails", "AC2": "passes"}, job._verdicts(state, cases, value_full, ws, run))
+
+            # An unrelated invented name for the guard is still rejected as misnamed.
+            value_bad = copy.deepcopy(value)
+            value_bad["tests"][1]["test_name"] = "something_else"
+            with self.assertRaisesRegex(ValueError, "Name each test as its case says"):
+                job._verdicts(state, cases, value_bad, ws, run)
+
+            # On a Python workspace, prose after test: stays test_<id>_<what it checks> rather than leaking case['title'].
+            ws_py = Path(root) / "py-app"
+            ws_py.mkdir()
+            (ws_py / "app.py").write_text("x = 1\n")
+            py_state = approved({"C1": "test: test_c1_move Preserve existing checks"}, workspace=str(ws_py))
+            acceptance.route(py_state)
+            py_cases = {row["id"]: row for row in job.packet({**py_state, "task": "Move"})["cases"]}
+            self.assertEqual("test_c1_<what it checks>", py_cases["C1"]["test_name"])
+
+            # On a Rust workspace, native_name is exposed in packet cases.
+            ws_rs = Path(root) / "rs-app"
+            ws_rs.mkdir()
+            (ws_rs / "Cargo.toml").write_text('[package]\nname = "rs"\nversion = "0.1.0"\n')
+            rs_state = approved({"G1": "guard: exact_multiple"}, workspace=str(ws_rs))
+            acceptance.route(rs_state)
+            rs_cases = {row["id"]: row for row in job.packet({**rs_state, "task": "Rust"})["cases"]}
+            self.assertEqual("exact_multiple", rs_cases["G1"]["test_name"])
+
+
 if __name__ == "__main__":
     unittest.main()

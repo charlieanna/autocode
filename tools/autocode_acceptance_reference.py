@@ -73,7 +73,7 @@ class RunnerDidNotStart(ValueError):
         self.run = run
 
 
-def wholly_passing(named, results) -> dict[str, list[str]]:
+def wholly_passing(named, results, *, framework=None) -> dict[str, list[str]]:
     """Each case's passing test IDs when its test wholly passed, else none: one failed or skipped part
     (a parametrized example, a subtest) means the test does not pass.
 
@@ -81,16 +81,25 @@ def wholly_passing(named, results) -> dict[str, list[str]]:
     (autocode_acceptance_tests_job._verdicts). A test with one failing example had been called passing there,
     so the Tester's claim that it already works was accepted and the run paused for the person (#4026).
     """
-    passes = test_cases.match_cases(named, results.get("passed") or [])
-    nonpasses = test_cases.match_cases(named, [*(results.get("failed") or []), *(results.get("skipped") or [])])
+    passes = test_cases.match_cases(named, results.get("passed") or [], framework=framework)
+    nonpasses = test_cases.match_cases(
+        named, [*(results.get("failed") or []), *(results.get("skipped") or [])], framework=framework
+    )
     return {case["id"]: [] if nonpasses[case["id"]] else sorted(passes[case["id"]]) for case in named}
 
 
-def passing(cases, rows, run, inherited):
+def passing(cases, rows, run, inherited, *, framework=None):
     """Only wholly passing restore cases need classification, using observed IDs."""
+    results = run.get("results") or {}
+    all_result_ids = [
+        *(results.get("passed") or []),
+        *(results.get("failed") or []),
+        *(results.get("skipped") or []),
+    ]
+    resolved = test_cases.titled(test_cases.bound(cases, framework), framework, all_result_ids)
     reported = {row["case_id"]: row for row in rows}
-    named = [{**case, "test_name": reported[case["id"]]["test_name"]} for case in cases]
-    passes = wholly_passing(named, run.get("results") or {})
+    named = [{**case, "test_name": case.get("test_name") or reported[case["id"]]["test_name"]} for case in resolved]
+    passes = wholly_passing(named, results, framework=framework)
     return {
         case["id"]: passes[case["id"]]
         for case in named

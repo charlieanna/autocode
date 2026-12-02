@@ -564,8 +564,8 @@ def rebind_stale(state: RunState, request_id, request_token):
         if disposition.refused(state, identity.get("proposal")):
             return None
         live = current(state)
+        proposal = identity["proposal"]
         if entry.get("status") == "superseded":
-            proposal = identity["proposal"]
             live_entry = ledger.get((live or {}).get("request_id")) or {}
             live_proposal = (live_entry.get("identity") or {}).get("proposal") or {}
             # The operator answered the question text and request body; a
@@ -583,17 +583,62 @@ def rebind_stale(state: RunState, request_id, request_token):
             )
             if same:
                 return copy.deepcopy(live)
+            if live is None and state.get("status") in (
+                "WAITING_FOR_USER",
+                "AWAITING_GOAL_APPROVAL",
+                "RESOLVER_PENDING",
+            ):
+                pending_entry = pending_issued(state)
+                pending_identity = (pending_entry or {}).get("identity") or {}
+                candidate_proposal = pending_identity.get("proposal") or state.get(PRIVATE) or {}
+                same_pending = (
+                    isinstance(candidate_proposal, dict)
+                    and candidate_proposal.get("scope") == proposal.get("scope")
+                    and candidate_proposal.get("request") == proposal.get("request")
+                    and candidate_proposal.get("questions") == proposal.get("questions")
+                    and (
+                        proposal.get("scope") != "human_review"
+                        or candidate_proposal.get("evidence") == proposal.get("evidence")
+                    )
+                )
+                binding = _binding(state)
+                if (
+                    same_pending
+                    and proposal.get("status") in ("WAITING_FOR_USER", "AWAITING_GOAL_APPROVAL")
+                    and not any(binding["interruptions"].values())
+                    and _evidence_valid(candidate_proposal)
+                ):
+                    reborn = {
+                        "version": VERSION,
+                        "issuer": "resolver",
+                        "binding": binding,
+                        "proposal": candidate_proposal,
+                        "action": pending_identity.get("action") or identity["action"],
+                        "reason": pending_identity.get("reason") or identity["reason"],
+                    }
+                    if isinstance(pending_entry, dict):
+                        pending_entry.update(
+                            status="superseded",
+                            superseded_at=support.now(),
+                            superseded_reason="Re-bound to the current run state for the operator decision",
+                        )
+                    return _publish(state, reborn)
             return None
-        if state.get("status") not in ("WAITING_FOR_USER", "AWAITING_GOAL_APPROVAL"):
+        if state.get("status") not in ("WAITING_FOR_USER", "AWAITING_GOAL_APPROVAL", "RESOLVER_PENDING"):
+            return None
+        if state.get("status") == "RESOLVER_PENDING" and proposal.get("status") not in (
+            "WAITING_FOR_USER",
+            "AWAITING_GOAL_APPROVAL",
+        ):
             return None
         binding = _binding(state)
-        if any(binding["interruptions"].values()) or not _evidence_valid(identity["proposal"]):
+        if any(binding["interruptions"].values()) or not _evidence_valid(proposal):
             return None
         reborn = {
             "version": VERSION,
             "issuer": "resolver",
             "binding": binding,
-            "proposal": identity["proposal"],
+            "proposal": proposal,
             "action": identity["action"],
             "reason": identity["reason"],
         }
@@ -719,7 +764,20 @@ def cli_token(state: RunState, token, request_id=None):
             return support.digest({"request_id": request_id, "binding": identity["binding"]})
         return token
     public = current(state)
-    return public["request_token"] if public else token
+    if public:
+        return public["request_token"]
+    entry = pending_issued(state)
+    if entry:
+        identity = entry.get("identity") or {}
+        proposal = identity.get("proposal") or {}
+        if (
+            identity.get("issuer") == "resolver"
+            and proposal.get("status") in ("WAITING_FOR_USER", "AWAITING_GOAL_APPROVAL")
+            and not disposition.refused(state, proposal)
+        ):
+            key = support.digest(identity)
+            return support.digest({"request_id": key, "binding": identity.get("binding")})
+    return token
 
 
 def projection(state: RunState):

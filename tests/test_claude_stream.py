@@ -502,6 +502,29 @@ class DisplayInputTests(unittest.TestCase):
         self.assertEqual("Looked for files matching **/*.ts", shown[2])
         self.assertEqual("Asked a helper agent to find the callers", shown[3])
 
+    def test_long_workspace_paths_are_not_truncated_at_display_limit(self):
+        """#4388: Read/Grep/NotebookRead paths over 200 chars stay intact for citation checks."""
+        deep = "/" + "/".join(["segment_" + "a" * 30 for _ in range(7)]) + "/target.py"
+        notebook = "/" + "/".join(["segment_" + "b" * 30 for _ in range(7)]) + "/analysis.ipynb"
+        self.assertGreater(len(deep), 260)
+        rows, _ = translate(
+            [
+                init(),
+                tool_use("t1", "Read", {"file_path": deep}),
+                tool_result("t1", "x = 1\n"),
+                tool_use("t2", "NotebookRead", {"notebook_path": notebook}),
+                tool_result("t2", "{}"),
+                tool_use("t3", "Grep", {"path": deep, "pattern": "q" * 300}),
+                tool_result("t3", ""),
+                result(structured_output={"ok": True}),
+            ]
+        )
+        completed = items(rows, "tool_call")
+        self.assertEqual(deep, completed[0]["display_input"]["file_path"])
+        self.assertEqual(notebook, completed[1]["display_input"]["notebook_path"])
+        self.assertEqual(deep, completed[2]["display_input"]["path"])
+        self.assertEqual(claude_stream.DISPLAY_LIMIT, len(completed[2]["display_input"]["pattern"]))
+
 
 class FailClosedTests(TempMixin, unittest.TestCase):
     def bash(self, block_content, *, is_error=False, meta=None, command="make test"):

@@ -165,7 +165,8 @@ def normalize_human_boundary(state: RunState, run_dir):
     # left stale by a settings write must stay for its retry/answer instead of becoming a legacy decision.
     member_request = worker_quota.at_checkpoint(state) and issued
     waiting = state.get("status") in ("WAITING_FOR_USER", "AWAITING_GOAL_APPROVAL", "PAUSED_GOAL_UNAPPROVED")
-    if not proposal and not member_request and waiting and _restage_stale_request(state):
+    stale_pending = state.get("status") == "RESOLVER_PENDING" and bool(issued)
+    if not proposal and not member_request and (waiting or stale_pending) and _restage_stale_request(state):
         # A published request a settings write left stale (a stage's model changed while it was
         # pending, #3145) goes back to evaluate() with its own origin and evidence. Rebuilt from the
         # bare request below, a diagnosed blocker lost its diagnosis and was deferred to another

@@ -70,6 +70,34 @@ PR template asks for an entry here; a change without one is incomplete.
   `pipx upgrade autocode-supervisor` reinstalled 0.11.1, whose `agent-step` lacks `pause`, `verify`, `changes`
   and others. It now says `pipx install --force git+https://github.com/charlieanna/autocode`. Master reports
   `0.12.0.dev0`, so a master install and the 0.11.1 release no longer print the same version.
+- **Long workspace paths keep full code citations and Investigator guidance survives retries (#4388).** Claude Code
+  and Gemini CLI stream adapters no longer truncate file-path display inputs at 200 characters (preserving up to
+  4096 characters for path fields, and normalizing Gemini `read_file`/`grep_search` for citation verification).
+  Investigator lessons now persist across all retryable causes, automatic rejected-report retries, same-session
+  format corrections, and planning packets.
+- **Review-only and non-building runs never take a `bugfix` regression gate (#4416).** `effective_task_kind`
+  normalizes `review`, `design`, `discuss`, and `review_only` runs to `task_kind: "build"` across Requirements
+  normalization, plan approval rendering, regression selection, and fail-first checks, even when reviewing a bug fix.
+- **Answered clarifying questions refresh request clarity for Auto lane and effort sizing (#4414).** Requirements now
+  re-judges `workflow.clarity` after human answers are recorded while preserving `workflow.initial_clarity`, so a
+  request that becomes clear no longer keeps Auto lane or Planner/Review effort pinned to `"vague"`.
+- **Brief-literal checking preserves exact inline-code whitespace (#4400).** Literal extraction keeps verbatim spaces
+  in inline code spans (such as two-space columns) while matching either verbatim or whitespace-collapsed text across
+  `brief_literals`, `trace_coverage`, and `source_trace`.
+- **Requirements report normalization and Investigator planning-fault recovery (#4393, #4413).** Requirements reports
+  now alias synonymous assumption keys (`statement`, `assumption`, `description`, `summary`) into `text`, promote
+  non-inferable assumptions to blocking `open_questions`, clean mixed `specified_in_source`/`repo_convention` audit
+  refs, and surface assumption faults in `autocode report-check`. Planning report-fault investigations use a bounded
+  600s timeout without deadline doubling, preserve rejected-attempt details on abandonment, render
+  `investigation_failed` errors in `recovery_history`, and stop attaching stale earlier diagnoses to newer different
+  rejections.
+- **Answers to a `RESOLVER_PENDING` question round are rebound instead of dropped (#4399).** `resolver_human`,
+  `action_decisions`, `run_records`, `agent-step`, and the terminal chat now allow atomic `rebind_stale` on a
+  `RESOLVER_PENDING` run so a person's submitted answers are recorded instead of discarded.
+- **Spec-first acceptance tests handle greenfield repos and Vitest/JS guard titles.** Pre-build
+  `write_acceptance_tests` is skipped deterministically (with a recorded reason) on non-bugfix, guard-free plans
+  whose planned non-Python language has no project manifest yet, and acceptance test verdict matching now resolves
+  existing Vitest/JS `guard:` test titles using the scratch run's detected framework.
 - **Plan approval names other open work on the same files.** Each task starts from the project's committed HEAD,
   so two unmerged tasks that change one file conflict when both merge, and the person approving the second plan
   could not tell. The approval screen, the agent's `plan` and the status view's `displayed_plan.other_open_work`

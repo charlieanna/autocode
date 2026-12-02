@@ -17,38 +17,156 @@ if TYPE_CHECKING:
     from .autocode_run_state import RunState
 
 try:
+    from . import autocode_ambiguity_audit as ambiguity_audit
+    from . import autocode_assumption_ledger as assumption_ledger
     from . import autocode_requirements_review as requirements_review
+    from . import autocode_workflows as workflows
 except ImportError:
+    import autocode_ambiguity_audit as ambiguity_audit
+    import autocode_assumption_ledger as assumption_ledger
     import autocode_requirements_review as requirements_review
+    import autocode_workflows as workflows
+
+ASSUMPTION_TEXT_ALIASES = ("statement", "assumption", "description", "summary")
+MAX_OPEN_QUESTIONS = 5
+_PROMOTED_DIMENSION = {
+    "requested_outcome": "outcome_scope",
+    "cost": "state_and_side_effects",
+    "quota": "state_and_side_effects",
+    "permission": "state_and_side_effects",
+    "external_side_effect": "state_and_side_effects",
+}
 
 
 def backfill_assumption_text(report: dict) -> dict:
-    """Populate a structured assumption's missing ``text`` from its non-empty ``rationale``."""
+    """Populate a structured assumption's missing ``text`` from synonymous keys or ``rationale`` (#4393)."""
     if not isinstance(report, dict) or not isinstance(report.get("proposed_assumptions"), list):
         return report
     updated = False
     rows = []
     for row in report["proposed_assumptions"]:
-        if (
-            isinstance(row, dict)
-            and not str(row.get("text") or "").strip()
-            and isinstance(row.get("rationale"), str)
-            and row["rationale"].strip()
-        ):
-            rows.append({**row, "text": row["rationale"].strip()})
+        if not isinstance(row, dict):
+            rows.append(row)
+            continue
+        cleaned = dict(row)
+        alias_text = ""
+        row_updated = False
+        for alias in ASSUMPTION_TEXT_ALIASES:
+            if alias in cleaned:
+                raw = cleaned.pop(alias)
+                row_updated = True
+                if not alias_text and isinstance(raw, str) and raw.strip():
+                    alias_text = raw.strip()
+        if not str(cleaned.get("text") or "").strip():
+            fallback = alias_text or (
+                cleaned["rationale"].strip()
+                if isinstance(cleaned.get("rationale"), str) and cleaned["rationale"].strip()
+                else ""
+            )
+            if fallback:
+                cleaned["text"] = fallback
+                row_updated = True
+        if row_updated:
+            rows.append(cleaned)
             updated = True
         else:
             rows.append(row)
     return {**report, "proposed_assumptions": rows} if updated else report
 
 
+def promote_non_inferable_assumptions(report: dict) -> tuple[dict, list[str]]:
+    """Promote non-inferable ``proposed_assumptions`` into blocking ``open_questions`` (#4393).
+
+    Returns ``(updated_report, promoted_ids)``. Respects ``MAX_OPEN_QUESTIONS`` (schema maxItems=5)
+    and keeps ``ambiguity_audit`` consistent when present."""
+    if not isinstance(report, dict) or not isinstance(report.get("proposed_assumptions"), list):
+        return report, []
+    existing_questions = report.get("open_questions")
+    if existing_questions is not None and not isinstance(existing_questions, list):
+        return report, []
+    questions = list(existing_questions or [])
+    used_ids = {str(q.get("id") or "") for q in questions if isinstance(q, dict) and q.get("id")}
+    kept_assumptions = []
+    promoted: list[tuple[str, str]] = []
+    for index, row in enumerate(report["proposed_assumptions"], 1):
+        if (
+            isinstance(row, dict)
+            and row.get("category") in assumption_ledger.NON_INFERABLE_CATEGORIES
+            and str(row.get("text") or "").strip()
+            and len(questions) < MAX_OPEN_QUESTIONS
+        ):
+            text = str(row["text"]).strip()
+            category = str(row["category"])
+            rationale = str(row.get("rationale") or "").strip()
+            raw_id = str(row.get("id") or "").strip()
+            base_qid = f"Q_{raw_id}" if raw_id else f"Q_assumption_{index}"
+            qid = base_qid
+            suffix = 2
+            while qid in used_ids:
+                qid = f"{base_qid}_{suffix}"
+                suffix += 1
+            used_ids.add(qid)
+            questions.append(
+                {
+                    "id": qid,
+                    "question": f"Please confirm ({category}): {text}",
+                    "why": rationale or f"A {category} choice cannot be assumed without your confirmation.",
+                    "options": [text, "Specify a different behavior"],
+                    "proposed_default": "",
+                    "kind": "decision",
+                    "category": category,
+                    "delegable": False,
+                }
+            )
+            promoted.append((qid, category))
+        else:
+            kept_assumptions.append(row)
+    if not promoted:
+        return report, []
+    updated = {**report, "proposed_assumptions": kept_assumptions, "open_questions": questions}
+    audit = report.get(ambiguity_audit.FIELD)
+    if isinstance(audit, dict) and set(audit) == set(ambiguity_audit.DIMENSIONS):
+        patched_audit = {dim: dict(val) if isinstance(val, dict) else val for dim, val in audit.items()}
+        for qid, category in promoted:
+            dim = _PROMOTED_DIMENSION.get(category, "outcome_scope")
+            entry = patched_audit.get(dim)
+            if isinstance(entry, dict):
+                if entry.get("status") == "open_question":
+                    refs = [ref for ref in entry.get("refs") or [] if isinstance(ref, str) and ref.strip()]
+                    if qid not in refs:
+                        refs.append(qid)
+                    patched_audit[dim] = {**entry, "refs": refs}
+                else:
+                    patched_audit[dim] = {"status": "open_question", "refs": [qid]}
+        updated[ambiguity_audit.FIELD] = patched_audit
+    return updated, [qid for qid, _ in promoted]
+
+
 def normalize(value, state: RunState | None, schema, record):
     stage = str(record.get("original_stage") or record.get("stage", "")).removesuffix("_report_repair")
+    if isinstance(value, dict) and state is not None:
+        if value.get("task_kind") == "bugfix" and workflows.effective_task_kind(state, "bugfix") != "bugfix":
+            value = {**value, "task_kind": "build"}
+            record["defaulted_fields"] = sorted({*record.get("defaulted_fields", []), "task_kind"})
+        contract = value.get("contract")
+        if (
+            isinstance(contract, dict)
+            and contract.get("task_kind") == "bugfix"
+            and workflows.effective_task_kind(state, "bugfix") != "bugfix"
+        ):
+            value = {**value, "contract": {**contract, "task_kind": "build"}}
+            record["defaulted_fields"] = sorted({*record.get("defaulted_fields", []), "contract.task_kind"})
     if stage == "requirements_gather" and isinstance(value, dict):
         backfilled = backfill_assumption_text(value)
         if backfilled is not value:
             value = backfilled
             record["defaulted_fields"] = sorted({*record.get("defaulted_fields", []), "proposed_assumptions.text"})
+        promoted_value, promoted_ids = promote_non_inferable_assumptions(value)
+        if promoted_ids:
+            value = promoted_value
+            record["defaulted_fields"] = sorted(
+                {*record.get("defaulted_fields", []), "proposed_assumptions.promoted_to_open_questions"}
+            )
     if (
         stage != "requirements_gather"
         or state is None

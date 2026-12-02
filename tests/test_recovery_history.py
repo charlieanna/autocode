@@ -640,6 +640,25 @@ class InvestigationOutcomeTests(unittest.TestCase):
         self.assertEqual(RECHECKED, first["action"])
         self.assertEqual(TRIED_AGAIN, second["action"])
 
+    def test_failed_investigation_renders_its_error_in_detail(self):
+        """#4413: an abandoned investigation_failed row reports its error in recovery history detail."""
+        run = incident(
+            stuck_investigations=[
+                {
+                    "stage": "requirements_gather",
+                    "status": "PAUSED_INVALID_OUTPUT",
+                    "outcome": "investigation_failed",
+                    "reason": "Requirements report rejected",
+                    "error": "Investigator timed out after 600s",
+                    "requested_at": "2026-11-20T02:26:26+00:00",
+                    "finished_at": "2026-11-20T02:36:26+00:00",
+                }
+            ]
+        )
+        (row,) = investigated(run)
+        self.assertIn("could not finish", row["action"])
+        self.assertIn("Investigator timed out after 600s", row["detail"])
+
 
 class ReportRepairReasonTests(unittest.TestCase):
     """Why a stage's report was rewritten, each rejection in order (#3831)."""

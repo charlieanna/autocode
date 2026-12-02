@@ -1024,7 +1024,6 @@ class GuidanceTests(unittest.TestCase):
         for row in (
             self.history(outcome="paused"),
             self.history(cause="needs_user"),
-            self.history(cause="environment"),
             self.history(stage="builder"),
             self.history(guidance=""),
             self.history(planning_context=None),
@@ -1034,6 +1033,94 @@ class GuidanceTests(unittest.TestCase):
                     self.request(),
                     stuck.with_guidance({"stuck_investigations": [row]}, "draft_plan", self.request()),
                 )
+
+    def test_retryable_non_stage_output_causes_are_retained_as_stage_lessons(self):
+        """#4388: Investigator retry guidance is retained across all retryable causes, not only stage_output."""
+        for cause in ("stage_output", "environment", "missing_information", "role_disagreement", "other"):
+            with self.subTest(cause=cause):
+                state = {"stuck_investigations": [self.history(cause=cause)]}
+                text = stuck.with_guidance(state, "draft_plan", self.request()).prompt
+                self.assertIn(self.history()["guidance"], text)
+                payload = stuck.guidance_payload(state, "draft_plan")
+                self.assertEqual(self.history()["guidance"], payload["earlier_lessons"][0]["guidance"])
+
+    def test_retry_rejected_preserves_active_investigator_guidance_for_automatic_retries(self):
+        """#4388: an automatic rejection retry keeps the Investigator's active guidance instead of dropping it."""
+        seen_guidance: list[str] = []
+        state = state_for(next_stage="builder")
+        attempts = [0]
+
+        def dispatch(current, stage):
+            if stage == stuck.STAGE:
+                return report(cause="environment", guidance="Use Read with absolute path and cite relative path.")
+            attempts[0] += 1
+            seen_guidance.append(stuck.guidance(current, stage))
+            if attempts[0] < 3:
+                message = f"rejected #{attempts[0]}"
+                row = {
+                    "stage": stage,
+                    "iteration": attempts[0],
+                    "source_revision": "rev-a",
+                    "output": f"/run/{attempts[0]}.json",
+                }
+                current["stages"].append(row)
+                failures.record(current, row, ValueError(message), f"t{attempts[0]}")
+                row.update(rejected=True, rejection_reason=message)
+                run_status.pause(current, "PAUSED_INVALID_OUTPUT", message)
+                raise Paused("PAUSED_INVALID_OUTPUT", message)
+            current["status"] = "TASK_COMPLETE"
+            return {"ok": True}
+
+        def apply(current, stage, outcome):
+            if stage == stuck.STAGE:
+                stuck.apply(current, outcome, {}, current["workspace"])
+
+        stuck.drive(
+            state,
+            dispatch,
+            apply=apply,
+            active=lambda s: s["status"] == "RUNNING",
+            skip=object(),
+            paused=Paused,
+            investigate=True,
+        )
+        self.assertEqual("TASK_COMPLETE", state["status"])
+        self.assertEqual(3, len(seen_guidance))
+        self.assertEqual("", seen_guidance[0])
+        self.assertIn("Use Read with absolute path", seen_guidance[1])
+        self.assertIn("Use Read with absolute path", seen_guidance[2])
+
+    def test_format_correction_prompt_receives_active_investigator_guidance(self):
+        """#4388: same-session format corrections include active Investigator guidance."""
+        import autocode_format_correction as format_correction
+
+        state = self.in_force("draft_plan")
+        base = format_correction.prompt("missing code_refs", refusal=True)
+        self.assertNotIn("INVESTIGATOR GUIDANCE", base)
+        with_guide = format_correction.prompt(
+            "missing code_refs", refusal=True, guidance=stuck.guidance(state, "draft_plan")
+        )
+        self.assertIn("INVESTIGATOR GUIDANCE", with_guide)
+        self.assertIn("Cite docs/bugs/cent-drift.json exactly", with_guide)
+
+    def test_autoplanner_packet_surfaces_investigator_guidance_without_touching_recovery_context(self):
+        """#4388: planning handoff surfaces structured investigator_guidance while keeping recovery_context intact."""
+        from units import autoplanner
+
+        state = self.in_force("draft_plan")
+        state.update(
+            settings={"joint_planning": True, "roles": {"task_planner": {"model": "gpt-6-sol", "engine": "codex"}}},
+            goal_contract={},
+            planning={"reports": {}, "history": []},
+        )
+        state["stuck_investigation"].update(recovery_binding.binding(state, "draft_plan"))
+        req = autoplanner.prepare(state, "draft_plan", Path(state["workspace"]) / "state.json", None)
+        packet = json.loads(req.prompt.split("CURRENT HANDOFF DATA\n", 1)[1])
+        self.assertIsNone(packet["recovery_context"])
+        self.assertIn(
+            "Cite docs/bugs/cent-drift.json exactly",
+            packet["investigator_guidance"]["active"]["guidance"],
+        )
 
     def test_report_lessons_survive_boundaries_that_do_not_reset_investigation_identity(self):
         state = {
@@ -1518,6 +1605,58 @@ class DriveTests(unittest.TestCase):
         self.assertEqual("PAUSED_REPEATED_FAILURE", caught.exception.status)
         self.assertIn("could not finish", str(caught.exception))
         self.assertEqual(("PAUSED_REPEATED_FAILURE", "builder"), (state["status"], state["next_stage"]))
+
+    def test_abandon_persists_investigator_attempt_evidence_and_annotate_drops_stale_diagnosis(self):
+        """#4393 + #4413: abandon keeps full attempt evidence; annotate never stacks obsolete diagnosis."""
+        state = state_for(next_stage="requirements_gather")
+        stuck.intercept(
+            state,
+            "PAUSED_INVALID_OUTPUT",
+            "Completed requirements_gather output was rejected (missing text on A1); attempt archived.",
+        )
+        state["stages"].append(
+            {
+                "stage": stuck.STAGE,
+                "started_at": "2099-01-01T00:00:00+00:00",
+                "output": "/run/inv-01.json",
+                "events": "/run/inv-01.jsonl",
+                "engine": "codex",
+                "reasoning_effort": "high",
+                "duration_seconds": 12.5,
+                "rejected": True,
+                "rejection_reason": "probe exited 1",
+            }
+        )
+        stuck.abandon(state, "probe exited 1")
+        row = state["stuck_investigations"][-1]
+        self.assertEqual("investigation_failed", row["outcome"])
+        self.assertEqual("/run/inv-01.json", row["output"])
+        self.assertEqual("/run/inv-01.jsonl", row["events"])
+        self.assertEqual("codex", row["engine"])
+        self.assertEqual("high", row["reasoning_effort"])
+        self.assertEqual(12.5, row["duration_seconds"])
+        self.assertEqual("probe exited 1", row["rejection_reason"])
+
+        # Earlier diagnosis followed by a newer investigation_failed row must NOT be stacked.
+        state["stuck_investigations"] = [
+            {
+                **recovery_binding.binding(state, "requirements_gather"),
+                "identity": "requirements_gather:PAUSED_INVALID_OUTPUT",
+                "stage": "requirements_gather",
+                "status": "PAUSED_INVALID_OUTPUT",
+                "outcome": "retried",
+                "reason": "Completed requirements_gather output was rejected (missing text on A1); attempt archived.",
+                "diagnosis": "Old diagnosis for A1.",
+            },
+            row,
+        ]
+        new_reason = (
+            "Completed requirements_gather output was rejected (ambiguity_audit cites README.md); attempt archived."
+        )
+        self.assertEqual(new_reason, stuck.annotate(state, "PAUSED_INVALID_OUTPUT", new_reason))
+        # Even without the investigation_failed row, a different rejection reason must NOT reuse A1's diagnosis.
+        state["stuck_investigations"] = state["stuck_investigations"][:1]
+        self.assertEqual(new_reason, stuck.annotate(state, "PAUSED_INVALID_OUTPUT", new_reason))
 
     def test_an_investigator_out_of_time_restores_the_stuck_pause_not_an_exact_retry_question(self):
         # A live run (2026-11-06): the Investigator of a planner that kept timing out timed out

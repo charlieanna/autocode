@@ -572,6 +572,64 @@ class ResolverHumanTests(unittest.TestCase):
             self.assertIsNone(wait.outcome(self.state, directory, self.root))
             self.assertIsNone(events.settled(self.state, directory, self.root))
 
+    def test_answer_with_displayed_token_is_recorded_across_resolver_pending_refresh_race(self):
+        """#4399: a RESOLVER_PENDING refresh race rebinds and records answers instead of dropping them."""
+        from types import SimpleNamespace
+
+        import autocode as runner
+        import autocode_action_decisions as action_decisions
+        import autocode_args
+
+        self.queue_question()
+        self.assertEqual("escalate", human.evaluate(self.state))
+        displayed_token = self.state[human.PUBLIC]["request_token"]
+        qid = self.state["pending_questions"][0]["id"]
+
+        # Simulate a RESOLVER_PENDING refresh race with a drifted binding (current() is None).
+        binding = human._binding(self.state)
+        self.state["status"] = "RESOLVER_PENDING"
+        with patch.object(human, "_binding", return_value={**binding, "observed_source": "drifted"}):
+            self.assertIsNone(human.current(self.state))
+            self.assertEqual(displayed_token, human.cli_token(self.state, "-"))
+            rebound = human.rebind_stale(self.state, None, displayed_token)
+            self.assertIsNotNone(rebound)
+            self.assertEqual("WAITING_FOR_USER", self.state["status"])
+            self.assertEqual(qid, rebound["questions"][0]["id"])
+
+        # Full atomic action_decisions transaction while status is RESOLVER_PENDING and current() is None.
+        self.state.pop("goal_contract", None)
+        run_dir = Path(self.state["run_dir"])
+        run_dir.mkdir(parents=True, exist_ok=True)
+        state_path = run_dir / "state.json"
+        self.state["status"] = "RESOLVER_PENDING"
+        prev_token = self.state[human.PUBLIC]["request_token"]
+        runner.write_json(state_path, self.state)
+        parser = autocode_args.build_parser(None, autocode_args.DEFAULT_ROLE_MODELS)
+        args = parser.parse_args(
+            [
+                "--run-dir",
+                str(run_dir),
+                "--answer",
+                f"{qid}=Keep strict mode",
+                "--resolver-token",
+                prev_token,
+                "--no-chat",
+            ]
+        )
+        with patch.object(human, "_binding", return_value={**binding, "observed_source": "drifted-2"}):
+            self.state["status"] = "RESOLVER_PENDING"
+            self.assertIsNone(human.current(self.state))
+            decided = SimpleNamespace(dispatch=False)
+            code = action_decisions.apply_user_action(
+                runner, args, parser, self.state, state_path, run_dir, self.root, decided
+            )
+        self.assertEqual(0, code)
+        self.assertIn(qid, self.state["answers"])
+        self.assertEqual("Keep strict mode", self.state["answers"][qid]["text"])
+        self.assertTrue(
+            any(ev.get("kind") == "answer" and ev.get("question_id") == qid for ev in self.state["user_events"])
+        )
+
 
 class WithdrawnOperationalRequestTests(unittest.TestCase):
     def sealed_entry(self, cause, *, issued_at, status="superseded", worker=None):

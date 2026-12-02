@@ -231,15 +231,45 @@ class AmbiguityAuditTests(unittest.TestCase):
         self.assertIsNone(self.problems(report))
 
     def test_correct_leaves_a_semantic_fault_for_the_gate(self):
-        # An unread file, a nonexistent file, or a source id mixed with code is not a mechanical
+        # An unread file, a nonexistent file, or an unknown source id is not a mechanical
         # mislabel: nothing is relabelled and the gate still rejects it.
-        for refs in (["README.md"], ["the usual convention"], ["R1", "cli.py:4"], ["cli.py:4", "R9"]):
+        for refs in (["README.md"], ["the usual convention"], ["R1", "README.md"], ["cli.py:4", "R9"]):
             with self.subTest(refs=refs):
                 report = self.changed("error_and_failure_behavior", entry("specified_in_source", *refs))
                 before = copy.deepcopy(report)
                 self.assertEqual([], audit.correct(self.state, report))
                 self.assertEqual(before, report)
                 self.assertIsNotNone(self.problems(report))
+
+    def test_correct_drops_redundant_read_code_from_specified_in_source_and_relabels_source_only_repo_convention(self):
+        """#4393: mixed valid source + verified read code drops code refs; source-only repo_convention relabels."""
+        mixed = self.changed("error_and_failure_behavior", entry("specified_in_source", "R1", "cli.py:4"))
+        receipts = audit.correct(self.state, mixed)
+        self.assertEqual(1, len(receipts))
+        self.assertEqual(["cli.py:4"], receipts[0]["dropped_code_refs"])
+        self.assertEqual(entry("specified_in_source", "R1"), mixed[audit.FIELD]["error_and_failure_behavior"])
+        self.assertIsNone(self.problems(mixed))
+
+        source_only = self.changed("error_and_failure_behavior", entry("repo_convention", "R1", "Q0"))
+        receipts2 = audit.correct(self.state, source_only)
+        self.assertEqual(
+            [
+                {
+                    "dimension": "error_and_failure_behavior",
+                    "from": "repo_convention",
+                    "to": "specified_in_source",
+                    "refs": ["R1", "Q0"],
+                }
+            ],
+            receipts2,
+        )
+        self.assertEqual(
+            entry("specified_in_source", "R1", "Q0"), source_only[audit.FIELD]["error_and_failure_behavior"]
+        )
+        self.assertIsNone(self.problems(source_only))
+
+        blank_ref = self.changed("outcome_scope", entry("specified_in_source", "  "))
+        self.assertIn("cites nothing", self.problems(blank_ref) or "")
 
     def test_relabel_is_pure_and_a_greenfield_workspace_relabels_nothing(self):
         import autocode_code_citations as code_citations

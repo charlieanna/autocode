@@ -31,6 +31,7 @@ try:
     from . import autocode_first_reply_budget as first_reply_budget
     from . import autocode_format_correction as format_correction
     from . import autocode_idle_policy as idle_policy
+    from . import autocode_job_deadline as job_deadline
     from . import autocode_job_failure as job_failure
     from . import autocode_output_cap as output_cap
     from . import autocode_output_policy as output_policy
@@ -71,6 +72,7 @@ except ImportError:
     import autocode_first_reply_budget as first_reply_budget
     import autocode_format_correction as format_correction
     import autocode_idle_policy as idle_policy
+    import autocode_job_deadline as job_deadline
     import autocode_job_failure as job_failure
     import autocode_output_cap as output_cap
     import autocode_output_policy as output_policy
@@ -408,6 +410,11 @@ def admit_launch(
 def stage_deadline_and_progress(state: RunState, stage: str, configured_timeout, *, report_only: bool):
     """Return ``(stage_timeout, budget_meta, progress_budget)`` for a stage launch."""
     stage_timeout = job_failure.launch_deadline(state, stage, configured_timeout, report_only)
+    if job_deadline.is_planning_report_fault_investigation(state, stage):
+        cap = job_deadline.PLANNING_INVESTIGATION_TIMEOUT
+        stage_timeout = (
+            min(int(stage_timeout), cap) if isinstance(stage_timeout, (int, float)) and stage_timeout > 0 else cap
+        )
     if not first_reply_budget.applies(state, stage, report_only=report_only):
         return stage_timeout, None, None
     max_seconds, max_calls = first_reply_budget.limits(state)

@@ -69,6 +69,7 @@ import copy
 import datetime as dt
 import json
 import os
+import re
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -454,20 +455,51 @@ persons_review_total = resolve_repair_job.persons_review_total
 operator_retried = resolve_repair_job.operator_retried
 
 
+_REJECTED_WRAPPED = re.compile(r"output was rejected \((?P<core>.*)\); attempt archived", re.DOTALL)
+
+
+def _rejection_core(text: str) -> str:
+    """Normalize a pause or rejection reason down to its core fault text for stale-diagnosis comparison."""
+    cleaned = str(text or "").split("\nInvestigator (", 1)[0].split("\nThis is the second look:", 1)[0].strip()
+    match = _REJECTED_WRAPPED.search(cleaned)
+    core = match.group("core") if match else cleaned
+    return " ".join(core.split())
+
+
+def _diagnosis_applies(entry: dict, reason: str) -> bool:
+    """True when ``entry``'s diagnosis matches the current pause ``reason`` rather than an obsolete earlier fault."""
+    recorded = str(entry.get("reason") or "").strip()
+    if not recorded:
+        return True
+    if "This is the second look:" in recorded:
+        return True
+    entry_core = _rejection_core(recorded)
+    current_core = _rejection_core(reason)
+    if not entry_core or not current_core:
+        return True
+    return entry_core == current_core or current_core in entry_core or entry_core in current_core
+
+
 def annotate(state: RunState, status: str, reason: str) -> str:
     """A pause reason with the Investigator's diagnosis of the same problem, when there is one."""
     stuck = state.get("next_stage")
+    # Stop at the latest investigation for this problem so a newer investigation_failed row
+    # never falls through to an older obsolete diagnosis (#4393).
     entry = next(
         (
             row
             for row in reversed(state.get("stuck_investigations", []))
             if same_problem(row, identity(stuck or "", status), source_revision(state, stuck or ""))
-            and row.get("diagnosis")
-            and recovery_binding.applies(state, row, stuck or "")
         ),
         None,
     )
-    if not entry or "\nInvestigator (" in reason:
+    if (
+        not entry
+        or not entry.get("diagnosis")
+        or not recovery_binding.applies(state, entry, stuck or "")
+        or not _diagnosis_applies(entry, reason)
+        or "\nInvestigator (" in reason
+    ):
         return reason
     ask = f" Needs you: {entry['user_question']}" if entry.get("user_question") else ""
     return f"{reason}\nInvestigator ({entry['outcome']}): {entry['diagnosis']}{ask}"
@@ -1220,6 +1252,22 @@ def timed_out(state: RunState) -> bool:
     )
 
 
+def _latest_investigator_attempt(state: RunState, request: dict) -> dict:
+    """The latest stage record belonging to this Investigator request, for preserving failed-attempt evidence (#4413)."""
+    requested_at = str(request.get("requested_at") or "")
+    for row in reversed(state.get("stages") or []):
+        if not isinstance(row, dict):
+            continue
+        base = row.get("original_stage") or str(row.get("stage") or "").removesuffix("_report_repair")
+        if base != STAGE:
+            continue
+        started = str(row.get("started_at") or row.get("finished_at") or "")
+        if requested_at and started and started < requested_at:
+            break
+        return row
+    return {}
+
+
 def abandon(state: RunState, error: str) -> tuple[str, str]:
     """The investigation itself failed: restore the original pause, never a worse one.
 
@@ -1227,8 +1275,27 @@ def abandon(state: RunState, error: str) -> tuple[str, str]:
     """
     request = state.pop("stuck_investigation")
     used = release_route(state)
+    attempt = _latest_investigator_attempt(state, request)
     entry = next(row for row in reversed(state["stuck_investigations"]) if row["identity"] == request["identity"])
-    entry.update(outcome="investigation_failed", error=error, model=used.get("model"), finished_at=now())
+    evidence = {
+        key: value
+        for key, value in (
+            ("engine", used.get("engine") or attempt.get("engine")),
+            ("reasoning_effort", used.get("reasoning_effort") or attempt.get("reasoning_effort")),
+            ("output", attempt.get("output")),
+            ("events", attempt.get("events")),
+            ("duration_seconds", attempt.get("duration_seconds")),
+            ("rejection_reason", attempt.get("rejection_reason")),
+        )
+        if value is not None
+    }
+    entry.update(
+        outcome="investigation_failed",
+        error=error,
+        model=used.get("model") or attempt.get("model"),
+        finished_at=now(),
+        **evidence,
+    )
     reason = f"{request['reason']}\n(The Investigator could not finish: {error})"
     proof = _proof_review(request)
     if (proof or request.get("mode") != "builder_failure") and (
@@ -1265,21 +1332,50 @@ def with_guidance(state: RunState, stage: str, request):
     return replace(request, prompt=tool_handoff.before_handoff(request.prompt, block))
 
 
+LESSON_CAUSES = frozenset({"stage_output", "role_disagreement", "missing_information", "environment", "other"})
+
+
+def _active_and_lessons(state: RunState, stage: str) -> tuple[dict | None, list[dict]]:
+    if stage == STAGE:
+        return None, []
+    current = state.get("stuck_investigation") or {}
+    active = (
+        current
+        if (
+            current.get("in_force")
+            and recovery_binding.applies(state, current, current.get("stage", ""))
+            and (stage == current["stage"] or (current["stage"] in PLANNING and stage in PLANNING))
+        )
+        else None
+    )
+    lessons = planning_lessons(state) if stage in PLANNING else stage_lessons(state, stage)
+    if active:
+        lessons = [row for row in lessons if row.get("identity") != active.get("identity")]
+    return active, lessons
+
+
+def guidance_payload(state: RunState, stage: str) -> dict | None:
+    """Structured Investigator guidance and lessons applying to ``stage``, or None."""
+    active, lessons = _active_and_lessons(state, stage)
+    if not active and not lessons:
+        return None
+    payload: dict[str, Any] = {}
+    if active:
+        payload["active"] = {
+            "diagnosis": active["diagnosis"],
+            "guidance": active["guidance"],
+            **({"example": active["example"]} if active.get("example") else {}),
+        }
+    if lessons:
+        payload["earlier_lessons"] = [{"diagnosis": row["diagnosis"], "guidance": row["guidance"]} for row in lessons]
+    return payload
+
+
 def guidance(state: RunState, stage: str) -> str:
     """The corrections and Investigator guidance that apply to ``stage``'s next request, or ``""``.
 
     A stage request and a report-only repair of that stage read the same text."""
-    current = state.get("stuck_investigation") or {}
-    if stage == STAGE:
-        return ""
-    active = (
-        current.get("in_force")
-        and recovery_binding.applies(state, current, current.get("stage", ""))
-        and (stage == current["stage"] or (current["stage"] in PLANNING and stage in PLANNING))
-    )
-    lessons = planning_lessons(state) if stage in PLANNING else stage_lessons(state, stage)
-    if active:
-        lessons = [row for row in lessons if row.get("identity") != current.get("identity")]
+    active, lessons = _active_and_lessons(state, stage)
     block = ""
     if lessons:
         heading = "EARLIER PLANNING CORRECTIONS" if stage in PLANNING else "EARLIER STAGE CORRECTIONS"
@@ -1294,7 +1390,7 @@ def guidance(state: RunState, stage: str) -> str:
     if active:
         block += (
             "\nINVESTIGATOR GUIDANCE (takes precedence over earlier guidance on conflict). "
-            f"Diagnosis: {current['diagnosis']}\nFollow this guidance on this attempt: {current['guidance']}\n"
+            f"Diagnosis: {active['diagnosis']}\nFollow this guidance on this attempt: {active['guidance']}\n"
         )
     return block
 
@@ -1320,7 +1416,7 @@ def stage_lessons(state: RunState, stage: str) -> list[dict]:
         row
         for row in state.get("stuck_investigations") or []
         if row.get("outcome") == "retried"
-        and row.get("cause") == "stage_output"
+        and row.get("cause") in LESSON_CAUSES
         and (row.get("stage") in PLANNING if in_planning else row.get("stage") == stage)
         and (
             in_planning
@@ -1493,6 +1589,7 @@ def drive(
                 if getattr(error, "quota_worker", None):
                     reraised.quota_worker = error.quota_worker
                 raise reraised from error
+            in_force = state.get("stuck_investigation")
             retire(state, status)
             if not fresh():
                 raise
@@ -1516,6 +1613,12 @@ def drive(
                         persist(state)
                     continue
                 if queue and retry_rejected(state, status):
+                    if (
+                        isinstance(in_force, dict)
+                        and in_force.get("in_force")
+                        and recovery_binding.applies(state, in_force, in_force.get("stage", ""))
+                    ):
+                        state["stuck_investigation"] = in_force
                     if persist:
                         persist(state)
                     continue

@@ -117,7 +117,7 @@ def asks_about_proxy(requirement, contract) -> bool:
         text = " ".join(str(question.get(key) or "") for key in ("question", "why"))
         if rid and re.search(r"(?<![A-Za-z0-9_])" + re.escape(rid) + r"(?![A-Za-z0-9_])", text):
             return True
-        if any(literal in text for literal in found):
+        if any(brief_literals.in_text(literal, text) for literal in found):
             return True
     return False
 
@@ -240,7 +240,7 @@ def proxy_gaps(requirements, trace, contract):
         if not found:
             continue
         cited = _cited(row.get("evidence"), criteria, behaviors)
-        if any(literal in fields for literal in found for _, fields in cited):
+        if any(brief_literals.in_text(literal, fields) for literal in found for _, fields in cited):
             continue
         gaps.append(
             {

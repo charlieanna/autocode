@@ -240,6 +240,92 @@ class WriteGuardTests(unittest.TestCase):
         self.assertTrue(review_only.ready({"settings": {}, "stages": state["stages"]}, current))
 
 
+class TaskKindGuardTests(unittest.TestCase):
+    """#4416: a review-only or non-building run never inherits a bugfix fail-first regression gate."""
+
+    def test_review_only_and_non_build_workflows_never_require_bugfix_regression(self):
+        import autocode_fail_first as fail_first
+        import autocode_goal_lifecycle as lifecycle
+        import autocode_goals as goals
+        import autocode_regression as regression
+        import autocode_requirements_report as requirements_report
+        import autocode_test_cases as test_cases
+        import autocode_workflows as workflows
+
+        for label, extra in (
+            ("review_only", {"settings": {"review_only": True}}),
+            ("review workflow", {"workflow": {"kind": "review"}}),
+            ("design workflow", {"workflow": {"kind": "design"}}),
+            ("discuss workflow", {"workflow": {"kind": "discuss"}}),
+        ):
+            with self.subTest(label):
+                state = {
+                    "status": "AWAITING_GOAL_APPROVAL",
+                    **extra,
+                    "goal_contract": {
+                        "revision": 1,
+                        "hash": "h1",
+                        "approval_status": "approved",
+                        "body": {
+                            "task_kind": "bugfix",
+                            "intended_user": "maintainers",
+                            "intended_outcome": "Review the bug fix diff",
+                            "milestones": [
+                                {
+                                    "id": "M1",
+                                    "objective": "Survey",
+                                    "acceptance_criteria": ["AC1"],
+                                    "affected_paths": ["review/findings.json"],
+                                    "depends_on": [],
+                                },
+                                {
+                                    "id": "M2",
+                                    "objective": "Findings",
+                                    "acceptance_criteria": ["AC1"],
+                                    "affected_paths": ["review/findings.json"],
+                                    "depends_on": ["M1"],
+                                },
+                            ],
+                            "acceptance_criteria": [
+                                {
+                                    "id": "AC1",
+                                    "criterion": "Write review/findings.json",
+                                    "verification_method": "inspect: review/findings.json exists",
+                                    "human_review": False,
+                                    "milestone_id": "M1",
+                                }
+                            ],
+                        },
+                    },
+                }
+                self.assertEqual("build", workflows.effective_task_kind(state, "bugfix"))
+                self.assertEqual("build", goals.task_kind(state))
+                self.assertFalse(test_cases.bugfix(state))
+                self.assertFalse(regression.required(state))
+                self.assertEqual([], fail_first.unprovable(state, state["goal_contract"]["body"]))
+
+                record = {"stage": "draft_plan"}
+                normalized = requirements_report.normalize(
+                    {"task_kind": "bugfix", "contract": {"task_kind": "bugfix"}}, state, {}, record
+                )
+                self.assertEqual("build", normalized["task_kind"])
+                self.assertEqual("build", normalized["contract"]["task_kind"])
+
+                rendered = lifecycle.render(state)
+                self.assertNotIn("Job type: bug fix.", rendered)
+                self.assertIn("(not a bug fix)", rendered)
+
+        # An actual build/bugfix run keeps task_kind == "bugfix".
+        build_state = {
+            "settings": {"review_only": False},
+            "workflow": {"kind": "bugfix"},
+            "goal_contract": {"body": {"task_kind": "bugfix"}},
+        }
+        self.assertEqual("bugfix", goals.task_kind(build_state))
+        self.assertTrue(test_cases.bugfix(build_state))
+        self.assertTrue(regression.required(build_state))
+
+
 class ResultTests(unittest.TestCase):
     def test_the_chat_shows_the_verdict_and_each_blocking_finding(self):
         reference = catalog.load("review-planted-defects").dir / "reference"

@@ -561,6 +561,8 @@ def _investigations(state: RunState):
                 if ran == "recheck"
                 else f"AutoCode called the Investigator, which found the cause; the {job} has not run again yet."
             )
+        elif row.get("outcome") == "investigation_failed":
+            action = "AutoCode called the Investigator, but it could not finish."
         else:
             action = "AutoCode called the Investigator to find out why."
         yield _entry(
@@ -572,7 +574,11 @@ def _investigations(state: RunState):
             problem=_plain(row.get("reason")),
             action=action,
             by="Investigator",
-            detail=" ".join(part for part in (row.get("diagnosis"), row.get("guidance")) if isinstance(part, str)),
+            detail=" ".join(
+                part
+                for part in (row.get("diagnosis"), row.get("guidance"), row.get("error"))
+                if isinstance(part, str) and part.strip()
+            ),
         )
 
 

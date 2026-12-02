@@ -39,9 +39,11 @@ import re
 try:
     from . import autocode_progressive_state as progressive_state
     from . import autocode_project_kinds as project_kinds
+    from . import autocode_workflows as workflows
 except ImportError:
     import autocode_progressive_state as progressive_state
     import autocode_project_kinds as project_kinds
+    import autocode_workflows as workflows
 from typing import Any
 
 # A verification method may name the test and then say how to run it ("test: TestFoo (go test ...)").
@@ -694,7 +696,8 @@ BUGFIX_TEST_NOTE = prompts.get("fragments/test-cases/bugfix-test-note.md")
 
 def bugfix(state: RunState) -> bool:
     """The approved contract is a bug fix, whose tests must run and fail on the unfixed code (autocode_regression)."""
-    return ((state.get("goal_contract") or {}).get("body") or {}).get("task_kind") == "bugfix"
+    raw = ((state.get("goal_contract") or {}).get("body") or {}).get("task_kind")
+    return workflows.effective_task_kind(state, raw) == "bugfix"
 
 
 def builder_note(state: RunState) -> str:

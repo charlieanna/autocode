@@ -634,7 +634,7 @@ def plan_preview(state: RunState):
 
 
 def task_kind(state: RunState):
-    return ((state.get("goal_contract") or {}).get("body") or {}).get("task_kind") or "build"
+    return workflows.effective_task_kind(state, ((state.get("goal_contract") or {}).get("body") or {}).get("task_kind"))
 
 
 def handoff_ref(state: RunState):

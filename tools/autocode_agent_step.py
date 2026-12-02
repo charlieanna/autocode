@@ -765,6 +765,10 @@ def _not_now(view: dict, action: str) -> str | None:
         kind == "answer" and need.get("resolver_scope") in OPERATIONAL_SCOPES
     ):
         return None
+    if action == "answer" and view.get("status") == "RESOLVER_PENDING":
+        # #4399: a binding refresh can project RESOLVER_PENDING/continue while the caller holds the
+        # displayed question token; let core's atomic rebind_stale decide instead of dropping answers.
+        return None
     if kind == "continue":
         return "The run needs nothing from anyone: continue it."
     shown = f"{view.get('pause_category_label') or 'a stop'} ({view.get('status')}, needs {kind})"

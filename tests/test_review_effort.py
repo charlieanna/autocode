@@ -187,7 +187,8 @@ class DecideTests(unittest.TestCase):
         self.assertEqual(("medium", "high", True, "small_clear"), _key(choice))
         self.assertEqual(("clear", "small", None), (choice["clarity"], choice["brief_size"], choice["plan_size"]))
 
-        # 2. Multi-round Q&A seals "vague" on Round 1 and keeps reviews at the saved ceiling after Round 2.
+        # 2. Multi-round Q&A: Round 1 records initial_clarity="vague"; once the person answers and Round 2
+        # resolves all open questions with clarity="clear" (#4414), reviews see the refreshed "clear" judgment.
         clarified = fresh_state("Fix slugify edge cases.")
         question = {
             "id": "Q1",
@@ -206,6 +207,9 @@ class DecideTests(unittest.TestCase):
             check_code_refs=mock.Mock(),
             queue=mock.Mock(),
         )
+        self.assertEqual(
+            ("vague", "vague"), (clarified["workflow"].get("clarity"), clarified["workflow"].get("initial_clarity"))
+        )
         clarified["answers"]["Q1"] = {"kind": "answer", "text": "Collapse to one hyphen", "question": question}
         clarified["pending_questions"] = []
         handoff.accept(
@@ -215,9 +219,10 @@ class DecideTests(unittest.TestCase):
             check_code_refs=mock.Mock(),
             queue=mock.Mock(),
         )
-        kept = decide(clarified, "review_completion", "completion")
-        self.assertEqual(("high", "high", False, "not_small_clear"), _key(kept))
-        self.assertEqual("vague", kept["clarity"])
+        refreshed = decide(clarified, "review_completion", "completion")
+        self.assertEqual(("medium", "high", True, "small_clear"), _key(refreshed))
+        self.assertEqual("clear", refreshed["clarity"])
+        self.assertEqual("vague", clarified["workflow"].get("initial_clarity"))
 
         # 3. Saved-run compatibility: an older state.json without workflow.clarity keeps the ceiling safely.
         legacy = run_state()
