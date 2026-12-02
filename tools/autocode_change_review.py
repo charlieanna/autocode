@@ -10,8 +10,11 @@ its environment (Claude Code sets ``CLAUDECODE=1`` for the commands it runs), el
 ``engine`` setting. The reviewer is the first signed-in tool of another vendor for that producer, by the
 same table and sign-in checks a run's second-vendor checks use (autocode_second_vendor), with that
 tool's Completion Reviewer model. With no producer known, the first signed-in of the four tools reviews,
-and the report says the reviewer's independence is unknown. With none signed in, no call is made and
-the report says why; the test replay still stands.
+and the report says the reviewer's independence is unknown; ``--producer person`` says the person wrote it,
+so any signed-in tool reviews it independently. When no tool of another vendor is signed in, the first
+signed-in tool reviews it anyway, and the report says the review is by the same vendor and why (#4362):
+on a machine with only Claude Code, the commonest first setup, a change was otherwise never reviewed.
+With none signed in, no call is made and the report says why; the test replay still stands.
 
 The call goes through the same bounded, supervised single-launch path as the model-access preflight
 (provider_conformance_transport.execute), read-only, with its events, prompt, schema and answer saved
@@ -49,6 +52,9 @@ except ImportError:
     import provider_conformance_transport as transport
 
 TOOLS = ("claude", "codex", "agy", "gemini")
+# The person wrote the change: no coding tool did, so any signed-in tool reviews it independently (#4362).
+PERSON = "person"
+PRODUCERS = (*TOOLS, PERSON)
 # A reviewer with no known producer: the tools in the order a run with no backend named takes them.
 ANY_ORDER = ("codex", "claude", "agy", "gemini")
 ROLE = "completion"
@@ -102,20 +108,37 @@ def choose(
     resolve: Callable = providers.resolve,
     which: Callable | None = None,
 ) -> dict:
-    """``{"provider", "label", "model", "independent"}`` for the reviewer, or ``{"unavailable": reason}``."""
+    """``{"provider", "label", "model", "independent"}`` for the reviewer, or ``{"unavailable": reason}``.
+
+    A reviewer of the producer's own vendor also has ``same_vendor``, the reason no other vendor could."""
     if os.environ.get(second_vendor.OFF_SWITCH, "").strip().lower() == "off":
         # The test suites switch second-vendor checks off: a real signed-in tool must never review a fixture.
         return {"unavailable": f"Reviews by another vendor are switched off here ({second_vendor.OFF_SWITCH}=off)"}
     args = types.SimpleNamespace()
     checks = {} if which is None else {"which": which}
-    if producer_tool:
+    if producer_tool and producer_tool != PERSON:
         decision = decide(args, producer_tool, workspace=workspace, resolve=resolve, **checks)
         if decision and decision.get("roles"):
             model = decision["roles"].get(ROLE) or next(iter(decision["roles"].values()))
             return {"provider": decision["provider"], "label": decision["label"], "model": model, "independent": True}
         reason = (decision or {}).get("unavailable") or "no tool of another vendor is installed and signed in"
         label = getattr(resolve(producer_tool), "LABEL", producer_tool)
+        fallback = _first_signed_in(workspace, resolve, which)
+        others = {name for name, _ in second_vendor.SECOND_VENDORS.get(producer_tool, ())}
+        if fallback and fallback["provider"] in others:
+            return fallback | {"independent": True}
+        if fallback:
+            return fallback | {"same_vendor": f"no second vendor can review a change {label} wrote: {reason}"}
         return {"unavailable": f"No second vendor can review a change {label} wrote: {reason}"}
+    chosen = _first_signed_in(workspace, resolve, which)
+    if chosen:
+        # A change the person wrote has no model author, so whichever tool reviews it is independent of it.
+        return chosen | {"independent": producer_tool == PERSON}
+    return {"unavailable": "No Claude Code, Codex, Antigravity CLI or Gemini CLI is installed and signed in"}
+
+
+def _first_signed_in(workspace, resolve: Callable, which: Callable | None) -> dict | None:
+    """The first installed, signed-in tool in ``ANY_ORDER`` with its Completion Reviewer model."""
     found = which or shutil.which
     for name in ANY_ORDER:
         if not found(name):
@@ -129,7 +152,7 @@ def choose(
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
             continue
         return {"provider": name, "label": getattr(facade, "LABEL", name), "model": model, "independent": False}
-    return {"unavailable": "No Claude Code, Codex, Antigravity CLI or Gemini CLI is installed and signed in"}
+    return None
 
 
 def diff_text(workspace, base: str, limit: int = MAX_DIFF) -> tuple[str, bool]:
@@ -199,6 +222,7 @@ def review(
         "provider": reviewer["provider"],
         "model": reviewer["model"],
         "independent": reviewer["independent"],
+        **({"same_vendor": reviewer["same_vendor"]} if reviewer.get("same_vendor") else {}),
     }
     diff, cut = diff_text(workspace, base)
     directory = evidence / "review"

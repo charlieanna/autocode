@@ -8,6 +8,7 @@ checkout. This is process/workspace separation, not a security sandbox.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import io
 import json
 import os
@@ -605,6 +606,10 @@ def attempt(args, store: Store):
     }
     store.insert(row)  # Interrupted attempts remain visible and disqualify comparisons.
     started = time.monotonic()
+    run: TaskRun | None = None
+    command: tuple[str, ...] = ()
+    persist_opts: tuple[str, ...] = ()
+    env: dict[str, str] = {}
     try:
         checkout(Path(case["repository"]), case["base_commit"], workspace)
         base_head = git(workspace, "rev-parse", "HEAD")
@@ -631,11 +636,14 @@ def attempt(args, store: Store):
             row["run_dir"] = str(run.run_dir)
             view, interv_count, interv_secs, catch_stage = _drive_autocode_run(run, args, directory, answers)
             write_json(directory / "status.json", view)
+            spent_usd = (view.get("cost") or {}).get("spent_usd") if isinstance(view.get("cost"), dict) else None
             row.update(
                 runner_status=view["status"],
                 needs=view.get("needs"),
                 usage=view.get("usage"),
-                estimated_usd=policy.extract_cost_usd(view.get("usage")),
+                estimated_usd=spent_usd
+                if isinstance(spent_usd, (int, float))
+                else policy.extract_cost_usd(view.get("usage")),
                 intervention_count=interv_count,
                 intervention_seconds=interv_secs,
                 upstream_catch_stage=catch_stage,
@@ -705,6 +713,36 @@ def attempt(args, store: Store):
         row.update(verdict="ERROR", error=str(error))
         if isinstance(error, TaskRunError) and error.run_dir is not None:
             row.setdefault("run_dir", str(error.run_dir))
+        if arm == "autocode" and command and workspace.is_dir():
+            with contextlib.suppress(OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                target_dir = Path(row["run_dir"]) if row.get("run_dir") else (run.run_dir if run else None)
+                probe = (
+                    TaskRun(
+                        workspace, target_dir, command=command, options=persist_opts, env=env, timeout=60, cwd=runner
+                    )
+                    if target_dir is not None
+                    else TaskRun.attach(
+                        workspace, command=command, options=persist_opts, env=env, timeout=60, cwd=runner
+                    )
+                )
+                if probe is not None:
+                    row.setdefault("run_dir", str(probe.run_dir))
+                    view = probe.status()
+                    if not (directory / "status.json").exists():
+                        write_json(directory / "status.json", view)
+                    if row.get("runner_status") is None and isinstance(view.get("status"), str):
+                        row["runner_status"] = view["status"]
+                    if row.get("usage") is None and view.get("usage") is not None:
+                        row["usage"] = view["usage"]
+                    spent_usd = (
+                        (view.get("cost") or {}).get("spent_usd") if isinstance(view.get("cost"), dict) else None
+                    )
+                    if row.get("estimated_usd") is None:
+                        row["estimated_usd"] = (
+                            spent_usd
+                            if isinstance(spent_usd, (int, float))
+                            else policy.extract_cost_usd(view.get("usage"))
+                        )
     row["elapsed_seconds"] = time.monotonic() - started
     store.finish(row)
     write_json(directory / "result.json", row)

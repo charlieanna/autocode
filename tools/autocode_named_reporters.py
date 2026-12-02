@@ -25,6 +25,7 @@ try:
     from . import autocode_npm_scripts as npm_scripts
     from . import autocode_package_scope as package_scope
     from . import autocode_rspec_tests as rspec_tests
+    from . import autocode_runner_reports as runner_reports
     from . import autocode_vitest_tests as vitest_tests
 except ImportError:
     import autocode_cargo_build_evidence as cargo_build
@@ -37,6 +38,7 @@ except ImportError:
     import autocode_npm_scripts as npm_scripts
     import autocode_package_scope as package_scope
     import autocode_rspec_tests as rspec_tests
+    import autocode_runner_reports as runner_reports
     import autocode_vitest_tests as vitest_tests
 
 NODE = "node.jsonl"
@@ -44,6 +46,9 @@ JEST = "jest.json"
 MOCHA = "mocha.json"
 VITEST = "vitest.json"
 REPORTERS = ((NODE, node_tests), ("rspec.json", rspec_tests))
+# Build tools that print no line naming a test but write JUnit XML that does (autocode_runner_reports): their
+# suite runs every test of the project, and the reports it writes say which ran and how each ended (#4364).
+JUNIT_RUNNERS = frozenset({"maven", "gradle", "phpunit"})
 _CHAIN_RUNNERS = ((JEST, jest_tests), (VITEST, vitest_tests), (MOCHA, mocha_tests), (NODE, node_tests))
 
 
@@ -141,6 +146,9 @@ def instrument(command, result_path, tree=None, root=None) -> str | None:
         return cargo_tests.instrument(command, targets=tree is not None)
     if minitest_tests.command_words(command):
         return minitest_tests.instrument(command, result_path)
+    if (where := root if root is not None else tree) is not None and runner_reports.runner(command) in JUNIT_RUNNERS:
+        # Maven, Gradle and PHPUnit name each test only in the JUnit XML they write (#4364).
+        return runner_reports.prepare(command, where, result_path)
     return None
 
 
@@ -162,6 +170,8 @@ def reader(result_path, receipt=None, root=None):
         )
     if minitest_tests.command_words(within):
         return lambda _path: _minitest_results(receipt.get("output"), root)
+    if root is not None and runner_reports.runner(within) in JUNIT_RUNNERS:
+        return lambda path: runner_reports.results(within, root, path)
     return None
 
 

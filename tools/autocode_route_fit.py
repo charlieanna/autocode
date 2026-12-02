@@ -75,6 +75,7 @@ class EffortUnsupported(util.Paused, ValueError):
 # default never names a level the model does not have (#3630: the Builder asked GLM-5.3 for medium).
 KNOWN_DECLARED = {
     "glm-5.3": ("low", "high", "max"),
+    "glm-5.4": ("low", "high", "max"),
 }
 
 

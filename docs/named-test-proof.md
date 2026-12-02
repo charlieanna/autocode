@@ -676,6 +676,11 @@ apply.
 With nothing typed, a Maven, Gradle or CMake project is proven by its build tool's
 own test command and that command's exit code, a Composer project with PHPUnit by
 `vendor/bin/phpunit` and a Perl distribution by `prove -lr t` (`tools/autocode_toolchain_suite.py`).
+A changed Java, Kotlin, Scala, Groovy or PHP test file runs in that whole suite, since these tools choose
+tests by class, and the JUnit XML the run writes (`target/surefire-reports`, `build/test-results`, or
+PHPUnit's `--log-junit`) is read for each test's outcome where it was written
+(`tools/autocode_named_reporters.py`, #4364): the acceptance tests the Tester writes before the Builder are
+seen to run and fail on the original code. A run that wrote no report is judged by its exit code as before.
 Use `--test-report junit:RELATIVE_PATH` with an explicit `--test-command` to
 attribute Java, Kotlin, .NET, Rust or Ruby tests by name through their runner's JUnit
 XML output. For example, the catalog's Java case runs one real JUnit class:

@@ -10,9 +10,11 @@ from pathlib import Path
 
 import autocode_execution_rejection_retry as execution_rejection_retry
 import autocode_goals as goals
+import autocode_receipt_auth as receipt_auth
 import autocode_rejection_route as rejection_route
 import autocode_repair_triage as repair_triage
 import autocode_report_repair_queue as report_repair_queue
+import autocode_run_records as run_records
 import autocode_tester_probes as tester_probes
 import autocode_util as util
 from goal_fixtures import body as fixture_body
@@ -219,6 +221,112 @@ class ProbeRejectionRetryTests(unittest.TestCase):
                 self.assertFalse(execution_rejection_retry.queue_tester_rerun(state, record, error))
                 self.assertEqual(before, state)
                 self.assertNotIn("resolve_repair_history", state)
+
+    def test_capture_execution_required_routes_to_fresh_tester_retry_despite_exploratory_failure(self):
+        # Compound/filtered capture rejections cannot be fixed by tools-off report repair, and an
+        # unrelated nonzero exploratory command in the same attempt must not send the Builder back.
+        for stage in ("tester", "review_checkpoint"):
+            with self.subTest(stage=stage):
+                state = self._state(next_stage=stage)
+                record = self._record(stage=stage)
+                events = [
+                    {"type": "thread.started", "thread_id": f"sess-{stage}"},
+                    {
+                        "type": "item.completed",
+                        "item": {
+                            "id": "item_1",
+                            "type": "command_execution",
+                            "command": "python3 -c 'raise ValueError()'",
+                            "exit_code": 1,
+                        },
+                    },
+                    {"type": "turn.completed"},
+                ]
+                Path(record["events"]).write_text("\n".join(json.dumps(row) for row in events) + "\n")
+                error = receipt_auth.CaptureExecutionRequired(
+                    "No independently executed Validator tool event matches receipt; Run capture as its own Bash command"
+                )
+                asked: list = []
+
+                self.assertEqual("missing_execution", repair_triage.classify_rejection(state, record, error))
+                self.assertFalse(report_repair_queue.queue(state, record, error, completed=lambda: True))
+                self.assertTrue(rejection_route.reroute(state, record, error, asked.append))
+                self.assertEqual([], asked)
+                self.assertEqual("RUNNING", state["status"])
+                self.assertEqual("EXECUTING", state["phase"])
+                self.assertEqual(stage, state["next_stage"])
+                self.assertNotIn("pending_report_repair", state)
+                self.assertIn("Run capture as its own Bash command", state.get("next_action", ""))
+
+    def test_deferred_review_checkpoint_blocker_unwraps_inner_report_for_queue_resolution(self):
+        from unittest import mock
+
+        for repair in (False, True):
+            for origin_stage, inner_key, expected_source_report in (
+                ("review_completion", "decision", False),
+                ("tester", "validation", True),
+            ):
+                with self.subTest(repair=repair, origin_stage=origin_stage):
+                    state = self._state(next_stage="review_checkpoint")
+                    state["task"] = "Fix pager bug"
+                    contract = state["goal_contract"]
+                    output = self.run_dir / f"checkpoint-{origin_stage}-{repair}.json"
+                    inner = {
+                        "contract_revision": contract["revision"],
+                        "contract_hash": contract["hash"],
+                        "task_id": state["current_task"]["id"],
+                        "status": "BLOCKED",
+                        "acceptance_criteria": [],
+                    }
+                    wrapped = {
+                        "consult_sol": {"requested": False, "question": "", "reason": ""},
+                        "validation": inner if inner_key == "validation" else {"verdict": "BLOCKED"},
+                        "decision": inner if inner_key == "decision" else {"status": "BLOCKED"},
+                    }
+                    output.write_text(json.dumps(wrapped))
+                    stage_row = {
+                        "stage": "review_checkpoint_report_repair" if repair else "review_checkpoint",
+                        **({"original_stage": "review_checkpoint", "report_only": True} if repair else {}),
+                        "output": str(output),
+                        "source_revision": "r1",
+                        "exit_code": 0,
+                        "rejected": False,
+                    }
+                    state["stages"] = [stage_row]
+                    state["status"] = "RESOLVER_PENDING"
+                    state[run_records.resolver_human.PRIVATE] = {
+                        "version": 1,
+                        "scope": "blocker",
+                        "origin": {"stage": origin_stage, "output": str(output)},
+                        "request": {"kind": "contradiction", "decision_needed": "x", "impact": "y"},
+                    }
+                    captured = {}
+
+                    def fake_queue(st, value, source, *, source_stage, source_report):
+                        captured.update(
+                            value=value, source=source, source_stage=source_stage, source_report=source_report
+                        )
+                        st["next_stage"] = "resolve"
+                        st["resolution_request"] = {"id": "res-1"}
+
+                    def fake_evaluate(st):
+                        st.setdefault("resolver", {})["human_disposition"] = {
+                            "disposition": "defer",
+                            "reason": "needs diagnosis",
+                        }
+                        return "defer"
+
+                    with (
+                        mock.patch.object(run_records.resolver_human, "evaluate", side_effect=fake_evaluate),
+                        mock.patch.object(run_records.autopilot, "queue_resolution", side_effect=fake_queue),
+                    ):
+                        run_records.normalize_human_boundary(state, self.run_dir)
+
+                    self.assertEqual(inner, captured["value"])
+                    self.assertEqual(origin_stage, captured["source_stage"])
+                    self.assertEqual(expected_source_report, captured["source_report"])
+                    self.assertEqual("RUNNING", state["status"])
+                    self.assertEqual("RESOLVING", state["phase"])
 
 
 if __name__ == "__main__":

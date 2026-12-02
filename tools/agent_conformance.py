@@ -516,7 +516,7 @@ def check(
                 wanted_words = spec.get("text_contains")
                 if wanted_words is not None:
                     alternatives = [wanted_words] if isinstance(wanted_words, str) else wanted_words
-                    if not any(word.lower() in text.lower() for word in alternatives):
+                    if not any(_says(text, word) for word in alternatives):
                         continue
                 if "text_not" in spec and text.strip() == spec["text_not"]:
                     continue
@@ -588,8 +588,7 @@ def check(
         ok = at == spec["stop"] and not place.get("reads_left")
         return _result(spec, ok, f"followed the run to its {spec['stop']} stop", f"stopped following at {at}")
     if kind == "mentions":
-        text = transcript.final.lower()
-        missing = [group for group in spec["groups"] if not any(word.lower() in text for word in group)]
+        missing = [group for group in spec["groups"] if not any(_says(transcript.final, word) for word in group)]
         return _result(
             spec,
             not missing,
@@ -597,6 +596,15 @@ def check(
             "last message lacks " + "; ".join(" or ".join(map(repr, group)) for group in missing),
         )
     raise ValueError(f"unknown check {kind}")
+
+
+def _says(text: str, phrase: str) -> bool:
+    """``text`` contains ``phrase``, case-insensitively. A phrase of words alone also matches however the agent
+    joins or marks up those words (lines-only, **lines only**, a line break); one with symbols, such as a flag
+    (``--json``), must appear as written."""
+    if phrase.lower() in text.lower():
+        return True
+    return _words(phrase) == " ".join(phrase.lower().split()) and _words(phrase) in _words(text)
 
 
 def _words(text: str) -> str:

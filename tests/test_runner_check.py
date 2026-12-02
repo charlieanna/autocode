@@ -286,6 +286,16 @@ class RunnerCheckTests(unittest.TestCase):
         check = self.state["active_runner_check"]
         with self.assertRaises(command_receipt.OwnershipUncertain):
             verification_recovery.bind_command(Path(check["output"]).parent, check, scratch_root=other)
+        # An already-pruned same-proof scratch root still authenticates, while a pruned unrelated root stays refused.
+        own_scratch = scratch_location.scratch_root(proof)
+        scratch_location.remove_dir(own_scratch)
+        self.assertFalse(own_scratch.exists())
+        bound = verification_recovery.bind_command(Path(check["output"]).parent, check, scratch_root=own_scratch)
+        self.assertEqual(Path(check["output"]).parent, bound["out"])
+        self.assertTrue(bound["output_sha256"])
+        scratch_location.remove_dir(other)
+        with self.assertRaises(command_receipt.OwnershipUncertain):
+            verification_recovery.bind_command(Path(check["output"]).parent, check, scratch_root=other)
 
     def test_unsettled_cleanup_is_reported_as_blocked_without_a_machinery_question(self):
         self._automatic_hold()

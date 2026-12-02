@@ -64,6 +64,7 @@ class ChangeCheckCliTests(unittest.TestCase):
         self.assertEqual(1, code)
         self.assertEqual(["tests.test_calc.T.test_sub"], report["regressions"])
         self.assertEqual(1, report["defects"])
+        self.assertEqual("defects", report["outcome"])
         self.assertTrue(report["untested"])
         self.assertEqual(report, json.loads(Path(report["evidence"], change_check.REPORT).read_text()))
 
@@ -86,6 +87,7 @@ class ChangeCheckCliTests(unittest.TestCase):
             (0, [], [], False),
             (report["defects"], report["regressions"], report["failing_changed_tests"], report["untested"]),
         )
+        self.assertEqual("no_defects", report["outcome"])  # the test that shows it checked it, with no review
 
     def test_an_untracked_file_is_part_of_the_change_and_the_checkout_is_left_alone(self):
         (self.root / "tests" / "test_extra.py").write_text(
@@ -147,7 +149,7 @@ class ChangeCheckCliTests(unittest.TestCase):
         code, out, _ = self.run_cli()
         self.assertEqual(0, code)
         self.assertIn("Not established: No project test command was found", out)
-        self.assertIn("No tests ran.", out)
+        self.assertIn("Not checked: no tests ran, and no model reviewed the change.", out)
         self.assertNotIn("No defects found", out)
 
     def test_a_folder_outside_git_and_an_unknown_base_are_refused(self):

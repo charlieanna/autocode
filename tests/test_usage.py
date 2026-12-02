@@ -224,6 +224,21 @@ class TotalsTests(unittest.TestCase):
         self.assertEqual(("medium", choice), (reviewed["reasoning_effort"], reviewed["effort_choice"]))
         self.assertNotIn("effort_choice", built)
 
+    def test_an_attempt_names_the_backend_that_ran_it_not_the_route_family(self):
+        # #4366: every Claude Code stage was reported as engine "opencode", and an agent told the person the
+        # engine they chose had been ignored.
+        state = {
+            "status": "RUNNING",
+            "stages": [
+                stage("builder", "builder", "claude-opus-5-5", engine="opencode", launch_route={"provider": "claude"}),
+                stage("tester", "tester", "gpt-5.6-sol", engine="codex", launch_route={"engine": "codex"}),
+            ],
+        }
+        rows = run_view.view(state)["usage"]["accounting"]["attempts"]
+        self.assertEqual(
+            [("opencode", "Claude Code"), ("codex", "Codex")], [(row["engine"], row["backend"]) for row in rows]
+        )
+
     def test_an_attempt_names_the_route_slot_its_stage_launched(self):
         # #2114: `astra` runs other slots' stages; qualification must credit the slot that launched.
         state = {

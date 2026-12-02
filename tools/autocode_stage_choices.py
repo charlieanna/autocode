@@ -54,6 +54,7 @@ try:
     from . import autocode_roles as roles
     from . import autocode_route_discovery as route_discovery
     from . import autocode_route_fit as route_fit
+    from . import autocode_stage_backend as stage_backend
     from . import autocode_stage_probe as stage_probe
     from . import autocode_util as util
     from . import autocode_verifier_independence as independence
@@ -68,6 +69,7 @@ except ImportError:
     import autocode_roles as roles
     import autocode_route_discovery as route_discovery
     import autocode_route_fit as route_fit
+    import autocode_stage_backend as stage_backend
     import autocode_stage_probe as stage_probe
     import autocode_util as util
     import autocode_verifier_independence as independence
@@ -136,14 +138,7 @@ LABELS = {
     role: (roles.ROUTE_SCREEN["task_planner"] if role == "task_planner" else roles.SCREEN[job])
     for role, job, _does, _advice in STAGES
 }
-BACKEND_LABELS = {
-    "claude": "Claude Code",
-    "codex": "Codex",
-    "opencode": "OpenCode",
-    "kilocode": "Kilo",
-    "agy": "Antigravity CLI",
-    "gemini": "Gemini CLI",
-}
+BACKEND_LABELS = stage_backend.LABELS
 # Codex has no model listing. These are the bare GPT names AutoCode runs on it (autocode_configure
 # DEFAULT_ROLE_MODELS, whose joint planning copies the task_planner route into Requirements and the Planner
 # and gives the Plan Reviewer CODEX_PLAN_REVIEWER_MODELS[0]; tests keep them in step).

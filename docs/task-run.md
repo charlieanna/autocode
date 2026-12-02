@@ -649,8 +649,10 @@ output are excluded. Requirements reuses its own saved provider session while
 independent plan reviewers retain separate sessions. Requirements answers
 the first message of a spec-first run, whatever it says: a greeting or an
 off-topic question gets a short answer and a question about what to build or
-change. Until Requirements finds work to do, the person's newest reply becomes
-the task; the source log keeps the first message and each reply as separate
+change. Until Requirements finds work to do (it names a job or states a requirement),
+the person's newest reply becomes the task; an answer to its question about a request it
+already named is an answer, never a new task, so the branch and the plan keep the person's
+request (#4367). The source log keeps the first message and each reply as separate
 sources. Requirements names the job it understood (#1846), as it does on every
 run (#1860). A discussion with nothing to write is answered by Requirements itself, without a
 confirmation, and the turn ends with that answer (the status view's `workflow` is `discuss`,
@@ -1015,7 +1017,12 @@ command records its actual exit code `2` while retaining the ready checkpoint;
 it does not imply a lost controller or a successful action.
 
 If the controller disappears between stages, status projects
-`PAUSED_CONTROLLER_EXIT` with a concrete `--resume-paused` command. Reading
+`PAUSED_CONTROLLER_EXIT` with a concrete `--resume-paused` command. That stop,
+a stage keeper's `PAUSED_PROCESS_CLEANUP` other than the host's own refusal to
+start a provider, and the `PAUSED_STAGE_ABANDONED` that setting the attempt aside
+leaves, are AutoCode's: when their only action is a plain resume, `needs.kind` is
+`continue` with `action` `--resume-paused`, so a client takes it and never shows
+the person the flag (#4358, `autocode_interrupted_run`). Reading
 status or attaching does not rewrite the checkpoint. The next advancing CLI
 saves that pause under the existing run lock; `resume_paused()` acknowledges it
 and continues the saved stage. The checkpoint digest must still match before

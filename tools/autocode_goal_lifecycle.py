@@ -79,6 +79,7 @@ try:
     from . import autocode_limit_events as limit_events
     from . import autocode_milestones as checkpoints
     from . import autocode_native_test_names as native_test_names
+    from . import autocode_open_work as open_work
     from . import autocode_operational_change as operational_change
     from . import autocode_plan_base_guards as plan_base_guards
     from . import autocode_plan_chat as plan_chat
@@ -139,6 +140,7 @@ except ImportError:
     import autocode_limit_events as limit_events
     import autocode_milestones as checkpoints
     import autocode_native_test_names as native_test_names
+    import autocode_open_work as open_work
     import autocode_operational_change as operational_change
     import autocode_plan_base_guards as plan_base_guards
     import autocode_plan_chat as plan_chat
@@ -1151,6 +1153,10 @@ def approval_screen(state: RunState, run_dir=None) -> str:
     lines = approval_summary(state, above=False)
     if workflows.approval_note(state):
         lines += ["", workflows.approval_note(state)]
+    if state.get("workspace") and (
+        other := open_work.found(state["workspace"], open_work.plan_paths(contract["body"]))
+    ):
+        lines += ["", *open_work.note(other)]
     lines += [
         "",
         approval_view.limits(state.get("settings") or {}, state.get("iteration", 0)),
