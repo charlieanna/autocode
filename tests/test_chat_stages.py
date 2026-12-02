@@ -173,13 +173,13 @@ class RealCoreTests(unittest.TestCase):
         self.assertIsInstance(menu, stages.Menu)
         shown = str(menu)
         self.assertIn("Stages for new chats on Claude Code:", shown)
-        self.assertIn("Builder: " + HAIKU + " at medium (default)", shown)
+        self.assertIn("Builder: " + SONNET + " at medium (default)", shown)
         self.assertIn("Advice: A fast, cheaper model at medium.", shown)
         self.assertIn(f"{number(OPUS)}) {OPUS} [low, medium, high, xhigh, max]", shown)
         self.assertIn(f"The Tester lists models 1 to {len(LISTED)}.", self.history.slash("/stages", "tester 9 high"))
         self.assertIn("Type /stages STAGE N LEVEL", self.history.slash("/stages", "nobody 1 high"))
         self.assertIn(
-            "cannot run", self.history.slash("/stages", f"builder {number(SONNET)} high"), "the Tester runs Sonnet"
+            "cannot run", self.history.slash("/stages", f"builder {number(OPUS)} high"), "the Tester runs Opus"
         )
         said = self.history.slash("/stages", f"tester {number(OPUS)} high")
         self.assertIn(f"New chats run the Tester on {OPUS} at high.", said)
@@ -198,7 +198,7 @@ class RealCoreTests(unittest.TestCase):
             menu = ui._stage_menu
             self.assertEqual(("models", "Builder: choose its model"), (menu.level, menu.title()))
             self.assertEqual(LISTED, [row["model"] for row in menu.current()["options"]])
-            for key in [DOWN] * (number(OPUS) - number(HAIKU)) + [ENTER]:  # from the Builder's Haiku to Opus
+            for key in [UP] * (number(SONNET) - number(OPUS)) + [ENTER]:  # from the Builder's Sonnet up to Opus
                 ui._handle(key, asking=True)
             reason = "the Tester and the Completion Reviewer check this stage's work and run claude-opus-5-5; change both too"
             self.assertEqual(f"Not available: {reason}.", menu.note)
