@@ -1,0 +1,29 @@
+name: ci-runner-retry
+
+# A tests run that went red only because a selected job never got a runner (the hosted macOS
+# pool runs out: four master pushes on 2026-11-30 to 2026-12-02) is run again, at most twice.
+# tools/ci_runner_retry.py decides from the run's own jobs; a job that ran and failed is never
+# re-run, and ci-required still requires every selected job to pass.
+on:
+  workflow_run:
+    workflows: [tests]
+    types: [completed]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  retry:
+    if: github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    steps:
+      # workflow_run checks out the default branch, never the run's head.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Re-run jobs that never got a runner
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: python3 tools/ci_runner_retry.py --repo "$GITHUB_REPOSITORY" --run-id "$RUN_ID"
