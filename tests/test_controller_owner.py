@@ -535,7 +535,8 @@ class ControllerExitCliTests(unittest.TestCase):
         checkpoint = (run.run_dir / "state.json").read_bytes()
         view = run.status()
         self.assertEqual(owners.STATUS, view["status"], view)
-        self.assertEqual("resume", view["needs"]["kind"])
+        # An interrupted controller is AutoCode's own to continue, not the person's to resume (#4358).
+        self.assertEqual(("continue", "--resume-paused"), (view["needs"]["kind"], view["needs"].get("action")))
         self.assertIn("--resume-paused", view["next_command"])
         self.assertEqual("ended", view["controller"]["kind"])
         self.assertIsNone(view["controller"]["receipt"]["exit_code"], "An uncollected hard exit remains unknown")
@@ -570,7 +571,7 @@ class ControllerExitCliTests(unittest.TestCase):
             self.assertIsNone(view["summary"]["next_command"])
             owner.result(2)
         view = run.status()
-        self.assertEqual("resume", view["needs"]["kind"], "once the controller is gone the stop is offered again")
+        self.assertEqual("continue", view["needs"]["kind"], "once the controller is gone the stop is offered again")
         self.assertIn("--resume-paused", view["next_command"])
 
     def test_exit_with_completed_accounted_report_resumes_without_replaying_provider(self):

@@ -1076,7 +1076,8 @@ class RunViewTests(unittest.TestCase):
             run_view.needs({"status": "PAUSED_PLANNING_BUDGET", "stop_reason": "two calls"}),
         )
         self.assertEqual(
-            {"kind": "resume", "reason": "quota"}, run_view.needs({"status": "PAUSED_BUDGET", "stop_reason": "quota"})
+            {"kind": "resume", "reason": "quota", "confirmation_required": True},
+            run_view.needs({"status": "PAUSED_BUDGET", "stop_reason": "quota"}),
         )
         self.assertEqual("resume", run_view.needs({"status": "PLAN_REWORK_REQUIRED"})["kind"])
 

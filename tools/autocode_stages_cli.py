@@ -135,7 +135,7 @@ def current_backend(workspace=".", *, choose=None) -> str:
         engine = project_config.read(workspace).get("engine", (None, None))[0]
     except (OSError, ValueError):
         engine = None
-    if engine in ("codex", "claude"):
+    if engine in ("codex", "claude", "agy", "gemini"):
         return engine
     return _default_backend(choose=choose)
 
@@ -350,7 +350,7 @@ def _terminal() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
 
 
-_ENGINES = ("opencode", "codex", "claude")
+_ENGINES = ("opencode", "codex", "claude", "agy", "gemini")
 
 
 def _dest_role(key: str, suffix: str) -> str:
@@ -429,8 +429,8 @@ def _parse_run_options(run_options: list[str]) -> tuple[dict, str | None, str | 
         raise ValueError("--single-model cannot be combined with per-role model flags")
     if provider == "codex":
         raise ValueError("codex is an engine, not a provider config: run with --engine codex")
-    if engine == "claude" and provider not in (None, "claude"):
-        raise ValueError(f"engine claude runs the built-in claude provider; it cannot run --provider {provider}")
+    if engine in ("claude", "agy", "gemini") and provider not in (None, engine):
+        raise ValueError(f"engine {engine} runs the built-in {engine} provider; it cannot run --provider {provider}")
     return (
         {
             "single_model": single_model,
@@ -613,8 +613,8 @@ def cli(argv=None) -> int:
                     backend = args.backend
                 elif run_provider:
                     backend = run_provider
-                elif run_engine == "claude":
-                    backend = "claude"
+                elif run_engine in ("claude", "agy", "gemini"):
+                    backend = run_engine
                 elif run_engine in ("codex", "opencode"):
                     backend = run_engine if run_engine == "codex" else _default_backend()
                 else:
