@@ -120,6 +120,12 @@ class GateObservationTests(unittest.TestCase):
             self.assertTrue(held_attempt(view("tester"), gates))
 
 
+def summary(view):
+    """The fields that say where a run stands, for an assertion message."""
+    keys = ("status", "status_label", "needs", "next_command", "controller", "pause", "recovery", "explanation", "done")
+    return json.dumps({key: view.get(key) for key in keys}, default=str)[:4000]
+
+
 def held_attempt(view, gates):
     """A ready provider is part of this public snapshot only when its active attempt is too."""
     return any(
@@ -831,10 +837,10 @@ class PersistentHost(unittest.TestCase):
         for _ in range(8):
             if done.get("done"):
                 break
-            self.assertEqual("continue", done["needs"]["kind"], done)
+            self.assertEqual("continue", (done.get("needs") or {}).get("kind"), summary(done))
             self.dispatch(done)
             done = self.wait(lambda view: not actions.working(view))
-        self.assertTrue(done["done"], done)
+        self.assertTrue(done["done"], summary(done))
         return done
 
     def drop_viewer(self, until):
@@ -887,6 +893,8 @@ class PersistentHost(unittest.TestCase):
             **facts,
         }
         self.evidence.append({"matrix": row})
+        # Also in the job log, which stays readable where the uploaded evidence is not.
+        print("MATRIX " + json.dumps(row, sort_keys=True), file=sys.stderr)
         return row
 
     def test_s1_a_build_started_over_ssh_survives_the_connection_drop_and_completes_once(self):
@@ -1007,7 +1015,9 @@ class PersistentHost(unittest.TestCase):
         feedback = actions.message(
             seen, "Keep the plan as it is.", (seen.get("chat") or {}).get("context"), other.workspace, other.run_dir
         )
-        self.receipts.append(other.dispatch_durable(feedback, view=seen))
+        sent = other.dispatch_durable(feedback, view=seen)
+        self.receipts.append(sent)
+        self.bound(sent)
         revised = self.plan()
         self.assertNotEqual(first["observation"]["checkpoint_token"], revised["observation"]["checkpoint_token"])
         # The first session still shows the earlier plan: its approval is refused and changes nothing.
