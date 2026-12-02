@@ -243,12 +243,17 @@ class ProofFailureCliTests(CalcProject):
         self.break_sub()
         (self.root / "tests" / "test_calc.py").unlink()
         code, report, _ = self.checked()
-        self.assertEqual((1, 3, []), (code, report["defects"], report["lost_tests"]))
-        self.assertIn("Existing test files were deleted: tests/test_calc.py", report["other_failures"])
-        self.assertIn(
-            "The project suite exited 5 on the candidate with no failing test reported, and it passes on base",
-            report["other_failures"],
+        self.assertEqual((1, []), (code, report["lost_tests"]))
+        self.assertEqual(
+            [
+                "Existing test files were deleted: tests/test_calc.py",
+                "Existing tests were removed: tests/test_calc.py::test_add, tests/test_calc.py::test_sub",
+            ],
+            report["other_failures"][:2],
         )
+        # Python 3.12 and later exit 5 when a suite runs no test, which the engine fails too: one more reason.
+        self.assertEqual(len(report["other_failures"]), report["defects"])
+        self.assertIn(report["defects"], (2, 3))
 
     def test_a_change_that_stops_the_tests_from_loading_is_a_defect(self):
         for name, old, new in (
