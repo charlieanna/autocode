@@ -178,11 +178,10 @@ def _venv_view(original: Path, view: Path, pairs, record) -> None:
     sites = set()
     for site in original.glob("lib*/python*/site-packages"):
         relative = PurePosixPath(site.relative_to(original).as_posix())
-        if any((original / parent).is_symlink() for parent in (relative, *relative.parents)):
-            continue
         sites.add(relative)
         descend.update((relative, *relative.parents))
     root = os.path.normpath(original.absolute())
+    real_root = os.path.realpath(root)
     active: dict[str, Path] = {}
 
     def mirror(relative: PurePosixPath) -> None:
@@ -203,8 +202,12 @@ def _venv_view(original: Path, view: Path, pairs, record) -> None:
                     elif entry.is_symlink():
                         # A link into workspace source is re-pointed as before. An
                         # external installed package instead gets its own cache tree.
-                        mapped = _mapped(os.path.realpath(entry.path), pairs)
-                        if in_site and entry.is_dir() and mapped is None:
+                        resolved = os.path.realpath(entry.path)
+                        mapped = _mapped(resolved, pairs)
+                        in_venv = resolved == real_root or resolved.startswith(real_root + os.sep)
+                        if entry.is_dir() and (
+                            (inner in descend and (mapped is None or in_venv)) or (in_site and mapped is None)
+                        ):
                             mirror(inner)
                         else:
                             _custody_link(entry.path, target, pairs, record, within=root)

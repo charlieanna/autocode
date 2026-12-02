@@ -81,6 +81,59 @@ class ProofIsolationTests(unittest.TestCase):
                 self.assertTrue(list((copied / package).rglob("*.pyc")))
             self.assertEqual((copied / "linked").resolve(), (copied / "linked/nested/loop").resolve())
 
+    def test_symlinked_site_packages_and_parent_directories_have_local_caches(self):
+        for linked_part in ("site-packages", "python", "inside-venv"):
+            with self.subTest(linked_part=linked_part), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder).resolve()
+                live, tree = root / "live", root / "tree"
+                subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(live / ".venv")], check=True)
+                site = next((live / ".venv/lib").glob("python*/site-packages"))
+                (site / "dependency").mkdir()
+                (site / "dependency/__init__.py").write_text("value = 42\n")
+                linked = site.parent if linked_part == "python" else site
+                outside = (live / ".venv/internal-site") if linked_part == "inside-venv" else root / "external"
+                linked.rename(outside)
+                linked.symlink_to(outside, target_is_directory=True)
+                tree.mkdir()
+                dependencies.expose_venv(live / ".venv", tree / ".venv", live=[live], tree=tree)
+                env = dict(os.environ)
+                for key in ("PYTHONDONTWRITEBYTECODE", "PYTHONPATH", "PYTHONPYCACHEPREFIX"):
+                    env.pop(key, None)
+                result = subprocess.run(
+                    [str(tree / ".venv/bin/python"), "-c", "import dependency; print(dependency.value)"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertEqual("42", result.stdout.strip())
+                self.assertFalse(list(outside.rglob("__pycache__")))
+                copy_site = next((tree / ".venv/lib").glob("python*/site-packages"))
+                self.assertTrue(list((copy_site / "dependency").glob("__pycache__/*.pyc")))
+
+    def test_site_packages_linked_to_workspace_source_uses_the_proof_copy(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            live, tree = root / "live", root / "tree"
+            subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(live / ".venv")], check=True)
+            for project, value in ((live, "live"), (tree, "proof")):
+                (project / "src/editable").mkdir(parents=True)
+                (project / "src/editable/__init__.py").write_text(f"value = {value!r}\n")
+            site = next((live / ".venv/lib").glob("python*/site-packages"))
+            site.rmdir()
+            site.symlink_to(live / "src", target_is_directory=True)
+            dependencies.expose_venv(live / ".venv", tree / ".venv", live=[live], tree=tree)
+            env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+            env.pop("PYTHONPATH", None)
+            result = subprocess.run(
+                [str(tree / ".venv/bin/python"), "-c", "import editable; print(editable.value)"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertEqual("proof", result.stdout.strip())
+
     def test_an_installed_link_chain_into_source_points_at_the_proof_tree(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder).resolve()
