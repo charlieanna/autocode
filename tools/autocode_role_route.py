@@ -45,11 +45,13 @@ try:
     from . import autocode_role_transport as role_transport
     from . import autocode_roles as roles
     from . import autocode_route_backend as route_backend
+    from . import autocode_route_fit as route_fit
     from . import autocode_stage_roles as stage_roles
 except ImportError:
     import autocode_role_transport as role_transport
     import autocode_roles as roles
     import autocode_route_backend as route_backend
+    import autocode_route_fit as route_fit
     import autocode_stage_roles as stage_roles
 
 # The origins a choice writes when it makes one; the rest (``quota_assigned``,
@@ -240,6 +242,16 @@ def _named(args, role, models) -> bool:
         # (autocode_configure.configure_joint).
         or any(getattr(args, name, None) for name in ALSO_NAMED_BY.get(role, ()))
     )
+
+
+def normalize_default_efforts(args):
+    """Preserve an explicit model-default choice as a role marker until its route is built."""
+    defaults = set(getattr(args, "_default_effort_roles", ()) or ())
+    for role in route_fit.FLAGGED_ROLES:
+        if getattr(args, f"{role}_reasoning_effort", None) == "default":
+            defaults.add(role)
+            setattr(args, f"{role}_reasoning_effort", None)
+    args._default_effort_roles = tuple(sorted(defaults))
 
 
 def record_efforts(args, settings, *, fresh):

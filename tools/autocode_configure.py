@@ -941,14 +941,7 @@ def configure(args, state: RunState, *, planning, milestones, autopilot, opencod
     provenance = evidence_provenance.configured(state.get("settings") or {}, getattr(args, "evidence_provenance", None))
     if opencode is None:
         opencode = autocode_opencode
-    # "default" is a real per-role choice, not a provider reasoning variant. Keep
-    # its provenance while representing the launch value as None throughout routing.
-    default_efforts = set(getattr(args, "_default_effort_roles", ()) or ())
-    for role in route_fit.FLAGGED_ROLES:
-        if getattr(args, f"{role}_reasoning_effort", None) == "default":
-            default_efforts.add(role)
-            setattr(args, f"{role}_reasoning_effort", None)
-    args._default_effort_roles = tuple(sorted(default_efforts))
+    role_route.normalize_default_efforts(args)
     started = bool(state.get("settings") or state.get("sessions") or state.get("history"))
     _check_review_choices(state.get("settings") or {}, args, started=started)
     if getattr(args, "review_routing", None) == "combined" and getattr(args, "milestone_checkpoints", False):

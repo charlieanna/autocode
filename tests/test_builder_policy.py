@@ -683,7 +683,10 @@ class PolicyTests(unittest.TestCase):
             "model_pinned": True,
         }
         state["settings"]["roles"]["tester"] = copy.deepcopy(checker)
-        dispatch.enforce_cross_model_verification(state)
+        # A legacy run may already hold two OpenAI models on different tools. The
+        # mixed-backend guard refuses that family before and after the retry.
+        with self.assertRaises(policy.s.Paused):
+            dispatch.enforce_cross_model_verification(state)
         policy.failure(state, "e1", "failure")
         self.assertEqual("escalate", policy.failure(state, "e2", "failure"))
         self.assertEqual("gpt-6-sol", state["settings"]["roles"]["builder"]["model"])

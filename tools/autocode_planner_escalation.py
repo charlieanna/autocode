@@ -82,10 +82,12 @@ def _offered(rungs, available):
         return [list(rung) for rung in rungs]
     available = sorted(model for model in available if isinstance(model, str))
     kept = []
+    seen = set()
     for model, effort, label in rungs:
         spelled = model if model in available else _same_model(model, available)
-        if spelled:
+        if spelled and (spelled, effort) not in seen:
             kept.append([spelled, effort, label])
+            seen.add((spelled, effort))
     return kept
 
 
