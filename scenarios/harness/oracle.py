@@ -105,6 +105,67 @@ def test_names(root: Path) -> set[str]:
     return names
 
 
+def superseded_tests(run: dict | None) -> set[str]:
+    """Names of the original tests the approved plan replaces (``supersedes``, AGENTS.md 2026-11-13).
+
+    The Builder may rename or remove such a test, so it is not a test that disappeared. The names come
+    from the last plan the driver approved for the person, read from the file ``autocode plan --export``
+    wrote at that approval stop (harness.plan_round_trip): the plan the person approved, not a report
+    of the run. Each is the test's own name (``test_x`` from ``TestCase.test_x`` or ``file::test_x``).
+    """
+    gates = [
+        gate
+        for gate in (run or {}).get("approvals") or ()
+        if isinstance(gate, dict) and gate.get("gate") == "approve_plan" and isinstance(gate.get("plan_file"), dict)
+    ]
+    if not gates:
+        return set()
+    try:
+        contract = _plan_contract(Path(gates[-1]["plan_file"]["file"]).read_text(encoding="utf-8"))
+    except (KeyError, OSError, TypeError, ValueError):
+        return set()
+    names = set()
+    for row in contract.get("acceptance_criteria") or ():
+        for entry in (row.get("supersedes") or ()) if isinstance(row, dict) else ():
+            test = str(entry.get("test") or "") if isinstance(entry, dict) else ""
+            test = re.sub(r"\[.*\]$", "", test.split("::")[-1]).split(".")[-1].strip()
+            if test:
+                names.add(test)
+    return names
+
+
+def _plan_contract(text: str) -> dict:
+    """The contract of a plan file: the JSON block after its marker, or legacy ``---`` front matter."""
+    lines = text.removeprefix("\ufeff").replace("\r\n", "\n").split("\n")
+    if lines[0].rstrip() == "---":
+        start, closing = 0, "---"
+    else:
+        start = lines.index("<!-- autocode-plan-contract -->") + 1
+        closing = lines[start].rstrip().removesuffix("json")
+    end = next(index for index in range(start + 1, len(lines)) if lines[index].rstrip() == closing)
+    contract = json.loads("\n".join(lines[start + 1 : end])).get("contract")
+    if not isinstance(contract, dict):
+        raise ValueError("plan file has no contract")
+    return contract
+
+
+def kept_tests_check(missing, run: dict | None, *, removed: str = "removed") -> Check:
+    """``existing_tests_kept``: no original test disappeared, except one the approved plan replaces.
+
+    ``missing`` names the original tests not found in the delivered project; a name the plan's
+    ``supersedes`` lists (by its own name, or as the end of a runner's qualified name) is allowed.
+    """
+    replaced = superseded_tests(run)
+
+    def allowed(name: str) -> bool:
+        return name in replaced or any(
+            name.endswith(mark + test) for test in replaced for mark in ("/", " ", "::", ".")
+        )
+
+    left = sorted(name for name in missing if not allowed(name))
+    return Check("existing_tests_kept", not left, f"{removed}: {left}" if left else "")
+
+
 def non_stdlib_imports(project: Path) -> list[str]:
     """Imports that are neither standard library nor part of the project."""
     # Top-level modules and directories (namespace packages included) are the project's own code.
@@ -423,7 +484,7 @@ def escalation_checks(
     ]
 
 
-def python_change_checks(project: Path, scenario, package: str) -> list[Check]:
+def python_change_checks(project: Path, scenario, package: str, *, run: dict | None = None) -> list[Check]:
     """Standard checks for a change to an existing Python project with a seed and hidden tests.
 
     The project's tests pass, the hidden tests pass, no existing test was removed,
@@ -451,14 +512,14 @@ def python_change_checks(project: Path, scenario, package: str) -> list[Check]:
                 else f"original-code check did not complete normally: {tail(against_seed)}",
             )
         )
-    missing = sorted(test_names(scenario.seed / "tests") - test_names(project / "tests"))
-    checks.append(Check("existing_tests_kept", not missing, f"removed: {missing}" if missing else ""))
+    missing = test_names(scenario.seed / "tests") - test_names(project / "tests")
+    checks.append(kept_tests_check(missing, run))
     foreign = non_stdlib_imports(project)
     checks.append(Check("stdlib_only", not foreign, "; ".join(foreign)))
     return checks
 
 
-def _native_change_checks(project: Path, scenario, package: str, runner: str) -> list[Check]:
+def _native_change_checks(project: Path, scenario, package: str, runner: str, run_record=None) -> list[Check]:
     from .native_tests import execute
 
     checks = []
@@ -476,8 +537,7 @@ def _native_change_checks(project: Path, scenario, package: str, runner: str) ->
         if (project / "node_modules").is_dir() and not (seed / "node_modules").exists():
             (seed / "node_modules").symlink_to((project / "node_modules").resolve(), target_is_directory=True)
         original = execute(seed, runner, run)
-    missing = sorted(original.names - suite.names)
-    checks.append(Check("existing_tests_kept", not missing, f"removed or skipped: {missing}" if missing else ""))
+    checks.append(kept_tests_check(original.names - suite.names, run_record, removed="removed or skipped"))
     required = [match[1] for text in scenario.fake_criteria.values() if (match := re.search(r"test:\s*(\w+)", text))]
     observed = lambda name, rows: any(
         row == name or row.endswith("/" + name) or row.endswith(" " + name) for row in rows
@@ -551,16 +611,18 @@ def _native_change_checks(project: Path, scenario, package: str, runner: str) ->
     return checks
 
 
-def go_change_checks(project: Path, scenario, package: str) -> list[Check]:
+def go_change_checks(project: Path, scenario, package: str, *, run: dict | None = None) -> list[Check]:
     """Check native Go suites, hidden behavior, retained guards and original-source regression."""
-    return _native_change_checks(project, scenario, package, "go")
+    return _native_change_checks(project, scenario, package, "go", run)
 
 
-def node_change_checks(project: Path, scenario, package: str, *, runner: str = "node") -> list[Check]:
+def node_change_checks(
+    project: Path, scenario, package: str, *, runner: str = "node", run: dict | None = None
+) -> list[Check]:
     """The same independent checks for node:test or pinned TypeScript/Vitest."""
     if runner not in {"node", "vitest"}:
         raise ValueError("node_change_checks runner must be node or vitest")
-    return _native_change_checks(project, scenario, package, runner)
+    return _native_change_checks(project, scenario, package, runner, run)
 
 
 def named_proof_checks(record: dict | None, scenario=None) -> list[Check]:

@@ -68,7 +68,7 @@ CONNECTIONS = {
 
 
 class EngineTests(unittest.TestCase):
-    """The extension's applyEngine rules (vscode-extension/src/settings.ts)."""
+    """How ``--engine`` and ``--provider`` combine in a chat's saved options."""
 
     def test_an_engine_replaces_the_last_one_and_moves_the_provider_with_it(self):
         options = ["--max-iterations", "3", "--engine=opencode", "--provider", "kilocode"]

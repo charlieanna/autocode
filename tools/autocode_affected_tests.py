@@ -31,12 +31,14 @@ from pathlib import Path, PurePosixPath
 try:
     from . import autocode_dependency_dirs as dependency_dirs
     from . import autocode_package_scope as package_scope
+    from . import autocode_project_kinds as project_kinds
     from . import autocode_proof_stability as proof_stability
     from . import autocode_python_test_roles as role_policy
     from . import autocode_python_tests as python_tests
 except ImportError:
     import autocode_dependency_dirs as dependency_dirs
     import autocode_package_scope as package_scope
+    import autocode_project_kinds as project_kinds
     import autocode_proof_stability as proof_stability
     import autocode_python_test_roles as role_policy
     import autocode_python_tests as python_tests
@@ -429,7 +431,7 @@ def _resolve_test_id(
 
     # unittest format: module.Class.method, module.Class::method, optional " (subtest)" or "[param]"
     cleaned = re.sub(r"\s+\(.*\)$", "", test_id)
-    cleaned = re.sub(r"\[.*\]$", "", cleaned)
+    cleaned = project_kinds.strip_test_parameters(cleaned)
     parts = cleaned.replace("::", ".").split(".")
     for k in range(len(parts) - 1, 0, -1):
         prefix = ".".join(parts[:k])

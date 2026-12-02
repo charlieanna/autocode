@@ -15,7 +15,12 @@ PR template asks for an entry here; a change without one is incomplete.
   against a scripted AutoCode (the real agent-step command line and MCP server, answering at once) and
   checks that the agent stops for the person's questions and plan, looks up repository facts, starts
   promptly and waits while a run works ([Agent conformance](docs/agent-conformance.md)).
-
+- **`autocode setup` offers to add AutoCode to Claude Code, Codex and Cursor (#4299).** In a terminal it lists
+  the coding agents it finds and asks once before adding AutoCode's skill (`~/.claude/skills/autocode`,
+  `~/.agents/skills/autocode`) and MCP server (`claude mcp add --scope user`, `codex mcp add`,
+  `~/.cursor/mcp.json`), so you can ask for AutoCode by name in the agent you already use. `--json` reports
+  the changes as `agents` and makes none; `autocode doctor` shows an `agents` line
+  ([what it adds](docs/agent-step.md#add-autocode-to-your-agents-with-setup)). The README now starts there.
 - **Outer-agent investigation context handoff (`--agent-context`, `agent-step --context`, MCP `context`).** When a coding session in Antigravity, Cursor, Claude Code or Codex analyzes a bug or inspects code before handing off to AutoCode, it can pass observed reproductions, stack traces, `path:line` notes and root-cause hypotheses in `context` alongside the person's own request in `brief` ([agent step](docs/agent-step.md)). Planning stages receive the findings as advisory `outer_agent_context` to avoid rediscovery while keeping human requirement obligations uncontaminated by unconfirmed model hypotheses.
 - **`autocode usage stats`: what AutoCode's checks caught.** Across your live runs it counts the
   problems the Tester, Completion Reviewer and runner checks found and the Builder fixed, plans and
@@ -51,6 +56,30 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **A report repair whose provider ended the call is retried, not stranded.** A read-only report repair that
+  exited without a confirmed result (a provider wrapper that exited 1) ended the run with no action, after its
+  build and proof had passed. It is now retried within the remaining report-repair allowance, as a timed-out
+  repair already was, when its source is unchanged and no completed turn may hold a result (#4339).
+- **The regression proof runs the detected suite with the environment the approved plan declares.** When every
+  approved command for the detected runner starts with the same `env NAME=value` (a Go project whose tests build
+  only with `GOARCH=amd64`), the proof, its run of the original code and every command derived from that suite
+  now run with it, in their own processes. Before, the proof ran plain `go test`, failed to build, and Completion
+  asked the person to configure the runner, which no answer could do (#4327).
+- **`autocode report-check` names a Tester's changed-line decision the runner would refuse.** An accepted
+  `missing_test`, an empty reason or no evidence in `changed_code_exceptions` passed the check and was refused
+  only after the stage finished; the check and the runner now name the same defect in the same words (#4318).
+- **Approving an approach starts the job Requirements named.** When Requirements asked only how to do the
+  task (no assumptions to confirm), answering `plan` went on to planning with no job named, so the run and
+  its report had no workflow kind (#4321). The scenario oracle also accepts an original test that the
+  approved plan lists as replaced, as the 2026-11-13 decision allows.
+- **`autocode runs --all --json` no longer rehashes AutoCode's own sources once per listed run** (#4305).
+- **A task that lists a criterion by its wording is assigned with the criterion's id.** A review's next task
+  (and a plan's first task) lists the criteria it owns by id. One that wrote a criterion's full approved wording
+  there was refused with "Task criteria must reference the approved brief", which did not say what to list, and a
+  run paused after its report repairs repeated the same answer. That wording now names its criterion; any other
+  entry is refused with the approved ids to list, and `autocode report-check` names it before the stage finishes.
+
+- **Agent-client rough edges from a Cursor run** ([agent step](docs/agent-step.md)): right after an answer or approval, `agent-step` no longer hands back the saved checkpoint's `--no-chat` command (which would start a second controller) while its background work picks the run up; it says the run continues in the background (#4302). A running run's status view no longer shows the stop reason of the question it just settled (#4303). `autocode doctor` no longer says "not ready" for a Codex billing override when new runs don't use the Codex engine; it is a warning (#4304). The skill's wait examples fit Cursor's 30-second shell limit and say how to pick a wait for each client (#4306). An `agent-step` summary names the stop's token as `token`, with the variable a `-` reads it from, for an answer or an approval alike (#4317), and `answer` takes the `QUESTION_ID=TEXT` and `--resolver-token` shape the view's `next_command` writes (#4314). A decision passed on while the controller that saved the stop is still exiting waits for it, instead of being refused with "Existing run process N is active" (#4330). The protected-test check no longer blames a change for a package or module that did not build or import on the unchanged base either (Go's `[build failed]`, a Python module that does not import), which ended runs (#4326).
 - **A combined review's file citations are tidied and named as a separate Tester's are.** A file cited beside a
   listed check (`README.md` next to `check:8`) is dropped before the evidence gate on the fast lane's combined
   review too, not only on a separate Tester's report; `autocode report-check` now names a criterion that cites only
@@ -91,6 +120,11 @@ PR template asks for an entry here; a change without one is incomplete.
   macOS app started the controller as a script (both removed in #3109); run `autocode`
   instead. The docs no longer mention `autocode dashboard --provider` or the dashboard's
   model pickers.
+- **Code that only the retired browser dashboard used.** Its Planner draft contract and
+  `continuous-planner-contract.schema.json`, its conversation dispatch writers and route checks,
+  its role catalogue, the `updated_at` run-state key and a loader path for `providers/opencode.py`
+  are gone. Conversation handoffs and journals the dashboard saved still load and validate, and
+  `--conversation-handoff` works as before.
 
 ### Fixed
 

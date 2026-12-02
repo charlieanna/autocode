@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 import autocode_approach_sketch as approach_sketch
+import autocode_requirements_chat as requirements_chat
 import autocode_requirements_handoff as handoff
 import autocode_requirements_review as review
 
@@ -121,6 +122,34 @@ class ApproachSketchTests(unittest.TestCase):
         self.assertEqual(review.CONFIRMED_BY_REVIEW, confirmed["source"])
         self.assertEqual(review.NEXT, state["next_stage"])
         self.assertEqual([], review.questions(state))
+
+    def test_approving_an_approach_with_no_assumptions_starts_the_job_requirements_named(self):
+        # #4321: an approach-only review approved with "plan" left the run's job unnamed (workflow None),
+        # because the start after approval looked only for confirmed assumptions.
+        for job, kind in (("build", "build"), ("bugfix", "bugfix")):
+            with self.subTest(job=job):
+                state, _ = self.accept(handoff_report({**SKETCH, "alternatives": [ALTERNATIVE]}, job=job))
+                question = review.review_question(state)
+                state["answers"] = {question["id"]: {"text": "plan"}}
+                with patch.dict(
+                    sys.modules, {"autocode_assumption_ledger": test_requirements_review.SettingTests._ledger_stub()}
+                ):
+                    requirements_chat.after_answers(state, queue=lambda *args, **kwargs: None)
+                self.assertEqual(kind, state["workflow"]["kind"])
+                self.assertEqual("requirements_gather", state["workflow"]["named_by"])
+                self.assertTrue(state["workflow"]["requirements_approved"])
+                self.assertEqual(review.NEXT, state["next_stage"])
+
+    def test_a_correction_of_an_approach_names_no_job(self):
+        state, _ = self.accept(handoff_report({**SKETCH, "alternatives": [ALTERNATIVE]}, job="bugfix"))
+        question = review.review_question(state)
+        state["answers"] = {question["id"]: {"text": "Send it two days before instead"}}
+        with patch.dict(
+            sys.modules, {"autocode_assumption_ledger": test_requirements_review.SettingTests._ledger_stub()}
+        ):
+            requirements_chat.after_answers(state, queue=lambda *args, **kwargs: None)
+        self.assertIsNone(state["workflow"]["kind"])
+        self.assertEqual(review.STAGE, state["next_stage"])
 
     def test_naming_an_alternative_confirms_it_without_running_requirements_again(self):
         state, _ = self.accept(handoff_report({**SKETCH, "alternatives": [ALTERNATIVE]}))

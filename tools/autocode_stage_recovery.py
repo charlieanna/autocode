@@ -269,10 +269,31 @@ TIMEOUT_ARCHIVED_VALIDATION = "Timed-out implementation automatically archived"
 
 
 def automatically_recover_report_repair_timeout(state: RunState, run_dir, workspace, error):
-    """Retire only a proven stopped repair; never replay its completed owner."""
+    """Retire only a proven stopped repair; never replay its completed owner.
+
+    A repair stops this way when it times out, or when its provider ends the call without a confirmed
+    result (a wrapper that exited 1, #4339). Either way it is report-only and read-only: it cannot have
+    changed the source, which is checked, so its remaining bounded allowance is retried. An ended call
+    that does not qualify keeps its own pause, never a new one.
+    """
     record = state.get("active_stage") or {}
-    if not record.get("report_only") or not record.get("timed_out"):
+    ended = getattr(error, "status", None) == "PAUSED_PROVIDER_UNCERTAIN" and not record.get("timed_out")
+    if not record.get("report_only") or not (record.get("timed_out") or ended):
         return False
+    if ended:
+        try:
+            return _recover_stopped_report_repair(state, run_dir, workspace, error, ended=True)
+        except support.Paused as held:
+            if held.status == "PAUSED_RESOLVER_OPERATIONAL":
+                return False
+            raise
+    return _recover_stopped_report_repair(state, run_dir, workspace, error)
+
+
+def _recover_stopped_report_repair(state: RunState, run_dir, workspace, error, *, ended=False):
+    record = state.get("active_stage") or {}
+    # A failed turn of an ended call delivered nothing; only a completed one may hold a result.
+    terminal = ("turn.completed",) if ended else ("turn.completed", "turn.failed")
     if (run_dir / "pause-requested").exists():
         raise support.Paused("PAUSED_REQUESTED", "Pause requested; timed-out report repair retained")
     if interventions.pending(run_dir):
@@ -304,9 +325,9 @@ def automatically_recover_report_repair_timeout(state: RunState, run_dir, worksp
         records.assert_stage_stopped(record)
         if not Path(record["events"]).is_file():
             stop("the repair event log is missing")
-        if any(
-            event.get("type") in ("turn.completed", "turn.failed") for event in support.events(record["events"])
-        ) or (not records.stage_supports_sessions(state, record) and Path(record["output"]).is_file()):
+        if any(event.get("type") in terminal for event in support.events(record["events"])) or (
+            not records.stage_supports_sessions(state, record) and Path(record["output"]).is_file()
+        ):
             stop("a terminal response raced the timeout; retain it for reconciliation")
         before = records.read_json(Path(record["before_ref"]))
         after = source_scope.snapshot(workspace, state, base_snapshot=support.snapshot)

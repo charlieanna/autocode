@@ -27,6 +27,7 @@ try:
     from . import autocode_follow_up as follow_up
     from . import autocode_launch_inputs as launch_inputs
     from . import autocode_package_scope as package_scope
+    from . import autocode_plan_environment as plan_environment
     from . import autocode_regression_state as regression_state
     from . import autocode_run_base as run_base
     from . import autocode_test_environment as test_environment
@@ -38,6 +39,7 @@ except ImportError:
     import autocode_follow_up as follow_up
     import autocode_launch_inputs as launch_inputs
     import autocode_package_scope as package_scope
+    import autocode_plan_environment as plan_environment
     import autocode_regression_state as regression_state
     import autocode_run_base as run_base
     import autocode_test_environment as test_environment
@@ -169,6 +171,8 @@ def select_suite(state: RunState, workspace: Path, run_dir: Path, *, all_due: bo
     if "package" in settings:
         detection.update(package_scope.detection(settings))
     framework = framework or verify.detect_framework(workspace, python=python, **detection)
+    # The approved plan's environment for the detected suite (#4327); a typed command keeps its own.
+    framework = plan_environment.for_run(state, framework, typed=command)
 
     suite = options.get("test_command") or (framework.suite if framework else None)
     if not suite:

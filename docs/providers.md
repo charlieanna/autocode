@@ -76,9 +76,8 @@ their evidence and usage; they require verified cleanup before a retry. Older
 marker-only access passes remain readable, but their historical probe usage
 cannot be reconstructed from the marker.
 
-The dashboard's separate conversation/intake transports and explicitly invoked
-standalone provider probes use other launch paths; this task-owned boundary does
-not qualify them.
+Explicitly invoked standalone provider probes use other launch paths; this
+task-owned boundary does not qualify them.
 
 The owner chose this macOS fallback in
 [#1195](https://github.com/charlieanna/autocode/issues/1195) (delivered by
@@ -177,7 +176,7 @@ model unless `--requirements-model` explicitly changes it.
 Override execution roles with `--task-planner-model`, `--builder-model`,
 `--tester-model`, or `--completion-model` using a provider/model ID from `opencode models`, including
 `openai/…` with an OpenCode OpenAI connection (a ChatGPT login or an OpenAI API key). Saved runs retain their original role
-engines and sessions; no existing run is migrated by a dashboard selection.
+engines and sessions; no existing run is migrated by a later model choice.
 If an account offers only one model, `--single-model MODEL` assigns it to all
 roles and permits same-model verification. The roles still run in separate
 sessions and all normal evidence, approval and completion gates remain active,

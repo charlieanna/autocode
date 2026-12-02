@@ -32,6 +32,7 @@ from typing import Any
 
 try:
     from . import autocode_package_scope as package_scope
+    from . import autocode_project_kinds as project_kinds
     from . import autocode_project_memory as memory
     from . import autocode_project_memory_interface as memory_interface
     from . import autocode_util as util
@@ -39,6 +40,7 @@ try:
     from . import autocode_workspaces as workspaces
 except ImportError:
     import autocode_package_scope as package_scope
+    import autocode_project_kinds as project_kinds
     import autocode_project_memory as memory
     import autocode_project_memory_interface as memory_interface
     import autocode_util as util
@@ -465,7 +467,7 @@ def _test_affected_by_paths(test_id: str, changed_paths: set[str], framework_nam
         if any(p.endswith("/" + file_part) for p in changed_paths):
             return True
     cleaned = re.sub(r"\s+\(.*\)$", "", test_id)
-    cleaned = re.sub(r"\[.*\]$", "", cleaned)
+    cleaned = project_kinds.strip_test_parameters(cleaned)
     parts = cleaned.replace("::", ".").split(".")
     # Match module prefixes (e.g. tests.test_flaky.FlakyTests.test_a -> tests/test_flaky.py)
     candidates: set[str] = set()

@@ -34,6 +34,12 @@ offers) and `pull_request` (a finished run's pull request step), with the `progr
 waits for approval, the `plan` as `autocode --show-goal` prints it. The agent
 shows you these at each stop.
 
+The summary's `token` is the token the stop's step takes, whichever the stop (`needs.token`
+for an approval, `needs.resolver_token` for an answer), and `token_variable` names the
+environment variable a `-` reads it from; both are null while the run works or needs no token.
+`answer` also takes `QUESTION_ID=TEXT` and `--resolver-token`, the shape the view's
+`next_command` writes.
+
 - **Plan approval** (`needs.kind` `approve_plan`) takes `needs.token` from the view
   whose plan you approved. Approval authorizes AutoCode to change files, so the
   agent approves only when you say so; a token from an older plan is refused.
@@ -79,11 +85,17 @@ A new run takes its start flags from the core's own lists: with the start flags 
 MCP `mode`, an id from `autocode modes list`: `auto`, the default, where AutoCode picks
 the lane from the first plan; `full`, the Slow lane; `fast`, the Fast lane; `plan`, Plan
 only; `review`, Review only), and of the default place a new chat in the folder works (`autocode worktrees list`): in a Git checkout,
-a worktree and branch of its own. Requirements checks your request against the repository:
+a worktree and branch of its own. When you ask your coding agent to delegate a task to AutoCode, the skill and MCP
+instructions have it dispatch at once, with your request, the conversation that led to it and the terminal output
+or stack trace already visible, without exploring or reading the repository first or attempting a preliminary
+fix (Requirements inspects the repository itself) and without editing files in the workspace before starting a run
+or while a run is working. Requirements checks your request against the repository:
 when open questions, unconfirmed assumptions, approach alternatives or cross-repository
-scope need your decision, the run stops at `answer` so you can discuss codebase tradeoffs
-with your coding agent and reply (including saying *"use the recommended defaults"* for
-questions that carry a `proposed_default`); when nothing is left open, it moves straight
+scope need your decision, the run stops at `answer` so you can still discuss codebase tradeoffs
+with your coding agent and reply (including saying *"default"* or *"use the recommended defaults"* for
+questions that carry a `proposed_default`: a reply of *"default"* is expanded into each question's
+`proposed_default` in one call, and the agent asks you for any question whose `proposed_default` is empty);
+when nothing is left open, it moves straight
 into its own worktree, prepares the plan and stops at `approve_plan`, keeping spec-first
 protected acceptance tests. If you already discussed the task in chat before starting AutoCode,
 the agent passes that conversation as it happened (`start --conversation`, MCP
@@ -112,6 +124,10 @@ process, and returns at once with `working: true`. While `working` is true the
 other fields describe a run still at work: there is nothing to decide yet. Read
 the status again, with a wait (`--wait SECONDS`, MCP `wait_seconds`) shorter than
 the agent's own tool time limit, until `working` is false, then act on that stop.
+For example, Cursor moves a shell command to the background after 30 seconds, so
+`--wait 25` there; Claude Code's Bash tool allows two minutes by default, so up to
+`--wait 100`. The MCP route is free of the shell's limit; keep `wait_seconds` under
+the client's own tool-call limit.
 Every advancing call takes the same wait, so a short task can still finish in one
 call. While a run works, a call that would advance it again, its evidence, and a
 new start in the same workspace are refused, never queued. The background process
@@ -128,6 +144,30 @@ done`) and `progress` counts up from 1, with no `total`, since how long the work
 takes is unknown. A client that resets its tool timeout on progress can then wait
 longer than that timeout in one call; any client can show the line to the person.
 A call without a token gets no notifications.
+
+## Add AutoCode to your agents with setup
+
+`autocode setup` does this once for every coding agent it finds. In a terminal it lists
+Claude Code, Codex and Cursor where it finds them, says whether each already has
+AutoCode, then lists every change it would make and asks once before making any:
+
+- **Claude Code:** the skill in `~/.claude/skills/autocode` (`$CLAUDE_CONFIG_DIR/skills`
+  when that is set; nothing when the plugin below already carries it), and the MCP server
+  at user scope, through Claude Code's own `claude mcp add --scope user autocode -- autocode mcp`.
+- **Codex:** the skill in `~/.agents/skills/autocode`, the user skills folder Codex and other
+  agents read, and the MCP server, through `codex mcp add autocode -- autocode mcp`.
+- **Cursor:** the MCP server in `~/.cursor/mcp.json`, keeping every other entry there. A file
+  that is not a JSON object is reported and left as it is.
+
+The MCP entries name `autocode` by its full path, since an app opened from the desktop may not
+have your shell's `PATH`. The skill written is the one your installed AutoCode ships, so after an
+upgrade `autocode setup` offers to replace an older copy. Restart an agent that was already open
+so it loads AutoCode. `autocode setup --json` and a setup run outside a terminal change nothing in
+your agents; `--json` reports each change as `agents`. `autocode doctor` shows whether each agent
+it finds has AutoCode (its `agents` line) and names `autocode setup` when one does not.
+
+The agent starts AutoCode only when you ask for it by name: the skill says so, and a run uses your
+model account.
 
 ## Claude Code plugin
 
@@ -171,7 +211,7 @@ the reason on stderr:
 ```sh
 STEP="autocode agent-step"
 $STEP start "Add a --json flag to the report command"
-$STEP status --wait 50
+$STEP status --wait 25
 AUTOCODE_RESOLVER_TOKEN=TOKEN $STEP answer QUESTION_ID "Use snake_case keys" --token -
 $STEP revise "Keep the old text output as the default"
 AUTOCODE_APPROVE_GOAL_TOKEN=TOKEN $STEP approve -

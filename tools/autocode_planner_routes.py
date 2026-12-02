@@ -2,37 +2,20 @@
 
 This policy applies to conversations using this profile. It does not replace
 AutoCode's global defaults or modify routes saved by unrelated task runs.
-The module is pure domain logic and never imports the dashboard or controller.
+The module is pure domain logic and never imports the controller.
 """
 
 from __future__ import annotations
 
 from copy import deepcopy
 
-try:
-    from . import autocode_model_identity as model_identity
-except ImportError:
-    import autocode_model_identity as model_identity
-
 SOL_PLANNER_MODEL = "openai/gpt-6-sol"
 GLM_REVIEW_MODEL = "zai-coding-plan/glm-5.3"
 ASTRA_VISUAL_MODEL = "openai/gpt-6-astra"
 
 
-class PlannerDispatchError(ValueError):
-    """A Planner dispatch or structured result failed; safe to display, evidence retained."""
-
-    def __init__(self, message, *, stage="planner", evidence=None):
-        super().__init__(message)
-        self.stage = stage
-        self.evidence = evidence
-
-
-class PlannerRouteError(PlannerDispatchError):
-    """The configured routes are malformed or violate verifier independence."""
-
-    def __init__(self, message):
-        super().__init__(message, stage="route_policy")
+class PlannerRouteError(ValueError):
+    """The configured routes are malformed."""
 
 
 def _route(model, effort):
@@ -52,78 +35,12 @@ MANDATED_ROUTES = {
     "completion": _route(GLM_REVIEW_MODEL, "high"),
     "visual_review": _route(ASTRA_VISUAL_MODEL, "high"),
 }
-POLICY_ROLES = (
-    "planner",
-    "builder",
-    "resolver",
-    "architect",
-    "plan_reviewer",
-    "validation",
-    "completion",
-    "visual_review",
-)
-VERIFIER_ROLES = ("architect", "plan_reviewer", "validation", "completion")
-NONVISUAL_ROLES = (
-    "requirements_gatherer",
-    "planner",
-    "builder",
-    "resolver",
-    "architect",
-    "plan_reviewer",
-    "validation",
-    "completion",
-)
-
-# Usage/time/idle/tool/iteration caps are disabled (None/0 = unlimited, matching
-# the runner's execution-limits convention) while semantic safety checks are
-# retained: the deny-all tool-free Planner session, route validation
-# and cross-model verifier separation below.
-DISPATCH_LIMITS = {
-    "usage_cap": None,
-    "time_cap_seconds": 0,
-    "idle_timeout_seconds": 0,
-    "iteration_ceiling": None,
-    "tool_policy": "deny-all",
-    "semantic_safety": ("deny_all_tools", "route_policy", "cross_model_verification"),
-}
-
-
-def caps_disabled():
-    """The Planner dispatch cap configuration: everything disabled, safety kept."""
-    return dict(DISPATCH_LIMITS)
-
-
-def conversation_planner_routes():
-    """The routes this pipeline adds to a conversation's configured_routes."""
-    return {"planner": deepcopy(MANDATED_ROUTES["planner"])}
-
-
-def visual_review_route():
-    """Default visual-review route; selecting it does not establish visual evidence."""
-    return deepcopy(MANDATED_ROUTES["visual_review"])
-
-
-def select_visual_review_route(route=None):
-    """Validate an explicit visual route, or use the default when omitted."""
-    candidate = visual_review_route() if route is None else route
-    return enforce_route_policy({"visual_review": candidate})["visual_review"]
-
 
 # Fresh runner-configuration boundary: runner role names mapped to their
 # shared-policy roles.  Saved runs keep their persisted pins as immutable
 # history; only newly constructed role settings (a new run or the fresh half
 # of a joint configuration) pass through the fresh-configuration check, and
 # custom providers keep their own catalogues.
-RUNNER_NONVISUAL_ROLES = (
-    "requirements",
-    "planner",
-    "plan_reviewer",
-    "task_planner",
-    "builder",
-    "tester",
-    "completion",
-    "resolver",
-)
 RUNNER_POLICY_ROLES = {
     "requirements": "requirements_gatherer",
     "planner": "planner",
@@ -155,41 +72,6 @@ def enforce_fresh_runner_role_models(models, efforts=None, *, complete=False):
 def _validate_model(model, role):
     if not isinstance(model, str) or not model or any(c.isspace() for c in model):
         raise PlannerRouteError(f"The {role} route needs a model without whitespace.")
-
-
-_model_family = model_identity.family
-
-
-def enforce_route_policy(routes):
-    """Validate represented routes and independence; preserve explicit selections."""
-    if not isinstance(routes, dict) or not routes:
-        raise PlannerRouteError("Planner pipeline routes must be a non-empty object.")
-    unknown = sorted(set(routes) - set(MANDATED_ROUTES))
-    if unknown:
-        raise PlannerRouteError("Unknown Planner pipeline route(s): " + ", ".join(unknown))
-    for name, route in routes.items():
-        if not isinstance(route, dict):
-            raise PlannerRouteError(f"The {name} route must be an object.")
-        _validate_model(route.get("model"), name)
-    if any(role in routes for role in NONVISUAL_ROLES) and "planner" not in routes:
-        raise PlannerRouteError("The independent Planner route is required and must not be dropped.")
-    if "planner" in routes:
-        planner_family = _model_family(routes["planner"]["model"])
-        for verifier in VERIFIER_ROLES:
-            if verifier in routes and _model_family(routes[verifier]["model"]) == planner_family:
-                raise PlannerRouteError(
-                    f"{verifier} must not grade Planner work: both use the {planner_family} family. "
-                    "Cross-model verifier separation is required."
-                )
-    return deepcopy(routes)
-
-
-def enforce_conversation_routes(routes):
-    """Validate routes for new dispatch, including a configured Gatherer."""
-    enforced = enforce_route_policy(routes)
-    if "requirements_gatherer" not in enforced:
-        raise PlannerRouteError("The Requirements Gatherer route is required for new dispatch.")
-    return enforced
 
 
 def configure_runner_profile(settings, args):

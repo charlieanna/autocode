@@ -1,7 +1,7 @@
 """Public, locked checkpoint operations; never launches a provider.
 
 This is the runtime owner of checkpoint restoration, exposed through TaskRun.
-Dashboard/coordinators only invoke this CLI; they never clone private run state.
+Clients and coordinators only invoke this CLI; they never clone private run state.
 Each operation creates an explicit continuation in a new managed worktree. The
 old run, index and branch are preserved. An intent precedes Git mutations and
 idempotent replay reconciles only its exact owned path; it never resets files.

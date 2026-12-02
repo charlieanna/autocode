@@ -1,7 +1,7 @@
 """Durable activity for checks the runner executes without a model.
 
-Only this module writes ``active_runner_check``. Status, the task-run view and
-the dashboard read it separately from provider attempts: a test suite must not
+Only this module writes ``active_runner_check``. Status and the task-run view
+read it separately from provider attempts: a test suite must not
 look like either an idle Validator or an interrupted model call. The caller
 owns the run lock and supplies its normal state persistence function.
 """

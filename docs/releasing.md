@@ -90,13 +90,6 @@ source archive on PyPI. The formula builds a virtualenv on Homebrew's Python and
 links only the public `autocode` command; `brew test` checks that it reports the
 release's version.
 
-## Retired VS Code extension
-
-The `ankurkothari.autocode-task-chat` extension is retired. The last source is
-preserved at the `archive/vscode-extension-2026-11-30` tag. For the supported
-workflow, use [AutoCode in your coding agent](agent-step.md) and
-[`autocode board`](task-lanes.md#watching-every-run).
-
 ## Cadence and qualification decision (#2048)
 
 The proposed two-week release cadence remains an owner decision, not an enabled

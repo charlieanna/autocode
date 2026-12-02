@@ -239,6 +239,24 @@ class ArenaTests(unittest.TestCase):
         )
         self.assertTrue(any(timeout == 60 for _words, timeout in operations))
 
+    def test_checkout_retains_upstream_tracked_files_matching_unanchored_gitignore(self):
+        # cli/cli's .gitignore lists unanchored `gh` for the root binary while force-tracking internal/gh/*.
+        # Frozen checkouts must commit every archived upstream file while keeping .gitignore active afterward.
+        (self.repo / ".gitignore").write_text("gh\n")
+        (self.repo / "internal/gh").mkdir(parents=True)
+        (self.repo / "internal/gh/client.go").write_text("package gh\n")
+        arena.git(self.repo, "add", "--force", ".gitignore", "internal/gh/client.go")
+        arena.git(self.repo, "-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-qm", "tracked-gh")
+        pinned = arena.git(self.repo, "rev-parse", "HEAD")
+
+        workspace = self.root / "gitignore-tracked-checkout"
+        arena.checkout(self.repo, pinned, workspace)
+        tracked = set(arena.git(workspace, "ls-tree", "-r", "--name-only", "HEAD").splitlines())
+        self.assertIn("internal/gh/client.go", tracked)
+        # Later build outputs matching .gitignore remain ignored in the workspace.
+        (workspace / "gh").write_text("compiled-binary\n")
+        self.assertEqual("", arena.git(workspace, "status", "--porcelain"))
+
     def test_vacuous_oracle_rejected(self):
         self.oracle.write_text('print(\'{"checks":[{"name":"greeting","ok":true}]}\')\n')
         result = self.ingest()

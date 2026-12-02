@@ -7,6 +7,10 @@ evidence). The wording belongs to the approved contract, and a report that chang
 be refused all the same: a GLM-5.3 combined review spent a 1055-second attempt on one such copy of an
 expected-output criterion (2026-12-01, stage ablation). Such a copy is read with the approved wording, and the
 ids it was read for are recorded with the stage. Any other difference is still a change and is still refused.
+
+A task lists the criteria it owns by id. One listed by its approved wording instead names that criterion
+(``name_tasks``, ``name_initial_task``); any other entry is refused with the ids to list (``refusal``), by the
+runner and by report-check alike.
 """
 
 from __future__ import annotations
@@ -98,3 +102,96 @@ def changes(stage: str, value: Any, approved_criteria: Any) -> list[str]:
         and isinstance(row.get("criterion"), str)
         and not same(row["criterion"], approved[row["id"]])
     ]
+
+
+def _named(task: Any, approved: dict[str, str]) -> tuple[Any, list[str]]:
+    """``task`` with each criterion it lists by its approved wording listed by its id instead, and those ids."""
+    entries = task.get("acceptance_criteria") if isinstance(task, dict) else None
+    if not isinstance(entries, list):
+        return task, []
+    named, out = [], []
+    for entry in entries:
+        if isinstance(entry, str) and entry not in approved:
+            ids = [cid for cid, wording in approved.items() if same(entry.strip(), wording.strip())]
+            if len(ids) == 1:
+                entry = ids[0]
+                named.append(entry)
+        out.append(entry)
+    return ({**task, "acceptance_criteria": out} if named else task), named
+
+
+def name_tasks(stage: str, value: Any, approved_criteria: Any) -> tuple[Any, list[str]]:
+    """``value`` with its next task's criteria listed by id where it lists them by their approved wording.
+
+    A task lists the criteria it owns by id. A GLM-5.3 combined review listed one by its full wording in
+    ``next_task.acceptance_criteria`` in both report repairs, and the runner refused each ("Task criteria must
+    reference the approved brief") until the run paused (2026-12-01, stage ablation, ladder-06). Wording that
+    is exactly one approved criterion's (``same``) names that criterion; anything else is left for the refusal.
+    """
+    approved = _approved(approved_criteria) if _applies(stage, value) else {}
+    if not approved:
+        return value, []
+    task, named = _named(value.get("next_task"), approved)
+    if named:
+        value = {**value, "next_task": task}
+    decision = value.get("decision")
+    if isinstance(decision, dict):
+        task, nested = _named(decision.get("next_task"), approved)
+        if nested:
+            value = {**value, "decision": {**decision, "next_task": task}}
+            named += nested
+    return value, named
+
+
+def name_initial_task(body: Any) -> tuple[Any, list[str]]:
+    """A draft plan with its initial task's criteria listed by id where it lists them by the plan's own wording."""
+    if not isinstance(body, dict):
+        return body, []
+    task, named = _named(body.get("initial_task"), _approved(body.get("acceptance_criteria")))
+    return ({**body, "initial_task": task} if named else body), named
+
+
+def unknown(entries: Any, criteria: Any) -> list[str]:
+    """The entries of a task's criteria list that name no approved criterion, after ``_named``."""
+    approved = _approved(criteria)
+    task, _ = _named({"acceptance_criteria": entries}, approved)
+    listed = task.get("acceptance_criteria") if isinstance(task, dict) else None
+    return [str(entry) for entry in listed or [] if entry not in approved]
+
+
+def refusal(where: str, entries: Any, criteria: Any) -> str:
+    """The refusal of a task whose criteria list names no approved criterion, with what to list instead."""
+    found = unknown(entries, criteria)
+    shown = ", ".join(repr(entry if len(entry) <= 80 else entry[:77] + "...") for entry in found)
+    ids = ", ".join(_approved(criteria))
+    return (
+        f"Task criteria must reference the approved brief: {where} lists {shown}, which "
+        f"{'is not an approved criterion id' if len(found) == 1 else 'are not approved criterion ids'}; list "
+        f"each criterion by its id ({ids})"
+    )
+
+
+def task_problems(stage: str, value: Any, approved_criteria: Any) -> list[str]:
+    """What report-check refuses before the stage finishes: a next task listing a criterion the brief lacks."""
+    if not (_applies(stage, value) and _approved(approved_criteria)):
+        return []
+    found = []
+    for where, holder in (
+        ("next_task.acceptance_criteria", value),
+        ("decision.next_task.acceptance_criteria", value.get("decision")),
+    ):
+        task = holder.get("next_task") if isinstance(holder, dict) else None
+        entries = task.get("acceptance_criteria") if isinstance(task, dict) else None
+        if isinstance(entries, list) and unknown(entries, approved_criteria):
+            found.append(refusal(where, entries, approved_criteria))
+    return found
+
+
+def admit_report(stage: str, value: Any, approved_criteria: Any, record: dict) -> Any:
+    """``value`` after ``admit`` and ``name_tasks``, noting on the stage's ``record`` the ids each one read."""
+    value, reworded = admit(stage, value, approved_criteria)
+    value, named = name_tasks(stage, value, approved_criteria)
+    for key, ids in (("approved_wording_kept", reworded), ("task_criteria_named", named)):
+        if ids:
+            record[key] = sorted(set(record.get(key, [])) | set(ids))
+    return value

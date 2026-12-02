@@ -6,8 +6,8 @@ next command; this table is the words a person who did not watch the run
 would use. No model call. A state without an entry fails
 ``tests/test_stop_explanations.py``.
 
-The same text is what the status view's ``explanation`` field carries, so the
-dashboard reads it from the view without a change of its own.
+The same text is what the status view's ``explanation`` field carries, so a
+client reads it from the view without a change of its own.
 """
 
 from __future__ import annotations

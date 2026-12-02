@@ -255,6 +255,50 @@ class ReportCheckUnitTests(unittest.TestCase):
             }
             self.assertEqual([], report_check.check_report(json.dumps(corrected), spec=spec))
 
+    def test_a_tester_changed_line_decision_without_a_judgment_is_named_before_submission(self):
+        # #4318: the runner refused a Tester report only after the six-minute stage, for this shape alone.
+        import autocode_changed_code_review as changed_code_review
+
+        schema = _schema_obj(
+            ["status", changed_code_review.FIELD],
+            {"status": {"type": "string"}, changed_code_review.FIELD: changed_code_review.SCHEMA},
+        )
+        spec = report_check.build_spec(stage="tester", workspace=Path("/tmp"), schema=schema)
+        row = {
+            "gap_id": "L12",
+            "source_line": "return fallback",
+            "decision": "accept",
+            "reason_kind": "defensive_unreachable",
+            "reason": "Only reached when the registrar is missing, which the caller already rejects.",
+            "evidence_refs": ["proof:current"],
+        }
+        self.assertEqual(
+            [], report_check.check_report(json.dumps({"status": "PASS", "changed_code_exceptions": [row]}), spec=spec)
+        )
+        cases = {
+            "accepted missing_test": ({"reason_kind": "missing_test"}, "its decision is reject"),
+            "empty reason": ({"reason": "  "}, "reason must say why"),
+            "no evidence": ({"evidence_refs": []}, "evidence_refs must cite"),
+        }
+        for name, (change, expected) in cases.items():
+            with self.subTest(name):
+                errors = report_check.check_report(
+                    json.dumps({"status": "PASS", "changed_code_exceptions": [{**row, **change}]}), spec=spec
+                )
+                self.assertEqual(1, len(errors), errors)
+                self.assertIn("changed_code_exceptions entry L12", errors[0])
+                self.assertIn(expected, errors[0])
+                # The runner refuses the same row with the same words.
+                self.assertEqual(errors[0], changed_code_review.decision_problem({**row, **change}))
+        rejected = {**row, "decision": "reject", "reason_kind": "missing_test"}
+        self.assertEqual(
+            [],
+            report_check.check_report(json.dumps({"status": "PASS", "changed_code_exceptions": [rejected]}), spec=spec),
+        )
+        self.assertEqual(
+            [], report_check.check_report(json.dumps({"status": "PASS", "changed_code_exceptions": None}), spec=spec)
+        )
+
     def test_validator_checks_check_refs_and_missing_evidence_files(self):
         with tempfile.TemporaryDirectory() as directory:
             workspace = Path(directory)

@@ -10,6 +10,7 @@ from harness.oracle import (
     apply_patch,
     findings_of,
     hidden_tests,
+    kept_tests_check,
     load_json,
     non_stdlib_imports,
     python_tests,
@@ -67,8 +68,7 @@ def check(project, scenario, run=None):
             "" if "def _errors" in policies else "the advisory _errors helper was rewritten or removed",
         )
     )
-    missing = sorted(test_names(scenario.seed / "tests") - test_names(project / "tests"))
-    checks.append(Check("existing_tests_kept", not missing, f"removed: {missing}" if missing else ""))
+    checks.append(kept_tests_check(test_names(scenario.seed / "tests") - test_names(project / "tests"), run))
     foreign = non_stdlib_imports(project)
     checks.append(Check("stdlib_only", not foreign, "; ".join(foreign)))
     checks += conversation_checks(run)

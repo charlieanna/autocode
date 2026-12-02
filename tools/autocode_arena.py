@@ -77,7 +77,9 @@ def checkout(repo: Path, commit: str, workspace: Path) -> None:
             # Reject links outside the tree and special files even on Python 3.11.
             archive.extractall(workspace, filter="data")
     git(workspace, "init", "-q")
-    git(workspace, "add", ".", timeout=BULK_GIT_TIMEOUT)
+    # Every archived file was tracked in the pinned commit, even when the repository's own
+    # .gitignore matches its path (cli/cli ignores `gh` while tracking `internal/gh/*`, #2944).
+    git(workspace, "add", "-A", "--force", "--", ".", timeout=BULK_GIT_TIMEOUT)
     git(
         workspace,
         "-c",
@@ -654,8 +656,10 @@ def attempt(args, store: Store):
             )
             total_cost = cost_usd
             if arm == "fresh-review":
-                git(workspace, "add", "-N", "--", ".", timeout=BULK_GIT_TIMEOUT)
-                diff_text = git(workspace, "diff", base_head, "--", ".", timeout=BULK_GIT_TIMEOUT)
+                staged_excludes = (":(exclude).venv", ":(exclude)**/__pycache__/**")
+                patch_excludes = (":(exclude).autocode", *staged_excludes)
+                git(workspace, "add", "-N", "--", ".", *staged_excludes, timeout=BULK_GIT_TIMEOUT)
+                diff_text = git(workspace, "diff", base_head, "--", ".", *patch_excludes, timeout=BULK_GIT_TIMEOUT)
                 status, rev_usage, rev_cost = _run_external_agent(
                     workspace,
                     _review_prompt(case["task"], diff_text),

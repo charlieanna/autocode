@@ -2,7 +2,7 @@
 
 This table is generated at site build time from
 [`tools/autocode_roles.py`](../tools/autocode_roles.py). It is the same source
-used by the CLI and dashboard; there is no separate documentation mapping.
+used by the CLI and its clients; there is no separate documentation mapping.
 
 <!-- canonical-role-table -->
 

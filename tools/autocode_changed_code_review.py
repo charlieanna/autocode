@@ -129,6 +129,42 @@ SCHEMA: dict = {
 LEGACY_FIELDS = frozenset(SCHEMA["items"]["properties"]) - {"source_line"}
 
 
+def decision_problem(row) -> str | None:
+    """Why one ``changed_code_exceptions`` row is not an explicit judgment, reason and evidence; None when it is.
+
+    The one rule ``bind`` applies, as a pure function of the row, so ``autocode report-check`` names the same
+    defect before a Tester finishes (#4318): a Tester spent six minutes on a report the runner then refused
+    for this alone, and a report repair to fix it.
+    """
+    if not isinstance(row, dict):
+        return "a changed_code_exceptions entry must be an object"
+    gap = row.get("gap_id")
+    where = (
+        f"changed_code_exceptions entry {gap}" if isinstance(gap, str) and gap else "a changed_code_exceptions entry"
+    )
+    decision, kind = row.get("decision"), row.get("reason_kind")
+    if decision not in ("accept", "reject"):
+        return f"{where}: decision must be accept or reject"
+    if decision == "accept" and kind not in KINDS:
+        return (
+            f"{where}: an accepted reason_kind must be one of {', '.join(KINDS)}; "
+            f"{kind!r} is a rejection, so its decision is reject"
+        )
+    if kind not in DECISION_KINDS:
+        return f"{where}: reason_kind must be one of {', '.join(DECISION_KINDS)}"
+    reason, refs = row.get("reason"), row.get("evidence_refs")
+    if not isinstance(reason, str) or not reason.strip():
+        return f"{where}: reason must say why, in words"
+    if not isinstance(refs, list) or not refs or any(not isinstance(ref, str) or not ref.strip() for ref in refs):
+        return f"{where}: evidence_refs must cite at least one receipt (a check:<n> or the current proof)"
+    return None
+
+
+def decision_problems(rows) -> list[str]:
+    """``decision_problem`` for each row of a report's ``changed_code_exceptions``; [] when it has none."""
+    return [problem for row in rows or () if (problem := decision_problem(row))]
+
+
 def _stage(record):
     return str(record.get("original_stage") or record.get("stage", "")).removesuffix("_report_repair")
 
@@ -455,16 +491,9 @@ def bind(assessment, decisions, record, *, offered_schema, verified_refs):
             raise ValueError("Changed-code reason names a duplicate, unknown or stale gap")
         seen.add(identity)
         reason, refs = row.get("reason"), row.get("evidence_refs")
-        if (
-            row.get("decision") not in ("accept", "reject")
-            or row.get("reason_kind") not in (KINDS if row.get("decision") == "accept" else DECISION_KINDS)
-            or not isinstance(reason, str)
-            or not reason.strip()
-            or not isinstance(refs, list)
-            or not refs
-            or any(not isinstance(ref, str) or not ref.strip() for ref in refs)
-        ):
-            raise ValueError("Changed-code reason requires an explicit judgment, reason and evidence")
+        problem = decision_problem(row)
+        if problem:
+            raise ValueError("Changed-code reason requires an explicit judgment, reason and evidence: " + problem)
         evidence = []
         for ref in refs:
             actual = verified_refs.get(ref)

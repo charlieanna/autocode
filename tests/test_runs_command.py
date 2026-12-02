@@ -58,7 +58,7 @@ class FleetRowsTests(unittest.TestCase):
         self.assertIn(str(rows[0]["run_dir"]), rows[0]["next_command"])
 
     def test_each_row_carries_the_core_words_for_its_status_and_next_stage(self):
-        """A client (the VS Code Tasks board) shows these rather than turning codes into words itself."""
+        """A client (the runs board) shows these rather than turning codes into words itself."""
         import autocode_status_label as status_label
 
         by_name = {item["name"]: item for item in runs.rows(self.root)}
