@@ -56,6 +56,10 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **The skill's update advice installs a version that has its steps (#4361).** The skill follows master, and
+  `pipx upgrade autocode-supervisor` reinstalled 0.11.1, whose `agent-step` lacks `pause`, `verify`, `changes`
+  and others. It now says `pipx install --force git+https://github.com/charlieanna/autocode`. Master reports
+  `0.12.0.dev0`, so a master install and the 0.11.1 release no longer print the same version.
 - **Plan approval names other open work on the same files.** Each task starts from the project's committed HEAD,
   so two unmerged tasks that change one file conflict when both merge, and the person approving the second plan
   could not tell. The approval screen, the agent's `plan` and the status view's `displayed_plan.other_open_work`

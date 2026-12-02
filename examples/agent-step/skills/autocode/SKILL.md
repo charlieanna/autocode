@@ -25,9 +25,10 @@ them all (`autocode setup` offers to add it to Claude Code).
 
 If `autocode` is not found, tell the person to install it once
 (`pipx install autocode-supervisor`, then `autocode setup`) and stop. If
-`autocode agent-step` is refused with "unrecognized arguments", their AutoCode is
-older than this skill: ask them to update it (`pipx upgrade autocode-supervisor`,
-or `brew upgrade autocode`) and stop. If
+`autocode agent-step` is refused with "unrecognized arguments" or "invalid choice", their
+AutoCode is older than this skill, which follows AutoCode's main branch: ask them to install
+that once (`pipx install --force git+https://github.com/charlieanna/autocode`), since the
+published release can be older than the skill, and stop. If
 `AUTOCODE_PYTHON` is set, use `STEP="$AUTOCODE_PYTHON -m autocode_cli.autocode_agent_step"`
 instead. In Codex, run the steps outside its sandbox, which refuses the model processes they
 start and supervise, or use AutoCode's MCP server instead (`codex mcp add autocode -- autocode mcp`).
