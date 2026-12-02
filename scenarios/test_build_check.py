@@ -55,6 +55,8 @@ import json, os, sys
 from pathlib import Path
 with Path(__LOG__).open("a") as log:
     log.write(json.dumps(sys.argv[1:]) + "\\n")
+if os.environ.get("RUNNER_STUB_STATUS") == "NO_RESULT":
+    sys.exit(1)  # a planning run that died before it wrote anything
 scenario, out = sys.argv[2], Path(sys.argv[sys.argv.index("--out") + 1])
 evidence = out / f"20260101T000000Z-{scenario}-claude-plan-only-abcd1234"
 (evidence / "plan-files").mkdir(parents=True)
@@ -314,13 +316,17 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(record["plan"], plan["plan"])
         self.assertEqual(1.4, record["cost_usd"])  # the planning run's spend and the build's
 
-    def test_an_earlier_planning_run_of_the_scenario_is_not_taken_for_this_one(self):
+    def test_an_earlier_accepted_plan_of_the_scenario_is_not_taken_for_a_planning_run_that_left_none(self):
         earlier = self.out / "20250101T000000Z-bugfix-trivial-claude-plan-only-old00000"
-        earlier.mkdir()
-        (earlier / "result.json").write_text(json.dumps({"runner_status": "PAUSED_INVALID_OUTPUT"}))
-        code, record = self.flow([answered(0, report())], "--plan-scenario", "bugfix-trivial")
-        self.assertEqual((0, "TASK_COMPLETE"), (code, record["calls"][0]["status"]))
-        self.assertNotEqual(str(earlier), record["calls"][0]["run"])
+        (earlier / "plan-files").mkdir(parents=True)
+        (earlier / "plan-files" / "01.md").write_text("## Full plan\n\nAn older plan\n")
+        approval = {"file": str(earlier / "plan-files" / "01.md"), "export": {"exit": 0}}
+        accepted = {"runner_status": "TASK_COMPLETE", "approvals": [{"gate": "approve_plan", "plan_file": approval}]}
+        (earlier / "result.json").write_text(json.dumps(accepted))
+        code, record = self.flow([], "--plan-scenario", "bugfix-trivial", RUNNER_STUB_STATUS="NO_RESULT")
+        self.assertEqual((1, False, ["plan"]), (code, record["claimed"], self.steps(record)))
+        self.assertEqual("the planning run left no result", record["calls"][0]["error"])
+        self.assertEqual([], self.stubs.calls("claude"))
 
     def test_the_planning_run_can_be_sent_to_a_named_folder(self):
         elsewhere = self.stubs.tmp / "plans"

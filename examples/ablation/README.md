@@ -50,7 +50,8 @@ Codex, the first one found in that order): `autocode verify --producer claude` h
 none, the check still replays the tests, and each report says the review did not run. The builder is
 `claude-opus-5-5` at medium, as in arm C; add `--builder-model claude-haiku-4-5-20251001` after `--` (under
 another `--label`) to pair with arm A's Builder. Arm E's planning run is saved at the top of `--out` as a
-`claude-plan-only` run of its own, and `build_check.json` names it.
+`claude-plan-only` run of its own, and `build_check.json` names it. That run's own verdict reads
+`FALSE_COMPLETE`, because it ends at the accepted plan with nothing built: it is not a result of any arm.
 
 ## Scoring
 
