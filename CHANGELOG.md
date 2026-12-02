@@ -56,6 +56,10 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **Acceptance tests in a Maven, Gradle or PHPUnit project run before the build (#4364).** These build tools
+  choose tests by class, so a changed test file could not be given to them and the proof paused with "no test
+  command runs these files", asking the person for a `--test-command`. A changed test file of theirs now runs in
+  the project's own suite, and the JUnit XML that run writes names each test's outcome.
 - **A run outlives the agent call that started it, and a run whose process was stopped continues without
   the person (#4358).** The background drive of `autocode agent-step` was a child of the call, so an agent that
   killed the call (Esc, a closed terminal) killed the run; it is now started through a launcher that exits at
