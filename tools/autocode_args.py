@@ -280,8 +280,8 @@ def build_parser(unit, default_models) -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--engine",
-        choices=["codex", "opencode", "claude"],
-        help="Select Codex, OpenCode or Claude Code (the built-in claude provider); resumes keep the saved engine",
+        choices=["codex", "opencode", "claude", "agy", "gemini"],
+        help="Select Codex, OpenCode or a built-in provider (claude, agy, gemini); resumes keep the saved engine",
     )
     role_transport.add_arguments(parser)
     parser.add_argument(

@@ -90,13 +90,21 @@ def list_catalogue(workspace: Path | None = None, command=("opencode", "models")
     return [line.strip() for line in result.stdout.splitlines() if line.strip()]
 
 
-def usable(models: list[str]) -> list[str]:
-    """All well-formed provider routes, without model or provider blacklists."""
+def usable(models: list[str], *, allow_bare: bool = False) -> list[str]:
+    """All well-formed provider routes, without model or provider blacklists.
+
+    Single-vendor backends (``agy``, ``claude``, ``gemini``) list bare model slugs with no
+    ``provider/`` prefix; ``allow_bare=True`` keeps those slugs while still rejecting whitespace
+    and malformed slash entries.
+    """
     return sorted(
         {
             m
             for m in models
-            if isinstance(m, str) and "/" in m and all(m.split("/", 1)) and not any(c.isspace() for c in m)
+            if isinstance(m, str)
+            and m
+            and not any(c.isspace() for c in m)
+            and (all(m.split("/", 1)) if "/" in m else allow_bare)
         }
     )
 
@@ -266,13 +274,21 @@ def lineage(model: str) -> str:
     return model
 
 
-def independent(producer: str, checker: str) -> bool:
+def independent(producer: str, checker: str, *, vendor_engine: bool = False) -> bool:
     """The dispatch rule (autocode_verifier_independence): never the same model, and GLM or MiMo
     never checks its own family."""
-    return not verifier_independence.shares(producer, checker)
+    return not verifier_independence.shares(producer, checker, vendor_engine=vendor_engine)
 
 
-def advise(roles: dict, available, *, openai_auth: str | None = None, refused_missing: bool = True) -> dict:
+def advise(
+    roles: dict,
+    available,
+    *,
+    openai_auth: str | None = None,
+    refused_missing: bool = True,
+    provider: str | None = None,
+    billing: str | None = None,
+) -> dict:
     """Report unlisted routes and suggest independent replacements from the catalogue.
 
     Billing and tier guide suggestions; neither excludes a configured model.
@@ -282,7 +298,14 @@ def advise(roles: dict, available, *, openai_auth: str | None = None, refused_mi
     routes = {role: route["model"] for role, route in roles.items() if role in ROLES and route.get("model")}
     missing = {role: model for role, model in routes.items() if model not in available}
     chosen = {role: model for role, model in routes.items() if role not in missing}
-    candidates = usable(sorted(available))
+    bare = bool(available) and not any(isinstance(m, str) and "/" in m for m in available)
+    candidates = usable(sorted(available), allow_bare=bare)
+
+    def entry_plan(model: str) -> tuple[str, str | None]:
+        if "/" not in model:
+            return provider or "Account", billing
+        return plan(model, openai_auth)
+
     suggestions = {}
     for role, (_label, _flag, want) in ROLES.items():
         if role not in missing:
@@ -290,12 +313,12 @@ def advise(roles: dict, available, *, openai_auth: str | None = None, refused_mi
         others = [
             chosen[other] for pair in CHECKS if role in pair for other in pair if other != role and other in chosen
         ]
-        allowed = [m for m in candidates if all(independent(m, o) for o in others)]
+        allowed = [m for m in candidates if all(independent(m, o, vendor_engine=bare) for o in others)]
         pick = min(
             allowed,
             default=None,
             key=lambda m: (
-                BILLING_ORDER.index(plan(m, openai_auth)[1]),
+                BILLING_ORDER.index(entry_plan(m)[1]),
                 TIER_ORDER[want].index(tier(m)),
                 family(m) in {family(o) for o in others},
                 m not in chosen.values(),
@@ -310,8 +333,8 @@ def advise(roles: dict, available, *, openai_auth: str | None = None, refused_mi
             )
         else:
             chosen[role] = pick
-            name, billing = plan(pick, openai_auth)
-            why = f"{TIER_LABELS[tier(pick)]} on {name} ({billing or 'billing unknown'})"
+            name, billed = entry_plan(pick)
+            why = f"{TIER_LABELS[tier(pick)]} on {name} ({billed or 'billing unknown'})"
             if tier(pick) != want:
                 why += f"; no {WANTED[want]} is usable"
         suggestions[role] = {"model": pick, "why": why}
@@ -319,12 +342,12 @@ def advise(roles: dict, available, *, openai_auth: str | None = None, refused_mi
     for role in ROLES:
         if role in routes:
             defaults[routes[role]].append(ROLES[role][0])
-    kept = usable(sorted(available))
+    kept = candidates
     catalogue = [
         {
             "model": m,
-            "plan": plan(m, openai_auth)[0],
-            "billing": plan(m, openai_auth)[1],
+            "plan": entry_plan(m)[0],
+            "billing": entry_plan(m)[1],
             "tier": tier(m),
             "defaults": defaults.get(m, []),
         }
@@ -336,7 +359,11 @@ def advise(roles: dict, available, *, openai_auth: str | None = None, refused_mi
         if (suggestions.get(role) or {}).get("model")
         for part in (ROLES[role][1], suggestions[role]["model"])
     ]
-    hidden = [m for m in available if "/" in m and not any(c.isspace() for c in m) and m not in kept]
+    hidden = [
+        m
+        for m in available
+        if isinstance(m, str) and ("/" in m or bare) and not any(c.isspace() for c in m) and m not in kept
+    ]
     return {
         "missing": missing,
         "suggestions": suggestions,
@@ -479,12 +506,21 @@ def choose(
     if available is None:
         return settings
     # Availability comes from the provider, not a hardcoded model policy.
-    advice = advise(roles, available, refused_missing=False)
+    provider_label = getattr(provider, "NAME", None)
+    provider_billing = "subscription" if settings.get("provider") in role_transport.FACADE_ENGINES else None
+    advice = advise(roles, available, refused_missing=False, provider=provider_label, billing=provider_billing)
     if not advice["missing"]:
         return _serve(settings, available, named_strong, roles=settings.get("roles"))
     signed_in = getattr(provider, "openai_auth", None)
     if signed_in and any(model.startswith("openai/") for model in available):
-        advice = advise(roles, available, openai_auth=signed_in(workspace), refused_missing=False)
+        advice = advise(
+            roles,
+            available,
+            openai_auth=signed_in(workspace),
+            refused_missing=False,
+            provider=provider_label,
+            billing=provider_billing,
+        )
     report = render_advice(advice, getattr(provider, "NAME", "OpenCode"))
     if not interactive or not all(s["model"] for s in advice["suggestions"].values()):
         raise RuntimeError(report)
@@ -894,7 +930,7 @@ def project_engine(workspace) -> tuple[str | None, str | None]:
         value, source = project_config.read(workspace).get("engine", (None, None))
     except (OSError, ValueError):
         return None, None
-    return (value, str(source)) if value in ("codex", "claude") else (None, None)
+    return (value, str(source)) if value in ("codex", *role_transport.FACADE_ENGINES) else (None, None)
 
 
 def cli(argv: list[str]) -> int:
@@ -902,14 +938,14 @@ def cli(argv: list[str]) -> int:
     arguments = parser()
     args = arguments.parse_args(argv)
     if not args.provider:
-        # Doctor and a task honour the project's engine; listing OpenCode's catalogue in a Codex or
-        # Claude project answered a question nobody asked (#2369).
+        # Doctor and a task honour the project's engine; listing OpenCode's catalogue in a Codex,
+        # Claude, Antigravity or Gemini project answered a question nobody asked (#2369).
         engine, source = project_engine(args.workspace)
         if engine == "codex":
             print(CODEX_PROJECT.format(source=source))
             return 0
-        if engine == "claude":
-            args.provider = "claude"
+        if engine in role_transport.FACADE_ENGINES:
+            args.provider = engine
     if args.selection:
         # Local listings only: discovery reads the tool's model and login lists, and
         # the selector is a pure function; neither launches a model.
@@ -958,7 +994,13 @@ def cli(argv: list[str]) -> int:
     except (RuntimeError, ValueError, OSError) as error:
         print(f"autocode models: {error}", file=sys.stderr)
         return 2
-    advice = advise(roles, available, openai_auth=openai_auth)
+    advice = advise(
+        roles,
+        available,
+        openai_auth=openai_auth,
+        provider=getattr(provider, "NAME", name),
+        billing="subscription" if name in role_transport.FACADE_ENGINES else None,
+    )
     if args.json:
         print(json.dumps(advice, indent=2))
     elif advice["missing"]:

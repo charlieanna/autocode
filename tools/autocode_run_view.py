@@ -1255,6 +1255,13 @@ def workflow_result(state: RunState):
             # The answer itself, so a client reading only the evidence report (agent-step, MCP) can show it.
             **({"answer": row["answer"]} if isinstance(row.get("answer"), str) and row["answer"] else {}),
         }
+    if plan_only.owns(state):
+        return {
+            "outcome": "plan_accepted",
+            "artifact": None,
+            "artifact_sha256": None,
+            "summary": "Plan accepted; nothing was built or changed",
+        }
     return None
 
 
@@ -1465,7 +1472,24 @@ def _person_facing(need: dict) -> dict:
     return need
 
 
+def _explicit_resume_confirmation(function):
+    """Ensure every non-requested ``kind == "resume"`` pause explicitly sets ``confirmation_required: True``."""
+
+    def wrapped(*args, **kwargs):
+        need = function(*args, **kwargs)
+        if isinstance(need, dict) and need.get("kind") == "resume" and "confirmation_required" not in need:
+            return {**need, "confirmation_required": True}
+        return need
+
+    wrapped.__name__ = function.__name__
+    wrapped.__qualname__ = function.__qualname__
+    wrapped.__doc__ = function.__doc__
+    wrapped.__wrapped__ = function
+    return wrapped
+
+
 @status_observation.budgeted
+@_explicit_resume_confirmation
 def needs(
     state: RunState, *, stale_report_repair=False, human_projection=None, retained=_UNSET, run_dir=None, workspace=None
 ) -> dict | None:

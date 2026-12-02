@@ -146,8 +146,23 @@ def progress(
     active = _mapping(state.get("active_stage"))
     open_record = attempt_ledger.running_stage(state)
     working = stage_activity.working_stage(state, liveness)
-    tasks = _tasks(state, body, set(accepted or ()), done, running=bool(working) and not stopped and not finished)
-    requirements = _requirements(state, contract if not earlier else {}, body, set(reviewed or ()), legacy=not earlier)
+    planned_only = plan_only.owns(state)
+    tasks = _tasks(
+        state,
+        body,
+        set(accepted or ()),
+        done,
+        running=bool(working) and not stopped and not finished,
+        planned_only=planned_only,
+    )
+    requirements = _requirements(
+        state,
+        contract if not earlier else {},
+        body,
+        set(reviewed or ()),
+        legacy=not earlier,
+        planned_only=planned_only,
+    )
     if earlier:
         tasks["label"] = "no task list yet for this request"
         requirements["label"] = "no requirements yet for this request"
@@ -286,21 +301,24 @@ def _earlier_request(state: RunState, contract):
     )
 
 
-def _tasks(state: RunState, body, accepted, done, running):
+def _tasks(state: RunState, body, accepted, done, running, *, planned_only: bool = False):
     milestones = _rows(body.get("milestones"))
-    tracked = done or (_mapping(_mapping(state.get("settings")).get("milestone_checkpoints")).get("enabled") is True)
+    built_done = done and not planned_only
+    tracked = built_done or (
+        _mapping(_mapping(state.get("settings")).get("milestone_checkpoints")).get("enabled") is True
+    )
     task = _mapping(state.get("current_task"))
     current = set(task.get("milestone_ids") or [task.get("milestone_id")]) - {None}
     working = running and state.get("status") == "RUNNING" and bool(state.get("active_stage"))
     items = []
     for number, milestone in enumerate(milestones, 1):
         mid = milestone.get("id")
-        if done or mid in accepted:
+        if built_done or (not planned_only and mid in accepted):
             item_state = "done"
-        elif mid in current and working:
+        elif not planned_only and mid in current and working:
             item_state = "working"
         else:
-            item_state = "waiting" if tracked else "unknown"
+            item_state = "waiting" if (tracked or planned_only) else "unknown"
         items.append(
             {
                 "number": number,
@@ -313,14 +331,22 @@ def _tasks(state: RunState, body, accepted, done, running):
     finished = sum(item["state"] == "done" for item in items)
     if not items:
         label = "no task list yet"
+    elif planned_only:
+        label = f"{_count(len(items), 'task')} planned (nothing built)"
     elif tracked:
         label = f"{finished} of {_count(len(items), 'task')} done"
     else:
         label = f"{_count(len(items), 'task')}, completion not tracked"
-    return {"known": bool(items) and tracked, "done": finished, "total": len(items), "label": label, "items": items}
+    return {
+        "known": bool(items) and tracked and not planned_only,
+        "done": finished,
+        "total": len(items),
+        "label": label,
+        "items": items,
+    }
 
 
-def _requirements(state: RunState, contract, body, reviewed, legacy):
+def _requirements(state: RunState, contract, body, reviewed, legacy, *, planned_only: bool = False):
     """Each criterion's newest PASS or FAIL across the Tester results under this contract.
 
     NOT_VERIFIED and a missing row say nothing new, so an earlier verdict stands. Only the
@@ -387,6 +413,8 @@ def _requirements(state: RunState, contract, body, reviewed, legacy):
     )
     if not items:
         label = "no requirements yet"
+    elif planned_only and passed == 0 and not counts["failed"]:
+        label = f"{_count(len(items), 'requirement')} in accepted plan"
     elif disagreed and review_verdicts is not None:
         review_verified = sum(
             1 for item in items if review_verdicts.get(str(item["id"])) == "verified" or item["state"] == "reviewed"
