@@ -16,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
+import autocode_change_review as change_review
 import autocode_goals as goals
 import autocode_multicomponent as mc
 import autocode_util as util
@@ -85,6 +86,85 @@ class WorkdirPathTests(unittest.TestCase):
             alias = Path(os.path.realpath(raw))
             self.assertEqual(local_run.workdir(raw).resolve(), local_run.workdir(alias).resolve())
             self.assertEqual(alias, local_run.workdir(raw).parent.parent.resolve())
+
+
+class SnapshotStagingTests(unittest.TestCase):
+    """_snapshot_commit through the shared scratch-index plumbing: never `git add`, whose
+    :(exclude).autocode pathspec exits 1 wherever .autocode is ignored (AC2), and the
+    not-ignored repository keeps both it and diff_text working without touching the real
+    index or HEAD (AC4)."""
+
+    def repository(self, ignored: str):
+        """One base commit, then a modified tracked file, an untracked notes/new.txt holding
+        ``hello``, and run state under .autocode/, ignored by .gitignore or .git/info/exclude."""
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "project"
+        root.mkdir()
+        (root / "calc.py").write_text("def sub(a, b):\n    return a - b\n", encoding="utf-8")
+        if ignored == "gitignore":
+            (root / ".gitignore").write_text(".autocode\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(root), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+        subprocess.run(
+            ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base"],
+            check=True,
+        )
+        if ignored == "info/exclude":
+            exclude = root / ".git" / "info" / "exclude"
+            exclude.parent.mkdir(parents=True, exist_ok=True)  # a template-less git init makes no info/
+            existing = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
+            exclude.write_text(existing + "\n.autocode\n", encoding="utf-8")
+        (root / "calc.py").write_text("def sub(a, b):\n    return b - a\n", encoding="utf-8")
+        (root / "notes").mkdir()
+        (root / "notes" / "new.txt").write_text("hello\n", encoding="utf-8")
+        (root / ".autocode").mkdir()
+        (root / ".autocode" / "run.json").write_text("x\n", encoding="utf-8")
+        return root
+
+    def plain_repository(self):
+        """The AC3/AC4 fixture: nothing ignores .autocode, and .autocode-ui/, __pycache__/
+        and a .pyc sit beside the modified and untracked files."""
+        root = self.repository("none")
+        (root / ".autocode-ui").mkdir()
+        (root / ".autocode-ui" / "state.json").write_text("{}\n", encoding="utf-8")
+        (root / "__pycache__").mkdir()
+        (root / "__pycache__" / "module.cpython-311.pyc").write_bytes(b"\x00compiled\n")
+        return root
+
+    def listing(self, root, snapshot):
+        return subprocess.run(
+            ["git", "-C", str(root), "diff-tree", "-r", "--name-only", "HEAD", snapshot],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.split()
+
+    def head_and_index(self, root):
+        head = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+        index = Path(root, ".git", "index").read_bytes()
+        return head, index
+
+    def test_ac2_snapshot_commit_ignores_gitignored_autocode(self):
+        for ignored in ("gitignore", "info/exclude"):
+            with self.subTest(ignored=ignored):
+                root = self.repository(ignored)
+                snapshot = mc._snapshot_commit(root)
+                listing = self.listing(root, snapshot)
+                self.assertIn("calc.py", listing)
+                self.assertIn("notes/new.txt", listing)
+                self.assertFalse([name for name in listing if name.startswith((".autocode/", ".autocode-ui/"))])
+
+    def test_ac4_real_index_and_head_untouched(self):
+        root = self.plain_repository()
+        for name, call in (
+            ("diff_text", lambda: change_review.diff_text(root, "HEAD")),
+            ("_snapshot_commit", lambda: mc._snapshot_commit(root)),
+        ):
+            with self.subTest(call=name):
+                head, index = self.head_and_index(root)
+                call()
+                self.assertEqual((head, index), self.head_and_index(root))
 
 
 class BatchingTests(unittest.TestCase):

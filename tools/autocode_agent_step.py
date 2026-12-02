@@ -717,8 +717,11 @@ def drive(request_path: Path) -> int:
             run = TaskRun.start(
                 workspace,
                 request["brief"],
-                options=step.options,
-                start_options=(*(request.get("start_args") or ()), *(("--workflow", workflow) if workflow else ())),
+                start_options=(
+                    *(request.get("start_args") or ()),
+                    *step.options,
+                    *(("--workflow", workflow) if workflow else ()),
+                ),
                 agent_context=request.get("context"),
                 env=step._env(),
                 timeout=step.timeout,
