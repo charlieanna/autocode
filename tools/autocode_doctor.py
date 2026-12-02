@@ -1241,10 +1241,11 @@ def all_checks(
                 extra = [codex_only(check) for check in extra]
             checks = [*extra, *checks]
             if engine != "codex" and active is not None and active != "claude":
+                target_provider = engine if engine and (engine in ("agy", "gemini") or connected) else active
                 verdict = engine_verdict(
                     checks,
                     None if (engine in ("agy", "gemini") or connected or origin) else engine,
-                    engine if (engine in ("agy", "gemini") or connected) else active,
+                    target_provider,
                     origin=origin,
                     claude_on_path=bool(which("claude")),
                 )
