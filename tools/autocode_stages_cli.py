@@ -371,8 +371,9 @@ def _checked_model(value: object, label: str) -> str:
     return value
 
 
-def _checked_effort(value: object, label: str) -> str:
-    if not isinstance(value, str) or value not in route_fit.SCALE:
+def _checked_effort(value: object, label: str, *, role=False) -> str:
+    valid = value in route_fit.VARIANT_CHOICES if role else value in route_fit.SCALE
+    if not isinstance(value, str) or not valid:
         raise ValueError(f"{label} must be one of {', '.join(route_fit.SCALE)}")
     return value
 
@@ -420,7 +421,7 @@ def _parse_run_options(run_options: list[str]) -> tuple[dict, str | None, str | 
                 models[role] = checked
         elif flag in _ROLE_EFFORT_FLAGS:
             role = _ROLE_EFFORT_FLAGS[flag]
-            checked = _checked_effort(value, flag)
+            checked = _checked_effort(value, flag, role=True)
             if role in stage_choices.ORDER:
                 efforts[role] = checked
         else:
@@ -467,7 +468,7 @@ def _configured(workspace, run_options: list[str]) -> tuple[dict | None, str | N
                 proj_models[role] = checked
         elif flag in _ROLE_EFFORT_FLAGS:
             role = _ROLE_EFFORT_FLAGS[flag]
-            checked = _checked_effort(value, f"{source}: {key}")
+            checked = _checked_effort(value, f"{source}: {key}", role=True)
             if role in stage_choices.ORDER:
                 proj_efforts[role] = checked
     if proj_single and proj_has_role_model:

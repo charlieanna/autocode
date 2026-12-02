@@ -8,6 +8,7 @@ nothing from the runner; the caller runs the commands and passes the diff.
 
 from __future__ import annotations
 
+import codecs
 import hashlib
 import json
 import os
@@ -84,17 +85,24 @@ def hunks(diff_text) -> list[dict]:
     """Added or replaced line ranges in the new file. A deletion has nothing to execute."""
     files: list[dict] = []
     current: dict | None = None
+    in_hunk = False
     for line in (diff_text or "").split("\n"):
         if line.startswith("diff --git "):
             current = {"path": line.split(" b/", 1)[-1], "hunks": []}
             files.append(current)
-        elif line.startswith("+++ ") and current is not None:
-            name = line[4:].strip()
+            in_hunk = False
+        elif line.startswith("+++ ") and current is not None and not in_hunk:
+            # Git quotes control bytes, quotes, backslashes and (by default) UTF-8 bytes.
+            # A trailing tab separates an unquoted pathname; spaces belong to the name.
+            name = line[4:].split("\t", 1)[0]
+            if name.startswith('"') and name.endswith('"'):
+                name = codecs.escape_decode(name[1:-1].encode("utf-8"))[0].decode("utf-8", "surrogateescape")
             if name != "/dev/null":
                 current["path"] = name[2:] if name.startswith("b/") else name
         elif current is not None:
             match = HUNK.match(line)
             if match:
+                in_hunk = True
                 start = int(match.group(1))
                 count = int(match.group(2) if match.group(2) is not None else "1")
                 if count:

@@ -144,7 +144,7 @@ class ProjectConfigTests(unittest.TestCase):
             'test_command = "pytest"\n': "unknown setting 'test_command'; did you mean 'test-command'?",
             "max-cost = 5\n": "unknown setting 'max-cost'; did you mean 'max-cost-usd'?",
             "max-seconds = 'soon'\n": "max-seconds = 'soon' is not valid for --max-seconds",
-            'sol-reasoning-effort = "extreme"\n': "sol-reasoning-effort must be one of low, medium, high",
+            'sol-reasoning-effort = "bad level"\n': "sol-reasoning-effort must be one of low, medium, high",
             'unlimited-iterations = "yes"\n': "unlimited-iterations must be true or false",
             "max-seconds = true\n": "max-seconds must be a string or a whole number",
             "max-seconds = 2.5\n": "max-seconds must be a string or a whole number",

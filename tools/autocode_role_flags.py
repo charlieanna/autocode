@@ -9,8 +9,10 @@ from __future__ import annotations
 
 try:
     from . import autocode_names as names
+    from . import autocode_route_fit as route_fit
 except ImportError:
     import autocode_names as names
+    import autocode_route_fit as route_fit
 
 
 def add_arguments(parser, default_models, role_models, efforts) -> None:
@@ -53,24 +55,27 @@ def add_arguments(parser, default_models, role_models, efforts) -> None:
         help="Codex model_provider override for the completion owner; default is the local Codex login",
     )
     parser.add_argument("--reasoning-effort", choices=efforts, help="Reasoning effort for roles without a role flag")
+    role_efforts = route_fit.VARIANT_CHOICES
     parser.add_argument(
         *names.spellings("--astra-reasoning-effort"),
         dest="task_planner_reasoning_effort",
-        choices=efforts,
+        choices=role_efforts,
         help="Override reasoning effort for the per-task Planner's route only",
     )
     parser.add_argument(
         *names.spellings("--terra-reasoning-effort"),
         dest="builder_reasoning_effort",
-        choices=efforts,
+        choices=role_efforts,
         help="Override reasoning effort for the Builder only",
     )
     parser.add_argument(
         *names.spellings("--sol-reasoning-effort"),
         dest="tester_reasoning_effort",
-        choices=efforts,
+        choices=role_efforts,
         help="Override reasoning effort for the Tester only",
     )
     parser.add_argument(
-        "--completion-reasoning-effort", choices=efforts, help="Override reasoning effort for the completion owner only"
+        "--completion-reasoning-effort",
+        choices=role_efforts,
+        help="Override reasoning effort for the completion owner only",
     )

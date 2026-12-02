@@ -184,7 +184,15 @@ def _venv_view(original: Path, view: Path, pairs, record) -> None:
         with os.scandir(directory) as entries:
             for entry in entries:
                 inner, target = relative / entry.name, destination / entry.name
-                if entry.is_symlink():
+                if (
+                    relative.name == "site-packages"
+                    and entry.name == "__pycache__"
+                    and (entry.is_dir() or entry.is_symlink())
+                ):
+                    # Copied startup modules must never write bytecode through a live cache,
+                    # including when that cache is itself a symlink.
+                    target.mkdir()
+                elif entry.is_symlink():
                     _custody_link(entry.path, target, pairs, record, within=root)
                 elif entry.is_dir() and inner in descend:
                     mirror(inner)

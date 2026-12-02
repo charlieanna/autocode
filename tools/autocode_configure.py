@@ -253,7 +253,9 @@ def _listed_for_settings(settings, provider_mod, workspace, models) -> dict:
     for facade, routes, _identity in role_transport.groups(settings, provider_mod, root):
         group_models = {(route or {}).get("model") for route in routes.values() if isinstance(route, dict)} & models
         if group_models:
-            found.update(_listed_levels(facade, workspace, group_models, engine=settings.get("engine")))
+            found.update(
+                _listed_levels(facade, workspace, group_models, engine=role_route.engine(settings, next(iter(routes))))
+            )
     remaining = models - set(found)
     if remaining:
         found.update(_listed_levels(provider_mod, workspace, remaining, engine=settings.get("engine")))
@@ -425,7 +427,9 @@ def _auto_select(
     result["candidates"] = route_selector.permitted_set(found["candidates"])
     for role, route in result["routes"].items():
         explicit_effort = getattr(args, f"{role}_reasoning_effort", None) or getattr(args, "reasoning_effort", None)
-        if explicit_effort is not None:
+        if role in (getattr(args, "_default_effort_roles", None) or ()):
+            route["reasoning_effort"] = None
+        elif explicit_effort is not None:
             route["reasoning_effort"] = explicit_effort
         if role in pinned or role not in roles:
             continue
@@ -932,6 +936,14 @@ def configure(args, state: RunState, *, planning, milestones, autopilot, opencod
     provenance = evidence_provenance.configured(state.get("settings") or {}, getattr(args, "evidence_provenance", None))
     if opencode is None:
         opencode = autocode_opencode
+    # "default" is a real per-role choice, not a provider reasoning variant. Keep
+    # its provenance while representing the launch value as None throughout routing.
+    default_efforts = set(getattr(args, "_default_effort_roles", ()) or ())
+    for role in route_fit.FLAGGED_ROLES:
+        if getattr(args, f"{role}_reasoning_effort", None) == "default":
+            default_efforts.add(role)
+            setattr(args, f"{role}_reasoning_effort", None)
+    args._default_effort_roles = tuple(sorted(default_efforts))
     started = bool(state.get("settings") or state.get("sessions") or state.get("history"))
     _check_review_choices(state.get("settings") or {}, args, started=started)
     if getattr(args, "review_routing", None) == "combined" and getattr(args, "milestone_checkpoints", False):

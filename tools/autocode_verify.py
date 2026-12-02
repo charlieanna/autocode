@@ -637,7 +637,6 @@ def _proof_pythonpath(tree, inherited):
     that launched the proof must not stay on the path.
     """
     tree_root = Path(tree).resolve()
-    tree_has_tests = (tree_root / "tests").is_dir()
     kept = []
     for entry in inherited.split(os.pathsep):
         if not entry:
@@ -647,7 +646,7 @@ def _proof_pythonpath(tree, inherited):
             same_tree = root.resolve() == tree_root
         except OSError:
             same_tree = False
-        if tree_has_tests and not same_tree and (root / "tests" / "__init__.py").is_file():
+        if not same_tree and (root / "tests" / "__init__.py").is_file():
             continue
         kept.append(entry)
     return kept

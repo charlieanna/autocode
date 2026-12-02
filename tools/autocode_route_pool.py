@@ -29,6 +29,7 @@ try:
     from . import autocode_model_identity as model_identity
     from . import autocode_quota_route as quota_route
     from . import autocode_role_transport as role_transport
+    from . import autocode_route_backend as route_backend
     from . import autocode_route_selector as route_selector
     from . import autocode_source_scope as source_scope
     from . import autocode_stage_choices as stage_choices
@@ -40,6 +41,7 @@ except ImportError:
     import autocode_model_identity as model_identity
     import autocode_quota_route as quota_route
     import autocode_role_transport as role_transport
+    import autocode_route_backend as route_backend
     import autocode_route_selector as route_selector
     import autocode_source_scope as source_scope
     import autocode_stage_choices as stage_choices
@@ -63,27 +65,30 @@ _ROLE_SCAN_ORDER = (
 )
 
 
-def account_key(model: str | None, role_engine: str, settings: dict) -> str:
+def account_key(model: str | None, role_engine: str, settings: dict, *, role=None, backend=None) -> str:
     """Normalized billing-account bucket for quota exhaustion checks."""
+    backend = backend or route_backend.provider({**settings, "engine": role_engine}, role)
     if role_engine == "codex":
         return "codex:openai"
-    if settings.get("provider") == "claude":
+    if backend == "codex":
+        return "codex:openai"
+    if backend == "claude":
         return "claude:anthropic"
     if not isinstance(model, str) or not model:
-        return f"{role_engine}:{settings.get('provider') or 'default'}"
+        return f"{role_engine}:{backend if backend != 'opencode' else 'default'}"
     prefix = model.split("/", 1)[0] if "/" in model else ""
     if prefix in ("xiaomi-token-plan-sgp", "mimo-token-plan"):
         return "xiaomi-token-plan"
-    return prefix or f"{role_engine}:{settings.get('provider') or 'default'}"
+    return prefix or f"{role_engine}:{backend if backend != 'opencode' else 'default'}"
 
 
-def vendor_key(model: str | None, role_engine: str, settings: dict) -> str:
+def vendor_key(model: str | None, role_engine: str, settings: dict, *, role=None) -> str:
     """Upstream model-provider bucket for content-filter refusal separation."""
     if isinstance(model, str):
         parts = model.split("/")
         if len(parts) >= 3:
             return f"{parts[0]}/{parts[1]}"
-    return account_key(model, role_engine, settings)
+    return account_key(model, role_engine, settings, role=role)
 
 
 def routes_signature(roles_map: dict) -> list[list[str]]:
@@ -107,16 +112,26 @@ def _seen_signatures(state: RunState) -> list[list[list[str]]]:
 
 def _quota_dead_accounts(state: RunState, settings: dict, role: str, dead: str, pause_status: str) -> set[str]:
     exhausted: set[str] = set()
-    for event in state.get("user_events") or []:
+    # A later explicit recovery may have rebound a role to another tool. Walk
+    # backward from the current routes to attribute earlier failures to the tool
+    # that actually ran them, not to the role's current tool.
+    backends = {name: route_backend.provider(settings, name) for name in settings.get("roles", {})}
+    for event in reversed(state.get("user_events") or []):
         if not isinstance(event, dict) or event.get("kind") != quota_route.KIND:
             continue
+        old_role = event.get("role") or role
+        tool = event.get("tool") or {}
+        if isinstance(tool, dict) and tool.get("from"):
+            backends[old_role] = tool["from"]
         if event.get("pause_status") == quota_route.QUOTA_STATUS and not event.get("paired_partner"):
             old_model = event.get("from")
-            old_engine = event.get("engine") or quota_route.engine(settings, event.get("role") or role)
+            old_engine = event.get("engine") or quota_route.engine(settings, old_role)
             if isinstance(old_model, str) and old_model:
-                exhausted.add(account_key(old_model, old_engine, settings))
+                exhausted.add(
+                    account_key(old_model, old_engine, settings, role=old_role, backend=backends.get(old_role))
+                )
     if pause_status == quota_route.QUOTA_STATUS:
-        exhausted.add(account_key(dead, quota_route.engine(settings, role), settings))
+        exhausted.add(account_key(dead, quota_route.engine(settings, role), settings, role=role))
     return exhausted
 
 
@@ -182,10 +197,10 @@ def _produced_planner_models(state: RunState) -> list[str]:
 
 def verifier_history_ok(state: RunState, workspace, proposed_models: dict[str, str], settings: dict) -> bool:
     """Ensure no verifier is moved onto a model family whose work already sits in the run."""
-    vendor = independence.same_vendor_engine(settings)
     current_roles = settings.get("roles") or {}
     builder_models = _produced_builder_models(state, workspace)
     for verifier in ("tester", "completion"):
+        vendor = independence.same_vendor_engine(settings, "builder", verifier)
         chosen = proposed_models.get(verifier)
         existing = (current_roles.get(verifier) or {}).get("model")
         if (
@@ -197,6 +212,7 @@ def verifier_history_ok(state: RunState, workspace, proposed_models: dict[str, s
     pr_chosen = proposed_models.get("plan_reviewer")
     pr_existing = (current_roles.get("plan_reviewer") or {}).get("model")
     if pr_chosen and pr_chosen != pr_existing:
+        vendor = independence.same_vendor_engine(settings, "planner", "plan_reviewer")
         planner_models = _produced_planner_models(state)
         if any(independence.shares(planned, pr_chosen, vendor_engine=vendor) for planned in planner_models):
             return False
@@ -231,7 +247,7 @@ def _candidate_allowed(
         return False
     if target_role == "plan_reviewer" and model_identity.family(candidate_model) == "mimo":
         return False
-    if account_key(candidate_model, role_engine, settings) in dead_accounts:
+    if account_key(candidate_model, role_engine, settings, role=target_role) in dead_accounts:
         return False
     if target_role == stopped_role:
         if candidate_model == dead or cand_id == model_identity.identity(dead):
@@ -239,11 +255,15 @@ def _candidate_allowed(
         if cand_id in failed_identities or candidate_model in failed_identities:
             return False
         if pause_status == quota_route.QUOTA_STATUS and account_key(
-            candidate_model, role_engine, settings
-        ) == account_key(dead, role_engine, settings):
+            candidate_model, role_engine, settings, role=target_role
+        ) == account_key(dead, role_engine, settings, role=stopped_role):
             return False
-        if pause_status == quota_route.REFUSAL_STATUS and not independence.same_vendor_engine(settings):
-            if vendor_key(candidate_model, role_engine, settings) == vendor_key(dead, role_engine, settings):
+        if pause_status == quota_route.REFUSAL_STATUS and not independence.same_vendor_engine(
+            settings, target_role, target_role
+        ):
+            if vendor_key(candidate_model, role_engine, settings, role=target_role) == vendor_key(
+                dead, role_engine, settings, role=stopped_role
+            ):
                 return False
             if model_identity.family(dead) in model_identity.FAMILIES and model_identity.shared_family(
                 candidate_model, dead
@@ -288,9 +308,9 @@ def _selection_account(selection: dict, model: str | None) -> str | None:
 
 
 def _configured_pool(settings: dict, role: str, selection: dict, *, worker: dict | None = None) -> list[dict]:
-    """Distinct models already configured on ``settings.roles`` sharing ``role``'s engine."""
+    """Distinct models already configured on ``settings.roles`` sharing ``role``'s backend."""
     roles_map = settings.get("roles") or {}
-    wanted_engine = quota_route.engine(settings, role)
+    wanted_backend = route_backend.provider(settings, role)
     ordered_roles: list[str] = []
     if worker is not None and "builder" in roles_map:
         ordered_roles.append("builder")
@@ -306,7 +326,7 @@ def _configured_pool(settings: dict, role: str, selection: dict, *, worker: dict
         model = cfg.get("model") if isinstance(cfg, dict) else None
         if not isinstance(model, str) or not model or model in seen:
             continue
-        if quota_route.engine(settings, other) != wanted_engine:
+        if route_backend.provider(settings, other) != wanted_backend:
             continue
         seen.add(model)
         pool.append(
@@ -342,8 +362,7 @@ def _subscription_pool(
     stages_file=None,
 ) -> list[dict]:
     """Connected ``subscription`` models on ``role``'s backend, ordered by saved choice then qualification."""
-    role_engine = quota_route.engine(settings, role)
-    backend = "codex" if role_engine == "codex" else (settings.get("provider") or "opencode")
+    backend = route_backend.provider(settings, role)
     raw_rows: list[dict] = []
     saved_choices: dict = {}
     if offers_fn is not None:
@@ -432,8 +451,16 @@ def _subscription_pool(
             saved_order.append(saved_cfg["model"])
 
     deduped: dict[str, dict] = {}
-    # A fallback stays inside the models the person allowed when the run started (autocode_allowed_models).
-    for row in allowed_models.keep(raw_rows, settings.get("allowed_models")):
+    # The saved list belongs to the primary backend; an external role's own
+    # list cannot be replaced by the primary tool's unrelated model names.
+    if backend == route_backend.provider(settings):
+        allowed = settings.get("allowed_models")
+    else:
+        try:
+            allowed = stage_choices.allowed(backend, Path(stages_file) if stages_file is not None else None)
+        except (OSError, ValueError):
+            return []  # an unreadable choice must not widen what recovery may use
+    for row in allowed_models.keep(raw_rows, allowed):
         model = row.get("model")
         if isinstance(model, str) and model and model not in deduped:
             deduped[model] = row
@@ -581,7 +608,9 @@ def _search_paired_swap(
     if role not in _COUPLED_ROLES:
         return None
     roles_map = settings.get("roles") or {}
-    vendor = independence.same_vendor_engine(settings)
+
+    def vendor_for(producer, verifier):
+        return independence.same_vendor_engine(settings, producer, verifier)
 
     def allowed_for_partner(partner_role: str, model: str) -> bool:
         return _candidate_allowed(
@@ -619,13 +648,17 @@ def _search_paired_swap(
                 for verifier in ("tester", "completion")
                 if isinstance(roles_map.get(verifier), dict)
                 and (roles_map[verifier].get("model"))
-                and independence.shares(new_model, roles_map[verifier]["model"], vendor_engine=vendor)
+                and independence.shares(
+                    new_model, roles_map[verifier]["model"], vendor_engine=vendor_for("builder", verifier)
+                )
             ]
             if not clashing:
                 continue
             for partner_item in pool:
                 p_model = partner_item["model"]
-                if independence.shares(new_model, p_model, vendor_engine=vendor):
+                if any(
+                    independence.shares(new_model, p_model, vendor_engine=vendor_for("builder", v)) for v in clashing
+                ):
                     continue
                 if not all(allowed_for_partner(v_role, p_model) for v_role in clashing):
                     continue
@@ -636,6 +669,7 @@ def _search_paired_swap(
                     )
 
         elif role in ("tester", "completion"):
+            vendor = vendor_for("builder", role)
             builder_model = (roles_map.get("builder") or {}).get("model")
             if not builder_model or not independence.shares(builder_model, new_model, vendor_engine=vendor):
                 continue
@@ -649,7 +683,9 @@ def _search_paired_swap(
                     continue
                 partners: list[tuple[str, dict]] = [("builder", builder_item)]
                 updates = {role: new_model, "builder": b_model}
-                if other_model and independence.shares(b_model, other_model, vendor_engine=vendor):
+                if other_model and independence.shares(
+                    b_model, other_model, vendor_engine=vendor_for("builder", other_verifier)
+                ):
                     if not allowed_for_partner(other_verifier, new_model):
                         continue
                     partners.append((other_verifier, primary_item))
@@ -659,6 +695,7 @@ def _search_paired_swap(
 
         elif role in ("planner", "plan_reviewer"):
             partner_role = "plan_reviewer" if role == "planner" else "planner"
+            vendor = vendor_for("planner", "plan_reviewer")
             if not isinstance(roles_map.get(partner_role), dict):
                 continue
             for partner_item in pool:

@@ -24,7 +24,15 @@ def identity(model):
         # Native Codex and OpenCode spell the same exact GPT tier differently, and a gateway
         # in front of that login does not make it a different model.
         name = name.removeprefix("openai/")
-    return name.strip().lower()
+    name = name.strip().lower()
+    if name.startswith("anthropic/claude-"):
+        name = name.removeprefix("anthropic/")
+    elif name.startswith(("google/gemini-", "google/gemma-")):
+        name = name.removeprefix("google/")
+    if name.startswith("claude-"):
+        # Native Claude uses hyphens for minor versions; dated snapshots remain distinct.
+        name = re.sub(r"(?<=\d)-(?=\d{1,2}(?:-|$))", ".", name)
+    return name
 
 
 # The model lines whose name says which lab trained them (owner decision 2026-09-26 for GLM and

@@ -22,11 +22,13 @@ if TYPE_CHECKING:
 try:
     from . import autocode_quota_route as quota_route
     from . import autocode_role_transport as role_transport
+    from . import autocode_route_discovery as route_discovery
     from . import autocode_route_fit as route_fit
     from . import autocode_run_stage_models as stage_models
 except ImportError:
     import autocode_quota_route as quota_route
     import autocode_role_transport as role_transport
+    import autocode_route_discovery as route_discovery
     import autocode_route_fit as route_fit
     import autocode_run_stage_models as stage_models
 
@@ -43,6 +45,7 @@ def apply(runner, args, parser, state: RunState, state_path, run_dir, workspace,
         if problem:
             raise ValueError(problem)
         level = stage_models.effort_level(effort)
+        _bind_provider_variant(candidate, runner, role, model, level, workspace)
         _check_level(candidate, role, model, effort, level)
         quota_route.validate(
             candidate,
@@ -101,12 +104,29 @@ def apply(runner, args, parser, state: RunState, state_path, run_dir, workspace,
     return 0
 
 
+def _bind_provider_variant(state: RunState, runner, role: str, model: str, level: str | None, workspace) -> None:
+    """For an off-scale choice, bind the selected model's own listing before saving it."""
+    if level is None or level in route_fit.SCALE:
+        return
+    if not route_fit.valid_variant(level):
+        raise ValueError(f"{level} is not a reasoning level")
+    settings = state["settings"]
+    listed = route_fit.declared_for(settings, model)
+    if level not in (listed or ()):
+        engine = quota_route.engine(settings, role)
+        facade = role_transport.adapter(settings, role, runner.opencode, workspace) if engine == "opencode" else None
+        listed = route_discovery.listed_levels(facade, workspace, {model}, engine=engine).get(model)
+        if listed is None or level not in listed:
+            raise ValueError(f"{level} is not a reasoning level declared for {model}")
+        settings.setdefault(route_fit.DECLARED, {})[model] = list(listed)
+
+
 def _check_level(state: RunState, role: str, model: str, effort: str, level: str | None) -> None:
-    """Refuse a level outside AutoCode's scale, or one ``model``'s listing does not declare."""
+    """Refuse an invalid or unsupported level for the selected model."""
     if level is None:
         return
-    if level not in route_fit.SCALE:
-        raise ValueError(f"{effort} is not a reasoning level; use one of {', '.join(route_fit.SCALE)}")
+    if not route_fit.valid_variant(level):
+        raise ValueError(f"{effort} is not a reasoning level")
     trial = copy.deepcopy(state.get("settings") or {})
     trial["roles"][role].update(model=model, reasoning_effort=level)
     trial.setdefault("effort_origins", {})[role] = route_fit.USER_EXPLICIT

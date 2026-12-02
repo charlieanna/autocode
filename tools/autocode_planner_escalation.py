@@ -165,7 +165,7 @@ def decide(settings, escalations=()):
     if any(model_identity.identity(model) == current for model, _effort, _label in TARGETS):
         return {"stay": "already_strong"}
     reviewer = (roles.get("plan_reviewer") or {}).get("model")
-    vendor = independence.same_vendor_engine(settings)
+    vendor = independence.same_vendor_engine(settings, ROLE, "plan_reviewer")
     for model, effort, label in candidates:
         model = _permitted(settings, model, effort)
         if model is None:
