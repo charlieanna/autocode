@@ -32,6 +32,11 @@ RUNNER_SCRIPTS = (*OBSERVER_SCRIPTS, "autocode_builder_worker.py", "autopilot.py
 RUNNER_MODULES = ("autocode", "autocode_entry", "autocode_cli.autocode", "autocode_cli.autocode_entry")
 RUNNER_MODULE_MARKER = re.compile(r"(?:^|\s)-m\s+(?:" + "|".join(map(re.escape, RUNNER_MODULES)) + r")(?:\s|$)")
 PROVIDER_VERBS = {"codex": "exec", "opencode": "run", "opencode.exe": "run"}
+# The client commands: each starts its own `autocode` child (or a detached drive) for every action on a
+# run and runs no stage itself, so a process running one is a viewer of the run, whatever run it names.
+# An agent polls `autocode agent-step status --run-dir RUN` a second after starting RUN; read as a runner,
+# that poll refused the start it was waiting for (#4357).
+CLIENT_COMMANDS = frozenset({"chat", "agent-step", "mcp"})
 PROCESS_GONE = object()
 # Interpreter switches that take no value, so the next argument is still the script.
 PYTHON_FLAGS = re.compile(r"-[BbdEIiOPqRSsuv]+")
@@ -207,16 +212,16 @@ def not_a_runner(argv):
 
     Two cases, both settled from argument boundaries that ps text loses:
     a Python program other than AutoCode whose arguments merely carry a runner
-    command line (a launcher, a terminal holder, a test harness), and the
-    `autocode chat` client, which starts its own `autocode` child for every
-    action and so is a viewer of the run. Anything else, including `python -c`,
+    command line (a launcher, a terminal holder, a test harness), and a client
+    command (CLIENT_COMMANDS: `autocode chat`, `agent-step`, `mcp`), which starts
+    its own `autocode` child for every action and so is a viewer of the run. Anything else, including `python -c`,
     `python -m` and an unknown interpreter switch, is left to the ps verdict.
     """
     if not argv:
         return False
     args = _entry_arguments(argv)
     if args is not None:
-        return args[:1] == ["chat"] or _readonly_runner_argv(argv)
+        return (bool(args) and args[0] in CLIENT_COMMANDS) or _readonly_runner_argv(argv)
     name = os.path.basename(argv[0])
     index = 1
     if _python_interpreter(name):
