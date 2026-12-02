@@ -775,13 +775,15 @@ def _render(document):
         f"- {text(row.get('id'))} [{text(row.get('status'))}, {text(row.get('severity'))}]: {text(row.get('finding'))}"
         for row in document["findings"]
     ] or ["None recorded."]
+    # A report saved before each attempt named its backend keeps its exact bytes (#4366).
+    tool_heading = "Backend" if any(row.get("backend") for row in document["attempts"]) else "Engine"
     lines += [
         "",
         "## Roles and models",
         "",
-        "| Job | Backend | Model | Prompt set (SHA-256) | Seconds | Result |"
+        f"| Job | {tool_heading} | Model | Prompt set (SHA-256) | Seconds | Result |"
         if "prompts_hash" in run
-        else "| Job | Backend | Model | Seconds | Result |",
+        else f"| Job | {tool_heading} | Model | Seconds | Result |",
         "| --- | --- | --- | --- | --- | --- |" if "prompts_hash" in run else "| --- | --- | --- | --- | --- |",
     ]
     for row in document["attempts"]:

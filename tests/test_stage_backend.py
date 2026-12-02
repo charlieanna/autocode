@@ -6,6 +6,7 @@ import unittest
 
 import autocode_activity_log as activity_log
 import autocode_evidence_document as evidence_document
+import autocode_run_view as run_view
 import autocode_stage_backend as stage_backend
 import autocode_stage_choices as stage_choices
 
@@ -38,6 +39,27 @@ class StageBackendTests(unittest.TestCase):
         row = {"stage": "builder", "engine": "opencode", "backend": "Claude Code", "model": "claude-opus-5-5"}
         (attempt,) = evidence_document.accounting_facts({"attempts": [row]})["attempts"]
         self.assertEqual(("opencode", "Claude Code"), (attempt["engine"], attempt["backend"]))
+
+    def test_the_rendered_report_names_the_backend_and_an_older_report_keeps_its_engine_column(self):
+        def rendered(attempt):
+            view = run_view.view({"status": "TASK_COMPLETE"})
+            view["usage"]["accounting"]["attempts"] = [attempt]
+            value = evidence_document.build(
+                view,
+                run_identity="run",
+                completed_at=None,
+                provenance={"kind": "unknown", "basis": "unavailable", "declaration": "No declaration"},
+                binding="binding",
+            )
+            return evidence_document.render(value)
+
+        row = {"stage": "builder", "engine": "opencode", "model": "claude-opus-5-5"}
+        now = rendered({**row, "backend": "Claude Code"})
+        self.assertIn("| Job | Backend | Model |", now)
+        self.assertIn("| Claude Code | claude-opus-5-5 |", now)
+        before = rendered(row)  # saved before attempts named their backend: its bytes stay as they were
+        self.assertIn("| Job | Engine | Model |", before)
+        self.assertIn("| opencode | claude-opus-5-5 |", before)
 
     def test_the_activity_log_names_the_backend(self):
         started = activity_log._stage_started({**CLAUDE, "stage": "builder", "command": ["claude", "-p"]})

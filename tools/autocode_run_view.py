@@ -800,6 +800,7 @@ def view(
                     other = open_work.found(workspace, open_work.plan_paths(contract["body"]))
                     if other:
                         result["displayed_plan"]["other_open_work"] = other
+                        result["displayed_plan"]["other_open_work_note"] = "\n".join(open_work.note(other))
                 if (
                     state.get("status") == "AWAITING_GOAL_APPROVAL"
                     and run_dir is not None
