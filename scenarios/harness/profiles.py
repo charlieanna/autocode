@@ -462,6 +462,40 @@ PROFILES["claude-lean-verify"] = {
     ],
 }
 
+# Cross-vendor subscription hybrid: GLM-5.4 on the Z.AI Coding Plan plans and builds (low/high), while
+# Antigravity CLI (agy) independently reviews plans, tests and completes on Gemini 4 Neon.
+PROFILES["glm54-agy"] = {
+    "provider": "kilocode",
+    "models": {
+        "requirements": "zai-coding-plan/glm-5.4",
+        "planner": "zai-coding-plan/glm-5.4",
+        "reviewer": "gemini-4-neon",
+        "builder": "zai-coding-plan/glm-5.4",
+        "validator": "gemini-4-neon",
+        "resolver": "zai-coding-plan/glm-5.4",
+        "completion": "gemini-4-neon",
+    },
+    "effort": {
+        "requirements": "low",
+        "planner": "high",
+        "reviewer": "high",
+        "builder": "high",
+        "validator": "high",
+        "resolver": "high",
+        "completion": "high",
+    },
+    "extra": [
+        "--max-stage-seconds",
+        "1200",
+        "--role-transport",
+        "plan_reviewer=agy",
+        "--role-transport",
+        "tester=agy",
+        "--role-transport",
+        "completion=agy",
+    ],
+}
+
 # AutoCode's CLI still names these flags after the internal stage names (see docs/models.md).
 MODEL_FLAGS = {
     "requirements": "--requirements-model",

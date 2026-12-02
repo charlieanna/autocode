@@ -46,6 +46,7 @@ from pathlib import Path
 try:
     from . import autocode_cmd_only_report as cmd_only
     from . import autocode_controller_isolation as controller_isolation
+    from . import autocode_format_rejection as format_rejection_mod
     from . import autocode_leaked_markup_report as leaked_markup
     from . import autocode_providers as providers
     from . import autocode_session_rotation as session_rotation
@@ -55,6 +56,7 @@ try:
 except ImportError:
     import autocode_cmd_only_report as cmd_only
     import autocode_controller_isolation as controller_isolation
+    import autocode_format_rejection as format_rejection_mod
     import autocode_leaked_markup_report as leaked_markup
     import autocode_providers as providers
     import autocode_session_rotation as session_rotation
@@ -94,7 +96,11 @@ def session_for(state: RunState, pending, route_role=None) -> str | None:
             or pending.get("first_reply_budget")
         ):
             return None
-    elif original.get("engine") != "opencode" or not error.startswith(FORMAT_ERROR) or original.get("planning"):
+    elif (
+        original.get("engine") != "opencode"
+        or not format_rejection_mod.is_format_rejection(error)
+        or original.get("planning")
+    ):
         return None
     if not stage_supports_sessions(state, original) or not same_route(state, original, route_role):
         return None
@@ -304,7 +310,7 @@ def prompt(error: str, *, refusal: bool = False) -> str:
         return cmd_only.CORRECTION
     if leaked_markup.matches(error):
         return leaked_markup.CORRECTION
-    if refusal and not error.startswith(FORMAT_ERROR):
+    if refusal and not format_rejection_mod.is_format_rejection(error):
         # The whole reason, bounded: a refusal names fields, ids and lines the correction must change.
         reason = error.encode("utf-8")[:REFUSAL_BYTES].decode("utf-8", "ignore")
         return (
