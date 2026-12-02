@@ -392,13 +392,12 @@ class CommandProvider:
     def prompt_for_schema(self, prompt, schema, events, *, sandbox=None):
         if self.OUTPUT == "opencode_events":
             return _opencode_events.prompt_for_schema(prompt, schema, events, sandbox=sandbox)
+        prompt = tool_handoff.with_capture_command(prompt)
         read_only = sandbox == "read-only"
         properties = schema.get("properties", {}) if isinstance(schema, dict) else {}
         needs_capture = not read_only or any(
             name in properties for name in ("checks", "criterion_results", "commands_run", "evidence_refs")
         )
-        if needs_capture:
-            prompt = tool_handoff.with_capture_command(prompt)
         report = str(Path(events).with_suffix(".json"))
         # Codex persists the final message when -o/{report} is in the argv (or
         # when the codex_artifacts adapter owns sandbox policy). In a read-only

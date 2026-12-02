@@ -531,7 +531,6 @@ class CommandProviderTests(unittest.TestCase):
         self.assertNotIn("FINAL REPORT DELIVERY", prefix)
         self.assertNotIn("-report-scratch", prefix)
         self.assertNotIn(".autocode/evidence/", prefix)
-        self.assertNotIn("capture_command", prompt.split("\nCURRENT HANDOFF DATA\n", 1)[1])
 
         # A read-only verification stage whose schema carries checks still keeps capture instructions,
         # without asking to write the report file.
