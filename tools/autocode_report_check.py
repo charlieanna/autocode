@@ -35,12 +35,16 @@ try:
     from . import (
         autocode_code_citations as code_citations,
     )
+    from . import autocode_completion_continuity as completion_continuity
     from . import autocode_criteria_wording as criteria_wording
     from . import autocode_discussion_scope as discussion_scope
     from . import autocode_expected_exit_conflicts as expected_exit
     from . import autocode_fail_first as fail_first
     from . import autocode_plan_retention as retention
     from . import autocode_plan_revision_reference as revision_reference
+    from . import (
+        autocode_planning_faults as planning_faults,
+    )
     from . import (
         autocode_planning_graph as planning_graph,
     )
@@ -67,6 +71,7 @@ try:
         autocode_source_trace as source_trace,
     )
     from . import autocode_superseded_tests as superseded_tests
+    from . import autocode_test_cases as test_cases
     from . import autocode_tester_probes as tester_probes
     from . import (
         autocode_util as util,
@@ -81,12 +86,14 @@ except ImportError:
     import autocode_checkpoint_shape as checkpoint_shape
     import autocode_claim_evidence as claim_evidence
     import autocode_code_citations as code_citations
+    import autocode_completion_continuity as completion_continuity
     import autocode_criteria_wording as criteria_wording
     import autocode_discussion_scope as discussion_scope
     import autocode_expected_exit_conflicts as expected_exit
     import autocode_fail_first as fail_first
     import autocode_plan_retention as retention
     import autocode_plan_revision_reference as revision_reference
+    import autocode_planning_faults as planning_faults
     import autocode_planning_graph as planning_graph
     import autocode_progressive_state as progressive_state
     import autocode_requirement_coverage as requirement_coverage
@@ -97,6 +104,7 @@ except ImportError:
     import autocode_source_scope as source_scope
     import autocode_source_trace as source_trace
     import autocode_superseded_tests as superseded_tests
+    import autocode_test_cases as test_cases
     import autocode_tester_probes as tester_probes
     import autocode_util as util
     import autocode_verification_plan as verification_plan
@@ -168,6 +176,10 @@ def build_spec(
     if stage in criteria_wording.STAGES and state.get("acceptance_criteria"):
         # The approved wording each criterion a decision repeats must keep, as the runner requires.
         spec["approved_criteria"] = util.criteria_definition(state["acceptance_criteria"])
+    if stage in ("review_completion", "review_checkpoint"):
+        continuity = completion_continuity.prior_review_context(state)
+        if continuity:
+            spec[completion_continuity.SPEC_KEY] = continuity
     if stage == "requirements_gather":
         spec["source_texts"] = requirement_cues.source_texts(state)
         spec["coverage_checklist"] = requirement_cues.coverage_checklist(state)
@@ -177,6 +189,8 @@ def build_spec(
         # The run's coordination, which decides whether a bug fix's guard-only checkpoint is coverage (#3962).
         spec[fail_first.SPEC_KEY] = {"coordinated": fail_first.coordinated(state)}
         spec["read_only_discussion"] = discussion_scope.is_read_only_discussion(state)
+        # Shared decidable planning admission checks projected before submit (#4308).
+        spec[planning_faults.SPEC_KEY] = planning_faults.context(state, stage)
         spec["active_source_ids"] = [row["id"] for row in source_trace._turn_scoped(state, spec["sources"])]
         contract = state.get("goal_contract")
         if isinstance(contract, dict):
@@ -347,6 +361,8 @@ def _check_planning(stage: str, data: dict[str, Any], spec: dict[str, Any], erro
             errors.append(refused)
         if refused := superseded_tests.superseded_twice(contract.get("acceptance_criteria")):
             errors.append(refused)
+        if refused := superseded_tests.kept_and_replaced(contract.get("acceptance_criteria")):
+            errors.append(refused)
         if refused := verification_plan.scaffolding_refusal(spec.get("workspace") or "", contract):
             errors.append(refused)
         if refused := expected_exit.refusal(*expected_exit.contract_rows(contract)):
@@ -360,8 +376,12 @@ def _check_planning(stage: str, data: dict[str, Any], spec: dict[str, Any], erro
     workspace = str(spec.get("workspace") or "")
     if workspace and stage in ("draft_plan", "revise_plan") and isinstance(data.get("code_refs"), list):
         for ref in data["code_refs"]:
-            if problem := code_citations.citation_problem(workspace, str(ref), "code_refs"):
+            if (problem := code_citations.citation_problem(workspace, str(ref), "code_refs")) and problem not in errors:
                 errors.append(problem)
+    if isinstance(pf_ctx := spec.get(planning_faults.SPEC_KEY), dict):
+        for err in planning_faults.faults(stage, data, contract if isinstance(contract, dict) else None, pf_ctx):
+            if err not in errors:
+                errors.append(err)
     if stage == "revise_plan":
         concern_ids = [str(cid) for cid in (spec.get("concern_ids") or []) if str(cid).strip()]
         _check_revise_responses(data, concern_ids, errors)
@@ -487,22 +507,47 @@ def _check_claims(stage: str, data: dict[str, Any], spec: dict[str, Any], worksp
     errors.extend(claim_evidence.judge(stage, data, context)[0])
 
 
-def _check_investigate_stuck(data: dict[str, Any], errors: list[str]) -> None:
+def _check_investigate_stuck(data: dict[str, Any], spec: dict[str, Any], errors: list[str]) -> None:
     if not str(data.get("diagnosis") or "").strip():
         errors.append("An investigation must say what it found")
-    if data.get("recommendation") != "retry":
-        return
-    if not str(data.get("guidance") or "").strip():
-        errors.append("A retry needs concrete guidance for the next attempt")
-    if not str(data.get("example") or "").strip():
-        errors.append("A retry needs the diagnosed cause as an example in plain English")
-    if bool(str(data.get("probe") or "").strip()) == bool(str(data.get("untestable") or "").strip()):
-        errors.append(
-            "A retry needs exactly one of probe (a command that exits 0 exactly when the cited "
-            "files show the cause) or untestable (why no command can)"
+    recommendation = data.get("recommendation")
+    action_label = "A replan" if recommendation == "replan" else "A retry"
+    if (
+        recommendation == "pause"
+        and data.get("cause") == "needs_user"
+        and not str(data.get("user_question") or "").strip()
+    ):
+        errors.append("A pause for the user must say what the user has to decide")
+    if recommendation in ("retry", "replan"):
+        if not str(data.get("guidance") or "").strip():
+            errors.append(f"{action_label} needs concrete guidance for the next attempt")
+        if not str(data.get("example") or "").strip():
+            errors.append(f"{action_label} needs the diagnosed cause as an example in plain English")
+        if bool(str(data.get("probe") or "").strip()) == bool(str(data.get("untestable") or "").strip()):
+            errors.append(
+                f"{action_label} needs exactly one of probe (a command that exits 0 exactly when the cited "
+                "files show the cause) or untestable (why no command can)"
+            )
+        if not [ref for ref in (data.get("evidence_refs") or []) if str(ref).strip()]:
+            errors.append(f"{action_label} must cite the files it relied on in evidence_refs")
+    probe = str(data.get("probe") or "").strip()
+    schema = spec.get("schema")
+    props = schema.get("properties") if isinstance(schema, dict) else None
+    require_counterexample = not isinstance(props, dict) or "counterexample" in props
+    if probe and (recommendation in ("retry", "replan") or "failure_class" in data):
+        probe_err = test_cases.probe_row_error(
+            {
+                "id": "the diagnosed cause",
+                "example": data.get("example", ""),
+                "probe": probe,
+                "counterexample": data.get("counterexample"),
+            },
+            "diagnosed cause",
+            "id",
+            require_counterexample=require_counterexample,
         )
-    if not [ref for ref in (data.get("evidence_refs") or []) if str(ref).strip()]:
-        errors.append("A retry must cite the files it relied on in evidence_refs")
+        if probe_err and probe_err not in errors:
+            errors.append(probe_err)
 
 
 def check_report(raw_text: str, *, spec: dict[str, Any]) -> list[str]:
@@ -558,12 +603,20 @@ def check_report(raw_text: str, *, spec: dict[str, Any]) -> list[str]:
         if stage == "review_checkpoint":
             # The runner's rules between the combined review's halves (autocode_workflow.apply_checkpoint).
             errors.extend(checkpoint_shape.problems(checkpoint_shape.normalize(data)))
+        if stage in ("review_completion", "review_checkpoint") and isinstance(
+            spec.get(completion_continuity.SPEC_KEY), dict
+        ):
+            decision_obj = data.get("decision") if stage == "review_checkpoint" else data
+            if isinstance(decision_obj, dict):
+                errors.extend(
+                    completion_continuity.downgrade_problems(decision_obj, spec[completion_continuity.SPEC_KEY])
+                )
         if stage in ("tester", "review_checkpoint") and testing is not None:
             _check_tester_probes(testing, spec, workspace, errors)
             # The runner's shape rule for each changed-line decision (autocode_changed_code_review.bind, #4318).
             errors.extend(changed_code_review.decision_problems(testing.get(changed_code_review.FIELD)))
     elif stage == "investigate_stuck":
-        _check_investigate_stuck(data, errors)
+        _check_investigate_stuck(data, spec, errors)
     return errors
 
 

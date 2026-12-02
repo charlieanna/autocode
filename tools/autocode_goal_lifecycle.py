@@ -22,6 +22,7 @@ try:
     from . import autocode_expected_exit_conflicts as expected_exit
     from . import autocode_fail_first as fail_first
     from . import autocode_plan_defects as plan_defects
+    from . import autocode_planning_faults as planning_faults
     from . import autocode_roles as roles
     from . import autocode_source_scope as source_scope
     from . import autocode_stop_kinds as stop_kinds
@@ -36,6 +37,7 @@ except ImportError:
     import autocode_expected_exit_conflicts as expected_exit
     import autocode_fail_first as fail_first
     import autocode_plan_defects as plan_defects
+    import autocode_planning_faults as planning_faults
     import autocode_roles as roles
     import autocode_source_scope as source_scope
     import autocode_stop_kinds as stop_kinds
@@ -77,6 +79,7 @@ try:
     from . import autocode_limit_events as limit_events
     from . import autocode_milestones as checkpoints
     from . import autocode_native_test_names as native_test_names
+    from . import autocode_open_work as open_work
     from . import autocode_operational_change as operational_change
     from . import autocode_plan_base_guards as plan_base_guards
     from . import autocode_plan_chat as plan_chat
@@ -137,6 +140,7 @@ except ImportError:
     import autocode_limit_events as limit_events
     import autocode_milestones as checkpoints
     import autocode_native_test_names as native_test_names
+    import autocode_open_work as open_work
     import autocode_operational_change as operational_change
     import autocode_plan_base_guards as plan_base_guards
     import autocode_plan_chat as plan_chat
@@ -455,25 +459,30 @@ def install_draft(state: RunState, body, *, origin, allow_legacy=False, changes=
         # A milestone whose checkpoint the regression proof can never accept joins the next one that can (#3962);
         # an unsafe merge refuses the draft with the correction, which goes back to the Planner as a report repair.
         body, merges = fail_first.correct(state, body)
-    validate_body(state, body, allow_legacy=allow_legacy, origin=origin)
-    if origin in PLANNER_DRAFT_ORIGINS:
-        check_planner_assumptions(state, body)
-    if origin in examples.PLANNER_ORIGINS:
-        examples.refuse_unterminated_outputs(body, (state.get("goal_contract") or {}).get("body") or {})
-    # Here, not in validate_body, which approval runs again on a saved draft. Human-review criteria too:
-    # autocode_dispatch.task_for puts their methods in other milestones' task plans, which reach the Validator.
-    if origin not in UNAUTHORED_DRAFTS:
-        steps, requirements = verification_plan.task_rows(body.get("initial_task"), "initial_task")
-        verification_plan.refuse_new_plan(
-            [
-                (f"Acceptance criterion {row['id']}'s verification_method", row["verification_method"])
-                for row in body["acceptance_criteria"]
-            ]
-            + steps,
-            requirements,
-        )
-        if refused := expected_exit.refusal(*expected_exit.contract_rows(body)):
-            raise ValueError(refused)
+    try:
+        validate_body(state, body, allow_legacy=allow_legacy, origin=origin)
+        if origin in PLANNER_DRAFT_ORIGINS:
+            check_planner_assumptions(state, body)
+        if origin in examples.PLANNER_ORIGINS:
+            examples.refuse_unterminated_outputs(body, (state.get("goal_contract") or {}).get("body") or {})
+        # Here, not in validate_body, which approval runs again on a saved draft. Human-review criteria too:
+        # autocode_dispatch.task_for puts their methods in other milestones' task plans, which reach the Validator.
+        if origin not in UNAUTHORED_DRAFTS:
+            steps, requirements = verification_plan.task_rows(body.get("initial_task"), "initial_task")
+            verification_plan.refuse_new_plan(
+                [
+                    (f"Acceptance criterion {row['id']}'s verification_method", row["verification_method"])
+                    for row in body["acceptance_criteria"]
+                ]
+                + steps,
+                requirements,
+            )
+            if refused := expected_exit.refusal(*expected_exit.contract_rows(body)):
+                raise ValueError(refused)
+    except ValueError as error:
+        if origin in PLANNER_DRAFT_ORIGINS:
+            raise planning_faults.augment_install_error(state, origin, body, error) from error
+        raise
     changes = revision_guard(progressive_state.planning_revision_state(state), body, changes or [], origin)
     progressive_state.finish_draft(state)
     if queue_human and origin not in UNAUTHORED_DRAFTS:
@@ -508,7 +517,8 @@ def install_draft(state: RunState, body, *, origin, allow_legacy=False, changes=
             {"contract_revision": revision, "origin": origin, "merged": merges, "at": contract["created_at"]}
         )
     state["goal_contract"] = contract
-    auto_lane.commit(state, lane)
+    if not body.get("open_blocking_questions"):
+        auto_lane.commit(state, lane)
     if origin == "user_cli_edit" and (pending := state.pop("pending_report_repair", None)):
         # A public edit supersedes the rejected report; keeping its repair would
         # dispatch the old stage against the new draft instead of reviewing it.
@@ -1143,6 +1153,10 @@ def approval_screen(state: RunState, run_dir=None) -> str:
     lines = approval_summary(state, above=False)
     if workflows.approval_note(state):
         lines += ["", workflows.approval_note(state)]
+    if state.get("workspace") and (
+        other := open_work.found(state["workspace"], open_work.plan_paths(contract["body"]))
+    ):
+        lines += ["", *open_work.note(other)]
     lines += [
         "",
         approval_view.limits(state.get("settings") or {}, state.get("iteration", 0)),

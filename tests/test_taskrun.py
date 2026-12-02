@@ -1076,7 +1076,8 @@ class RunViewTests(unittest.TestCase):
             run_view.needs({"status": "PAUSED_PLANNING_BUDGET", "stop_reason": "two calls"}),
         )
         self.assertEqual(
-            {"kind": "resume", "reason": "quota"}, run_view.needs({"status": "PAUSED_BUDGET", "stop_reason": "quota"})
+            {"kind": "resume", "reason": "quota", "confirmation_required": True},
+            run_view.needs({"status": "PAUSED_BUDGET", "stop_reason": "quota"}),
         )
         self.assertEqual("resume", run_view.needs({"status": "PLAN_REWORK_REQUIRED"})["kind"])
 
@@ -1518,9 +1519,8 @@ class TaskRunTests(unittest.TestCase):
         # only if it is per-run housekeeping (a log, a lock); a record that coordinates runs does not.
         housekeeping = {".gitignore", "runs", "usage.jsonl", "usage.lock", "writer.lock"}
         if tree:  # the project keeps only the task worktree; the run and its housekeeping are inside it
-            # worktrees.autocode-scratch holds the task worktree's proof copies, kept outside the
-            # worktree so a base check cannot read its candidate source (#4057), and outside
-            # .autocode/worktrees so that directory lists only worktrees.
+            # worktrees.autocode-scratch holds the task worktree's proof copies while they run (#4057),
+            # and is pruned once those copies are removed so no empty scratch directory stays behind.
             self.assertEqual(
                 {
                     ".gitignore",
@@ -1528,7 +1528,6 @@ class TaskRunTests(unittest.TestCase):
                     "project.json",
                     "worktree-create.lock",
                     "worktrees",
-                    "worktrees.autocode-scratch",
                 },
                 names(workspace / ".autocode"),
             )
@@ -1848,6 +1847,17 @@ class TaskRunErrorDetailTests(unittest.TestCase):
         )
         short = self.REASON + "\nNext command: autocode --resume-paused"
         self.assertEqual(f"answer exited 2: {short}", self.failure(stderr=short))
+
+    def test_a_refusal_after_a_notice_leads_the_message(self):
+        # A new run's start prints the engine it takes, then the refusal. Agents read the first line as the
+        # cause, told the person to run setup again, and never saw that a process held the run (#4357).
+        notice = (
+            "Engine for this run: Claude Code. Claude Code is connected and is used when no default_provider is set."
+        )
+        refusal = "autocode: Existing run process 1152 is active; leave it untouched"
+        message = self.failure(stderr=f"{notice}\nRemoved the empty run directory; no run was saved.\n{refusal}\n")
+        self.assertTrue(message.startswith(f"answer exited 2: {refusal} … "), message)
+        self.assertIn(notice, message)
 
 
 class TaskRunTimeoutDetailTests(unittest.TestCase):

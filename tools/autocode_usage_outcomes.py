@@ -30,6 +30,7 @@ try:
     from . import autocode_names as names
     from . import autocode_rejection_classes as rejection_classes
     from . import autocode_roles as roles
+    from . import autocode_stage_backend as stage_backend
     from . import autocode_util as util
 except ImportError:
     import autocode_adaptive_planning as adaptive
@@ -40,6 +41,7 @@ except ImportError:
     import autocode_names as names
     import autocode_rejection_classes as rejection_classes
     import autocode_roles as roles
+    import autocode_stage_backend as stage_backend
     import autocode_util as util
 
 LEDGER_SCHEMA = 2
@@ -114,19 +116,7 @@ def _is_failed_attempt(record: dict[str, Any]) -> bool:
 def _route_dict(record: dict[str, Any], model: str) -> dict[str, str | None]:
     launch_route = _dict(record.get("launch_route"))
     exec_id = _dict(record.get("execution_identity"))
-    provider = next(
-        (
-            str(candidate)
-            for candidate in (
-                exec_id.get("provider"),
-                record.get("provider"),
-                launch_route.get("provider"),
-                record.get("engine"),
-            )
-            if isinstance(candidate, str) and candidate
-        ),
-        None,
-    )
+    provider = stage_backend.name(record)
     level = next(
         (
             str(candidate)

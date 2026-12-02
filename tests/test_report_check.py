@@ -201,6 +201,19 @@ class ReportCheckUnitTests(unittest.TestCase):
         self.assertTrue(
             any("superseded twice" in err for err in report_check.check_report(json.dumps(twice), spec=spec))
         )
+        kept = {
+            "contract": _planning_contract(
+                milestones=milestones,
+                criteria=[
+                    {"id": "C1", "verification_method": "test: test_new_fee", "supersedes": [entry]},
+                    {"id": "C2", "verification_method": f"guard: {entry['test']}"},
+                ],
+            )
+        }
+        # #4363: replacing a test the plan also guards is caught before the draft is submitted.
+        self.assertTrue(
+            any("guard C2 keeps it" in err for err in report_check.check_report(json.dumps(kept), spec=spec))
+        )
         corrected = {
             "contract": _planning_contract(
                 milestones=milestones,

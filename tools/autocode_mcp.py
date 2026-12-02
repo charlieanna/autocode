@@ -89,32 +89,48 @@ INSTRUCTIONS = (
     "changes (revise_plan) only with their own decision: a person who is away, or who asked you to take it as far "
     "as you can or to finish it, has not approved a plan they have not read, so leave it waiting for them. Pass the "
     "token from the view they saw. While needs.kind is "
-    "continue, nothing is needed from anyone: respond continue. Any other stop is the person's: explain it and "
-    "give them next_command to run themselves. Pause, stop or resume a run only when the person asks. "
+    "continue, nothing is needed from anyone: respond continue. Any other stop is the person's (including recovery, "
+    "retry_job, budget, or a resume where confirmation_required is not false): explain it in plain words, "
+    "show them the exact next_command to run themselves in a terminal, never offer to retry it through MCP when no "
+    "action exists, and never bypass MCP by running raw autocode CLI decision flags (--resume-paused, --approve-goal, "
+    "--answer, etc.) in a shell. Pause, stop or resume (only when confirmation_required is false) only when the person "
+    "asks. Never show raw approval or resolver tokens to the person; pass them only to autocode_respond on their "
+    "decision. "
     "worktree says where the run changes files (its own branch, by default); autocode_changes shows the diff. "
     "Do not change or commit in the run's worktree or on its branch, even after it completes: report what you "
     "find, and a fix is a follow-up or a new task the person asks for. "
     "When a finished run offers pull_request, open it with action open_pr only when the person asks. "
     "When a finished run's workflow is discuss (a question answered, nothing changed), give the person the "
     "Answer in autocode_evidence in full, with the files it cites and what it could not settle. "
+    "After a call that timed out, failed or was interrupted, call autocode_status before telling the person "
+    "anything about the run: the decision may have gone through and the run may be working. "
+    "When a finished run ended at an accepted plan (mode plan, nothing built or changed), summarize the accepted "
+    "plan from autocode_evidence and tell the person `autocode plan --export PLAN.md` exports it. "
     "The run works in the background: "
     "while working is "
     "true, nothing is needed yet; call autocode_status with wait_seconds below your tool time limit (for example "
-    "50) until working is false, then act on that stop. autocode_runs lists the runs of every project on this "
+    "50) until working is false, then act on that stop. If several consecutive waits pass with unchanged progress, "
+    "report the current progress and run_dir to the person and ask whether to keep waiting or pause rather than "
+    "looping indefinitely. autocode_runs lists the runs of every project on this "
     "machine and reads only; to act on a run of another project, pass that project's folder as workspace. "
     "When the person asks AutoCode to check or verify a change already made (yours or theirs), call "
     "autocode_verify: it "
-    "is not a run and needs no plan; pass producer as your own tool when you wrote the change. It works in the "
+    "is not a run and needs no plan; pass producer as your own tool when you wrote the change, or person when "
+    "the person did. It works in the "
     "background like a run: while working is true, call autocode_verify with its check and wait_seconds. Then "
     "tell the person the defects (report.regressions, report.failing_changed_tests, the review's findings) and "
-    "what report says was not established; fix them only if the person asks."
+    "what report says was not established; when outcome is not_checked, say the change was not checked, never "
+    "that it has no defects; fix them only if the person asks."
 )
+# The longest one call waits, whatever it asks for: below the 60-second tool limit of Claude Code and Codex, so a
+# decision call that waits is never ended by the client (#4360). The step's own limit is MAX_WAIT_SECONDS.
+MAX_CALL_WAIT_SECONDS = 50
 _WAIT = {
     "type": "number",
     "minimum": 0,
     "maximum": agent_step.MAX_WAIT_SECONDS,
     "description": "Wait up to this many seconds for the run's next stop before returning (default 0: return at "
-    "once). Keep it below your tool time limit; while working is true, call autocode_status again.",
+    f"once); one call waits at most {MAX_CALL_WAIT_SECONDS}. While working is true, call autocode_status again.",
 }
 _RUN_DIR = {
     "type": "string",
@@ -299,7 +315,7 @@ TOOLS: tuple[dict[str, Any], ...] = (
                     "type": "string",
                     "enum": list(agent_step.PRODUCERS),
                     "description": "The coding tool that wrote the change, so a tool of another vendor reviews it: "
-                    "your own when you made it. Default: detected, else unknown.",
+                    "your own when you made it, person when the person did. Default: detected, else unknown.",
                 },
                 "review": {
                     "type": "boolean",
@@ -393,7 +409,7 @@ def _required(arguments: dict, name: str) -> str:
 
 def _seconds(arguments: dict) -> float:
     try:
-        return agent_step._wait(arguments.get("wait_seconds", 0))
+        return min(agent_step._wait(arguments.get("wait_seconds", 0)), MAX_CALL_WAIT_SECONDS)
     except agent_step.StepError:
         raise agent_step.StepError(f"wait_seconds must be a number from 0 to {agent_step.MAX_WAIT_SECONDS}") from None
 

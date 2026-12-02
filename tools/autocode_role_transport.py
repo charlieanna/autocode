@@ -107,17 +107,23 @@ def add_arguments(parser):
     )
 
 
+# Built-in fixed-argv providers that run through the facade engine (#717, 2026-11-25, 2026-11-29).
+FACADE_ENGINES = ("claude", "agy", "gemini")
+
+
 def engine_provider(args, parser) -> None:
     """Reconcile ``--engine`` with ``--provider`` before a run starts.
 
-    Claude Code is the built-in claude provider on the facade engine (#717). Codex is an engine, not a
-    provider config: ``--provider codex`` used to fail only after the worktree was created, asking for a
-    TOML file for a tool AutoCode already runs (#2330).
+    Claude Code, Antigravity CLI (``agy``) and Gemini CLI (``gemini``) are built-in providers on the
+    facade engine (#717). Codex is an engine, not a provider config: ``--provider codex`` used to fail
+    only after the worktree was created, asking for a TOML file for a tool AutoCode already runs (#2330).
     """
-    if args.engine == "claude":
-        if args.provider not in (None, "claude"):
-            parser.error(f"engine claude runs the built-in claude provider; it cannot run --provider {args.provider}")
-        args.engine, args.provider = "opencode", "claude"
+    if args.engine in FACADE_ENGINES:
+        if args.provider not in (None, args.engine):
+            parser.error(
+                f"engine {args.engine} runs the built-in {args.engine} provider; it cannot run --provider {args.provider}"
+            )
+        args.engine, args.provider = "opencode", args.engine
     elif args.provider == "codex":
         parser.error("codex is an engine, not a provider config: run with --engine codex and no --provider")
 

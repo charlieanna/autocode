@@ -27,7 +27,7 @@ import json
 import os
 import secrets
 import subprocess
-import threading
+import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -61,15 +61,39 @@ def launch(workspace: Path, run_dir: Path, request: dict, argv: list[str], env: 
     return launch_id
 
 
+# The launcher a detached process starts through: it starts argv in a session of its own, writing to the log,
+# prints the process id and exits at once, so argv's parent is never the caller (see ``detached``).
+_LAUNCHER = (
+    "import json, subprocess, sys\n"
+    "with open(sys.argv[1], 'ab') as log:\n"
+    "    child = subprocess.Popen(json.loads(sys.argv[2]), stdin=subprocess.DEVNULL, stdout=log,\n"
+    "                             stderr=subprocess.STDOUT, start_new_session=True)\n"
+    "print(child.pid, flush=True)\n"
+)
+
+
 def detached(argv: list[str], env: dict[str, str], log: Path) -> int:
-    """Start ``argv`` in its own session, so neither the agent's call nor its server's exit ends it."""
-    with open(log, "ab") as output:
-        child = subprocess.Popen(
-            argv, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, env=env, start_new_session=True
-        )
-    # A long-lived caller (the MCP server) reaps it when it ends, so a finished process is not seen as alive.
-    threading.Thread(target=child.wait, name="autocode-agent-step-reap", daemon=True).start()
-    return child.pid
+    """Start ``argv`` so that nothing the caller's caller does to its own processes ends it.
+
+    A session of its own was not enough: an agent ends a tool call it interrupts (Esc, a time limit, a closed
+    terminal) by killing the call's process and every descendant it finds, and the run's drive was still a
+    child of the ``agent-step`` call that waited for it, so the run died with the call (#4358). argv is
+    therefore started by a short-lived launcher that exits at once: its child, the drive, is handed to init
+    (or the host's subreaper) and is no one's descendant from then on.
+    """
+    launched = subprocess.run(
+        [sys.executable, "-I", "-c", _LAUNCHER, str(log), json.dumps(argv)],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    pid = launched.stdout.strip()
+    if launched.returncode or not pid.isdigit():
+        raise OSError(f"could not start {argv[0]} in the background: {(launched.stderr or launched.stdout).strip()}")
+    return int(pid)
 
 
 def read_request(path: Path) -> dict:
@@ -161,7 +185,17 @@ def _alive(pid) -> bool:
         return False
     except PermissionError:
         return True
-    return True
+    return not _zombie(pid)
+
+
+def _zombie(pid: int) -> bool:
+    """Whether ``pid`` ended and waits to be reaped. A detached drive's parent is init (see ``detached``), and a
+    container's first process does not always reap, so an ended drive can stay in the table as a zombie."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="replace")
+    except OSError:
+        return False  # no /proc (macOS): a process found by kill() is taken as alive, as before
+    return stat[stat.rfind(")") + 2 : stat.rfind(")") + 3] == "Z"
 
 
 def _folder(workspace: Path) -> Path:

@@ -35,9 +35,34 @@ except ImportError:
     import autocode_util as util
 
 KIND = "plan_defect"
+SCOPE_REPLAN_KIND = "plan_scope_replan"
 # The person's input that starts a new round. Approving the corrected plan is one: a defect found after
 # it (the tool boundary refusing an approved plan's command) is a new correction, not the same loop.
 USER_INPUT = ("answer", "brief_feedback", "goal_edit", "goal_approval")
+
+
+def active_scope_replan(state: RunState, previous_contract: dict | None = None) -> bool:
+    """Whether an Investigator ``plan_scope_replan`` technical decision is active for this planning cycle.
+
+    Cleared as soon as a newer ``goal_approval`` event follows it, so later user-initiated revisions keep
+    the ordinary contract-revision rules.
+    """
+    prefix = (
+        f"r{previous_contract.get('revision')}:"
+        if isinstance(previous_contract, dict) and previous_contract.get("revision") is not None
+        else None
+    )
+    for event in reversed(state.get("user_events") or []):
+        if not isinstance(event, dict):
+            continue
+        if event.get("actor") == "user_cli" and event.get("kind") == "goal_approval":
+            return False
+        if event.get("kind") == "technical_decision" and event.get("actor") == "autocode":
+            if event.get("settled_as") != SCOPE_REPLAN_KIND:
+                continue
+            if prefix is None or str(event.get("contract_token") or "").startswith(prefix):
+                return True
+    return False
 
 
 def plan_ids(body) -> set[str]:

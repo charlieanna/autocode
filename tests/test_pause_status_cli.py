@@ -108,7 +108,7 @@ class PauseStatusCLITests(unittest.TestCase):
         self.assertTrue(attempt)
         view = run.abandon_stage(attempt)
         self.assertEqual("PAUSED_STAGE_ABANDONED", view["status"])
-        self.assertEqual("resume", view["needs"]["kind"])
+        self.assertEqual("continue", view["needs"]["kind"])  # resuming the set-aside attempt is AutoCode's (#4358)
         flags = [word for word in shlex.split(view["next_command"]) if word.startswith("--")]
         self.assertCountEqual(["--resume-paused", "--run-dir", "--workspace"], flags)
         self.assertIsNone(view["chat"]["input"])

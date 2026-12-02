@@ -1,5 +1,5 @@
 {
-  "as_of": "2026-11-30",
+  "as_of": "2026-12-02",
   "currency": "USD",
   "basis": "Standard list price per million text tokens for metered API use, read from each provider's own pricing pages. Not an invoice: a subscription or coding-plan route is billed by its plan, so its row is the metered API price of the same model. Updated by pull request.",
   "models": {
@@ -63,6 +63,14 @@
       "retrieved": "2026-10-14",
       "note": "The Coding Plan route is a subscription metered in credits; this is the Z.ai metered API price of GLM-5.3. Cached storage is free for a limited time."
     },
+    "zai-coding-plan/glm-5.4": {
+      "input": 1.4,
+      "cached_input": 0.26,
+      "output": 4.4,
+      "source": "https://docs.z.ai/guides/overview/pricing",
+      "retrieved": "2026-12-02",
+      "note": "The Coding Plan route is a subscription metered in credits; this is the Z.ai metered API price of GLM-5.4. Cached storage is free for a limited time."
+    },
     "zai-coding-plan/glm-5.3-flash": {
       "input": 0.15,
       "cached_input": 0.03,
@@ -78,6 +86,14 @@
       "source": "https://docs.z.ai/guides/overview/pricing",
       "retrieved": "2026-10-14",
       "note": "Kilo's Zhipu AI Coding Plan route (a subscription). Zhipu publishes only CNY (8 input, 2 cached, 28 output per million at https://docs.bigmodel.cn/cn/guide/start/pricing); this row is Z.ai's international USD price for the same model, not a conversion."
+    },
+    "zhipuai-coding-plan/glm-5.4": {
+      "input": 1.4,
+      "cached_input": 0.26,
+      "output": 4.4,
+      "source": "https://docs.z.ai/guides/overview/pricing",
+      "retrieved": "2026-12-02",
+      "note": "Kilo's Zhipu AI Coding Plan route (a subscription); this row is Z.ai's international USD metered API price for GLM-5.4."
     },
     "xiaomi-token-plan-sgp/mimo-v2.6-pro": {
       "input": 0.435,
@@ -102,6 +118,14 @@
       "source": "https://docs.z.ai/guides/overview/pricing",
       "retrieved": "2026-10-17",
       "note": "Kilo Gateway charges the vendor's API rate with no markup; Z.ai's metered price of GLM-5.3, billed in prepaid Gateway credits, unlike the subscription coding-plan routes."
+    },
+    "kilo/z-ai/glm-5.4": {
+      "input": 1.4,
+      "cached_input": 0.26,
+      "output": 4.4,
+      "source": "https://docs.z.ai/guides/overview/pricing",
+      "retrieved": "2026-12-02",
+      "note": "Kilo Gateway charges the vendor's API rate with no markup; Z.ai's metered price of GLM-5.4, billed in prepaid Gateway credits, unlike the subscription coding-plan routes."
     },
     "kilo/openai/gpt-6-sol": {
       "input": 2.0,

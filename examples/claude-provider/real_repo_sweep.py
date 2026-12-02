@@ -194,6 +194,9 @@ def run_arena(out: Path, case: str, spec: dict, cohort: str, timeout: int) -> di
     row = json.loads(done.stdout)
     status = Path(row["workspace"]).parent / "status.json"
     cost = (json.loads(status.read_text()).get("cost") or {}) if status.exists() else {}
+    spent_usd = cost.get("spent_usd")
+    if spent_usd is None and isinstance(row.get("estimated_usd"), (int, float)):
+        spent_usd = row["estimated_usd"]
     checks = row.get("checks") or []
     return {
         "case": case,
@@ -202,7 +205,7 @@ def run_arena(out: Path, case: str, spec: dict, cohort: str, timeout: int) -> di
         "status": row.get("runner_status"),
         "oracle": f"{sum(1 for c in checks if c['ok'])}/{len(checks)}",
         "minutes": round(row["elapsed_seconds"] / 60, 1),
-        "spent_usd": cost.get("spent_usd"),
+        "spent_usd": spent_usd,
         "evidence": str(Path(row["workspace"]).parent),
     }
 
@@ -221,7 +224,7 @@ def run_scenario(out: Path, case: str, index: int, timeout: int) -> dict:
         "status": result.get("status"),
         "oracle": f"{sum(1 for c in checks if c.get('ok'))}/{len(checks)}",
         "minutes": round(result["wall_seconds"] / 60, 1),
-        "spent_usd": (result.get("cost") or {}).get("spent_usd"),
+        "spent_usd": (result.get("cost") or result.get("cost_snapshot") or {}).get("spent_usd"),
         "evidence": str(next(where.glob("*/result.json")).parent),
     }
 

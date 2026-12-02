@@ -668,7 +668,7 @@ class LifecycleScenarioTests(unittest.TestCase):
             self.assertEqual(executed, shlex.split(row["next_command"])[-len(executed) :])
         self.assertTrue(
             any(
-                row["needs"] in ("resume", "retry_job") and "--resume-paused" in shlex.split(row["what"])
+                row["needs"] in ("continue", "resume", "retry_job") and "--resume-paused" in shlex.split(row["what"])
                 for row in recovery
             ),
             "the interrupted run never took its named resume action",

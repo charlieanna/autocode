@@ -1,7 +1,10 @@
-"""Score the three ablation arms on the same tasks with the same deliverable oracle.
+"""Score the ablation arms on the same tasks with the same deliverable oracle.
 
-Usage: ablation_compare.py LIST OUT [--arms a,b,c]
+Usage: ablation_compare.py LIST OUT [ARM=LABEL ...]
 A = claude-tiers runs, B = claude-lean-verify runs, C = build_review baseline runs (label armc), all under OUT.
+Name further arms by the label their runs carry: ``D=armd E=arme`` for the build_check arms (the agent builds,
+`autocode verify` checks; E plans with AutoCode first). A plain agent's run is known by its evidence, an
+``ID-baseline`` directory, and a build_check run by its ``build_check.json``.
 Every arm's delivered project is judged by verdict.evaluate (the oracle without the run record, as `compare`
 judges a plain agent), so AutoCode-only process checks count for no arm. Results are cached in OUT/scores.json.
 """
@@ -21,18 +24,18 @@ ZAI = {"input": 1.4, "cache_read": 0.26, "output": 4.4}  # per million, scenario
 
 
 def find(out, s, label):
+    """The evidence of ``s`` under ``label``: a pipeline run's directory, or a plain agent's ``ID-baseline``."""
     for d in sorted(out.glob(f"*-{s}-{label}-*")):
         rest = d.name.split(f"-{s}-{label}-", 1)[1]
         if "-" in rest:
             continue
-        if label.startswith("armc"):
-            d = d / f"{s}-baseline"
-        if (d / "result.json").is_file():
-            return d
+        for candidate in (d / f"{s}-baseline", d):
+            if (candidate / "result.json").is_file():
+                return candidate
     return None
 
 
-def score(scenario, d, arm):
+def score(scenario, d):
     r = json.loads((d / "result.json").read_text())
     ev = verdict.evaluate(scenario, d / "project")
     checks = {c.name: c.ok for c in ev.checks}
@@ -43,7 +46,24 @@ def score(scenario, d, arm):
         "failing": [n for n, ok in checks.items() if not ok],
         "oracle_error": ev.error,
     }
-    if arm == "C":
+    if (d / "build_check.json").is_file():  # arms D and E: scenarios/harness/build_check.py
+        rec = json.loads((d / "build_check.json").read_text())
+        reports = [c.get("report") or {} for c in rec["calls"]]
+        row.update(
+            claimed=r.get("exit") == 0,
+            secs=r.get("seconds") or 0,
+            verdict=r.get("verdict"),
+            # What the calls reported. `autocode verify` prices no call, so a check is unpriced, never $0.
+            usd=sum(c.get("cost_usd") or 0 for c in rec["calls"]),
+            unpriced=[c["step"] for c in rec["calls"] if c.get("cost_usd") is None],
+            steps=[
+                (c["step"], c.get("ok"), p.get("defects"), p.get("untested"))
+                for c, p in zip(rec["calls"], reports, strict=True)
+            ],
+            reviewers=sorted({(p.get("review") or {}).get("reviewer") or "none" for p in reports if p}),
+            stop=None if r.get("exit") == 0 else f"exit {r.get('exit')}",
+        )
+    elif d.name == f"{scenario.id}-baseline":  # arm C: scenarios/harness/build_review.py
         br = d / "build_review.json"
         rec = json.loads(br.read_text()) if br.is_file() else {"calls": []}
         row.update(
@@ -111,7 +131,7 @@ def main():
             d = find(out, s, label)
             key = f"{arm}:{s}:{d}"
             if d and key not in cache:
-                cache[key] = score(scenario, d, "C" if label.startswith("armc") else arm)
+                cache[key] = score(scenario, d)
                 cache_file.write_text(json.dumps(cache, indent=1))
             table[(arm, s)] = cache.get(key) if d else None
     (out / "table.json").write_text(json.dumps({f"{a}:{s}": v for (a, s), v in table.items()}, indent=1))
@@ -136,10 +156,12 @@ def main():
             kinds[kind(r)] = kinds.get(kind(r), 0) + 1
         usd = [(r.get("usd") if "usd" in r else r["claude_usd"] + r["review_usd"]) for r in rows]
         secs = [r["secs"] for r in rows]
+        unpriced = sum(bool(r.get("unpriced")) for r in rows)
         print(
             f"arm {a} ({arms[a]}): {n} runs; correct {k}/{n} {wilson(k, n)}; deliverable right {sum(r['deliverable_ok'] for r in rows)}; "
             f"hidden tests {sum(bool(r['hidden']) for r in rows)}/{sum(r['hidden'] is not None for r in rows)}; {kinds}; "
             f"time total {sum(secs) / 3600:.2f}h median {statistics.median(secs) if secs else 0:.0f}s; cost ${sum(usd):.2f} median ${statistics.median(usd) if usd else 0:.2f}"
+            + (f"; {unpriced} runs hold a call with no reported cost, left out of the cost" if unpriced else "")
         )
 
 

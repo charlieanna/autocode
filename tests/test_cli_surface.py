@@ -246,6 +246,20 @@ class CliSurfaceTests(unittest.TestCase):
             with self.subTest(command=cmd):
                 self.assertIn(cmd, table_section)
 
+    def test_engine_accepts_built_in_facade_providers_and_hints_for_kilocode(self):
+        for engine in ("claude", "agy", "gemini"):
+            with self.subTest(engine=engine):
+                args, _ = autocode_args.parse(
+                    None, ["Build a CLI", "--engine", engine], autocode.opencode.DEFAULT_MODELS
+                )
+                self.assertEqual(("opencode", engine), (args.engine, args.provider))
+                code, _, err = self.invoke("Build a CLI", "--engine", engine, "--provider", "opencode")
+                self.assertEqual(2, code)
+                self.assertIn(f"engine {engine} runs the built-in {engine} provider", err)
+        code, _, err = self.invoke("Build a CLI", "--engine", "kilocode")
+        self.assertEqual(2, code)
+        self.assertIn("run with --provider kilocode", err)
+
 
 if __name__ == "__main__":
     unittest.main()

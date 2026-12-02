@@ -387,10 +387,11 @@ class StopExplanationTests(unittest.TestCase):
                 self.assertIn("retained stop reason", text["what_happened"])
                 self.assertIn("resume", text["what_the_command_does"])
 
-    def test_ended_or_unknown_controller_still_requires_explicit_resume(self):
-        for kind, status, reason in (
-            ("ended", "PAUSED_CONTROLLER_EXIT", "Controller ended"),
-            ("unknown", "PAUSED_PROCESS_CHECK", "ownership inspection unavailable"),
+    def test_ended_or_unknown_controller_is_resumed_by_an_explicit_step_never_by_a_status_read(self):
+        # An ended controller's resume is AutoCode's own step (#4358), taken as `continue`; an unknown one is not.
+        for kind, status, reason, need in (
+            ("ended", "PAUSED_CONTROLLER_EXIT", "Controller ended", "continue"),
+            ("unknown", "PAUSED_PROCESS_CHECK", "ownership inspection unavailable", "resume"),
         ):
             with self.subTest(controller=kind):
                 saved = {"status": "RUNNING", "phase": "PLANNING"}
@@ -399,7 +400,7 @@ class StopExplanationTests(unittest.TestCase):
                 self.assertEqual("RUNNING", saved["status"])
                 self.assertEqual("PLANNING", saved["phase"])
                 self.assertEqual(status, view["status"])
-                self.assertEqual("resume", view["needs"]["kind"])
+                self.assertEqual(need, view["needs"]["kind"])
                 self.assertEqual(kind, view["controller"]["kind"])
                 self.assertEqual("unknown", view["liveness"]["kind"])
                 self.assertFalse(view["done"])

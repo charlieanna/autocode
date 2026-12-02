@@ -108,8 +108,9 @@ APPROVE_TOKEN_VARIABLE = "AUTOCODE_APPROVE_GOAL_TOKEN"
 RESOLVER_TOKEN_VARIABLE = "AUTOCODE_RESOLVER_TOKEN"
 # Which runs runs() lists, and the `autocode runs` flag that selects them (docs/cli.md).
 SHOWN = {"active": ("--active",), "needs": ("--needs",), "all": ()}
-# The tools `autocode verify --producer` names (autocode_change_review.TOOLS; a test keeps the two equal).
-PRODUCERS = ("claude", "codex", "agy", "gemini")
+# What `autocode verify --producer` names: a tool, or the person (autocode_change_review.PRODUCERS; a test
+# keeps the two equal).
+PRODUCERS = ("claude", "codex", "agy", "gemini", "person")
 # How long the read-only `autocode runs --all --json` may take before runs() gives up.
 RUNS_TIMEOUT_SECONDS = 60
 # Outer-agent investigation context bound (autocode_agent_context.MAX_CHARS; a test keeps the two equal).
@@ -190,13 +191,21 @@ class AgentStep:
             raise StepError("mode must be a run mode's id")
         context = _context(context)
         wait = _wait(wait)
-        busy = background.working(self.workspace)
+        busy = background.working(self.workspace) or self._working_workspace_runs()
         if busy:  # TaskRun.start: one start per workspace at a time
             raise StepError(f"A run is still working in {self.workspace} ({busy[0]}); read its status, then start")
         # A review the agent asks for (its own change, judged) is the Review only mode, which changes nothing
         # but its findings; the core keeps such a run in the folder, where an uncommitted change under review is.
         mode_args = self._mode_args(mode, reviews=workflow == "review" and mode is None)
         start_args = [*mode_args, *self._place_args()]
+        _call(
+            lambda: taskrun.validate_start_options(
+                self.workspace,
+                brief,
+                start_options=(*start_args, *self.options, *(("--workflow", workflow) if workflow else ())),
+                agent_context=context,
+            )
+        )
         run_dir = background.fresh_run_dir(self.workspace)
         self.run_dir = run_dir
         self._launch(
@@ -405,8 +414,9 @@ class AgentStep:
         on the change, then has another vendor's model review it: ``producer`` is the tool that wrote the
         change, so the reviewer is of another vendor; ``review`` False runs the tests only. It works in a
         process of its own (autocode_agent_check) and the call returns at once, or after up to ``wait``
-        seconds, with ``working`` true until it ends; then ``report`` is the check's report and ``defects``
-        its count. Reading a check takes only its id and ``wait``.
+        seconds, with ``working`` true until it ends; then ``report`` is the check's report, ``outcome`` what it
+        could say and ``defects`` its count, None when it could check nothing (``not_checked``). ``producer``
+        ``person`` says the person wrote the change. Reading a check takes only its id and ``wait``.
         """
         wait = _wait(wait)
         if check is not None:
@@ -435,7 +445,9 @@ class AgentStep:
             "check": found["check"],
             "working": found["state"] == "working",
             "state": found["state"],
-            "defects": report.get("defects") if report else None,
+            # A check that could look at nothing reports no count, so "0 defects" never stands for it (#4362).
+            "defects": report.get("defects") if report and report.get("outcome") != "not_checked" else None,
+            "outcome": report.get("outcome") if report else None,
             "report": report,
             "error": found["error"],
         }
@@ -465,6 +477,40 @@ class AgentStep:
             raise StepError(f"could not list the runs: {detail[0]}")
         return listed
 
+    def _working_workspace_runs(self) -> list[Path]:
+        """Runs in this workspace or its task/issue worktrees whose controller is currently working.
+
+        ``background.working`` only sees launches started through ``.autocode/agent-step/`` in this
+        folder; once a run moves into its own task worktree or is resumed by another controller,
+        ``autocode runs --workspace`` observes the live controller across the workspace and its lanes.
+        """
+        has_lanes = any((self.workspace / ".autocode" / name).is_dir() for name in ("worktrees", "issues")) or bool(
+            TaskRun.runs_in(self.workspace)
+        )
+        if not has_lanes:
+            return []
+        try:
+            proc = taskrun.run_process(
+                [*taskrun.AUTOCODE, "runs", "--workspace", str(self.workspace), "--json"],
+                env={**os.environ, **self._env()},
+                cwd=self.workspace,
+                timeout=LIST_TIMEOUT_SECONDS,
+            )
+            listed = json.loads(proc.stdout) if proc.returncode == 0 else None
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            return []
+        if not isinstance(listed, dict) or not isinstance(listed.get("runs"), list):
+            return []
+        return [
+            Path(row["run_dir"])
+            for row in listed["runs"]
+            if isinstance(row, dict)
+            and row.get("bucket") == "working"
+            and not row.get("ready_to_continue")
+            and isinstance(row.get("run_dir"), str)
+            and row["run_dir"]
+        ]
+
     def _named(self, run_dir: str | Path | None) -> Path:
         """The run a call means: a saved run, or one this step is still starting in the background.
 
@@ -482,9 +528,9 @@ class AgentStep:
             if not runs:
                 raise StepError(f"{self.workspace} has no AutoCode run yet; start one")
             if len(runs) > 1:
+                how = "run_dir" if self.caller == "mcp" else "--run-dir RUN"
                 raise StepError(
-                    f"name the run with --run-dir RUN: {self.workspace} has {len(runs)} runs "
-                    f"({', '.join(map(str, runs))})"
+                    f"name the run with {how}: {self.workspace} has {len(runs)} runs ({', '.join(map(str, runs))})"
                 )
             named = runs[0]
         else:
@@ -611,10 +657,34 @@ class AgentStep:
             # process has not picked it up yet; that command would start a second controller (#4302).
             summary.update(next_command=None, explanation=WORKING_EXPLANATION, token=None, token_variable=None)
         if not working and (view.get("needs") or {}).get("kind") == "approve_plan":
-            summary["plan"] = _call(run.show_goal)
+            # Displaying the brief binds the plan to its token; the person reads the plan's own terms (#4363).
+            brief = _call(run.show_goal)
+            summary["plan"] = person_plan(view, run) or brief
         if full:
             summary["view"] = view
         return summary
+
+
+def person_plan(view: dict, run: TaskRun) -> str | None:
+    """The plan waiting for approval as the person reads it: the view's ``displayed_plan.review_markdown``.
+
+    It is the plan's complete terms (what is delivered, the criteria and the tests that prove them, the tests
+    it replaces, scope and limits) without the runner's records. ``--show-goal`` also prints the run
+    directory, request ids, call counts, file hashes and a contract diff (26 KB on one small plan), so no
+    agent showed it as it was, and the person approved the agent's paraphrase (#4363). That brief stays in
+    ``status --full`` and ``--show-goal``. None when the view has no displayed plan for this token."""
+    need = view.get("needs") or {}
+    for current in (view, None):
+        if current is None:
+            try:
+                current = run.status()
+            except TaskRunError:
+                return None
+        shown = current.get("displayed_plan") or {}
+        if shown.get("review_markdown") and shown.get("token") == need.get("token"):
+            other = shown.get("other_open_work_note")
+            return str(shown["review_markdown"]) + (f"\n\n{other}" if other else "")
+    return None
 
 
 def with_conversation(brief: Any, conversation: Any = None, context: Any = None) -> tuple[str, Any]:
@@ -793,6 +863,8 @@ def _token(value: str, variable: str) -> str:
     if value != "-":
         return value
     token = os.environ.get(variable, "")
+    if not token and sys.stdin is not None and not sys.stdin.isatty():
+        token = sys.stdin.read().strip()
     if not token:
         raise StepError(f"'-' reads the token from {variable}, which is not set")
     return token

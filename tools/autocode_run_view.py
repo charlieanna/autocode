@@ -24,9 +24,11 @@ from shlex import join as shell_join
 try:
     from . import autocode_acceptance_recovery as acceptance_recovery
     from . import autocode_brief_obligations as brief_obligations
+    from . import autocode_completion_continuity as completion_continuity
     from . import autocode_current_behavior as current_behavior
     from . import autocode_interaction_timing as interaction_timing
     from . import autocode_internal_failure_view as operational_block
+    from . import autocode_open_work as open_work
     from . import autocode_operational_block as operational_denial
     from . import autocode_plan_only as plan_only
     from . import autocode_runner_check as runner_check
@@ -35,9 +37,11 @@ try:
 except ImportError:
     import autocode_acceptance_recovery as acceptance_recovery
     import autocode_brief_obligations as brief_obligations
+    import autocode_completion_continuity as completion_continuity
     import autocode_current_behavior as current_behavior
     import autocode_interaction_timing as interaction_timing
     import autocode_internal_failure_view as operational_block
+    import autocode_open_work as open_work
     import autocode_operational_block as operational_denial
     import autocode_plan_only as plan_only
     import autocode_runner_check as runner_check
@@ -70,6 +74,7 @@ try:
     from . import autocode_finding_rescope as finding_rescope
     from . import autocode_goals as goals
     from . import autocode_implementation_discrepancy as implementation_discrepancy
+    from . import autocode_interrupted_run as interrupted_run
     from . import autocode_job_end as job_end
     from . import autocode_job_time_view as job_time_view
     from . import autocode_liveness as liveness_policy
@@ -151,6 +156,7 @@ except ImportError:
     import autocode_finding_rescope as finding_rescope
     import autocode_goals as goals
     import autocode_implementation_discrepancy as implementation_discrepancy
+    import autocode_interrupted_run as interrupted_run
     import autocode_job_end as job_end
     import autocode_job_time_view as job_time_view
     import autocode_liveness as liveness_policy
@@ -789,6 +795,12 @@ def view(
                         }
                     ),
                 }
+                if state.get("status") == "AWAITING_GOAL_APPROVAL" and workspace is not None:
+                    # Unmerged work of another task that changes this plan's files is not in this one.
+                    other = open_work.found(workspace, open_work.plan_paths(contract["body"]))
+                    if other:
+                        result["displayed_plan"]["other_open_work"] = other
+                        result["displayed_plan"]["other_open_work_note"] = "\n".join(open_work.note(other))
                 if (
                     state.get("status") == "AWAITING_GOAL_APPROVAL"
                     and run_dir is not None
@@ -1059,12 +1071,7 @@ def evidence(state: RunState) -> dict:
     """
     contract = (state.get("goal_contract") or {}).get("body") or {}
     criteria = contract.get("acceptance_criteria") or state.get("acceptance_criteria") or []
-    decision = state.get("last_decision")
-    if not isinstance(decision, dict):
-        decision = {}
-    report = decision.get("report")
-    if not isinstance(report, dict):
-        report = decision
+    report = completion_continuity.latest_review_report(state) or {}
     outcomes = {row.get("id"): row for row in report.get("acceptance_criteria") or [] if isinstance(row, dict)}
     reviewed = state.get("human_reviews")
     if not isinstance(reviewed, dict):
@@ -1257,6 +1264,13 @@ def workflow_result(state: RunState):
             + "; code correctness is not established by an answer",
             # The answer itself, so a client reading only the evidence report (agent-step, MCP) can show it.
             **({"answer": row["answer"]} if isinstance(row.get("answer"), str) and row["answer"] else {}),
+        }
+    if plan_only.owns(state):
+        return {
+            "outcome": "plan_accepted",
+            "artifact": None,
+            "artifact_sha256": None,
+            "summary": "Plan accepted; nothing was built or changed",
         }
     return None
 
@@ -1468,7 +1482,24 @@ def _person_facing(need: dict) -> dict:
     return need
 
 
+def _explicit_resume_confirmation(function):
+    """Ensure every non-requested ``kind == "resume"`` pause explicitly sets ``confirmation_required: True``."""
+
+    def wrapped(*args, **kwargs):
+        need = function(*args, **kwargs)
+        if isinstance(need, dict) and need.get("kind") == "resume" and "confirmation_required" not in need:
+            return {**need, "confirmation_required": True}
+        return need
+
+    wrapped.__name__ = function.__name__
+    wrapped.__qualname__ = function.__qualname__
+    wrapped.__doc__ = function.__doc__
+    wrapped.__wrapped__ = function
+    return wrapped
+
+
 @status_observation.budgeted
+@_explicit_resume_confirmation
 def needs(
     state: RunState, *, stale_report_repair=False, human_projection=None, retained=_UNSET, run_dir=None, workspace=None
 ) -> dict | None:
@@ -2100,5 +2131,6 @@ def needs(
                 need["parallel_retry_unavailable"] = (
                     "The selected Builder retry is no longer admissible. Review the available member actions."
                 )
-        return need
+        # A plain resume of a run whose own process was stopped is AutoCode's to take (#4358).
+        return interrupted_run.settle(state, need, [phrase for phrase, _ in stop_explanations.HOST_CAUSES])
     return {"kind": "continue"}

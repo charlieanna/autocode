@@ -91,6 +91,42 @@ def superseded_twice(criteria) -> str | None:
     return None
 
 
+def _names_the_test(name: str, test: str) -> bool:
+    """A guard's test name or title names ``test`` itself or by a path that ends with it."""
+    return name == test or any(name.endswith(mark + test) for mark in ("::", ".", "/", " ", "#"))
+
+
+def kept_and_replaced(criteria) -> str | None:
+    """The first original test one criterion replaces (``supersedes``) while a ``guard:`` keeps it (#4363).
+
+    The plan both lets the Builder rewrite or remove the test and asks the proof to show it still passes
+    unchanged; a Plan Reviewer named this as a non-blocking note, and the plan went to the person with
+    "Replaces existing test" on two tests it also guarded. The fix is the Planner's, so this is a refusal of
+    the draft, never a question. Pure, so ``autocode report-check`` catches it before the draft is submitted.
+    """
+    rows = [row for row in criteria or [] if isinstance(row, dict)]
+    guards = [
+        (case["id"], name)
+        for case in test_cases.plan_cases({"acceptance_criteria": rows})
+        if case.get("kind") == "preserve"
+        for name in (case.get("test_name"), case.get("native_name"), case.get("title"))
+        if name
+    ]
+    for row in rows:
+        for entry in row.get(KEY) or []:
+            if not isinstance(entry, dict):
+                continue
+            test = str(entry.get("test") or "").strip()
+            for guard, name in guards:
+                if test and _names_the_test(str(name), test):
+                    return (
+                        f"Criterion {row.get('id')} supersedes {entry.get('file')}::{test}, but guard {guard} keeps it "
+                        f"passing unchanged; a test the plan keeps is not replaced: drop it from {row.get('id')}'s "
+                        f"supersedes, or drop guard {guard} if the test's assertion must change"
+                    )
+    return None
+
+
 def validate(state: RunState, criteria) -> None:
     """Refuse a draft whose ``supersedes`` cannot name exactly one original test.
 
@@ -101,6 +137,8 @@ def validate(state: RunState, criteria) -> None:
     rows = [row for row in criteria or [] if isinstance(row, dict) and row.get(KEY)]
     if not rows:
         return
+    if refused := kept_and_replaced(criteria):
+        raise ValueError(refused)
     record = (state.get("settings") or {}).get("protected_tests") or {}
     files = record.get("files") or {}
     if not files:

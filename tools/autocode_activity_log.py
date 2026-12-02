@@ -23,8 +23,10 @@ from typing import TYPE_CHECKING
 
 try:
     from . import autocode_attempt_ledger as attempt_ledger
+    from . import autocode_stage_backend as stage_backend
 except ImportError:
     import autocode_attempt_ledger as attempt_ledger
+    import autocode_stage_backend as stage_backend
 
 if TYPE_CHECKING:
     from .autocode_run_state import RunState
@@ -57,6 +59,8 @@ def _stage_started(active: dict) -> dict:
         "route_role": active.get("route_role"),
         "iteration": active.get("iteration"),
         "engine": active.get("engine"),
+        # The tool that runs the stage ("Claude Code"); ``engine`` is only the route family (#4366).
+        "backend": stage_backend.label(active) or None,
         "model": _model(active.get("command")),
         "task_id": active.get("task_id"),
         "started_at": active.get("started_at"),
@@ -74,6 +78,7 @@ def _stage_finished(attempt: attempt_ledger.JournalAttempt) -> dict:
         "route_role": record.get("route_role"),
         "iteration": record.get("iteration"),
         "engine": record.get("engine"),
+        "backend": stage_backend.label(record) or None,
         "model": _model(record.get("command")) or (own_model if isinstance(own_model, str) else None),
         "outcome": attempt.outcome,
         "outcome_reason": attempt.reason,

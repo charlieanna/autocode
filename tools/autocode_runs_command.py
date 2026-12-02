@@ -90,8 +90,15 @@ def _age(stamped: str | None, now: float) -> str:
     return f"{int(seconds)}s"
 
 
-def _bucket(need: str | None, status: str | None) -> str:
+def _bucket(need: str | None, status: str | None, *, new_run_required: bool = False) -> str:
+    if new_run_required:
+        # Permanently uncontinuable (for example, a checkpoint saved at a retired stage): never active.
+        return SETTLED
     if need and need != "continue":
+        return NEEDS
+    if need == "continue" and status not in WORKING_STATUSES:
+        # A paused run whose next step is AutoCode's own, such as resuming after its process was stopped
+        # (#4358): nothing takes that step until someone continues it, so it is not settled.
         return NEEDS
     return WORKING if status in WORKING_STATUSES else SETTLED
 
@@ -209,7 +216,7 @@ def _row(workspace: Path, run_dir: Path, now: float, changesets, *, checkpoint) 
     )
     command = shown["next_command"]
     reason = None
-    bucket = _bucket(need.get("kind"), shown_status)
+    bucket = _bucket(need.get("kind"), shown_status, new_run_required=bool(need.get("new_run_required")))
     ready = False
     if bucket == WORKING and command and handoff:
         # Saved by an answer, approval or follow-up and left for the person to continue: nothing runs

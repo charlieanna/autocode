@@ -60,6 +60,7 @@ class AgentClientTests(unittest.TestCase):
                     str(self.home / ".claude.json"),
                     ("claude", "mcp", "add", "--scope", "user", "autocode", "--", "/usr/bin/autocode", "mcp"),
                 ),
+                ("Claude Code", "permissions", str(self.home / ".claude/settings.json"), ()),
                 ("Codex", "skill", str(self.home / ".agents/skills/autocode/SKILL.md"), ()),
                 (
                     "Codex",
@@ -158,6 +159,7 @@ class AgentClientTests(unittest.TestCase):
                 "✔ Claude Code: added the AutoCode skill",
                 "✘ Claude Code: could not add the AutoCode MCP server "
                 "(runs `claude mcp add --scope user autocode -- /usr/bin/autocode mcp`) (exit 1): denied",
+                "✔ Claude Code: allowed AutoCode's steps (Bash(autocode agent-step:*), mcp__autocode)",
             ],
             lines,
         )
@@ -166,9 +168,39 @@ class AgentClientTests(unittest.TestCase):
         self.environ["CLAUDE_CONFIG_DIR"] = str(self.home / "elsewhere")
         changes = [change for change in self.plan(which=on_path("claude")) if change.client == "Claude Code"]
         self.assertEqual(
-            [str(self.home / "elsewhere/skills/autocode/SKILL.md"), str(self.home / "elsewhere/.claude.json")],
+            [
+                str(self.home / "elsewhere/skills/autocode/SKILL.md"),
+                str(self.home / "elsewhere/.claude.json"),
+                str(self.home / "elsewhere/settings.json"),
+            ],
             [change.path for change in changes],
         )
+
+    def test_claude_code_is_allowed_to_run_autocodes_steps_keeping_its_other_settings(self):
+        # #4359: without these rules Claude Code asked before every status poll, answer and approval.
+        settings = self.home / ".claude" / "settings.json"
+        settings.parent.mkdir()
+        settings.write_text(json.dumps({"permissions": {"allow": ["Bash(git status)"]}, "theme": "dark"}))
+        (change,) = [change for change in self.plan(which=on_path("claude")) if change.kind == "permissions"]
+        self.assertEqual(agents.MISSING, change.state)
+        self.assertIn("Bash(autocode agent-step:*)", change.describe())
+        agents.apply([change])
+        self.assertEqual(
+            {
+                "permissions": {"allow": ["Bash(git status)", "Bash(autocode agent-step:*)", "mcp__autocode"]},
+                "theme": "dark",
+            },
+            json.loads(settings.read_text()),
+        )
+        (again,) = [change for change in self.plan(which=on_path("claude")) if change.kind == "permissions"]
+        self.assertEqual(agents.PRESENT, again.state)
+        settings.write_text('{"permissions": {"allow": "everything"}}')
+        (odd,) = [change for change in self.plan(which=on_path("claude")) if change.kind == "permissions"]
+        self.assertEqual(
+            ["✘ Claude Code: could not allow AutoCode's steps without a prompt each"],
+            [line.split(" (")[0] for line in agents.apply([odd])],
+        )
+        self.assertEqual('{"permissions": {"allow": "everything"}}', settings.read_text())
 
 
 class SetupAndDoctorTests(unittest.TestCase):

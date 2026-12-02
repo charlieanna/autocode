@@ -226,7 +226,11 @@ Prompt changes retain rendered-prompt controls and an installed-wheel resource
 check. Process/provider changes retain refusal, supervision and cleanup controls;
 fake providers never bypass unsupported-host admission. The always-reporting
 `ci-required` job fails when scope selection fails or a selected job fails,
-cancels or skips.
+cancels or skips. The hosted macOS pool sometimes gives a job no runner at all,
+and GitHub cancels it without running a step. When that is the only reason a
+run is red, the `ci-runner-retry` workflow (`tools/ci_runner_retry.py`) re-runs
+the failed jobs, at most twice. It never re-runs a job that ran and failed, and
+`ci-required` still needs every selected job to pass.
 
 The Python gate itself is not limited to the import selection: a pull request,
 a merge-queue group and a push to master all run every fast module plus the

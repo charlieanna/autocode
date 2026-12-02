@@ -15,12 +15,14 @@ if TYPE_CHECKING:
 try:
     from . import autocode_agent_context as agent_context
     from . import autocode_changed_code_review as changed_code_review
+    from . import autocode_completion_continuity as completion_continuity
     from . import autocode_execution_prompt as execution_prompt
     from . import autocode_prompt_layout as prompt_layout
     from . import autocode_prompts as prompts
 except ImportError:
     import autocode_agent_context as agent_context
     import autocode_changed_code_review as changed_code_review
+    import autocode_completion_continuity as completion_continuity
     import autocode_execution_prompt as execution_prompt
     import autocode_prompt_layout as prompt_layout
     import autocode_prompts as prompts
@@ -293,6 +295,10 @@ def context_packet(state: RunState, stage, state_path, *, response_schema=None):
             implementation=impl, validation=validation, unresolved_findings=state.get("unresolved_findings", [])
         )
     if stage in ("tester", "review_checkpoint", "review_completion"):
+        if stage in ("review_checkpoint", "review_completion"):
+            prior_review = completion_continuity.prior_review_context(state)
+            if prior_review:
+                base["prior_completion_review"] = prior_review
         # A person's report that the code departs from the approved plan: an allegation to check (#3045).
         reported = implementation_discrepancy.context(state, stage)
         if reported:
