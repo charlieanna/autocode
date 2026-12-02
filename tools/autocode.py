@@ -625,10 +625,7 @@ def run_role(
         record["route_role"] = route_role
     record["engine"] = engine
     record.update(reasoning_effort=effort, **({"effort_choice": effort_choice} if effort_choice else {}))
-    record["launch_route"] = {
-        **{key: route.get(key) for key in ("engine", "model", "reasoning_effort")},
-        "provider": route.get("provider") or (getattr(adapter, "NAME", None) if engine == "opencode" else None),
-    }
+    record["launch_route"] = {key: route.get(key) for key in ("engine", "provider", "model", "reasoning_effort")}
     record["output_mode"] = getattr(adapter, "OUTPUT", "opencode_events") if engine == "opencode" else "codex_events"
     if report_only:
         record.update(report_only=True, original_stage=original_stage)

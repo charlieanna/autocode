@@ -91,6 +91,7 @@ def _stop(view: dict, *, name: str, working_reads: int = 0, working_progress: st
         "worktree": None,
         "pause": None,
         "pull_request": None,
+        "second_vendor": None,
         "progress": None,
         "explanation": None,
     }
