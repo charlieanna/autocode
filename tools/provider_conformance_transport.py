@@ -23,7 +23,7 @@ try:
     from . import autocode_supervision as supervision
     from . import autocode_support as support
     from .autocode_event_log import open_events
-    from .autocode_util import atomic_json
+    from .autocode_util import atomic_json, model_output_schema
     from .providers import command, env_prep
 except ImportError:
     import autocode_agent_env as agent_env
@@ -34,7 +34,7 @@ except ImportError:
     import autocode_supervision as supervision
     import autocode_support as support
     from autocode_event_log import open_events
-    from autocode_util import atomic_json
+    from autocode_util import atomic_json, model_output_schema
     from providers import command, env_prep
 
 
@@ -142,7 +142,9 @@ def execute(
     # this directory under the same name.
     event_path, report_path = directory / "events.jsonl", directory / "events.json"
     schema_path, prompt_path = directory / "schema.json", directory / "prompt.txt"
-    atomic_json(schema_path, schema)
+    # The strict form every stage launch sends (util.model_output_schema): Codex refuses a structured-output
+    # schema whose objects do not close additionalProperties, so a probe given the plain form failed every call.
+    atomic_json(schema_path, model_output_schema(schema))
     child_env = agent_env.scrubbed(env)
     if adapter is None:
         argv = [
