@@ -223,6 +223,13 @@ class CostDisplayTests(unittest.TestCase):
         self.assertIn("Accounted subtotal: $1.25", details(current))
         self.assertIn("attempt coverage unavailable", details(current))
 
+    def test_attempt_with_known_backend_shows_backend_without_internal_opencode_suffix(self):
+        current = public_view()
+        current["usage"]["accounting"]["attempts"][0]["backend"] = "Claude Code"
+        lines = details(current).splitlines()
+        first = lines.index(next(line for line in lines if line.startswith("001/validator-01")))
+        self.assertEqual("  openai/old-model · high · Claude Code", lines[first + 1])
+
     def test_invalid_amounts_remain_unknown_instead_of_crashing_or_becoming_zero(self):
         for value in (float("inf"), float("nan"), -1, True, 10**400, "1.25"):
             with self.subTest(value=str(value)[:20]):

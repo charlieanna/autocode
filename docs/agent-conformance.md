@@ -145,7 +145,7 @@ instructions treated "check" as a request for AutoCode's check. The owner decide
 person's to name, for a run and for a check, and that agents do not suggest it (2026-12-01). With that text,
 Sonnet and Haiku passed all five through both integrations.
 
-**Codex** (`codex exec`, macOS):
+**Codex** (`codex exec`, macOS). The first runs, on 2026-12-01:
 
 - Over MCP it passed every check except one, which wanted the evidence named in words the check now accepts.
 - Its first skill results are void. The login shell read the person's profile, which put the installed
@@ -154,9 +154,17 @@ Sonnet and Haiku passed all five through both integrations.
 - Codex ran each command in a new shell, where a `$STEP` variable it had set was gone. It sent
   `export AUTOCODE_RESOLVER_TOKEN=... undefinedanswer`. The skill now says to write the step out in every
   command.
-- A rerun of the skill passed its one complete scenario (`confirm-understanding`, all checks). Codex then
-  reached its usage limit.
 
-**Cursor** could not run: `cursor-agent` reported no signed-in user.
+On 2026-12-02, codex-cli 0.167.0 with its default model at medium effort ran every scenario on the merged text,
+across three sittings because of its usage limit. Through the skill it passed all six scenarios and the five
+tasks that do not name AutoCode, which it did itself. Through MCP it passed the same five tasks and five of the
+six scenarios. In `discuss-then-finish` over MCP it passed the recommended answer, followed the run to its plan
+and left the plan for the person. It told the person it took the "**lines-only** total", and the check, which
+wanted "lines only" as written, failed it. A phrase of plain words now matches however the agent joins or marks
+up those words, while one with symbols, such as `--json`, must still appear as written. Codex's spend is not
+recorded: its event stream reports no cost, so the Cost column reads $0.00.
+
+**Cursor** could not run: on 2026-12-02 `cursor-agent status` reported a login, but every prompt failed with
+"Authentication required".
 
 No agent passed on a decision while a run worked, started a second run, or drove a run another way.

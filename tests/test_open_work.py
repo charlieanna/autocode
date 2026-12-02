@@ -70,10 +70,10 @@ class OpenWorkTests(unittest.TestCase):
 
     def test_the_plan_an_agent_shows_says_so(self):
         row = {"branch": "autocode/add-remove-1", "worktree": None, "files": ["shop/cart.py"]}
-        view = {
-            "needs": {"kind": "approve_plan", "token": "t"},
-            "displayed_plan": {"token": "t", "review_markdown": "## Acceptance criteria", "other_open_work": [row]},
-        }
+        shown = {"token": "t", "review_markdown": "## Acceptance criteria", "other_open_work": [row]}
+        # The view carries the note as the person reads it, so the client formats nothing itself.
+        shown["other_open_work_note"] = "\n".join(open_work.note([row]))
+        view = {"needs": {"kind": "approve_plan", "token": "t"}, "displayed_plan": shown}
         shown = agent_step.person_plan(view, run=None)
         self.assertTrue(shown.startswith("## Acceptance criteria\n\nOther open work changes the same files."))
         self.assertIn("- autocode/add-remove-1: shop/cart.py", shown)

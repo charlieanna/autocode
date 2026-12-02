@@ -105,7 +105,7 @@ CLAUDE_DEFAULT = (
     ', or once with engine = "claude" in the project\'s .autocode/config.toml '
     '(or default_provider = "claude" in ~/.config/autocode/config.toml for every project)'
 )
-ENGINES = ("opencode", "codex", "claude")
+ENGINES = ("opencode", "codex", "claude", "agy", "gemini")
 
 
 @dataclass
@@ -1028,7 +1028,7 @@ def storage_check(
 def builtin_opencode(engine: str | None) -> bool:
     """Whether a new run with this resolved engine launches built-in OpenCode stages, the ones kernel
     containment covers: not Codex or Claude Code, and the default provider is the built-in opencode."""
-    if engine in ("codex", "claude"):
+    if engine in ("codex", "claude", "agy", "gemini"):
         return False
     try:
         return default_provider() == "opencode"
@@ -1123,7 +1123,7 @@ def all_checks(
         verdict = engine_verdict(checks, engine, origin=origin)
     elif engine == "claude":
         verdict = claude_checks(checks, workspace, engine, which, runner, resolve, origin)
-    elif connected:
+    elif engine in ("agy", "gemini") or connected:
         verdict = opencode_checks(
             checks, workspace, None, resolve, which=which, runner=runner, provider=engine, origin=origin
         )

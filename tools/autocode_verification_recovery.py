@@ -102,7 +102,14 @@ def bind_command(out, check, *, preparation_cwd=None, scratch_root=None):
         hold("runner check is missing")
     if scratch_root is not None:
         scratch_root = Path(scratch_root)
-        scratch_root = owned_path(scratch_root, scratch_root.parent, directory=True)
+        if os.path.lexists(scratch_root):
+            scratch_root = owned_path(scratch_root, scratch_root.parent, directory=True)
+        elif (
+            not scratch_root.is_absolute()
+            or scratch_root != scratch_root.resolve()
+            or any(parent.is_symlink() for parent in (scratch_root, *scratch_root.parents))
+        ):
+            hold("an admission path is unbound or symlinked")
         proof = scratch_location.source_base(scratch_root) or scratch_root.parent
         if scratch_root.name != "scratch" or not out.is_relative_to(proof):
             hold("scratch and command output do not belong to the same proof")

@@ -193,13 +193,21 @@ class AgentStep:
             raise StepError("mode must be a run mode's id")
         context = _context(context)
         wait = _wait(wait)
-        busy = background.working(self.workspace)
+        busy = background.working(self.workspace) or self._working_workspace_runs()
         if busy:  # TaskRun.start: one start per workspace at a time
             raise StepError(f"A run is still working in {self.workspace} ({busy[0]}); read its status, then start")
         # A review the agent asks for (its own change, judged) is the Review only mode, which changes nothing
         # but its findings; the core keeps such a run in the folder, where an uncommitted change under review is.
         mode_args = self._mode_args(mode, reviews=workflow == "review" and mode is None)
         start_args = [*mode_args, *self._place_args()]
+        _call(
+            lambda: taskrun.validate_start_options(
+                self.workspace,
+                brief,
+                start_options=(*start_args, *self.options, *(("--workflow", workflow) if workflow else ())),
+                agent_context=context,
+            )
+        )
         run_dir = background.fresh_run_dir(self.workspace)
         self.run_dir = run_dir
         self._launch(
@@ -471,6 +479,40 @@ class AgentStep:
             raise StepError(f"could not list the runs: {detail[0]}")
         return listed
 
+    def _working_workspace_runs(self) -> list[Path]:
+        """Runs in this workspace or its task/issue worktrees whose controller is currently working.
+
+        ``background.working`` only sees launches started through ``.autocode/agent-step/`` in this
+        folder; once a run moves into its own task worktree or is resumed by another controller,
+        ``autocode runs --workspace`` observes the live controller across the workspace and its lanes.
+        """
+        has_lanes = any((self.workspace / ".autocode" / name).is_dir() for name in ("worktrees", "issues")) or bool(
+            TaskRun.runs_in(self.workspace)
+        )
+        if not has_lanes:
+            return []
+        try:
+            proc = taskrun.run_process(
+                [*taskrun.AUTOCODE, "runs", "--workspace", str(self.workspace), "--json"],
+                env={**os.environ, **self._env()},
+                cwd=self.workspace,
+                timeout=LIST_TIMEOUT_SECONDS,
+            )
+            listed = json.loads(proc.stdout) if proc.returncode == 0 else None
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            return []
+        if not isinstance(listed, dict) or not isinstance(listed.get("runs"), list):
+            return []
+        return [
+            Path(row["run_dir"])
+            for row in listed["runs"]
+            if isinstance(row, dict)
+            and row.get("bucket") == "working"
+            and not row.get("ready_to_continue")
+            and isinstance(row.get("run_dir"), str)
+            and row["run_dir"]
+        ]
+
     def _named(self, run_dir: str | Path | None) -> Path:
         """The run a call means: a saved run, or one this step is still starting in the background.
 
@@ -478,27 +520,33 @@ class AgentStep:
         start had returned ``working`` and exit 0, and its error was only in the step's records (a Codex
         sandbox that stopped the worker supervising its processes), while ``status`` said "is not a run" or,
         with no run named, showed the workspace's earlier run as if nothing had happened."""
-        runs = list(dict.fromkeys(path.resolve() for path in (*TaskRun.runs_in(self.workspace), *self._starting())))
         chosen = run_dir or self.run_dir
-        failed = self._failed_start()
-        if failed is not None and (chosen is None or Path(chosen).expanduser().resolve() == failed):
-            error = (background.state(self.workspace, failed) or {}).get("error") or "no run was saved"
-            raise StepError(f"The run did not start ({failed}): {error}")
-        if chosen is None:
+        if chosen is not None:
+            named = Path(chosen).expanduser().resolve()
+            if not self._saved(named):
+                launch = background.state(self.workspace, named) or {}
+                if launch.get("operation") != "start":
+                    raise StepError(f"{named} is not a run in {self.workspace}")
+                if launch.get("state") != "working" and not self._saved(named):
+                    raise self._start_failure(named, launch)
+        else:
+            if (failed := self._failed_start()) is not None:
+                raise self._start_failure(failed, background.state(self.workspace, failed) or {})
+            runs = list(dict.fromkeys(path.resolve() for path in (*TaskRun.runs_in(self.workspace), *self._starting())))
             if not runs:
                 raise StepError(f"{self.workspace} has no AutoCode run yet; start one")
             if len(runs) > 1:
+                how = "run_dir" if self.caller == "mcp" else "--run-dir RUN"
                 raise StepError(
-                    f"name the run with --run-dir RUN: {self.workspace} has {len(runs)} runs "
-                    f"({', '.join(map(str, runs))})"
+                    f"name the run with {how}: {self.workspace} has {len(runs)} runs ({', '.join(map(str, runs))})"
                 )
             named = runs[0]
-        else:
-            named = Path(chosen).expanduser().resolve()
-            if named not in runs:
-                raise StepError(f"{named} is not a run in {self.workspace}")
         self.run_dir = named
         return named
+
+    @staticmethod
+    def _start_failure(run_dir: Path, launch: dict) -> StepError:
+        return StepError(f"The run did not start ({run_dir}): {launch.get('error') or 'no run was saved'}")
 
     def _failed_start(self) -> Path | None:
         """The workspace's latest launch when it was a start whose work ended before saving a run, else None."""
@@ -642,8 +690,8 @@ def person_plan(view: dict, run: TaskRun) -> str | None:
                 return None
         shown = current.get("displayed_plan") or {}
         if shown.get("review_markdown") and shown.get("token") == need.get("token"):
-            other = open_work.note(shown.get("other_open_work") or [])
-            return str(shown["review_markdown"]) + ("\n\n" + "\n".join(other) if other else "")
+            other = shown.get("other_open_work_note")
+            return str(shown["review_markdown"]) + (f"\n\n{other}" if other else "")
     return None
 
 
@@ -823,6 +871,8 @@ def _token(value: str, variable: str) -> str:
     if value != "-":
         return value
     token = os.environ.get(variable, "")
+    if not token and sys.stdin is not None and not sys.stdin.isatty():
+        token = sys.stdin.read().strip()
     if not token:
         raise StepError(f"'-' reads the token from {variable}, which is not set")
     return token

@@ -925,6 +925,15 @@ and `baseline` with `harness/build_review.py`: one Claude Code build session, on
 uncommitted change with the tests, and one repair in the same session when the review finds a defect. It
 records each call's cost and time in `build_review.json` beside the project.
 
+Two more arms (owner request 2026-12-02) let the agent build and AutoCode only check, with
+`harness/build_check.py` as the `baseline` agent: one Claude Code build session, `autocode verify` of the
+uncommitted change (the tests replayed on the original code and on the change, then another vendor's review
+of the diff), one repair of what it finds, and a last check. The flow claims completion only when that check
+ran and found no defect. With `--plan-scenario ID` it first plans the scenario with AutoCode alone
+(`run --profile claude-plan-only`: Requirements, the Planner and the Plan Reviewer, ending at the plan the
+scenario's person accepts) and the agent builds to that plan. It records each call and each check's report in
+`build_check.json` beside the project. [examples/ablation](../examples/ablation/README.md) has the commands.
+
 ## Planning: today's pipeline vs adaptive planning
 
 `plan-compare` plans each build request in `planning.toml` twice: once with

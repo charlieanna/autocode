@@ -214,17 +214,16 @@ steps can also be run by hand. Each prints one JSON summary; a refusal exits 1 w
 the reason on stderr:
 
 ```sh
-STEP="autocode agent-step"
-$STEP start "Add a --json flag to the report command"
-$STEP status --wait 25
-$STEP answer QUESTION_ID "Use snake_case keys" --token TOKEN
-$STEP revise "Keep the old text output as the default"
-$STEP approve TOKEN
-$STEP continue
-$STEP pause
-$STEP resume
-$STEP evidence --markdown
-$STEP follow-up "Also document the flag in the README"
+autocode agent-step start "Add a --json flag to the report command"
+autocode agent-step status --wait 25
+autocode agent-step answer QUESTION_ID "Use snake_case keys" --token TOKEN
+autocode agent-step revise "Keep the old text output as the default"
+autocode agent-step approve TOKEN
+autocode agent-step continue
+autocode agent-step pause
+autocode agent-step resume
+autocode agent-step evidence --markdown
+autocode agent-step follow-up "Also document the flag in the README"
 ```
 
 `--workspace PATH` (default: the current directory) selects the repository and
@@ -233,8 +232,9 @@ as the step's argument, so each of its commands starts with `autocode agent-step
 one Claude Code permission rule, `Bash(autocode agent-step:*)`, covers them; `autocode
 setup` offers to add it with `mcp__autocode` (#4359). A token is the lock on what the
 person was shown, not a secret: a token argument of `-` is still read from the variable
-the view's `next_command` names. Engine and model flags for a new run follow `--` on `start`
-(`$STEP start "..." -- --engine codex`). `python -m autocode_cli.autocode_agent_step`
+the view's `next_command` names (or from standard input when that variable is unset).
+Engine and model flags for a new run follow `--` on `start`
+(`autocode agent-step start "..." -- --engine codex`). `python -m autocode_cli.autocode_agent_step`
 runs the same command line.
 
 A run started this way works in a worktree and branch of its own, named in the summary's
@@ -328,8 +328,8 @@ runs the project's tests on the base and on the change in scratch copies, then h
 vendor review the diff and those results. It writes nothing in your folder but its evidence under
 `.autocode/verify/`.
 
-- skill: `$STEP verify --producer claude --wait 50`, then, while `working` is true,
-  `$STEP verify --check CHECK --wait 50`;
+- skill: `autocode agent-step verify --producer claude --wait 50`, then, while `working` is true,
+  `autocode agent-step verify --check CHECK --wait 50`;
 - MCP: `autocode_verify` with `{"producer": "codex", "wait_seconds": 50}`, then with `{"check": CHECK}`.
 
 `producer` is the tool that wrote the change: the agent passes its own when it made it, so the review

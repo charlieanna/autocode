@@ -1076,7 +1076,8 @@ class RunViewTests(unittest.TestCase):
             run_view.needs({"status": "PAUSED_PLANNING_BUDGET", "stop_reason": "two calls"}),
         )
         self.assertEqual(
-            {"kind": "resume", "reason": "quota"}, run_view.needs({"status": "PAUSED_BUDGET", "stop_reason": "quota"})
+            {"kind": "resume", "reason": "quota", "confirmation_required": True},
+            run_view.needs({"status": "PAUSED_BUDGET", "stop_reason": "quota"}),
         )
         self.assertEqual("resume", run_view.needs({"status": "PLAN_REWORK_REQUIRED"})["kind"])
 
@@ -1518,9 +1519,8 @@ class TaskRunTests(unittest.TestCase):
         # only if it is per-run housekeeping (a log, a lock); a record that coordinates runs does not.
         housekeeping = {".gitignore", "runs", "usage.jsonl", "usage.lock", "writer.lock"}
         if tree:  # the project keeps only the task worktree; the run and its housekeeping are inside it
-            # worktrees.autocode-scratch holds the task worktree's proof copies, kept outside the
-            # worktree so a base check cannot read its candidate source (#4057), and outside
-            # .autocode/worktrees so that directory lists only worktrees.
+            # worktrees.autocode-scratch holds the task worktree's proof copies while they run (#4057),
+            # and is pruned once those copies are removed so no empty scratch directory stays behind.
             self.assertEqual(
                 {
                     ".gitignore",
@@ -1528,7 +1528,6 @@ class TaskRunTests(unittest.TestCase):
                     "project.json",
                     "worktree-create.lock",
                     "worktrees",
-                    "worktrees.autocode-scratch",
                 },
                 names(workspace / ".autocode"),
             )

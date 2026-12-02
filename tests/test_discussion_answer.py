@@ -235,6 +235,48 @@ class AcceptanceGateTests(unittest.TestCase):
                 handoff.accept(state, restated(), {"output": "o"}, check_code_refs=mock.Mock(), queue=mock.Mock())
         self.assertNotEqual("TASK_COMPLETE", state.get("status"))
 
+    def test_finding_citing_an_answered_question_id_completes_and_passes_report_check(self):
+        # After the person answers a clarifying question (q1), a finding grounded in that answer
+        # (alone or alongside repo source_refs) must pass both admission and report-check, while
+        # citing "task" or an unanswered question id stays refused.
+        answer_finding = "Only this service uses the upstream account quota, so its 4 workers are the entire load."
+        with tempfile.TemporaryDirectory() as temporary:
+            state = run_state(
+                Path(temporary),
+                kind="discuss",
+                answers={"q1": {"question_id": "q1", "text": "Only this service uses the account"}},
+            )
+            value = report(
+                requirements=[
+                    {"id": "R1", "text": "Explain how the DK worker handles nameserver writes", "source_quote": TASK},
+                    {
+                        "id": "R2",
+                        "text": "Account quota is used only by this service",
+                        "source_quote": "Only this service uses the account",
+                    },
+                ],
+                findings=[
+                    row("finding", FINDING, ["app/worker.py:40-52"], ids=["R1"]),
+                    row("finding", answer_finding, ["q1"], ids=["R2"]),
+                ],
+            )
+            spec = report_check.build_spec(
+                stage="requirements_gather", workspace=Path(temporary), schema={}, state=state
+            )
+            faults = requirements_faults.faults(value, requirements_faults.context(state))
+            errors = report_check.check_report(json.dumps(value), spec=spec)
+            self.assertFalse(any("findings" in item for item in faults), faults)
+            self.assertFalse(any("findings" in item for item in errors), errors)
+            handoff.accept(state, value, {"output": "req.json"}, check_code_refs=mock.Mock(), queue=mock.Mock())
+            self.assertEqual("TASK_COMPLETE", state["status"])
+            self.assertIn(answer_finding, state["answer"]["answer"])
+            # Citing "task" or an unanswered question id stays refused even when q1 was answered.
+            for bad in ("task", "q2"):
+                with self.subTest(bad=bad):
+                    rejected = report(findings=[row("finding", answer_finding, [bad])])
+                    bad_faults = requirements_faults.faults(rejected, requirements_faults.context(state))
+                    self.assertTrue(any(bad in item for item in bad_faults), bad_faults)
+
 
 class FindingProblemsTests(unittest.TestCase):
     def test_substantive_finding_has_no_problems(self):

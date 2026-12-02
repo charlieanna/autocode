@@ -27,7 +27,7 @@ COMMON_OPTIONS = (
     ("--workspace", "Project directory"),
     ("--run-dir", "Use a saved run"),
     ("--workflow", "Choose the kind of job"),
-    ("--engine", "Coding agent: opencode, codex or claude"),
+    ("--engine", "Coding agent: codex, claude, opencode, agy or gemini"),
     ("--status", "Read saved status without launching an agent"),
     ("--explain", "Explain a saved stop without launching an agent"),
     ("--no-chat", "Return when the run needs your decision"),
@@ -73,6 +73,8 @@ class CompactParser(argparse.ArgumentParser):
         extra = message.removeprefix("unrecognized arguments: ")
         if extra != message and not any(word.startswith("-") for word in extra.split()):
             message += '. If this was the task, put all of it in quotes: autocode "your whole task"'
+        elif "argument --engine: invalid choice: 'kilocode'" in message:
+            message += ". kilocode is a provider config, not an engine: run with --provider kilocode"
         super().error(message)
 
     def print_full_help(self):

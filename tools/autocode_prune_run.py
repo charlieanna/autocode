@@ -143,7 +143,7 @@ def prune(plan):
         if item["kind"] == "verification-copy":
             scratch = scratch_location.scratch_root(path)
             if scratch.is_dir() and not scratch.is_symlink():
-                shutil.rmtree(scratch)
+                scratch_location.remove_dir(scratch)
         elif path.is_dir() and not path.is_symlink():
             shutil.rmtree(path)
         removed += item["bytes"]

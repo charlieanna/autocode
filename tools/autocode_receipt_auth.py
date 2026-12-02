@@ -13,11 +13,16 @@ from pathlib import Path
 try:
     from . import autocode_capture_batch_plan as batch_plan
     from . import autocode_receipts as receipts
-    from .autocode_util import file_hash
+    from .autocode_util import ExecutionEvidenceRequired, file_hash
 except ImportError:
     import autocode_capture_batch_plan as batch_plan
     import autocode_receipts as receipts
-    from autocode_util import file_hash
+    from autocode_util import ExecutionEvidenceRequired, file_hash
+
+
+class CaptureExecutionRequired(ExecutionEvidenceRequired):
+    """A capture or check command ran in a compound, filtered or truncated shell call: only a fresh
+    tool-capable stage attempt can re-run it as a standalone command."""
 
 
 def _tokens(command):
@@ -384,8 +389,10 @@ def authenticate(receipt, path, workspace, tool_outputs, *, receipt_only, captur
     if not matched:
         names = {str(path), os.path.relpath(path.resolve(), Path(workspace).resolve())}
         shortened = receipts.display_filter([item.get("command") for item in tool_outputs], names)
+        needs_rerun = False
         if _truncated_shown(tool_outputs, receipt, attested):
             detail = receipts.TRUNCATION_HINT
+            needs_rerun = True
         elif _shown(tool_outputs, names, receipt, attested):
             # The receipt reached the output, so no filter dropped it: the command line around the
             # capture run is what the runner could not read as one run (saying "dropped" sent
@@ -395,15 +402,18 @@ def authenticate(receipt, path, workspace, tool_outputs, *, receipt_only, captur
                 " other commands, so it is not one capture run. Run capture as its own Bash command, with"
                 " at most `cd <workspace> &&` before it and `2>&1 | tail -c N` after it, and cite that receipt."
             )
+            needs_rerun = True
         elif shortened:
             detail = (
                 f": its capture command sent the output through `{shortened}`, which dropped both the receipt"
                 " line and capture's short exit_code line. Run capture again without filtering its output"
                 " and cite that new receipt."
             )
+            needs_rerun = True
         else:
             detail = ""
-        raise ValueError(
+        error_type = CaptureExecutionRequired if needs_rerun else ValueError
+        raise error_type(
             "No independently executed Validator tool event matches receipt; use this stage's exact capture_command"
             + detail
         )

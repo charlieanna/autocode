@@ -430,10 +430,39 @@ class CaptureEventContractTests(unittest.TestCase):
             check = {"command": shlex.join(argv), "exit_code": 0, "evidence_ref": ref}
             with self.assertRaises(ValueError) as refused:
                 support.verify_checks([check], workspace, events)
+            self.assertIsInstance(refused.exception, support.CaptureExecutionRequired)
             message = str(refused.exception)
             self.assertTrue(message.startswith("No independently executed Validator tool event matches receipt"))
             self.assertIn("""`2>&1 | grep -o '"exit_code": [0-9]*'`""", message)
             self.assertIn("Run capture again without filtering its output", message)
+
+    def test_a_compound_capture_call_raises_capture_execution_required(self):
+        # Running capture chained with another command prints the receipt but cannot authenticate
+        # as a standalone run; it must raise CaptureExecutionRequired so the Tester reruns with tools
+        # rather than entering tools-off report repair.
+        capture = shlex.join([sys.executable, str(Path(support.__file__).parent / "autocode.py"), "capture"])
+        argv = [sys.executable, "-c", "print('ok')"]
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary).resolve()
+            environment = {key: value for key, value in os.environ.items() if not key.startswith("AUTOCODE_")}
+            environment["AUTOCODE_OUTPUT_STORE"] = str(workspace / ".output-store")
+            ref = ".autocode/evidence/compound.json"
+            command = f"echo preamble && {capture} --output {ref} -- {shlex.join(argv)}"
+            ran = subprocess.run(["sh", "-c", command], cwd=workspace, env=environment, capture_output=True, text=True)
+            self.assertEqual(0, ran.returncode, ran.stderr)
+            events = workspace / "events.jsonl"
+            item = {
+                "type": "command_execution",
+                "id": "item_1",
+                "command": command,
+                "exit_code": 0,
+                "aggregated_output": ran.stdout + "\n" + ran.stderr,
+            }
+            events.write_text(json.dumps({"type": "item.completed", "item": item}) + "\n")
+            check = {"command": shlex.join(argv), "exit_code": 0, "evidence_ref": ref}
+            with self.assertRaises(support.CaptureExecutionRequired) as refused:
+                support.verify_checks([check], workspace, events)
+            self.assertIn("Run capture as its own Bash command", str(refused.exception))
 
     def test_a_cited_command_that_ran_only_inside_a_longer_call_is_named_in_the_rejection(self):
         # Live Testers ran `cmd 2>&1 | tail -15` or `a; b` in one call and cited `cmd` with a bare event:
@@ -449,14 +478,18 @@ class CaptureEventContractTests(unittest.TestCase):
             check = {"command": "node node_modules/vitest/vitest.mjs run", "exit_code": None, "evidence_ref": "event:"}
             with self.assertRaises(ValueError) as refused:
                 support.verify_checks([check], workspace, events)
+            self.assertIsInstance(refused.exception, support.CaptureExecutionRequired)
             message = str(refused.exception)
             self.assertTrue(message.startswith("Check is not supported by an exact executed Validator event: "))
             self.assertIn(f"`{ran}`", message)
             self.assertIn("Run each command you cite as its own Bash call", message)
-            # A command that ran nowhere keeps the plain message.
+            # A command that ran nowhere keeps the plain message and stays plain ValueError.
             other = {"command": "go test ./...", "exit_code": None, "evidence_ref": "event:"}
-            with self.assertRaisesRegex(ValueError, "^Check is not supported by an exact executed Validator event$"):
+            with self.assertRaisesRegex(
+                ValueError, "^Check is not supported by an exact executed Validator event$"
+            ) as plain:
                 support.verify_checks([other], workspace, events)
+            self.assertNotIsInstance(plain.exception, support.CaptureExecutionRequired)
 
     def test_large_capture_output_caps_stdout_display_and_globbed_command_authenticates(self):
         capture = shlex.join([sys.executable, str(Path(support.__file__).parent / "autocode.py"), "capture"])

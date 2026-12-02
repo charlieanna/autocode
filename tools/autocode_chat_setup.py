@@ -24,8 +24,20 @@ try:
 except ImportError:
     from autocode_util import replace_text
 
-ENGINES = ("opencode", "codex", "claude")  # the engines the core's --engine accepts (tools/autocode_args.py)
-ENGINE_LABELS = {"opencode": "OpenCode", "codex": "Codex", "claude": "Claude Code"}
+ENGINES = (
+    "opencode",
+    "codex",
+    "claude",
+    "agy",
+    "gemini",
+)  # the engines the core's --engine accepts (tools/autocode_args.py)
+ENGINE_LABELS = {
+    "opencode": "OpenCode",
+    "codex": "Codex",
+    "claude": "Claude Code",
+    "agy": "Antigravity CLI",
+    "gemini": "Gemini CLI",
+}
 SETTINGS_FILE = "chat-settings.json"  # in the project's .autocode directory
 # Connection states a backend cannot start a chat in (the extension disables "Use for new chats").
 NOT_USABLE = ("unavailable", "setup_required", "sdk_required")
@@ -70,10 +82,10 @@ def engine_of(options: list[str]) -> str:
 def with_engine(options: list[str], engine: str) -> list[str]:
     """The start flags with ``engine`` chosen, as the extension's applyEngine sets them."""
     result = strip_flag(options, "--engine")
-    if engine in ("codex", "claude"):
+    if engine in ("codex", "claude", "agy", "gemini"):
         result = strip_flag(result, "--provider")
-    if engine == "claude":
-        result += ["--provider", "claude"]
+    if engine in ("claude", "agy", "gemini"):
+        result += ["--provider", engine]
     return result + ["--engine", engine]
 
 

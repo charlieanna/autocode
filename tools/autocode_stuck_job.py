@@ -82,6 +82,7 @@ try:
     from . import autocode_model_identity as model_identity
     from . import autocode_pause_codes as pause_codes
     from . import autocode_permission_recovery as permission_recovery
+    from . import autocode_plan_scope_replan as plan_scope_replan
     from . import autocode_planning_advice as recovery_binding
     from . import autocode_planning_calls as planning_calls
     from . import autocode_progressive_state as progressive
@@ -101,7 +102,7 @@ try:
     from . import autocode_tool_handoff as tool_handoff
     from .autocode_investigation_policy import MAX_CALLS as MAX_CALLS
     from .autocode_investigation_policy import enabled, max_calls
-    from .autocode_test_cases import COUNTEREXAMPLE, run_probes
+    from .autocode_test_cases import COUNTEREXAMPLE, probe_row_error, run_probes
 except ImportError:
     import autocode_acceptance_tests as acceptance_tests
     import autocode_classification_recovery as classification_recovery
@@ -111,6 +112,7 @@ except ImportError:
     import autocode_model_identity as model_identity
     import autocode_pause_codes as pause_codes
     import autocode_permission_recovery as permission_recovery
+    import autocode_plan_scope_replan as plan_scope_replan
     import autocode_planning_advice as recovery_binding
     import autocode_planning_calls as planning_calls
     import autocode_progressive_state as progressive
@@ -130,7 +132,7 @@ except ImportError:
     import autocode_tool_handoff as tool_handoff
     from autocode_investigation_policy import MAX_CALLS as MAX_CALLS
     from autocode_investigation_policy import enabled, max_calls
-    from autocode_test_cases import COUNTEREXAMPLE, run_probes
+    from autocode_test_cases import COUNTEREXAMPLE, probe_row_error, run_probes
 
 STAGE = "investigate_stuck"
 ROUTE = "stuck_investigator"
@@ -262,7 +264,12 @@ def _back_to_review(state: RunState, request, entry, proof) -> None:
 
 
 def schema(state: RunState):
-    if (state.get("stuck_investigation") or {}).get("mode") != "builder_failure":
+    request = state.get("stuck_investigation") or {}
+    if request.get("mode") != "builder_failure":
+        if plan_scope_replan.eligible(state, request, RETRYABLE):
+            replan_schema: dict[str, Any] = copy.deepcopy(SCHEMA)
+            replan_schema["properties"]["recommendation"]["enum"] = ["retry", "replan", "pause"]
+            return replan_schema
         return SCHEMA
     result: dict[str, Any] = copy.deepcopy(SCHEMA)
     result["required"] += ["failure_class", "failure_id"]
@@ -666,6 +673,8 @@ def prompt(
     instructions = PROMPT
     if state["stuck_investigation"].get("mode") == "builder_failure":
         instructions = prompts.get("fragments/stuck-job/prompt.md") + instructions
+    elif plan_scope_replan.eligible(state, state.get("stuck_investigation"), RETRYABLE):
+        instructions = instructions + plan_scope_replan.REPLAN_PROMPT_RULE
     if prompt_layout.is_legacy_layout(state):
         text = instructions + "\nCURRENT HANDOFF DATA\n" + json.dumps(data, separators=(",", ":"))
     else:
@@ -680,28 +689,58 @@ def prompt(
     )
 
 
+def problems(value: dict, *, require_counterexample: bool = False) -> list[str]:
+    """Pure semantic problems in an ``investigate_stuck`` report, shared with ``autocode report-check``."""
+    errors: list[str] = []
+    if not str(value.get("diagnosis") or "").strip():
+        errors.append("An investigation must say what it found")
+    recommendation = value.get("recommendation")
+    action_label = "A replan" if recommendation == "replan" else "A retry"
+    if recommendation in ("retry", "replan") and not str(value.get("guidance") or "").strip():
+        errors.append(f"{action_label} needs concrete guidance for the next attempt")
+    if (
+        recommendation == "pause"
+        and value.get("cause") == "needs_user"
+        and not str(value.get("user_question") or "").strip()
+    ):
+        errors.append("A pause for the user must say what the user has to decide")
+    if recommendation in ("retry", "replan"):
+        if not str(value.get("example") or "").strip():
+            errors.append(f"{action_label} needs the diagnosed cause as an example in plain English")
+        if bool(str(value.get("probe") or "").strip()) == bool(str(value.get("untestable") or "").strip()):
+            errors.append(
+                f"{action_label} needs exactly one of probe (a command that exits 0 exactly when the cited "
+                "files show the cause) or untestable (why no command can)"
+            )
+        if not [ref for ref in (value.get("evidence_refs") or []) if str(ref).strip()]:
+            errors.append(f"{action_label} must cite the files it relied on in evidence_refs")
+    probe = str(value.get("probe") or "").strip()
+    if probe and (recommendation in ("retry", "replan") or "failure_class" in value):
+        probe_err = probe_row_error(
+            {
+                "id": "the diagnosed cause",
+                "example": value.get("example", ""),
+                "probe": probe,
+                "counterexample": value.get("counterexample"),
+            },
+            "diagnosed cause",
+            "id",
+            require_counterexample=require_counterexample,
+        )
+        if probe_err and probe_err not in errors:
+            errors.append(probe_err)
+    return errors
+
+
 def check(value: dict, changed_files) -> None:
     stray = stage_access.stray(STAGE, changed_files)
     if stray:
         raise stray_writes.StrayWrites(
             "An investigation must not change the repository; this attempt changed: " + ", ".join(stray), stray
         )
-    if not value["diagnosis"].strip():
-        raise ValueError("An investigation must say what it found")
-    if value["recommendation"] == "retry" and not value["guidance"].strip():
-        raise ValueError("A retry needs concrete guidance for the next attempt")
-    if value["recommendation"] == "pause" and value["cause"] == "needs_user" and not value["user_question"].strip():
-        raise ValueError("A pause for the user must say what the user has to decide")
-    if value["recommendation"] == "retry":
-        if not value.get("example", "").strip():
-            raise ValueError("A retry needs the diagnosed cause as an example in plain English")
-        if bool(value.get("probe", "").strip()) == bool(value.get("untestable", "").strip()):
-            raise ValueError(
-                "A retry needs exactly one of probe (a command that exits 0 exactly when the cited "
-                "files show the cause) or untestable (why no command can)"
-            )
-        if not [ref for ref in value["evidence_refs"] if str(ref).strip()]:
-            raise ValueError("A retry must cite the files it relied on in evidence_refs")
+    found = problems(value, require_counterexample=False)
+    if found:
+        raise ValueError(found[0])
 
 
 def _origin_run_dir(run_dir: Path | None) -> Path | None:
@@ -855,10 +894,32 @@ def apply(
                 "(execution, plan or operational), or recommend pause when failure_class is unknown"
             )
     check(value, record.get("changed_files"))
+    can_replan = plan_scope_replan.eligible(state, request, RETRYABLE)
+    if value["recommendation"] == "replan" and not can_replan:
+        raise ValueError("recommendation='replan' requires an approved contract on a retryable execution stage")
     run_dir = state.get("run_dir") or (Path(record["output"]).parent if record.get("output") else None)
     cited = cited_files(value, workspace, run_dir)
     probe = value.get("probe", "").strip()
     untestable = value.get("untestable", "").strip()
+    if (
+        probe
+        and value["recommendation"] == "pause"
+        and request.get("mode") != "builder_failure"
+        and probe_row_error(
+            {
+                "id": "the diagnosed cause",
+                "example": value.get("example", ""),
+                "probe": probe,
+                "counterexample": value.get("counterexample"),
+            },
+            "diagnosed cause",
+            "id",
+            require_counterexample=True,
+        )
+    ):
+        # A pause needs no probe; when the model still writes one without example/counterexample, keep the
+        # valid pause instead of spending a repair launch over an optional field.
+        probe = ""
     if probe and request.get("mode") == "builder_failure":
         # Fail closed where the probe cannot be held read-only (see
         # builder_failure.readonly_probe): do not run an uncontained command and
@@ -900,8 +961,9 @@ def apply(
         builder_failure.guard(state, request, workspace)
     request = state.pop("stuck_investigation")
     used = release_route(state)
+    replan = value["recommendation"] == "replan" and can_replan
     retry = value["recommendation"] == "retry" and request["status"] in RETRYABLE
-    outcome = "retried" if retry else "paused"
+    outcome = "replanned" if replan else "retried" if retry else "paused"
     entry = next(row for row in reversed(state["stuck_investigations"]) if row["identity"] == request["identity"])
     entry.update(
         outcome=outcome,
@@ -1018,6 +1080,9 @@ def apply(
             "diagnosis": diag_payload,
         }
     state["next_stage"] = request["stage"]
+    if replan:
+        plan_scope_replan.apply(state, request, value, entry, now=entry["finished_at"])
+        return None
     if not retry:
         if ask_person(state, request, value, record, ask_planning):
             entry["asked"] = True

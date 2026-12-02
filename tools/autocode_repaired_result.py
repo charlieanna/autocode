@@ -60,7 +60,10 @@ def accept(
             refreshed[path] = runtime.support.file_hash(path)
     pinned.update(refreshed)
 
+    committed_record = None
+
     def apply(state: RunState):
+        nonlocal committed_record
         if resolver_request is not None:
             # Keep the actual Resolver owner durable while validation commands
             # run. Only the speculative candidate returns to the original stage.
@@ -168,24 +171,25 @@ def accept(
             # before archival; ordinary report rejection updates the real owner.
             runtime.reject_completed_stage(owner, run_dir, repair_record, error)
         # One charge per provider call; preserve any outer repair restored by apply_result.
+        committed_record = deepcopy(repair_record)
         if revalidate:
             # The rejected row is the same paid provider call, not a new one.
             # Its old record stays in the repair history below.
             matches = [
                 index
                 for index, row in enumerate(state["stages"][:-1])
-                if row.get("events") == repair_record.get("events") and row.get("rejected")
+                if row.get("events") == committed_record.get("events") and row.get("rejected")
             ]
             if len(matches) != 1:
                 raise runtime.support.Paused("PAUSED_STALE_VALIDATION", "Cannot identify the exact rejected report")
             del state["stages"][matches[0]]
-            repair_record.update(rejected=False, report_revalidated=True)
-        repair_record["applied_original_events"] = original["events"]
-        state["stages"][-1] = repair_record
-        state["history"][-1] = repair_record
+            committed_record.update(rejected=False, report_revalidated=True)
+        committed_record["applied_original_events"] = original["events"]
+        state["stages"][-1] = committed_record
+        state["history"][-1] = committed_record
         accepted = {
             "original_output": pending["original"]["output"],
-            "repair": repair_record,
+            "repair": committed_record,
             "output_hash": output_hash,
             "rejections": list(pending.get("rejections") or filter(None, [pending.get("original_error")])),
             "attempts": pending["attempts"],
@@ -195,7 +199,7 @@ def accept(
         if unverified_claims:
             accepted["unverified_change_claims"] = unverified_claims
         state.setdefault("report_repair_history", []).append(accepted)
-        requirements_observations.seal_repaired(state, repair_record)
+        requirements_observations.seal_repaired(state, committed_record)
         if state.get("pending_report_repair") == pending:
             state.pop("pending_report_repair")
         if state["status"] == "RUNNING":
@@ -206,5 +210,5 @@ def accept(
 
     original_stage = owner_pending["original"]["stage"]
     candidate = result_application.prepare(owner, run_dir, original_stage, apply, persist=runtime.write_json)
-    planning_record = repair_record if original_stage == "plan_finalize" else None
+    planning_record = committed_record if original_stage == "plan_finalize" else None
     runtime.commit_boundary_candidate(owner, candidate, run_dir, workspace, planning_record=planning_record)

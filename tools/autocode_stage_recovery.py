@@ -26,6 +26,7 @@ try:
     from . import autocode_failure_retry_admission as failure_retry_admission
     from . import autocode_failures as failures
     from . import autocode_first_reply_budget as first_reply_budget
+    from . import autocode_format_rejection as format_rejection_mod
     from . import autocode_interventions as interventions
     from . import autocode_job_failure as job_failure
     from . import autocode_operational_receipt_identity as receipt_identity
@@ -58,6 +59,7 @@ except ImportError:
     import autocode_failure_retry_admission as failure_retry_admission
     import autocode_failures as failures
     import autocode_first_reply_budget as first_reply_budget
+    import autocode_format_rejection as format_rejection_mod
     import autocode_interventions as interventions
     import autocode_job_failure as job_failure
     import autocode_operational_receipt_identity as receipt_identity
@@ -1715,8 +1717,7 @@ def abandoned_completion_evidence(state: RunState, workspace, *, origin=None, ap
             or not str(last.get("rejection_reason") or "").startswith(missing)
             or any(
                 not str(r.get("rejection_reason") or "").startswith(missing)
-                and r.get("rejection_reason")
-                not in ("OpenCode final message is not a JSON report; inspect the saved raw events")
+                and not format_rejection_mod.is_format_rejection(r.get("rejection_reason"), exact=True)
                 for r in retries
             )
         ):

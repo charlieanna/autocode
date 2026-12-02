@@ -117,7 +117,7 @@ def state(workspace: Path, run_dir: Path) -> dict | None:
     folder = workspace / RECORDS
     request = _read(_path(folder, run_dir, "request"))
     launch_id = request.get("launch_id")
-    if not launch_id:
+    if not launch_id or request.get("workspace") != str(workspace) or request.get("run_dir") != str(run_dir):
         return None
     found = {"operation": request.get("operation"), "error": None}
     result = _read(_path(folder, run_dir, "result"))

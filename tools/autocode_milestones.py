@@ -38,6 +38,7 @@ try:
     from . import autocode_util as s
     from . import autocode_visual_checkpoint as visual_checkpoint
     from .autocode_milestone_scope import fresh_validation, key, scope  # noqa: F401 (re-exported)
+    from .autocode_stage_roles import attempt_route
 except ImportError:
     import autocode_carryforward as carryforward
     import autocode_milestone_replan as replan
@@ -48,6 +49,7 @@ except ImportError:
     import autocode_util as s
     import autocode_visual_checkpoint as visual_checkpoint
     from autocode_milestone_scope import fresh_validation, key, scope  # noqa: F401 (re-exported)
+    from autocode_stage_roles import attempt_route
 
 
 DEFAULTS = {"enabled": True, "max_seconds": 5400, "stalled_reviews": 3, "max_replans": 1}
@@ -201,7 +203,7 @@ def account(state: RunState, record):
     if row is None or record.get("task_id") != cast(dict, state.get("current_task", {})).get("id"):
         return
     seconds = record.get("duration_seconds", 0) or 0
-    role = record.get("role", "unknown")
+    role = attempt_route(record) or "unknown"
     row["seconds_by_role"][role] = row["seconds_by_role"].get(role, 0) + seconds
     if not building(row):
         # The budget bounds building the milestone. Planning, plan review and writing the wave's tests
@@ -956,7 +958,7 @@ def summary(state: RunState, *, current=None, visual_proof=None):
             continue
         if identity:
             seen.add(identity)
-        role = record.get("role", "unknown")
+        role = attempt_route(record) or "unknown"
         roles[role] = roles.get(role, 0) + (record.get("duration_seconds") or 0)
     active = state.get("active_stage") or {}
     active_seconds: float | None = 0
@@ -1018,7 +1020,7 @@ def summary(state: RunState, *, current=None, visual_proof=None):
         ),
         "limits": settings(state) if checkpoint_enabled else None,
         "blocker": state.get("milestone_blocker"),
-        "active_stage_role": active.get("role"),
+        "active_stage_role": attempt_route(active) or None,
         "active_stage_elapsed_seconds": active_seconds,
         "accepted_milestones": accepted,
         **({"visual_checkpoint": visual} if visual is not None else {}),

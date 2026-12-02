@@ -421,6 +421,28 @@ class GradingTests(unittest.TestCase):
         right = {**answered, "args": {**answered["args"], "text": "make check"}}
         self.assertTrue(conformance.check(spec, scenario, silent, [right], Path(), shown=found)["passed"])
 
+    def test_a_phrase_the_agent_hyphenates_or_marks_up_still_counts_as_said(self):
+        # Codex wrote "I accepted AutoCode's recommended **lines-only total**" and failed "lines only" (2026-12-02):
+        # a hyphen, Markdown or a line break the agent may add does not change what it told the person.
+        scenario = catalog.by_id()["discuss-then-finish"]
+        [spec] = [item for item in scenario.turns[1].checks if item.get("groups") == [["lines only"]]]
+        for said in ("I took the recommended **lines-only total**.", "I took the recommended Lines\nonly total."):
+            with self.subTest(said=said):
+                self.assertTrue(
+                    conformance.check(spec, scenario, conformance.Transcript(final=said), [], Path())["passed"]
+                )
+        unsaid = conformance.Transcript(final="I took AutoCode's recommended answers.")
+        self.assertFalse(conformance.check(spec, scenario, unsaid, [], Path())["passed"])
+        # A phrase with symbols, such as a flag, must still appear as written.
+        plan = catalog.by_id()["plan-approval"]
+        [flag] = [
+            item for spec_turn in plan.turns for item in spec_turn.checks if item.get("groups", [[]])[0] == ["--json"]
+        ]
+        loose = conformance.Transcript(final="The plan adds JSON output. Approve it?")
+        self.assertFalse(conformance.check(flag, plan, loose, [], Path())["passed"])
+        exact = conformance.Transcript(final="The plan adds `--json`. Approve it?")
+        self.assertTrue(conformance.check(flag, plan, exact, [], Path())["passed"])
+
     def test_the_start_of_a_run_is_recognized_however_the_agent_spells_it(self):
         starts = [
             conformance.ToolCall("Bash", 'autocode agent-step start "Add --json"'),

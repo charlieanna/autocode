@@ -194,9 +194,9 @@ POLICY = {
 }
 STREAM = Path(__file__).with_name("claude_stream.py")
 EDIT_SCOPE = Path(__file__).with_name("claude_edit_scope.py")
-# The exact literal the shared recovery modules match (autocode_report_retry, autocode_format_correction,
-# autocode_stage_recovery): a stage that finished without a report gets the same-session format correction.
-FORMAT_REJECTION = "OpenCode final message is not a JSON report; inspect the saved raw events"
+# Shared recovery modules match any `<LABEL> final message is not a JSON report; inspect the saved raw events`
+# via autocode_util.is_format_rejection: a stage that finished without a report gets same-session correction.
+FORMAT_REJECTION = f"{LABEL} final message is not a JSON report; inspect the saved raw events"
 _VERSION = re.compile(r"\s*(\d+\.\d+\.\d+)\b")
 _FALSE = ("", "0", "false", "False")
 _LOGIN = "run `claude auth login`"
