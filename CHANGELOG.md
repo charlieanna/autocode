@@ -57,6 +57,11 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **A progressive run's first Builder starts after its own acceptance tests (#4434).** A spec-first plan saves
+  its acceptance tests after the task is assigned, and that change refused the first Builder launch, so every
+  progressive run paused `PAUSED_PROGRESSIVE_AUTHORITY` for the person. The launch now excuses exactly the
+  runner's own saved test files, checked by their recorded digests; any other change since the assignment,
+  a person's edit to one of those files included, is still refused.
 - **The agent conformance check reads a phrase as words.** An agent that wrote "lines-only" or bolded the
   phrase no longer fails a check for "lines only"; a phrase with symbols, such as `--json`, must still appear as
   written ([Agent conformance](docs/agent-conformance.md)).
