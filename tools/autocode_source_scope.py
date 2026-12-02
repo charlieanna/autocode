@@ -27,6 +27,30 @@ def declared_paths(body):
     return source.literal_paths([path for row in rows for path in row.get("affected_paths", [])])
 
 
+def path_refusal(body) -> str | None:
+    """Return why a plan body's declared affected_paths cannot be admitted, or None (#4240).
+
+    Runs before approval and in ``autocode report-check`` using the exact same
+    ``literal_paths`` check that approval and source snapshotting enforce.
+    """
+    if not isinstance(body, dict):
+        return None
+    try:
+        declared_paths(body)
+    except ValueError as error:
+        return str(error)
+    return None
+
+
+def decision_path_refusal(paths_list) -> str | None:
+    """Return why a task decision's affected_paths cannot be admitted, or None (#4240)."""
+    try:
+        source.literal_paths(paths_list or [])
+    except ValueError as error:
+        return str(error)
+    return None
+
+
 def paths(state: RunState):
     try:
         authorized = contracts.approved(state)
