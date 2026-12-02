@@ -1277,13 +1277,6 @@ class SkillFileTests(unittest.TestCase):
         self.assertIn("pipx install --force git+https://github.com/charlieanna/autocode", text)
         self.assertNotIn("pipx upgrade autocode-supervisor", text)
 
-    def test_an_older_autocode_is_updated_from_the_source_the_skill_follows(self):
-        # #4361: the skill installs from master, so `pipx upgrade autocode-supervisor` reinstalled the older
-        # release whose agent-step lacked the steps the skill names.
-        text = " ".join(SKILL.read_text(encoding="utf-8").split())
-        self.assertIn("pipx install --force git+https://github.com/charlieanna/autocode", text)
-        self.assertNotIn("pipx upgrade autocode-supervisor", text)
-
     def test_the_skill_names_the_core_run_modes_and_their_default(self):
         # The skill told agents the default was the Slow lane after Auto became the default (2026-11-29),
         # and never named `auto`: it must name the modes `autocode modes list` gives, as the MCP schema does.

@@ -59,13 +59,11 @@ from typing import Any
 try:
     from . import autocode_agent_background as background
     from . import autocode_agent_check as agent_check
-    from . import autocode_open_work as open_work
     from . import autocode_taskrun as taskrun
     from .autocode_taskrun import TaskRun, TaskRunError
 except ImportError:
     import autocode_agent_background as background
     import autocode_agent_check as agent_check
-    import autocode_open_work as open_work
     import autocode_taskrun as taskrun
     from autocode_taskrun import TaskRun, TaskRunError
 
