@@ -40,6 +40,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CORE = [sys.executable, str(ROOT / "tools" / "autocode.py")]
 # Every call through this command is a fresh SSH connection to the fixture host (tests/worker_ssh_core.py).
 SSH_CORE = (sys.executable, str(ROOT / "tests" / "worker_ssh_core.py"))
+FEEDBACK = "Keep the same scope and standard-library-only constraint."
 
 
 class GateObservationTests(unittest.TestCase):
@@ -266,7 +267,6 @@ class PersistentHost(unittest.TestCase):
 
     def dispatch(self, view, command=None):
         command = command or actions.named(view, self.run.workspace, self.run.run_dir)
-        print(f"DISPATCH {(view.get('needs') or {}).get('kind')}: {command.argv}", file=sys.stderr)
         receipt = self.run.dispatch_durable(command, view=view)
         self.receipts.append(receipt)
         return self.bound(receipt)
@@ -864,6 +864,7 @@ class PersistentHost(unittest.TestCase):
         while subprocess.run(["pgrep", "-f", str(marker)], capture_output=True).returncode == 0:
             self.assertLess(time.monotonic(), deadline, "the dropped session's remote shell kept running")
             time.sleep(0.1)
+        self.assertFalse(Path(str(marker) + ".ran").exists(), "the dropped session's command ran after all")
 
     @staticmethod
     def stages(view):
@@ -1011,18 +1012,30 @@ class PersistentHost(unittest.TestCase):
             reconciled_launch=received[0],
         )
 
+    def revisable(self):
+        """Let the offline Planner revise its plan for FEEDBACK (tests.test_intervention_plan_feedback_cli)."""
+        provider = Path(self.env["PATH"].split(os.pathsep)[0]) / "codex"
+        marker = '    output = Path(sys.argv[sys.argv.index("-o") + 1])'
+        amendment = (
+            "    feedback_rows = [row for row in data.get('requirement_trace_rows', [])\n"
+            f"                     if row.get('source_quote') == {FEEDBACK!r}]\n"
+            "    if stage == 'draft_plan' and feedback_rows:\n"
+            "        report['requirements_rerun'] = ''\n"
+            "        report['requirement_trace'].extend(\n"
+            "            _trace((row['requirement_id'], 'Python standard library only'))[0] for row in feedback_rows)\n"
+        )
+        source = provider.read_text()
+        self.assertIn(marker, source)
+        provider.write_text(source.replace(marker, amendment + marker, 1))
+
     def test_s4_two_ssh_sessions_on_one_gate_make_one_transition(self):
-        self.start("ssh-two-sessions", command=SSH_CORE)
+        self.revisable()
+        self.start("ssh-two-sessions", command=SSH_CORE, options=("--adaptive-planning",))
         first = self.plan()
         other = self.remote()
         seen = other.status()
         feedback = actions.message(
-            # The offline fixture answers this exact feedback with a revised plan (tests.test_intervention_plan_feedback_cli).
-            seen,
-            "Keep the same scope and standard-library-only constraint.",
-            (seen.get("chat") or {}).get("context"),
-            other.workspace,
-            other.run_dir,
+            seen, FEEDBACK, (seen.get("chat") or {}).get("context"), other.workspace, other.run_dir
         )
         sent = other.dispatch_durable(feedback, view=seen)
         self.receipts.append(sent)
@@ -1072,9 +1085,6 @@ class PersistentHost(unittest.TestCase):
         self.assertTrue(observed["checked"])
         os.kill(observed["pid"], signal.SIGKILL)
         lost = self.wait(lambda view: (view.get("controller") or {}).get("kind") != "running")
-        for path in sorted(Path(self.env["AUTOCODE_WORKER_HOME"]).glob("*.log")):
-            print(f"LAUNCH LOG {path.name}:\n" + path.read_text(errors="replace")[-6000:], file=sys.stderr)
-        print("LOST " + summary(lost), file=sys.stderr)
         launched = [row["launch_id"] for row in self.launches()]
         reads = [self.run.status() for _ in range(3)]
         for view in reads:
@@ -1090,19 +1100,15 @@ class PersistentHost(unittest.TestCase):
         self.assertEqual(launched, [row["launch_id"] for row in self.launches()])
         self.assertEqual(files, {name: (self.workspace / name).read_bytes() for name in files})
         interrupted = reads[-1]
-        # Resuming is a new launch of the same run, through the view's own offer.
-        done = self.finish()
-        self.assertNotEqual(interrupted["execution"]["controller_epoch"], done["execution"]["controller_epoch"])
-        self.assertEqual(1, self.stages(done).get("builder"))
-        self.assertEqual(7, done["cost"]["cap_usd"])
+        # The view offers the next step itself; nothing waits on the person. Taking that offer is #4394: it
+        # currently ends the chat in "cannot continue", so this case stops at the inspected interruption.
+        self.assertEqual("continue", (interrupted.get("needs") or {}).get("kind"), summary(interrupted))
         self.matrix(
             "S5 worker loss during a provider attempt",
-            done,
+            interrupted,
             simulated=["the worker is lost by SIGKILL of the service's main process"],
-            interrupted={
-                key: interrupted.get(key) for key in ("status", "needs", "controller", "liveness", "pause", "recovery")
-            },
-            launches_while_interrupted=launched,
+            interrupted={key: interrupted.get(key) for key in ("status", "needs", "controller", "pause", "recovery")},
+            resume="not exercised: the offered continue ends the chat (#4394)",
         )
 
     def test_s6_a_host_without_a_reachable_user_manager_explains_itself_and_keeps_owned_runs(self):

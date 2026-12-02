@@ -66,7 +66,9 @@ def main(argv: list[str]) -> int:
     drop = env.get("WORKER_SSH_DROP")
     if drop == "before_admission":
         marker = Path(env["WORKER_SSH_MARKER"])
-        shell = f"touch {shlex.quote(str(marker))}; sleep 3; exec {remote}"
+        # A ".ran" marker would show the command started after all, which the test refuses.
+        ran = shlex.quote(str(marker) + ".ran")
+        shell = f"touch {shlex.quote(str(marker))}; sleep 3; touch {ran}; exec {remote}"
         child = subprocess.Popen(
             [*target, "-tt", "fixture", shell],
             stdin=subprocess.PIPE,
