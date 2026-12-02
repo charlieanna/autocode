@@ -249,14 +249,19 @@ def _listed_for_settings(settings, provider_mod, workspace, models) -> dict:
     if not role_transport.enabled(settings):
         return _listed_levels(provider_mod, workspace, models, engine=settings.get("engine"))
     found: dict = {}
+    grouped: set = set()
     root = Path(workspace) if workspace is not None else None
     for facade, routes, _identity in role_transport.groups(settings, provider_mod, root):
         group_models = {(route or {}).get("model") for route in routes.values() if isinstance(route, dict)} & models
         if group_models:
-            found.update(
-                _listed_levels(facade, workspace, group_models, engine=role_route.engine(settings, next(iter(routes))))
-            )
-    remaining = models - set(found)
+            role = next(iter(routes))
+            backend = role_route.provider(settings, role)
+            engine = "codex" if backend == "codex" else role_route.engine(settings, role)
+            found.update(_listed_levels(facade, workspace, group_models, engine=engine))
+            grouped.update(group_models)
+    # A failed or empty external listing is unknown; the run's primary tool
+    # cannot supply evidence about that role's model.
+    remaining = models - grouped
     if remaining:
         found.update(_listed_levels(provider_mod, workspace, remaining, engine=settings.get("engine")))
     return found

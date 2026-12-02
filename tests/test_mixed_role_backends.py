@@ -145,6 +145,26 @@ class MixedRoleBackendsTests(unittest.TestCase):
             levels = configure._listed_for_settings(settings, None, Path("/ws"), {"zai-coding-plan/glm-5.3"})
         self.assertEqual(["low", "high", "max"], levels["zai-coding-plan/glm-5.3"])
 
+    def test_variant_discovery_never_falls_back_to_another_backends_catalog(self):
+        model = "gpt-6-astra"
+        for primary, external, expected in (
+            ("codex", "kilocode", {}),
+            ("claude", "codex", {model: list(choices.route_discovery.CODEX_EFFORTS)}),
+        ):
+            with self.subTest(primary=primary, external=external):
+                settings = {
+                    "engine": "codex" if primary == "codex" else "opencode",
+                    "provider": primary,
+                    "roles": {"tester": {"engine": "opencode", "provider": external, "model": model}},
+                }
+                with (
+                    patch.object(transport, "enabled", return_value=True),
+                    patch.object(transport, "groups", return_value=[(LISTED, settings["roles"], {})]),
+                    patch("autocode_route_discovery.discover", return_value={"candidates": []}),
+                ):
+                    levels = configure._listed_for_settings(settings, None, Path("/ws"), {model})
+                self.assertEqual(expected, levels)
+
     def test_quota_recovery_discovers_subscription_models_on_the_stopped_role_backend(self):
         settings = {
             "engine": "opencode",
