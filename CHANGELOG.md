@@ -56,6 +56,12 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **Requirements asks a vague request's forks in its first round (#4365).** The conversation rules told Requirements
+  to ask the forks only "once the change is named", while the Requirements prompt told it to ask them beside the
+  reading question; it followed the first, so "make the cart better" took three rounds of questions, each taken
+  at its recommended default. Both now say to ask the forks of the recommended reading in the same reply, and
+  not to ask about behavior the request leaves unchanged. On Claude Sonnet 5.5 at medium, the same request in
+  the same project went from three question rounds to one (three questions), then the understanding check.
 - **The skill's update advice installs a version that has its steps (#4361).** The skill follows master, and
   `pipx upgrade autocode-supervisor` reinstalled 0.11.1, whose `agent-step` lacks `pause`, `verify`, `changes`
   and others. It now says `pipx install --force git+https://github.com/charlieanna/autocode`. Master reports
