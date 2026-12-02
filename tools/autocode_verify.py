@@ -2275,14 +2275,7 @@ def verify(
     (autocode_package_scope), remain unverified. Only its independently canonical detected suite may
     establish a first suite. ``package_exempt``: paths outside it that are not the change (package_writes).
     ``withheld`` test files stay out of the change (autocode_pending_tests); the base run holds ``test_side``
-    (autocode_listed_tests). ``support_from``: {"base_suite", "planned"} (autocode_test_support).
-
-    ``note_unshown`` is for a check of a change nobody planned (`autocode verify`, owner decision 2026-11-30),
-    where a change no test shows is a note and not a failure. The reasons that say only that (no test was
-    added or changed, none passes with the change, none fails without it) then go to the notes, so the
-    failures and the verdict speak of what the change breaks, and no later check is skipped as if the proof
-    had already failed (#4386). ``named_failures`` in the result lists the tests behind the failures that
-    name them (autocode_verify_judgment)."""
+    (autocode_listed_tests). ``support_from``: {"base_suite", "planned"} (autocode_test_support)."""
     workspace, run_dir = Path(workspace), Path(run_dir)
     test_root = test_roots.normalize(test_root) if test_root is not None else None
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -2315,7 +2308,6 @@ def verify(
         )
     settlement = roles.settlement_note(changes)
     notes: list[Any] = [settlement] if settlement else []
-    unshown = notes if note_unshown else fail
     review_reasons: list[Any] = []
     checks: dict[str, dict] = {}  # command receipts only
     proof: dict = {}
@@ -2353,10 +2345,6 @@ def verify(
     removed = removed_python_tests(workspace, base, changes, roles=roles, replaced=replaced)
     if removed:
         fail.append("Existing tests were removed: " + ", ".join(removed[:20]))
-    if not runnable_tests and not (existing_guards or existing_failures or existing_exit) and not ambiguous:
-        (unverified if allow_no_test else unshown).append(
-            "No regression test was added or changed, so the bug is not shown to be reproduced"
-        )
     stray = test_roots.outside(test_root, changes) if test_root is not None else []
     if stray:
         unverified.append(
@@ -2385,7 +2373,6 @@ def verify(
         new_behavior=new_behavior,
         preserve=preserve,
         fail=fail,
-        unshown=unshown,
         unverified=unverified,
         notes=notes,
         review_reasons=review_reasons,
@@ -2404,7 +2391,12 @@ def verify(
         replaced=replaced,
         test_side=test_side,
         progress=progress,
+        note_unshown=note_unshown,
     )
+    if not runnable_tests and not (existing_guards or existing_failures or existing_exit) and not ambiguous:
+        (unverified if allow_no_test else run.unshown).append(
+            "No regression test was added or changed, so the bug is not shown to be reproduced"
+        )
     trees, hidden = {}, []
     suite = source_binding.runner(run_suite, workspace)
     baseline_timed_out = bool(base_suite and (base_suite.get("receipt") or {}).get("timed_out") is True)
@@ -2500,7 +2492,7 @@ def verify(
                 else:
                     review_reasons.append("the regression proof rests on the whole suite's exit code")
                     if on_base["exit_code"] == 0 and not preserve:
-                        unshown.append("The new tests pass on the unfixed base code, so they do not reproduce the bug")
+                        run.unshown.append(judgment.PASSES_ON_BASE)
         elif runnable_tests and sources and not baseline_timed_out and not ambiguous:
             unverified.append("No command to run the regression tests; pass --regression-command")
 

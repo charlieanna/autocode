@@ -48,6 +48,10 @@ UNLOADABLE = (
     "there; the change's tests that could not run there and pass with it count"
 )
 
+# verify()'s whole-suite fallback, where no targeted command runs the changed tests: the suite with them also
+# passes on the original code, so they show nothing of the change.
+PASSES_ON_BASE = "The new tests pass on the unfixed base code, so they do not reproduce the bug"
+
 # The kinds of failure a caller may itemize instead of reading their text (``found``, below): tests that fail
 # on the candidate and did not fail on base, tests that passed on base and neither pass nor fail on the
 # candidate (removed, renamed, skipped, deselected), changed tests that fail on the candidate, and a suite
