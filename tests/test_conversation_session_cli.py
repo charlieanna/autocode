@@ -715,8 +715,12 @@ class ConversationSessionCliTests(unittest.TestCase):
         self.assertEqual("openai/gpt-6-luna", sources[0]["to"])
         self.assertEqual([], refreshed["saved_human_actions"])
         self.assertEqual("openai/gpt-6-luna", run.status()["routes"]["planner"]["model"])
-        self.assertEqual("resume", run.status()["needs"]["kind"])
-        self.assertEqual(calls, self.calls())
+        # Naming the model was the person's; resuming the Planner on it is AutoCode's (#4358), so the
+        # refresh reaches the next ordinary gate without asking Requirements again.
+        self.assertEqual("approve_plan", run.status()["needs"]["kind"])
+        self.assertEqual(calls, self.calls()[: len(calls)])
+        self.assertEqual(["draft_plan", "review_plan"], [row["stage"] for row in self.calls()[len(calls) :]])
+        calls = self.calls()
         token = current["resolver_token"]
         replay = run.refresh_conversation(
             request_id="accepted-route",
@@ -804,7 +808,10 @@ class ConversationSessionCliTests(unittest.TestCase):
         self.assertEqual(retained["actions"], recovered["actions"])
         self.assertEqual("finished", recovered["refreshes"]["crash-route"]["status"])
         self.assertEqual([], recovered["pending_message_ids"])
-        self.assertEqual(calls, self.calls())
+        # The retained receipt is not replayed; the Planner resumes once on the named model (#4358).
+        self.assertEqual(calls, self.calls()[: len(calls)])
+        self.assertEqual(["draft_plan", "review_plan"], [row["stage"] for row in self.calls()[len(calls) :]])
+        self.assertEqual("approve_plan", run.status()["needs"]["kind"])
 
     def test_cli_refuses_execution_and_approval_creation_flags_before_provider_dispatch(
         self,
