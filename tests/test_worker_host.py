@@ -272,6 +272,7 @@ class PersistentHost(unittest.TestCase):
         for _ in range(8):
             view = self.wait(lambda value: not actions.working(value))
             need = view["needs"]
+            self.assertIsNotNone(need, summary(view))
             if need["kind"] == "approve_plan":
                 return view
             command = actions.named(view, self.run.workspace, self.run.run_dir)
@@ -1063,6 +1064,9 @@ class PersistentHost(unittest.TestCase):
         self.assertTrue(observed["checked"])
         os.kill(observed["pid"], signal.SIGKILL)
         lost = self.wait(lambda view: (view.get("controller") or {}).get("kind") != "running")
+        for path in sorted(Path(self.env["AUTOCODE_WORKER_HOME"]).glob("*.log")):
+            print(f"LAUNCH LOG {path.name}:\n" + path.read_text(errors="replace")[-6000:], file=sys.stderr)
+        print("LOST " + summary(lost), file=sys.stderr)
         launched = [row["launch_id"] for row in self.launches()]
         reads = [self.run.status() for _ in range(3)]
         for view in reads:
