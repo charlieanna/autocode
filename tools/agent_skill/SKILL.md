@@ -296,7 +296,9 @@ autocode agent-step verify --check CHECK --wait 50
 
 When `state` is `done` and `outcome` is `not_checked`, tell the person the change
 was not checked (no test shows it and no model reviewed it), never that it has no
-defects. Otherwise report `defects` and, from `report`: the tests the change
+defects. When `outcome` is `no_defects_tests_only` (`review_ran` is `false`),
+say that tests pass and no model reviewed the change (and show `review.unverified`)
+instead of claiming a full 0-defect check. Otherwise report `defects` and, from `report`: the tests the change
 breaks (`regressions`), changed tests that fail (`failing_changed_tests`), tests
 that passed before and are now removed, renamed or skipped (`lost_tests`),
 whatever else the tests fail the change for (`other_failures`), the

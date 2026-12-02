@@ -45,6 +45,7 @@ Layer: runtime, over the proof engine and the project settings; imports nothing 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import json
 import subprocess
@@ -54,6 +55,7 @@ from pathlib import Path
 try:
     from . import autocode_change_review as change_review
     from . import autocode_check_outcome as check_outcome
+    from . import autocode_git_staging as git_staging
     from . import autocode_project_config as project_config
     from . import autocode_util as util
     from . import autocode_verify as proof
@@ -61,6 +63,7 @@ try:
 except ImportError:
     import autocode_change_review as change_review
     import autocode_check_outcome as check_outcome
+    import autocode_git_staging as git_staging
     import autocode_project_config as project_config
     import autocode_util as util
     import autocode_verify as proof
@@ -270,6 +273,8 @@ def check(
     vendor's model unless ``review`` is False; save and return the report."""
     workspace = _toplevel(Path(workspace))
     base_commit = _commit(workspace, base)
+    with contextlib.suppress(OSError, subprocess.CalledProcessError):
+        git_staging.ensure_git_excludes(workspace, ("/.autocode/",))
     stamp = (now or dt.datetime.now(dt.UTC)).strftime("%Y%m%dT%H%M%S%fZ")
     evidence = workspace / EVIDENCE / stamp
     evidence.mkdir(parents=True, exist_ok=False)
@@ -315,6 +320,7 @@ def check(
         if review:
             report["review"] = reviewer(workspace, base_commit, report, evidence, producer_given=producer)
             report["defects"] += report["review"]["blocking"]
+    report["review_ran"] = bool((report.get("review") or {}).get("verdict"))
     report["outcome"] = outcome(report)
     report["evidence"] = str(evidence)
     util.atomic_json(evidence / REPORT, report)
@@ -327,9 +333,12 @@ def outcome(report: dict) -> str:
         return "nothing_to_check"
     if report["defects"]:
         return "defects"
+    review_ran = bool((report.get("review") or {}).get("verdict"))
     tests_show = report["test_command"] and not report["untested"] and not report["unverified"]
-    if tests_show or (report.get("review") or {}).get("verdict"):
+    if review_ran:
         return "no_defects"
+    if tests_show:
+        return "no_defects_tests_only"
     return "not_checked"
 
 
@@ -378,7 +387,7 @@ def render(report: dict) -> str:
         tests = "no tests ran" if not report["test_command"] else "no test shows what the change does"
         lines.append(f"Not checked: {tests}, and no model reviewed the change.")
     else:
-        lines.append("No defects found by the tests.")
+        lines.append("No defects found by the tests; no model reviewed the change.")
     lines.append(f"Evidence: {report['evidence']}")
     return "\n".join(lines)
 

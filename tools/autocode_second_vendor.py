@@ -126,8 +126,10 @@ def decide(
     if not moving:
         return None
     unavailable: dict[str, Any] | None = None
+    attempts: list[dict[str, Any]] = []
     for name, executable in candidates:
         if not which(executable):
+            attempts.append({"provider": name, "label": name, "reason": "not installed", "not_installed": True})
             continue
         facade = resolve(name)
         label = getattr(facade, "LABEL", name)
@@ -138,6 +140,8 @@ def decide(
             account = signed_in(facade, roles, workspace)
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
             reason = str(error).splitlines()[0] if str(error) else type(error).__name__
+            timed_out = isinstance(error, subprocess.TimeoutExpired) or "timed out" in reason.lower()
+            attempts.append({"provider": name, "label": label, "reason": reason, "timed_out": timed_out})
             unavailable = unavailable or {"provider": name, "label": label, "roles": {}, "unavailable": reason}
             continue
         roles, left = taken(facade, moving, account.get("models"))
@@ -152,6 +156,8 @@ def decide(
                 f"{' and '.join(sorted(set(left.values())))} is older than the model {label} builds with"
             )
         return {"provider": name, "label": label, "roles": roles, "kept": kept, "own": list(left), "reason": reason}
+    if unavailable is not None:
+        unavailable["attempts"] = attempts
     return unavailable
 
 

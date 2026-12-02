@@ -36,18 +36,22 @@ from pathlib import Path
 
 try:
     from . import autocode_git_staging as git_staging
+    from . import autocode_model_identity as model_identity
     from . import autocode_project_config as project_config
     from . import autocode_prompts as prompts
     from . import autocode_providers as providers
     from . import autocode_second_vendor as second_vendor
+    from . import autocode_stage_choices as stage_choices
     from . import autocode_util as util
     from . import provider_conformance_transport as transport
 except ImportError:
     import autocode_git_staging as git_staging
+    import autocode_model_identity as model_identity
     import autocode_project_config as project_config
     import autocode_prompts as prompts
     import autocode_providers as providers
     import autocode_second_vendor as second_vendor
+    import autocode_stage_choices as stage_choices
     import autocode_util as util
     import provider_conformance_transport as transport
 
@@ -57,6 +61,7 @@ PERSON = "person"
 PRODUCERS = (*TOOLS, PERSON)
 # A reviewer with no known producer: the tools in the order a run with no backend named takes them.
 ANY_ORDER = ("codex", "claude", "agy", "gemini")
+PRODUCER_FAMILY = {"claude": "claude", "codex": "openai", "agy": "gemini", "gemini": "gemini"}
 ROLE = "completion"
 TIMEOUT_SECONDS = 900
 # The diff the prompt carries, in characters; a longer one is cut at a file boundary and the prompt says so.
@@ -100,6 +105,132 @@ def producer(given: str | None, workspace, environ: Mapping[str, str] | None = N
     return None, "unknown"
 
 
+def _classify_reason(reason: str, *, timed_out: bool = False, not_installed: bool = False) -> tuple[str, str]:
+    if not_installed:
+        return "not_installed", "not installed"
+    lower = reason.lower()
+    if timed_out or "timed out" in lower:
+        detail = reason if "retry" in lower else f"{reason} (timeout; retry may succeed)"
+        return "timeout", detail
+    if any(marker in lower for marker in ("bill", "api key", "apikey", "api_key", "login mode", "subscription")):
+        return "billing", reason
+    if "not signed in" in lower or "not logged in" in lower:
+        return "not_signed_in", reason
+    return "error", reason
+
+
+def _record_attempt(
+    tried: dict[str, dict],
+    name: str,
+    reason: str,
+    *,
+    timed_out: bool = False,
+    not_installed: bool = False,
+) -> None:
+    if name in tried:
+        return
+    kind, detail = _classify_reason(reason, timed_out=timed_out, not_installed=not_installed)
+    tried[name] = {"provider": name, "kind": kind, "reason": detail}
+
+
+def _format_attempts(tried: dict[str, dict]) -> str:
+    return "; ".join(f"{name} — {entry['reason']}" for name, entry in tried.items())
+
+
+def _provider_executable(name: str, facade) -> str:
+    config = getattr(facade, "_config", None)
+    if isinstance(config, dict):
+        command = config.get("command") or []
+        if command:
+            return str(command[0])
+    return name
+
+
+def _default_provider_choice(
+    producer_tool: str | None,
+    workspace,
+    resolve: Callable,
+    which: Callable | None,
+    default_choice: Callable | None,
+    tried: dict[str, dict],
+) -> dict | None:
+    """Fallback to the user's configured default provider (what `doctor` reports ready) when built-ins cannot run (#4407)."""
+    picker = default_choice or providers.default_choice
+    try:
+        name, source = picker()
+    except (OSError, ValueError) as error:
+        if default_choice is not None:
+            _record_attempt(tried, "default_provider", str(error).splitlines()[0] or type(error).__name__)
+        return None
+    if not name or name == providers.ENGINE_ONLY or name in ANY_ORDER:
+        return None
+    if source == "built-in default":
+        # Don't probe unconfigured opencode when no user config explicitly selected a provider and opencode is absent.
+        found = which or shutil.which
+        if not found(name):
+            return None
+    try:
+        facade = resolve(name)
+    except (OSError, RuntimeError, ValueError, KeyError) as error:
+        if source != "built-in default":
+            _record_attempt(tried, name, str(error).splitlines()[0] or type(error).__name__)
+        return None
+    exe = _provider_executable(name, facade)
+    if which is not None:
+        if not which(exe) and (exe == name or not which(name)):
+            if source != "built-in default":
+                _record_attempt(tried, name, "not installed", not_installed=True)
+            return None
+    elif not shutil.which(exe) and not Path(exe).is_file():
+        if source != "built-in default":
+            _record_attempt(tried, name, "not installed", not_installed=True)
+        return None
+    model = None
+    effort = None
+    if default_choice is None or getattr(facade, "CONFIGURED", False):
+        try:
+            saved = stage_choices.load().get(name, {}).get(ROLE)
+        except (OSError, ValueError):
+            saved = None
+        if isinstance(saved, dict) and saved.get("model"):
+            model = saved["model"]
+            effort = saved.get("effort")
+    if not model:
+        model = (getattr(facade, "DEFAULT_MODELS", None) or {}).get(ROLE)
+    if not effort:
+        effort = (getattr(facade, "DEFAULT_REASONING_EFFORTS", None) or {}).get(ROLE)
+    if not model:
+        _record_attempt(tried, name, "no Completion Reviewer model configured")
+        return None
+    try:
+        second_vendor.signed_in(facade, {ROLE: model}, workspace)
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
+        reason = str(error).splitlines()[0] if str(error) else type(error).__name__
+        _record_attempt(tried, name, reason, timed_out=isinstance(error, subprocess.TimeoutExpired))
+        return None
+    if producer_tool == PERSON:
+        independent = True
+        same_family = False
+    elif producer_tool in PRODUCER_FAMILY:
+        fam = model_identity.family(model)
+        same_family = not model_identity.router(model) and fam == PRODUCER_FAMILY[producer_tool]
+        independent = not model_identity.router(model) and fam in model_identity.FAMILIES and not same_family
+    else:
+        independent = False
+        same_family = False
+    chosen: dict = {
+        "provider": name,
+        "label": getattr(facade, "LABEL", name),
+        "model": model,
+        "independent": independent,
+    }
+    if effort and effort != "default":
+        chosen["effort"] = effort
+    if same_family:
+        chosen["_same_family"] = True
+    return chosen
+
+
 def choose(
     producer_tool: str | None,
     workspace,
@@ -107,6 +238,7 @@ def choose(
     decide: Callable = second_vendor.decide,
     resolve: Callable = providers.resolve,
     which: Callable | None = None,
+    default_choice: Callable | None = None,
 ) -> dict:
     """``{"provider", "label", "model", "independent"}`` for the reviewer, or ``{"unavailable": reason}``.
 
@@ -116,32 +248,72 @@ def choose(
         return {"unavailable": f"Reviews by another vendor are switched off here ({second_vendor.OFF_SWITCH}=off)"}
     args = types.SimpleNamespace()
     checks = {} if which is None else {"which": which}
+    tried: dict[str, dict] = {}
     if producer_tool and producer_tool != PERSON:
         decision = decide(args, producer_tool, workspace=workspace, resolve=resolve, **checks)
         if decision and decision.get("roles"):
             model = decision["roles"].get(ROLE) or next(iter(decision["roles"].values()))
             return {"provider": decision["provider"], "label": decision["label"], "model": model, "independent": True}
+        for attempt in (decision or {}).get("attempts") or []:
+            _record_attempt(
+                tried,
+                attempt["provider"],
+                attempt.get("reason", ""),
+                timed_out=bool(attempt.get("timed_out")),
+                not_installed=bool(attempt.get("not_installed")),
+            )
         reason = (decision or {}).get("unavailable") or "no tool of another vendor is installed and signed in"
         label = getattr(resolve(producer_tool), "LABEL", producer_tool)
-        fallback = _first_signed_in(workspace, resolve, which)
+        fallback = _first_signed_in(workspace, resolve, which, tried)
         others = {name for name, _ in second_vendor.SECOND_VENDORS.get(producer_tool, ())}
         if fallback and fallback["provider"] in others:
             return fallback | {"independent": True}
+        configured = _default_provider_choice(producer_tool, workspace, resolve, which, default_choice, tried)
+        if configured and configured["independent"]:
+            configured.pop("_same_family", None)
+            return configured
         if fallback:
-            return fallback | {"same_vendor": f"no second vendor can review a change {label} wrote: {reason}"}
+            detail = _format_attempts(tried) if len(tried) > 1 else reason
+            return fallback | {"same_vendor": f"no second vendor can review a change {label} wrote: {detail}"}
+        if configured:
+            same_family = configured.pop("_same_family", False)
+            if same_family:
+                detail = _format_attempts(tried) if len(tried) > 1 else reason
+                configured["same_vendor"] = f"no second vendor can review a change {label} wrote: {detail}"
+            return configured
+        if tried and any(entry["kind"] != "not_installed" for entry in tried.values()):
+            return {
+                "unavailable": f"No reviewer could run for a change {label} wrote: {_format_attempts(tried)}",
+                "candidates": list(tried.values()),
+            }
         return {"unavailable": f"No second vendor can review a change {label} wrote: {reason}"}
-    chosen = _first_signed_in(workspace, resolve, which)
+    chosen = _first_signed_in(workspace, resolve, which, tried)
     if chosen:
         # A change the person wrote has no model author, so whichever tool reviews it is independent of it.
         return chosen | {"independent": producer_tool == PERSON}
+    configured = _default_provider_choice(producer_tool, workspace, resolve, which, default_choice, tried)
+    if configured:
+        configured.pop("_same_family", None)
+        return configured
+    if tried and any(entry["kind"] != "not_installed" for entry in tried.values()):
+        return {
+            "unavailable": f"No reviewer could run: {_format_attempts(tried)}",
+            "candidates": list(tried.values()),
+        }
     return {"unavailable": "No Claude Code, Codex, Antigravity CLI or Gemini CLI is installed and signed in"}
 
 
-def _first_signed_in(workspace, resolve: Callable, which: Callable | None) -> dict | None:
+def _first_signed_in(
+    workspace, resolve: Callable, which: Callable | None, tried: dict[str, dict] | None = None
+) -> dict | None:
     """The first installed, signed-in tool in ``ANY_ORDER`` with its Completion Reviewer model."""
     found = which or shutil.which
     for name in ANY_ORDER:
+        if tried is not None and name in tried:
+            continue
         if not found(name):
+            if tried is not None:
+                _record_attempt(tried, name, "not installed", not_installed=True)
             continue
         facade = resolve(name)
         model = facade.DEFAULT_MODELS.get(ROLE)
@@ -149,7 +321,10 @@ def _first_signed_in(workspace, resolve: Callable, which: Callable | None) -> di
             continue
         try:
             second_vendor.signed_in(facade, {ROLE: model}, workspace)
-        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
+            if tried is not None:
+                reason = str(error).splitlines()[0] if str(error) else type(error).__name__
+                _record_attempt(tried, name, reason, timed_out=isinstance(error, subprocess.TimeoutExpired))
             continue
         return {"provider": name, "label": getattr(facade, "LABEL", name), "model": model, "independent": False}
     return None
@@ -200,6 +375,18 @@ def judge(answer) -> tuple[dict | None, str | None]:
     return answer, None
 
 
+def _needs_inline_schema(adapter) -> bool:
+    """True when ``adapter`` does not receive ``schema`` on its command line and relies on the prompt."""
+    if adapter is None:
+        return False
+    if getattr(adapter, "NAME", None) in ("claude", "agy"):
+        return False
+    config = getattr(adapter, "_config", None)
+    if isinstance(config, dict):
+        return not any("{schema}" in str(part) for part in config.get("command") or ())
+    return True
+
+
 def review(
     workspace,
     base: str,
@@ -217,7 +404,14 @@ def review(
     reviewer = choose_reviewer(tool, workspace)
     record = {"producer": tool, "producer_known_by": known_by}
     if reviewer.get("unavailable"):
-        return record | {"reviewer": None, "findings": [], "blocking": 0, "unverified": [reviewer["unavailable"]]}
+        extra = {"candidates": reviewer["candidates"]} if reviewer.get("candidates") else {}
+        return record | {
+            "reviewer": None,
+            "findings": [],
+            "blocking": 0,
+            "unverified": [reviewer["unavailable"]],
+            **extra,
+        }
     record |= {
         "reviewer": reviewer["label"],
         "provider": reviewer["provider"],
@@ -228,17 +422,25 @@ def review(
     diff, cut = diff_text(workspace, base)
     directory = evidence / "review"
     adapter = transport.adapter_for(reviewer["provider"]) if execute is transport.execute else None
+    review_prompt = prompt(tests, base, diff, cut)
+    if _needs_inline_schema(adapter):
+        review_prompt += (
+            "\n\nReturn only one JSON object (no markdown fences, no commentary) matching this JSON Schema:\n"
+            + json.dumps(SCHEMA, separators=(",", ":"))
+            + "\n"
+        )
+    effort = reviewer.get("effort") or ("high" if reviewer["provider"] == "codex" else None)
     try:
         result = execute(
             adapter=adapter,
             workspace=Path(workspace),
             directory=directory,
             model=reviewer["model"],
-            # Codex's own launch names a level; the other tools use their model's default.
-            effort="high" if reviewer["provider"] == "codex" else None,
+            # Codex and configured providers name their level; other built-in tools use their model's default.
+            effort=effort,
             session=None,
             allow_write=False,
-            prompt=prompt(tests, base, diff, cut),
+            prompt=review_prompt,
             schema=SCHEMA,
             env=dict(os.environ if environ is None else environ),
             timeout=timeout,

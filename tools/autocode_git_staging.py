@@ -50,6 +50,30 @@ def _reachable(workspace, path: str) -> bool:
     )
 
 
+def ensure_git_excludes(workspace, rules, *, check_output=subprocess.check_output) -> Path:
+    """Append any missing local exclude ``rules`` to the checkout's ``info/exclude`` file.
+
+    Uses ``git rev-parse --path-format=absolute --git-path info/exclude`` so linked worktrees
+    resolve their common Git directory's ``info/exclude``. Preserves existing user rules and
+    writes nothing when every rule is already present.
+    """
+    name = check_output(
+        ["git", "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"],
+        cwd=workspace,
+        text=True,
+        stderr=subprocess.DEVNULL,
+    ).strip()
+    path = Path(name)
+    existing = path.read_text(errors="surrogateescape") if path.is_file() else ""
+    lines = set(existing.splitlines())
+    missing = [rule for rule in rules if rule not in lines]
+    if missing:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", errors="surrogateescape") as sink:
+            sink.write(("\n" if existing and not existing.endswith("\n") else "") + "\n".join(missing) + "\n")
+    return path
+
+
 @contextmanager
 def staged(workspace, excluded: Callable[[str], bool]):
     """A Git environment whose scratch GIT_INDEX_FILE holds the working tree as

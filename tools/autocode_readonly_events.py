@@ -15,11 +15,13 @@ from pathlib import Path
 
 try:
     from . import autocode_agent_env as agent_env
+    from . import autocode_git_staging as git_staging
     from . import autocode_opencode_snapshots as native_snapshots
     from . import autocode_stage_access as stage_access
     from .autocode_util import Paused
 except ImportError:
     import autocode_agent_env as agent_env
+    import autocode_git_staging as git_staging
     import autocode_opencode_snapshots as native_snapshots
     import autocode_stage_access as stage_access
     from autocode_util import Paused
@@ -99,19 +101,7 @@ def prepare_opencode_snapshots(workspace, *, record=None, env=None, excludes=Non
     ):
         return  # Codex and report_file tools record no native snapshots; nothing to align.
     try:
-        name = subprocess.check_output(
-            ["git", "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"],
-            cwd=workspace,
-            text=True,
-            stderr=subprocess.DEVNULL,
-        ).strip()
-        path = Path(name)
-        existing = path.read_text(errors="surrogateescape") if path.is_file() else ""
-        missing = [rule for rule in native_snapshots.EXCLUDES if rule not in existing.splitlines()]
-        if missing:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with path.open("a", errors="surrogateescape") as sink:
-                sink.write(("\n" if existing and not existing.endswith("\n") else "") + "\n".join(missing) + "\n")
+        git_staging.ensure_git_excludes(workspace, native_snapshots.EXCLUDES, check_output=subprocess.check_output)
     except (OSError, subprocess.CalledProcessError) as error:
         raise Paused(
             "PAUSED_OPENCODE_SNAPSHOT",

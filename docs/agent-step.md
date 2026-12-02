@@ -340,7 +340,9 @@ own, like a run, so no call waits longer than `wait`. It ends `done` with `repor
 breaks as `regressions`, changed tests that fail, tests that passed before and are now removed, renamed or
 skipped as `lost_tests`, whatever else the tests fail the change for as `other_failures`, the review's
 `findings`, and what it could not establish as `unverified`) and `defects`, its count of the tests it breaks,
-failing changed tests, lost tests, other failures and blocking findings, and `outcome`: `defects`, `no_defects`, or `not_checked` when no test shows the
+failing changed tests, lost tests, other failures and blocking findings, and `outcome`: `defects`, `no_defects`
+when a model reviewed the change, `no_defects_tests_only` (`review_ran: false`) when tests show the change
+without a model review, or `not_checked` when no test shows the
 change and no model reviewed it, with `defects` then null rather than 0; or `failed` with `error` when it could not check (not a Git checkout, an unknown
 base). The agent tells you the defects and fixes them only when you ask: fixing is a task, planned and
 approved like any other.

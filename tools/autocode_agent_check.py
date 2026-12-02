@@ -49,8 +49,31 @@ class CheckError(ValueError):
     """No such check in this workspace."""
 
 
+def _exclude_autocode(workspace: Path) -> None:
+    """Best-effort local Git exclude for ``/.autocode/`` so verify metadata never dirties ``git status``."""
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"],
+            cwd=workspace,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return
+        path = Path(proc.stdout.strip())
+        existing = path.read_text(errors="surrogateescape") if path.is_file() else ""
+        if "/.autocode/" not in existing.splitlines():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", errors="surrogateescape") as sink:
+                sink.write(("\n" if existing and not existing.endswith("\n") else "") + "/.autocode/\n")
+    except OSError:
+        return
+
+
 def start(workspace: Path, command: list[str], env: dict[str, str], spawn: Spawn) -> str:
     """Record ``command`` and start it in a process of its own; returns the check's id."""
+    _exclude_autocode(workspace)
     folder = workspace / RECORDS
     folder.mkdir(parents=True, exist_ok=True)
     check = f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{secrets.token_hex(3)}"

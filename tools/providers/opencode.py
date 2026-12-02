@@ -235,12 +235,15 @@ def _probe_version(workspace, *, env=None):
             "OpenCode is not on PATH; no provider request was launched. Run `autocode setup` to connect Claude "
             "Code, Codex, OpenCode or Kilo; an installed Claude Code or Codex runs with --engine claude or --engine codex"
         )
+    timeout = 15
     try:
         result = env_prep.preflight_run(
-            [executable, "--version"], effective, cwd=cwd, capture_output=True, text=True, timeout=15
+            [executable, "--version"], effective, cwd=cwd, capture_output=True, text=True, timeout=timeout
         )
     except subprocess.TimeoutExpired as error:
-        raise RuntimeError("OpenCode version check timed out; no agent was launched") from error
+        raise RuntimeError(
+            f"OpenCode version check timed out after {timeout} seconds; no agent was launched"
+        ) from error
     except OSError as error:
         raise RuntimeError("OpenCode version check cannot start; no provider request was launched") from error
     version = parse_opencode_version(result.stdout)
@@ -334,7 +337,9 @@ def available_models(workspace=None, *, env=None):
             timeout=MODEL_LISTING_SECONDS,
         )
     except subprocess.TimeoutExpired as error:
-        raise RuntimeError("OpenCode model listing timed out; no agent was launched") from error
+        raise RuntimeError(
+            f"OpenCode model listing timed out after {MODEL_LISTING_SECONDS} seconds; no agent was launched"
+        ) from error
     except OSError as error:
         # The roster subprocess could not even be spawned (issue #226's failure
         # class): report it as the honest prelaunch state, never FileNotFoundError.

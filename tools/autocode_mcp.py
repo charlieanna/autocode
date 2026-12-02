@@ -121,7 +121,8 @@ INSTRUCTIONS = (
     "tell the person the defects (report.regressions, report.failing_changed_tests, report.lost_tests, "
     "report.other_failures, the review's findings) and "
     "what report says was not established; when outcome is not_checked, say the change was not checked, never "
-    "that it has no defects; fix them only if the person asks."
+    "that it has no defects; when outcome is no_defects_tests_only (review_ran is false), say tests pass and "
+    "no model reviewed the change rather than claiming a full 0-defect review; fix them only if the person asks."
 )
 # The longest one call waits, whatever it asks for: below the 60-second tool limit of Claude Code and Codex, so a
 # decision call that waits is never ended by the client (#4360). The step's own limit is MAX_WAIT_SECONDS.

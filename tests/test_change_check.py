@@ -96,7 +96,49 @@ class ChangeCheckCliTests(CalcProject):
             (0, [], [], False),
             (report["defects"], report["regressions"], report["failing_changed_tests"], report["untested"]),
         )
-        self.assertEqual("no_defects", report["outcome"])  # the test that shows it checked it, with no review
+        self.assertEqual("no_defects_tests_only", report["outcome"])  # tests show it, but no model reviewed it (#4409)
+        self.assertFalse(report["review_ran"])
+        self.assertIn("No defects found by the tests; no model reviewed the change.", change_check.render(report))
+
+    def test_verify_excludes_autocode_in_main_repo_and_linked_worktree(self):
+        # #4410: verify must add /.autocode/ to local info/exclude (including linked worktrees) so
+        # git status stays clean and doctor does not tell the user to commit verify's own evidence.
+        self.edit("calc.py", "return a - b", "return b - a")
+        code, _, _ = self.run_cli("--no-review", "--json")
+        self.assertEqual(1, code)
+        porcelain = subprocess.run(
+            ["git", "-C", str(self.root), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.splitlines()
+        self.assertEqual([" M calc.py"], porcelain)
+        # Linked worktree: strip /.autocode/ first to prove linked worktree writes common info/exclude.
+        exclude_path = Path(
+            subprocess.run(
+                ["git", "-C", str(self.root), "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+        )
+        exclude_path.write_text("", encoding="utf-8")
+        git(self.root, "checkout", "--", "calc.py")
+        wt = self.root.parent / "linked-wt"
+        git(self.root, "worktree", "add", "-q", "-b", "wt-verify", str(wt), "HEAD")
+        (wt / "calc.py").write_text(CALC.replace("return a - b", "return b - a"), encoding="utf-8")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            wt_code = change_check.cli(["--workspace", str(wt), "--no-review", "--json"])
+        self.assertEqual(1, wt_code, err.getvalue())
+        wt_porcelain = subprocess.run(
+            ["git", "-C", str(wt), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.splitlines()
+        self.assertEqual([" M calc.py"], wt_porcelain)
+        self.assertIn("/.autocode/", exclude_path.read_text(encoding="utf-8").splitlines())
 
     def test_an_untracked_file_is_part_of_the_change_and_the_checkout_is_left_alone(self):
         (self.root / "tests" / "test_extra.py").write_text(

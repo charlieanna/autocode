@@ -312,6 +312,88 @@ class ChoiceTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"AUTOCODE_SECOND_VENDOR": "off"}):
             self.assertIn("switched off", change_review.choose("claude", "/w")["unavailable"])
 
+    def test_configured_default_provider_reviews_when_builtin_clis_are_refused(self):
+        # #4407 + #4408: when built-in CLIs are refused or time out, verify falls back to the
+        # configured default provider and probes each failing built-in only once.
+        facades = {
+            "codex": types.SimpleNamespace(LABEL="Codex", DEFAULT_MODELS={"completion": "gpt-6"}),
+            "claude": types.SimpleNamespace(LABEL="Claude Code", DEFAULT_MODELS={"completion": "claude-opus-5-5"}),
+            "gemini": types.SimpleNamespace(LABEL="Gemini CLI", DEFAULT_MODELS={"completion": "gemini-3.5-pro"}),
+            "gocode": types.SimpleNamespace(
+                LABEL="GoCode",
+                DEFAULT_MODELS={"completion": "gpt-5.4"},
+                DEFAULT_REASONING_EFFORTS={"completion": "high"},
+            ),
+        }
+        probed: list[str] = []
+
+        def signed_in(facade, roles, workspace):
+            probed.append(facade.LABEL)
+            if facade.LABEL == "Codex":
+                raise RuntimeError("codex gpt- models require login mode 'ChatGPT'; found nothing")
+            if facade.LABEL == "Claude Code":
+                raise RuntimeError("Claude Code would bill an API key (apiKeyHelper)")
+            if facade.LABEL == "Gemini CLI":
+                raise RuntimeError("gemini version check timed out after 15 seconds; no agent was launched")
+            return {}
+
+        with (
+            mock.patch.dict(os.environ, {"AUTOCODE_SECOND_VENDOR": "on"}),
+            mock.patch.object(change_review.second_vendor, "signed_in", signed_in),
+        ):
+            chosen = change_review.choose(
+                "claude",
+                "/w",
+                resolve=facades.__getitem__,
+                which=lambda name: name in ("codex", "claude", "gemini", "gocode"),
+                default_choice=lambda: ("gocode", "~/.config/autocode/config.toml"),
+            )
+        self.assertEqual("gocode", chosen["provider"])
+        self.assertEqual("gpt-5.4", chosen["model"])
+        self.assertEqual("high", chosen["effort"])
+        self.assertTrue(chosen["independent"])
+        self.assertNotIn("same_vendor", chosen)
+        # Each failing built-in CLI is probed once, never repeated in _first_signed_in.
+        self.assertEqual(["Gemini CLI", "Codex", "Claude Code", "GoCode"], probed)
+
+    def test_unavailable_lists_every_candidate_and_distinguishes_timeout_from_billing(self):
+        # #4408: when every candidate fails, report every tool's reason and mark timeouts as retryable.
+        facades = {
+            "codex": types.SimpleNamespace(LABEL="Codex", DEFAULT_MODELS={"completion": "gpt-6"}),
+            "claude": types.SimpleNamespace(LABEL="Claude Code", DEFAULT_MODELS={"completion": "claude-opus-5-5"}),
+            "gemini": types.SimpleNamespace(LABEL="Gemini CLI", DEFAULT_MODELS={"completion": "gemini-3.5-pro"}),
+        }
+
+        def signed_in(facade, roles, workspace):
+            if facade.LABEL == "Codex":
+                raise RuntimeError("codex gpt- models require login mode 'ChatGPT'; found nothing")
+            if facade.LABEL == "Claude Code":
+                raise RuntimeError("Claude Code would bill an API key (apiKeyHelper)")
+            raise RuntimeError("gemini version check timed out after 15 seconds; no agent was launched")
+
+        with (
+            mock.patch.dict(os.environ, {"AUTOCODE_SECOND_VENDOR": "on"}),
+            mock.patch.object(change_review.second_vendor, "signed_in", signed_in),
+        ):
+            refused = change_review.choose(
+                "claude",
+                "/w",
+                resolve=facades.__getitem__,
+                which=lambda name: name in ("codex", "claude", "gemini"),
+                default_choice=lambda: ("opencode", "built-in default"),
+            )
+        reason = refused["unavailable"]
+        self.assertIn("agy — not installed", reason)
+        self.assertIn("gemini — gemini version check timed out after 15 seconds", reason)
+        self.assertIn("timeout; retry may succeed", reason)
+        self.assertIn("codex — codex gpt- models require login mode 'ChatGPT'", reason)
+        self.assertIn("claude — Claude Code would bill an API key", reason)
+        kinds = {row["provider"]: row["kind"] for row in refused["candidates"]}
+        self.assertEqual(
+            {"agy": "not_installed", "gemini": "timeout", "codex": "billing", "claude": "billing"},
+            kinds,
+        )
+
 
 class VerifyWithReviewTests(Project):
     def test_a_blocking_finding_is_a_defect_of_the_whole_check_and_is_shown(self):
@@ -344,8 +426,18 @@ class VerifyWithReviewTests(Project):
         record |= {"summary": "", "blocking": 0, "unverified": [], "findings": [], "same_vendor": "none signed in"}
         report = change_check.check(self.root, producer="claude", reviewer=lambda *a, **k: dict(record))
         self.assertEqual("no_defects", report["outcome"])
+        self.assertTrue(report["review_ran"])
         shown = change_check.render(report)
         self.assertIn("Reviewed by Claude Code (opus, the same vendor that wrote the change: none signed in).", shown)
+
+    def test_custom_provider_effort_is_forwarded_to_execute(self):
+        report = answer()
+        chosen = {"provider": "gocode", "label": "GoCode", "model": "gpt-5.4", "effort": "high", "independent": True}
+        record = self.run_review(
+            {"report": report, "exit_code": 0, "timed_out": False}, choose_reviewer=lambda *_: chosen
+        )
+        self.assertEqual("approve", record["verdict"])
+        self.assertEqual("high", self.launches[0]["effort"])
 
     def test_no_review_runs_the_tests_only(self):
         report = change_check.check(self.root, review=False, reviewer=lambda *a, **k: self.fail("reviewed"))

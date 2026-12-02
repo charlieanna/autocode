@@ -310,7 +310,7 @@ def _version(executable: str, call: Callable[[list[str]], Any]) -> str:
     try:
         result = call([executable, "--version"])
     except subprocess.TimeoutExpired as error:
-        raise RuntimeError("claude version check timed out; no agent was launched") from error
+        raise RuntimeError("claude version check timed out after 15 seconds; no agent was launched") from error
     except OSError as error:
         raise RuntimeError(f"claude version check cannot start: {error}; no agent was launched") from error
     if result.returncode:

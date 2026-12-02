@@ -448,6 +448,13 @@ class AgentStep:
             # A check that could look at nothing reports no count, so "0 defects" never stands for it (#4362).
             "defects": report.get("defects") if report and report.get("outcome") != "not_checked" else None,
             "outcome": report.get("outcome") if report else None,
+            "review_ran": (
+                bool(report["review_ran"])
+                if report and "review_ran" in report
+                else bool((report.get("review") or {}).get("verdict"))
+                if report
+                else None
+            ),
             "report": report,
             "error": found["error"],
         }

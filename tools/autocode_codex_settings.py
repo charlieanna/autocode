@@ -85,7 +85,9 @@ def local_settings():
     try:
         auth = captured.run_metadata(["codex", "login", "status"], timeout=CONNECTION_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired as error:
-        raise RuntimeError("Codex login check timed out; no provider request was launched") from error
+        raise RuntimeError(
+            f"Codex login check timed out after {CONNECTION_TIMEOUT_SECONDS} seconds; no provider request was launched"
+        ) from error
     except OSError as error:  # a bare errno told nobody which engine or what to do (#2307)
         raise RuntimeError(
             "Codex is not on PATH; no provider request was launched. Run `autocode doctor` to see what this "

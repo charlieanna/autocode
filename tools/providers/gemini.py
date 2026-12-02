@@ -260,10 +260,11 @@ def _probe(workspace, env) -> tuple[str, Callable[..., Any], dict[str, str], str
 
 
 def _version(executable: str, call: Callable[..., Any]) -> str:
+    timeout = 15
     try:
-        result = call([executable, "--version"], timeout=15)
+        result = call([executable, "--version"], timeout=timeout)
     except subprocess.TimeoutExpired as error:
-        raise RuntimeError("gemini version check timed out; no agent was launched") from error
+        raise RuntimeError(f"gemini version check timed out after {timeout} seconds; no agent was launched") from error
     except OSError as error:
         raise RuntimeError(f"gemini version check cannot start: {error}; no agent was launched") from error
     if result.returncode:
@@ -274,14 +275,19 @@ def _version(executable: str, call: Callable[..., Any]) -> str:
 
 def _listing(executable: str, call: Callable[..., Any]) -> tuple[list[str], str]:
     """The account's model ids and what Gemini CLI logged while refreshing its login for them."""
+    timeout = 30
     with tempfile.TemporaryDirectory(prefix="autocode-gemini-") as folder:
         log = Path(folder) / "debug.log"
         try:
             result = call(
-                [executable, "models", "list", "--output-format", "json"], {"GEMINI_DEBUG_LOG_FILE": str(log)}
+                [executable, "models", "list", "--output-format", "json"],
+                {"GEMINI_DEBUG_LOG_FILE": str(log)},
+                timeout=timeout,
             )
         except subprocess.TimeoutExpired as error:
-            raise RuntimeError("gemini model listing timed out; no agent was launched") from error
+            raise RuntimeError(
+                f"gemini model listing timed out after {timeout} seconds; no agent was launched"
+            ) from error
         except OSError as error:
             raise RuntimeError(f"gemini model listing cannot start: {error}; no agent was launched") from error
         try:
