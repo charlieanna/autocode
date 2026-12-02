@@ -40,7 +40,6 @@ from pathlib import Path
 try:
     from . import autocode_attempt_ledger as attempt_ledger
     from . import autocode_cost_coverage as cost_coverage
-    from . import autocode_names as names
     from . import autocode_prices as prices
     from . import autocode_request_usage as request_usage
     from . import autocode_roles as roles
@@ -52,10 +51,10 @@ try:
     from . import autocode_util as util
     from .autocode_attempt_ledger import attempt_identity as attempt_identity
     from .autocode_attempt_ledger import finished_records, run_identity, running_stage
+    from .autocode_stage_roles import attempt_route as attempt_route
 except ImportError:
     import autocode_attempt_ledger as attempt_ledger
     import autocode_cost_coverage as cost_coverage
-    import autocode_names as names
     import autocode_prices as prices
     import autocode_request_usage as request_usage
     import autocode_roles as roles
@@ -67,6 +66,7 @@ except ImportError:
     import autocode_util as util
     from autocode_attempt_ledger import attempt_identity as attempt_identity
     from autocode_attempt_ledger import finished_records, run_identity, running_stage
+    from autocode_stage_roles import attempt_route as attempt_route
 
 # Historical comparison rates, USD per 1M inclusive input/output tokens.
 # These are not verified current provider prices or subscription charges.
@@ -197,22 +197,6 @@ def _model(record):
         if isinstance(model, str) and model:
             return model
     return ""
-
-
-def attempt_route(record) -> str:
-    """The route that ran an attempt (#3903): the one answer every grouping by route reads.
-
-    The recorded `route_role` first, then the role of its `execution_identity`, and only then the
-    legacy `role` field, read through autocode_names so an old code name is shown by its job name.
-    The legacy field can name another route than the one that ran (a Plan Reviewer attempt on the
-    task_planner route was saved with role `task_planner`), so it is the last resort.
-    """
-    record = _dict(record)
-    for value in (record.get("route_role"), _dict(record.get("execution_identity")).get("role")):
-        if isinstance(value, str) and value:
-            return value
-    legacy = record.get("role")
-    return names.route(legacy) if isinstance(legacy, str) and legacy else ""
 
 
 def pending_workers(state: RunState):

@@ -33,7 +33,7 @@ class PersistenceAttacks(AdversarialCase):
         self.env.pop("AUTOCODE_TEST_IO_FAULT")
         after = self.status()  # Public status must remain readable after the interruption.
         self.assertFalse(after["done"], after)
-        if mode == "transient_disk_full" and after["needs"]["kind"] == "resume":
+        if mode == "transient_disk_full" and after["needs"]["kind"] in ("resume", "continue"):
             # A later error-checkpoint write can persist the explicitly requested
             # approval. Recovery must retain its token and perform only one build.
             result = self.invoke("--resume-paused")
@@ -44,9 +44,11 @@ class PersistenceAttacks(AdversarialCase):
             self.approve(after)
         else:
             # The approval was saved, but the controller died before its ready receipt:
-            # status reports the lost controller and asks for an explicit resume (#1021).
+            # status reports the lost controller (#1021), and resuming it is AutoCode's own step (#4358).
             self.assertEqual("PAUSED_CONTROLLER_EXIT", after["status"], after)
-            self.assertEqual("resume", after["needs"]["kind"], after)
+            self.assertEqual(
+                ("continue", "--resume-paused"), (after["needs"]["kind"], after["needs"].get("action")), after
+            )
             result = self.invoke("--resume-paused")
             self.assertIn(result.returncode, (0, 2), result.stderr)
         final = self.finish()
