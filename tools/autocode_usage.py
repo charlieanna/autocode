@@ -45,6 +45,7 @@ try:
     from . import autocode_request_usage as request_usage
     from . import autocode_roles as roles
     from . import autocode_route_evidence as route_evidence
+    from . import autocode_stage_backend as stage_backend
     from . import autocode_tool_activity as tool_activity
     from . import autocode_usage_outcomes as usage_outcomes
     from . import autocode_usage_report as usage_report
@@ -59,6 +60,7 @@ except ImportError:
     import autocode_request_usage as request_usage
     import autocode_roles as roles
     import autocode_route_evidence as route_evidence
+    import autocode_stage_backend as stage_backend
     import autocode_tool_activity as tool_activity
     import autocode_usage_outcomes as usage_outcomes
     import autocode_usage_report as usage_report
@@ -545,6 +547,9 @@ def accounting(state: RunState):
                 )
                 or {},
                 "engine": record.get("engine"),
+                # The tool that ran it, as the person chose it ("Claude Code"); ``engine`` is the route family,
+                # "opencode" for Claude Code, Kilo and Gemini CLI alike (#4366).
+                "backend": stage_backend.label(record) or None,
                 "events": record.get("events"),
                 "output": record.get("output"),
                 "recovery_novelty": deepcopy(_dict(record.get("recovery_novelty"))),

@@ -18,6 +18,7 @@ try:
     from . import autocode_current_behavior as current_behavior
     from . import autocode_draft_examples as examples
     from . import autocode_draft_failure_correction as failure_correction
+    from . import autocode_plan_defects as plan_defects
     from . import autocode_protected_text as protected
     from . import autocode_python_tests as python_tests
     from . import autocode_requirement_cues as cues
@@ -30,6 +31,7 @@ except ImportError:
     import autocode_current_behavior as current_behavior
     import autocode_draft_examples as examples
     import autocode_draft_failure_correction as failure_correction
+    import autocode_plan_defects as plan_defects
     import autocode_protected_text as protected
     import autocode_python_tests as python_tests
     import autocode_requirement_cues as cues
@@ -116,6 +118,7 @@ def draft_proof_corrections(state: RunState, before: dict, after: dict, reworded
     contract = state.get("goal_contract") or {}
     if contract.get("approval_status") != "draft" or contract.get("approval_event"):
         return set()
+    scope_replan = plan_defects.active_scope_replan(state, contract)
     old = {row["id"]: row for row in before.get("acceptance_criteria", [])}
     new = {row["id"]: row for row in after.get("acceptance_criteria", [])}
     marked = lambda method: test_cases.proof(method) != str(method or "").strip()
@@ -131,7 +134,15 @@ def draft_proof_corrections(state: RunState, before: dict, after: dict, reworded
             and not marked(new[cid]["verification_method"])
             and not _demarked_literal_suite(old[cid]["verification_method"], new[cid]["verification_method"])
         )
-        and not protected_proof(state, old[cid])
+        and (
+            not protected_proof(state, old[cid])
+            or (
+                scope_replan
+                and old[cid]["criterion"] == new[cid]["criterion"]
+                and marked(old[cid]["verification_method"])
+                and marked(new[cid]["verification_method"])
+            )
+        )
     }
 
 
@@ -425,6 +436,29 @@ def reviewer_requested_own_text(state: RunState, previous_contract: dict, previo
     return allowed
 
 
+def replan_own_items(state: RunState, previous_contract: dict, previous: dict) -> set[str]:
+    """Planner-authored scope/constraint/permission lines a ``plan_scope_replan`` may revise without asking the person.
+
+    Lines repeating the person's own words, ``required_behaviors``, ``important_failure_cases``, and peer-repository
+    ``Not covered: changes in `` boundaries remain protected.
+    """
+    if not plan_defects.active_scope_replan(state, previous_contract):
+        return set()
+    person_locked = set(previous.get("required_behaviors", [])) | set(previous.get("important_failure_cases", []))
+    allowed: set[str] = set()
+    for key in ("constraints", "scope_exclusions", "permission_boundaries"):
+        for item in previous.get(key, []):
+            if (
+                not isinstance(item, str)
+                or item in person_locked
+                or item.startswith("Not covered: changes in ")
+                or quotes_person_text(state, item)
+            ):
+                continue
+            allowed.add(item)
+    return allowed
+
+
 def _review_question(state: RunState, previous: dict, body: dict, items, message: str, proposed=None):
     """Raise the person's question for refused changes only they can settle, if every one is.
 
@@ -570,11 +604,14 @@ def revision_guard(state: RunState, body, changes, origin):
         if isinstance(raw, dict) and saved_user_basis(state, raw.get("basis"), raw.get("answer_id"))
     }
     example_corrections |= reworded - receipted - user_backed
+    replan_own = replan_own_items(state, previous_contract, previous)
     protected_changes = []
     folded = []  # the Planner's rows for a box its receipt records
     for raw in changes:
         if not isinstance(raw, dict) or raw.get("change") not in ("removed", "reworded", "permission_changed"):
             raise ValueError("contract_changes entries need item, change, basis and answer_id")
+        if raw.get("item") in replan_own and raw.get("basis") == "agent_proposed" and not raw.get("answer_id"):
+            continue
         if (
             raw.get("item") in proof_corrections
             and raw["change"] == "reworded"
@@ -726,6 +763,8 @@ def revision_guard(state: RunState, body, changes, origin):
         for item in previous.get(key, []):
             if item in body.get(key, []):
                 continue
+            if item in replan_own and not declared.get(item):
+                continue
             _, replacement = consume(
                 item, "reworded" if any(row["change"] == "reworded" for row in declared.get(item, [])) else "removed"
             )
@@ -767,7 +806,11 @@ def revision_guard(state: RunState, body, changes, origin):
         # One row per changed boundary, as the Planner is asked: the previous text as its item and the
         # new text as its replacement. A boundary added with no such replacement needs a row of its own.
         replaced = set()
+        replan_dropped_permission = False
         for item in sorted(set(previous_permissions) - set(current_permissions)):
+            if item in replan_own and not declared.get(item):
+                replan_dropped_permission = True
+                continue
             replacement = next(
                 (
                     str(row.get("replacement") or "").strip()
@@ -783,6 +826,8 @@ def revision_guard(state: RunState, body, changes, origin):
         for item in sorted(set(current_permissions) - set(previous_permissions)):
             if any(row["change"] == "permission_changed" for row in declared.get(item, [])):
                 consume(item, "permission_changed")
+            elif replan_dropped_permission and not quotes_person_text(state, item):
+                continue
             elif item.strip() not in replaced:
                 raise ValueError(
                     f"Planner revision adds permission boundary {item!r} without a user-backed "

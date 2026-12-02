@@ -122,6 +122,7 @@ def discussion_faults(report: dict, ctx: dict) -> list[str]:
         report,
         request_texts=ctx.get("source_texts") or [],
         local_refs=cited_source_refs(report.get(FIELD), set(ctx.get("input_refs") or [])),
+        answer_refs=ctx.get("answered") or (),
     )
 
 

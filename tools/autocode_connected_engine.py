@@ -130,6 +130,8 @@ def choose(*, which=shutil.which, runner=_run, workspace=None, resolve=providers
     """
     skipped: list[dict] = []
     checked: dict[str, str | None] = {}
+    # "no engine is configured" read as a failure to agents and people who had run setup, which records
+    # stage models but no default backend; this is a choice, not a fault (#4357).
     another = (
         "pass --engine or --provider, or set default_provider in ~/.config/autocode/config.toml, to choose another"
     )
@@ -139,7 +141,7 @@ def choose(*, which=shutil.which, runner=_run, workspace=None, resolve=providers
                 continue
             why = checked[name] = _not_connected(name, which, runner, workspace, resolve)
             if why is None:
-                reason = f"{label} is connected and no engine is configured ("
+                reason = f"{label} is connected and is used when no default_provider is set ("
                 reason += (
                     "a Claude or ChatGPT subscription runs a new task before OpenCode"
                     if which("opencode")
@@ -172,7 +174,7 @@ def choose(*, which=shutil.which, runner=_run, workspace=None, resolve=providers
                 "engine": engine,
                 "provider": provider,
                 "label": label,
-                "reason": f"{label} is connected and no engine is configured ({absent}); {another}",
+                "reason": f"{label} is connected and is used when no default_provider is set ({absent}); {another}",
                 "skipped": skipped,
             }
         skipped.append({"id": name, "label": label, "why": why})

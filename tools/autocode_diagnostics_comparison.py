@@ -140,7 +140,7 @@ def compare(
         base_cwd.mkdir(parents=True, exist_ok=True)
         base_exit = _run(command, base_cwd, base_log, deadline)
     finally:
-        shutil.rmtree(copy, ignore_errors=True)
+        scratch_location.remove_dir(copy, ignore_errors=True)
     candidate_exit = _run(command, cwd, candidate_log, deadline)
     # The base copy's own root reads as the workspace's, so an absolute path in a diagnostic is not new.
     base_text = base_log.read_bytes().decode("utf-8", errors="replace").replace(str(copy), str(top))

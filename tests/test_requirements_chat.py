@@ -267,11 +267,35 @@ class RequirementsChatTests(unittest.TestCase):
         self.assertNotIn("Different later reply", texts)
         self.assertIn(question["question"], texts)
 
+    def test_an_answer_to_a_question_about_the_request_never_replaces_the_request(self):
+        # #4367: "Add a way to change the quantity…" was planned, and its branch named, as
+        # "Leave add() as is: apple becomes quantity 3", the answer to Requirements' fourth question.
+        request = "Add a way to change the quantity of an item that's already in the cart."
+        for outcome in ("A Cart method to change the quantity of an item already in the cart.", ""):
+            with self.subTest(outcome=outcome):
+                state = self.conversation()
+                task_input.assign(state, request)
+                state["requirements_handoff"]["report"].update(
+                    job="build", intended_outcome=outcome, open_questions=[{"id": "Q4", "question": "And add()?"}]
+                )
+                state["user_events"] = [
+                    {"kind": "answer", "actor": "user_cli", "question_id": "Q4", "text": "Leave add() as is"}
+                ]
+                self.assertFalse(chat.adopt_reply(state))
+                self.assertEqual((request, task_input.digest(request)), (state["task"], state["task_sha256"]))
+
     def test_reply_is_not_adopted_once_requirements_has_found_the_work(self):
         reply = "Use JSON instead."
         found = {"id": "R1", "text": "Export CSV", "source_quote": "Add a CSV export"}
         for change in (
             {"requirements_handoff": {"report": {"requirements": [found]}}},
+            # Requirements named the job and asks which reading the person means: the reply answers it (#4367).
+            {
+                "requirements_handoff": {
+                    "report": {"requirements": [], "job": "build", "open_questions": [{"id": "Q1"}]}
+                }
+            },
+            {"requirements_handoff": {"report": {"requirements": [], "job": "bugfix"}}},
             {"requirements_handoff": None},
             {"user_events": []},
             {"user_events": [{"kind": "brief_feedback", "actor": "user_intervention", "id": "f", "text": reply}]},

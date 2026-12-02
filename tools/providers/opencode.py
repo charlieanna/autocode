@@ -11,12 +11,14 @@ from __future__ import annotations
 
 try:
     from .. import autocode_changed_code_review as changed_code_review
+    from .. import autocode_format_rejection as format_rejection_mod
     from .. import autocode_leaked_markup_report as leaked_markup
     from .. import autocode_native_locators as native_locators
     from .. import autocode_prompts as prompts
     from .. import autocode_publish_guard as publish_guard
 except ImportError:
     import autocode_changed_code_review as changed_code_review
+    import autocode_format_rejection as format_rejection_mod
     import autocode_leaked_markup_report as leaked_markup
     import autocode_native_locators as native_locators
     import autocode_prompts as prompts
@@ -773,7 +775,7 @@ def _trailing_report(final, *, copies=1):
     return reports[0]
 
 
-def final_report(path, *, recover_wrapped=False, response_path=None):
+def final_report(path, *, recover_wrapped=False, response_path=None, label: str = "OpenCode"):
     rows = raw_events(path)
     normalized = normalized_events(rows)
     if not any(row.get("type") == "turn.completed" for row in normalized):
@@ -828,11 +830,9 @@ def final_report(path, *, recover_wrapped=False, response_path=None):
         if report is None:
             report = _trailing_report(final, copies=2 if recover_wrapped else 1)
         if not isinstance(report, dict):
-            raise RuntimeError(
-                "OpenCode final message is not a JSON report; inspect the saved raw events"
-            ) from parse_error
+            raise RuntimeError(format_rejection_mod.format_rejection(label)) from parse_error
     if not isinstance(report, dict):
-        raise RuntimeError("OpenCode final message is not a JSON report; inspect the saved raw events")
+        raise RuntimeError(format_rejection_mod.format_rejection(label))
     return report
 
 

@@ -21,6 +21,9 @@ GO_TEST = project_kinds.targets("go")
 JS_TEST = project_kinds.targets("jest")
 RSPEC_TEST = project_kinds.targets("rspec")
 MINITEST_TEST = re.compile(r"^(?:.*_test|test_.*)\.rb$")
+# The build tools whose own suite runs every test class, and the test source each one compiles and runs.
+_JVM = frozenset({".java", ".kt", ".kts", ".scala", ".groovy"})
+WHOLE_SUITE_SUFFIXES = {"maven": _JVM, "gradle": _JVM, "phpunit": frozenset({".php"})}
 # What a glob or RSpec's comma-separated pattern would read as more than a file name.
 _GLOB = re.compile(r"[*?\[\]{},\s\\]")
 
@@ -69,6 +72,13 @@ class Framework:
             # Cargo builds every test target of the package together, so its changed test files run in
             # the suite itself; the proof reads that run's results per test (autocode_cargo_tests).
             return self.suite if any(p.endswith(".rs") for p in files) else None
+        if self.name in WHOLE_SUITE_SUFFIXES:
+            # Maven, Gradle and PHPUnit choose the tests they run by class, not by file, and their own suite
+            # runs every test class of the project: a changed test file of theirs runs in the suite, and the
+            # JUnit reports it writes name each test (autocode_named_reporters, #4364). Before, they could
+            # not be given a test file, and the acceptance proof asked the person for a test command.
+            suffixes = WHOLE_SUITE_SUFFIXES[self.name]
+            return self.suite if any(PurePosixPath(p).suffix in suffixes for p in files) else None
         if self.name == "unittest" and "autocode_component_tests.py" in self.suite:
             # Targeting files directly would bypass package load_tests hooks.
             return self.suite if any(PYTHON_TEST_MODULE.match(PurePosixPath(p).name) for p in files) else None

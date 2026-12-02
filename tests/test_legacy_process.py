@@ -253,6 +253,15 @@ class ExactArgvTests(unittest.TestCase):
             with self.subTest(entry=entry):
                 self.assertTrue(legacy.not_a_runner([*entry, "chat", "--run-dir", "/ws/run"]))
                 self.assertFalse(legacy.not_a_runner([*entry, "chat about the bug", "--run-dir", "/ws/run"]))
+                # The agent clients are viewers in the same way: they start an `autocode` child or a detached
+                # drive for every action, and run no stage themselves (#4357).
+                for client in (
+                    ["agent-step", "status", "--run-dir", "/ws/run", "--wait", "100"],
+                    ["agent-step", "--run-dir", "/ws/run", "changes"],
+                    ["mcp", "--workspace", "/ws"],
+                ):
+                    self.assertTrue(legacy.not_a_runner([*entry, *client]))
+                self.assertFalse(legacy.not_a_runner([*entry, "agent-step about the bug", "--run-dir", "/ws/run"]))
                 if "-Bu" in entry:
                     self.assertFalse(
                         legacy.not_a_runner([*entry, "--status", "--workspace", "/ws", "--run-dir", "/ws/run"])
@@ -421,6 +430,18 @@ class LiveProcessGuardTests(unittest.TestCase):
         process.stdin.close()  # it exits while the guard watches the stale listing's row
         with unreadable, patch.object(legacy.subprocess, "run", return_value=listing):
             legacy.assert_no_legacy_process(self.run, self.workspace)
+
+    def test_an_agent_polling_the_run_it_just_started_does_not_block_its_start(self):
+        # An agent starts a run, then at once polls `autocode agent-step status --run-dir RUN --wait 100`. The
+        # start's own scan listed that poll as a possible runner and refused the start (#4357): 5 of 9 starts
+        # through the Claude Code skill died this way. The same holds for the MCP server and its workspace.
+        self.hold(
+            sys.executable, str(self.autocode), "agent-step", "status", "--run-dir", str(self.run), "--wait", "100"
+        )
+        self.hold(sys.executable, str(self.autocode), "mcp", "--workspace", str(self.workspace))
+        legacy.assert_no_legacy_process(self.run, self.workspace)
+        writer = self.hold(sys.executable, str(self.autocode), *self.paths)
+        self.assert_busy(writer)
 
     def test_path_first_status_observer_does_not_block_a_writer(self):
         self.hold(sys.executable, str(self.autocode), *self.paths, "--status", "--json")

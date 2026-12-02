@@ -26,6 +26,7 @@ try:
     from . import autocode_builder_policy as builder_policy
     from . import autocode_execution_rejection_retry as execution_rejection_retry
     from . import autocode_goals as goals
+    from . import autocode_receipt_auth as receipt_auth
     from . import autocode_report_repair_queue as report_repair_queue
     from . import autocode_resolve_repair_job as resolve_repair_job
     from . import autocode_run_status as run_status
@@ -39,6 +40,7 @@ except ImportError:
     import autocode_builder_policy as builder_policy
     import autocode_execution_rejection_retry as execution_rejection_retry
     import autocode_goals as goals
+    import autocode_receipt_auth as receipt_auth
     import autocode_report_repair_queue as report_repair_queue
     import autocode_resolve_repair_job as resolve_repair_job
     import autocode_run_status as run_status
@@ -76,8 +78,8 @@ def executed_checks(record: dict) -> list[dict]:
 
 def classify_rejection(state: RunState, record: dict, error: Exception) -> str:
     """Classify a stage rejection as ``tests_failed``, ``missing_execution``, or ``report_defect``."""
-    if isinstance(error, tester_probes.ProbeEvidenceRequired):
-        return "missing_execution"  # a Tester probe is missing, whatever its exploratory commands exited
+    if isinstance(error, (tester_probes.ProbeEvidenceRequired, receipt_auth.CaptureExecutionRequired)):
+        return "missing_execution"  # a standalone Tester probe or capture execution is missing, whatever exploratory commands exited
     if isinstance(error, verification_plan.ReportedCheckFailure):
         return "report_defect"  # a false report, settled by autocode_reported_check_rerun and the existing route
     if isinstance(error, verification_plan.PlannedCheckFailure):

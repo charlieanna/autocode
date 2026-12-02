@@ -142,6 +142,36 @@ class ExternalProofScratchTests(unittest.TestCase):
         self.assertEqual(tree, scratch_location.scratch_root(self.run_dir) / "tree")
         self.assertEqual((tree / "app.py").read_text(), "value = 7\n")
 
+    def test_remove_tree_prunes_empty_external_scratch_root(self):
+        git(self.workspace, "add", "go.mod")
+        git(self.workspace, "-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-qm", "candidate")
+        tree = Path(verify.prepare_scratch_tree(self.workspace, self.run_dir)).resolve()
+        external = scratch_location.external_root(self.workspace.resolve())
+        self.assertTrue(external.is_dir())
+        verify.remove_tree(self.workspace, tree)
+        self.assertFalse(tree.exists())
+        self.assertFalse(external.exists(), f"empty scratch mirror {external} leaked beside workspace")
+
+    def test_prune_empty_stops_when_sibling_scratch_remains_and_never_touches_non_scratch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            scratch = root / "proj.autocode-scratch" / ".autocode" / "verify"
+            first = scratch / "run-1" / "base"
+            second = scratch / "run-2" / "base"
+            first.mkdir(parents=True)
+            second.mkdir(parents=True)
+            (second / "keep.txt").write_text("active")
+            scratch_location.remove_dir(first)
+            self.assertFalse((scratch / "run-1").exists())
+            self.assertTrue((second / "keep.txt").is_file())
+            scratch_location.remove_dir(second)
+            self.assertFalse((root / "proj.autocode-scratch").exists())
+            # A plain directory outside any .autocode-scratch root is never pruned.
+            ordinary = root / "plain" / "empty"
+            ordinary.mkdir(parents=True)
+            scratch_location.prune_empty(ordinary / "gone")
+            self.assertTrue(ordinary.is_dir())
+
 
 if __name__ == "__main__":
     unittest.main()

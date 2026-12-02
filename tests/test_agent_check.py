@@ -169,7 +169,15 @@ class AgentVerifyTests(unittest.TestCase):
             with self.subTest(reason=reason), self.assertRaisesRegex(agent_step.StepError, reason):
                 call()
         self.assertEqual([], list(self.workspace.glob(f"{agent_check.RECORDS}/*.request.json")))
-        self.assertEqual(change_review.TOOLS, agent_step.PRODUCERS)
+        self.assertEqual(change_review.PRODUCERS, agent_step.PRODUCERS)
+
+    def test_a_check_that_could_look_at_nothing_reports_no_defect_count(self):
+        # #4362: an untested change with no review read "defects": 0 at the top of the agent's result.
+        (self.workspace / "calc.py").write_text("def add(a, b):\n    return a + b + 0\n", encoding="utf-8")
+        step = agent_step.AgentStep(self.workspace, spawn=agent_step.in_process)
+        result = step.verify(review=False)
+        self.assertEqual(("done", None, "not_checked"), (result["state"], result["defects"], result["outcome"]))
+        self.assertEqual((0, True), (result["report"]["defects"], result["report"]["untested"]))
 
 
 class McpVerifyTests(unittest.TestCase):
@@ -198,7 +206,7 @@ class McpVerifyTests(unittest.TestCase):
 
     def test_the_tool_offers_the_producers_verify_takes(self):
         tool = next(tool for tool in mcp.TOOLS if tool["name"] == "autocode_verify")
-        self.assertEqual(list(change_review.TOOLS), tool["inputSchema"]["properties"]["producer"]["enum"])
+        self.assertEqual(list(change_review.PRODUCERS), tool["inputSchema"]["properties"]["producer"]["enum"])
         self.assertIn("autocode_verify", mcp.INSTRUCTIONS)
 
 

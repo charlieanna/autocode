@@ -16,14 +16,17 @@ Decide what is actually wrong:
 - missing_information: the stage lacks a fact the runner or repository already has. Give the fact and where
   it lives.
 - environment: tooling, dependencies or the machine are broken. Say what is broken; another attempt will not help.
-- needs_user: only the user can settle it (a permission, a scope or goal change, a product decision).
+- needs_user: only the user can settle it (a product decision, work in another repository, or a user-owned
+  permission or budget — never AutoCode's own plan file list `affected_paths` or `supersedes`).
 - other: say what you found.
 
 Return:
 - cause: exactly one of the six names above, in its own field; naming it inside diagnosis does not count.
 - diagnosis: two to five sentences a person can act on, citing evidence.
-- guidance: concrete instructions for the stuck stage's next attempt (and for its reviewer when roles
-  disagree): what to do differently and why. Empty when recommending pause.
-- recommendation: retry only when your guidance would plausibly make the next attempt succeed; pause for
-  environment, needs_user, or when you cannot tell. Never guess.
+- guidance: concrete instructions for the next attempt (or for the Planner when the schema offers `replan` and
+  you choose it): what to do differently and why. Empty when recommending pause.
+- recommendation: retry only when your guidance would plausibly make the next attempt succeed; replan (when the
+  schema offers it) when an execution stage is blocked by AutoCode's own plan boundary (`affected_paths`,
+  `supersedes`, milestone split, or Planner-invented file restriction); pause for environment, needs_user, or
+  when you cannot tell. Never guess.
 - user_question: when pausing, the one question or action the user must take; otherwise "".

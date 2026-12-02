@@ -61,7 +61,8 @@ class DetectionTests(unittest.TestCase):
         framework = detect({**JAVA, "pom.xml": "<project/>\n"})
         self.assertEqual(("maven", "mvn -B -q test"), (framework.name, framework.suite))
         self.assertFalse(framework.per_test)  # judged by the suite's exit code, as make test is
-        self.assertIsNone(framework.targeted(["src/test/java/example/PagerTest.java"]))
+        # Its suite runs every test class, so a changed test file runs in it; its reports name each test (#4364).
+        self.assertEqual("mvn -B -q test", framework.targeted(["src/test/java/example/PagerTest.java"]))
 
     def test_a_gradle_project_runs_its_tests_with_gradle(self):
         for build_file in toolchain_suite.GRADLE_ROOTS:

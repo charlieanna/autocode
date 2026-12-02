@@ -218,6 +218,7 @@ def discover_and_suggest(workspace: Path | None = None) -> dict:
 # A model missing here is shown as "tier unknown", never guessed.
 TIERS = {
     "glm-5.3": "worker",
+    "glm-5.4": "worker",
     "gpt-6-luna": "worker",
     "gpt-5.6-terra": "worker",
     "gpt-6-sol": "judge",

@@ -409,12 +409,13 @@ def ref_path(ref) -> str:
     return _LINE_SUFFIX.sub("", first)
 
 
-def problems(report: dict, *, request_texts, local_refs) -> list[str]:
+def problems(report: dict, *, request_texts, local_refs, answer_refs=()) -> list[str]:
     """Why ``report``'s findings do not answer the request; empty when they do.
 
     ``request_texts`` are the person's own texts (autocode_requirement_cues.source_texts); ``local_refs`` the
     report's ``source_refs`` that name files or pinned sources it read, not the person's inputs or a web page
-    (autocode_requirements_faults.cited_source_refs)."""
+    (autocode_requirements_faults.cited_source_refs); ``answer_refs`` the ids of clarifying questions the
+    person has already answered in this run (never ``task`` or an unanswered id)."""
     value = (report or {}).get(FIELD)
     if not isinstance(value, list) or not value:
         return [
@@ -432,6 +433,7 @@ def problems(report: dict, *, request_texts, local_refs) -> list[str]:
     known = set(requirement_ids)
     refs = [str(ref).strip() for ref in local_refs or [] if str(ref).strip()]
     paths = {ref_path(ref) for ref in refs}
+    answered_refs = {str(ref).strip() for ref in answer_refs or () if str(ref).strip()}
     found: list[str] = []
     answered: set[str] = set()
     for index, row in enumerate(value):
@@ -455,11 +457,13 @@ def problems(report: dict, *, request_texts, local_refs) -> list[str]:
             )
         evidence = [str(ref).strip() for ref in row.get("evidence") or [] if str(ref).strip()]
         if kind in ("finding", "negative_finding") and not evidence:
-            found.append(f"{name} ({kind}) has no evidence: cite the source_refs entries it was read from")
+            hint = "the source_refs entries or answered question ids" if answered_refs else "the source_refs entries"
+            found.append(f"{name} ({kind}) has no evidence: cite {hint} it was read from")
         found += [
             f"{name} evidence {ref!r} is not one of the files or pinned sources this report read (its source_refs)"
+            + (" or an answered question id" if answered_refs else "")
             for ref in evidence
-            if ref not in refs and ref_path(ref) not in paths
+            if ref not in refs and ref_path(ref) not in paths and ref not in answered_refs
         ]
         if kind == "evidence_gap" and not str(row.get("would_settle") or "").strip():
             found.append(f"{name} is an evidence_gap without would_settle: say what evidence would settle it")
