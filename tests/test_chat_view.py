@@ -1026,7 +1026,7 @@ class ChatViewTests(unittest.TestCase):
         text = self.project(state, "done", True)["messages"][-1]["text"]
         self.assertIn("Nothing was built or changed", text)
         self.assertIn("Proposed approach", text)
-        self.assertIn(r"tests/\_\_init\_\_\.py", text)
+        self.assertIn("tests/__init__.py", text)
         self.assertNotIn("Delivered on branch", text)
         self.assertNotIn("Merge that branch", text)
         self.assertIn("This overview is condensed.", text)

@@ -219,6 +219,7 @@ class RunViewTests(unittest.TestCase):
                 "code_checkpoints",
                 "routes",
                 "provider",
+                "second_vendor",
                 "source_catalog_receipt",
                 "route_assignments",
                 "stage_models",

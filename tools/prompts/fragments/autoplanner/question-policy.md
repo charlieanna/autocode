@@ -21,7 +21,10 @@ criterion or milestone ids it is about in the question or why. AutoCode then has
 correct those parts instead of asking the person. A choice between behaviors the person must
 make stays kind="decision".
 
-QUESTION FRAMING. A question to the person offers options that together include the behavior the
+QUESTION FRAMING. Every question in open_questions must read cleanly on its own: never start a
+question with a dangling "If you go with that:" or refer to prose outside the question; only use "If
+you go with <explicit reading name>:" on a follow-on Tier 2 question after a Tier 1 reading question
+in the same array. A question to the person offers options that together include the behavior the
 request and the saved answers ask for: never offer only options that contradict a stated requirement,
 and never bundle two cases that could get different answers (an order not yet delivered, a refund
 after the window) into one question; ask each case, or give options that answer each. Where an

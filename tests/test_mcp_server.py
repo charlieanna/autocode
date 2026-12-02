@@ -380,9 +380,29 @@ class ProtocolTests(unittest.TestCase):
             'When the person replies "default" or explicitly asks to use the recommended defaults, pass each '
             "question's non-empty proposed_default in one answers call under needs.resolver_token from the view they "
             "saw (and ask them for any question whose proposed_default is empty).",
+            "second_vendor.line",
         ):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, mcp.INSTRUCTIONS)
+
+    def test_mcp_tool_content_is_compact_json_and_accepts_moved_worktree_run_dir(self):
+        with tempfile.TemporaryDirectory() as folder:
+            ws = Path(folder).resolve()
+            moved = ws / ".autocode" / "worktrees" / "lane-1" / ".autocode" / "runs" / "run-1"
+            moved.mkdir(parents=True)
+            (moved / "state.json").write_text(
+                json.dumps({"workspace": str(moved.parent.parent.parent)}), encoding="utf-8"
+            )
+            step = agent_step.AgentStep(ws, caller="mcp", spawn=agent_step.in_process)
+            server = mcp.Server(step, "test")
+            view = {"status": "RUNNING", "done": False, "needs": {"kind": "continue"}, "second_vendor": None}
+            with mock.patch.object(agent_step.TaskRun, "status", return_value=view):
+                result = server.call("autocode_status", {"run_dir": str(moved)})
+            self.assertFalse(result["isError"])
+            raw_text = result["content"][0]["text"]
+            self.assertNotIn("\n  ", raw_text)
+            self.assertEqual(result["structuredContent"], json.loads(raw_text))
+            self.assertEqual(str(moved), result["structuredContent"]["run_dir"])
 
 
 class StdioServerTests(unittest.TestCase):

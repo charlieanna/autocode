@@ -30,7 +30,8 @@ Your decisions stay yours. Every operation returns the status view's own fields
 that say what happens next, unchanged: `status`, `done`, `pause_category`,
 `pause_category_label`, `needs`, `next_command`, `workflow`, `stop_reason`,
 `worktree` (where the run changes files), `pause` (the pause a working run
-offers) and `pull_request` (a finished run's pull request step), with the `progress` line, the `explanation`, the `run_dir`, and, while a plan
+offers), `pull_request` (a finished run's pull request step) and `second_vendor`
+(the second vendor checking the run, with its `line`), with the `progress` line, the `explanation`, the `run_dir`, and, while a plan
 waits for approval, the `plan`: the plan's own terms as the status view's
 `displayed_plan.review_markdown` holds them (what it delivers, each criterion and the test that
 proves it, the tests it replaces, scope and limits), with none of the runner's records. The run
@@ -41,7 +42,8 @@ The summary's `token` is the token the stop's step takes, whichever the stop (`n
 for an approval, `needs.resolver_token` for an answer), and `token_variable` names the
 environment variable a `-` reads it from; both are null while the run works or needs no token.
 `answer` also takes `QUESTION_ID=TEXT` and `--resolver-token`, the shape the view's
-`next_command` writes.
+`next_command` writes; `approve` accepts either positional `TOKEN` or `--token TOKEN`
+(alias `--approve-goal`).
 
 - **Plan approval** (`needs.kind` `approve_plan`) takes `needs.token` from the view
   whose plan you approved. Approval authorizes AutoCode to change files, so the

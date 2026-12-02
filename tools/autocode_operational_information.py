@@ -523,6 +523,7 @@ def reevaluate(runner, state: RunState, run_dir, workspace, *, resume):
                     "role": "resolver",
                     "engine": "runner",
                     "runner_owned": True,
+                    "exit_code": 0,
                     "runner_calls": 0,
                     "finished_at": util.now(),
                     "metrics": {"provider_tokens": {"input_tokens": 0, "output_tokens": 0}},

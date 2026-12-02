@@ -18,20 +18,21 @@ store the command in a shell variable — write it out in every command
 below, so every step starts with `autocode agent-step` and one permission rule covers
 them all (`autocode setup` offers to add it to Claude Code).
 
-If `autocode` is not found, tell the person to install it once
+If `AUTOCODE_PYTHON` is set, run `"$AUTOCODE_PYTHON" -m autocode_cli.autocode_agent_step`
+in place of `autocode agent-step`. If `autocode` is not found, tell the person to install it once
 (`pipx install autocode-supervisor`, then `autocode setup`) and stop. If
 `autocode agent-step` is refused with "unrecognized arguments" or "invalid choice", their
 AutoCode is older than this skill, which follows AutoCode's main branch: ask them to install
 that once (`pipx install --force git+https://github.com/charlieanna/autocode`), since the
-published release can be older than the skill, and stop. If
-`AUTOCODE_PYTHON` is set, run `"$AUTOCODE_PYTHON" -m autocode_cli.autocode_agent_step`
-in place of `autocode agent-step`. In Codex, run the steps outside its sandbox, which refuses the model processes they
+published release can be older than the skill, and stop. In Codex, run the steps outside its sandbox, which refuses the model processes they
 start and supervise, or use AutoCode's MCP server instead (`codex mcp add autocode -- autocode mcp`).
 
 Each step prints one JSON summary of the run: `run_dir`, `working`, `status`,
 `done`, `pause_category_label`, `needs`, `next_command`, `progress`,
 `explanation`, `worktree` (where the run changes files), `pause` (the pause a
-working run offers), `pull_request` (a finished run's pull request step), `token`
+working run offers), `pull_request` (a finished run's pull request step),
+`second_vendor` (when a second vendor checks the run, with its `line` to report
+once to the person), `token`
 (the token the stop's step takes, for an answer or an approval alike, with `token_variable`,
 the variable a `-` reads it from), and `plan` while a plan waits for approval. A step that is
 refused exits 1 and says why on stderr. Run steps from the repository root, or
@@ -100,7 +101,8 @@ which names the fix for each problem.
 
 The step returns at once: the run works in the background, and `working` is
 true until it stops. Tell the person in one line that AutoCode has started and
-is gathering requirements. Then wait for the stop with a limit shorter than your
+is gathering requirements (and report `second_vendor.line` once when
+`second_vendor` is present). Then wait for the stop with a limit shorter than your
 own command time limit, and repeat while `working` is still true:
 
 ```sh

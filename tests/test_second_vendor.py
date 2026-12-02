@@ -278,6 +278,35 @@ class OlderCheckerTests(unittest.TestCase):
         self.assertFalse(gemini.older_than_builder("auto"))  # an id that names no generation is not judged older
         self.assertEqual("gemini-2.5-pro", gemini.checker_models(["gemini-1.5-pro", 7])["completion"])
 
+    def test_project_and_summary_line_expose_second_vendor_on_status_view_without_probing_facades(self):
+        from unittest import mock
+
+        import autocode_run_view as run_view
+
+        settings = {
+            "second_vendor": {
+                "provider": "agy",
+                "roles": {"plan_reviewer": "gemini-4-neon", "tester": "gemini-4-neon", "completion": "gemini-4-neon"},
+                "kept": [],
+                "reason": "Antigravity CLI is signed in, so a second vendor checks what Claude Code plans and builds",
+            }
+        }
+        with mock.patch.object(second_vendor.providers, "resolve", side_effect=AssertionError("must not probe")):
+            projected = second_vendor.project(settings)
+            view = run_view.view({"status": "RUNNING", "settings": settings})
+        self.assertIsNotNone(projected)
+        self.assertEqual("agy", projected["provider"])
+        self.assertEqual("Antigravity CLI", projected["label"])
+        self.assertIn(
+            "Checks by a second vendor: Antigravity CLI runs the Plan Reviewer (gemini-4-neon)", projected["line"]
+        )
+        self.assertEqual(projected, view["second_vendor"])
+        self.assertIsNone(second_vendor.project({}))
+        self.assertIsNone(second_vendor.project({"second_vendor": {"provider": "agy", "roles": {}}}))
+        # Own-kept final reviews are preserved in the projection.
+        with_own = {"second_vendor": {**settings["second_vendor"], "own": ["plan_reviewer", "completion"]}}
+        self.assertEqual(["plan_reviewer", "completion"], second_vendor.project(with_own)["own"])
+
     @staticmethod
     def models(given):
         return (given.plan_reviewer_model, given.tester_model, given.completion_model)

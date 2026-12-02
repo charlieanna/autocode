@@ -139,6 +139,34 @@ PR template asks for an entry here; a change without one is incomplete.
   on tests the plan protects and asked to settle it. The draft is now refused at install and by
   `autocode report-check`, naming the criterion and the guard. On the 23 distinct saved plans on the audit
   machine it refuses one, the reported plan.
+- **Pre-#4371 evidence reports keep authenticating as current.** Reports saved before attempts recorded a `backend`
+  field now verify against the legacy backend-free accounting binding when their attempts carry no `backend`, while
+  new reports with `backend` still require an exact binding match.
+- **Runner-owned stage records and design-plan headers show accurate values.** Runner-owned stage rows (`dispatch`,
+  `early_baseline`, `regression_proof`, changed-line continuations and operational information receipts) record
+  explicit `exit_code` values instead of rendering `exit None` in `evidence.md`, and `review_markdown` displays
+  `design` / `review` / `discuss` workflows as `Job type` when the contract's `task_kind` is not `bugfix`.
+- **Replayed and legacy `opencode`-family stage records resolve to their actual backend (#4384).** Stage launch
+  routes record `adapter.NAME` when `engine == "opencode"` lacks an explicit provider, and usage/activity projections
+  fall back to `settings.provider` when legacy `opencode` records omit a per-stage provider.
+- **Readable plan reviews, flexible `agent-step approve --token`, and self-contained questions (#4415).** Plan
+  format 4 (`review_markdown` and `summary_markdown`) stops backslash-escaping ordinary punctuation (`close_all()`,
+  `calc.py`, `tests/__init__.py`) while neutralizing envelope markers (`<!--`, `<details>`/`</details>`) and keeping
+  Formats 1–3 byte-identical. `autocode agent-step approve` accepts either positional `TOKEN` or `--token` /
+  `--approve-goal`, and Requirements prompts forbid dangling `"If you go with that:"` openings on standalone
+  questions.
+- **Explicit `--in-place` overrides `--build-in-worktree` (#4392).** `--in-place` and `--build-in-worktree` now use
+  last-flag-wins semantics, and `agent-step start` omits its default worktree place flag when `-- --in-place`,
+  `-- --build-in-worktree`, or `-- --worktree-branch` is already passed.
+- **Agent clients relay second-vendor checks, accept moved worktree run directories, and keep payloads compact (#4383).**
+  The status view and `agent-step` / MCP summaries now project `second_vendor` (including its `line`); `agent-step`
+  and MCP accept moved task- and issue-worktree `run_dir` paths from `autocode runs`; `autocode_status(full=True)`
+  bounds per-request arrays and uses compact JSON in MCP `content`; `PAUSED_INTERVENTION` with
+  `confirmation_required: false` clears raw `next_command`; `StepError` also emits JSON on stdout; and `SKILL.md`
+  places `AUTOCODE_PYTHON` before the install instructions.
+- **Faster `autocode runs --all --json` inventory (#4305).** `autocode runs` and `registry` listings now share a
+  thread-safe per-listing read cache for workspace snapshots and runtime source digests, and `resolver_human`
+  short-circuits cheap binding mismatches before hashing workspaces, cutting full fleet listing time from ~21s to ~7s.
 - **`autocode verify` no longer reports "0 defects" for a change nothing checked (#4362).** On a machine with only
   Claude Code signed in, a change Claude Code wrote was never reviewed, and an untested change then read
   `defects: 0`. The first signed-in tool now reviews it when no other vendor can, and the report says it is the

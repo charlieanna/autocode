@@ -397,6 +397,93 @@ class EvidenceDocumentTests(unittest.TestCase):
         legacy = {"status": "TASK_COMPLETE", "workflow": {"kind": "discuss"}, "base_commit": "base"}
         self.assertEqual("1ba551e47412d37bb59bf068c011cda5df6981cf8447cc8b457ae725c6af679f", export.binding(legacy, {}))
 
+    def test_pre_4371_saved_evidence_without_backend_stays_current_and_new_reports_require_backend_match(self):
+        state = {"status": "TASK_COMPLETE", "workflow": {"kind": "build"}, "base_commit": "base"}
+        view = public_view()
+        # Pre-#4371 saved report: attempts have no "backend" key and binding omits "backend".
+        legacy_acct = copy.deepcopy(view["usage"]["accounting"])
+        self.assertNotIn("backend", legacy_acct["attempts"][0])
+        legacy_bound = export.binding(state, legacy_acct, include_backend=False)
+        legacy_report = document.build(
+            view,
+            run_identity="run",
+            completed_at="2026-10-08T00:00:00+00:00",
+            provenance=provenance.configured({}, "fake"),
+            binding=legacy_bound,
+        )
+        self.assertNotIn("backend", legacy_report["attempts"][0])
+        # Current accounting now populates "backend" on the same attempt.
+        current_acct = copy.deepcopy(legacy_acct)
+        current_acct["attempts"][0]["backend"] = "Claude Code"
+        current_bound = export.binding(state, current_acct)
+        self.assertNotEqual(legacy_bound, current_bound)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            anchor = export.write(root, legacy_report)
+            found = export.read(
+                root,
+                anchor,
+                expected_binding=current_bound,
+                legacy_binding=export.binding(state, current_acct, include_backend=False),
+                current=True,
+                include=True,
+            )
+            self.assertEqual("current", found["availability"])
+            self.assertEqual(legacy_report, found["document"])
+            self.assertEqual(document.render(legacy_report), found["markdown"])
+            # New reports with "backend" in attempts must still match expected_binding (not legacy_binding).
+            view_with_backend = copy.deepcopy(view)
+            view_with_backend["usage"]["accounting"]["attempts"][0]["backend"] = "Claude Code"
+            new_report = document.build(
+                view_with_backend,
+                run_identity="run",
+                completed_at="2026-10-08T00:00:00+00:00",
+                provenance=provenance.configured({}, "fake"),
+                binding=current_bound,
+            )
+            new_root = root / "new"
+            new_anchor = export.write(new_root, new_report)
+            new_ok = export.read(
+                new_root,
+                new_anchor,
+                expected_binding=current_bound,
+                legacy_binding=export.binding(state, current_acct, include_backend=False),
+                current=True,
+            )
+            self.assertEqual("current", new_ok["availability"])
+            changed_acct = copy.deepcopy(current_acct)
+            changed_acct["attempts"][0]["backend"] = "Codex"
+            new_stale = export.read(
+                new_root,
+                new_anchor,
+                expected_binding=export.binding(state, changed_acct),
+                legacy_binding=export.binding(state, changed_acct, include_backend=False),
+                current=True,
+            )
+            self.assertEqual("stale", new_stale["availability"])
+
+    def test_runner_owned_rows_with_exit_zero_render_exit_zero_and_legacy_none_stays_byte_identical(self):
+        view = public_view()
+        view["usage"]["accounting"]["attempts"].append(
+            {
+                "identity": "proof",
+                "stage": "regression_proof",
+                "model": None,
+                "engine": "runner",
+                "backend": "runner",
+                "duration_seconds": 0.5,
+                "runner_owned": True,
+                "exit_code": 0,
+                "tokens": {},
+            }
+        )
+        rendered = document.render(value(view))
+        self.assertIn("| Regression Proof | runner | not recorded | not recorded | 0.5 | exit 0 |", rendered)
+        # Legacy saved report with exit_code: None still renders "exit None" byte-identically.
+        legacy_view = public_view()
+        legacy_view["usage"]["accounting"]["attempts"][0]["exit_code"] = None
+        self.assertIn("| exit None |", document.render(value(legacy_view)))
+
     def test_canonical_report_is_deterministic_and_excludes_raw_transport_and_log_tails(self):
         report = value()
         self.assertEqual(report, value())

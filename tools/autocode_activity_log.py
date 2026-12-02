@@ -51,7 +51,7 @@ def _model(command) -> str | None:
     return None
 
 
-def _stage_started(active: dict) -> dict:
+def _stage_started(active: dict, *, default_provider: str | None = None) -> dict:
     return {
         "event": "stage_started",
         "stage": active.get("stage"),
@@ -59,15 +59,15 @@ def _stage_started(active: dict) -> dict:
         "route_role": active.get("route_role"),
         "iteration": active.get("iteration"),
         "engine": active.get("engine"),
-        # The tool that runs the stage ("Claude Code"); ``engine`` is only the route family (#4366).
-        "backend": stage_backend.label(active) or None,
+        # The tool that runs the stage ("Claude Code"); ``engine`` is only the route family (#4366, #4384).
+        "backend": stage_backend.label(active, default_provider=default_provider) or None,
         "model": _model(active.get("command")),
         "task_id": active.get("task_id"),
         "started_at": active.get("started_at"),
     }
 
 
-def _stage_finished(attempt: attempt_ledger.JournalAttempt) -> dict:
+def _stage_finished(attempt: attempt_ledger.JournalAttempt, *, default_provider: str | None = None) -> dict:
     record = attempt.record
     tokens = (record.get("metrics") or {}).get("provider_tokens") or {}
     own_model = record.get("model")  # a runner-owned probe names its model instead of a command
@@ -78,7 +78,7 @@ def _stage_finished(attempt: attempt_ledger.JournalAttempt) -> dict:
         "route_role": record.get("route_role"),
         "iteration": record.get("iteration"),
         "engine": record.get("engine"),
-        "backend": stage_backend.label(record) or None,
+        "backend": stage_backend.label(record, default_provider=default_provider) or None,
         "model": _model(record.get("command")) or (own_model if isinstance(own_model, str) else None),
         "outcome": attempt.outcome,
         "outcome_reason": attempt.reason,
@@ -162,10 +162,11 @@ def _finished(before: dict, current: dict, state: RunState) -> list[dict]:
     unsettled = set(before.get("unsettled") or [])
     retained = list(before.get("retained") or [])
     pending = []
+    default_provider = (state.get("settings") or {}).get("provider")
     for attempt in attempt_ledger.journal(state):
         if attempt.position is None:
             if attempt.outcome is not None and attempt.digest not in retained:
-                found.append(_stage_finished(attempt))
+                found.append(_stage_finished(attempt, default_provider=default_provider))
                 retained.append(attempt.digest)
             continue
         if attempt.position < logged and attempt.digest not in unsettled:
@@ -177,7 +178,7 @@ def _finished(before: dict, current: dict, state: RunState) -> list[dict]:
             # Announced while it was retained: its saved row (archived or not) is that same attempt.
             retained = [digest for digest in retained if digest not in announced]
         else:
-            found.append(_stage_finished(attempt))
+            found.append(_stage_finished(attempt, default_provider=default_provider))
     current.update(unsettled=pending, retained=retained)
     return found
 
@@ -200,7 +201,12 @@ def events(previous: dict | None, current: dict, state: RunState) -> list[dict]:
             entry["stop_reason"] = str(state["stop_reason"])[:STOP_REASON_LIMIT]
         found.append(entry)
     if current["active_stage"] and current["active_stage"] != before.get("active_stage"):
-        found.append(_stage_started(state.get("active_stage") or {}))
+        found.append(
+            _stage_started(
+                state.get("active_stage") or {},
+                default_provider=(state.get("settings") or {}).get("provider"),
+            )
+        )
     found += _finished(before, current, state)
     if previous is not None and current["findings"] != before.get("findings"):
         found.append({"event": "findings", "counts": current["findings"]})

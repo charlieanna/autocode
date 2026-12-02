@@ -42,8 +42,10 @@ from typing import Any
 
 try:
     from . import autocode_providers as providers
+    from . import autocode_stage_backend as stage_backend
 except ImportError:
     import autocode_providers as providers
+    import autocode_stage_backend as stage_backend
 
 # The stages that check work: each runs on a route role of this name.
 CHECKERS = ("plan_reviewer", "tester", "completion")
@@ -182,6 +184,49 @@ def signed_in(facade, roles, workspace) -> dict:
     return {}
 
 
+def summary_line(decision: Mapping[str, Any]) -> str:
+    """One human-readable line naming the second-vendor checking tool, stages, models and reason (#4383)."""
+    provider = str(decision.get("provider") or "")
+    tool_label = str(decision.get("label") or stage_backend.LABELS.get(provider, provider))
+    raw_roles = decision.get("roles")
+    roles: Mapping[str, Any] = raw_roles if isinstance(raw_roles, Mapping) else {}
+    stages = ", ".join(f"{LABELS.get(role, role)} ({model})" for role, model in roles.items())
+    reason = str(decision.get("reason") or "").strip().rstrip(".")
+    base = f"Checks by a second vendor: {tool_label} runs the {stages}."
+    return f"{base} {reason}." if reason else base
+
+
+def project(settings: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Read-only status-view projection of ``settings['second_vendor']``; None when none was chosen (#4383)."""
+    if not isinstance(settings, Mapping):
+        return None
+    raw = settings.get("second_vendor")
+    if not isinstance(raw, Mapping):
+        return None
+    provider = raw.get("provider")
+    roles = raw.get("roles")
+    if not isinstance(provider, str) or not provider or not isinstance(roles, Mapping) or not roles:
+        return None
+    normalized_roles = {str(role): str(model) for role, model in roles.items() if isinstance(role, str) and model}
+    if not normalized_roles:
+        return None
+    tool_label = stage_backend.LABELS.get(provider, provider)
+    reason = str(raw.get("reason") or "")
+    kept = [str(role) for role in raw.get("kept") or () if isinstance(role, str)]
+    own = [str(role) for role in raw.get("own") or () if isinstance(role, str)]
+    projected: dict[str, Any] = {
+        "provider": provider,
+        "label": tool_label,
+        "roles": normalized_roles,
+        "kept": kept,
+        "reason": reason,
+        "line": summary_line({"provider": provider, "label": tool_label, "roles": normalized_roles, "reason": reason}),
+    }
+    if own:
+        projected["own"] = own
+    return projected
+
+
 def apply(args, run_tool, *, stage_choices_taken=(), workspace=None, say=None, **checks) -> dict | None:
     """Give a new run its second-vendor checks, in place on ``args``, and say so in one line."""
     if getattr(args, "_second_vendor", None) is not None:
@@ -198,6 +243,5 @@ def apply(args, run_tool, *, stage_choices_taken=(), workspace=None, say=None, *
         setattr(args, f"{role}_model", model)
     args._second_vendor = decision
     if say is not None:
-        stages = ", ".join(f"{LABELS[role]} ({model})" for role, model in decision["roles"].items())
-        say(f"Checks by a second vendor: {decision['label']} runs the {stages}. {decision['reason']}.")
+        say(summary_line(decision))
     return decision

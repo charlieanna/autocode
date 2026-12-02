@@ -9,6 +9,7 @@ use it without creating an import cycle.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import copy
 import datetime as dt
 import errno
@@ -310,6 +311,39 @@ def file_hash(path):
 
 
 _RUNTIME_DIGESTS: dict = {}
+_READ_CACHE: contextvars.ContextVar[dict | None] = contextvars.ContextVar("autocode_read_cache", default=None)
+
+
+@contextlib.contextmanager
+def read_cache():
+    """Scoped read-only inventory cache for a single runs/registry listing (#4305).
+
+    Shares workspace snapshots and runtime-source digests across rows inspected during one
+    read-only listing without retaining stale values across calls or threads.
+    """
+    existing = _READ_CACHE.get()
+    if existing is not None:
+        yield existing
+        return
+    cache: dict = {"snapshots": {}, "scoped_snapshots": {}, "runtime_digests": {}}
+    token = _READ_CACHE.set(cache)
+    try:
+        yield cache
+    finally:
+        _READ_CACHE.reset(token)
+
+
+def current_read_cache() -> dict | None:
+    """Return the active scoped read-only inventory cache, or None outside ``read_cache()``."""
+    return _READ_CACHE.get()
+
+
+def copy_snapshot(value: dict) -> dict:
+    """Shallow-copy a source snapshot dict and its mutable collections so callers cannot mutate cached entries."""
+    copied = {**value, "files": dict(value["files"])}
+    if "source_paths" in value:
+        copied["source_paths"] = list(value["source_paths"])
+    return copied
 
 
 def runtime_source_digest(root=None):
@@ -320,6 +354,10 @@ def runtime_source_digest(root=None):
     of files, changed since the last call in this process, so a repaired runner still reads as changed.
     """
     root = Path(root) if root is not None else Path(__file__).resolve().parent
+    key = str(root)
+    scoped = _READ_CACHE.get()
+    if scoped is not None and key in scoped["runtime_digests"]:
+        return scoped["runtime_digests"][key]
     paths = sorted(root.rglob("*.py"))
     stamp = []
     for path in paths:
@@ -329,13 +367,16 @@ def runtime_source_digest(root=None):
             stamp = None
             break
         stamp.append((str(path.relative_to(root)), stat.st_size, stat.st_mtime_ns))
-    key = str(root)
     cached = _RUNTIME_DIGESTS.get(key)
     if stamp is not None and cached is not None and cached[0] == stamp:
+        if scoped is not None:
+            scoped["runtime_digests"][key] = cached[1]
         return cached[1]
     value = digest({str(path.relative_to(root)): file_hash(path) for path in paths})
     if stamp is not None:
         _RUNTIME_DIGESTS[key] = (stamp, value)
+    if scoped is not None:
+        scoped["runtime_digests"][key] = value
     return value
 
 
@@ -845,12 +886,22 @@ def snapshot(workspace, nested=False, unborn_ok=True, withhold=None):
     ``withhold(name)`` names files whose bytes are not read: a present one has the identity
     "withheld", whatever its type, so a sandbox that refuses or masks them sees the same tree.
     """
+    scoped = _READ_CACHE.get()
+    cache_key = (
+        (os.path.realpath(workspace), bool(nested), bool(unborn_ok))
+        if scoped is not None and withhold is None
+        else None
+    )
+    if cache_key is not None and cache_key in scoped["snapshots"]:
+        return copy_snapshot(scoped["snapshots"][cache_key])
     if (
         _SNAPSHOT_SERVICE is not None
         and unborn_ok
         and withhold is None
         and (served := _SNAPSHOT_SERVICE(workspace, nested)) is not None
     ):
+        if cache_key is not None:
+            scoped["snapshots"][cache_key] = copy_snapshot(served)
         return served
     root = Path(workspace)
     names = git_names(_snapshot_git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"))
@@ -884,7 +935,10 @@ def snapshot(workspace, nested=False, unborn_ok=True, withhold=None):
         else _snapshot_git(root, "rev-parse", "HEAD", text=True).strip()
     )
     hashes.finish(key, kept, epoch)
-    return {"head": head, "files": files, "revision": digest({"head": head, "files": files})}
+    result = {"head": head, "files": files, "revision": digest({"head": head, "files": files})}
+    if cache_key is not None:
+        scoped["snapshots"][cache_key] = copy_snapshot(result)
+    return result
 
 
 def changed_paths(before, after):

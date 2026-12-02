@@ -97,6 +97,8 @@ INSTRUCTIONS = (
     "asks. Never show raw approval or resolver tokens to the person; pass them only to autocode_respond on their "
     "decision. "
     "worktree says where the run changes files (its own branch, by default); autocode_changes shows the diff. "
+    "When second_vendor is present on a status summary, tell the person second_vendor.line once so they know which "
+    "second vendor checks the run. "
     "Do not change or commit in the run's worktree or on its branch, even after it completes: report what you "
     "find, and a fix is a follow-up or a new task the person asks for. "
     "When a finished run offers pull_request, open it with action open_pr only when the person asks. "
@@ -516,7 +518,7 @@ class Server:
         finally:
             step.progress = None
         return {
-            "content": [{"type": "text", "text": json.dumps(value, indent=2)}],
+            "content": [{"type": "text", "text": json.dumps(value, separators=(",", ":"))}],
             "structuredContent": value,
             "isError": False,
         }

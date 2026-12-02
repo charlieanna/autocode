@@ -7,8 +7,10 @@ runner records), the goal hash and where it was exported from. The overview and 
 from the contract so a reviewer can read it; edit the contract JSON, then regenerate the text
 (``autocode plan --render``).
 
-Formats 2 and 3 hold that JSON in a fenced block after ``CONTRACT_MARKER``. Format 3 corrects singular
-scope wording; earlier formats retain their original text. Format 1's JSON front matter precedes all prose.
+Formats 2, 3 and 4 hold that JSON in a fenced block after ``CONTRACT_MARKER``. Format 3 corrects singular
+scope wording; Format 4 renders readable plain text without backslash-escaping ordinary punctuation while
+still neutralizing envelope markers; earlier formats retain their exact bytes. Format 1's JSON front matter
+precedes all prose.
 Keys, in order:
 
 - ``autocode_plan``: the file format, ``FORMAT``.
@@ -44,8 +46,8 @@ try:
 except ImportError:
     import autocode_util as util
 
-FORMAT = 3
-SUPPORTED_FORMATS = (1, 2, FORMAT)
+FORMAT = 4
+SUPPORTED_FORMATS = (1, 2, 3, FORMAT)
 FENCE = "---"
 CONTRACT_MARKER = "<!-- autocode-plan-contract -->"
 KEYS = ("autocode_plan", "goal_hash", "revision", "approval_status", "contract")
@@ -142,6 +144,7 @@ def _layout(front: dict) -> tuple[str, str, str, str]:
     body, revision, status = front["contract"], front["revision"], front["approval_status"]
     if front["autocode_plan"] == 1:
         return "", FENCE, FENCE, render(body, exported_hash=front["goal_hash"], revision=revision, status=status)
+    legacy_escape = front["autocode_plan"] in (2, 3)
     current = goal_hash(body)
     changed = current != front["goal_hash"]
     overview = summary_markdown(
@@ -149,6 +152,7 @@ def _layout(front: dict) -> tuple[str, str, str, str]:
         revision=revision,
         status="not approved" if changed else status,
         _format_two=front["autocode_plan"] == 2,
+        _legacy_escape=legacy_escape,
     )
     if changed:
         overview += (
@@ -167,7 +171,7 @@ def _layout(front: dict) -> tuple[str, str, str, str]:
     fence = "`" * max(3, max((len(run) for run in re.findall(r"`+", matter)), default=0) + 1)
     suffix = (
         "\n## Full plan\n\n"
-        + review_markdown(body)
+        + review_markdown(body, _legacy_escape=legacy_escape)
         + "\n\n## Export details\n\n"
         + f"Goal hash {_code(current)}; exported from plan revision {revision} ({status})"
         + (f" with goal hash {_code(front['goal_hash'])}; this plan differs from it" if changed else "")
@@ -369,7 +373,15 @@ def render(body: dict, *, exported_hash: str, revision: int, status: str) -> str
     return util.redact("\n".join(out))
 
 
-def summary_markdown(body: dict, *, revision: int, status: str, details_below: bool = True, _format_two=False) -> str:
+def summary_markdown(
+    body: dict,
+    *,
+    revision: int,
+    status: str,
+    details_below: bool = True,
+    _format_two=False,
+    _legacy_escape: bool = False,
+) -> str:
     """A bounded reading lead from canonical facts, never a second model-authored plan.
 
     The contract has no duration or execution-price estimate. Counts describe scope, not an
@@ -380,7 +392,7 @@ def summary_markdown(body: dict, *, revision: int, status: str, details_below: b
 
     def brief(value, limit=200):
         text = " ".join(str(value).split())
-        return _review_text(text if len(text) <= limit else text[:limit].rstrip() + "…")
+        return _review_text(text if len(text) <= limit else text[:limit].rstrip() + "…", legacy_escape=_legacy_escape)
 
     def rows(heading, values, *, maximum=3, limit=200, ordered=False, empty=None):
         out = [f"## {heading}", ""]
@@ -434,7 +446,13 @@ def summary_markdown(body: dict, *, revision: int, status: str, details_below: b
     return util.redact("\n".join(out)).strip()
 
 
-def review_markdown(body: dict, *, observed_behavior: str = "") -> str:
+def review_markdown(
+    body: dict,
+    *,
+    observed_behavior: str = "",
+    workflow: str | None = None,
+    _legacy_escape: bool = False,
+) -> str:
     """Material terms of a canonical plan for a person reviewing it, without file/runner metadata.
 
     The caller supplies the sealed body under its existing display-token guard. This text is display
@@ -444,43 +462,65 @@ def review_markdown(body: dict, *, observed_behavior: str = "") -> str:
     body = masked(body)
     out = []
     if body.get("intended_outcome"):
-        out += [_review_text(body["intended_outcome"]), ""]
+        out += [_review_text(body["intended_outcome"], legacy_escape=_legacy_escape), ""]
     if body.get("intended_user"):
-        out += [f"For: {_review_text(body['intended_user'])}", ""]
+        out += [f"For: {_review_text(body['intended_user'], legacy_escape=_legacy_escape)}", ""]
     if body.get("task_kind"):
-        out += [f"Job type: {_review_text(body['task_kind'])}", ""]
-    out += _sections(body, review=True)
-    out += _criteria(body.get("acceptance_criteria") or [], review=True, observed_behavior=observed_behavior)
-    out += _milestones(body.get("milestones") or [], review=True)
-    out += _first_task(body.get("initial_task"), review=True)
-    out += _decisions(body.get("accepted_assumptions") or [], body.get("delegated_decisions") or [], review=True)
-    out += _questions(body.get("open_blocking_questions") or [], review=True)
+        job_type = (
+            workflow
+            if workflow in ("design", "review", "discuss") and body["task_kind"] != "bugfix"
+            else body["task_kind"]
+        )
+        out += [f"Job type: {_review_text(job_type, legacy_escape=_legacy_escape)}", ""]
+    out += _sections(body, review=True, legacy_escape=_legacy_escape)
+    out += _criteria(
+        body.get("acceptance_criteria") or [],
+        review=True,
+        observed_behavior=observed_behavior,
+        legacy_escape=_legacy_escape,
+    )
+    out += _milestones(body.get("milestones") or [], review=True, legacy_escape=_legacy_escape)
+    out += _first_task(body.get("initial_task"), review=True, legacy_escape=_legacy_escape)
+    out += _decisions(
+        body.get("accepted_assumptions") or [],
+        body.get("delegated_decisions") or [],
+        review=True,
+        legacy_escape=_legacy_escape,
+    )
+    out += _questions(body.get("open_blocking_questions") or [], review=True, legacy_escape=_legacy_escape)
     out += _examples(body.get("brief_acceptance"), review=True)
     delivery = body.get("git_delivery")
     if isinstance(delivery, dict) and delivery.get("kind") == "atomic_commit":
         out += [
             "## Local commit",
             "",
-            "Create one local atomic commit: " + _review_text(delivery.get("message", "")),
+            "Create one local atomic commit: "
+            + _review_text(delivery.get("message", ""), legacy_escape=_legacy_escape),
             "",
         ]
     return util.redact("\n".join(out)).strip()
 
 
-def _sections(body, *, review=False) -> list[str]:
+def _sections(body, *, review=False, legacy_escape=False) -> list[str]:
     out = []
     for key, heading in SECTIONS:
         if body.get(key):
-            out += [f"## {heading}", "", *(_item(_review_text(row) if review else row) for row in body[key]), ""]
+            out += [
+                f"## {heading}",
+                "",
+                *(_item(_review_text(row, legacy_escape=legacy_escape) if review else row) for row in body[key]),
+                "",
+            ]
     return out
 
 
-def _criteria(rows, *, review=False, observed_behavior="") -> list[str]:
+def _criteria(rows, *, review=False, observed_behavior="", legacy_escape=False) -> list[str]:
     if not rows:
         return []
     out = ["## Acceptance criteria", ""]
+    plain = (lambda value: _review_text(value, legacy_escape=legacy_escape)) if review else _text
     for row in rows:
-        out += [f"### {row.get('id', '')}", "", (_review_text if review else _text)(row.get("criterion", "")), ""]
+        out += [f"### {row.get('id', '')}", "", plain(row.get("criterion", "")), ""]
         method = str(row.get("verification_method", ""))
         if "\n" in method:
             out += ["Verified by:", "", *_block(method), ""]
@@ -498,7 +538,7 @@ def _criteria(rows, *, review=False, observed_behavior="") -> list[str]:
                 if observed and reported == observed
                 else "Reported current behavior (not independently verified):"
             )
-            out += [label, "", _review_text(row["current_behavior"]), ""]
+            out += [label, "", plain(row["current_behavior"]), ""]
         supersedes = [value for value in _list(row.get("supersedes")) if isinstance(value, dict)]
         if review and supersedes:
             out += ["Tests this criterion replaces:", ""]
@@ -509,7 +549,7 @@ def _criteria(rows, *, review=False, observed_behavior="") -> list[str]:
             out += ["Quoted from the request:", ""]
             out += [
                 _item(
-                    _review_text(source.get("quote", ""))
+                    plain(source.get("quote", ""))
                     if review
                     else f"{source.get('source_id', '')}: {source.get('quote', '')}"
                 )
@@ -519,12 +559,13 @@ def _criteria(rows, *, review=False, observed_behavior="") -> list[str]:
     return out
 
 
-def _milestones(rows, *, review=False) -> list[str]:
+def _milestones(rows, *, review=False, legacy_escape=False) -> list[str]:
     if not rows:
         return []
     out = ["## Milestones", ""]
+    plain = (lambda value: _review_text(value, legacy_escape=legacy_escape)) if review else _text
     for row in rows:
-        out += [f"### {row.get('id', '')}", "", (_review_text if review else _text)(row.get("objective", "")), ""]
+        out += [f"### {row.get('id', '')}", "", plain(row.get("objective", "")), ""]
         out += [_item("Criteria: " + _names(row.get("acceptance_criteria")))]
         if "depends_on" in row:
             out += [_item("After: " + _names(row.get("depends_on")))]
@@ -534,21 +575,27 @@ def _milestones(rows, *, review=False) -> list[str]:
     return out
 
 
-def _first_task(task, *, review=False) -> list[str]:
+def _first_task(task, *, review=False, legacy_escape=False) -> list[str]:
     if not isinstance(task, dict):
         return []
-    out = ["## First task", "", (_review_text if review else _text)(task.get("objective", "")), ""]
+    plain = (lambda value: _review_text(value, legacy_escape=legacy_escape)) if review else _text
+    out = ["## First task", "", plain(task.get("objective", "")), ""]
     out += [_item(f"Kind: {task.get('kind', '')}"), _item(f"Milestone: {task.get('milestone_id') or 'none'}")]
     out += [_item("Criteria: " + _names(task.get("acceptance_criteria")))]
     out += [_item("May change: " + _names(task.get("affected_paths"), code=True))]
     for requirement in _list(task.get("requirements")):
-        out += [_item("Requirement: " + (_review_text(requirement) if review else str(requirement)))]
+        out += [
+            _item(
+                "Requirement: "
+                + (_review_text(requirement, legacy_escape=legacy_escape) if review else str(requirement))
+            )
+        ]
     for step in _list(task.get("validation_plan")):
         out += [_item("Check: " + _code(str(step)))]
     return out + [""]
 
 
-def _decisions(assumed, delegated, *, review=False) -> list[str]:
+def _decisions(assumed, delegated, *, review=False, legacy_escape=False) -> list[str]:
     rows = [("Assumed", row) for row in assumed] + [("Delegated", row) for row in delegated]
     if not rows:
         return []
@@ -560,19 +607,26 @@ def _decisions(assumed, delegated, *, review=False) -> list[str]:
                 "delegated": "under your delegation",
                 "agent_proposed": "proposed in this plan",
             }.get(row.get("basis"), str(row.get("basis", "")).replace("_", " "))
-            out += [_item(f"{label}" + (f" ({basis})" if basis else "") + ": " + _review_text(row.get("text", "")))]
+            out += [
+                _item(
+                    f"{label}"
+                    + (f" ({basis})" if basis else "")
+                    + ": "
+                    + _review_text(row.get("text", ""), legacy_escape=legacy_escape)
+                )
+            ]
             continue
         cited = f", answer {row['answer_id']}" if row.get("answer_id") else ""
         out += [_item(f"{label} ({row.get('basis', '')}{cited}): {row.get('text', '')}")]
     return out + [""]
 
 
-def _questions(rows, *, review=False) -> list[str]:
+def _questions(rows, *, review=False, legacy_escape=False) -> list[str]:
     if not rows:
         return []
     out = ["## Open questions", "", "The plan cannot be approved while these are open.", ""]
+    plain = (lambda value: _review_text(value, legacy_escape=legacy_escape)) if review else _text
     for row in rows:
-        plain = _review_text if review else _text
         out += [f"### {row.get('id', '')}", "", plain(row.get("question", "")), "", f"Why: {plain(row.get('why', ''))}"]
         out += [""] + [_item(plain(option)) for option in _list(row.get("options"))]
         if row.get("proposed_default"):
@@ -626,9 +680,12 @@ def _text(value) -> str:
     return str(value).strip()
 
 
-def _review_text(value) -> str:
-    """Render canonical plain text literally without changing the versioned plan file."""
-    return re.sub(r"([\\`*{}\[\]()#+.!_>~|<>-])", r"\\\1", _text(value))
+def _review_text(value, *, legacy_escape: bool = False) -> str:
+    """Render canonical plain text cleanly without breaking plan-file envelope markers (#4415)."""
+    plain = _text(value)
+    if legacy_escape:
+        return re.sub(r"([\\`*{}\[\]()#+.!_>~|<>-])", r"\\\1", plain)
+    return re.sub(r"(?i)(<!--|</?details\b)", r"\\\1", plain)
 
 
 def _item(value) -> str:

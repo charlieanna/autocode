@@ -115,6 +115,7 @@ try:
     from . import autocode_roles as roles
     from . import autocode_route_ladder as route_ladder
     from . import autocode_run_stage_models as run_stage_models
+    from . import autocode_second_vendor as second_vendor
     from . import autocode_stage_decisions as stage_decisions
     from . import autocode_stage_pipeline as stage_pipeline
     from . import autocode_stage_policy as stage_policy
@@ -198,6 +199,7 @@ except ImportError:
     import autocode_route_ladder as route_ladder
     import autocode_run_metrics
     import autocode_run_stage_models as run_stage_models
+    import autocode_second_vendor as second_vendor
     import autocode_stage_decisions as stage_decisions
     import autocode_stage_pipeline as stage_pipeline
     import autocode_stage_policy as stage_policy
@@ -642,6 +644,8 @@ def view(
         # The provider those OpenCode-engine routes launch through ("opencode", "claude", a configured
         # tool's name); None when every role runs on Codex (#717).
         "provider": quota_route.provider(state),
+        # Checks moved to a second signed-in vendor at launch (autocode_second_vendor, #4383); None when none moved.
+        "second_vendor": second_vendor.project(state.get("settings")),
         # The selected source receipt is a read-only binding for cross-run citation checks.
         "source_catalog_receipt": state.get("source_catalog_receipt")
         if state.get("source_catalog_receipt") is None or isinstance(state.get("source_catalog_receipt"), str)
@@ -775,7 +779,9 @@ def view(
                         status="approved" if contract_identity.approved(state) else "not approved",
                     ),
                     "review_markdown": plan_file.review_markdown(
-                        contract["body"], observed_behavior=(current_behavior.evidence(state) or {}).get("text", "")
+                        contract["body"],
+                        observed_behavior=(current_behavior.evidence(state) or {}).get("text", ""),
+                        workflow=(state.get("workflow") or {}).get("kind"),
                     ),
                     **{
                         key: deepcopy(contract["body"].get(key))

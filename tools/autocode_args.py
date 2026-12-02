@@ -147,6 +147,14 @@ def commands_help() -> str:
     )
 
 
+class _PlaceAction(argparse.Action):  # last-flag-wins for --in-place / --build-in-worktree (#4392)
+    def __init__(self, option_strings, dest, **kwargs):
+        super().__init__(option_strings, dest, nargs=0, default=False, **kwargs)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        namespace.in_place, namespace.build_in_worktree = True, self.dest == "build_in_worktree"
+
+
 def build_parser(unit, default_models) -> argparse.ArgumentParser:
     """default_models is the selected provider's DEFAULT_MODELS, shown in the role-model help text."""
     parser = cli_surface.CompactParser(
@@ -217,12 +225,12 @@ def build_parser(unit, default_models) -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--in-place",
-        action="store_true",
+        action=_PlaceAction,
         help="Use this checkout directly; otherwise new tasks get independent worktrees from HEAD",
     )
     parser.add_argument(
         "--build-in-worktree",
-        action="store_true",
+        action=_PlaceAction,
         help="Gather requirements in this checkout, then plan and build in a new task worktree and branch from HEAD",
     )
     parser.add_argument(

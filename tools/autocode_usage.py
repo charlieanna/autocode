@@ -532,8 +532,9 @@ def accounting(state: RunState):
                 or {},
                 "engine": record.get("engine"),
                 # The tool that ran it, as the person chose it ("Claude Code"); ``engine`` is the route family,
-                # "opencode" for Claude Code, Kilo and Gemini CLI alike (#4366).
-                "backend": stage_backend.label(record) or None,
+                # "opencode" for Claude Code, Kilo and Gemini CLI alike (#4366, #4384).
+                "backend": stage_backend.label(record, default_provider=_dict(state.get("settings")).get("provider"))
+                or None,
                 "events": record.get("events"),
                 "output": record.get("output"),
                 "recovery_novelty": deepcopy(_dict(record.get("recovery_novelty"))),

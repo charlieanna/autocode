@@ -112,12 +112,38 @@ def finish(request: dict, outcome: dict) -> None:
     )
 
 
+def _in_workspace_runs(workspace: Path, run_dir: Path) -> bool:
+    """Whether ``run_dir`` is under ``workspace/.autocode/runs`` or a task/issue worktree of ``workspace``."""
+    if run_dir.parent == workspace / RUNS:
+        return True
+    if run_dir.parent.name != "runs" or run_dir.parent.parent.name != ".autocode":
+        return False
+    tree = run_dir.parent.parent.parent
+    return tree.parent in (workspace / ".autocode" / "worktrees", workspace / ".autocode" / "issues")
+
+
+def _same_workspace_run(workspace: Path, recorded: object, run_dir: Path) -> bool:
+    """Whether ``recorded`` is ``run_dir``, or the same run id before/after moving into a worktree of ``workspace``."""
+    if not isinstance(recorded, str) or not recorded:
+        return False
+    if recorded == str(run_dir):
+        return True
+    recorded_path = Path(recorded)
+    if recorded_path.name != run_dir.name:
+        return False
+    return _in_workspace_runs(workspace, recorded_path) and _in_workspace_runs(workspace, run_dir)
+
+
 def state(workspace: Path, run_dir: Path) -> dict | None:
     """The latest launch for ``run_dir``: ``{state, operation, error}``, or None when the step launched none."""
     folder = workspace / RECORDS
     request = _read(_path(folder, run_dir, "request"))
     launch_id = request.get("launch_id")
-    if not launch_id or request.get("workspace") != str(workspace) or request.get("run_dir") != str(run_dir):
+    if (
+        not launch_id
+        or request.get("workspace") != str(workspace)
+        or not _same_workspace_run(workspace, request.get("run_dir"), run_dir)
+    ):
         return None
     found = {"operation": request.get("operation"), "error": None}
     result = _read(_path(folder, run_dir, "result"))
