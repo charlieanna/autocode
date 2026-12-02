@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -37,6 +38,8 @@ from tests.test_taskrun import BRIEF, FIXTURE_OPTIONS
 
 ROOT = Path(__file__).resolve().parents[1]
 CORE = [sys.executable, str(ROOT / "tools" / "autocode.py")]
+# Every call through this command is a fresh SSH connection to the fixture host (tests/worker_ssh_core.py).
+SSH_CORE = (sys.executable, str(ROOT / "tests" / "worker_ssh_core.py"))
 
 
 class GateObservationTests(unittest.TestCase):
@@ -212,15 +215,15 @@ class PersistentHost(unittest.TestCase):
         finally:
             os.close(descriptor)
 
-    def start(self, name="durable-host"):
+    def start(self, name="durable-host", *, command=CORE, options=()):
         destination = self.workspace / ".autocode" / "runs" / name
         self.run, receipt = taskrun.TaskRun.start_durable(
             self.workspace,
             destination,
             BRIEF,
-            command=CORE,
+            command=command,
             env=self.env,
-            options=(*FIXTURE_OPTIONS, "--max-parallel-builders", "1"),
+            options=(*FIXTURE_OPTIONS, "--max-parallel-builders", "1", *options),
         )
         self.receipts.append(receipt)
         self.bound(receipt)
@@ -794,3 +797,346 @@ class PersistentHost(unittest.TestCase):
             folder.mkdir(parents=True, exist_ok=True)
             (folder / (self._testMethodName + "-terminal.raw")).write_bytes(captured[-20000:])
             os.close(leader)
+
+    # Remote CLI jobs over SSH (#4380). Each case below drives the run through SSH_CORE, so every
+    # status read, inspection and action is a fresh SSH connection, and records one evidence matrix row.
+
+    def remote(self, **extra):
+        """A second task-run handle on the same run, as another SSH session holds one."""
+        return taskrun.TaskRun(
+            self.run.workspace, self.run.run_dir, command=SSH_CORE, env={**self.env, **extra}, timeout=60
+        )
+
+    def launches(self, *, run_dir=True, env=None):
+        reply = subprocess.run(
+            [
+                *SSH_CORE,
+                "worker",
+                "launches",
+                "--workspace",
+                str(self.run.workspace if run_dir else self.workspace),
+                *(("--run-dir", str(self.run.run_dir)) if run_dir else ()),
+            ],
+            env=env or self.env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        )
+        return json.loads(reply.stdout)["launches"]
+
+    def finish(self):
+        """Follow the run to its end, taking only the view's own continue offers at ready boundaries."""
+        done = self.wait(lambda view: not actions.working(view))
+        for _ in range(8):
+            if done.get("done"):
+                break
+            self.assertEqual("continue", done["needs"]["kind"], done)
+            self.dispatch(done)
+            done = self.wait(lambda view: not actions.working(view))
+        self.assertTrue(done["done"], done)
+        return done
+
+    def drop_viewer(self, until):
+        """Open the terminal chat over SSH, wait for it to draw, then lose the connection."""
+        child, leader = self.viewer(ssh=True, until=until)
+        try:
+            child.kill()
+            child.wait(timeout=5)
+        finally:
+            os.close(leader)
+        self.evidence.append({"viewer_event": "ssh_disconnect", "exit": child.returncode})
+
+    def unreached(self, marker):
+        """Wait until the remote shell whose connection dropped is gone, so its command can no longer run."""
+        self.assertTrue(marker.exists(), "the remote shell never started")
+        deadline = time.monotonic() + 30
+        while subprocess.run(["pgrep", "-f", str(marker)], capture_output=True).returncode == 0:
+            self.assertLess(time.monotonic(), deadline, "the dropped session's remote shell kept running")
+            time.sleep(0.1)
+
+    @staticmethod
+    def stages(view):
+        return dict(Counter(stage for stage, _, _ in PersistentHost.attempts(view)))
+
+    @staticmethod
+    def plan_approvals(view):
+        return [row.get("contract_token") for row in view.get("approvals") or [] if row.get("kind") == "plan"]
+
+    def matrix(self, case, view, *, simulated=(), **facts):
+        """One row of the qualification matrix: host, lifetime mode, identities, dispatch counts, outcome."""
+        launches = self.launches()
+        row = {
+            "case": case,
+            "connection": "real loopback SSH (OpenSSH) to this host",
+            "simulated": list(simulated),
+            "host": services.UserServices(env=self.env).capability(),
+            "execution": view.get("execution"),
+            "workspace": view.get("workspace"),
+            "run_dir": view.get("run_dir"),
+            "worktree": view.get("worktree"),
+            "launches": [
+                {key: launch.get(key) for key in ("launch_id", "phase", "dispatch_count", "ready", "reason")}
+                for launch in launches
+            ],
+            "provider_attempts": self.stages(view),
+            "plan_approvals": self.plan_approvals(view),
+            "status": view.get("status"),
+            "done": view.get("done"),
+            "verified_complete": (view.get("delivery") or {}).get("verified_complete"),
+            **facts,
+        }
+        self.evidence.append({"matrix": row})
+        return row
+
+    def test_s1_a_build_started_over_ssh_survives_the_connection_drop_and_completes_once(self):
+        self.hold("builder")
+        self.start("ssh-build", command=SSH_CORE)
+        self.dispatch(self.plan())
+        before = self.at_stage("builder")
+        place = {key: before.get(key) for key in ("workspace", "run_dir", "worktree")}
+        launched = [row["launch_id"] for row in self.launches()]
+        self.drop_viewer(b"ctrl-d detaches")
+        # Reconnecting is a read: the same launch and controller, the same attempt, no new launch.
+        after = self.run.status()
+        self.assertTrue(actions.working(after))
+        self.assertEqual(place, {key: after.get(key) for key in place})
+        self.assertEqual(self.attempts(before), self.attempts(after))
+        for key in ("launch_id", "controller_epoch"):
+            self.assertEqual(before["execution"][key], after["execution"][key])
+        self.assertEqual(launched, [row["launch_id"] for row in self.launches()])
+        self.release("builder")
+        done = self.finish()
+        self.assertEqual(place, {key: done.get(key) for key in place})
+        self.assertTrue(done["delivery"]["verified_complete"], done.get("delivery"))
+        self.assertEqual(1, self.stages(done).get("builder"))
+        self.matrix(
+            "S1 disconnect during a build",
+            done,
+            reconnect={"launch_id": after["execution"]["launch_id"], "launches_before": launched},
+        )
+
+    def test_s2_a_plan_awaiting_approval_survives_the_disconnect_and_builds_once_for_the_shown_plan(self):
+        self.start("ssh-approval", command=SSH_CORE)
+        shown = self.plan()
+        token = actions.approval_token(shown)
+        launched = [row["launch_id"] for row in self.launches()]
+        self.drop_viewer(b"Approve this plan")
+        for _ in range(2):
+            again = self.run.status()
+            self.assertFalse(actions.working(again))
+            self.assertEqual(shown["needs"], again["needs"])
+            self.assertEqual(token, actions.approval_token(again))
+            self.assertEqual(shown["observation"]["checkpoint_token"], again["observation"]["checkpoint_token"])
+            self.assertEqual(self.attempts(shown), self.attempts(again))
+            self.assertNotIn("builder", self.stages(again))
+        self.assertEqual(launched, [row["launch_id"] for row in self.launches()])
+        self.dispatch(again)
+        done = self.finish()
+        self.assertEqual(1, self.stages(done).get("builder"))
+        self.assertEqual([token], self.plan_approvals(done))
+        self.matrix("S2 disconnect at plan approval", done, shown_token=token, launches_before=launched)
+
+    def test_s3_lost_launch_and_approval_replies_are_accounted_for_once(self):
+        marker = self.workspace.parent / "ssh-dropped-start"
+        destination = self.workspace / ".autocode" / "runs" / "ssh-lost-replies"
+        offer = next(
+            row
+            for row in json.loads(
+                subprocess.run(
+                    [*SSH_CORE, "modes", "list", "--json"], env=self.env, capture_output=True, text=True, check=True
+                ).stdout
+            )["execution"]["modes"]
+            if row["id"] == "durable_local"
+        )
+        task = ["--brief", BRIEF, "--in-place", *FIXTURE_OPTIONS, "--max-parallel-builders", "1"]
+        start = actions.worker_transport(offer, task, self.workspace, destination, fresh=True)
+        dropped = {**self.env, "WORKER_SSH_DROP": "before_admission", "WORKER_SSH_MARKER": str(marker)}
+        lost = subprocess.run([*SSH_CORE, *start], env=dropped, capture_output=True, text=True, timeout=60)
+        self.assertEqual(255, lost.returncode, lost.stderr)
+        self.unreached(marker)
+        # Never received: nothing was recorded, so the current offer is simply submitted.
+        self.run = taskrun.TaskRun(self.workspace, destination, command=SSH_CORE, env=self.env, timeout=60)
+        self.assertEqual([], self.launches(run_dir=False))
+        self.assertFalse(destination.exists())
+        self.start("ssh-lost-replies", command=SSH_CORE)
+        shown = self.plan()
+        token = actions.approval_token(shown)
+        approve = actions.named(shown, self.run.workspace, self.run.run_dir)
+        launched = [row["launch_id"] for row in self.launches()]
+
+        marker = self.workspace.parent / "ssh-dropped-approval"
+        with self.assertRaises(taskrun.TaskRunError):
+            self.remote(WORKER_SSH_DROP="before_admission", WORKER_SSH_MARKER=str(marker)).dispatch_durable(
+                approve, view=shown
+            )
+        self.unreached(marker)
+        unchanged = self.run.status()
+        self.assertEqual(shown["needs"], unchanged["needs"])
+        self.assertEqual(shown["observation"]["checkpoint_token"], unchanged["observation"]["checkpoint_token"])
+        self.assertEqual(launched, [row["launch_id"] for row in self.launches()])
+
+        # Received, reply lost: the launch is listed and reconciled; repeating the same request is that launch.
+        with self.assertRaises(taskrun.TaskRunError):
+            self.remote(WORKER_SSH_DROP="reply").dispatch_durable(approve, view=shown)
+        received = [row for row in self.launches() if row["launch_id"] not in launched]
+        self.assertEqual(1, len(received), received)
+        self.assertEqual(1, received[0]["dispatch_count"])
+        self.receipts.extend(received)
+        repeated = self.run.dispatch_durable(approve, view=shown)
+        self.assertEqual(received[0]["launch_id"], repeated["launch_id"])
+        self.assertEqual(1, repeated["dispatch_count"])
+        self.bound(repeated)
+        done = self.finish()
+        self.assertEqual(1, self.stages(done).get("builder"))
+        self.assertEqual([token], self.plan_approvals(done))
+        self.assertEqual(1, sum(row["launch_id"] == repeated["launch_id"] for row in self.launches()))
+        self.matrix(
+            "S3 lost launch and approval replies",
+            done,
+            simulated=["the lost reply is discarded by the client fixture after the remote command ends"],
+            lost_start_left_no_launch=True,
+            reconciled_launch=received[0],
+        )
+
+    def test_s4_two_ssh_sessions_on_one_gate_make_one_transition(self):
+        self.start("ssh-two-sessions", command=SSH_CORE)
+        first = self.plan()
+        other = self.remote()
+        seen = other.status()
+        feedback = actions.message(
+            seen, "Keep the plan as it is.", (seen.get("chat") or {}).get("context"), other.workspace, other.run_dir
+        )
+        self.receipts.append(other.dispatch_durable(feedback, view=seen))
+        revised = self.plan()
+        self.assertNotEqual(first["observation"]["checkpoint_token"], revised["observation"]["checkpoint_token"])
+        # The first session still shows the earlier plan: its approval is refused and changes nothing.
+        with self.assertRaises(taskrun.TaskRunError) as stale:
+            self.run.dispatch_durable(actions.named(first, self.run.workspace, self.run.run_dir), view=first)
+        refreshed = self.run.status()
+        self.assertEqual(revised["needs"], refreshed["needs"])
+        self.assertNotIn("builder", self.stages(refreshed))
+        self.assertEqual([], self.plan_approvals(refreshed))
+        # Both sessions then approve the current plan at once: one transition, one build.
+        command = actions.named(refreshed, self.run.workspace, self.run.run_dir)
+        with ThreadPoolExecutor(2) as pool:
+            pending = [pool.submit(handle.dispatch_durable, command, view=refreshed) for handle in (self.run, other)]
+            accepted = []
+            for result in pending:
+                try:
+                    accepted.append(result.result())
+                except taskrun.TaskRunError as error:
+                    self.assertIn("run lock", str(error))
+        self.assertTrue(accepted)
+        self.assertEqual(1, len({receipt["launch_id"] for receipt in accepted}))
+        self.receipts.extend(accepted)
+        self.bound(accepted[0])
+        done = self.finish()
+        self.assertEqual(1, self.stages(done).get("builder"))
+        self.assertEqual([actions.approval_token(refreshed)], self.plan_approvals(done))
+        self.assertTrue(other.status()["done"], "the other session sees the result on refresh")
+        self.matrix(
+            "S4 two sessions on one gate",
+            done,
+            stale_refusal=str(stale.exception)[-400:],
+            accepted_launches=sorted({receipt["launch_id"] for receipt in accepted}),
+        )
+
+    def test_s5_worker_loss_is_interrupted_work_a_fresh_ssh_session_inspects_without_replay(self):
+        for stage in ("tester", "review_checkpoint"):
+            self.hold(stage)
+        self.start("ssh-worker-loss", command=SSH_CORE, options=("--max-cost-usd", "7", "--max-planning-calls", "19"))
+        self.dispatch(self.plan())
+        before = self.at_any_stage(("tester", "review_checkpoint"))
+        files = {name: (self.workspace / name).read_bytes() for name in ("greet.py", "test_greet.py", "README.md")}
+        observed = services.UserServices(env=self.env).inspect(before["execution"]["launch_id"])
+        self.assertTrue(observed["checked"])
+        os.kill(observed["pid"], signal.SIGKILL)
+        lost = self.wait(lambda view: (view.get("controller") or {}).get("kind") != "running")
+        launched = [row["launch_id"] for row in self.launches()]
+        reads = [self.run.status() for _ in range(3)]
+        for view in reads:
+            self.assertFalse(actions.working(view))
+            self.assertFalse(view["done"])
+            self.assertIsNone(view.get("delivery"))
+            self.assertEqual(self.attempts(before), self.attempts(view))
+            self.assertEqual(before["routes"], view["routes"])
+            self.assertEqual(before["approvals"], view["approvals"])
+            self.assertEqual(7, view["cost"]["cap_usd"])
+            self.assertEqual(19, view["planning_calls"]["cap"])
+            self.assertEqual(lost["observation"]["checkpoint_token"], view["observation"]["checkpoint_token"])
+        self.assertEqual(launched, [row["launch_id"] for row in self.launches()])
+        self.assertEqual(files, {name: (self.workspace / name).read_bytes() for name in files})
+        interrupted = reads[-1]
+        # Resuming is a new launch of the same run, through the view's own offer.
+        done = self.finish()
+        self.assertNotEqual(interrupted["execution"]["controller_epoch"], done["execution"]["controller_epoch"])
+        self.assertEqual(1, self.stages(done).get("builder"))
+        self.assertEqual(7, done["cost"]["cap_usd"])
+        self.matrix(
+            "S5 worker loss during a provider attempt",
+            done,
+            simulated=["the worker is lost by SIGKILL of the service's main process"],
+            interrupted={
+                key: interrupted.get(key) for key in ("status", "needs", "controller", "liveness", "pause", "recovery")
+            },
+            launches_while_interrupted=launched,
+        )
+
+    def test_s6_a_host_without_a_reachable_user_manager_explains_itself_and_keeps_owned_runs(self):
+        unsupported = {**self.env, "WORKER_SSH_UNSET": "XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS"}
+        listed = subprocess.run(
+            [*SSH_CORE, "modes", "list", "--json"], env=unsupported, capture_output=True, text=True, check=True
+        )
+        offer = next(row for row in json.loads(listed.stdout)["execution"]["modes"] if row["id"] == "durable_local")
+        self.assertFalse(offer["available"], offer)
+        self.assertTrue(offer["reason"])
+        destination = self.workspace / ".autocode" / "runs" / "ssh-unsupported"
+        with self.assertRaises(taskrun.TaskRunError) as client:
+            taskrun.TaskRun.start_durable(
+                self.workspace, destination, BRIEF, command=SSH_CORE, env=unsupported, options=FIXTURE_OPTIONS
+            )
+        self.assertIn(offer["reason"], str(client.exception))
+        refused = subprocess.run(
+            [
+                *SSH_CORE,
+                "worker",
+                "launch",
+                "--workspace",
+                str(self.workspace),
+                "--run-dir",
+                str(destination),
+                "--checkpoint",
+                "-",
+                "--",
+                "--brief",
+                BRIEF,
+                "--in-place",
+                *FIXTURE_OPTIONS,
+            ],
+            env=unsupported,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(2, refused.returncode, refused.stdout)
+        self.assertIn(offer["reason"], refused.stderr)
+        self.run = taskrun.TaskRun(self.workspace, destination, command=SSH_CORE, env=self.env, timeout=60)
+        self.assertEqual([], self.launches(run_dir=False))
+        self.assertFalse(destination.exists())
+        # The ordinary owned run keeps its documented lifetime: it runs within the call to its first stop.
+        self.run = taskrun.TaskRun.start(
+            self.workspace, BRIEF, options=FIXTURE_OPTIONS, command=SSH_CORE, env=unsupported, timeout=300
+        )
+        view = self.run.status()
+        self.assertEqual({"version": 1, "mode": "owned", "detach_supported": False}, view["execution"])
+        self.assertFalse(actions.working(view))
+        self.assertFalse(view["done"])
+        self.matrix(
+            "S6 unsupported host",
+            view,
+            simulated=["the user manager is made unreachable by removing XDG_RUNTIME_DIR and the bus address"],
+            advertised=offer,
+            client_refusal=str(client.exception)[-400:],
+            launch_refusal=refused.stderr[-400:],
+        )
