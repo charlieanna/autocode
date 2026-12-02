@@ -169,6 +169,29 @@ class EngineTests(unittest.TestCase):
         absent = doctor.engine_checks(on_path(), fake_runner({}))
         self.assertNotIn("billing:codex", {c.name: c.status for c in absent})
 
+    def test_a_codex_billing_override_fails_only_a_run_on_the_codex_engine(self):
+        # #4304: a model_provider line in ~/.codex/config.toml made doctor say "not ready" on a host whose
+        # default provider was ready; only a run on the Codex engine pauses for it.
+        codex = fake_runner({("codex", "login", "status"): (0, "")})
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"XDG_CONFIG_HOME": home}):
+            os.environ.pop("AUTOCODE_PROVIDER", None)
+            Path(home, "config.toml").write_text('model_provider = "litellm"\n')
+            with patch.dict(os.environ, {"CODEX_HOME": home}):
+                for name in ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"):
+                    os.environ.pop(name, None)
+                other = {c.name: c for c in doctor.all_checks(Path(home), None, on_path("codex"), codex)}
+                claude = {c.name: c for c in doctor.all_checks(Path(home), "claude", on_path("codex"), codex)}
+                on_codex = {c.name: c for c in doctor.all_checks(Path(home), "codex", on_path("codex"), codex)}
+        for checks in (other, claude):
+            self.assertEqual(doctor.WARN, checks["billing:codex"].status)
+            self.assertIn("only a run on the Codex engine pauses", checks["billing:codex"].detail)
+            self.assertIn("remove those lines", checks["billing:codex"].fix)
+            self.assertNotIn("billing:codex", [c.name for c in checks.values() if c.status == doctor.MISSING])
+        self.assertEqual(doctor.MISSING, on_codex["billing:codex"].status)
+        self.assertIn("a Codex joint-planning run pauses", on_codex["billing:codex"].detail)
+        self.assertFalse(doctor.passed([on_codex["billing:codex"]]))
+        self.assertTrue(doctor.passed([other["billing:codex"]]))
+
     def test_the_default_engine_must_be_ready_and_a_ready_codex_is_named_as_the_alternative(self):
         codex_only = doctor.engine_checks(on_path("codex"), fake_runner({("codex", "login", "status"): (0, "")}))
         verdict = doctor.engine_verdict(codex_only, None)

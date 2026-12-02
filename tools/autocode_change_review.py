@@ -27,12 +27,12 @@ import json
 import os
 import shutil
 import subprocess
-import tempfile
 import types
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
 try:
+    from . import autocode_git_staging as git_staging
     from . import autocode_project_config as project_config
     from . import autocode_prompts as prompts
     from . import autocode_providers as providers
@@ -40,6 +40,7 @@ try:
     from . import autocode_util as util
     from . import provider_conformance_transport as transport
 except ImportError:
+    import autocode_git_staging as git_staging
     import autocode_project_config as project_config
     import autocode_prompts as prompts
     import autocode_providers as providers
@@ -132,23 +133,22 @@ def choose(
 
 
 def diff_text(workspace, base: str, limit: int = MAX_DIFF) -> tuple[str, bool]:
-    """The change as a unified diff against ``base``, untracked files included, and whether it was cut."""
-    with tempfile.TemporaryDirectory(prefix="autocode-verify-") as scratch:
-        env = util.git_environment({"GIT_INDEX_FILE": str(Path(scratch) / "index")})
+    """The change as a unified diff against ``base``, untracked files included, and whether it was cut.
 
-        def git(*args, text=False):
-            return subprocess.run(
-                ["git", "-C", str(workspace), *args],
-                env=env,
-                check=True,
-                capture_output=True,
-                text=text,
-                errors="replace" if text else None,
-            ).stdout
-
-        git("read-tree", base)
-        git("add", "-A", "--", ".", ":(exclude).autocode")
-        text = git("diff", "--cached", "--no-color", "--no-ext-diff", base, "--", ".", text=True)
+    Staged through the shared scratch-index plumbing (autocode_git_staging), never `git add`,
+    which refuses a pathspec that names an ignored path — an `.autocode` ignored by .gitignore
+    or .git/info/exclude (AutoCode itself) would crash the whole check. The real index, HEAD
+    and the files are untouched, and `.autocode/` stays out of the diff whatever ignores it.
+    """
+    with git_staging.staged(workspace, lambda path: path == ".autocode" or path.startswith(".autocode/")) as env:
+        text = subprocess.run(
+            ["git", "-C", str(workspace), "diff", "--cached", "--no-color", "--no-ext-diff", base, "--", "."],
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+            errors="replace",
+        ).stdout
     if len(text) <= limit:
         return text, False
     cut = text.rfind("\ndiff --git ", 0, limit)

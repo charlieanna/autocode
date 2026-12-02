@@ -564,8 +564,8 @@ class ProjectedControllerPauseTests(unittest.TestCase):
     def test_ready_handoff_keeps_running_in_the_real_envelope(self):
         """A client goes on through consecutive ready boundaries while the view reads RUNNING (#2332).
 
-        The VS Code chat's advance after a person's action stops at the first status that is not
-        RUNNING, so a ready handoff shown as a controller-exit pause left a bare Continue.
+        A client's advance after a person's action stops at the first status that is not RUNNING,
+        so a ready handoff shown as a controller-exit pause left a bare Continue.
         """
         run = self.make_run("envelope-ready")
         self.exit_ready(run)

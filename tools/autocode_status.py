@@ -1,4 +1,4 @@
-"""Durable, bounded task updates for the terminal and dashboard conversation."""
+"""Durable, bounded task updates for the terminal conversation."""
 
 from __future__ import annotations
 

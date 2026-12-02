@@ -45,12 +45,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 try:
+    from . import autocode_git_staging as git_staging
     from . import autocode_util as util
     from .autocode_component_design import ComponentDesign, validate_engine
     from .autocode_component_runtime import ComponentRuntime, brief_lines, near_miss_runtime_key, start_layers
     from .autocode_taskrun import TaskRun, TaskRunError
     from .autocode_workspaces import keep_out_of_git
 except ImportError:
+    import autocode_git_staging as git_staging
     import autocode_util as util
     from autocode_component_design import ComponentDesign, validate_engine
     from autocode_component_runtime import ComponentRuntime, brief_lines, near_miss_runtime_key, start_layers
@@ -59,12 +61,19 @@ except ImportError:
 
 _WORKTREE_LOCK = threading.Lock()
 GIT_IDENTITY = ("-c", "user.name=AutoCode", "-c", "user.email=autocode@localhost")
-EXCLUDE = (
-    ":(exclude).autocode",
-    ":(exclude).autocode-ui",
-    ":(exclude,glob)**/__pycache__/**",
-    ":(exclude,glob)**/*.pyc",
-)
+
+
+def _excluded(path: str) -> bool:
+    """What the snapshot's tree keeps out: run state (`.autocode`, `.autocode-ui`) and bytecode,
+    the paths the old `git add` EXCLUDE pathspecs used to drop."""
+    return (
+        path in (".autocode", ".autocode-ui")
+        or path.startswith((".autocode/", ".autocode-ui/"))
+        or "/__pycache__/" in f"/{path}"
+        or path.endswith(".pyc")
+    )
+
+
 # Explicit --whitespace, so the user's or repository's apply.whitespace (error, fix)
 # can neither refuse nor silently rewrite a component's lines.
 APPLY = ("git", "apply", "--binary", "--whitespace=nowarn")
@@ -612,24 +621,23 @@ def _serve(run: TaskRun, need: dict) -> dict:
 
 def _snapshot_commit(workspace: Path) -> str:
     """A commit capturing the worktree's full current state — including uncommitted
-    and untracked changes — without touching its actual index or HEAD. The scratch
-    index lives outside the workspace: inside it, `git add -A` would pick up the
-    index file itself as an untracked change before it could be removed."""
-    index = Path(tempfile.gettempdir()) / f"autocode-multicomponent-index-{uuid.uuid4().hex}"
-    env = {
-        "GIT_INDEX_FILE": str(index),
-        "GIT_AUTHOR_NAME": "AutoCode",
-        "GIT_AUTHOR_EMAIL": "autocode@localhost",
-        "GIT_COMMITTER_NAME": "AutoCode",
-        "GIT_COMMITTER_EMAIL": "autocode@localhost",
-    }
-    try:
-        _git(workspace, "read-tree", "HEAD", env=env)
-        _git(workspace, "add", "-A", "--", ".", *EXCLUDE, env=env)
+    and untracked changes — without touching its actual index or HEAD.
+
+    Staged through the shared scratch-index plumbing (autocode_git_staging), never
+    `git add`, which refuses a pathspec that names an ignored path: an `.autocode`
+    ignored by .gitignore or .git/info/exclude made the old `git add -A -- .
+    :(exclude).autocode` exit 1. The scratch index starts as a copy of the real one
+    (already holding HEAD's tracked set) and lives outside the workspace, so it is
+    never picked up as an untracked change."""
+    with git_staging.staged(workspace, _excluded) as index_env:
+        env = index_env | {
+            "GIT_AUTHOR_NAME": "AutoCode",
+            "GIT_AUTHOR_EMAIL": "autocode@localhost",
+            "GIT_COMMITTER_NAME": "AutoCode",
+            "GIT_COMMITTER_EMAIL": "autocode@localhost",
+        }
         tree = _git(workspace, "write-tree", env=env)
         return _git(workspace, "commit-tree", tree, "-p", "HEAD", "-m", "Component snapshot", env=env)
-    finally:
-        index.unlink(missing_ok=True)
 
 
 def _check_target(repo: Path, target: Path) -> None:

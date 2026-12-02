@@ -261,6 +261,17 @@ def confirmed_by_review(state: RunState, question_id: str) -> bool:
     return record.get("source") == CONFIRMED_BY_REVIEW and record.get("question_id") == question_id
 
 
+def approved_by_review(state: RunState, question_id: str) -> bool:
+    """Whether approving ``question_id`` confirmed anything the review stopped for: the handoff's
+    assumptions, or its approach (#4321). ``after_answers`` records both; a review that asked only about
+    the approach confirms no assumption, and its approval still starts the job Requirements named."""
+    if confirmed_by_review(state, question_id):
+        return True
+    handoff = current_turn_handoff(state)
+    record = approach_sketch.confirmation(handoff, handoff.get("report") or {})
+    return record is not None and record.get("question_id") == question_id
+
+
 def _load_assumption_ledger():
     try:
         from . import autocode_assumption_ledger as ledger

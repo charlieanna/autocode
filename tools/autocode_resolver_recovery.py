@@ -39,6 +39,8 @@ try:
     from . import autocode_failures as failures
     from . import autocode_planned_check_rework as planned_check_rework
     from . import autocode_process as processes
+    from . import autocode_proof_findings as proof_findings
+    from . import autocode_proof_investigation as proof_investigation
     from . import autocode_quota_route as quota_route
     from . import autocode_recovery_inputs as inputs
     from . import autocode_recovery_limits as recovery_limits
@@ -67,6 +69,8 @@ except ImportError:
     import autocode_failures as failures
     import autocode_planned_check_rework as planned_check_rework
     import autocode_process as processes
+    import autocode_proof_findings as proof_findings
+    import autocode_proof_investigation as proof_investigation
     import autocode_quota_route as quota_route
     import autocode_recovery_inputs as inputs
     import autocode_recovery_limits as recovery_limits
@@ -1880,6 +1884,8 @@ def _dispatch_frontier(state: RunState, record, workspace, run_dir, *, record_st
             changed_code_rework.owns_builder_round(state, revision)
             or planned_check_rework.owns_builder_round(state, revision)
             or acceptance_test_repair.owns_builder_round(state, revision)
+            or proof_findings.owns_builder_round(state, revision)
+            or proof_investigation.owns_builder_round(state, revision)
         ):
             # The runner's own bounded Builder round for a new reason at this source is not a retry of the
             # packet's incident (#2815).

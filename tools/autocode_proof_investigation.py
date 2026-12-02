@@ -121,3 +121,91 @@ def route(state: RunState, revision, review_stage="tester") -> bool:
         return False
     row.setdefault("investigated_revisions", []).append(revision)
     return True
+
+
+def _non_abandoned_builders(state: RunState) -> int:
+    return sum(
+        1
+        for row in (state.get("stages") or [])
+        if isinstance(row, dict)
+        and (row.get("original_stage") or row.get("stage")) == "builder"
+        and not row.get("abandoned")
+    )
+
+
+def diagnosed(state: RunState, evidence, diagnosis, investigator_record, action) -> None:
+    """Carry a verified proof-failure diagnosis into the exact Builder round it classifies."""
+    if action not in ("retry", "escalate") or not isinstance(evidence, dict) or not isinstance(diagnosis, dict):
+        return
+    proof_info = evidence.get("regression_proof") or ((evidence.get("diagnosis") or {}).get("regression_proof"))
+    if not isinstance(proof_info, dict):
+        return
+    revision = (evidence.get("binding") or {}).get("source_revision") or (investigator_record or {}).get(
+        "source_revision"
+    )
+    finding_id = proof_info.get("finding_id")
+    row = next(
+        (
+            item
+            for item in proof_findings.open_rows(state)
+            if (not finding_id or item.get("id") == finding_id)
+            and revision in (item.get("investigated_revisions") or [])
+        ),
+        None,
+    )
+    if row is None or not revision:
+        return
+    output = (investigator_record or {}).get("output")
+    row["investigation"] = {
+        "source_revision": revision,
+        "receipt": proof_info.get("receipt"),
+        "diagnosis": diagnosis["diagnosis"],
+        "guidance": diagnosis["guidance"],
+        "evidence_refs": list(diagnosis.get("evidence_refs") or []),
+        "output": output,
+        "sha256": util.file_hash(output) if output and Path(output).is_file() else None,
+        "prior_builders": _non_abandoned_builders(state),
+    }
+    receipt = proof_info.get("receipt") or (state.get("regression_proof") or {}).get("path")
+    state["next_action"] = (
+        f"{proof_findings.BUILDER_NOTE} Finding {row['id']}: {row['finding']} Proof receipt: {receipt}\n"
+        f"Investigator: {diagnosis['guidance']}"
+    )
+
+
+def guidance(state: RunState, current_revision):
+    """Display only a still-bound, pinned independent proof investigation."""
+    proof = state.get("regression_proof") or {}
+    if (
+        not current_revision
+        or proof.get("source_revision") != current_revision
+        or proof.get("verdict") not in ("FAIL", "UNVERIFIED")
+    ):
+        return None
+    for row in proof_findings.open_rows(state):
+        saved = row.get("investigation")
+        if not isinstance(saved, dict) or saved.get("source_revision") != current_revision:
+            continue
+        try:
+            if saved.get("output") and saved.get("sha256") and util.file_hash(saved["output"]) == saved["sha256"]:
+                return {
+                    key: saved[key]
+                    for key in ("diagnosis", "guidance", "evidence_refs", "output", "sha256", "receipt")
+                    if key in saved
+                }
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    return None
+
+
+def owns_builder_round(state: RunState, revision) -> bool:
+    """True when the next Builder round is the one ``diagnosed`` queued for this failing proof."""
+    if guidance(state, revision) is None:
+        return False
+    builders = _non_abandoned_builders(state)
+    return any(
+        isinstance(row.get("investigation"), dict)
+        and row["investigation"].get("source_revision") == revision
+        and row["investigation"].get("prior_builders") == builders
+        for row in proof_findings.open_rows(state)
+    )

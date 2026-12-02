@@ -1,10 +1,7 @@
 """Portable conversation handoff and scoped Planner policy, without providers."""
 
 import contextlib
-import importlib.util
 import io
-import json
-import shutil
 import sys
 import tempfile
 import unittest
@@ -21,7 +18,6 @@ import autocode_escalation as escalation
 import autocode_goal_lifecycle as lifecycle
 import autocode_goals as goals
 import autocode_milestones as milestones
-import autocode_planner_contract as contract
 import autocode_planner_routes as routes
 import autocode_planning as planning
 import autocode_support as support
@@ -58,33 +54,28 @@ def conversation():
     }
 
 
-def structured():
-    return {
-        "contract_version": 1,
-        "kind": contract.STRUCTURED_DRAFT_KIND,
-        "goal": "Greeting CLI",
-        "requirements": ["Print a greeting"],
-        "milestones": ["Implement greeting"],
-        "parallelism": [],
-        "unresolved_questions": [],
-        "source_revision": {"requirements_revision": 1, "logical_turn_id": "turn-1"},
-        "attribution": {"role": "planner", "model": routes.SOL_PLANNER_MODEL, "reasoning_effort": "high"},
-        "freshness": {"state": "fresh", "updated_at": "2026-09-30T00:00:00Z"},
-    }
-
-
 class ProtocolTests(unittest.TestCase):
     def dispatch(self, planner=False):
-        row = protocol.new_dispatch(
-            logical_turn_id="turn-1",
-            client_request_id="request-1",
-            route=routes.MANDATED_ROUTES["planner" if planner else "requirements_gatherer"],
-        )
+        """A committed dispatch record as the retired dashboard saved it in a handoff."""
+        history = ("SAVED", "DISPATCH_PREPARED", "RESULT_CAPTURED", "REPLY_COMMITTED")
+        row = {
+            "id": ("e" if planner else "d") * 32,
+            "logical_turn_id": "turn-1",
+            "client_request_id": "request-1",
+            "route": dict(routes.MANDATED_ROUTES["planner" if planner else "requirements_gatherer"]),
+            "state": history[-1],
+            "created_at": "2026-09-30T00:00:00Z",
+            "updated_at": "2026-09-30T00:00:01Z",
+            "history": [{"state": state, "at": "2026-09-30T00:00:01Z"} for state in history],
+            "process": None,
+            "provider_identity": None,
+            "raw_result": None,
+            "result": {"sha256": "b" * 64},
+            "reply_commit_id": "reply-1",
+        }
         if planner:
             row.update(role="planner", requirements_revision=1)
-        row = protocol.transition(row, "DISPATCH_PREPARED")
-        row = protocol.transition(row, "RESULT_CAPTURED", result={"sha256": "b" * 64})
-        return protocol.transition(row, "REPLY_COMMITTED", reply_commit_id="reply-1")
+        return row
 
     def test_handoff_and_idempotent_journal_preserve_dispatch_history(self):
         doc = conversation()
@@ -164,57 +155,6 @@ class ProtocolTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 protocol.validate_handoff(candidate)
 
-    def test_recovery_never_replays_ambiguous_provider_execution(self):
-        for state in protocol.DISPATCH_STATES:
-            row = {"state": state}
-            if state == "REPLY_COMMITTED":
-                expected = "committed"
-            elif state == "RESULT_CAPTURED":
-                expected = "failed"
-            elif state in ("SAVED", "DISPATCH_PREPARED", "SAFE_NOT_DISPATCHED"):
-                expected = "retry"
-            else:
-                expected = "uncertain"
-            with self.subTest(state=state):
-                self.assertEqual(expected, protocol.recovery_action(row))
-        self.assertEqual("wait", protocol.recovery_action({"state": "PROCESS_STARTED"}, process_alive=True))
-        self.assertEqual("commit_captured", protocol.recovery_action({"state": "RESULT_CAPTURED"}, captured_valid=True))
-
-    def test_product_change_invalidates_pending_and_current_drafts(self):
-        doc = conversation()
-        doc["plan_drafts"] = [{"status": state, "freshness": {"state": "fresh"}} for state in ("current", "pending")]
-        original = deepcopy(doc)
-        contract.record_product_change(doc, detail="Also log greetings")
-        self.assertEqual(1, doc["requirements"]["revisions"][-1]["revision"])
-        self.assertTrue(all(row["freshness"]["re_review_required"] for row in doc["plan_drafts"]))
-        self.assertEqual(original["messages"], doc["messages"])
-        self.assertNotIn("approval_status", doc)
-
-
-class PortableSchemaTests(unittest.TestCase):
-    def test_installed_module_validates_without_repository_docs(self):
-        with tempfile.TemporaryDirectory() as directory:
-            package = Path(directory) / "installed_package"
-            package.mkdir()
-            source = Path(contract.__file__)
-            module_path = package / source.name
-            shutil.copy2(source, module_path)
-            schemas = package / "autocode-schemas"
-            schemas.mkdir()
-            shutil.copy2(contract.contract_schema_path(), schemas / contract.SCHEMA_RELPATH.name)
-            spec = importlib.util.spec_from_file_location("installed_planner_contract_fixture", module_path)
-            installed = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(installed)
-            self.assertEqual(structured(), installed.validate_structured_draft(structured()))
-            invalid = structured()
-            invalid["source_revision"]["requirements_revision"] = False
-            with self.assertRaises(ValueError):
-                installed.validate_structured_draft(invalid)
-
-    def test_documented_schema_matches_packaged_production_schema(self):
-        documentation = Path(__file__).resolve().parents[1] / contract.SCHEMA_RELPATH
-        self.assertEqual(json.loads(documentation.read_text()), contract.load_contract_schema())
-
 
 class ProfileTests(unittest.TestCase):
     setUp = planning_fixtures.PlanningTests.setUp
@@ -274,17 +214,6 @@ class ProfileTests(unittest.TestCase):
                 unnamed = {"engine": "opencode", "provider": "opencode", "roles": {}}
                 routes.configure_runner_profile(unnamed, SimpleNamespace(builder_model=model))
                 self.assertEqual("runner", unnamed["builder_retry"]["strong_origin"])
-
-    def test_conversation_and_visual_routes_preserve_any_explicit_model(self):
-        configured = deepcopy(routes.MANDATED_ROUTES)
-        configured["requirements_gatherer"].update(model="mimo-token-plan/mimo-v2.6-pro", reasoning_effort="medium")
-        configured["planner"].update(model="openai/gpt-6-astra", reasoning_effort="medium")
-        self.assertEqual(configured, routes.enforce_conversation_routes(configured))
-        visual = {"model": "opencode/future-flash-free", "reasoning_effort": "low", "engine": "opencode"}
-        self.assertEqual(visual, routes.select_visual_review_route(visual))
-        configured["plan_reviewer"]["model"] = configured["planner"]["model"]
-        with self.assertRaisesRegex(ValueError, "must not grade"):
-            routes.enforce_conversation_routes(configured)
 
     def test_failed_profile_builder_retains_high_and_its_authorized_retry(self):
         state = {

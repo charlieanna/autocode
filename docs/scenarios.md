@@ -46,7 +46,7 @@ Offline oracle controls (no provider, no model spend):
 python3 -m unittest tests.test_scenario_oracles
 ```
 
-Score a workspace you delivered by any route (a manual run, a dashboard run, a
+Score a workspace you delivered by any route (a manual run, an agent-driven run, a
 task worktree). The report lands in the evidence bundle:
 
 ```sh

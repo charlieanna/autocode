@@ -7,9 +7,11 @@ import shlex
 from pathlib import PurePosixPath
 
 try:
+    from . import autocode_command_environment as command_environment
     from . import autocode_project_kinds as project_kinds
     from . import autocode_python_tests as python_tests
 except ImportError:
+    import autocode_command_environment as command_environment
     import autocode_project_kinds as project_kinds
     import autocode_python_tests as python_tests
 
@@ -49,12 +51,19 @@ class Framework:
         self.invocation = invocation
         # A scope descriptor, not authority for the first-root exception in verify().
         self.test_root = test_root
+        # NAME=value the approved plan runs this runner with (autocode_plan_environment, #4327): every command
+        # derived here starts with it, as the suite does.
+        self.environment: dict[str, str] = {}
 
     @property
     def per_test(self):
         return self.name in project_kinds.PER_TEST_RUNNERS
 
     def targeted(self, test_paths):
+        """The command that runs ``test_paths`` alone, or None when this runner cannot be given them."""
+        return command_environment.prefixed(self._targeted(test_paths), self.environment) or None
+
+    def _targeted(self, test_paths):
         files = sorted(test_paths)
         if self.name == "cargo":
             # Cargo builds every test target of the package together, so its changed test files run in
@@ -126,6 +135,9 @@ class Framework:
         return None
 
     def without(self, left_out, remaining):
+        return command_environment.prefixed(self._without(left_out, remaining), self.environment) or None
+
+    def _without(self, left_out, remaining):
         """The suite without the test files ``left_out``; ``remaining`` are the project's other test files.
 
         RSpec and pytest have an option for it, which keeps the suite's own discovery and a short command

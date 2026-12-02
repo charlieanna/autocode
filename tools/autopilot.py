@@ -30,7 +30,7 @@ try:
     from . import autocode_builder_policy as builder_policy
     from . import autocode_builder_writes as builder_writes
     from . import autocode_changed_code_review_application as changed_code_review_application
-    from . import autocode_changed_code_rework as changed_code_rework
+    from . import autocode_changed_code_rework as changed_code_rework  # noqa: F401
     from . import autocode_check_refs as check_refs
     from . import autocode_check_replay as check_replay
     from . import autocode_claim_evidence as claim_evidence
@@ -94,7 +94,7 @@ except ImportError:
     import autocode_builder_policy as builder_policy
     import autocode_builder_writes as builder_writes
     import autocode_changed_code_review_application as changed_code_review_application
-    import autocode_changed_code_rework as changed_code_rework
+    import autocode_changed_code_rework as changed_code_rework  # noqa: F401
     import autocode_check_refs as check_refs
     import autocode_check_replay as check_replay
     import autocode_claim_evidence as claim_evidence
@@ -1123,10 +1123,8 @@ def _apply_result(runtime, state: RunState, stage, value, record, workspace, run
     except ValueError as error:
         raise runtime.support.Paused("PAUSED_STALE_VALIDATION", str(error)) from error
     support, goals, planning = runtime.support, runtime.goals, runtime.planning
-    # A criterion copied one string-escaping level apart is the approved one, not a change of criteria.
-    value, reworded = criteria_wording.admit(stage, value, state.get("acceptance_criteria"))
-    if reworded:
-        record["approved_wording_kept"] = sorted(set(record.get("approved_wording_kept", [])) | set(reworded))
+    # The approved criteria copied one escaping level apart, or listed by wording in a next task, are the approved ones.
+    value = criteria_wording.admit_report(stage, value, state.get("acceptance_criteria"), record)
     workflow, milestones, escalation = runtime.workflow, runtime.milestones, runtime.escalation
     dispatch, save_record, now = runtime.dispatch, runtime.save_record, runtime.now
     if continuation:
@@ -1157,7 +1155,7 @@ def _apply_result(runtime, state: RunState, stage, value, record, workspace, run
                 )
             else:
                 action = route_builder_failure(state, evidence, continuation["reason"])
-                changed_code_rework.diagnosed(state, evidence, continuation["diagnosis"], record, action)
+                decision_routes.diagnose_builder_rework(state, evidence, continuation["diagnosis"], record, action)
         return save_record(state, record)
     if stage == "resolve":
         unit_module(stage).validate(state, value, record, workspace)

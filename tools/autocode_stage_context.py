@@ -265,6 +265,12 @@ def context_packet(state: RunState, stage, state_path, *, response_schema=None):
             guidance = changed_code_rework.guidance(state, current["revision"])
             if guidance:
                 base["changed_code_investigation"] = guidance
+        try:
+            from . import autocode_proof_investigation as proof_investigation
+        except ImportError:
+            import autocode_proof_investigation as proof_investigation
+        if proof_guidance := proof_investigation.guidance(state, current["revision"]):
+            base["proof_investigation"] = proof_guidance
         repair = state.get("repair_plan") or {}
         if any(
             task.get("id") == cast(dict, state.get("current_task", {})).get("id") for task in repair.get("tasks", [])

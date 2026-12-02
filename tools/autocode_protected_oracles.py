@@ -792,6 +792,30 @@ def _per_test(original, candidate, base):
     }
 
 
+def _named_results(row) -> bool:
+    """Whether ``row`` names every outcome the per-test comparison reads (#4326).
+
+    That is ``schedule.complete_results``, except that a file or package that did not import, collect or
+    build may be among them when the runner names it as a failure (Go's ``package::[build failed]``, a
+    Python module's ``[collection]``). Its tests are hidden from every run alike; it counts as one failing
+    entry, so it is excused only when the base fails it too, and a package the change stops building is a
+    new failure. Before, one package that never built on the base made all three runs "incomplete", the
+    halves were compared with the base by whole output, which never matches, and the run ended blaming the
+    change for a failure the base already had."""
+    results = (row or {}).get("results")
+    if not isinstance(results, dict):
+        return False
+    uncollected = results.get("uncollected", results.get("collection_errors")) or []
+    failed = results.get("failed")
+    if not isinstance(uncollected, list) or not isinstance(failed, list):
+        return False
+    if not all(isinstance(name, str) for name in (*uncollected, *failed)) or not set(uncollected) <= set(failed):
+        return False
+    named = {**results, "uncollected": []}
+    named.pop("collection_errors", None)
+    return schedule.complete_results({**row, "results": named})
+
+
 def _base_explains(original, candidate, base):
     """How the authenticated base run explains the halves' identical failures, or None.
 
@@ -800,7 +824,7 @@ def _base_explains(original, candidate, base):
     replay instruments, Go, node:test, Jest, Vitest, JUnit reports and Python alike. A runner that names no
     test is compared by whole output (base_attribution.judge), as before: the original half's with its
     timing erased, and the candidate's with only passing tests' status lines and counts erased."""
-    if all(schedule.complete_results(row) for row in (original, candidate, base)):
+    if all(_named_results(row) for row in (original, candidate, base)):
         return _per_test(original, candidate, base)
     attribution = base_attribution.judge(original, base, normalize=_strip_runner_timing)
     if attribution.get("kind") != base_attribution.BASE:

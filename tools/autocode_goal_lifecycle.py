@@ -17,6 +17,7 @@ try:
     from . import autocode_assumption_ledger as assumption_ledger
     from . import autocode_auto_lane as auto_lane
     from . import autocode_component_plan as component_plan
+    from . import autocode_criteria_wording as criteria_wording
     from . import autocode_expected_exit_conflicts as expected_exit
     from . import autocode_fail_first as fail_first
     from . import autocode_plan_defects as plan_defects
@@ -29,6 +30,7 @@ except ImportError:
     import autocode_assumption_ledger as assumption_ledger
     import autocode_auto_lane as auto_lane
     import autocode_component_plan as component_plan
+    import autocode_criteria_wording as criteria_wording
     import autocode_expected_exit_conflicts as expected_exit
     import autocode_fail_first as fail_first
     import autocode_plan_defects as plan_defects
@@ -432,6 +434,8 @@ def check_planner_assumptions(state: RunState, body):
 
 def install_draft(state: RunState, body, *, origin, allow_legacy=False, changes=None, record=None, queue_human=True):
     # On the auto lane the Planner's first complete draft picks the lane; a fast one discloses the combined review.
+    # A first task listing a criterion by the plan's own wording lists it by its id.
+    body, _ = criteria_wording.name_initial_task(body)
     lane = auto_lane.choose(state, body, origin)
     body = review_routing.contract_body(state, body, combined=auto_lane.combined(lane))
     body = brief_obligations.prepare_body(state, body, origin, record)
@@ -1581,8 +1585,10 @@ def assign_task(state: RunState, decision, current, *, draft_slice=None, visual_
         raise ValueError("The bounded task needs an objective")
     body = cast(dict, state["goal_contract"])["body"]
     ids = spec["acceptance_criteria"]
-    if len(set(ids)) != len(ids) or not set(ids) <= {c["id"] for c in body["acceptance_criteria"]}:
+    if len(set(ids)) != len(ids):
         raise ValueError("Task criteria must reference the approved brief")
+    if not set(ids) <= {c["id"] for c in body["acceptance_criteria"]}:
+        raise ValueError(criteria_wording.refusal("next_task.acceptance_criteria", ids, body["acceptance_criteria"]))
     milestones = {m["id"]: m for m in body.get("milestones", [])}
     previous_batch = (state.get("current_task") or {}).get("milestone_ids", [])
     allowed = (

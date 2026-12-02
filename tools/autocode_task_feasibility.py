@@ -5,8 +5,10 @@ here. A reviewed first task must be structurally assignable before showing it.
 """
 
 try:
+    from . import autocode_criteria_wording as criteria_wording
     from . import autocode_verification_plan as verification
 except ImportError:
+    import autocode_criteria_wording as criteria_wording
     import autocode_verification_plan as verification
 
 
@@ -20,8 +22,10 @@ def first_task(body, settings, *, workspace=None, owned_paths=None):
     if not spec["objective"].strip():
         raise ValueError("The bounded task needs an objective")
     ids = spec["acceptance_criteria"]
-    if len(set(ids)) != len(ids) or not set(ids) <= {c["id"] for c in body["acceptance_criteria"]}:
+    if len(set(ids)) != len(ids):
         raise ValueError("Task criteria must reference the approved brief")
+    if not set(ids) <= {c["id"] for c in body["acceptance_criteria"]}:
+        raise ValueError(criteria_wording.refusal("initial_task.acceptance_criteria", ids, body["acceptance_criteria"]))
     milestones = {row["id"]: row for row in body.get("milestones", [])}
     owned = milestones.get(spec["milestone_id"], {})
     if milestones and (not owned or not set(ids) <= set(owned["acceptance_criteria"])):

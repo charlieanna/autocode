@@ -1,8 +1,10 @@
 """Durable Requirements Conversation handoff and dispatch records.
 
-This module is deliberately independent of the dashboard HTTP server and the
-runner.  Both sides use the same canonical schema so attaching a project is a
+This module is deliberately independent of the runner.  A handoff and the
+runner's journal use the same canonical schema, so attaching a project is a
 transfer of authority, rather than a copy of a transcript into a task string.
+Dispatch records written by the retired browser dashboard are still validated
+when a saved handoff or journal carries them.
 
 This worktree's port keeps the snapshot's HANDOFF_VERSION=1 shapes and digests
 byte-compatible while additively extending plan-draft records in the
@@ -21,7 +23,6 @@ import json
 import os
 import re
 import tempfile
-import uuid
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import UTC, datetime
@@ -382,27 +383,6 @@ def _dispatch_records(records, *, turns, planner=False):
             raise ConversationProtocolError("Planner dispatch needs its exact requirements revision and role.")
     canonical_json(result)
     return result
-
-
-def recovery_action(dispatch, *, process_alive=False, captured_valid=False):
-    """Classify retained delivery; process disappearance never permits replay.
-
-    The caller supplies verified liveness and result validation. Only a saved
-    pre-launch intent or authoritative not-dispatched receipt permits retry.
-    A validated captured result can be committed without another provider call.
-    """
-    if not isinstance(dispatch, dict) or dispatch.get("state") not in DISPATCH_STATES:
-        raise ConversationProtocolError("Dispatch recovery requires a valid receipt.")
-    state = dispatch["state"]
-    if state == "REPLY_COMMITTED":
-        return "committed"
-    if state == "RESULT_CAPTURED":
-        return "commit_captured" if captured_valid else "failed"
-    if process_alive:
-        return "wait"
-    if state in ("SAVED", "DISPATCH_PREPARED", "SAFE_NOT_DISPATCHED"):
-        return "retry"
-    return "uncertain"
 
 
 def normalize_document(document: dict, *, persist_legacy=False) -> dict:
@@ -840,84 +820,3 @@ def update_journal(run_dir: Path, callback) -> dict:
         proposed = validate_journal(proposed)
         write_private_json(path, proposed)
         return proposed
-
-
-def new_dispatch(*, logical_turn_id: str, client_request_id: str | None, route: dict) -> dict:
-    checked_identifier(logical_turn_id, "Logical turn id")
-    checked_identifier(client_request_id, "Client request id", optional=True)
-    return {
-        "id": uuid.uuid4().hex,
-        "logical_turn_id": logical_turn_id,
-        "client_request_id": client_request_id,
-        "route": _route({"requirements_gatherer": route})["requirements_gatherer"],
-        "state": "SAVED",
-        "created_at": now(),
-        "updated_at": now(),
-        "history": [{"state": "SAVED", "at": now()}],
-        "process": None,
-        "provider_identity": None,
-        "raw_result": None,
-        "result": None,
-        "reply_commit_id": None,
-    }
-
-
-def transition(dispatch: dict, state: str, **fields) -> dict:
-    """Persist a monotonic dispatch transition without fabricating evidence."""
-    if not isinstance(dispatch, dict) or dispatch.get("state") not in DISPATCH_STATES or state not in DISPATCH_STATES:
-        raise ConversationProtocolError("Dispatch transition is invalid.")
-    current = dispatch["state"]
-    allowed = {
-        "SAVED": {"DISPATCH_PREPARED", "SAFE_NOT_DISPATCHED"},
-        # DISPATCH_PREPARED may capture a result directly when the configured
-        # provider is an in-process adapter with no external dispatch boundary;
-        # recording that result before commit is what prevents duplicates.
-        "DISPATCH_PREPARED": {"PROCESS_STARTING", "SAFE_NOT_DISPATCHED", "UNCERTAIN", "RESULT_CAPTURED"},
-        "PROCESS_STARTING": {"PROCESS_STARTED", "SAFE_NOT_DISPATCHED", "UNCERTAIN"},
-        "PROCESS_STARTED": {"PROVIDER_IDENTIFIED", "RESULT_CAPTURED", "ACTIVE", "UNCERTAIN"},
-        "PROVIDER_IDENTIFIED": {"RESULT_CAPTURED", "ACTIVE", "UNCERTAIN"},
-        "ACTIVE": {"RESULT_CAPTURED", "UNCERTAIN"},
-        "RESULT_CAPTURED": {"REPLY_COMMITTED"},
-        "SAFE_NOT_DISPATCHED": {"DISPATCH_PREPARED"},
-        "UNCERTAIN": {"ACTIVE", "RESULT_CAPTURED"},
-        "REPLY_COMMITTED": set(),
-    }
-    if state != current and state not in allowed[current]:
-        raise ConversationProtocolError(f"Dispatch cannot transition from {current} to {state}.")
-    updated = deepcopy(dispatch)
-    updated.update(deepcopy(fields))
-    updated["state"] = state
-    updated["updated_at"] = now()
-    history = list(updated.get("history", []))
-    if not history or history[-1].get("state") != state or fields:
-        history.append(
-            {"state": state, "at": updated["updated_at"], **({"details": deepcopy(fields)} if fields else {})}
-        )
-    updated["history"] = history
-    return updated
-
-
-def public_delivery(dispatch: dict | None) -> dict | None:
-    if not isinstance(dispatch, dict):
-        return None
-    state = dispatch.get("state")
-    if state not in DISPATCH_STATES:
-        return None
-    status = (
-        "uncertain"
-        if state == "UNCERTAIN"
-        else "active"
-        if state == "ACTIVE"
-        else "ready"
-        if state == "REPLY_COMMITTED"
-        else "retryable"
-        if state == "SAFE_NOT_DISPATCHED"
-        else "pending"
-    )
-    return {
-        "status": status,
-        "state": state,
-        "logical_turn_id": dispatch.get("logical_turn_id"),
-        "client_request_id": dispatch.get("client_request_id"),
-        "updated_at": dispatch.get("updated_at"),
-    }

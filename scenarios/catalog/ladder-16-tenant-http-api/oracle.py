@@ -80,7 +80,7 @@ def documents_test_command(text, project):
 
 
 def check(project, scenario, run=None):
-    checks = python_change_checks(project, scenario, "app")
+    checks = python_change_checks(project, scenario, "app", run=run)
     readme = project / "README.md"
     text = readme.read_text(encoding="utf-8", errors="replace") if readme.is_file() else ""
     required = [("make_server callable", r"\bmake_server\b"), ("X-Tenant header", r"\bX-Tenant\b")]

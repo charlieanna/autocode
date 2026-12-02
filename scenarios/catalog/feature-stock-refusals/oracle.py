@@ -18,7 +18,16 @@ import tempfile
 from pathlib import Path
 
 from harness import resolver_calls
-from harness.oracle import Check, hidden_tests, non_stdlib_imports, python_tests, scratch_copy, tail, test_names
+from harness.oracle import (
+    Check,
+    hidden_tests,
+    kept_tests_check,
+    non_stdlib_imports,
+    python_tests,
+    scratch_copy,
+    tail,
+    test_names,
+)
 from harness.oracle import run as command
 
 NEW_COMMANDS = {"move", "remove"}
@@ -244,8 +253,7 @@ def check(project, scenario, run=None):
             + (f"; pass without move/remove: {vacuous}" if vacuous else ""),
         )
     )
-    missing = sorted(test_names(scenario.seed / "tests") - test_names(project / "tests"))
-    checks.append(Check("existing_tests_kept", not missing, f"removed: {missing}" if missing else ""))
+    checks.append(kept_tests_check(test_names(scenario.seed / "tests") - test_names(project / "tests"), run))
     text = (project / "README.md").read_text() if (project / "README.md").is_file() else ""
     checks.append(Check("readme_documents_move_and_remove", "stock.py move" in text and "stock.py remove" in text))
     foreign = non_stdlib_imports(project)

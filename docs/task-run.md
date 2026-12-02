@@ -641,7 +641,7 @@ entries are display only, never a report, proof, approval or authority to retry.
 The field is omitted when nothing is working. Older cores may omit the field.
 
 During spec-first Requirements chat, `phase: "requirements"` lets clients show
-the conversation without the empty task dashboard. An assistant message may
+the conversation without an empty task panel. An assistant message may
 have `streaming: true`; its text is provisional display content from the active
 Requirements attempt, never an answer, approval, report or tool receipt. Kilo
 text deltas are filtered to the current assistant message; reasoning and tool
@@ -1756,7 +1756,7 @@ to detect work changing during inspection. Missing, stale or unavailable evidenc
 keeps current requirements unchecked while retaining the old report. Human
 acceptance remains a separately authenticated requirement. The inspection never
 runs tests, changes the checkpoint, approves work or substitutes for the full
-completion gate. The dashboard uses this supported inspection for selected task
+completion gate. A client may use this supported inspection for a selected task's
 detail; list polling does not hash every project checkout.
 
 ## What a start answers before its first checkpoint
@@ -3188,8 +3188,9 @@ candidate; changed or uncertain partial candidates are preserved and refused.
 
 The CLI equivalent is `autocode checkpoint --workspace WORKTREE --run-dir RUN
 --compare CHECKPOINT`, followed by the mutually exclusive `--restore CHECKPOINT
---expected-token TOKEN --request-id ID`. The dashboard uses this supported
-interface, places confirmation in chat and comparison in the Changes pane.
+--expected-token TOKEN --request-id ID`. The terminal chat's `/diff` and `/undo`
+use this supported interface, and `/undo` asks the person to confirm against the
+comparison it shows.
 
 Each available row also names `step`, `autocode checkpoint --step CHECKPOINT`, which shows what that
 step itself changed. It is display only, like `--working`: it prints `{checkpoint_id, since,
@@ -3275,7 +3276,7 @@ inspection leaves it `null`. Starting and stopping the server is
 
 ### Conversation task provenance
 
-New dashboard attachments, including saved legacy conversations, carry a canonical
+Conversation attachments, including saved legacy dashboard conversations, carry a canonical
 `autocode.conversation-task` envelope. The full validated handoff remains in the
 task presented to workers: human and assistant messages, titles, structured drafts,
 routes and receipts are retained. Only its human messages are requirement sources;

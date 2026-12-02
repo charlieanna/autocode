@@ -12,6 +12,7 @@ from unittest import mock
 
 import autocode_change_check as change_check
 import autocode_change_review as change_review
+import autocode_multicomponent as mc
 
 
 def git(root, *args):
@@ -132,6 +133,80 @@ class ReviewTests(Project):
         self.assertTrue(cut)
         self.assertTrue(whole.startswith(part) and "other.py" not in part.split("\n")[-1])
         self.assertNotIn("X = 2", part)
+
+
+class StagingTests(unittest.TestCase):
+    """diff_text through the shared scratch-index plumbing: never `git add`, whose
+    :(exclude).autocode pathspec exits 1 wherever .autocode is ignored (AC1), and the
+    not-ignored repository keeps working for both it and _snapshot_commit (AC3)."""
+
+    def repository(self, ignored: str):
+        """One base commit, then a modified tracked file, an untracked notes/new.txt
+        holding ``hello``, and run state under .autocode/, ignored by .gitignore or .git/info/exclude."""
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "project"
+        root.mkdir()
+        (root / "calc.py").write_text("def sub(a, b):\n    return a - b\n", encoding="utf-8")
+        if ignored == "gitignore":
+            (root / ".gitignore").write_text(".autocode\n", encoding="utf-8")
+        git(root, "init", "-q")
+        git(root, "add", "-A")
+        git(root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base")
+        base = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+        if ignored == "info/exclude":
+            exclude = root / ".git" / "info" / "exclude"
+            exclude.parent.mkdir(parents=True, exist_ok=True)  # a template-less git init makes no info/
+            existing = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
+            exclude.write_text(existing + "\n.autocode\n", encoding="utf-8")
+        (root / "calc.py").write_text("def sub(a, b):\n    return b - a\n", encoding="utf-8")
+        (root / "notes").mkdir()
+        (root / "notes" / "new.txt").write_text("hello\n", encoding="utf-8")
+        (root / ".autocode").mkdir()
+        (root / ".autocode" / "run.json").write_text("x\n", encoding="utf-8")
+        return root, base
+
+    def plain_repository(self):
+        """The AC3/AC4 fixture: nothing ignores .autocode, and .autocode-ui/, __pycache__/
+        and a .pyc sit beside the modified and untracked files."""
+        root, base = self.repository("none")
+        (root / ".autocode-ui").mkdir()
+        (root / ".autocode-ui" / "state.json").write_text("{}\n", encoding="utf-8")
+        (root / "__pycache__").mkdir()
+        (root / "__pycache__" / "module.cpython-311.pyc").write_bytes(b"\x00compiled\n")
+        return root, base
+
+    def test_ac1_diff_text_ignores_gitignored_autocode(self):
+        for ignored in ("gitignore", "info/exclude"):
+            with self.subTest(ignored=ignored):
+                root, base = self.repository(ignored)
+                diff, cut = change_review.diff_text(root, base)
+                self.assertFalse(cut)
+                self.assertIn("-    return a - b", diff)
+                self.assertIn("+    return b - a", diff)
+                self.assertIn("notes/new.txt", diff)
+                self.assertIn("+hello", diff)
+                self.assertNotIn(".autocode", diff)
+
+    def test_ac3_succeeds_when_autocode_not_ignored(self):
+        root, base = self.plain_repository()
+        diff, cut = change_review.diff_text(root, base)
+        self.assertFalse(cut)
+        self.assertIn("+    return b - a", diff)
+        self.assertIn("notes/new.txt", diff)
+        self.assertIn("+hello", diff)
+        self.assertNotIn(".autocode/", diff)
+        snapshot = mc._snapshot_commit(root)
+        listing = subprocess.run(
+            ["git", "-C", str(root), "diff-tree", "-r", "--name-only", "HEAD", snapshot],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.split()
+        self.assertIn("calc.py", listing)
+        self.assertIn("notes/new.txt", listing)
+        self.assertFalse([name for name in listing if name.startswith((".autocode/", ".autocode-ui/"))])
+        self.assertFalse([name for name in listing if "/__pycache__/" in f"/{name}" or name.endswith(".pyc")])
 
 
 class ChoiceTests(unittest.TestCase):

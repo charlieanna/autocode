@@ -214,6 +214,16 @@ def intermittent(state: RunState, revision) -> bool:
     )
 
 
+def _non_abandoned_builders(state: RunState) -> int:
+    return sum(
+        1
+        for row in (state.get("stages") or [])
+        if isinstance(row, dict)
+        and (row.get("original_stage") or row.get("stage")) == "builder"
+        and not row.get("abandoned")
+    )
+
+
 def builder_round(state: RunState, revision) -> bool:
     """Before the Tester, return an open proof finding of ``revision`` to the Builder, BUILDER_ROUNDS times.
 
@@ -233,7 +243,12 @@ def builder_round(state: RunState, revision) -> bool:
     if row is None or len(row.get("builder_rounds") or []) >= BUILDER_ROUNDS:
         return False
     row.setdefault("builder_rounds", []).append(
-        {"source_revision": revision, "receipt": proof.get("path"), "at": util.now()}
+        {
+            "source_revision": revision,
+            "receipt": proof.get("path"),
+            "at": util.now(),
+            "prior_builders": _non_abandoned_builders(state),
+        }
     )
     # No review ran, so this is not a new iteration: the run's iteration limit counts review rounds.
     run_status.running(
@@ -243,6 +258,59 @@ def builder_round(state: RunState, revision) -> bool:
         next_action=f"{BUILDER_NOTE} Finding {row['id']}: {row['finding']} Proof receipt: {proof.get('path')}",
     )
     return True
+
+
+def _builder_ran_since(state: RunState, queued: dict) -> bool:
+    if isinstance(queued.get("prior_builders"), int):
+        return _non_abandoned_builders(state) != queued["prior_builders"]
+    stages = state.get("stages") or []
+    receipt = queued.get("receipt")
+    if receipt:
+        proof_idx = next(
+            (
+                idx
+                for idx in range(len(stages) - 1, -1, -1)
+                if isinstance(stages[idx], dict) and stages[idx].get("output") == receipt
+            ),
+            None,
+        )
+        if proof_idx is not None:
+            return any(
+                isinstance(row, dict)
+                and (row.get("original_stage") or row.get("stage")) == "builder"
+                and not row.get("abandoned")
+                for row in stages[proof_idx + 1 :]
+            )
+    at = queued.get("at")
+    return bool(
+        at
+        and any(
+            isinstance(row, dict)
+            and (row.get("original_stage") or row.get("stage")) == "builder"
+            and not row.get("abandoned")
+            and bool(row.get("started_at"))
+            and str(row["started_at"]) >= str(at)
+            for row in stages
+        )
+    )
+
+
+def owns_builder_round(state: RunState, revision) -> bool:
+    """True when the next Builder round is the one ``builder_round`` queued for this failing proof."""
+    proof = state.get("regression_proof") or {}
+    if not revision or proof.get("source_revision") != revision or proof.get("verdict") not in ("FAIL", "UNVERIFIED"):
+        return False
+    for row in open_rows(state):
+        rounds = row.get("builder_rounds") or []
+        last = rounds[-1] if rounds else None
+        if (
+            isinstance(last, dict)
+            and last.get("source_revision") == revision
+            and last.get("receipt") == proof.get("path")
+            and not _builder_ran_since(state, last)
+        ):
+            return True
+    return False
 
 
 def builder_rounds_taken(state: RunState) -> int:

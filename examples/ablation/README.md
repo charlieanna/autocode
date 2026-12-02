@@ -9,6 +9,8 @@ arms run on the same catalog tasks and are judged by the same oracle:
 | B | Requirements, Planner and Builder on the same routes; the fast lane's one combined check, and the Tester, on GLM-5.3 through Kilo | `scenarios/run.py run --profile claude-lean-verify` |
 | C | One Claude Code build session, one GLM-5.3 review with the tests, one repair round in the same session | `scenarios/run.py baseline` with `scenarios/harness/build_review.py` |
 
+The first results, from 2026-12-01, are in [docs/bugs/stage-ablation-paired-runs.md](../../docs/bugs/stage-ablation-paired-runs.md).
+
 `tasks.txt` holds the 28 tasks of the lane and triage comparisons; `oss.txt` holds the 8 real-repository bug
 fixes from #4296.
 

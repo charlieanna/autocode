@@ -73,9 +73,21 @@ class ConversationPolicyTests(unittest.TestCase):
         second = {**human, "id": "second", "logical_turn_id": "second", "client_request_id": "second"}
         assistant = {**second, "role": "assistant", "speaker": "Requirements", "in_reply_to": human["logical_turn_id"]}
         route = seed["configured_routes"]["requirements_gatherer"]
-        dispatch = protocol.new_dispatch(
-            logical_turn_id=human["logical_turn_id"], client_request_id=human["client_request_id"], route=route
-        )
+        dispatch = {
+            "id": "d" * 32,
+            "logical_turn_id": human["logical_turn_id"],
+            "client_request_id": human["client_request_id"],
+            "route": route,
+            "state": "SAVED",
+            "created_at": "now",
+            "updated_at": "now",
+            "history": [{"state": "SAVED", "at": "now"}],
+            "process": None,
+            "provider_identity": None,
+            "raw_result": None,
+            "result": None,
+            "reply_commit_id": None,
+        }
         plan = {
             "id": "plan",
             "revision": 1,
