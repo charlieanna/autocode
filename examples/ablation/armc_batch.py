@@ -1,4 +1,8 @@
-"""Run arm C (build_review.py as a plain agent) on each scenario once, resuming what is missing."""
+"""Run a plain-agent arm on each scenario once, resuming what is missing.
+
+Arm C by default (build_review.py). ``--script build_check.py`` runs arm D, and with the agent arguments
+``--plan-scenario {scenario}`` arm E; ``{scenario}`` in an agent argument is each scenario's id.
+"""
 
 import argparse
 import os
@@ -16,7 +20,8 @@ def done(out, scenario, label):
 
 
 def launch(scenario, a):
-    agent = f"{REPO}/.venv/bin/python {REPO}/scenarios/harness/build_review.py {{project}} " + " ".join(a.agent_args)
+    arguments = " ".join(a.agent_args).replace("{scenario}", scenario)
+    agent = f"{REPO}/.venv/bin/python {REPO}/scenarios/harness/{a.script} {{project}} {arguments}"
     cmd = [
         *PRIV,
         str(REPO / ".venv/bin/python"),
@@ -42,6 +47,7 @@ p = argparse.ArgumentParser()
 p.add_argument("list", type=Path)
 p.add_argument("--out", type=Path, required=True)
 p.add_argument("--label", default="armc")
+p.add_argument("--script", default="build_review.py", help="the agent script in scenarios/harness")
 p.add_argument("--jobs", type=int, default=3)
 p.add_argument("--timeout-minutes", type=int, default=45)
 p.add_argument("agent_args", nargs="*")
