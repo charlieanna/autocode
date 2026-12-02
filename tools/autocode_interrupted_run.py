@@ -18,6 +18,11 @@ Pure: the state and the need in, a need out.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .autocode_run_state import RunState
+
 # The pauses a stopped run process leaves (autocode_stop_explanations has each one's text).
 INTERRUPTED = frozenset({"PAUSED_CONTROLLER_EXIT", "PAUSED_PROCESS_CLEANUP", "PAUSED_STAGE_ABANDONED"})
 RESUME = "--resume-paused"
@@ -25,7 +30,7 @@ RESUME = "--resume-paused"
 PLAIN_FIELDS = frozenset({"kind", "reason", "action"})
 
 
-def settle(state: dict, need: dict, host_causes) -> dict:
+def settle(state: RunState, need: dict, host_causes) -> dict:
     """``need``, or ``continue`` with ``--resume-paused`` when it is a plain resume of an interrupted run.
 
     ``host_causes`` are the stop-reason phrases of a host that refuses to start a provider at all
