@@ -1850,6 +1850,17 @@ class TaskRunErrorDetailTests(unittest.TestCase):
         short = self.REASON + "\nNext command: autocode --resume-paused"
         self.assertEqual(f"answer exited 2: {short}", self.failure(stderr=short))
 
+    def test_a_refusal_after_a_notice_leads_the_message(self):
+        # A new run's start prints the engine it takes, then the refusal. Agents read the first line as the
+        # cause, told the person to run setup again, and never saw that a process held the run (#4357).
+        notice = (
+            "Engine for this run: Claude Code. Claude Code is connected and is used when no default_provider is set."
+        )
+        refusal = "autocode: Existing run process 1152 is active; leave it untouched"
+        message = self.failure(stderr=f"{notice}\nRemoved the empty run directory; no run was saved.\n{refusal}\n")
+        self.assertTrue(message.startswith(f"answer exited 2: {refusal} … "), message)
+        self.assertIn(notice, message)
+
 
 class TaskRunTimeoutDetailTests(unittest.TestCase):
     """A call that outlives its limit keeps the output that reached the caller before it (#992)."""

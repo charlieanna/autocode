@@ -31,8 +31,11 @@ that say what happens next, unchanged: `status`, `done`, `pause_category`,
 `pause_category_label`, `needs`, `next_command`, `workflow`, `stop_reason`,
 `worktree` (where the run changes files), `pause` (the pause a working run
 offers) and `pull_request` (a finished run's pull request step), with the `progress` line, the `explanation`, the `run_dir`, and, while a plan
-waits for approval, the `plan` as `autocode --show-goal` prints it. The agent
-shows you these at each stop.
+waits for approval, the `plan`: the plan's own terms as the status view's
+`displayed_plan.review_markdown` holds them (what it delivers, each criterion and the test that
+proves it, the tests it replaces, scope and limits), with none of the runner's records. The run
+directory, request ids, hashes and the contract diff that `autocode --show-goal` also prints stay
+there and in `status --full` (#4363). The agent shows you these at each stop.
 
 The summary's `token` is the token the stop's step takes, whichever the stop (`needs.token`
 for an approval, `needs.resolver_token` for an answer), and `token_variable` names the
@@ -126,8 +129,10 @@ the status again, with a wait (`--wait SECONDS`, MCP `wait_seconds`) shorter tha
 the agent's own tool time limit, until `working` is false, then act on that stop.
 For example, Cursor moves a shell command to the background after 30 seconds, so
 `--wait 25` there; Claude Code's Bash tool allows two minutes by default, so up to
-`--wait 100`. The MCP route is free of the shell's limit; keep `wait_seconds` under
-the client's own tool-call limit.
+`--wait 100`. The MCP route is free of the shell's limit, and one MCP call waits at
+most 50 seconds whatever `wait_seconds` asks, under the 60-second tool limit of Claude
+Code and Codex (#4360). After a call that timed out, failed or was interrupted, read
+the status before saying anything about the run: the decision may have gone through.
 Every advancing call takes the same wait, so a short task can still finish in one
 call. While a run works, a call that would advance it again, its evidence, and a
 new start in the same workspace are refused, never queued. The background process
@@ -211,9 +216,9 @@ the reason on stderr:
 ```sh
 autocode agent-step start "Add a --json flag to the report command"
 autocode agent-step status --wait 25
-AUTOCODE_RESOLVER_TOKEN=TOKEN autocode agent-step answer QUESTION_ID "Use snake_case keys" --token -
+autocode agent-step answer QUESTION_ID "Use snake_case keys" --token TOKEN
 autocode agent-step revise "Keep the old text output as the default"
-AUTOCODE_APPROVE_GOAL_TOKEN=TOKEN autocode agent-step approve -
+autocode agent-step approve TOKEN
 autocode agent-step continue
 autocode agent-step pause
 autocode agent-step resume
@@ -222,9 +227,12 @@ autocode agent-step follow-up "Also document the flag in the README"
 ```
 
 `--workspace PATH` (default: the current directory) selects the repository and
-`--run-dir RUN` the run when the workspace has more than one. A token argument of
-`-` reads from the variable the view's `next_command` names (or from standard
-input when that variable is unset), which keeps it out of the process list.
+`--run-dir RUN` the run when the workspace has more than one. The skill passes a token
+as the step's argument, so each of its commands starts with `autocode agent-step` and
+one Claude Code permission rule, `Bash(autocode agent-step:*)`, covers them; `autocode
+setup` offers to add it with `mcp__autocode` (#4359). A token is the lock on what the
+person was shown, not a secret: a token argument of `-` is still read from the variable
+the view's `next_command` names (or from standard input when that variable is unset).
 Engine and model flags for a new run follow `--` on `start`
 (`autocode agent-step start "..." -- --engine codex`). `python -m autocode_cli.autocode_agent_step`
 runs the same command line.
@@ -268,8 +276,8 @@ codex mcp add autocode -- autocode mcp
 Use the MCP server from Codex rather than the skill. The skill's steps start and supervise
 model processes, which Codex's sandbox refuses ("Cannot enumerate provider processes"), so
 each step would have to run outside the sandbox; the MCP server runs outside it already.
-Keep `wait_seconds` below Codex's tool timeout for the server (`tool_timeout_sec`, 60 seconds
-unless you set it). To try it without changing Codex's configuration:
+One call waits at most 50 seconds, below Codex's tool timeout for the server (`tool_timeout_sec`,
+60 seconds unless you set it). To try it without changing Codex's configuration:
 
 ```sh
 codex exec -c 'mcp_servers.autocode.command="autocode"' \
@@ -325,11 +333,14 @@ vendor review the diff and those results. It writes nothing in your folder but i
 - MCP: `autocode_verify` with `{"producer": "codex", "wait_seconds": 50}`, then with `{"check": CHECK}`.
 
 `producer` is the tool that wrote the change: the agent passes its own when it made it, so the review
-is by another vendor (Claude Code is also recognized without it). The check works in a process of its
+is by another vendor (Claude Code is also recognized without it), and `person` when you made it. When no
+tool of another vendor is signed in, the first signed-in tool reviews it anyway and the report says it is
+the same vendor (`review.same_vendor`), so a machine with only Claude Code still gets a review (#4362). The check works in a process of its
 own, like a run, so no call waits longer than `wait`. It ends `done` with `report` (the tests the change
 breaks as `regressions`, changed tests that fail, the review's `findings`, and what it could not
 establish as `unverified`) and `defects`, its count of the tests it breaks, failing changed tests and
-blocking findings; or `failed` with `error` when it could not check (not a Git checkout, an unknown
+blocking findings, and `outcome`: `defects`, `no_defects`, or `not_checked` when no test shows the
+change and no model reviewed it, with `defects` then null rather than 0; or `failed` with `error` when it could not check (not a Git checkout, an unknown
 base). The agent tells you the defects and fixes them only when you ask: fixing is a task, planned and
 approved like any other.
 

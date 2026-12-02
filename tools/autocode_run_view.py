@@ -28,6 +28,7 @@ try:
     from . import autocode_current_behavior as current_behavior
     from . import autocode_interaction_timing as interaction_timing
     from . import autocode_internal_failure_view as operational_block
+    from . import autocode_open_work as open_work
     from . import autocode_operational_block as operational_denial
     from . import autocode_plan_only as plan_only
     from . import autocode_runner_check as runner_check
@@ -40,6 +41,7 @@ except ImportError:
     import autocode_current_behavior as current_behavior
     import autocode_interaction_timing as interaction_timing
     import autocode_internal_failure_view as operational_block
+    import autocode_open_work as open_work
     import autocode_operational_block as operational_denial
     import autocode_plan_only as plan_only
     import autocode_runner_check as runner_check
@@ -72,6 +74,7 @@ try:
     from . import autocode_finding_rescope as finding_rescope
     from . import autocode_goals as goals
     from . import autocode_implementation_discrepancy as implementation_discrepancy
+    from . import autocode_interrupted_run as interrupted_run
     from . import autocode_job_end as job_end
     from . import autocode_job_time_view as job_time_view
     from . import autocode_liveness as liveness_policy
@@ -153,6 +156,7 @@ except ImportError:
     import autocode_finding_rescope as finding_rescope
     import autocode_goals as goals
     import autocode_implementation_discrepancy as implementation_discrepancy
+    import autocode_interrupted_run as interrupted_run
     import autocode_job_end as job_end
     import autocode_job_time_view as job_time_view
     import autocode_liveness as liveness_policy
@@ -791,6 +795,12 @@ def view(
                         }
                     ),
                 }
+                if state.get("status") == "AWAITING_GOAL_APPROVAL" and workspace is not None:
+                    # Unmerged work of another task that changes this plan's files is not in this one.
+                    other = open_work.found(workspace, open_work.plan_paths(contract["body"]))
+                    if other:
+                        result["displayed_plan"]["other_open_work"] = other
+                        result["displayed_plan"]["other_open_work_note"] = "\n".join(open_work.note(other))
                 if (
                     state.get("status") == "AWAITING_GOAL_APPROVAL"
                     and run_dir is not None
@@ -2121,5 +2131,6 @@ def needs(
                 need["parallel_retry_unavailable"] = (
                     "The selected Builder retry is no longer admissible. Review the available member actions."
                 )
-        return need
+        # A plain resume of a run whose own process was stopped is AutoCode's to take (#4358).
+        return interrupted_run.settle(state, need, [phrase for phrase, _ in stop_explanations.HOST_CAUSES])
     return {"kind": "continue"}

@@ -30,6 +30,7 @@ try:
     from . import autocode_repair_effort as repair_effort
     from . import autocode_review_effort as review_effort
     from . import autocode_roles as roles
+    from . import autocode_stage_backend as stage_backend
     from . import autocode_stage_choices as stage_choices
     from . import autocode_util as util
 except ImportError:
@@ -38,6 +39,7 @@ except ImportError:
     import autocode_repair_effort as repair_effort
     import autocode_review_effort as review_effort
     import autocode_roles as roles
+    import autocode_stage_backend as stage_backend
     import autocode_stage_choices as stage_choices
     import autocode_util as util
 
@@ -350,10 +352,7 @@ def _launch_names(active: dict) -> tuple[str, str]:
     launch = active.get("launch_route")
     route: dict = launch if isinstance(launch, dict) else {}
     model = str(route.get("model") or active.get("model") or "").strip()
-    backend = next(
-        (str(value) for value in (active.get("provider"), route.get("provider"), active.get("engine")) if value),
-        "",
-    )
+    backend = stage_backend.name(active) or ""
     return stage_choices.BACKEND_LABELS.get(backend, ""), model
 
 

@@ -613,7 +613,8 @@ class ProjectedControllerPauseTests(unittest.TestCase):
 
         dead_view = self.render_view(dead)
         self.assertEqual("PAUSED_CONTROLLER_EXIT", dead_view["status"])
-        self.assertEqual("resume", dead_view["needs"]["kind"])
+        # A controller that exited is AutoCode's to resume, not a person's (#4358).
+        self.assertEqual(("continue", "--resume-paused"), (dead_view["needs"]["kind"], dead_view["needs"]["action"]))
         self.assertIn("--resume-paused", dead_view["next_command"])
         with patch.object(processes, "process_table", return_value={}):
             dead_row = next(item for item in runs.rows(self.workspace) if item["name"] == "dead")

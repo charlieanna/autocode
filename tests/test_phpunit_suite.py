@@ -111,7 +111,9 @@ class DetectionTests(unittest.TestCase):
         framework = detect(SEED)
         self.assertEqual(("phpunit", "vendor/bin/phpunit"), (framework.name, framework.suite))
         self.assertFalse(framework.per_test)  # judged by the suite's exit code, as Maven is
-        self.assertIsNone(framework.targeted(["tests/PagerTest.php"]))
+        # A changed test file runs in PHPUnit's own suite, whose JUnit report names each test (#4364).
+        self.assertEqual("vendor/bin/phpunit", framework.targeted(["tests/PagerTest.php"]))
+        self.assertIsNone(framework.targeted(["README.md"]))
 
     def test_phpunits_configuration_or_its_package_is_enough(self):
         bare = '{"name": "acme/pager"}\n'

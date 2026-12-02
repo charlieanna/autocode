@@ -60,6 +60,70 @@ PR template asks for an entry here; a change without one is incomplete.
 - **The agent conformance check reads a phrase as words.** An agent that wrote "lines-only" or bolded the
   phrase no longer fails a check for "lines only"; a phrase with symbols, such as `--json`, must still appear as
   written ([Agent conformance](docs/agent-conformance.md)).
+- **Requirements asks a vague request's forks in its first round (#4365).** The conversation rules told Requirements
+  to ask the forks only "once the change is named", while the Requirements prompt told it to ask them beside the
+  reading question; it followed the first, so "make the cart better" took three rounds of questions, each taken
+  at its recommended default. Both now say to ask the forks of the recommended reading in the same reply, and
+  not to ask about behavior the request leaves unchanged. On Claude Sonnet 5.5 at medium, the same request in
+  the same project went from three question rounds to one (three questions), then the understanding check.
+- **The skill's update advice installs a version that has its steps (#4361).** The skill follows master, and
+  `pipx upgrade autocode-supervisor` reinstalled 0.11.1, whose `agent-step` lacks `pause`, `verify`, `changes`
+  and others. It now says `pipx install --force git+https://github.com/charlieanna/autocode`. Master reports
+  `0.12.0.dev0`, so a master install and the 0.11.1 release no longer print the same version.
+- **Plan approval names other open work on the same files.** Each task starts from the project's committed HEAD,
+  so two unmerged tasks that change one file conflict when both merge, and the person approving the second plan
+  could not tell. The approval screen, the agent's `plan` and the status view's `displayed_plan.other_open_work`
+  now list each other `autocode/` branch not merged into the plan's base, and each other task worktree's
+  uncommitted files, that change a path the plan may change (`autocode_open_work`, read from Git alone).
+- **The plan an agent shows is the plan itself (#4363).** `agent-step` and the MCP server returned the plan as
+  `--show-goal` prints it: 26 KB for one small plan, with the run directory, request ids, call counts, hashes and
+  a contract diff, so agents paraphrased it and the person approved the paraphrase. `plan` is now the view's
+  `displayed_plan.review_markdown` for the token the person approves (7 KB there); the full brief stays in
+  `--show-goal` and `status --full`.
+- **A plan that replaces a test it also guards goes back to the Planner (#4363).** A plan listed two existing
+  tests under one criterion's `supersedes` (the Builder may rewrite or remove them) while two guards kept them
+  passing unchanged; the Plan Reviewer's note was non-blocking, so the person was shown "Replaces existing test"
+  on tests the plan protects and asked to settle it. The draft is now refused at install and by
+  `autocode report-check`, naming the criterion and the guard. On the 23 distinct saved plans on the audit
+  machine it refuses one, the reported plan.
+- **`autocode verify` no longer reports "0 defects" for a change nothing checked (#4362).** On a machine with only
+  Claude Code signed in, a change Claude Code wrote was never reviewed, and an untested change then read
+  `defects: 0`. The first signed-in tool now reviews it when no other vendor can, and the report says it is the
+  same vendor (`review.same_vendor`); `--producer person` (MCP and `agent-step verify` too) says the person wrote
+  the change, so any tool reviews it independently. The report's new `outcome` is `defects`, `no_defects` or
+  `not_checked`, and the agent step's `defects` is null rather than 0 when the check could look at nothing.
+- **An answer to Requirements no longer replaces the request (#4367).** While Requirements asked which
+  reading the person meant, its report had no requirements yet, so the newest answer became the run's task:
+  "Add a way to change the quantity of an item" was planned, and its branch named, as "Leave add() as is: apple
+  becomes quantity 3". A reply now becomes the task only while Requirements has named no job (a greeting or
+  small talk), so the branch, the plan and the goal keep the person's request.
+- **The run's evidence names the tool that ran each stage (#4366).** A run on Claude Code reported every
+  stage's engine as "opencode", the route family it launched through, and an agent told the person the engine
+  they chose had been ignored. The usage accounting, the evidence report's attempt table, the activity log and
+  the live chat log now read one answer (`autocode_stage_backend`) and show "Claude Code", "Codex", "Gemini CLI"
+  and so on; the attempt row's `engine` field is unchanged and a new `backend` field holds the name.
+- **Claude Code no longer asks before every AutoCode step (#4359).** The skill passed each token as an
+  environment prefix (`AUTOCODE_APPROVE_GOAL_TOKEN=… autocode agent-step approve -`), which no permission rule
+  matches, so every answer and approval asked again. Its steps now pass the token as an argument and start with
+  `autocode agent-step`, and `autocode setup` offers to add `Bash(autocode agent-step:*)` and `mcp__autocode`
+  to Claude Code's `settings.json`.
+- **An MCP call never outlives the client's tool limit (#4360).** One call waits at most 50 seconds, whatever
+  `wait_seconds` asks; Claude Code ended a 100-second approval call at 60 and the agent misread the run. The
+  skill and the MCP instructions now say to read the status after a step that timed out or was interrupted.
+- **Acceptance tests in a Maven, Gradle or PHPUnit project run before the build (#4364).** These build tools
+  choose tests by class, so a changed test file could not be given to them and the proof paused with "no test
+  command runs these files", asking the person for a `--test-command`. A changed test file of theirs now runs in
+  the project's own suite, and the JUnit XML that run writes names each test's outcome.
+- **A run outlives the agent call that started it, and a run whose process was stopped continues without
+  the person (#4358).** The background drive of `autocode agent-step` was a child of the call, so an agent that
+  killed the call (Esc, a closed terminal) killed the run; it is now started through a launcher that exits at
+  once. A plain resume after the run's own process was stopped (`PAUSED_CONTROLLER_EXIT`,
+  `PAUSED_PROCESS_CLEANUP` other than a host's refusal to start a provider, `PAUSED_STAGE_ABANDONED`) is now
+  `continue` in the status view, so clients take it instead of showing the person `--resume-paused`.
+- **An agent's first status check no longer kills the run it just started (#4357).** The start's process scan
+  read `autocode agent-step status --run-dir RUN` as a competing runner and refused the start ("Existing run
+  process N is active"). `agent-step` and `mcp`, like `chat`, are now read as viewers. A failed start's message
+  leads with the refusal instead of the engine notice, which agents had taken for the cause.
 - **Hard-sweep recovery, provider format-error attribution, and timed-out spend recording.** When an approved execution stage cannot satisfy agreed acceptance criteria within Planner-chosen `affected_paths` or file restrictions, `investigate_stuck` now offers bounded `recommendation="replan"` (returning the contract to `draft_plan` and `review_plan` for exact-token re-approval while keeping user-worded requirements and constraints protected), drops incomplete optional `probe` fields on `pause` rather than burning a repair launch, and aligns `autocode report-check` with runner admission on `investigate_stuck`. Non-JSON final messages from `claude`, `agy`, `gemini`, `opencode`, and `kilocode` now name the actual provider instead of `"OpenCode final message..."`, and `autocode_arena` and `examples/claude-provider/real_repo_sweep.py` now persist `status.json` and `spent_usd` when an attempt times out.
 - **Built-in `--engine` parity (`agy`, `gemini`), bare-slug `autocode models` catalogue, and synchronous `agent-step start` option validation.** `--engine` now accepts `agy` and `gemini` alongside `claude` across the main CLI, `autocode doctor`, `autocode models`, `autocode stages`, and `autocode chat` (mapping each to its built-in facade provider, while hinting `--provider kilocode` if `--engine kilocode` is typed). `autocode models` now lists bare-slug models from single-vendor backends (`agy`, `claude`, `gemini`) instead of printing `(none)`, and `agent-step start` / `autocode_start` validates start flags synchronously before creating launch records or spawning a background worker.
 - **Agent-step skill (`zsh` compatibility), MCP guardrails, concurrent worktree start refusal, and stdin token fallback.** Replaced `STEP="autocode agent-step"` / `$STEP` in `SKILL.md` and `docs/agent-step.md` with literal `autocode agent-step` so commands no longer fail with exit 127 under macOS `zsh`; added bounded polling, token secrecy, and `retry_job`/recovery anti-shell-bypass guidance in both `SKILL.md` and MCP instructions. `agent-step start` / `autocode_start` now refuses a concurrent start while another run is working in a task or issue worktree; `agent-step` `-` token arguments fall back to stdin when the environment variable is unset; and MCP multi-run errors name `run_dir` instead of `--run-dir RUN`.

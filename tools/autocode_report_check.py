@@ -361,6 +361,8 @@ def _check_planning(stage: str, data: dict[str, Any], spec: dict[str, Any], erro
             errors.append(refused)
         if refused := superseded_tests.superseded_twice(contract.get("acceptance_criteria")):
             errors.append(refused)
+        if refused := superseded_tests.kept_and_replaced(contract.get("acceptance_criteria")):
+            errors.append(refused)
         if refused := verification_plan.scaffolding_refusal(spec.get("workspace") or "", contract):
             errors.append(refused)
         if refused := expected_exit.refusal(*expected_exit.contract_rows(contract)):

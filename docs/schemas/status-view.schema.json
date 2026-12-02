@@ -947,6 +947,7 @@
           "properties": {
             "review_summary_markdown": {"type": "string", "description": "Bounded overview generated from the same sealed canonical plan: proposed approach, stages, scope, missing estimates, decisions and approval status. Display only; never sufficient for approval without the complete review_markdown."},
             "review_markdown": {"type": "string", "description": "Core-generated readable material terms of this exact canonical plan, without file front matter, approval tokens or opaque runner records; never parsed as action authority."},
+            "other_open_work_note": {"type": "string", "description": "With other_open_work: the lines a person reads beside the plan (autocode_open_work.note), so a client shows them without formatting the rows itself. Display only."}, "other_open_work": {"type": "array", "description": "Present at plan approval when another open AutoCode task in this project (an unmerged autocode/ branch, or another task worktree's uncommitted files) changes a path this plan may change; this plan starts without that work, so merging both may conflict. Read from Git alone (autocode_open_work); display only, never action authority.", "items": {"type": "object", "required": ["branch", "worktree", "files"], "properties": {"branch": {"type": ["string", "null"]}, "worktree": {"type": ["string", "null"]}, "files": {"type": "array", "items": {"type": "string"}}}}},
             "suite_reports": {
               "type": "array",
               "maxItems": 8,

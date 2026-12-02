@@ -342,6 +342,29 @@ class Gate(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no original-test gate"):
             superseded.validate({"settings": {}}, [{**valid, "supersedes": [ENTRY]}])
 
+    def test_a_test_the_plan_also_guards_is_not_replaced(self):
+        # #4363: AC1 replaced two tests that AC7 and AC8 guarded; the Plan Reviewer's note was non-blocking,
+        # and the plan reached the person with "Replaces existing test" on tests it also kept.
+        replacing = {
+            "id": "AC1",
+            "verification_method": "test: test_fifty_dollar_order_pays_standard_fee",
+            "supersedes": [ENTRY],
+        }
+        for method in (
+            f"guard: {ENTRY['test']}",
+            f"guard: tests/test_shipping.py::{ENTRY['test']}",
+            f"guard: tests.test_shipping.T.{ENTRY['test']}",
+        ):
+            with self.subTest(method=method):
+                criteria = [replacing, {"id": "AC7", "verification_method": method}]
+                refused = superseded.kept_and_replaced(criteria)
+                self.assertIn("guard AC7 keeps it passing unchanged", refused)
+                with self.assertRaisesRegex(ValueError, "guard AC7 keeps it"):
+                    superseded.validate(self.state, criteria)
+        other = [replacing, {"id": "AC7", "verification_method": "guard: test_small_order_pays_fee"}]
+        self.assertIsNone(superseded.kept_and_replaced(other))
+        superseded.validate(self.state, other)
+
     def test_builder_context_names_the_superseded_tests(self):
         self.approve([ENTRY])
         packet = guard.context(self.state["settings"], ["tests/"], self.state)

@@ -14,14 +14,16 @@ decisions are the person's, never yours.
 Every step is one `autocode agent-step` command. Each of your commands may run
 in a new shell, and shells such as `zsh` do not word-split variables, so never
 store the command in a shell variable — write it out in every command
-(`autocode agent-step status ...`), and put a token variable on the same line as
-its command (`AUTOCODE_RESOLVER_TOKEN=TOKEN autocode agent-step answer ...`).
+(`autocode agent-step status ...`). Pass a token as the step's argument, as written
+below, so every step starts with `autocode agent-step` and one permission rule covers
+them all (`autocode setup` offers to add it to Claude Code).
 
 If `autocode` is not found, tell the person to install it once
 (`pipx install autocode-supervisor`, then `autocode setup`) and stop. If
-`autocode agent-step` is refused with "unrecognized arguments", their AutoCode is
-older than this skill: ask them to update it (`pipx upgrade autocode-supervisor`,
-or `brew upgrade autocode`) and stop. If
+`autocode agent-step` is refused with "unrecognized arguments" or "invalid choice", their
+AutoCode is older than this skill, which follows AutoCode's main branch: ask them to install
+that once (`pipx install --force git+https://github.com/charlieanna/autocode`), since the
+published release can be older than the skill, and stop. If
 `AUTOCODE_PYTHON` is set, run `"$AUTOCODE_PYTHON" -m autocode_cli.autocode_agent_step`
 in place of `autocode agent-step`. In Codex, run the steps outside its sandbox, which refuses the model processes they
 start and supervise, or use AutoCode's MCP server instead (`codex mcp add autocode -- autocode mcp`).
@@ -112,9 +114,9 @@ Builder can take several minutes, so expect to repeat the wait. If several
 consecutive waits pass with unchanged `progress`, report the current `progress`
 and `run_dir` to the person and ask whether to keep waiting or pause rather than
 looping indefinitely. If your client
-has AutoCode's MCP server (`autocode mcp`), its `autocode_status` tool takes the
-same wait as `wait_seconds`, free of the shell's limit (keep it under the
-client's own tool-call limit).
+has AutoCode's MCP server (`autocode mcp`), its tools take the same wait as
+`wait_seconds`, and one call waits at most 50 seconds, under the 60-second tool
+limit of Claude Code and Codex: call `autocode_status` again while `working` is true.
 
 While you wait, report `progress` only when it changes (for example
 "Planner working"), in one short line. Every advancing step (`approve`,
@@ -164,11 +166,11 @@ Then, by `needs.kind`:
   `needs.resolver_token` from the summary they saw:
 
   ```sh
-  AUTOCODE_RESOLVER_TOKEN=TOKEN autocode agent-step answer QUESTION_ID "THEIR ANSWER" --token -
+  autocode agent-step answer QUESTION_ID "THEIR ANSWER" --token TOKEN
   ```
 
   When the person answers several questions of the same list, pass them in one step,
-  under the same token: `answer ID "ANSWER" --and ID2 "ANSWER2" --token -`. When
+  under the same token: `answer ID "ANSWER" --and ID2 "ANSWER2" --token TOKEN`. When
   the person replies *"default"* or otherwise tells you to use the recommended
   defaults (for example, *"use the recommended defaults"*, or *"default for #1,
   do X for #2"*), expand each named question's non-empty `proposed_default` into
@@ -195,7 +197,7 @@ Then, by `needs.kind`:
   finish it, has not approved a plan they have not read: leave it waiting for them.
 
   ```sh
-  AUTOCODE_APPROVE_GOAL_TOKEN=TOKEN autocode agent-step approve -
+  autocode agent-step approve TOKEN
   ```
 
   If they want changes instead, pass on their words; AutoCode drafts a revised
@@ -226,7 +228,10 @@ Then, by `needs.kind`:
   when no step exists, and stop.
 
 A refused step changes nothing. If AutoCode rejects a token, read `autocode agent-step status`
-again and show the person the current stop.
+again and show the person the current stop. After a step that timed out, failed or
+was interrupted (the person pressed Esc, your tool limit ended it), read
+`autocode agent-step status` before you tell the person anything about the run: the
+decision may have gone through, and the run may be working in the background.
 
 ## When it is done
 
@@ -275,7 +280,8 @@ uncommitted or on a branch), run a check. It is not a run: no plan, no approval,
 and it changes no file. It runs the project's tests on `HEAD` and on the change,
 then has another vendor's model review the diff. Name your own tool with
 `--producer` (`claude`, `codex`, `agy` or `gemini`) when you wrote the change, so
-the reviewer is of another vendor; add `--base REF` to compare with a branch.
+the reviewer is of another vendor, and `--producer person` when the person wrote it;
+add `--base REF` to compare with a branch.
 
 ```sh
 autocode agent-step verify --producer claude --wait 50
@@ -288,7 +294,9 @@ the `check` it printed:
 autocode agent-step verify --check CHECK --wait 50
 ```
 
-When `state` is `done`, report `defects` and, from `report`: the tests the change
+When `state` is `done` and `outcome` is `not_checked`, tell the person the change
+was not checked (no test shows it and no model reviewed it), never that it has no
+defects. Otherwise report `defects` and, from `report`: the tests the change
 breaks (`regressions`), changed tests that fail (`failing_changed_tests`), the
 review's `findings` with their file and line, and what it could not establish
 (`unverified`, and `review.unverified`). Say plainly when no test shows the change

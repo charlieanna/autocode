@@ -91,7 +91,7 @@ def opener(state: RunState):
 def adopt_reply(state: RunState):
     """Until Requirements finds work in the conversation, the person's newest reply becomes the task."""
     report = (state.get("requirements_handoff") or {}).get("report")
-    if not _first_conversation(state) or not isinstance(report, dict) or report.get("requirements"):
+    if not _first_conversation(state) or not isinstance(report, dict) or _found_work(report):
         return False
     # Answering one of several questions waits for the rest, which stay with this report.
     if state.get("pending_questions"):
@@ -109,6 +109,15 @@ def adopt_reply(state: RunState):
     task_input.assign(state, text)
     state.update({"next_stage": STAGE, "phase": "DISCOVERING"})
     return True
+
+
+def _found_work(report: dict) -> bool:
+    """Requirements found work in the request: it named a job or stated a requirement.
+
+    While it asks which reading the person means (#4367), its requirements are still empty, but it has
+    named the job; a reply then answers its question about the request and never replaces the request.
+    A greeting or small talk is ``job: none`` with nothing gathered."""
+    return bool(report.get("requirements")) or str(report.get("job") or "none") != "none"
 
 
 def after_answers(state: RunState, *, queue) -> None:

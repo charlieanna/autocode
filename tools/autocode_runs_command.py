@@ -96,6 +96,10 @@ def _bucket(need: str | None, status: str | None, *, new_run_required: bool = Fa
         return SETTLED
     if need and need != "continue":
         return NEEDS
+    if need == "continue" and status not in WORKING_STATUSES:
+        # A paused run whose next step is AutoCode's own, such as resuming after its process was stopped
+        # (#4358): nothing takes that step until someone continues it, so it is not settled.
+        return NEEDS
     return WORKING if status in WORKING_STATUSES else SETTLED
 
 

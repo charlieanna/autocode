@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -163,6 +164,13 @@ def subcommands(parser: argparse.ArgumentParser) -> set[str]:
     }
 
 
+def assert_person_plan(case, planned):
+    """The plan an agent shows unchanged is the plan's own terms, not the runner's brief (#4363)."""
+    case.assertIn("## Acceptance criteria", planned["plan"])
+    for internal in ("Approval token:", planned["run_dir"], "Resolver request", "sha256"):
+        case.assertNotIn(internal, planned["plan"])
+
+
 class StepCommandLine(unittest.TestCase):
     """Runs the step's command line in ``self.workspace`` with ``self.env``, as the skill does."""
 
@@ -200,6 +208,14 @@ class SkillCommandLineTests(StepCommandLine):
 
     def test_the_skill_drives_a_run_through_a_question_and_plan_approval_to_its_evidence(self):
         ask_one_question_once(self, self.env)
+        # Another task's unmerged branch already changes a file this plan will change (2026-12-02 audit).
+        identity = ["-c", "user.name=T", "-c", "user.email=t@example.test"]
+        git = ["git", "-C", str(self.workspace)]
+        subprocess.run([*git, "checkout", "-q", "-b", "autocode/earlier-task"], check=True)
+        (self.workspace / "greet.py").write_text("print('hi')\n")
+        subprocess.run([*git, "add", "greet.py"], check=True)
+        subprocess.run([*git, *identity, "commit", "-q", "-m", "earlier task"], check=True)
+        subprocess.run([*git, "checkout", "-q", "-"], check=True)
         asked = self.summary("start", BRIEF, "--wait", WAIT, "--", *FIXTURE_OPTIONS)
         # Clear Requirements handoffs from an outer agent advance straight into the run's own worktree and
         # planning without a redundant "Does this match what you want?" stop, while keeping spec-first gates.
@@ -241,7 +257,9 @@ class SkillCommandLineTests(StepCommandLine):
             (planned["needs"]["token"], "AUTOCODE_APPROVE_GOAL_TOKEN"), (planned["token"], planned["token_variable"])
         )
         self.assertEqual("your_decision", planned["pause_category"])
-        self.assertIn("Approval token: " + planned["needs"]["token"], planned["plan"])
+        assert_person_plan(self, planned)
+        self.assertIn("Other open work changes the same files.", planned["plan"])
+        self.assertIn("- autocode/earlier-task: greet.py", planned["plan"])
         self.assertIn("--approve-goal", planned["next_command"])
         self.assertEqual(planned["run_dir"], asked["run_dir"])
         waiting = self.step("continue", code=1).stderr
@@ -321,7 +339,7 @@ class SkillCommandLineTests(StepCommandLine):
         planned = self.summary("status", "--wait", WAIT)
         self.assertEqual("stopped", planned["background"]["state"])
         self.assertEqual((False, "approve_plan"), (planned["working"], planned["needs"]["kind"]), planned)
-        self.assertIn("Approval token: " + planned["needs"]["token"], planned["plan"])
+        assert_person_plan(self, planned)
         approved = self.summary_within(
             30, "approve", "-", env={"AUTOCODE_APPROVE_GOAL_TOKEN": planned["needs"]["token"]}
         )
@@ -333,6 +351,38 @@ class SkillCommandLineTests(StepCommandLine):
         done = self.summary("status", "--wait", WAIT)
         self.assertEqual(("TASK_COMPLETE", True, False), (done["status"], done["done"], done["working"]), done)
         self.assertEqual({"agent-step"}, callers(done["run_dir"]))
+
+    @unittest.skipUnless(Path("/proc").is_dir(), "reads the process table from /proc")
+    def test_a_run_whose_process_was_stopped_is_continued_without_the_person(self):
+        # #4358: the run's own process was stopped mid-build (a closed terminal, a host kill). The stop it
+        # left is AutoCode's: the agent continues it, and nobody is shown a flag to type.
+        hold = hold_the_provider(self, self.env)
+        hold.unlink()
+        planned = self.summary("start", BRIEF, "--wait", WAIT, "--", *FIXTURE_OPTIONS)
+        self.assertEqual("approve_plan", planned["needs"]["kind"], planned)
+        hold.write_text("hold", encoding="utf-8")
+        self.summary("approve", "-", "--wait", "0", env={"AUTOCODE_APPROVE_GOAL_TOKEN": planned["needs"]["token"]})
+        run = Path(planned["run_dir"])
+        launch = json.loads((self.workspace / background.RECORDS / f"{run.name}.launch.json").read_text())
+        for _ in range(240):
+            if "Builder" in (self.summary("status").get("progress") or ""):
+                break
+            subprocess.run([sys.executable, "-c", "import time; time.sleep(0.5)"], check=True)
+        for pid in [*_descendants(launch["pid"]), launch["pid"]]:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGTERM)
+        hold.unlink()
+        for _ in range(240):
+            stopped = self.summary("status")
+            if not stopped["working"]:
+                break
+            subprocess.run([sys.executable, "-c", "import time; time.sleep(0.5)"], check=True)
+        # Where the stop came (the controller's exit, its stage keeper's cleanup) depends on timing; each is
+        # AutoCode's to continue, and the abandoned attempt that follows a cleanup stop is too.
+        self.assertEqual("autocode", stopped["pause_category"], stopped)
+        self.assertEqual("continue", stopped["needs"]["kind"], stopped)
+        done = self.summary("continue", "--wait", WAIT)
+        self.assertEqual("TASK_COMPLETE", done["status"], done)
 
     def test_the_person_pauses_a_working_run_and_resumes_it_through_the_agent(self):
         # Before, an agent could not stop a run the person asked it to stop: only the view's pause, taken in the
@@ -393,7 +443,7 @@ class VerifyChangeCommandLineTests(StepCommandLine):
         config_path.write_text(json.dumps(config))
         planned = self.summary("start", brief, "--workflow", "review", "--wait", WAIT, "--", *self.flags)
         self.assertEqual("approve_plan", planned["needs"]["kind"], planned)
-        self.assertIn("Approval token: " + planned["needs"]["token"], planned["plan"])
+        assert_person_plan(self, planned)
         reviewed = self.summary(
             "approve", "-", "--wait", WAIT, env={"AUTOCODE_APPROVE_GOAL_TOKEN": planned["needs"]["token"]}
         )
@@ -1021,6 +1071,44 @@ class AgentStepTests(unittest.TestCase):
         background.finish(request, {"state": "stopped"})
         self.assertEqual("stopped", background.state(self.workspace, run_dir)["state"])
 
+    @unittest.skipUnless(Path("/proc").is_dir(), "reads the process table from /proc")
+    def test_the_drive_outlives_the_agent_call_that_started_it(self):
+        # #4358: an agent ends a call it interrupts by killing the call and every descendant it finds. The
+        # drive started by that call must not be one of them, and must still be seen working.
+        tools = ROOT / "tools"
+        call = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import sys, time; sys.path.insert(0, sys.argv[1]); import autocode_agent_background as b; "
+                "print(b.detached([sys.executable, '-c', 'import time; time.sleep(60)'], {}, "
+                "__import__('pathlib').Path(sys.argv[2])), flush=True); time.sleep(60)",
+                str(tools),
+                str(self.workspace / "drive.log"),
+            ],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        self.addCleanup(call.wait)
+        self.addCleanup(call.kill)
+        drive = int(call.stdout.readline())
+        self.addCleanup(lambda: _kill_quietly(drive))
+        for pid in [*_descendants(call.pid), call.pid]:  # the agent's tree-kill of its interrupted call
+            _kill_quietly(pid)
+        call.wait()
+        self.assertTrue(_running(drive))
+        self.assertTrue(background._alive(drive))
+        self.assertNotIn(drive, _descendants(os.getpid()))
+
+    def test_an_ended_drive_left_unreaped_is_not_working(self):
+        ended = subprocess.Popen([sys.executable, "-c", "pass"])
+        self.addCleanup(ended.wait)
+        for _ in range(200):  # until it has ended, unreaped
+            if background._zombie(ended.pid):
+                break
+            subprocess.run([sys.executable, "-c", "pass"], check=True)
+        self.assertFalse(background._alive(ended.pid))
+
     def test_a_run_is_named_when_the_workspace_has_several_or_is_not_one_of_them(self):
         second = self.workspace / ".autocode" / "runs" / "two"
         second.mkdir()
@@ -1130,7 +1218,7 @@ class WhereOptionsTests(unittest.TestCase):
 
 
 class SkillFileTests(unittest.TestCase):
-    def test_the_skill_names_every_step_and_the_token_variables_the_step_reads(self):
+    def test_the_skill_names_every_step_and_starts_each_with_the_step(self):
         text = SKILL.read_text(encoding="utf-8")
         front = re.match(r"---\n(.*?)\n---\n", text, re.DOTALL)
         self.assertIsNotNone(front)
@@ -1141,8 +1229,15 @@ class SkillFileTests(unittest.TestCase):
         # Never define or expand a shell variable like `$STEP`: macOS zsh does not word-split it (exit 127).
         self.assertNotIn("STEP=", text)
         self.assertNotIn("$STEP", text)
+        # #4359: a token passed as an environment prefix kept Claude Code's `Bash(autocode agent-step:*)` rule from
+        # matching, and each new token asked the person again. Every step starts with the step itself.
         for variable in (agent_step.APPROVE_TOKEN_VARIABLE, agent_step.RESOLVER_TOKEN_VARIABLE):
-            self.assertIn(variable, text)
+            self.assertNotIn(f"{variable}=", text)
+        commands = re.findall(r"```sh\n(.*?)```", text, re.DOTALL)
+        for line in (line.strip() for block in commands for line in block.splitlines()):
+            if "TOKEN" in line:
+                with self.subTest(line=line):
+                    self.assertRegex(line, r"^autocode agent-step ")
         self.assertIn("autocode_cli.autocode_agent_step", text)
         self.assertIn("pass that\nconversation as it happened", text)
         self.assertIn("--conversation -", text)
@@ -1155,6 +1250,13 @@ class SkillFileTests(unittest.TestCase):
         self.assertIn("`retry_job`", text)
         # Packaged copy shipped by `autocode setup` stays byte-for-byte identical.
         self.assertEqual(text, (ROOT / "tools" / "agent_skill" / "SKILL.md").read_text(encoding="utf-8"))
+
+    def test_an_older_autocode_is_updated_from_the_source_the_skill_follows(self):
+        # #4361: the skill installs from master, so `pipx upgrade autocode-supervisor` reinstalled the older
+        # release whose agent-step lacked the steps the skill names.
+        text = " ".join(SKILL.read_text(encoding="utf-8").split())
+        self.assertIn("pipx install --force git+https://github.com/charlieanna/autocode", text)
+        self.assertNotIn("pipx upgrade autocode-supervisor", text)
 
     def test_the_skill_names_the_core_run_modes_and_their_default(self):
         # The skill told agents the default was the Slow lane after Auto became the default (2026-11-29),
@@ -1176,6 +1278,12 @@ class SkillFileTests(unittest.TestCase):
         text = " ".join(SKILL.read_text(encoding="utf-8").split())
         self.assertIn("When a question asks something the repository shows", text)
         self.assertIn("pass on a suggestion only when the person agrees", text)
+
+    def test_the_skill_says_to_read_status_after_an_interrupted_step(self):
+        # #4360: after the person pressed Esc on an approval, an agent said nothing was being built; it was.
+        text = " ".join(SKILL.read_text(encoding="utf-8").split())
+        self.assertIn("After a step that timed out, failed or was interrupted", text)
+        self.assertIn("one call waits at most 50 seconds", text)
 
     def test_the_skill_says_to_write_the_step_out_in_each_command(self):
         # Codex runs each command in a new shell: it wrote `export AUTOCODE_RESOLVER_TOKEN=... undefinedanswer`
@@ -1331,6 +1439,38 @@ class SkillFileTests(unittest.TestCase):
         ):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, text)
+
+
+def _descendants(pid: int) -> list[int]:
+    """Every process below ``pid``, read from /proc."""
+    parents = {}
+    for entry in Path("/proc").iterdir():
+        if entry.name.isdigit():
+            try:
+                stat = (entry / "stat").read_text()
+            except OSError:
+                continue
+            parents.setdefault(int(stat[stat.rfind(")") + 2 :].split()[1]), []).append(int(entry.name))
+    found, queue = [], [pid]
+    while queue:
+        children = parents.get(queue.pop(), [])
+        found += children
+        queue += children
+    return found
+
+
+def _running(pid: int) -> bool:
+    """Whether ``pid`` is in the process table and has not ended (a zombie has)."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return False
+    return stat[stat.rfind(")") + 2] not in "ZX"
+
+
+def _kill_quietly(pid: int) -> None:
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, 9)
 
 
 if __name__ == "__main__":
