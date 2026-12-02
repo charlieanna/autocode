@@ -56,6 +56,11 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **The run's evidence names the tool that ran each stage (#4366).** A run on Claude Code reported every
+  stage's engine as "opencode", the route family it launched through, and an agent told the person the engine
+  they chose had been ignored. The usage accounting, the evidence report's attempt table, the activity log and
+  the live chat log now read one answer (`autocode_stage_backend`) and show "Claude Code", "Codex", "Gemini CLI"
+  and so on; the attempt row's `engine` field is unchanged and a new `backend` field holds the name.
 - **Claude Code no longer asks before every AutoCode step (#4359).** The skill passed each token as an
   environment prefix (`AUTOCODE_APPROVE_GOAL_TOKEN=… autocode agent-step approve -`), which no permission rule
   matches, so every answer and approval asked again. Its steps now pass the token as an argument and start with
