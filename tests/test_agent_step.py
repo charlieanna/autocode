@@ -1027,6 +1027,25 @@ class AgentStepTests(unittest.TestCase):
             os.utime(later, (asked + 1, asked + 1))
             with self.assertRaisesRegex(agent_step.StepError, "has 2 runs"):  # a run saved since is newer news
                 agent_step.AgentStep(self.workspace, spawn=agent_step.in_process).status()
+        with self.assertRaisesRegex(agent_step.StepError, "did not start .*Cannot enumerate provider"):
+            agent_step.AgentStep(self.workspace).status(failed)
+
+        starting = failed.with_name("four-starting")
+        background.launch(self.workspace, starting, {"operation": "start"}, ["drive"], {}, lambda *_: os.getpid())
+        fresh = agent_step.AgentStep(self.workspace)
+        with self.assertRaisesRegex(agent_step.StepError, "did not start .*Cannot enumerate provider"):
+            fresh.status(failed)
+        self.assertTrue(fresh.status(starting)["working"])
+        lookalike = self.workspace / "different" / failed.name
+        with self.assertRaisesRegex(agent_step.StepError, "is not a run"):
+            fresh.status(lookalike)
+
+    def test_start_rejects_wait_in_core_options(self):
+        step = agent_step.AgentStep(self.workspace, ("--wait", "25"), spawn=agent_step.in_process)
+        with mock.patch.object(agent_step.AgentStep, "_list", side_effect=self.listed):
+            with self.assertRaisesRegex(agent_step.StepError, "unrecognized arguments: --wait"):
+                step.start("Fix it")
+        self.assertFalse((self.workspace / background.RECORDS).exists())
 
     def test_a_wait_is_a_bounded_number_of_seconds(self):
         for wait in (-1, agent_step.MAX_WAIT_SECONDS + 1, "5", True):

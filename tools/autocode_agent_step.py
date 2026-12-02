@@ -518,13 +518,19 @@ class AgentStep:
         start had returned ``working`` and exit 0, and its error was only in the step's records (a Codex
         sandbox that stopped the worker supervising its processes), while ``status`` said "is not a run" or,
         with no run named, showed the workspace's earlier run as if nothing had happened."""
-        runs = list(dict.fromkeys(path.resolve() for path in (*TaskRun.runs_in(self.workspace), *self._starting())))
         chosen = run_dir or self.run_dir
-        failed = self._failed_start()
-        if failed is not None and (chosen is None or Path(chosen).expanduser().resolve() == failed):
-            error = (background.state(self.workspace, failed) or {}).get("error") or "no run was saved"
-            raise StepError(f"The run did not start ({failed}): {error}")
-        if chosen is None:
+        if chosen is not None:
+            named = Path(chosen).expanduser().resolve()
+            if not self._saved(named):
+                launch = background.state(self.workspace, named) or {}
+                if launch.get("operation") != "start":
+                    raise StepError(f"{named} is not a run in {self.workspace}")
+                if launch.get("state") != "working" and not self._saved(named):
+                    raise self._start_failure(named, launch)
+        else:
+            if (failed := self._failed_start()) is not None:
+                raise self._start_failure(failed, background.state(self.workspace, failed) or {})
+            runs = list(dict.fromkeys(path.resolve() for path in (*TaskRun.runs_in(self.workspace), *self._starting())))
             if not runs:
                 raise StepError(f"{self.workspace} has no AutoCode run yet; start one")
             if len(runs) > 1:
@@ -533,12 +539,12 @@ class AgentStep:
                     f"name the run with {how}: {self.workspace} has {len(runs)} runs ({', '.join(map(str, runs))})"
                 )
             named = runs[0]
-        else:
-            named = Path(chosen).expanduser().resolve()
-            if named not in runs:
-                raise StepError(f"{named} is not a run in {self.workspace}")
         self.run_dir = named
         return named
+
+    @staticmethod
+    def _start_failure(run_dir: Path, launch: dict) -> StepError:
+        return StepError(f"The run did not start ({run_dir}): {launch.get('error') or 'no run was saved'}")
 
     def _failed_start(self) -> Path | None:
         """The workspace's latest launch when it was a start whose work ended before saving a run, else None."""
