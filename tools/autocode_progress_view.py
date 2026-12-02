@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 try:
     from . import autocode_acceptance_retry_next as retry_next
     from . import autocode_attempt_ledger as attempt_ledger
+    from . import autocode_completion_continuity as completion_continuity
     from . import autocode_person_text as person_text
     from . import autocode_plan_only as plan_only
     from . import autocode_recovery_history as recovery_history
@@ -34,6 +35,7 @@ try:
 except ImportError:
     import autocode_acceptance_retry_next as retry_next
     import autocode_attempt_ledger as attempt_ledger
+    import autocode_completion_continuity as completion_continuity
     import autocode_person_text as person_text
     import autocode_plan_only as plan_only
     import autocode_recovery_history as recovery_history
@@ -372,8 +374,31 @@ def _requirements(state: RunState, contract, body, reviewed, legacy):
         for name in ("checked", "checked_earlier", "reviewed", "failed", "awaiting_review", "unchecked")
     }
     passed = counts["checked"] + counts["checked_earlier"] + counts["reviewed"]
+    review_verdicts = completion_continuity.current_review_verdicts(
+        state, contract=contract, validation=current, rebuilt=rebuilt
+    )
+    disagreed = bool(
+        review_verdicts
+        and any(
+            item["state"] in ("checked", "checked_earlier")
+            and review_verdicts.get(str(item["id"])) in ("unverified", "blocked")
+            for item in items
+        )
+    )
     if not items:
         label = "no requirements yet"
+    elif disagreed and review_verdicts is not None:
+        review_verified = sum(
+            1 for item in items if review_verdicts.get(str(item["id"])) == "verified" or item["state"] == "reviewed"
+        )
+        label = (
+            f"{review_verified} of {_count(len(items), 'requirement')} verified in completion review "
+            f"({passed} passed Tester)"
+        )
+        if counts["failed"]:
+            label += f", {counts['failed']} failed"
+        if counts["awaiting_review"]:
+            label += f", {counts['awaiting_review']} awaiting your review"
     else:
         notes = [
             text

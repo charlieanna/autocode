@@ -24,6 +24,7 @@ try:
     from . import autocode_builder_failure as builder_failure
     from . import autocode_builder_policy as builder_policy
     from . import autocode_changed_code_rework as changed_code_rework
+    from . import autocode_completion_continuity as completion_continuity
     from . import autocode_findings as findings_ledger
     from . import autocode_goal_lifecycle as lifecycle
     from . import autocode_names as names
@@ -42,6 +43,7 @@ except ImportError:
     import autocode_builder_failure as builder_failure
     import autocode_builder_policy as builder_policy
     import autocode_changed_code_rework as changed_code_rework
+    import autocode_completion_continuity as completion_continuity
     import autocode_findings as findings_ledger
     import autocode_goal_lifecycle as lifecycle
     import autocode_names as names
@@ -133,7 +135,7 @@ def user_request(
 
 
 def validate_decision(state: RunState, stage: str, value: dict) -> None:
-    """Validate optional protected acceptance-test repairs on modern ``review_completion`` / ``resolve`` decisions."""
+    """Validate optional protected acceptance-test repairs and verdict continuity on Completion decisions."""
     if stage in acceptance_test_repair.DECISION_STAGES:
         acceptance_test_repair.validate_report(
             value,
@@ -141,6 +143,10 @@ def validate_decision(state: RunState, stage: str, value: dict) -> None:
             covered_case_ids=acceptance_tests.covered(state),
             survivor_case_ids=acceptance_test_repair.survivor_case_ids(state),
         )
+    if stage in ("review_completion", "review_checkpoint"):
+        problems = completion_continuity.downgrade_problems(value, completion_continuity.prior_review_context(state))
+        if problems:
+            raise ValueError(" ".join(problems))
 
 
 def prepare_continuation(runtime, state: RunState, stage: str, value: dict, record: dict, workspace) -> None:
