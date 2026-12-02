@@ -64,6 +64,57 @@ def run_process(argv, *, env=None, cwd=None, timeout=None, advancing=False) -> s
     return subprocess.run(argv, capture_output=True, text=True, env=env, cwd=cwd, timeout=timeout)
 
 
+def validate_start_options(
+    workspace,
+    brief: str,
+    *,
+    options=(),
+    start_options=(),
+    agent_context: str | None = None,
+) -> None:
+    """Validate new-run CLI flags synchronously before launching a background start worker.
+
+    Uses the CLI's own parser in-process so unknown flags, invalid ``--engine`` choices or
+    conflicting combinations fail immediately without creating a run directory or launch record.
+    """
+    import contextlib
+    import io
+
+    try:
+        from . import autocode_args, autocode_configure, autocode_verbose
+    except ImportError:
+        import autocode_args
+        import autocode_configure
+        import autocode_verbose
+
+    safe_brief = brief if isinstance(brief, str) and brief.strip() and brief != "-" else "task"
+    argv = [
+        "--workspace",
+        str(Path(workspace).resolve()),
+        "--brief",
+        safe_brief,
+        "--in-place",
+        "--no-chat",
+        *options,
+        *start_options,
+        *((f"--agent-context={agent_context}",) if agent_context is not None else ()),
+    ]
+    had_verbose = autocode_verbose.ENV in os.environ
+    saved_verbose = os.environ.get(autocode_verbose.ENV)
+    err, out = io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
+            autocode_args.parse(None, argv, autocode_configure.DEFAULT_ROLE_MODELS)
+    except SystemExit as exit_error:
+        detail = (err.getvalue() or out.getvalue()).strip() or f"invalid start options (exit {exit_error.code})"
+        raise TaskRunError(detail) from None
+    finally:
+        if had_verbose and saved_verbose is not None:
+            os.environ[autocode_verbose.ENV] = saved_verbose
+        else:
+            os.environ.pop(autocode_verbose.ENV, None)
+
+
 class TaskRunError(RuntimeError):
     """AutoCode rejected a command, or could not run it.
 

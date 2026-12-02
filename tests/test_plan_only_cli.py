@@ -63,6 +63,17 @@ class PlanOnlyCliTests(unittest.TestCase):
         self.assertIsNone(accepted["needs"])
         self.assertEqual(need["token"], accepted["approved_contract"]["token"])
         self.assertEqual(plan_only.ACCEPTED_HEADLINE, accepted["progress"]["headline"], accepted["progress"])
+        self.assertEqual(0, accepted["progress"]["tasks"]["done"], accepted["progress"]["tasks"])
+        self.assertIn("planned (nothing built)", accepted["progress"]["tasks"]["label"])
+        self.assertNotIn("task done", accepted["progress"]["line"])
+        self.assertIn("in accepted plan", accepted["progress"]["requirements"]["label"])
+        self.assertEqual("plan_accepted", (accepted["evidence"].get("workflow_result") or {}).get("outcome"))
+        # Agent clients (`agent-step evidence --markdown` / MCP `autocode_evidence`) accept the recorded
+        # evidence of an accepted plan-only run without requiring built-code source authentication.
+        import autocode_agent_step as agent_step
+
+        evidence = agent_step.AgentStep(Path(accepted["workspace"]), env=self.env).evidence(accepted["run_dir"])
+        self.assertIn("Plan accepted; nothing was built or changed", evidence["markdown"])
         self.assertEqual("done", accepted["summary"]["state"])
         self.assertIsNone(accepted["next_command"], "An accepted plan needs no code re-verification")
         self.assertIsNone(accepted["summary"]["next_command"])

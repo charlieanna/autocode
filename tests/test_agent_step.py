@@ -1027,11 +1027,44 @@ class AgentStepTests(unittest.TestCase):
         (second / "state.json").write_text("{}", encoding="utf-8")
         with self.assertRaisesRegex(agent_step.StepError, "has 2 runs"):
             self.step.status()
+        mcp_step = agent_step.AgentStep(self.workspace, caller="mcp", spawn=agent_step.in_process)
+        with self.assertRaisesRegex(agent_step.StepError, "name the run with run_dir:"):
+            mcp_step.status()
         with self.assertRaisesRegex(agent_step.StepError, "is not a run in"):
             self.step.status(self.workspace)
         with mock.patch.object(taskrun.TaskRun, "status", return_value={"status": "RUNNING"}):
             self.assertEqual(str(second), self.step.status(second)["run_dir"])
             self.assertEqual(str(second), self.step.status()["run_dir"])  # the run named last stays the default
+
+    def test_start_refuses_invalid_options_synchronously_without_creating_records(self):
+        # Invalid pass-through flags (for example --engine bogus or --unknown-flag) must fail immediately
+        # before creating .autocode/agent-step launch records or spawning a background worker.
+        step = agent_step.AgentStep(self.workspace, ("--engine", "bogus"), spawn=agent_step.in_process)
+        with mock.patch.object(agent_step.AgentStep, "_list", side_effect=self.listed):
+            with self.assertRaisesRegex(agent_step.StepError, "invalid choice: 'bogus'"):
+                step.start("Fix it")
+        self.assertFalse((self.workspace / background.RECORDS).exists())
+        self.assertEqual([self.run_dir], taskrun.TaskRun.runs_in(self.workspace))
+
+    def test_start_refuses_when_another_run_is_working_in_a_worktree(self):
+        # A run that moved into its task worktree no longer lives in .autocode/agent-step/ of the root
+        # folder; start checks `autocode runs --workspace --json` so a second concurrent run is refused.
+        worktree_run = self.workspace / ".autocode" / "worktrees" / "wt-1" / ".autocode" / "runs" / "r1"
+        worktree_run.mkdir(parents=True)
+        listed = {"runs": [{"run_dir": str(worktree_run), "bucket": "working", "ready_to_continue": False}]}
+        ran = subprocess.CompletedProcess([], 0, stdout=json.dumps(listed), stderr="")
+        with mock.patch.object(taskrun, "run_process", return_value=ran):
+            with self.assertRaisesRegex(agent_step.StepError, r"A run is still working.*r1"):
+                self.step.start("Second concurrent task")
+
+    def test_token_dash_falls_back_to_stdin_when_env_is_unset(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(agent_step.APPROVE_TOKEN_VARIABLE, None)
+            with mock.patch("sys.stdin", io.StringIO("r3:abc123\n")):
+                self.assertEqual("r3:abc123", agent_step._token("-", agent_step.APPROVE_TOKEN_VARIABLE))
+        with mock.patch.dict(os.environ, {agent_step.APPROVE_TOKEN_VARIABLE: "r2:from-env"}):
+            with mock.patch("sys.stdin", io.StringIO("r3:from-stdin\n")):
+                self.assertEqual("r2:from-env", agent_step._token("-", agent_step.APPROVE_TOKEN_VARIABLE))
 
     def test_the_integrations_reach_runs_only_through_the_task_run_client(self):
         # AGENTS.md rule 5, and no dependency outside the standard library.
@@ -1104,8 +1137,10 @@ class SkillFileTests(unittest.TestCase):
         fields = dict(line.split(": ", 1) for line in front.group(1).splitlines())
         self.assertEqual("autocode", fields["name"])
         self.assertGreater(len(fields["description"]), 40)
-        self.assertEqual(subcommands(agent_step.parser()), set(re.findall(r"\$STEP ([\w-]+)", text)))
-        self.assertIn('STEP="autocode agent-step"', text)
+        self.assertEqual(subcommands(agent_step.parser()), set(re.findall(r"autocode agent-step ([\w-]+)", text)))
+        # Never define or expand a shell variable like `$STEP`: macOS zsh does not word-split it (exit 127).
+        self.assertNotIn("STEP=", text)
+        self.assertNotIn("$STEP", text)
         for variable in (agent_step.APPROVE_TOKEN_VARIABLE, agent_step.RESOLVER_TOKEN_VARIABLE):
             self.assertIn(variable, text)
         self.assertIn("autocode_cli.autocode_agent_step", text)
@@ -1115,6 +1150,11 @@ class SkillFileTests(unittest.TestCase):
         self.assertIn("--context-file", text)
         self.assertIn("proposed_default", text)
         self.assertIn("codebase", text)
+        self.assertIn("Never print raw approval or resolver", text)
+        self.assertIn("unchanged `progress`", text)
+        self.assertIn("`retry_job`", text)
+        # Packaged copy shipped by `autocode setup` stays byte-for-byte identical.
+        self.assertEqual(text, (ROOT / "tools" / "agent_skill" / "SKILL.md").read_text(encoding="utf-8"))
 
     def test_the_skill_names_the_core_run_modes_and_their_default(self):
         # The skill told agents the default was the Slow lane after Auto became the default (2026-11-29),
@@ -1178,7 +1218,7 @@ class SkillFileTests(unittest.TestCase):
         # #4306: every `--wait 50` from Cursor went to the background, which moves a shell command there after
         # 30 seconds. The waits the skill shows fit under it, and it says how to pick one for another client.
         text = " ".join(SKILL.read_text(encoding="utf-8").split())
-        waits = [int(value) for value in re.findall(r"\$STEP status [^`]*--wait (\d+)", text)]
+        waits = [int(value) for value in re.findall(r"autocode agent-step status [^`]*--wait (\d+)", text)]
         self.assertTrue(waits)
         self.assertLess(max(waits), 30, waits)
         self.assertIn("Cursor moves a shell command to the background after 30 seconds", text)
@@ -1245,9 +1285,9 @@ class SkillFileTests(unittest.TestCase):
         for phrase in (
             "While parked at `answer` or `approve_plan`",
             "without advancing the run",
-            "$STEP answer",
-            "$STEP approve",
-            "$STEP revise",
+            "autocode agent-step answer",
+            "autocode agent-step approve",
+            "autocode agent-step revise",
             "inspect the repository",
             "Do not choose for them",
             "Start only when the person asked for AutoCode",
@@ -1258,7 +1298,7 @@ class SkillFileTests(unittest.TestCase):
     def test_the_skill_says_what_a_start_carries_and_whose_reply_default_is(self):
         text = " ".join(SKILL.read_text(encoding="utf-8").split())
         for phrase in (
-            "When the person asks to delegate a task to AutoCode, dispatch straight to `$STEP start` with their "
+            "When the person asks to delegate a task to AutoCode, dispatch straight to `autocode agent-step start` with their "
             "request, the earlier conversation (below) and the terminal output or stack trace already visible, "
             "without exploring or reading the repository first or attempting a preliminary fix "
             "beforehand: AutoCode's Requirements stage inspects the repository itself.",

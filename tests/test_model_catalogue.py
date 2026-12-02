@@ -917,3 +917,42 @@ class ProjectEngineTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 mc.cli(["--workspace", str(root), "--provider", "opencode"])
         self.assertEqual(["opencode"], resolved)
+
+    def test_bare_slug_providers_list_their_models_instead_of_none(self):
+        import autocode_providers
+
+        provider = SimpleNamespace(
+            NAME="Antigravity",
+            DEFAULT_MODELS={
+                "requirements": "gemini-4-hydrogen",
+                "planner": "gemini-4-hydrogen",
+                "builder": "gemini-4-hydrogen",
+                "plan_reviewer": "gemini-4-neon",
+                "tester": "gemini-4-neon",
+                "completion": "gemini-4-neon",
+                "task_planner": "gemini-4-neon",
+            },
+            available_models=lambda workspace: {"gemini-4-hydrogen", "gemini-4-neon"},
+        )
+        out = io.StringIO()
+        with (
+            tempfile.TemporaryDirectory() as ws,
+            patch.object(autocode_providers, "resolve", return_value=provider),
+            redirect_stdout(out),
+        ):
+            code = mc.cli(["--workspace", ws, "--provider", "agy"])
+        self.assertEqual(0, code)
+        text = out.getvalue()
+        self.assertNotIn("(none)", text)
+        self.assertIn("Antigravity · subscription", text)
+        self.assertIn("gemini-4-hydrogen", text)
+        self.assertIn("gemini-4-neon", text)
+        # Missing route suggests an independent bare-slug replacement instead of "nothing you can use".
+        missing_roles = {**mc.default_roles(provider), "tester": {"model": "gemini-9-missing"}}
+        advice = mc.advise(
+            missing_roles,
+            {"gemini-4-hydrogen", "gemini-4-neon"},
+            provider="Antigravity",
+            billing="subscription",
+        )
+        self.assertEqual("gemini-4-neon", advice["suggestions"]["tester"]["model"])
