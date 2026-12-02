@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from .autocode_run_state import RunState
 
 try:
+    from . import autocode_acceptance_tests as acceptance_tests
     from . import autocode_activity as activity_monitor_mod
     from . import autocode_agent_env as agent_env
     from . import autocode_changed_code_evidence as changed_code_evidence
@@ -63,6 +64,7 @@ try:
     from . import autocode_visual_profile as visual_profile
     from . import autocode_visual_runtime as visual_runtime
 except ImportError:
+    import autocode_acceptance_tests as acceptance_tests
     import autocode_activity as activity_monitor_mod
     import autocode_agent_env as agent_env
     import autocode_changed_code_evidence as changed_code_evidence
@@ -397,7 +399,7 @@ def admit_launch(
         if fallback_route:
             admit_reviewer_fallback(state, run_dir, workspace, original_stage, fallback_route, record)
     resolver_runtime.charge_diagnostic_dispatch(controller, state, run_dir, workspace, record)
-    progressive_state.admit_attempt(state, record, before)
+    progressive_state.admit_attempt(state, record, before, acceptance_tests.all_files(state))
     job_failure.admit(state, record, workspace)
     classification_recovery.admit(state, record, workspace)
     if original_stage == "builder" and not report_only and not record.get("dry_run"):
