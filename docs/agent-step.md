@@ -126,8 +126,10 @@ the status again, with a wait (`--wait SECONDS`, MCP `wait_seconds`) shorter tha
 the agent's own tool time limit, until `working` is false, then act on that stop.
 For example, Cursor moves a shell command to the background after 30 seconds, so
 `--wait 25` there; Claude Code's Bash tool allows two minutes by default, so up to
-`--wait 100`. The MCP route is free of the shell's limit; keep `wait_seconds` under
-the client's own tool-call limit.
+`--wait 100`. The MCP route is free of the shell's limit, and one MCP call waits at
+most 50 seconds whatever `wait_seconds` asks, under the 60-second tool limit of Claude
+Code and Codex (#4360). After a call that timed out, failed or was interrupted, read
+the status before saying anything about the run: the decision may have gone through.
 Every advancing call takes the same wait, so a short task can still finish in one
 call. While a run works, a call that would advance it again, its evidence, and a
 new start in the same workspace are refused, never queued. The background process
@@ -212,9 +214,9 @@ the reason on stderr:
 STEP="autocode agent-step"
 $STEP start "Add a --json flag to the report command"
 $STEP status --wait 25
-AUTOCODE_RESOLVER_TOKEN=TOKEN $STEP answer QUESTION_ID "Use snake_case keys" --token -
+$STEP answer QUESTION_ID "Use snake_case keys" --token TOKEN
 $STEP revise "Keep the old text output as the default"
-AUTOCODE_APPROVE_GOAL_TOKEN=TOKEN $STEP approve -
+$STEP approve TOKEN
 $STEP continue
 $STEP pause
 $STEP resume
@@ -223,9 +225,12 @@ $STEP follow-up "Also document the flag in the README"
 ```
 
 `--workspace PATH` (default: the current directory) selects the repository and
-`--run-dir RUN` the run when the workspace has more than one. A token argument of
-`-` is read from the variable the view's `next_command` names, which keeps it out
-of the process list. Engine and model flags for a new run follow `--` on `start`
+`--run-dir RUN` the run when the workspace has more than one. The skill passes a token
+as the step's argument, so each of its commands starts with `autocode agent-step` and
+one Claude Code permission rule, `Bash(autocode agent-step:*)`, covers them; `autocode
+setup` offers to add it with `mcp__autocode` (#4359). A token is the lock on what the
+person was shown, not a secret: a token argument of `-` is still read from the variable
+the view's `next_command` names. Engine and model flags for a new run follow `--` on `start`
 (`$STEP start "..." -- --engine codex`). `python -m autocode_cli.autocode_agent_step`
 runs the same command line.
 
@@ -268,8 +273,8 @@ codex mcp add autocode -- autocode mcp
 Use the MCP server from Codex rather than the skill. The skill's steps start and supervise
 model processes, which Codex's sandbox refuses ("Cannot enumerate provider processes"), so
 each step would have to run outside the sandbox; the MCP server runs outside it already.
-Keep `wait_seconds` below Codex's tool timeout for the server (`tool_timeout_sec`, 60 seconds
-unless you set it). To try it without changing Codex's configuration:
+One call waits at most 50 seconds, below Codex's tool timeout for the server (`tool_timeout_sec`,
+60 seconds unless you set it). To try it without changing Codex's configuration:
 
 ```sh
 codex exec -c 'mcp_servers.autocode.command="autocode"' \

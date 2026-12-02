@@ -10,6 +10,11 @@ each change that would add AutoCode to a detected agent, with its state:
   read, and the MCP server, added by ``codex mcp add``;
 - Cursor: the MCP server in ``~/.cursor/mcp.json``.
 
+Claude Code also gets two permission rules in its user ``settings.json`` (#4359): ``Bash(autocode
+agent-step:*)`` and ``mcp__autocode``. Without them it asked the person before every status poll, answer
+and approval the skill ran, and "don't ask again" never held for a step that carries a new token each time.
+They let the agent run AutoCode's steps; every decision still binds to the token the person was shown.
+
 ``autocode setup`` shows the list and asks once before ``apply`` writes anything; ``autocode doctor``
 reports it. The skill written is the one this release ships (``agent_skill/SKILL.md``, the same
 bytes as ``examples/agent-step/skills/autocode/SKILL.md``), so after an upgrade setup offers to
@@ -45,6 +50,8 @@ SKILL = Path(__file__).resolve().with_name("agent_skill") / "SKILL.md"
 # Each change's state: what is there now.
 MISSING, OUTDATED, PRESENT, UNREADABLE = "missing", "outdated", "present", "unreadable"
 OFFERED = frozenset({MISSING, OUTDATED})
+# Claude Code permission rules that let the agent run AutoCode's steps and MCP tools without a prompt each.
+CLAUDE_RULES = ("Bash(autocode agent-step:*)", "mcp__autocode")
 # The longest a client's own `mcp add` may take; it only writes its config file.
 ADD_TIMEOUT = 60
 
@@ -54,7 +61,7 @@ class Change:
     """One way AutoCode is added to one agent: its skill file or its MCP server entry."""
 
     client: str  # the agent, as a person names it
-    kind: str  # "skill" or "mcp"
+    kind: str  # "skill", "mcp" or "permissions"
     path: str  # the file this change writes, directly or through the client's command
     state: str  # MISSING, OUTDATED, PRESENT or UNREADABLE
     command: tuple[str, ...] = ()  # the client's own command that makes it; empty for a file AutoCode writes
@@ -66,6 +73,8 @@ class Change:
 
     def describe(self) -> str:
         """What making this change does, as the question before it lists it."""
+        if self.kind == "permissions":
+            return f"{self.client}: allow AutoCode's steps without a prompt each ({', '.join(CLAUDE_RULES)} in {_short(self.path)})"
         what = "skill" if self.kind == "skill" else "MCP server"
         if self.command:
             return f"{self.client}: add the AutoCode {what} (runs `{' '.join(self.command)}`)"
@@ -142,6 +151,11 @@ def plan(*, home: Path | None = None, environ=None, which=shutil.which, skill: P
             state = UNREADABLE if found is None else _servers_state(found.get("mcpServers"))
             add: tuple[str, ...] = ("claude", "mcp", "add", "--scope", "user", NAME, "--", server, "mcp")
             changes.append(Change("Claude Code", "mcp", str(config), state, add))
+        settings = claude_dir / "settings.json"
+        found = _json_object(settings)
+        changes.append(
+            Change("Claude Code", "permissions", str(settings), UNREADABLE if found is None else _rules_state(found))
+        )
 
     codex_config = codex_settings.config_path(environ)
     if which("codex") or codex_config.parent.is_dir():
@@ -167,6 +181,25 @@ def plan(*, home: Path | None = None, environ=None, which=shutil.which, skill: P
         else:
             changes.append(Change("Cursor", "mcp", str(config), _servers_state(found.get("mcpServers"))))
     return changes
+
+
+def _rules_state(settings: dict) -> str:
+    allow = (settings.get("permissions") or {}).get("allow") if isinstance(settings.get("permissions"), dict) else None
+    return PRESENT if isinstance(allow, list) and all(rule in allow for rule in CLAUDE_RULES) else MISSING
+
+
+def _write_rules(path: Path) -> None:
+    """Add ``CLAUDE_RULES`` to Claude Code's ``permissions.allow``, keeping everything else in the file."""
+    found = _json_object(path)
+    if found is None:
+        raise ValueError(f"{_short(str(path))} is not a JSON object; it was left as it is")
+    permissions = found.setdefault("permissions", {})
+    allow = permissions.setdefault("allow", []) if isinstance(permissions, dict) else None
+    if not isinstance(allow, list):
+        raise ValueError(f'"permissions.allow" in {_short(str(path))} is not a list; it was left as it is')
+    allow.extend(rule for rule in CLAUDE_RULES if rule not in allow)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    util.replace_text(path, json.dumps(found, indent=2) + "\n")
 
 
 def _write_cursor(path: Path, server: str) -> None:
@@ -204,6 +237,8 @@ def apply(changes, *, which=shutil.which, run=_run, skill: Path = SKILL) -> list
                 target = Path(change.path)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 util.replace_text(target, shipped)
+            elif change.kind == "permissions":
+                _write_rules(Path(change.path))
             elif change.command:
                 code, said = run(change.command)
                 if code != 0:
@@ -213,6 +248,9 @@ def apply(changes, *, which=shutil.which, run=_run, skill: Path = SKILL) -> list
                 _write_cursor(Path(change.path), command(which))
         except (OSError, ValueError) as error:
             lines.append(f"✘ {change.client}: could not {name}: {error}")
+            continue
+        if change.kind == "permissions":
+            lines.append(f"✔ {change.client}: allowed AutoCode's steps ({', '.join(CLAUDE_RULES)})")
             continue
         lines.append(
             f"✔ {change.client}: {'replaced' if change.state == OUTDATED else 'added'} the AutoCode "
@@ -233,7 +271,7 @@ def summary(changes) -> str:
         mine = [change for change in changes if change.client == client]
         parts = []
         for change in mine:
-            what = "skill" if change.kind == "skill" else "MCP server"
+            what = {"skill": "skill", "mcp": "MCP server", "permissions": "permission rules"}[change.kind]
             state = {PRESENT: "added", MISSING: "not added", OUTDATED: "older than this AutoCode"}.get(
                 change.state, f"{_short(change.path)} could not be read"
             )

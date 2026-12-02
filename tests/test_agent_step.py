@@ -1168,7 +1168,7 @@ class WhereOptionsTests(unittest.TestCase):
 
 
 class SkillFileTests(unittest.TestCase):
-    def test_the_skill_names_every_step_and_the_token_variables_the_step_reads(self):
+    def test_the_skill_names_every_step_and_starts_each_with_the_step(self):
         text = SKILL.read_text(encoding="utf-8")
         front = re.match(r"---\n(.*?)\n---\n", text, re.DOTALL)
         self.assertIsNotNone(front)
@@ -1177,8 +1177,15 @@ class SkillFileTests(unittest.TestCase):
         self.assertGreater(len(fields["description"]), 40)
         self.assertEqual(subcommands(agent_step.parser()), set(re.findall(r"\$STEP ([\w-]+)", text)))
         self.assertIn('STEP="autocode agent-step"', text)
+        # #4359: a token passed as an environment prefix kept Claude Code's `Bash(autocode agent-step:*)` rule from
+        # matching, and each new token asked the person again. Every step starts with the step itself.
         for variable in (agent_step.APPROVE_TOKEN_VARIABLE, agent_step.RESOLVER_TOKEN_VARIABLE):
-            self.assertIn(variable, text)
+            self.assertNotIn(f"{variable}=", text)
+        commands = re.findall(r"```sh\n(.*?)```", text, re.DOTALL)
+        for line in (line.strip() for block in commands for line in block.splitlines()):
+            if "$STEP " in line or "TOKEN" in line:
+                with self.subTest(line=line):
+                    self.assertRegex(line, r"^\$STEP ")
         self.assertIn("autocode_cli.autocode_agent_step", text)
         self.assertIn("pass that\nconversation as it happened", text)
         self.assertIn("--conversation -", text)
@@ -1207,6 +1214,12 @@ class SkillFileTests(unittest.TestCase):
         text = " ".join(SKILL.read_text(encoding="utf-8").split())
         self.assertIn("When a question asks something the repository shows", text)
         self.assertIn("pass on a suggestion only when the person agrees", text)
+
+    def test_the_skill_says_to_read_status_after_an_interrupted_step(self):
+        # #4360: after the person pressed Esc on an approval, an agent said nothing was being built; it was.
+        text = " ".join(SKILL.read_text(encoding="utf-8").split())
+        self.assertIn("After a step that timed out, failed or was interrupted", text)
+        self.assertIn("one call waits at most 50 seconds", text)
 
     def test_the_skill_says_to_write_the_step_out_in_each_command(self):
         # Codex runs each command in a new shell: it wrote `export AUTOCODE_RESOLVER_TOKEN=... undefinedanswer`

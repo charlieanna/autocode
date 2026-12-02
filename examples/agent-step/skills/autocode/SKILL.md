@@ -19,8 +19,9 @@ STEP="autocode agent-step"
 
 `$STEP` below is shorthand. Each of your commands may run in a new shell, where a
 variable set before is gone, so write it out in every command
-(`autocode agent-step status ...`), and put a token variable on the same line as
-its command (`AUTOCODE_RESOLVER_TOKEN=TOKEN autocode agent-step answer ...`).
+(`autocode agent-step status ...`). Pass a token as the step's argument, as written
+below, so every step starts with `autocode agent-step` and one permission rule covers
+them all (`autocode setup` offers to add it to Claude Code).
 
 If `autocode` is not found, tell the person to install it once
 (`pipx install autocode-supervisor`, then `autocode setup`) and stop. If
@@ -114,9 +115,9 @@ Pick the wait from your own limit, a few seconds under it: Cursor moves a shell
 command to the background after 30 seconds, so `--wait 25` there; Claude Code's
 Bash tool allows two minutes by default, so up to `--wait 100`. A Planner or
 Builder can take several minutes, so expect to repeat the wait. If your client
-has AutoCode's MCP server (`autocode mcp`), its `autocode_status` tool takes the
-same wait as `wait_seconds`, free of the shell's limit (keep it under the
-client's own tool-call limit).
+has AutoCode's MCP server (`autocode mcp`), its tools take the same wait as
+`wait_seconds`, and one call waits at most 50 seconds, under the 60-second tool
+limit of Claude Code and Codex: call `autocode_status` again while `working` is true.
 
 While you wait, report `progress` only when it changes (for example
 "Planner working"), in one short line. Every advancing step (`approve`,
@@ -164,11 +165,11 @@ Then, by `needs.kind`:
   `needs.resolver_token` from the summary they saw:
 
   ```sh
-  AUTOCODE_RESOLVER_TOKEN=TOKEN $STEP answer QUESTION_ID "THEIR ANSWER" --token -
+  $STEP answer QUESTION_ID "THEIR ANSWER" --token TOKEN
   ```
 
   When the person answers several questions of the same list, pass them in one step,
-  under the same token: `answer ID "ANSWER" --and ID2 "ANSWER2" --token -`. When
+  under the same token: `answer ID "ANSWER" --and ID2 "ANSWER2" --token TOKEN`. When
   the person replies *"default"* or otherwise tells you to use the recommended
   defaults (for example, *"use the recommended defaults"*, or *"default for #1,
   do X for #2"*), expand each named question's non-empty `proposed_default` into
@@ -195,7 +196,7 @@ Then, by `needs.kind`:
   finish it, has not approved a plan they have not read: leave it waiting for them.
 
   ```sh
-  AUTOCODE_APPROVE_GOAL_TOKEN=TOKEN $STEP approve -
+  $STEP approve TOKEN
   ```
 
   If they want changes instead, pass on their words; AutoCode drafts a revised
@@ -223,7 +224,10 @@ Then, by `needs.kind`:
   run in a terminal, and stop.
 
 A refused step changes nothing. If AutoCode rejects a token, read `$STEP status`
-again and show the person the current stop.
+again and show the person the current stop. After a step that timed out, failed or
+was interrupted (the person pressed Esc, your tool limit ended it), read `$STEP status`
+before you tell the person anything about the run: the decision may have gone
+through, and the run may be working in the background.
 
 ## When it is done
 

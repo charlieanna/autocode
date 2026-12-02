@@ -56,6 +56,14 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **Claude Code no longer asks before every AutoCode step (#4359).** The skill passed each token as an
+  environment prefix (`AUTOCODE_APPROVE_GOAL_TOKEN=… autocode agent-step approve -`), which no permission rule
+  matches, so every answer and approval asked again. Its steps now pass the token as an argument and start with
+  `autocode agent-step`, and `autocode setup` offers to add `Bash(autocode agent-step:*)` and `mcp__autocode`
+  to Claude Code's `settings.json`.
+- **An MCP call never outlives the client's tool limit (#4360).** One call waits at most 50 seconds, whatever
+  `wait_seconds` asks; Claude Code ended a 100-second approval call at 60 and the agent misread the run. The
+  skill and the MCP instructions now say to read the status after a step that timed out or was interrupted.
 - **Acceptance tests in a Maven, Gradle or PHPUnit project run before the build (#4364).** These build tools
   choose tests by class, so a changed test file could not be given to them and the proof paused with "no test
   command runs these files", asking the person for a `--test-command`. A changed test file of theirs now runs in
