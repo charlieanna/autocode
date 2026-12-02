@@ -44,6 +44,10 @@ def args(**given):
 
 
 class SecondVendorTests(unittest.TestCase):
+    @staticmethod
+    def models(given):
+        return (given.plan_reviewer_model, given.tester_model, given.completion_model)
+
     def setUp(self):
         self.tools = {"claude": facade("Claude Code"), "gemini": facade("Gemini CLI")}
         self.said = []
@@ -85,6 +89,19 @@ class SecondVendorTests(unittest.TestCase):
         given = args()
         self.assertEqual("claude", self.apply(given, run_tool="agy", installed=("claude",))["provider"])
         self.assertEqual("claude-opus-5-5", given.tester_model)
+
+    def test_a_claude_code_run_is_checked_by_codex_first_then_by_agy(self):
+        # The owner's order (2026-12-02): GPT-6.2 Sol on a ChatGPT login checks a Claude Code run; without one,
+        # Gemini 4 Neon on a signed-in Antigravity CLI does, ahead of Gemini CLI, before Claude checks itself.
+        self.tools["agy"] = facade("Antigravity CLI", {role: "gemini-4-neon" for role in second_vendor.CHECKERS})
+        self.tools["codex"] = config_facade("Codex", {role: "gpt-6.2-sol" for role in second_vendor.CHECKERS})
+        given = args()
+        decision = self.apply(given, installed=("gemini", "agy", "codex"))
+        self.assertEqual(("codex", ("gpt-6.2-sol",) * 3), (decision["provider"], self.models(given)))
+        self.tools["codex"] = config_facade("Codex", {}, refusal="codex gpt- models require login mode ChatGPT")
+        given = args()
+        decision = self.apply(given, installed=("gemini", "agy", "codex"))
+        self.assertEqual(("agy", ("gemini-4-neon",) * 3), (decision["provider"], self.models(given)))
 
     def test_a_stage_the_person_chose_keeps_its_route(self):
         given = args(tester_model="claude-sonnet-5-5")

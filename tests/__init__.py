@@ -27,6 +27,9 @@ for _p in (str(ROOT), str(TOOLS), str(SCENARIOS)):
 # A fixture run's checks never go to a real Claude Code, Codex or Gemini CLI signed in on this machine
 # (autocode_second_vendor.OFF_SWITCH); every child process inherits it. A test of the second vendor clears it.
 os.environ["AUTOCODE_SECOND_VENDOR"] = "off"
+# Nor does a fixture run that names no engine go to a real signed-in Claude Code or Codex ahead of its fixture
+# OpenCode (autocode_connected_engine.OFF_SWITCH); the tests of that order clear it.
+os.environ["AUTOCODE_SUBSCRIPTION_FIRST"] = "off"
 # A fixture run records no measured route suggestion from a ledger on this machine (autocode_route_suggestion);
 # the tests of the suggestion turn it on themselves.
 os.environ["AUTOCODE_AUTO_CHOICE"] = "off"

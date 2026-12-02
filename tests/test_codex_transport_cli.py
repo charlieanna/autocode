@@ -23,6 +23,12 @@ BRIEF = "Build a greeting tool"
 START = ("--workflow", "build", "--joint-planning", "--evidence-provenance", "fake")
 
 
+def effort(argv):
+    """The reasoning level a stage call through the bundled Codex config asked for."""
+    setting = next(part for part in argv if part.startswith("model_reasoning_effort="))
+    return setting.split("=", 1)[1].strip('"')
+
+
 class CodexTransportCliTests(unittest.TestCase):
     def setUp(self):
         test_subprocess.SubprocessFlow.setUp(self)
@@ -79,7 +85,7 @@ class CodexTransportCliTests(unittest.TestCase):
         return [call for call in calls if "--ephemeral" in call["argv"] and call["prompt_head"].startswith("You are")]
 
     def test_a_claude_code_run_has_its_tester_on_codex(self):
-        run = self.start("--role-transport", "tester=codex", "--tester-model", "gpt-5.6-sol")
+        run = self.start("--role-transport", "tester=codex", "--tester-model", "gpt-6.2-sol")
         view = self.finish(run, run.status())
         self.assertEqual("TASK_COMPLETE", view["status"], view)
         self.assertEqual("claude", view["provider"])
@@ -88,7 +94,7 @@ class CodexTransportCliTests(unittest.TestCase):
         for call in stages:
             argv = call["argv"]
             self.assertEqual("exec", argv[0])
-            self.assertEqual("gpt-5.6-sol", argv[argv.index("--model") + 1])
+            self.assertEqual("gpt-6.2-sol", argv[argv.index("--model") + 1])
             self.assertIn('forced_login_method="chatgpt"', argv)
             self.assertIn("--ignore-user-config", argv)
             self.assertIn("-o", argv)
@@ -100,11 +106,19 @@ class CodexTransportCliTests(unittest.TestCase):
         view = self.finish(run, run.status())
         self.assertEqual("TASK_COMPLETE", view["status"], view)
         stages = self.stages()
-        models = {call["argv"][call["argv"].index("--model") + 1] for call in stages}
-        self.assertLessEqual(models, {"gpt-6-astra", "gpt-5.6-sol"}, models)
-        heads = "\n".join(call["prompt_head"].split("\n", 1)[0] for call in stages)
-        self.assertIn("You are the Validator", heads)
-        self.assertIn("gpt-6-astra", models, "the Plan Reviewer ran on Codex")
+        # GPT-6.2 Sol checks, at the owner's levels (2026-12-02): high to review the plan and complete, medium to test.
+        routes = {
+            (
+                call["prompt_head"].split("\n", 1)[0],
+                call["argv"][call["argv"].index("--model") + 1],
+                effort(call["argv"]),
+            )
+            for call in stages
+        }
+        self.assertEqual({"gpt-6.2-sol"}, {model for _head, model, _effort in routes}, routes)
+        validator = {level for head, _model, level in routes if head.startswith("You are the Validator")}
+        self.assertEqual({"medium"}, validator, routes)
+        self.assertIn("high", {level for head, _model, level in routes if not head.startswith("You are the Validator")})
 
     def codex_run(self, start_options):
         """A Codex-engine run, and the stage calls the fixture Claude Code answered for it."""
@@ -123,8 +137,8 @@ class CodexTransportCliTests(unittest.TestCase):
         heads = "\n".join(call["prompt_head"].split("\n", 1)[0] for call in stages)
         self.assertIn("You are the Validator", heads)
         models = {call["argv"][call["argv"].index("--model") + 1] for call in stages}
-        # Opus reviews the plan and completes; Sonnet tests.
-        self.assertEqual({"claude-opus-5-5", "claude-sonnet-5-5"}, models, heads)
+        # Fable 5.2 reviews the plan; Opus tests and completes.
+        self.assertEqual({"claude-fable-5-2", "claude-opus-5-5"}, models, heads)
         self.assertFalse([call for call in self.stages()], "no stage ran through the Codex provider config")
 
     def test_a_codex_run_without_joint_planning_moves_its_tester_and_completion_review(self):

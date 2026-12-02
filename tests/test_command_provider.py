@@ -218,6 +218,45 @@ class CommandProviderTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Models unavailable"):
                 provider.check_models({"builder": {"model": "missing"}}, self.home)
 
+    def test_a_codex_catalog_lists_the_models_codex_offers_and_hides_none_it_hides(self):
+        # Codex's own catalog is the bundled codex config's model list (owner decision 2026-12-02): a model Codex
+        # adds is accepted and one it hides or retires is refused, with no list kept in AutoCode to fall behind.
+        write_config(
+            self.home,
+            "catalog",
+            'name = "catalog"\ncommand = ["tool"]\nmodels_command = ["tool", "debug", "models"]\n'
+            'models_format = "codex_catalog"\n' + ROLES,
+        )
+        provider = command.load("catalog")
+        printed = {
+            "models": [
+                {"slug": "gpt-6.2-sol", "visibility": "list"},
+                {"slug": "gpt-6.1-terra"},
+                {"slug": "gpt-internal", "visibility": "hide"},
+                {"slug": ""},
+                "not an entry",
+            ]
+        }
+        listed = SimpleNamespace(returncode=0, stdout=json.dumps(printed))
+        with mock.patch.object(command.env_prep.captured, "run_metadata", return_value=listed):
+            provider.check_models(
+                {"tester": {"model": "gpt-6.2-sol"}, "builder": {"model": "gpt-6.1-terra"}}, self.home
+            )
+            for refused in ("gpt-internal", "gpt-5.6-sol"):
+                with self.assertRaisesRegex(RuntimeError, "Models unavailable"):
+                    provider.check_models({"tester": {"model": refused}}, self.home)
+        unreadable = SimpleNamespace(returncode=0, stdout="gpt-6.2-sol\n")
+        with mock.patch.object(command.env_prep.captured, "run_metadata", return_value=unreadable):
+            with self.assertRaisesRegex(RuntimeError, "Cannot read the catalog model catalog"):
+                provider.check_models({"tester": {"model": "gpt-6.2-sol"}}, self.home)
+        write_config(
+            self.home,
+            "badformat",
+            'name = "badformat"\ncommand = ["tool"]\nmodels_command = ["tool"]\nmodels_format = "yaml"\n' + ROLES,
+        )
+        with self.assertRaisesRegex(ValueError, "models_format"):
+            command.load("badformat")
+
     def test_launch_fills_read_only_and_write_sandboxes(self):
         write_config(
             self.home,

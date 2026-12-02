@@ -91,18 +91,29 @@ FABLE = "claude-fable-5-2"
 # The claude CLI has no model listing, so this is what a subscription login serves; a model it serves that is
 # missing here is refused before launch, as one was in a live run (2026-11-16) although the login ran it.
 LISTED_MODELS = [HAIKU, SONNET, OPUS, FABLE]
-# Verifiers differ from producers: Haiku builds, Sonnet drafts and tests, Opus reviews and completes.
+# The owner's defaults (2026-12-02): Opus gathers requirements and plans, Sonnet builds. With Codex signed in, the
+# checking stages run on GPT-6.2 Sol at these levels (autocode_second_vendor); on Claude Code alone they stay here,
+# where no model checks its own work: Fable 5.2 reviews Opus's plan, Opus tests and completes Sonnet's build.
 DEFAULT_MODELS = {
-    "requirements": SONNET,
-    "planner": SONNET,
-    "plan_reviewer": OPUS,
-    "builder": HAIKU,
-    "tester": SONNET,
+    "requirements": OPUS,
+    "planner": OPUS,
+    "plan_reviewer": FABLE,
+    "builder": SONNET,
+    "tester": OPUS,
     "completion": OPUS,
     "task_planner": OPUS,
 }
-DEFAULT_REASONING_EFFORTS = {role: "medium" for role in DEFAULT_MODELS}
-BUILDER_RETRY = {"strong_model": SONNET, "checker_model": OPUS}
+DEFAULT_REASONING_EFFORTS = {
+    "requirements": "medium",
+    "planner": "high",
+    "plan_reviewer": "high",
+    "builder": "medium",
+    "tester": "medium",
+    "completion": "high",
+    "task_planner": "high",
+}
+# The Builder's stronger attempt runs Opus, so the checkers of that attempt move to Fable, never Opus itself.
+BUILDER_RETRY = {"strong_model": OPUS, "checker_model": FABLE}
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 TOOLS = "Bash,Read,Edit,Write,Glob,Grep"
 # Edit and Write are not here. Pre-approved, they edit any path on the machine: a parallel Builder (Haiku)

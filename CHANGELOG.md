@@ -29,6 +29,14 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Changed
 
+- **New default models for each stage (owner decision 2026-12-02).** With nothing chosen, Requirements runs Opus 5.5
+  at medium, the Planner, Resolver and per-task Planner Opus 5.5 at high, and the Builder Sonnet 5.5 at medium. The
+  Plan Reviewer (high), Tester (medium) and Completion Reviewer (high) run GPT-6.2 Sol on a signed-in Codex, else
+  Gemini 4 Neon on a signed-in Antigravity CLI; on Claude Code alone Fable 5.2 reviews the plan and Opus tests and
+  completes. A signed-in Claude Code, then Codex, now runs a new task ahead of an installed OpenCode, and the bundled
+  Codex config reads Codex's own model catalog instead of a fixed list, so GPT-6.2 Sol is accepted
+  ([default models](docs/models.md), [default provider](docs/providers.md#default-provider)).
+
 - **Questions the repository answers.** The skill and the MCP instructions tell the agent to look up a fact
   the repository shows (such as the test command), show it beside AutoCode's question and pass it on only
   when you agree.

@@ -1,5 +1,5 @@
 """The connected-account default (#2049): a new run that nobody routed takes the backend this
-machine has signed in to, when OpenCode is not installed."""
+machine has signed in to: Claude Code or Codex first, then OpenCode when it is installed."""
 
 import argparse
 import json
@@ -55,6 +55,7 @@ class ChooseTests(unittest.TestCase):
             "OPENAI_API_KEY",
             "CODEX_API_KEY",
             "OPENAI_BASE_URL",
+            connected.OFF_SWITCH,
         ):
             os.environ.pop(name, None)
         os.environ["CODEX_HOME"] = str(self.config / "codex")
@@ -62,8 +63,25 @@ class ChooseTests(unittest.TestCase):
     def choose(self, which, outputs):
         return connected.choose(which=which, runner=fake_runner(outputs))
 
-    def test_an_installed_opencode_keeps_the_default(self):
-        self.assertIsNone(self.choose(on_path("opencode", "claude", "codex"), {**LOGGED_IN, **CODEX_IN}))
+    def test_a_signed_in_claude_code_or_codex_comes_before_an_installed_opencode(self):
+        # Owner decision 2026-12-02: the default stages run on a Claude or ChatGPT subscription.
+        opencode = {("opencode", "auth", "list"): (0, "  ● Z.AI Coding Plan api\n1 credentials\n")}
+        chosen = self.choose(on_path("opencode", "claude", "codex"), {**opencode, **LOGGED_IN, **CODEX_IN})
+        self.assertEqual(("claude", "opencode", "claude"), (chosen["id"], chosen["engine"], chosen["provider"]))
+        self.assertIn("runs a new task before OpenCode", chosen["reason"])
+        chosen = self.choose(on_path("opencode", "claude", "codex"), {**opencode, **LOGGED_OUT, **CODEX_IN})
+        self.assertEqual(("codex", ["claude"]), (chosen["id"], [entry["id"] for entry in chosen["skipped"]]))
+
+    def test_an_installed_opencode_keeps_the_default_without_either_subscription(self):
+        self.assertIsNone(self.choose(on_path("opencode", "claude", "codex"), {**LOGGED_OUT, **CODEX_OUT}))
+        self.assertIsNone(self.choose(on_path("opencode", "kilo"), {}))
+
+    def test_the_host_switch_keeps_an_installed_opencode_first(self):
+        with patch.dict(os.environ, {connected.OFF_SWITCH: "off"}):
+            self.assertIsNone(self.choose(on_path("opencode", "claude", "codex"), {**LOGGED_IN, **CODEX_IN}))
+            chosen = self.choose(on_path("claude", "codex"), {**LOGGED_IN, **CODEX_IN})
+        self.assertEqual("claude", chosen["id"])
+        self.assertIn("OpenCode is not installed", chosen["reason"])
 
     def test_a_logged_in_claude_code_is_taken_first(self):
         chosen = self.choose(on_path("claude", "codex"), {**LOGGED_IN, **CODEX_IN})

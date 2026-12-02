@@ -556,10 +556,13 @@ autocode doctor --engine claude       # claude on PATH and logged in, in the age
 autocode --engine claude "Add a --json flag to the export command"
 ```
 
-Default routes: Sonnet (`claude-sonnet-5-5`) drafts requirements and plans and tests, Opus
-(`claude-opus-5-5`) reviews plans, resolves and completes, Haiku (`claude-haiku-4-5-20251001`) builds;
-every role at effort `medium`. A stuck Builder's stronger attempt runs Sonnet and its checkers move
-to Opus. The usual `--*-model` and `--*-reasoning-effort` flags take these bare ids, and Fable
+Default routes (owner decision 2026-12-02): Opus (`claude-opus-5-5`) gathers requirements at
+`medium`, plans at `high`, and resolves and plans each task at `high`; Sonnet (`claude-sonnet-5-5`)
+builds at `medium`. The checks go to GPT-6.2 Sol on a signed-in Codex, else to Gemini 4 Neon on a
+signed-in Antigravity CLI ([checks by a second vendor](models.md#checks-by-a-second-vendor)). On
+Claude Code alone, Fable (`claude-fable-5-2`) reviews the plan at `high`, so Opus never reviews its own
+plan, and Opus tests at `medium` and completes at `high`. A stuck Builder's stronger attempt runs Opus
+and its checkers move to Fable. The usual `--*-model` and `--*-reasoning-effort` flags take these bare ids, and Fable
 (`claude-fable-5-2`), and the efforts `low`, `medium`, `high`, `xhigh` and `max`.
 
 **How a stage runs.** Each stage is one process:
@@ -932,7 +935,13 @@ checks are evidence through capture receipts. It only runs single roles of anoth
 tool's run: a run on Codex alone is `--engine codex`, and `--provider codex` or
 `AUTOCODE_PROVIDER=codex` is refused. A `~/.config/autocode/providers/codex.toml` of your
 own replaces the bundled one. A new run on Claude Code or Gemini CLI with Codex signed in
-hands Codex its checks by itself ([checks by a second vendor](models.md#checks-by-a-second-vendor)).
+hands Codex its checks by itself ([checks by a second vendor](models.md#checks-by-a-second-vendor)),
+on `gpt-6.2-sol`: the Plan Reviewer at `high`, the Tester at `medium` and the Completion
+Reviewer at `high`. The bundled config reads its model list from Codex itself
+(`models_command = ["codex", "debug", "models"]` with `models_format = "codex_catalog"`): a model
+Codex adds is accepted and one it hides or retires is refused. A config of your own may set
+`models_format = "codex_catalog"` for any command that prints that JSON catalog; the default,
+`lines`, reads one model per line.
 
 The other roles retain their routes selected by the ordinary model flags and
 OpenCode defaults. Roles derived mid-run (such as the Design Reviewer's Architect,
@@ -1399,13 +1408,14 @@ cross-model guard is for.
 
 ### Default provider
 
-New runs use OpenCode unless you choose otherwise. When OpenCode is not
-installed and nothing chooses (no `--engine` or `--provider`, no
-`AUTOCODE_PROVIDER`, no `default_provider`, no project `engine`), a new run
-takes the first connected backend in this order: Claude Code signed in to a
-subscription, Codex signed in, Kilo with a connected account, Antigravity CLI signed in, then Gemini CLI signed in with
-Google (#2049; the order is the proposed
-"default engine" answer in #2054). The run prints `Engine for this run: …` with
+When nothing chooses (no `--engine` or `--provider`, no `AUTOCODE_PROVIDER`, no
+`default_provider`, no project `engine`), a new run takes Claude Code signed in to a
+subscription, else Codex signed in, even when OpenCode is installed with accounts (owner
+decision 2026-12-02: the default stages run on Claude and ChatGPT subscriptions). Without
+either, it takes OpenCode when it is installed with an account; otherwise the first connected
+backend of Kilo with a connected account, Antigravity CLI signed in, then Gemini CLI signed in with
+Google (#2049). `AUTOCODE_SUBSCRIPTION_FIRST=off` keeps an installed OpenCode first on that
+machine (AutoCode's test suites set it). The run prints `Engine for this run: …` with
 the reason, `doctor` names the same choice in its `engine` row, and a saved run
 keeps the engine it started with. Each check is the backend's own login listing,
 as `autocode connections check` reads it; no model is called and no credential

@@ -48,8 +48,9 @@ except ImportError:
 # The stages that check work: each runs on a route role of this name.
 CHECKERS = ("plan_reviewer", "tester", "completion")
 # The run's own tool -> the tools that may check it, first signed-in one taken, each (provider, executable).
+# A Claude Code run is checked by GPT-6.2 Sol on Codex first (owner decision 2026-12-02), then by Google's tools.
 SECOND_VENDORS: dict[str, tuple[tuple[str, str], ...]] = {
-    "claude": (("agy", "agy"), ("gemini", "gemini"), ("codex", "codex")),
+    "claude": (("codex", "codex"), ("agy", "agy"), ("gemini", "gemini")),
     "agy": (("claude", "claude"), ("codex", "codex")),
     "gemini": (("claude", "claude"), ("codex", "codex")),
     "codex": (("claude", "claude"), ("agy", "agy"), ("gemini", "gemini")),
