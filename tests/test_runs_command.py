@@ -655,6 +655,19 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual("workspace", document["scope"])
         self.assertEqual(2, document["counts"]["total"])
 
+    def test_retired_stage_and_new_run_required_runs_are_settled_not_active(self):
+        """Uncontinuable runs (for example, saved at a retired stage) belong under settled, never active."""
+        root = project(
+            retired={"status": "PAUSED_INVALID_OUTPUT", "next_stage": "answer_question", "iteration": 1},
+            waiting={"status": "PAUSED_REQUESTED", "stop_reason": "paused on request", "iteration": 1},
+        )
+        entries = runs.rows(root)
+        by_name = {item["name"]: item for item in entries}
+        self.assertEqual(runs.SETTLED, by_name["retired"]["bucket"], by_name["retired"])
+        self.assertEqual(runs.NEEDS, by_name["waiting"]["bucket"], by_name["waiting"])
+        self.assertEqual(["waiting"], [item["name"] for item in runs.select(entries, active=True)])
+        self.assertEqual(["waiting"], [item["name"] for item in runs.select(entries, needs=True)])
+
 
 class SharedCheckpointReaderTests(unittest.TestCase):
     """One reader decides when a run's file may be trusted, for the registry and the fleet table alike."""

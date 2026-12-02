@@ -336,6 +336,15 @@ class RecoveryViewTests(unittest.TestCase):
                     self.assertIsNone(view["needs"])
                 else:
                     self.assertIsNot(False, view["needs"].get("confirmation_required"))
+                    if view["needs"].get("kind") == "resume":
+                        self.assertIs(True, view["needs"].get("confirmation_required"))
+
+    def test_controller_exit_and_budget_pauses_explicitly_require_confirmation(self):
+        for status in ("PAUSED_CONTROLLER_EXIT", "PAUSED_BUDGET", "PAUSED_STALE_VALIDATION"):
+            with self.subTest(status=status):
+                view = run_view.view(self.state(status), workspace=Path("/ws"), run_dir=Path("/run"))
+                self.assertEqual("resume", (view["needs"] or {}).get("kind"), view["needs"])
+                self.assertIs(True, view["needs"].get("confirmation_required"), view["needs"])
 
     def test_interruption_is_exact_abandon_without_resume_and_missing_attempt_has_no_guess(self):
         state = self.state(
