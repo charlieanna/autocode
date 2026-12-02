@@ -24,6 +24,7 @@ from shlex import join as shell_join
 try:
     from . import autocode_acceptance_recovery as acceptance_recovery
     from . import autocode_brief_obligations as brief_obligations
+    from . import autocode_completion_continuity as completion_continuity
     from . import autocode_current_behavior as current_behavior
     from . import autocode_interaction_timing as interaction_timing
     from . import autocode_internal_failure_view as operational_block
@@ -35,6 +36,7 @@ try:
 except ImportError:
     import autocode_acceptance_recovery as acceptance_recovery
     import autocode_brief_obligations as brief_obligations
+    import autocode_completion_continuity as completion_continuity
     import autocode_current_behavior as current_behavior
     import autocode_interaction_timing as interaction_timing
     import autocode_internal_failure_view as operational_block
@@ -1059,12 +1061,7 @@ def evidence(state: RunState) -> dict:
     """
     contract = (state.get("goal_contract") or {}).get("body") or {}
     criteria = contract.get("acceptance_criteria") or state.get("acceptance_criteria") or []
-    decision = state.get("last_decision")
-    if not isinstance(decision, dict):
-        decision = {}
-    report = decision.get("report")
-    if not isinstance(report, dict):
-        report = decision
+    report = completion_continuity.latest_review_report(state) or {}
     outcomes = {row.get("id"): row for row in report.get("acceptance_criteria") or [] if isinstance(row, dict)}
     reviewed = state.get("human_reviews")
     if not isinstance(reviewed, dict):

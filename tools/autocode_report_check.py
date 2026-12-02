@@ -35,6 +35,7 @@ try:
     from . import (
         autocode_code_citations as code_citations,
     )
+    from . import autocode_completion_continuity as completion_continuity
     from . import autocode_criteria_wording as criteria_wording
     from . import autocode_discussion_scope as discussion_scope
     from . import autocode_expected_exit_conflicts as expected_exit
@@ -81,6 +82,7 @@ except ImportError:
     import autocode_checkpoint_shape as checkpoint_shape
     import autocode_claim_evidence as claim_evidence
     import autocode_code_citations as code_citations
+    import autocode_completion_continuity as completion_continuity
     import autocode_criteria_wording as criteria_wording
     import autocode_discussion_scope as discussion_scope
     import autocode_expected_exit_conflicts as expected_exit
@@ -168,6 +170,10 @@ def build_spec(
     if stage in criteria_wording.STAGES and state.get("acceptance_criteria"):
         # The approved wording each criterion a decision repeats must keep, as the runner requires.
         spec["approved_criteria"] = util.criteria_definition(state["acceptance_criteria"])
+    if stage in ("review_completion", "review_checkpoint"):
+        continuity = completion_continuity.prior_review_context(state)
+        if continuity:
+            spec[completion_continuity.SPEC_KEY] = continuity
     if stage == "requirements_gather":
         spec["source_texts"] = requirement_cues.source_texts(state)
         spec["coverage_checklist"] = requirement_cues.coverage_checklist(state)
@@ -558,6 +564,14 @@ def check_report(raw_text: str, *, spec: dict[str, Any]) -> list[str]:
         if stage == "review_checkpoint":
             # The runner's rules between the combined review's halves (autocode_workflow.apply_checkpoint).
             errors.extend(checkpoint_shape.problems(checkpoint_shape.normalize(data)))
+        if stage in ("review_completion", "review_checkpoint") and isinstance(
+            spec.get(completion_continuity.SPEC_KEY), dict
+        ):
+            decision_obj = data.get("decision") if stage == "review_checkpoint" else data
+            if isinstance(decision_obj, dict):
+                errors.extend(
+                    completion_continuity.downgrade_problems(decision_obj, spec[completion_continuity.SPEC_KEY])
+                )
         if stage in ("tester", "review_checkpoint") and testing is not None:
             _check_tester_probes(testing, spec, workspace, errors)
             # The runner's shape rule for each changed-line decision (autocode_changed_code_review.bind, #4318).
