@@ -182,7 +182,7 @@ class MixedRoleBackendsTests(unittest.TestCase):
 
     def test_quota_accounts_use_the_role_transport_in_both_directions(self):
         for primary, tool, model, expected in (
-            ("claude", "kilocode", "kilo/z-ai/glm-5", "kilo"),
+            ("claude", "kilocode", "kilo/z-ai/glm-5", "kilocode:kilo"),
             ("kilocode", "claude", "claude-opus-5-5", "claude:anthropic"),
             ("claude", "gemini", "gemini-3-pro", "opencode:gemini"),
             ("gemini", "codex", "gpt-6-sol", "codex:openai"),
@@ -198,11 +198,49 @@ class MixedRoleBackendsTests(unittest.TestCase):
                     {expected}, pool._quota_dead_accounts({}, settings, "tester", model, pool.quota_route.QUOTA_STATUS)
                 )
 
+    def test_quota_accounts_do_not_conflate_the_same_prefix_across_tools(self):
+        settings = {
+            "engine": "opencode",
+            "provider": "opencode",
+            "roles": {
+                "builder": {"model": "openai/gpt-6-sol"},
+                "tester": {"engine": "opencode", "provider": "kilocode", "model": "openai/gpt-6-sol"},
+            },
+        }
+        self.assertNotEqual(
+            pool.account_key("openai/gpt-6-sol", "opencode", settings, role="builder"),
+            pool.account_key("openai/gpt-6-sol", "opencode", settings, role="tester"),
+        )
+
+    def test_external_allowed_models_are_snapshotted_when_the_run_starts(self):
+        settings = {
+            "engine": "opencode",
+            "provider": "claude",
+            "roles": {"tester": {"engine": "opencode", "provider": "kilocode", "model": "kilo/z-ai/glm-5"}},
+        }
+        rows = [
+            {"model": "kilo/z-ai/glm-5", "billing": "subscription"},
+            {"model": "kilo/xiaomi/mimo-v2", "billing": "subscription"},
+        ]
+        with patch.object(transport, "configure"), patch.object(choices, "allowed", return_value=("kilo/z-ai/glm-5",)):
+            configure._configure_transports(settings, SimpleNamespace(), "/ws")
+        with patch.object(choices, "allowed", return_value=("kilo/xiaomi/mimo-v2",)):
+            result = pool._subscription_pool(
+                SimpleNamespace(), settings, "tester", "/ws", {}, offers_fn=lambda *_: rows
+            )
+        self.assertEqual(["kilo/z-ai/glm-5"], [row["model"] for row in result])
+        legacy = {**settings}
+        legacy.pop("allowed_models_by_backend")
+        self.assertEqual(
+            [], pool._subscription_pool(SimpleNamespace(), legacy, "tester", "/ws", {}, offers_fn=lambda *_: rows)
+        )
+
     def test_external_quota_fallback_respects_its_own_allowed_model_list(self):
         settings = {
             "engine": "opencode",
             "provider": "claude",
             "allowed_models": ["claude-sonnet"],
+            "allowed_models_by_backend": {"kilocode": ["kilo/xiaomi/mimo-v2"]},
             "roles": {"tester": {"engine": "opencode", "provider": "kilocode", "model": "kilo/z-ai/glm-5"}},
         }
         rows = [
@@ -243,7 +281,7 @@ class MixedRoleBackendsTests(unittest.TestCase):
             ]
         }
         self.assertEqual(
-            {"kilo", "claude:anthropic"},
+            {"kilocode:kilo", "claude:anthropic"},
             pool._quota_dead_accounts(state, settings, "tester", "claude-opus-4-5", pool.quota_route.QUOTA_STATUS),
         )
 

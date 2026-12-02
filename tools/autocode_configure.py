@@ -1283,6 +1283,19 @@ def _selected_effort(settings, role):
 def _configure_transports(settings, args, workspace):
     """Bind the roles a new run runs on another tool, and keep the launch's second-vendor decision as evidence."""
     role_transport.configure(settings, args, workspace)
+    # The allowed models are a new-run choice. Capture each external tool's
+    # list now; later changes in stages.toml cannot widen a running task.
+    try:
+        from . import autocode_stage_choices as stage_choices
+    except ImportError:
+        import autocode_stage_choices as stage_choices
+    primary = role_route.provider(settings, None)
+    tools = {role_route.provider(settings, role) for role in settings.get("roles", {})} - {primary}
+    if tools:
+        saved = {tool: stage_choices.allowed(tool) for tool in sorted(tools)}
+        settings["allowed_models_by_backend"] = {
+            tool: list(models) if models is not None else None for tool, models in saved.items()
+        }
     moved = getattr(args, "_second_vendor", None)
     if moved:
         # Why the checks moved (autocode_second_vendor), as the run's settings show it to reviewers and the report.

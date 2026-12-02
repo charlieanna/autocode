@@ -78,8 +78,10 @@ def account_key(model: str | None, role_engine: str, settings: dict, *, role=Non
         return f"{role_engine}:{backend if backend != 'opencode' else 'default'}"
     prefix = model.split("/", 1)[0] if "/" in model else ""
     if prefix in ("xiaomi-token-plan-sgp", "mimo-token-plan"):
-        return "xiaomi-token-plan"
-    return prefix or f"{role_engine}:{backend if backend != 'opencode' else 'default'}"
+        prefix = "xiaomi-token-plan"
+    if prefix:
+        return prefix if backend == "opencode" else f"{backend}:{prefix}"
+    return f"{role_engine}:{backend if backend != 'opencode' else 'default'}"
 
 
 def vendor_key(model: str | None, role_engine: str, settings: dict, *, role=None) -> str:
@@ -423,6 +425,7 @@ def _subscription_pool(
                     backend,
                     workspace,
                     resolve=lambda name: facade if name == backend else stage_choices.providers.resolve(name),
+                    every=True,
                 )
             except (RuntimeError, ValueError, OSError, support.Paused):
                 discovered = []
@@ -456,10 +459,12 @@ def _subscription_pool(
     if backend == route_backend.provider(settings):
         allowed = settings.get("allowed_models")
     else:
-        try:
-            allowed = stage_choices.allowed(backend, Path(stages_file) if stages_file is not None else None)
-        except (OSError, ValueError):
-            return []  # an unreadable choice must not widen what recovery may use
+        # Older mixed-tool runs did not record this choice. Without that evidence,
+        # do not automatically choose additional models from the external tool.
+        per_backend = settings.get("allowed_models_by_backend") or {}
+        if backend not in per_backend:
+            return []
+        allowed = per_backend[backend]
     for row in allowed_models.keep(raw_rows, allowed):
         model = row.get("model")
         if isinstance(model, str) and model and model not in deduped:
