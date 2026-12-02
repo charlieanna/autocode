@@ -48,6 +48,9 @@ PR template asks for an entry here; a change without one is incomplete.
   only with `GOARCH=amd64`), the proof, its run of the original code and every command derived from that suite
   now run with it, in their own processes. Before, the proof ran plain `go test`, failed to build, and Completion
   asked the person to configure the runner, which no answer could do (#4327).
+- **A Go regression proof's stability rerun keeps the approved environment.** The rerun that narrows a Go
+  proof to its proving tests dropped an `env NAME=value` prefix the approved plan gave the suite, so it ran
+  without the environment the proof itself had used. It now keeps the prefix (#4327, from #4349).
 - **`autocode report-check` names a Tester's changed-line decision the runner would refuse.** An accepted
   `missing_test`, an empty reason or no evidence in `changed_code_exceptions` passed the check and was refused
   only after the stage finished; the check and the runner now name the same defect in the same words (#4318).
