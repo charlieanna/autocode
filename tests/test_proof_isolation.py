@@ -48,6 +48,63 @@ class ProofIsolationTests(unittest.TestCase):
                     self.assertFalse(copied.is_symlink())
                     self.assertTrue(list(copied.glob("startup.*.pyc")))
 
+    def test_importing_installed_packages_never_writes_bytecode_into_live_dependencies(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            live, tree, outside = root / "live", root / "tree", root / "outside"
+            subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(live / ".venv")], check=True)
+            site = next((live / ".venv/lib").glob("python*/site-packages"))
+            for package in (site / "regular", outside):
+                (package / "nested").mkdir(parents=True)
+                (package / "__init__.py").write_text("from .nested import value\n")
+                (package / "nested/__init__.py").write_text("value = 42\n")
+            (outside / "nested/loop").symlink_to(outside, target_is_directory=True)
+            (site / "linked").symlink_to(outside, target_is_directory=True)
+            tree.mkdir()
+            dependencies.expose_venv(live / ".venv", tree / ".venv", live=[live], tree=tree)
+            env = dict(os.environ)
+            for key in ("PYTHONDONTWRITEBYTECODE", "PYTHONPATH", "PYTHONPYCACHEPREFIX"):
+                env.pop(key, None)
+            result = subprocess.run(
+                [str(tree / ".venv/bin/python"), "-c", "import regular, linked; print(regular.value, linked.value)"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertEqual("42 42", result.stdout.strip())
+            for package in (site / "regular", outside):
+                with self.subTest(package=package):
+                    self.assertFalse(list(package.rglob("__pycache__")))
+            copied = next((tree / ".venv/lib").glob("python*/site-packages"))
+            for package in ("regular", "linked"):
+                self.assertTrue(list((copied / package).rglob("*.pyc")))
+            self.assertEqual((copied / "linked").resolve(), (copied / "linked/nested/loop").resolve())
+
+    def test_an_installed_link_chain_into_source_points_at_the_proof_tree(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            live, tree = root / "live", root / "tree"
+            subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(live / ".venv")], check=True)
+            for project, value in ((live, "live"), (tree, "proof")):
+                (project / "src/editable").mkdir(parents=True)
+                (project / "src/editable/__init__.py").write_text(f"value = {value!r}\n")
+            alias = root / "outside-alias"
+            alias.symlink_to(live / "src/editable", target_is_directory=True)
+            site = next((live / ".venv/lib").glob("python*/site-packages"))
+            (site / "editable").symlink_to(alias, target_is_directory=True)
+            dependencies.expose_venv(live / ".venv", tree / ".venv", live=[live], tree=tree)
+            env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+            env.pop("PYTHONPATH", None)
+            result = subprocess.run(
+                [str(tree / ".venv/bin/python"), "-c", "import editable; print(editable.value)"],
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertEqual("proof", result.stdout.strip())
+
     def test_empty_base_discovery_never_imports_the_parent_tests(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder).resolve()
