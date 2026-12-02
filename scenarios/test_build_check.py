@@ -219,7 +219,11 @@ class FlowTests(unittest.TestCase):
     def setUp(self):
         self.stubs = Stubs()
         self.addCleanup(self.stubs.cleanup)
-        self.project = self.stubs.tmp / "out" / "project"
+        # As `scenarios/run.py baseline` lays a run out: OUT/STAMP-ID-LABEL-xxxx/ID-baseline/project.
+        self.out = self.stubs.tmp / "out"
+        self.project = (
+            self.out / "20260101T000000Z-bugfix-trivial-arme-wxyz5678" / "bugfix-trivial-baseline" / "project"
+        )
         self.project.mkdir(parents=True)
 
     def flow(self, checks: list[str], *arguments: str, **env: str) -> tuple[int, dict]:
@@ -298,7 +302,9 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(["plan", "build", "check-1"], self.steps(record))
         [planning] = self.stubs.calls("runner")
         self.assertEqual(["run", "bugfix-trivial", "--profile", "claude-plan-only"], planning[:4])
-        self.assertEqual(str(self.project.parent / "plan"), planning[planning.index("--out") + 1])
+        # Beside this run's evidence, not inside it: a nested planning project's paths get too long (#4388).
+        self.assertEqual(str(self.out), planning[planning.index("--out") + 1])
+        self.assertEqual(self.out, Path(record["calls"][0]["run"]).parent)
         self.assertIn("An empty list has no pages", self.stubs.calls("claude")[0]["prompt"])
         plan = record["calls"][0]
         self.assertEqual(
@@ -307,6 +313,21 @@ class FlowTests(unittest.TestCase):
         )
         self.assertEqual(record["plan"], plan["plan"])
         self.assertEqual(1.4, record["cost_usd"])  # the planning run's spend and the build's
+
+    def test_an_earlier_planning_run_of_the_scenario_is_not_taken_for_this_one(self):
+        earlier = self.out / "20250101T000000Z-bugfix-trivial-claude-plan-only-old00000"
+        earlier.mkdir()
+        (earlier / "result.json").write_text(json.dumps({"runner_status": "PAUSED_INVALID_OUTPUT"}))
+        code, record = self.flow([answered(0, report())], "--plan-scenario", "bugfix-trivial")
+        self.assertEqual((0, "TASK_COMPLETE"), (code, record["calls"][0]["status"]))
+        self.assertNotEqual(str(earlier), record["calls"][0]["run"])
+
+    def test_the_planning_run_can_be_sent_to_a_named_folder(self):
+        elsewhere = self.stubs.tmp / "plans"
+        code, record = self.flow(
+            [answered(0, report())], "--plan-scenario", "bugfix-trivial", "--plan-out", str(elsewhere)
+        )
+        self.assertEqual((0, elsewhere), (code, Path(record["calls"][0]["run"]).parent))
 
     def test_planning_that_ends_without_an_accepted_plan_is_a_stop_and_nothing_is_built(self):
         code, record = self.flow([], "--plan-scenario", "bugfix-trivial", RUNNER_STUB_STATUS="WAITING_FOR_USER")

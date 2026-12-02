@@ -10,7 +10,9 @@ Arm E adds AutoCode's planning before the build. With ``--plan-scenario ID`` the
 through Requirements, the Planner and the Plan Reviewer alone (``scenarios/run.py run ID --profile
 claude-plan-only``, whose driver answers as the scenario's person and accepts the plan), and the builder gets
 the accepted plan with the brief. A planning run that ends anywhere else is a stop, and nothing is built.
-``--plan FILE`` gives the builder a plan some other run exported instead (its ``plan-files/NN.md``).
+Its evidence goes beside this run's own evidence directory, where its project's paths are as short as any
+other run's. ``--plan FILE`` gives the builder a plan some other run exported instead (its
+``plan-files/NN.md``).
 
 Run it as a baseline agent (``scenarios/run.py baseline``), which sends the brief on stdin and judges the
 delivered project with the scenario's oracle:
@@ -83,15 +85,17 @@ def plan(scenario: str, out: Path, runner: list[str], minutes: int) -> dict:
     accepted, and ``ok`` is false when the run ended anywhere but at an accepted plan."""
     argv = [*runner, "run", scenario, "--profile", PLAN_PROFILE, "--i-authorize-live-model-spend"]
     argv += ["--out", str(out), "--timeout-minutes", str(minutes)]
+    saved = f"*-{scenario}-{PLAN_PROFILE}-*/result.json"
+    before = set(out.glob(saved))  # ``out`` may hold earlier planning runs of this scenario
+    limit = 60 * (minutes + 5)  # the runner's own limit is ``minutes``; this only bounds a runner that hangs
     started = time.monotonic()
     try:
         # The run builds nothing, so its own verdict is never a pass and its exit code says nothing here.
-        limit = 60 * (minutes + 5)  # the runner's own limit is ``minutes``; this only bounds a runner that hangs
         subprocess.run(argv, capture_output=True, text=True, timeout=limit, check=False)
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": f"timed out after {limit}s", "cost_usd": None, "seconds": limit}
     call: dict = {"seconds": round(time.monotonic() - started, 1), "cost_usd": None}
-    results = sorted(out.glob(f"*-{scenario}-{PLAN_PROFILE}-*/result.json"))
+    results = sorted(set(out.glob(saved)) - before)
     if not results:
         return {**call, "ok": False, "error": "the planning run left no result"}
     result = json.loads(results[-1].read_text())
@@ -161,6 +165,11 @@ def main(argv=None) -> int:
     planned = parser.add_mutually_exclusive_group()
     planned.add_argument("--plan-scenario", metavar="ID", help="plan this scenario with AutoCode first (arm E)")
     planned.add_argument("--plan", type=Path, help="build to this plan, as `autocode plan --export` writes it")
+    parser.add_argument(
+        "--plan-out",
+        type=Path,
+        help="where the planning run's evidence goes (default: beside this run's own evidence directory)",
+    )
     parser.add_argument("--plan-timeout-minutes", type=int, default=30)
     parser.add_argument("--builder-model", default="claude-opus-5-5")
     parser.add_argument("--builder-effort", default="medium")
@@ -196,7 +205,10 @@ def main(argv=None) -> int:
         return build_review.claude(project, prompt, args.builder_model, args.builder_effort, session, timeout)
 
     if args.plan_scenario:
-        planning = save("plan", plan(args.plan_scenario, project.parent / "plan", runner, args.plan_timeout_minutes))
+        # Beside this run's evidence (OUT/STAMP-ID-LABEL-xxxx/ID-baseline/project), not inside it: a planning
+        # project nested there has paths long enough that AutoCode's stages cannot show what they read (#4388).
+        plan_out = (args.plan_out or project.parents[2]).resolve()
+        planning = save("plan", plan(args.plan_scenario, plan_out, runner, args.plan_timeout_minutes))
         if not planning["ok"]:
             return 1
         record["plan"] = planning["plan"]

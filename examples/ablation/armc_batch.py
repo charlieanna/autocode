@@ -16,7 +16,12 @@ PRIV = ["setpriv", "--bounding-set=-sys_admin,-sys_ptrace"] if sys.platform.star
 
 
 def done(out, scenario, label):
-    return any((d / f"{scenario}-baseline" / "result.json").is_file() for d in out.glob(f"*-{scenario}-{label}-*"))
+    for d in out.glob(f"*-{scenario}-{label}-*"):
+        # Nothing but the random suffix may follow the label: `armd-haiku` is not a run of `armd`.
+        rest = d.name.split(f"-{scenario}-{label}-", 1)[1]
+        if "-" not in rest and (d / f"{scenario}-baseline" / "result.json").is_file():
+            return True
+    return False
 
 
 def launch(scenario, a):
