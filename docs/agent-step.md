@@ -330,11 +330,14 @@ vendor review the diff and those results. It writes nothing in your folder but i
 - MCP: `autocode_verify` with `{"producer": "codex", "wait_seconds": 50}`, then with `{"check": CHECK}`.
 
 `producer` is the tool that wrote the change: the agent passes its own when it made it, so the review
-is by another vendor (Claude Code is also recognized without it). The check works in a process of its
+is by another vendor (Claude Code is also recognized without it), and `person` when you made it. When no
+tool of another vendor is signed in, the first signed-in tool reviews it anyway and the report says it is
+the same vendor (`review.same_vendor`), so a machine with only Claude Code still gets a review (#4362). The check works in a process of its
 own, like a run, so no call waits longer than `wait`. It ends `done` with `report` (the tests the change
 breaks as `regressions`, changed tests that fail, the review's `findings`, and what it could not
 establish as `unverified`) and `defects`, its count of the tests it breaks, failing changed tests and
-blocking findings; or `failed` with `error` when it could not check (not a Git checkout, an unknown
+blocking findings, and `outcome`: `defects`, `no_defects`, or `not_checked` when no test shows the
+change and no model reviewed it, with `defects` then null rather than 0; or `failed` with `error` when it could not check (not a Git checkout, an unknown
 base). The agent tells you the defects and fixes them only when you ask: fixing is a task, planned and
 approved like any other.
 

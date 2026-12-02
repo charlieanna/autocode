@@ -106,10 +106,12 @@ INSTRUCTIONS = (
     "machine and reads only; to act on a run of another project, pass that project's folder as workspace. "
     "When the person asks AutoCode to check or verify a change already made (yours or theirs), call "
     "autocode_verify: it "
-    "is not a run and needs no plan; pass producer as your own tool when you wrote the change. It works in the "
+    "is not a run and needs no plan; pass producer as your own tool when you wrote the change, or person when "
+    "the person did. It works in the "
     "background like a run: while working is true, call autocode_verify with its check and wait_seconds. Then "
     "tell the person the defects (report.regressions, report.failing_changed_tests, the review's findings) and "
-    "what report says was not established; fix them only if the person asks."
+    "what report says was not established; when outcome is not_checked, say the change was not checked, never "
+    "that it has no defects; fix them only if the person asks."
 )
 # The longest one call waits, whatever it asks for: below the 60-second tool limit of Claude Code and Codex, so a
 # decision call that waits is never ended by the client (#4360). The step's own limit is MAX_WAIT_SECONDS.
@@ -304,7 +306,7 @@ TOOLS: tuple[dict[str, Any], ...] = (
                     "type": "string",
                     "enum": list(agent_step.PRODUCERS),
                     "description": "The coding tool that wrote the change, so a tool of another vendor reviews it: "
-                    "your own when you made it. Default: detected, else unknown.",
+                    "your own when you made it, person when the person did. Default: detected, else unknown.",
                 },
                 "review": {
                     "type": "boolean",

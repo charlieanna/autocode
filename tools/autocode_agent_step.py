@@ -108,8 +108,9 @@ APPROVE_TOKEN_VARIABLE = "AUTOCODE_APPROVE_GOAL_TOKEN"
 RESOLVER_TOKEN_VARIABLE = "AUTOCODE_RESOLVER_TOKEN"
 # Which runs runs() lists, and the `autocode runs` flag that selects them (docs/cli.md).
 SHOWN = {"active": ("--active",), "needs": ("--needs",), "all": ()}
-# The tools `autocode verify --producer` names (autocode_change_review.TOOLS; a test keeps the two equal).
-PRODUCERS = ("claude", "codex", "agy", "gemini")
+# What `autocode verify --producer` names: a tool, or the person (autocode_change_review.PRODUCERS; a test
+# keeps the two equal).
+PRODUCERS = ("claude", "codex", "agy", "gemini", "person")
 # How long the read-only `autocode runs --all --json` may take before runs() gives up.
 RUNS_TIMEOUT_SECONDS = 60
 # Outer-agent investigation context bound (autocode_agent_context.MAX_CHARS; a test keeps the two equal).
@@ -405,8 +406,9 @@ class AgentStep:
         on the change, then has another vendor's model review it: ``producer`` is the tool that wrote the
         change, so the reviewer is of another vendor; ``review`` False runs the tests only. It works in a
         process of its own (autocode_agent_check) and the call returns at once, or after up to ``wait``
-        seconds, with ``working`` true until it ends; then ``report`` is the check's report and ``defects``
-        its count. Reading a check takes only its id and ``wait``.
+        seconds, with ``working`` true until it ends; then ``report`` is the check's report, ``outcome`` what it
+        could say and ``defects`` its count, None when it could check nothing (``not_checked``). ``producer``
+        ``person`` says the person wrote the change. Reading a check takes only its id and ``wait``.
         """
         wait = _wait(wait)
         if check is not None:
@@ -435,7 +437,9 @@ class AgentStep:
             "check": found["check"],
             "working": found["state"] == "working",
             "state": found["state"],
-            "defects": report.get("defects") if report else None,
+            # A check that could look at nothing reports no count, so "0 defects" never stands for it (#4362).
+            "defects": report.get("defects") if report and report.get("outcome") != "not_checked" else None,
+            "outcome": report.get("outcome") if report else None,
             "report": report,
             "error": found["error"],
         }

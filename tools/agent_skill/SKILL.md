@@ -271,7 +271,8 @@ uncommitted or on a branch), run a check. It is not a run: no plan, no approval,
 and it changes no file. It runs the project's tests on `HEAD` and on the change,
 then has another vendor's model review the diff. Name your own tool with
 `--producer` (`claude`, `codex`, `agy` or `gemini`) when you wrote the change, so
-the reviewer is of another vendor; add `--base REF` to compare with a branch.
+the reviewer is of another vendor, and `--producer person` when the person wrote it;
+add `--base REF` to compare with a branch.
 
 ```sh
 $STEP verify --producer claude --wait 50
@@ -284,7 +285,9 @@ the `check` it printed:
 $STEP verify --check CHECK --wait 50
 ```
 
-When `state` is `done`, report `defects` and, from `report`: the tests the change
+When `state` is `done` and `outcome` is `not_checked`, tell the person the change
+was not checked (no test shows it and no model reviewed it), never that it has no
+defects. Otherwise report `defects` and, from `report`: the tests the change
 breaks (`regressions`), changed tests that fail (`failing_changed_tests`), the
 review's `findings` with their file and line, and what it could not establish
 (`unverified`, and `review.unverified`). Say plainly when no test shows the change

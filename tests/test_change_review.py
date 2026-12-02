@@ -229,7 +229,10 @@ class ChoiceTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"AUTOCODE_SECOND_VENDOR": "on"}):
             chosen = change_review.choose("claude", "/w", decide=decide)
             refused = change_review.choose(
-                "claude", "/w", decide=lambda *a, **k: {"unavailable": "not signed in", "roles": {}}
+                "claude",
+                "/w",
+                decide=lambda *a, **k: {"unavailable": "not signed in", "roles": {}},
+                which=lambda name: False,
             )
         self.assertEqual(["claude"], calls)
         self.assertEqual({"provider": "agy", "label": "Antigravity CLI", "model": "c", "independent": True}, chosen)
@@ -258,6 +261,46 @@ class ChoiceTests(unittest.TestCase):
             {"provider": "claude", "label": "Claude", "model": "claude-model", "independent": False}, chosen
         )
 
+    @staticmethod
+    def signed_in_only(*names):
+        facades = {
+            name: types.SimpleNamespace(LABEL=name.title(), DEFAULT_MODELS={"completion": f"{name}-model"})
+            for name in change_review.ANY_ORDER
+        }
+        return facades.__getitem__, (lambda name: name in names)
+
+    def test_with_no_second_vendor_the_same_vendor_reviews_and_the_report_says_so(self):
+        # #4362: on a machine with only Claude Code signed in, a change Claude Code wrote was never reviewed.
+        resolve, which = self.signed_in_only("claude")
+        refuse = lambda *a, **k: {"unavailable": "no tool of another vendor is installed and signed in"}  # noqa: E731
+        with (
+            mock.patch.dict(os.environ, {"AUTOCODE_SECOND_VENDOR": "on"}),
+            mock.patch.object(change_review.second_vendor, "signed_in", lambda *a: {}),
+        ):
+            chosen = change_review.choose("claude", "/w", decide=refuse, resolve=resolve, which=which)
+            # A tool of another vendor the table refused for another reason still reviews independently.
+            other = change_review.choose("claude", "/w", decide=refuse, resolve=resolve, which=lambda n: n == "codex")
+        self.assertEqual(
+            ("claude", "claude-model", False), (chosen["provider"], chosen["model"], chosen["independent"])
+        )
+        self.assertIn("no second vendor can review a change Claude wrote", chosen["same_vendor"])
+        self.assertEqual(("codex", True), (other["provider"], other["independent"]))
+        self.assertNotIn("same_vendor", other)
+
+    def test_a_change_the_person_wrote_is_reviewed_independently_by_any_signed_in_tool(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.assertEqual(("person", "--producer"), change_review.producer("person", root, {"CLAUDECODE": "1"}))
+        resolve, which = self.signed_in_only("claude")
+        with (
+            mock.patch.dict(os.environ, {"AUTOCODE_SECOND_VENDOR": "on"}),
+            mock.patch.object(change_review.second_vendor, "signed_in", lambda *a: {}),
+        ):
+            chosen = change_review.choose(
+                "person", "/w", decide=lambda *a, **k: self.fail("asked the table"), resolve=resolve, which=which
+            )
+        self.assertEqual(("claude", True), (chosen["provider"], chosen["independent"]))
+        self.assertNotIn("same_vendor", chosen)
+
     def test_reviews_are_off_where_second_vendor_checks_are_off(self):
         with mock.patch.dict(os.environ, {"AUTOCODE_SECOND_VENDOR": "off"}):
             self.assertIn("switched off", change_review.choose("claude", "/w")["unavailable"])
@@ -284,9 +327,18 @@ class VerifyWithReviewTests(Project):
         self.assertEqual(1, report["defects"])
         self.assertEqual(report, json.loads(Path(report["evidence"], change_check.REPORT).read_text()))
         shown = change_check.render(report)
+        self.assertEqual("defects", report["outcome"])
         self.assertIn("Reviewed by Claude Code (opus).", shown)
         self.assertIn("[blocking] calc.py:2: sub is reversed", shown)
         self.assertIn("1 defect(s) found.", shown)
+
+    def test_a_same_vendor_review_says_so(self):
+        record = {"reviewer": "Claude Code", "model": "opus", "independent": False, "verdict": "approve"}
+        record |= {"summary": "", "blocking": 0, "unverified": [], "findings": [], "same_vendor": "none signed in"}
+        report = change_check.check(self.root, producer="claude", reviewer=lambda *a, **k: dict(record))
+        self.assertEqual("no_defects", report["outcome"])
+        shown = change_check.render(report)
+        self.assertIn("Reviewed by Claude Code (opus, the same vendor that wrote the change: none signed in).", shown)
 
     def test_no_review_runs_the_tests_only(self):
         report = change_check.check(self.root, review=False, reviewer=lambda *a, **k: self.fail("reviewed"))

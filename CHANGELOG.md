@@ -56,6 +56,17 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **`autocode verify` no longer reports "0 defects" for a change nothing checked (#4362).** On a machine with only
+  Claude Code signed in, a change Claude Code wrote was never reviewed, and an untested change then read
+  `defects: 0`. The first signed-in tool now reviews it when no other vendor can, and the report says it is the
+  same vendor (`review.same_vendor`); `--producer person` (MCP and `agent-step verify` too) says the person wrote
+  the change, so any tool reviews it independently. The report's new `outcome` is `defects`, `no_defects` or
+  `not_checked`, and the agent step's `defects` is null rather than 0 when the check could look at nothing.
+- **An answer to Requirements no longer replaces the request (#4367).** While Requirements asked which
+  reading the person meant, its report had no requirements yet, so the newest answer became the run's task:
+  "Add a way to change the quantity of an item" was planned, and its branch named, as "Leave add() as is: apple
+  becomes quantity 3". A reply now becomes the task only while Requirements has named no job (a greeting or
+  small talk), so the branch, the plan and the goal keep the person's request.
 - **The run's evidence names the tool that ran each stage (#4366).** A run on Claude Code reported every
   stage's engine as "opencode", the route family it launched through, and an agent told the person the engine
   they chose had been ignored. The usage accounting, the evidence report's attempt table, the activity log and
