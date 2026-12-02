@@ -96,10 +96,10 @@ def found(workspace, paths) -> list[dict]:
             changed |= _names(_git(tree, "ls-files", "--others", "--exclude-standard", "-z"), "\0")
         except (OSError, ValueError, subprocess.SubprocessError):
             continue
-        branch = meta.get("branch") or next((name for name, path in trees.items() if path == tree), None)
-        if branch == own:
+        name = meta.get("branch") or next((ref for ref, path in trees.items() if path == tree), None)
+        if name == own:
             continue
-        row = work.setdefault(str(branch or tree), {"branch": branch, "worktree": None, "changed": set()})
+        row = work.setdefault(str(name or tree), {"branch": name, "worktree": None, "changed": set()})
         row["worktree"] = str(tree)
         row["changed"] |= changed
     result = []
