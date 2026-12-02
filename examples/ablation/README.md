@@ -63,16 +63,22 @@ median time, and cost. AutoCode's cost is its own ledger; arm C's is Claude Code
 reported cost for the reviews. A subscription login can report $0 for its calls, so compare token counts too.
 
 Arms C and the two new ones differ in who decides "done". Arm C exits 0 after its repair whatever the review
-said. Arms D and E exit 0 only when the last `autocode verify` ran and found no defect, so a change the check
-still faults counts as stopped, and so does a planning run (arm E) that ends anywhere but at an accepted plan.
+said. Arms D and E exit 0 only when the last `autocode verify` ran, found no defect and says it checked the
+change (its `outcome` is `no_defects`). So a change the check still faults counts as stopped, and so do a change
+it could not check (no test shows it and no model reviewed it), a build that changed no file, and a planning
+run (arm E) that ends anywhere but at an accepted plan.
 Their cost is Claude Code's reported cost for the build and the repair, plus the planning run's own ledger in
 arm E. `autocode verify` reports no cost for its review call, so that call is left out and the summary says
 how many runs hold one.
 
-Two limits to read the results by:
+Three limits to read the results by:
 
 - **The check does not know the task.** `autocode verify` takes no brief and no plan: its review reads the
   diff and the test results alone. Arm C's reviewer is given the task. So arm D can catch a broken or
   untested change, but not a requirement the change never addressed; in arm E only the builder sees the plan.
+- **The check has no plan to excuse a replaced test.** It counts a test that passed before and is now
+  removed, renamed or skipped as a defect (#4386). Where the right fix replaces an existing test
+  (`bugfix-superseded-test`), these arms stop on a correct delivery; a planned run's approved plan lists the
+  test it replaces.
 - **The reviewer differs from arm C's.** Arm C reviews with GLM-5.3 through Kilo; `autocode verify` picks the
   first signed-in tool of another vendor. `build_check.json` names the reviewer of each check.
