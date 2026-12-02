@@ -11,14 +11,9 @@ part: start it when the person asks, show them clearly where it stands at every
 stop, pass on their decisions exactly, and report its evidence. AutoCode's
 decisions are the person's, never yours.
 
-Every step is one command:
-
-```sh
-STEP="autocode agent-step"
-```
-
-`$STEP` below is shorthand. Each of your commands may run in a new shell, where a
-variable set before is gone, so write it out in every command
+Every step is one `autocode agent-step` command. Each of your commands may run
+in a new shell, and shells such as `zsh` do not word-split variables, so never
+store the command in a shell variable — write it out in every command
 (`autocode agent-step status ...`), and put a token variable on the same line as
 its command (`AUTOCODE_RESOLVER_TOKEN=TOKEN autocode agent-step answer ...`).
 
@@ -27,8 +22,8 @@ If `autocode` is not found, tell the person to install it once
 `autocode agent-step` is refused with "unrecognized arguments", their AutoCode is
 older than this skill: ask them to update it (`pipx upgrade autocode-supervisor`,
 or `brew upgrade autocode`) and stop. If
-`AUTOCODE_PYTHON` is set, use `STEP="$AUTOCODE_PYTHON -m autocode_cli.autocode_agent_step"`
-instead. In Codex, run the steps outside its sandbox, which refuses the model processes they
+`AUTOCODE_PYTHON` is set, run `"$AUTOCODE_PYTHON" -m autocode_cli.autocode_agent_step`
+in place of `autocode agent-step`. In Codex, run the steps outside its sandbox, which refuses the model processes they
 start and supervise, or use AutoCode's MCP server instead (`codex mcp add autocode -- autocode mcp`).
 
 Each step prints one JSON summary of the run: `run_dir`, `working`, `status`,
@@ -39,7 +34,7 @@ working run offers), `pull_request` (a finished run's pull request step), `token
 the variable a `-` reads it from), and `plan` while a plan waits for approval. A step that is
 refused exits 1 and says why on stderr. Run steps from the repository root, or
 add `--workspace PATH`. After a start, add `--run-dir RUN` with the `run_dir` it
-printed to every later step (for example `$STEP status --run-dir RUN --wait 25`): once
+printed to every later step (for example `autocode agent-step status --run-dir RUN --wait 25`): once
 the workspace has an earlier run, a step without it is refused.
 
 ## Start
@@ -51,10 +46,10 @@ handle as you would without it: start no run and no check for it, and do not
 suggest one.
 Add no flags: AutoCode uses the account and models the person chose in
 `autocode setup`. Add engine or model flags after `--` only when the person
-names them (for example `-- --engine codex`).
+names them (for example `-- --engine codex`, `-- --engine agy`, or `-- --provider kilocode`).
 
 When the person asks to delegate a task to AutoCode, dispatch straight to
-`$STEP start` with their request, the earlier conversation (below) and the
+`autocode agent-step start` with their request, the earlier conversation (below) and the
 terminal output or stack trace already visible, without
 exploring or reading the repository first or attempting a preliminary fix
 beforehand: AutoCode's Requirements stage inspects the repository itself.
@@ -80,11 +75,11 @@ gives Requirements and the Planner your investigation notes without recording
 unconfirmed hypotheses or implementation choices as user-stated requirements.
 
 ```sh
-$STEP start "THE PERSON'S REQUEST" --conversation - <<'CONVERSATION'
+autocode agent-step start "THE PERSON'S REQUEST" --conversation - <<'CONVERSATION'
 Person: ...
 Agent: ...
 CONVERSATION
-$STEP start "THE PERSON'S REQUEST" --context "OBSERVED REPRO, STACK TRACE, FILE:LINE NOTES AND HYPOTHESES"
+autocode agent-step start "THE PERSON'S REQUEST" --context "OBSERVED REPRO, STACK TRACE, FILE:LINE NOTES AND HYPOTHESES"
 ```
 
 The run starts in the person's default run mode (`auto`: AutoCode picks the fast
@@ -107,13 +102,16 @@ is gathering requirements. Then wait for the stop with a limit shorter than your
 own command time limit, and repeat while `working` is still true:
 
 ```sh
-$STEP status --wait 25
+autocode agent-step status --wait 25
 ```
 
 Pick the wait from your own limit, a few seconds under it: Cursor moves a shell
 command to the background after 30 seconds, so `--wait 25` there; Claude Code's
 Bash tool allows two minutes by default, so up to `--wait 100`. A Planner or
-Builder can take several minutes, so expect to repeat the wait. If your client
+Builder can take several minutes, so expect to repeat the wait. If several
+consecutive waits pass with unchanged `progress`, report the current `progress`
+and `run_dir` to the person and ask whether to keep waiting or pause rather than
+looping indefinitely. If your client
 has AutoCode's MCP server (`autocode mcp`), its `autocode_status` tool takes the
 same wait as `wait_seconds`, free of the shell's limit (keep it under the
 client's own tool-call limit).
@@ -127,27 +125,29 @@ and a step that would advance the run is refused.
 If the person asks you to pause the working run, take the pause `pause` offers:
 the current step finishes and is saved, then the run stops. `--now` ends the
 running step at once instead (its `pause.stop_now`). Resume it later with
-`$STEP resume` when they say so.
+`autocode agent-step resume` when they say so.
 
 ```sh
-$STEP pause
+autocode agent-step pause
 ```
 
 If the person asks what the run has changed, show them the diff (it reads only, so it
 works while the run works too; `--working` shows what the running Builder has changed):
 
 ```sh
-$STEP changes
+autocode agent-step changes
 ```
 
 ## At every stop
 
 A stop is a summary with `working` false. Say in plain words what AutoCode needs
-(`pause_category_label`, `explanation`). While parked at `answer` or
+(`pause_category_label`, `explanation`). Never print raw approval or resolver
+tokens (or `AUTOCODE_*_TOKEN=...` commands) to the person; pass them only when
+executing `answer` or `approve` on their decision. While parked at `answer` or
 `approve_plan`, if the person asks questions about the codebase, explores
 tradeoffs or discusses options before deciding, inspect the repository and talk
-it through freely in chat without advancing the run; run `$STEP answer`,
-`$STEP approve` or `$STEP revise` only once the person states their decision.
+it through freely in chat without advancing the run; run `autocode agent-step answer`,
+`autocode agent-step approve` or `autocode agent-step revise` only once the person states their decision.
 Then, by `needs.kind`:
 
 - `answer`: show each question in `needs.questions` as a short numbered list of
@@ -164,7 +164,7 @@ Then, by `needs.kind`:
   `needs.resolver_token` from the summary they saw:
 
   ```sh
-  AUTOCODE_RESOLVER_TOKEN=TOKEN $STEP answer QUESTION_ID "THEIR ANSWER" --token -
+  AUTOCODE_RESOLVER_TOKEN=TOKEN autocode agent-step answer QUESTION_ID "THEIR ANSWER" --token -
   ```
 
   When the person answers several questions of the same list, pass them in one step,
@@ -195,34 +195,37 @@ Then, by `needs.kind`:
   finish it, has not approved a plan they have not read: leave it waiting for them.
 
   ```sh
-  AUTOCODE_APPROVE_GOAL_TOKEN=TOKEN $STEP approve -
+  AUTOCODE_APPROVE_GOAL_TOKEN=TOKEN autocode agent-step approve -
   ```
 
   If they want changes instead, pass on their words; AutoCode drafts a revised
   plan and shows it for approval under a new token:
 
   ```sh
-  $STEP revise "WHAT THEY WANT CHANGED, IN THEIR WORDS"
+  autocode agent-step revise "WHAT THEY WANT CHANGED, IN THEIR WORDS"
   ```
 
 - `continue`: nothing is needed from anyone:
 
   ```sh
-  $STEP continue
+  autocode agent-step continue
   ```
 
-- `resume` after a pause the person asked for (`status` `PAUSED_INTERVENTION`):
-  resume only when the person says to. Any other `resume` is the person's, below.
+- `resume` after a pause the person asked for (`status` `PAUSED_INTERVENTION`,
+  `needs.confirmation_required` false): resume only when the person says to.
+  Any other `resume` (`confirmation_required` true or omitted) is the person's, below.
 
   ```sh
-  $STEP resume
+  autocode agent-step resume
   ```
 
-- Anything else (a review, a recovery, a budget): it is the person's.
-  Explain it in plain words, show them `next_command` as the command they can
-  run in a terminal, and stop.
+- Anything else (a review, a `retry_job`, a recovery, a budget, or a `resume`
+  whose `confirmation_required` is not false): it is the person's. Explain it
+  in plain words, show them the exact `next_command` as the command they can
+  run in a terminal, never offer to run or retry it through `autocode agent-step`
+  when no step exists, and stop.
 
-A refused step changes nothing. If AutoCode rejects a token, read `$STEP status`
+A refused step changes nothing. If AutoCode rejects a token, read `autocode agent-step status`
 again and show the person the current stop.
 
 ## When it is done
@@ -230,19 +233,24 @@ again and show the person the current stop.
 When `done` is true, report the evidence:
 
 ```sh
-$STEP evidence --markdown
+autocode agent-step evidence --markdown
 ```
 
 Summarize in a few lines: what was built, each acceptance criterion and how it
 was checked, any findings, and anything not verified. The change is on the run's
 own branch, in the worktree `worktree.path` names (`worktree.branch`); the
 person's folder is not changed. Tell the person to read the branch's diff
-(`$STEP changes`) before merging it: the evidence is not proof.
+(`autocode agent-step changes`) before merging it: the evidence is not proof.
 
 When `workflow` is `discuss` (the person asked a question, such as why something
 is broken, and nothing was to be changed), there is no branch or diff: give the
 person the report's **Answer** in full, with the files it cites and anything it
 says it could not settle.
+
+When the run ended at an accepted plan (`--mode plan`, `progress` says
+`Plan accepted`), nothing was built or changed: summarize the accepted plan
+from the evidence report and tell the person they can export it with
+`autocode plan --export PLAN.md`.
 
 When `pull_request` is offered (the project's remote is on GitHub) and the person asks
 for a pull request, open it: the step pushes the run's branch and opens a draft pull
@@ -250,14 +258,14 @@ request with the run's evidence, or updates the one it opened, and merges nothin
 Give them the `url` it prints:
 
 ```sh
-$STEP pr
+autocode agent-step pr
 ```
 
 If the person then asks for another change to the same work, send it as a
 follow-up; it is planned and approved like the first request, on the same branch:
 
 ```sh
-$STEP follow-up "THEIR NEXT REQUEST"
+autocode agent-step follow-up "THEIR NEXT REQUEST"
 ```
 
 ## Verify a change you made
@@ -270,14 +278,14 @@ then has another vendor's model review the diff. Name your own tool with
 the reviewer is of another vendor; add `--base REF` to compare with a branch.
 
 ```sh
-$STEP verify --producer claude --wait 50
+autocode agent-step verify --producer claude --wait 50
 ```
 
 It works in the background like a run: while `working` is true, read it again by
 the `check` it printed:
 
 ```sh
-$STEP verify --check CHECK --wait 50
+autocode agent-step verify --check CHECK --wait 50
 ```
 
 When `state` is `done`, report `defects` and, from `report`: the tests the change
@@ -288,13 +296,14 @@ review's `findings` with their file and line, and what it could not establish
 only when the person asks; a fix is a new task.
 
 For a longer, planned review, start a review run instead
-(`$STEP start "Review the uncommitted change ..." --workflow review`); its plan
+(`autocode agent-step start "Review the uncommitted change ..." --workflow review`); its plan
 needs the person's approval like any other.
 
 ## Never
 
 - approve, revise, answer, continue, pause, resume, follow up or open a pull request
   on your own judgment, or pick an option or a run mode for the person;
+- show raw approval or resolver tokens to the person;
 - edit files in the workspace before starting a run or while a run is working
   in it;
 - change or commit in a run's worktree or on its branch, even after it completes:

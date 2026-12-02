@@ -1,4 +1,5 @@
 name = "kilocode"
+label = "Kilo"
 # kilo run prints OpenCode-format JSON events, so Autocode reads sessions, token
 # usage, command exit codes and the final report from them. Kilo keeps its own
 # logins: openai/... uses Kilo's OpenAI connection (a ChatGPT login or an API key), zhipuai-coding-plan/...

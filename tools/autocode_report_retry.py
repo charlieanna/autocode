@@ -19,8 +19,10 @@ if TYPE_CHECKING:
 
 try:
     from . import autocode_failures as failures
+    from . import autocode_format_rejection as format_rejection_mod
 except ImportError:
     import autocode_failures as failures
+    import autocode_format_rejection as format_rejection_mod
 
 
 RETRYABLE_ERRORS = (
@@ -30,9 +32,10 @@ RETRYABLE_ERRORS = (
 
 
 def retryable(error) -> bool:
-    """Whether a rejection is one of RETRYABLE_ERRORS, which may carry a trailing explanation after ': '."""
-    return isinstance(error, str) and any(
-        error == known or error.startswith(known + ": ") for known in RETRYABLE_ERRORS
+    """Whether a rejection is a provider format rejection or one of RETRYABLE_ERRORS (with optional ': ' detail)."""
+    return isinstance(error, str) and (
+        format_rejection_mod.is_format_rejection(error, with_detail=True)
+        or any(error == known or error.startswith(known + ": ") for known in RETRYABLE_ERRORS)
     )
 
 

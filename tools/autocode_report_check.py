@@ -71,6 +71,7 @@ try:
         autocode_source_trace as source_trace,
     )
     from . import autocode_superseded_tests as superseded_tests
+    from . import autocode_test_cases as test_cases
     from . import autocode_tester_probes as tester_probes
     from . import (
         autocode_util as util,
@@ -103,6 +104,7 @@ except ImportError:
     import autocode_source_scope as source_scope
     import autocode_source_trace as source_trace
     import autocode_superseded_tests as superseded_tests
+    import autocode_test_cases as test_cases
     import autocode_tester_probes as tester_probes
     import autocode_util as util
     import autocode_verification_plan as verification_plan
@@ -503,22 +505,47 @@ def _check_claims(stage: str, data: dict[str, Any], spec: dict[str, Any], worksp
     errors.extend(claim_evidence.judge(stage, data, context)[0])
 
 
-def _check_investigate_stuck(data: dict[str, Any], errors: list[str]) -> None:
+def _check_investigate_stuck(data: dict[str, Any], spec: dict[str, Any], errors: list[str]) -> None:
     if not str(data.get("diagnosis") or "").strip():
         errors.append("An investigation must say what it found")
-    if data.get("recommendation") != "retry":
-        return
-    if not str(data.get("guidance") or "").strip():
-        errors.append("A retry needs concrete guidance for the next attempt")
-    if not str(data.get("example") or "").strip():
-        errors.append("A retry needs the diagnosed cause as an example in plain English")
-    if bool(str(data.get("probe") or "").strip()) == bool(str(data.get("untestable") or "").strip()):
-        errors.append(
-            "A retry needs exactly one of probe (a command that exits 0 exactly when the cited "
-            "files show the cause) or untestable (why no command can)"
+    recommendation = data.get("recommendation")
+    action_label = "A replan" if recommendation == "replan" else "A retry"
+    if (
+        recommendation == "pause"
+        and data.get("cause") == "needs_user"
+        and not str(data.get("user_question") or "").strip()
+    ):
+        errors.append("A pause for the user must say what the user has to decide")
+    if recommendation in ("retry", "replan"):
+        if not str(data.get("guidance") or "").strip():
+            errors.append(f"{action_label} needs concrete guidance for the next attempt")
+        if not str(data.get("example") or "").strip():
+            errors.append(f"{action_label} needs the diagnosed cause as an example in plain English")
+        if bool(str(data.get("probe") or "").strip()) == bool(str(data.get("untestable") or "").strip()):
+            errors.append(
+                f"{action_label} needs exactly one of probe (a command that exits 0 exactly when the cited "
+                "files show the cause) or untestable (why no command can)"
+            )
+        if not [ref for ref in (data.get("evidence_refs") or []) if str(ref).strip()]:
+            errors.append(f"{action_label} must cite the files it relied on in evidence_refs")
+    probe = str(data.get("probe") or "").strip()
+    schema = spec.get("schema")
+    props = schema.get("properties") if isinstance(schema, dict) else None
+    require_counterexample = not isinstance(props, dict) or "counterexample" in props
+    if probe and (recommendation in ("retry", "replan") or "failure_class" in data):
+        probe_err = test_cases.probe_row_error(
+            {
+                "id": "the diagnosed cause",
+                "example": data.get("example", ""),
+                "probe": probe,
+                "counterexample": data.get("counterexample"),
+            },
+            "diagnosed cause",
+            "id",
+            require_counterexample=require_counterexample,
         )
-    if not [ref for ref in (data.get("evidence_refs") or []) if str(ref).strip()]:
-        errors.append("A retry must cite the files it relied on in evidence_refs")
+        if probe_err and probe_err not in errors:
+            errors.append(probe_err)
 
 
 def check_report(raw_text: str, *, spec: dict[str, Any]) -> list[str]:
@@ -587,7 +614,7 @@ def check_report(raw_text: str, *, spec: dict[str, Any]) -> list[str]:
             # The runner's shape rule for each changed-line decision (autocode_changed_code_review.bind, #4318).
             errors.extend(changed_code_review.decision_problems(testing.get(changed_code_review.FIELD)))
     elif stage == "investigate_stuck":
-        _check_investigate_stuck(data, errors)
+        _check_investigate_stuck(data, spec, errors)
     return errors
 
 

@@ -15,6 +15,7 @@ from unittest import mock
 import autocode_agent_env as agent_env
 import autocode_builder_policy as builder_policy
 import autocode_format_correction
+import autocode_format_rejection
 import autocode_report_retry
 import autocode_stage_recovery
 import autocode_usage
@@ -623,10 +624,12 @@ class ReportTests(unittest.TestCase):
             claude.final_report(legacy)
 
     def test_the_rejection_is_the_literal_the_recovery_modules_match(self):
-        self.assertEqual(autocode_report_retry.RETRYABLE_ERRORS[0], claude.FORMAT_REJECTION)
-        self.assertTrue(claude.FORMAT_REJECTION.startswith(autocode_format_correction.FORMAT_ERROR))
+        self.assertTrue(claude.FORMAT_REJECTION.startswith("Claude Code final message is not a JSON report"))
+        self.assertTrue(autocode_report_retry.retryable(claude.FORMAT_REJECTION))
+        self.assertTrue(autocode_format_rejection.is_format_rejection(claude.FORMAT_REJECTION, exact=True))
+        self.assertNotIn("refused", autocode_format_correction.prompt(claude.FORMAT_REJECTION, refusal=True).lower())
         source = Path(autocode_stage_recovery.__file__).read_text()
-        self.assertIn(f'not in ("{claude.FORMAT_REJECTION}")', source)
+        self.assertIn("format_rejection_mod.is_format_rejection", source)
 
     def test_incomplete_response_is_the_partial_report(self):
         started = {"type": "turn.started"}

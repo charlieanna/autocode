@@ -463,7 +463,9 @@ class CommandProvider:
 
     def final_report(self, path, *, recover_wrapped=False, response_path=None):
         if self.OUTPUT == "opencode_events":
-            return _opencode_events.final_report(path, recover_wrapped=recover_wrapped, response_path=response_path)
+            return _opencode_events.final_report(
+                path, recover_wrapped=recover_wrapped, response_path=response_path, label=self.LABEL
+            )
         report_path = Path(path).with_suffix(".json")
         try:
             text = report_path.read_text()

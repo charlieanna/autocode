@@ -292,7 +292,7 @@ class CommandProviderTests(unittest.TestCase):
         events, response = self.home / "events.jsonl", self.home / "response.txt"
         with mock.patch.object(command._opencode_events, "final_report", return_value={"ok": True}) as parse:
             self.assertEqual({"ok": True}, provider.final_report(events, recover_wrapped=True, response_path=response))
-        parse.assert_called_once_with(events, recover_wrapped=True, response_path=response)
+        parse.assert_called_once_with(events, recover_wrapped=True, response_path=response, label="events")
 
     def test_drift_when_config_or_tool_version_changes(self):
         binary = self.home / "bin"
