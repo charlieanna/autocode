@@ -555,7 +555,8 @@ def run_view(backend, routes, set_command, workspace=None, *, resolve=None, disc
     backends = backends or {role: backend for role in routes}
     listings = {}
     stops = []
-    for tool in dict.fromkeys(backends.values()):
+    # A run without saved routes still reports whether its backend's catalogue is available.
+    for tool in dict.fromkeys(backends.values() or (backend,)):
         try:
             listings[tool] = offers(tool, workspace, resolve=resolve, discover=discover)
         except captured.ProcessError:
