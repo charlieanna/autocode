@@ -56,6 +56,12 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **A plan that replaces a test it also guards goes back to the Planner (#4363).** A plan listed two existing
+  tests under one criterion's `supersedes` (the Builder may rewrite or remove them) while two guards kept them
+  passing unchanged; the Plan Reviewer's note was non-blocking, so the person was shown "Replaces existing test"
+  on tests the plan protects and asked to settle it. The draft is now refused at install and by
+  `autocode report-check`, naming the criterion and the guard. On the 23 distinct saved plans on the audit
+  machine it refuses one, the reported plan.
 - **`autocode verify` no longer reports "0 defects" for a change nothing checked (#4362).** On a machine with only
   Claude Code signed in, a change Claude Code wrote was never reviewed, and an untested change then read
   `defects: 0`. The first signed-in tool now reviews it when no other vendor can, and the report says it is the
