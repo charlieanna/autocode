@@ -240,7 +240,10 @@ class PersistentHost(unittest.TestCase):
             observed = self.run.inspect_launch(receipt)
             if observed.get("ready"):
                 return observed
-            self.assertLess(time.monotonic(), deadline, observed)
+            if time.monotonic() >= deadline:
+                log = Path(self.env["AUTOCODE_WORKER_HOME"]) / (receipt["launch_id"] + ".log")
+                tail = log.read_text(errors="replace")[-4000:] if log.exists() else "(no log)"
+                self.fail(f"Launch never bound: {observed}\nlog tail:\n{tail}\nrun: {summary(self.run.status())}")
             time.sleep(0.05)
 
     def wait(self, predicate, *, seconds=120, advance=False):
@@ -262,9 +265,9 @@ class PersistentHost(unittest.TestCase):
             time.sleep(0.05)
 
     def dispatch(self, view, command=None):
-        receipt = self.run.dispatch_durable(
-            command or actions.named(view, self.run.workspace, self.run.run_dir), view=view
-        )
+        command = command or actions.named(view, self.run.workspace, self.run.run_dir)
+        print(f"DISPATCH {(view.get('needs') or {}).get('kind')}: {command.argv}", file=sys.stderr)
+        receipt = self.run.dispatch_durable(command, view=view)
         self.receipts.append(receipt)
         return self.bound(receipt)
 
@@ -1014,7 +1017,12 @@ class PersistentHost(unittest.TestCase):
         other = self.remote()
         seen = other.status()
         feedback = actions.message(
-            seen, "Keep the plan as it is.", (seen.get("chat") or {}).get("context"), other.workspace, other.run_dir
+            # The offline fixture answers this exact feedback with a revised plan (tests.test_intervention_plan_feedback_cli).
+            seen,
+            "Keep the same scope and standard-library-only constraint.",
+            (seen.get("chat") or {}).get("context"),
+            other.workspace,
+            other.run_dir,
         )
         sent = other.dispatch_durable(feedback, view=seen)
         self.receipts.append(sent)
