@@ -181,8 +181,9 @@ POLICY = {
     "removed_env": REMOVED_ENV,
 }
 STREAM = Path(__file__).with_name("gemini_stream.py")
-# The exact literal the shared recovery modules match (autocode_report_retry, autocode_format_correction).
-FORMAT_REJECTION = "OpenCode final message is not a JSON report; inspect the saved raw events"
+# Shared recovery modules match `<LABEL> final message is not a JSON report; inspect the saved raw events`
+# via autocode_util.is_format_rejection.
+FORMAT_REJECTION = f"{LABEL} final message is not a JSON report; inspect the saved raw events"
 _VERSION = re.compile(r"\s*(\d+\.\d+\.\d+)\b")
 _LOGIN = "run `gemini` in a terminal and choose Sign in with Google"
 _REFRESH_FAILED = "Failed to refresh auth"
