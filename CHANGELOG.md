@@ -64,6 +64,9 @@ PR template asks for an entry here; a change without one is incomplete.
   tests that passed before and neither pass nor fail now, `other_failures` gives every further reason in the
   engine's words, and both count in `defects`. A change no test shows is still a note (`untested`). A test or
   test file that is only renamed is reported as lost too, as the engine cannot tell it from one replaced.
+  The scratch copies the tests run in now get the checkout's installed dependencies (`node_modules`, a
+  virtualenv): before, a project whose test runner needs them, such as Vitest, was never replayed and read as
+  untested. A run of the changed tests that could not start, or timed out, is reported as not established.
 - **The agent conformance check reads a phrase as words.** An agent that wrote "lines-only" or bolded the
   phrase no longer fails a check for "lines only"; a phrase with symbols, such as `--json`, must still appear as
   written ([Agent conformance](docs/agent-conformance.md)).

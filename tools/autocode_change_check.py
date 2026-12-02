@@ -11,7 +11,8 @@ Fixing what it finds is an ordinary task, planned and approved as every task is 
 The first part is the clean test replay. The change is everything that differs from ``--base``
 (default ``HEAD``): committed, staged, unstaged and untracked files. The runner's own proof engine
 (autocode_verify) runs the project's test suite on the base and, from the recorded diff, on the
-change, each in a scratch tree, so the person's checkout is never executed in. The report then says:
+change, each in a scratch tree, so the person's checkout is never executed in. The scratch trees get the
+checkout's installed dependencies (node_modules, a virtualenv), which Git does not hold. The report then says:
 
 - ``regressions``: tests that passed on the base and fail with the change, a test module that no longer
   loads among them;
@@ -52,12 +53,14 @@ from pathlib import Path
 
 try:
     from . import autocode_change_review as change_review
+    from . import autocode_check_outcome as check_outcome
     from . import autocode_project_config as project_config
     from . import autocode_util as util
     from . import autocode_verify as proof
     from . import autocode_verify_judgment as judgment
 except ImportError:
     import autocode_change_review as change_review
+    import autocode_check_outcome as check_outcome
     import autocode_project_config as project_config
     import autocode_util as util
     import autocode_verify as proof
@@ -147,6 +150,7 @@ def summarize(base_suite: dict | None, result: dict) -> dict:
     Every reason the engine fails the change is a defect here (#4386). The engine records the tests behind
     the failures that name them (``named_failures``): those tests go to the lists, and a failure whose
     tests the lists do not hold, or that names none, is passed on in the engine's words (``other_failures``).
+    The one failure that is not a defect is of a run that established nothing (see below).
     """
     checks = result.get("checks") or {}
     base_receipt = (base_suite or {}).get("receipt") or {}
@@ -186,6 +190,18 @@ def summarize(base_suite: dict | None, result: dict) -> dict:
         for row in named
         if (row["tests"] and set(row["tests"]) <= listed) or (row["kind"] == judgment.SUITE_FAILED and suite_failed)
     }
+    # A run that could not establish a result (its runner never started, it timed out) shows no defect of the
+    # change, by the engine's own reading of the receipt (autocode_check_outcome). Its failure of the changed
+    # tests' run as a whole is then something not established. A change that broke the runner itself still
+    # fails the suite's comparison with the base.
+    changed_receipt = checks.get(CHANGED_ON_CANDIDATE)
+    ran = check_outcome.classify(changed_receipt) if changed_receipt else None
+    if ran and ran["outcome"] == check_outcome.UNDETERMINED:
+        unrun = {row["reason"] for row in named if row["kind"] == judgment.CHANGED_RUN_FAILED}
+        if unrun:
+            said = check_outcome.describe("The run of the changed tests", ran)
+            unverified.append(said + ", so it established nothing about them")
+        itemized |= unrun
     other = [reason for reason in failures if reason not in itemized]
     proven = list(result.get("fail_to_pass") or [])
     stats = result.get("stats") or {}
@@ -245,24 +261,20 @@ def check(
     else:
         framework = proof.detect_framework(workspace, python=proof.python_for(workspace))
         command, source = test_command(workspace, test_command_given, framework)
-        base_suite = (
-            proof.baseline(
-                workspace, base_commit, evidence, framework=framework, suite_command=command, timeout=timeout
-            )
-            if command
-            else None
-        )
+        # The project's installed dependencies (node_modules, a virtualenv) are ignored files, so Git gives the
+        # scratch copies none: they come from this checkout, or a runner that needs them cannot start there.
+        proving = {"framework": framework, "suite_command": command, "timeout": timeout}
+        proving["dependencies_from"] = workspace
+        base_suite = proof.baseline(workspace, base_commit, evidence, **proving) if command else None
         result = proof.verify(
             workspace,
             base_commit,
             evidence,
-            framework=framework,
-            suite_command=command,
             base_suite=base_suite,
-            timeout=timeout,
             new_behavior=True,
             test_only_allowed=True,
             note_unshown=True,
+            **proving,
         )
         report = summarize(base_suite, result) | {"nothing_to_check": False}
         if command and not report["test_command"]:

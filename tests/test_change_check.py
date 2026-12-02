@@ -351,6 +351,21 @@ class ProofFailureCliTests(CalcProject):
         self.assertEqual((0, 0, True), (code, report["defects"], report["untested"]))
         self.assertEqual(([SUB], []), (report["already_failing"], report["other_failures"]))
 
+    def test_the_scratch_copies_get_the_projects_installed_dependencies(self):
+        # The suite's runner lives in an ignored dependency directory, as a Node project's does in node_modules.
+        # Git gives a scratch copy none of it: the runner could not start on either side, and the break below
+        # read as nothing established. On a Vitest project the changed tests' run then failed with no result.
+        runner = self.root / "node_modules" / ".bin"
+        runner.mkdir(parents=True)
+        (runner / "check").write_text("".join(CHECKS), encoding="utf-8")
+        (self.root / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
+        git(self.root, "add", ".gitignore")
+        git(self.root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "ignore dependencies")
+        self.break_sub()
+        code, report, _ = self.checked("--test-command", "sh node_modules/.bin/check")
+        self.assertEqual((1, 1), (code, report["defects"]))
+        self.assertIn("runner names no tests", report["regressions"][0])
+
     def test_a_new_test_that_fails_is_counted_once(self):
         self.edit("calc.py", CALC, CALC + "\n\ndef mul(a, b):\n    return a + b\n")
         self.edit("tests/test_calc.py", TESTS, TESTS + MUL_TEST)
@@ -424,6 +439,53 @@ class SummarizeTests(unittest.TestCase):
         }
         report = change_check.summarize(base, result)
         self.assertEqual((1, [], 1), (len(report["regressions"]), report["other_failures"], report["defects"]))
+
+    def changed_run(self, **receipt):
+        said = "The regression tests fail on the candidate (no test results were reported)"
+        result = {
+            "checks": {"regression_on_candidate": {"exit_code": 1, "results": None, "timed_out": False} | receipt},
+            "failures": [said],
+            "named_failures": [{"kind": "changed_run_failed", "reason": said, "tests": []}],
+        }
+        return said, change_check.summarize(None, result)
+
+    def test_a_run_of_the_changed_tests_that_could_not_start_establishes_nothing(self):
+        # The runner was told to write its results and wrote none: it never started (a missing dependency).
+        tail = "npm error npx canceled due to missing packages"
+        _, report = self.changed_run(results_expected=True, results_file_written=False, tail=tail)
+        self.assertEqual((0, []), (report["defects"], report["other_failures"]))
+        [reason] = report["unverified"]
+        self.assertIn("The run of the changed tests could not start its test runner (exit 1): " + tail, reason)
+
+    def test_a_run_of_the_changed_tests_that_timed_out_establishes_nothing(self):
+        _, report = self.changed_run(timed_out=True, duration_seconds=900)
+        self.assertEqual((0, []), (report["defects"], report["other_failures"]))
+        self.assertIn("The run of the changed tests timed out after 900 s", report["unverified"][0])
+
+    def test_a_run_that_established_nothing_excuses_only_its_own_failure(self):
+        # The suite ran on the base and reports nothing with the change: that the change broke, whatever
+        # became of the changed tests' own run.
+        base = {"receipt": {"exit_code": 0, "results": {"passed": ["a"], "failed": []}}}
+        timed_out = "The regression tests timed out on the candidate"
+        suite = "The project suite passes on base but fails on the candidate"
+        result = {
+            "checks": {
+                "regression_on_candidate": {"exit_code": None, "results": None, "timed_out": True},
+                "suite_on_candidate": {"exit_code": 1, "results": None},
+            },
+            "failures": [timed_out, suite],
+            "named_failures": [
+                {"kind": "changed_run_failed", "reason": timed_out, "tests": []},
+                {"kind": "suite_failed", "reason": suite, "tests": []},
+            ],
+        }
+        report = change_check.summarize(base, result)
+        self.assertEqual((1, [suite]), (report["defects"], report["other_failures"]))
+
+    def test_a_run_of_the_changed_tests_that_ran_and_failed_is_a_defect(self):
+        # It started and exited nonzero without naming a test: a runner that names none, or one that crashed.
+        said, report = self.changed_run()
+        self.assertEqual((1, [said], []), (report["defects"], report["other_failures"], report["unverified"]))
 
     def test_a_failure_the_engine_dropped_is_not_itemized(self):
         # With no failure left (the engine could not tell which source its runner read), its records say nothing.

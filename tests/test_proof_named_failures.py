@@ -109,6 +109,12 @@ class UnshownChangeTests(unittest.TestCase):
         self.assertEqual([], self.judge(skipped, skipped, unshown=noted)[0])
         self.assertIn("The regression command ran no passing tests", noted)
 
+    def test_a_run_that_reported_no_result_is_recorded_as_a_failure_of_the_whole_run(self):
+        candidate = unnamed(1) | {"results_expected": True}
+        fail, found = self.judge(candidate, None)
+        self.assertEqual(["The regression tests fail on the candidate (no test results were reported)"], fail)
+        self.assertEqual([{"kind": judgment.CHANGED_RUN_FAILED, "reason": fail[0], "tests": []}], found)
+
     def test_a_changed_test_that_fails_is_a_failure_wherever_the_note_goes(self):
         candidate = receipt(passed=["t.old"], failed=["t.new"], exit_code=1)
         noted: list = []

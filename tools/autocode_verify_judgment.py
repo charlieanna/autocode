@@ -55,8 +55,10 @@ PASSES_ON_BASE = "The new tests pass on the unfixed base code, so they do not re
 # The kinds of failure a caller may itemize instead of reading their text (``found``, below): tests that fail
 # on the candidate and did not fail on base, tests that passed on base and neither pass nor fail on the
 # candidate (removed, renamed, skipped, deselected), changed tests that fail on the candidate, and a suite
-# whose runner names no test passing on base and failing on the candidate.
+# whose runner names no test passing on base and failing on the candidate. CHANGED_RUN_FAILED is the changed
+# tests' run failing as a whole with no test named: it timed out, reported no result, or names none.
 REGRESSED, LOST, CHANGED_FAILED, SUITE_FAILED = "regressed", "lost", "changed_failed", "suite_failed"
+CHANGED_RUN_FAILED = "changed_run_failed"
 
 
 def _named(found, kind, reason, tests=()):
@@ -191,7 +193,7 @@ def judge_regression(
                 _changed_failed(fail, found, unexplained)
         return
     if on_candidate["timed_out"]:
-        fail.append("The regression tests timed out on the candidate")
+        fail.append(_named(found, CHANGED_RUN_FAILED, "The regression tests timed out on the candidate"))
         return
     if on_candidate.get("results_expected"):
         if candidate is None:
@@ -200,7 +202,8 @@ def judge_regression(
                     "The regression run exited 0 without reporting any test result (did the process exit early?)"
                 )
             else:
-                fail.append("The regression tests fail on the candidate (no test results were reported)")
+                said = "The regression tests fail on the candidate (no test results were reported)"
+                fail.append(_named(found, CHANGED_RUN_FAILED, said))
             return
         failed = set(candidate["failed"])
         if candidate["complete"]:
@@ -431,7 +434,7 @@ def judge_regression(
     # Exit codes only: honest, but weaker, so a person or the Reviewer must read the change.
     review_reasons.append("the regression proof rests on exit codes, not named tests")
     if on_candidate["exit_code"] != 0:
-        fail.append("The regression tests fail on the candidate")
+        fail.append(_named(found, CHANGED_RUN_FAILED, "The regression tests fail on the candidate"))
     if on_base is None:
         return
     if on_base["exit_code"] == 0 and not preserve_only:
