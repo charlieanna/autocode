@@ -47,6 +47,13 @@ def saved_run(root: Path, project: str, name: str, **state) -> tuple[Path, Path]
     return workspace, run_dir
 
 
+def assert_person_plan(case, planned):
+    """The plan an agent shows unchanged is the plan's own terms, not the runner's brief (#4363)."""
+    case.assertIn("## Acceptance criteria", planned["plan"])
+    for internal in ("Approval token:", planned["run_dir"], "Resolver request", "sha256"):
+        case.assertNotIn(internal, planned["plan"])
+
+
 class ProtocolTests(unittest.TestCase):
     """JSON-RPC handling with no run and no provider."""
 
@@ -274,6 +281,20 @@ class ProtocolTests(unittest.TestCase):
                 self.assertIn("result", only)
                 status.assert_called_once()
 
+    def test_one_call_waits_less_than_a_clients_tool_limit_whatever_it_asks(self):
+        # #4360: an agent asked for 100 seconds, Claude Code ended the call at 60 and the agent misread the run.
+        for asked, waited in ((0, 0), (20, 20), (100, mcp.MAX_CALL_WAIT_SECONDS), (3600, mcp.MAX_CALL_WAIT_SECONDS)):
+            with (
+                self.subTest(asked=asked),
+                mock.patch.object(
+                    agent_step.AgentStep, "status", autospec=True, return_value={"working": True}
+                ) as status,
+            ):
+                self.assertFalse(self.call("autocode_status", wait_seconds=asked).get("isError"))
+                self.assertEqual(waited, status.call_args.kwargs["wait"])
+        self.assertLess(mcp.MAX_CALL_WAIT_SECONDS, 60)
+        self.assertIn("After a call that timed out, failed or was interrupted, call autocode_status", mcp.INSTRUCTIONS)
+
     def test_a_refusal_is_a_tool_result_the_agent_reads(self):
         refusals = {
             "no AutoCode run yet": self.call("autocode_status"),
@@ -419,6 +440,15 @@ class StdioServerTests(unittest.TestCase):
         self.assertEqual(result["structuredContent"], json.loads(result["content"][0]["text"]))
         return result["structuredContent"]
 
+    def settled(self, view):
+        """``view``, or the next stop: one call waits at most MAX_CALL_WAIT_SECONDS, below a client's tool limit
+        (#4360), so an agent calls autocode_status again while the run works."""
+        for _ in range(12):
+            if not view["working"]:
+                return view
+            view = self.view("autocode_status", wait_seconds=mcp.MAX_CALL_WAIT_SECONDS)
+        self.fail(f"the run did not stop: {view}")
+
     def refusal(self, name, **arguments):
         result = self.call(name, **arguments)
         self.assertTrue(result["isError"], result)
@@ -443,7 +473,7 @@ class StdioServerTests(unittest.TestCase):
         self.assertTrue(all(notice["params"]["message"] for notice in notices), notices)
         self.assertIn("still working", self.refusal("autocode_respond", action="continue"))
         self.hold.unlink()
-        planned = self.view("autocode_status", wait_seconds=250)
+        planned = self.settled(self.view("autocode_status", wait_seconds=250))
         # Clear Requirements handoffs from an MCP client advance straight to plan approval without a redundant
         # understanding-confirmation stop, while keeping spec-first acceptance tests.
         self.assertEqual(started["run_dir"], planned["run_dir"])
@@ -452,7 +482,7 @@ class StdioServerTests(unittest.TestCase):
             ("your_decision", "Your decision"), (planned["pause_category"], planned["pause_category_label"])
         )
         self.assertIn("--approve-goal", planned["next_command"])
-        self.assertIn("Approval token: " + planned["needs"]["token"], planned["plan"])
+        assert_person_plan(self, planned)
         self.assertEqual(planned["needs"], self.view("autocode_status")["needs"])
 
         self.assertIn("approve plan exited", self.refusal("autocode_respond", action="approve_plan", token="stale"))
@@ -461,7 +491,9 @@ class StdioServerTests(unittest.TestCase):
         worktree = in_own_worktree(self, planned, self.workspace)
         self.assertFalse((worktree / "greet.py").exists(), "nothing is built before the person approves")
 
-        done = self.view("autocode_respond", action="approve_plan", token=planned["needs"]["token"], wait_seconds=250)
+        done = self.settled(
+            self.view("autocode_respond", action="approve_plan", token=planned["needs"]["token"], wait_seconds=250)
+        )
         self.assertEqual(("TASK_COMPLETE", True, None), (done["status"], done["done"], done["next_command"]), done)
         self.assertEqual(planned["run_dir"], done["run_dir"])
         self.assertTrue((worktree / "greet.py").is_file())

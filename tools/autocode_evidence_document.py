@@ -69,6 +69,7 @@ def accounting_facts(accounting, *, role_context=None):
                 "identity",
                 "stage",
                 "engine",
+                "backend",
                 "model",
                 "source_revision",
                 "started_at",
@@ -778,16 +779,16 @@ def _render(document):
         "",
         "## Roles and models",
         "",
-        "| Job | Engine | Model | Prompt set (SHA-256) | Seconds | Result |"
+        "| Job | Backend | Model | Prompt set (SHA-256) | Seconds | Result |"
         if "prompts_hash" in run
-        else "| Job | Engine | Model | Seconds | Result |",
+        else "| Job | Backend | Model | Seconds | Result |",
         "| --- | --- | --- | --- | --- | --- |" if "prompts_hash" in run else "| --- | --- | --- | --- | --- |",
     ]
     for row in document["attempts"]:
         result = "interrupted" if row["interrupted"] else "rejected" if row["rejected"] else f"exit {row['exit_code']}"
         prompt_cell = f" {text(row.get('prompts_hash'))} |" if "prompts_hash" in run else ""
         lines.append(
-            f"| {text(row['role'])} | {text(row['engine'])} | {text(row['model'])} |{prompt_cell} {text(row['duration_seconds'])} | {text(result)} |"
+            f"| {text(row['role'])} | {text(row.get('backend') or row['engine'])} | {text(row['model'])} |{prompt_cell} {text(row['duration_seconds'])} | {text(result)} |"
         )
     lines += [
         "",

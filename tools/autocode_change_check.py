@@ -21,7 +21,10 @@ change, each in a scratch tree, so the person's checkout is never executed in. T
 - ``unverified``: what could not be established (no test command, a runner without per-test results
   whose suite already fails, a timeout), never reported as a pass.
 
-``defects`` counts the first two. The second part is one read-only review of the diff and those
+``defects`` counts the first two. ``outcome`` is what the check can say (#4362): ``defects``, ``no_defects``
+when a test shows the change or the review read it, ``not_checked`` when neither did (no test command, or
+no test shows the change, and no review ran), and ``nothing_to_check``; ``defects`` 0 alone never means
+the change was checked. The second part is one read-only review of the diff and those
 results by another vendor's model (autocode_change_review); its blocking findings count as defects
 too, and a review that could not run or answered out of format is reported as not established. The
 exit code is 1 when there is a defect, 0 otherwise, and 2 when the check could not run at all.
@@ -77,8 +80,9 @@ def parser() -> argparse.ArgumentParser:
     )
     top.add_argument(
         "--producer",
-        choices=change_review.TOOLS,
-        help="the tool that wrote the change, so another vendor reviews it (default: the calling agent or the project's)",
+        choices=change_review.PRODUCERS,
+        help="the tool that wrote the change, so another vendor reviews it, or person when you wrote it "
+        "(default: the calling agent or the project's)",
     )
     top.add_argument("--no-review", action="store_true", help="run the tests only, with no model review")
     top.add_argument("--json", action="store_true", help="print the report as JSON")
@@ -227,9 +231,22 @@ def check(
         if review:
             report["review"] = reviewer(workspace, base_commit, report, evidence, producer_given=producer)
             report["defects"] += report["review"]["blocking"]
+    report["outcome"] = outcome(report)
     report["evidence"] = str(evidence)
     util.atomic_json(evidence / REPORT, report)
     return report
+
+
+def outcome(report: dict) -> str:
+    """What the check can say about the change: never that it holds no defect when nothing looked."""
+    if report.get("nothing_to_check"):
+        return "nothing_to_check"
+    if report["defects"]:
+        return "defects"
+    tests_show = report["test_command"] and not report["untested"] and not report["unverified"]
+    if tests_show or (report.get("review") or {}).get("verdict"):
+        return "no_defects"
+    return "not_checked"
 
 
 def _names(names, limit=SHOWN) -> str:
@@ -257,6 +274,8 @@ def render(report: dict) -> str:
     reviewed = report.get("review") or {}
     if reviewed.get("reviewer"):
         same = "" if reviewed.get("independent") else ", the vendor that wrote the change is not known"
+        if reviewed.get("same_vendor"):
+            same = f", the same vendor that wrote the change: {reviewed['same_vendor']}"
         lines.append(f"Reviewed by {reviewed['reviewer']} ({reviewed['model']}{same}).")
         for row in reviewed.get("findings") or []:
             where = f"{row['file']}:{row['lines'][0]}" if row["lines"][0] else row["file"]
@@ -268,8 +287,11 @@ def render(report: dict) -> str:
         lines.append(f"{report['defects']} defect(s) found.")
     elif reviewed.get("verdict"):
         lines.append("No defects found by the tests or the review.")
+    elif report.get("outcome") == "not_checked":
+        tests = "no tests ran" if not report["test_command"] else "no test shows what the change does"
+        lines.append(f"Not checked: {tests}, and no model reviewed the change.")
     else:
-        lines.append("No defects found by the tests." if report["test_command"] else "No tests ran.")
+        lines.append("No defects found by the tests.")
     lines.append(f"Evidence: {report['evidence']}")
     return "\n".join(lines)
 

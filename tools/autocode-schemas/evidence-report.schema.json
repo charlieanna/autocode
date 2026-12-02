@@ -650,6 +650,12 @@
               "null"
             ]
           },
+          "backend": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "model": {
             "type": [
               "string",
