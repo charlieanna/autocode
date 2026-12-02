@@ -224,24 +224,24 @@
     "sha256": "da16e1912d82e07cfd74389588831f68f1f9e6f298e606eb9028047fd7a49db6"
   },
   "planning/draft_plan/adaptive": {
-    "bytes": 63364,
-    "sha256": "ad52351da2699c2e3d0d0705d2960eff0f41c3bf3fe64e86c0a3f2e493ff61eb"
+    "bytes": 61085,
+    "sha256": "5cbdc8c978cb1fc4243c369c2a3999b61b09f9ea9c00c57fcfc0392be714469c"
   },
   "planning/draft_plan/design": {
-    "bytes": 63567,
-    "sha256": "70d0c30de98ff3372a3700a45244eb488f8099a288bee7c1f27e8929981bf56b"
+    "bytes": 61288,
+    "sha256": "82112facc6271aeea88a7f4b4d82ba3550abe10835e517adf636233673febb57"
   },
   "planning/draft_plan/figma": {
-    "bytes": 63343,
-    "sha256": "911e8d4cc00ff4e057c648032719f50c02be19a87ca5b2c2b13b02b48cd2e2ee"
+    "bytes": 61064,
+    "sha256": "c4bb9e70950a398a201e8408da3dd87b3a98c9397e211fc54f22358d12ec0b70"
   },
   "planning/draft_plan/investigation": {
-    "bytes": 63362,
-    "sha256": "09413e4b3ec01c1cd4774960b9740196d5621d286464cb76f2999cb15c6163b5"
+    "bytes": 61083,
+    "sha256": "fd625203a738724d47d9d2484eb871f3d172ca256219dae9d361ee3a2deba6b2"
   },
   "planning/draft_plan/ordinary": {
-    "bytes": 62455,
-    "sha256": "cbad79f2687d45abd863d5d34dcccc6eca3bc181cb9d06ed2eb04985785e5d53"
+    "bytes": 60176,
+    "sha256": "c9265ac4f5b480904e1040c5e3e2ee65c04b78ea05f7c0d3e5826e41733d5c9d"
   },
   "planning/finalize_plan/adaptive": {
     "bytes": 63962,

@@ -1131,6 +1131,18 @@ def progressive_policy(stage, state: RunState | None = None):
             "\nThe saved draft has no progressive proposal. Raise a concern if the proposed milestone is too broad "
             "to deliver and verify as planned.\n"
         )
+    if (
+        stage == "draft_plan"
+        and state is not None
+        and not prompt_layout.is_legacy_layout(state)
+        and (state.get("workflow") or {}).get("kind") == "bugfix"
+        and not progressive.enabled(state)
+        and not (state.get("planning") or {}).get("progressive")
+    ):
+        return (
+            "\nProgressive planning does not apply to this bug fix; "
+            "return the empty progressive_proposal (version 0).\n"
+        )
     instruction = (
         prompts.get("fragments/autoplanner/progressive-review-policy.md")
         if stage == "review_plan"
@@ -1216,6 +1228,50 @@ def capture_command():
 
 
 BRIEF_OBSERVATION_REVIEW_RULE = prompts.get("fragments/autoplanner/brief-observation-review-rule.md")
+
+
+def _compact_draft_saved_answers(answers):
+    """Stub verbose requirements-review prompts already present in requirements_handoff (#4308)."""
+    if not isinstance(answers, dict):
+        return answers
+    compacted = {}
+    for qid, row in answers.items():
+        if (
+            isinstance(qid, str)
+            and qid.startswith("requirements-review-")
+            and isinstance(row, dict)
+            and isinstance(row.get("question"), dict)
+            and isinstance(row["question"].get("question"), str)
+            and len(row["question"]["question"]) > 300
+        ):
+            compacted[qid] = {**row, "question": {**row["question"], "question": "(see requirements_handoff)"}}
+        else:
+            compacted[qid] = row
+    return compacted
+
+
+def _compact_investigation_request(request):
+    """Keep investigation summary and questions inline when the full prior report is on disk (#4308)."""
+    if not (
+        isinstance(request, dict) and request.get("prior_output") and isinstance(request.get("prior_report"), dict)
+    ):
+        return request
+    prior = request["prior_report"]
+    compact_prior = {
+        "summary": str(prior.get("summary") or "")[:600],
+        "open_blocking_questions": prior.get("open_blocking_questions") or [],
+        "prior_report_omitted": "see prior_output",
+    }
+    return {**request, "prior_report": compact_prior}
+
+
+def _handoff_has_source_refs(state: RunState) -> bool:
+    report = (state.get("requirements_handoff") or {}).get("report")
+    if not isinstance(report, dict):
+        return False
+    return any(isinstance(ref, str) and ref.strip() for ref in (report.get("source_refs") or ()))
+
+
 BRIEF_ACCEPTANCE_CARRY_RULE = prompts.get("fragments/autoplanner/brief-acceptance-carry-rule.md")
 
 
@@ -1467,6 +1523,9 @@ def context(state: RunState, stage, state_path, *, response_schema=None):
     packet["user_events"] = packet_events.reference_repeats(
         state.get("user_events", []), packet.get("brief_feedback"), packet.get("saved_answers")
     )
+    legacy = prompt_layout.is_legacy_layout(state)
+    if stage in ("draft_plan", "revise_plan") and not legacy:
+        packet["saved_answers"] = _compact_draft_saved_answers(packet.get("saved_answers"))
     try:
         from ..autocode_component_runtime import architecture_contract
     except ImportError:
@@ -1488,10 +1547,16 @@ def context(state: RunState, stage, state_path, *, response_schema=None):
         earlier_turn = workflows.follow_up(state)
         if earlier_turn:
             packet["follow_up"] = earlier_turn
-    if stage in ("requirements_gather", "draft_plan"):
+    if stage == "requirements_gather":
         packet["workspace_inventory"] = workspace_inventory(
             state["workspace"], agent_context.inventory_query(state["task"], state)
         )
+    elif stage == "draft_plan":
+        query = agent_context.inventory_query(state["task"], state)
+        if not legacy and _handoff_has_source_refs(state):
+            packet["workspace_inventory"] = workspace_inventory(state["workspace"], query, limit=15)
+        else:
+            packet["workspace_inventory"] = workspace_inventory(state["workspace"], query)
     packet["regression_reference"] = regression_reference.context(state)
     try:
         from .. import autocode_design_manifest as design_manifest
@@ -1519,20 +1584,26 @@ def context(state: RunState, stage, state_path, *, response_schema=None):
     )
     packet.update(audit_context)
     compact_final = stage in retention.FINAL and bool(retention.token(state))
+    fresh_draft = (
+        stage == "draft_plan"
+        and not legacy
+        and not packet.get("goal_contract")
+        and not (exchange.get("reports") or {}).get("review_plan")
+    )
+    fresh_bugfix_draft = fresh_draft and (state.get("workflow") or {}).get("kind") == "bugfix"
     planning_policy = (
         ""
         if stage == "requirements_gather"
         else (
             author_rules["decision_provenance"]
             + author_rules["contract_references"]
-            + ("" if compact_final else examples.RULE)
+            + ("" if compact_final or fresh_draft else examples.RULE)
             + author_rules["milestone_handoff"]
             + EVIDENCE_FACTS
-            + author_rules["revision_conflicts"]
+            + ("" if fresh_bugfix_draft else author_rules["revision_conflicts"])
             + ("" if compact_final or stage in ("review_plan", "plan_review") else CONTRACT_FIELDS_RULE)
         )
     )
-    legacy = prompt_layout.is_legacy_layout(state)
     if stage in ("review_plan", "revise_plan", "finalize_plan"):
         planning_policy += _draft_failure_correction_rule(stage, legacy=legacy)
     if stage != "requirements_gather":
@@ -1564,7 +1635,9 @@ def context(state: RunState, stage, state_path, *, response_schema=None):
     if request and request.get("stage") == stage:
         # Correctness must not depend on provider-session memory: the pass gets
         # everything it needs explicitly.
-        packet["investigation_request"] = request
+        packet["investigation_request"] = (
+            _compact_investigation_request(request) if stage == "draft_plan" and not legacy else request
+        )
         clarification_policy += INVESTIGATION_POLICY
     design_rule = APPROVED_DESIGN_RULE if state.get("design_constraint") else ""
     design_rule += REVIEW_FINDINGS_RULE if findings else ""
@@ -1613,7 +1686,12 @@ def context(state: RunState, stage, state_path, *, response_schema=None):
     if stage in CITATION_STAGES:
         records = brief_obligations.sources(state)
         citation_rule += source_trace.rule(records) if records else ""
-    if stage != "requirements_gather":
+    if stage != "requirements_gather" and not (
+        stage == "draft_plan"
+        and not legacy
+        and not brief_obligations.inventory(state)
+        and not ((state.get("goal_contract") or {}).get("body") or {}).get(brief_obligations.KEY)
+    ):
         design_rule += BRIEF_ACCEPTANCE_CARRY_RULE
     if packet.get("source_sentences"):
         design_rule += SENTENCE_ID_RULE
