@@ -88,8 +88,16 @@ ends today.
 - **Fewer review rounds.** Plans reached revision 5 and revision 7 in today's runs, most of those rounds
   between the Planner and the Plan Reviewer. Proposed: after two rounds the plan goes to the person with the
   reviewer's open concerns listed beside it, and the person decides.
-- **A question from the Planner.** When the plan cannot be written without a choice the handoff leaves open, the
-  run stops at `answer` as today, and the agent asks the person. The agent may not answer it itself.
+- **Ambiguities still get looked for, without a separate call.** The agent's handoff says what was settled; it
+  cannot say what nobody noticed, and that gap is where Requirements won in the ablation. So the Planner's first
+  job on a handoff is a gap check: it reads the handoff against the repository, re-asks nothing the handoff
+  settled, and raises only a choice the plan cannot be written without, as options with the outcome of each on one
+  concrete input. The Plan Reviewer, on another vendor's model, then checks that the plan covers every requirement
+  and flags any it finds unstated. That keeps a second look at the requirements for no extra model call.
+- **A question goes through the agent.** The run stops at `answer` as today, and the agent shows the person the
+  question and its options as written. The agent may not answer it itself. A separate way for the person to talk
+  to AutoCode directly is not proposed: that is the client surface retired on 2026-11-30, and the terminal chat
+  (`autocode chat`) remains for anyone who wants it.
 - **Approval in the same session.** The person types "accept" to the agent that runs the step, so the agent's own
   permission check has nothing to object to. The refusals in today's dogfood runs came from approvals relayed
   from another place.
