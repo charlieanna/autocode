@@ -72,6 +72,7 @@ try:
     from . import autocode_finding_rescope as finding_rescope
     from . import autocode_goals as goals
     from . import autocode_implementation_discrepancy as implementation_discrepancy
+    from . import autocode_interrupted_run as interrupted_run
     from . import autocode_job_end as job_end
     from . import autocode_job_time_view as job_time_view
     from . import autocode_liveness as liveness_policy
@@ -153,6 +154,7 @@ except ImportError:
     import autocode_finding_rescope as finding_rescope
     import autocode_goals as goals
     import autocode_implementation_discrepancy as implementation_discrepancy
+    import autocode_interrupted_run as interrupted_run
     import autocode_job_end as job_end
     import autocode_job_time_view as job_time_view
     import autocode_liveness as liveness_policy
@@ -2097,5 +2099,6 @@ def needs(
                 need["parallel_retry_unavailable"] = (
                     "The selected Builder retry is no longer admissible. Review the available member actions."
                 )
-        return need
+        # A plain resume of a run whose own process was stopped is AutoCode's to take (#4358).
+        return interrupted_run.settle(state, need, [phrase for phrase, _ in stop_explanations.HOST_CAUSES])
     return {"kind": "continue"}

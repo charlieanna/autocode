@@ -56,6 +56,12 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **A run outlives the agent call that started it, and a run whose process was stopped continues without
+  the person (#4358).** The background drive of `autocode agent-step` was a child of the call, so an agent that
+  killed the call (Esc, a closed terminal) killed the run; it is now started through a launcher that exits at
+  once. A plain resume after the run's own process was stopped (`PAUSED_CONTROLLER_EXIT`,
+  `PAUSED_PROCESS_CLEANUP` other than a host's refusal to start a provider, `PAUSED_STAGE_ABANDONED`) is now
+  `continue` in the status view, so clients take it instead of showing the person `--resume-paused`.
 - **An agent's first status check no longer kills the run it just started (#4357).** The start's process scan
   read `autocode agent-step status --run-dir RUN` as a competing runner and refused the start ("Existing run
   process N is active"). `agent-step` and `mcp`, like `chat`, are now read as viewers. A failed start's message

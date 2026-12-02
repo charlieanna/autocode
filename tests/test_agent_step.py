@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -333,6 +334,38 @@ class SkillCommandLineTests(StepCommandLine):
         done = self.summary("status", "--wait", WAIT)
         self.assertEqual(("TASK_COMPLETE", True, False), (done["status"], done["done"], done["working"]), done)
         self.assertEqual({"agent-step"}, callers(done["run_dir"]))
+
+    @unittest.skipUnless(Path("/proc").is_dir(), "reads the process table from /proc")
+    def test_a_run_whose_process_was_stopped_is_continued_without_the_person(self):
+        # #4358: the run's own process was stopped mid-build (a closed terminal, a host kill). The stop it
+        # left is AutoCode's: the agent continues it, and nobody is shown a flag to type.
+        hold = hold_the_provider(self, self.env)
+        hold.unlink()
+        planned = self.summary("start", BRIEF, "--wait", WAIT, "--", *FIXTURE_OPTIONS)
+        self.assertEqual("approve_plan", planned["needs"]["kind"], planned)
+        hold.write_text("hold", encoding="utf-8")
+        self.summary("approve", "-", "--wait", "0", env={"AUTOCODE_APPROVE_GOAL_TOKEN": planned["needs"]["token"]})
+        run = Path(planned["run_dir"])
+        launch = json.loads((self.workspace / background.RECORDS / f"{run.name}.launch.json").read_text())
+        for _ in range(240):
+            if "Builder" in (self.summary("status").get("progress") or ""):
+                break
+            subprocess.run([sys.executable, "-c", "import time; time.sleep(0.5)"], check=True)
+        for pid in [*_descendants(launch["pid"]), launch["pid"]]:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGTERM)
+        hold.unlink()
+        for _ in range(240):
+            stopped = self.summary("status")
+            if not stopped["working"]:
+                break
+            subprocess.run([sys.executable, "-c", "import time; time.sleep(0.5)"], check=True)
+        # Where the stop came (the controller's exit, its stage keeper's cleanup) depends on timing; each is
+        # AutoCode's to continue, and the abandoned attempt that follows a cleanup stop is too.
+        self.assertEqual("autocode", stopped["pause_category"], stopped)
+        self.assertEqual("continue", stopped["needs"]["kind"], stopped)
+        done = self.summary("continue", "--wait", WAIT)
+        self.assertEqual("TASK_COMPLETE", done["status"], done)
 
     def test_the_person_pauses_a_working_run_and_resumes_it_through_the_agent(self):
         # Before, an agent could not stop a run the person asked it to stop: only the view's pause, taken in the
@@ -1021,6 +1054,44 @@ class AgentStepTests(unittest.TestCase):
         background.finish(request, {"state": "stopped"})
         self.assertEqual("stopped", background.state(self.workspace, run_dir)["state"])
 
+    @unittest.skipUnless(Path("/proc").is_dir(), "reads the process table from /proc")
+    def test_the_drive_outlives_the_agent_call_that_started_it(self):
+        # #4358: an agent ends a call it interrupts by killing the call and every descendant it finds. The
+        # drive started by that call must not be one of them, and must still be seen working.
+        tools = ROOT / "tools"
+        call = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import sys, time; sys.path.insert(0, sys.argv[1]); import autocode_agent_background as b; "
+                "print(b.detached([sys.executable, '-c', 'import time; time.sleep(60)'], {}, "
+                "__import__('pathlib').Path(sys.argv[2])), flush=True); time.sleep(60)",
+                str(tools),
+                str(self.workspace / "drive.log"),
+            ],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        self.addCleanup(call.wait)
+        self.addCleanup(call.kill)
+        drive = int(call.stdout.readline())
+        self.addCleanup(lambda: _kill_quietly(drive))
+        for pid in [*_descendants(call.pid), call.pid]:  # the agent's tree-kill of its interrupted call
+            _kill_quietly(pid)
+        call.wait()
+        self.assertTrue(_running(drive))
+        self.assertTrue(background._alive(drive))
+        self.assertNotIn(drive, _descendants(os.getpid()))
+
+    def test_an_ended_drive_left_unreaped_is_not_working(self):
+        ended = subprocess.Popen([sys.executable, "-c", "pass"])
+        self.addCleanup(ended.wait)
+        for _ in range(200):  # until it has ended, unreaped
+            if background._zombie(ended.pid):
+                break
+            subprocess.run([sys.executable, "-c", "pass"], check=True)
+        self.assertFalse(background._alive(ended.pid))
+
     def test_a_run_is_named_when_the_workspace_has_several_or_is_not_one_of_them(self):
         second = self.workspace / ".autocode" / "runs" / "two"
         second.mkdir()
@@ -1291,6 +1362,38 @@ class SkillFileTests(unittest.TestCase):
         ):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, text)
+
+
+def _descendants(pid: int) -> list[int]:
+    """Every process below ``pid``, read from /proc."""
+    parents = {}
+    for entry in Path("/proc").iterdir():
+        if entry.name.isdigit():
+            try:
+                stat = (entry / "stat").read_text()
+            except OSError:
+                continue
+            parents.setdefault(int(stat[stat.rfind(")") + 2 :].split()[1]), []).append(int(entry.name))
+    found, queue = [], [pid]
+    while queue:
+        children = parents.get(queue.pop(), [])
+        found += children
+        queue += children
+    return found
+
+
+def _running(pid: int) -> bool:
+    """Whether ``pid`` is in the process table and has not ended (a zombie has)."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return False
+    return stat[stat.rfind(")") + 2] not in "ZX"
+
+
+def _kill_quietly(pid: int) -> None:
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, 9)
 
 
 if __name__ == "__main__":

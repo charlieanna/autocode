@@ -1015,7 +1015,12 @@ command records its actual exit code `2` while retaining the ready checkpoint;
 it does not imply a lost controller or a successful action.
 
 If the controller disappears between stages, status projects
-`PAUSED_CONTROLLER_EXIT` with a concrete `--resume-paused` command. Reading
+`PAUSED_CONTROLLER_EXIT` with a concrete `--resume-paused` command. That stop,
+a stage keeper's `PAUSED_PROCESS_CLEANUP` other than the host's own refusal to
+start a provider, and the `PAUSED_STAGE_ABANDONED` that setting the attempt aside
+leaves, are AutoCode's: when their only action is a plain resume, `needs.kind` is
+`continue` with `action` `--resume-paused`, so a client takes it and never shows
+the person the flag (#4358, `autocode_interrupted_run`). Reading
 status or attaching does not rewrite the checkpoint. The next advancing CLI
 saves that pause under the existing run lock; `resume_paused()` acknowledges it
 and continues the saved stage. The checkpoint digest must still match before
