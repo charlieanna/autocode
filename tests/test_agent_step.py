@@ -208,6 +208,14 @@ class SkillCommandLineTests(StepCommandLine):
 
     def test_the_skill_drives_a_run_through_a_question_and_plan_approval_to_its_evidence(self):
         ask_one_question_once(self, self.env)
+        # Another task's unmerged branch already changes a file this plan will change (2026-12-02 audit).
+        identity = ["-c", "user.name=T", "-c", "user.email=t@example.test"]
+        git = ["git", "-C", str(self.workspace)]
+        subprocess.run([*git, "checkout", "-q", "-b", "autocode/earlier-task"], check=True)
+        (self.workspace / "greet.py").write_text("print('hi')\n")
+        subprocess.run([*git, "add", "greet.py"], check=True)
+        subprocess.run([*git, *identity, "commit", "-q", "-m", "earlier task"], check=True)
+        subprocess.run([*git, "checkout", "-q", "-"], check=True)
         asked = self.summary("start", BRIEF, "--wait", WAIT, "--", *FIXTURE_OPTIONS)
         # Clear Requirements handoffs from an outer agent advance straight into the run's own worktree and
         # planning without a redundant "Does this match what you want?" stop, while keeping spec-first gates.
@@ -250,6 +258,8 @@ class SkillCommandLineTests(StepCommandLine):
         )
         self.assertEqual("your_decision", planned["pause_category"])
         assert_person_plan(self, planned)
+        self.assertIn("Other open work changes the same files.", planned["plan"])
+        self.assertIn("- autocode/earlier-task: greet.py", planned["plan"])
         self.assertIn("--approve-goal", planned["next_command"])
         self.assertEqual(planned["run_dir"], asked["run_dir"])
         waiting = self.step("continue", code=1).stderr

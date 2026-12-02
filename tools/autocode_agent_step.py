@@ -59,11 +59,13 @@ from typing import Any
 try:
     from . import autocode_agent_background as background
     from . import autocode_agent_check as agent_check
+    from . import autocode_open_work as open_work
     from . import autocode_taskrun as taskrun
     from .autocode_taskrun import TaskRun, TaskRunError
 except ImportError:
     import autocode_agent_background as background
     import autocode_agent_check as agent_check
+    import autocode_open_work as open_work
     import autocode_taskrun as taskrun
     from autocode_taskrun import TaskRun, TaskRunError
 
@@ -640,7 +642,8 @@ def person_plan(view: dict, run: TaskRun) -> str | None:
                 return None
         shown = current.get("displayed_plan") or {}
         if shown.get("review_markdown") and shown.get("token") == need.get("token"):
-            return str(shown["review_markdown"])
+            other = open_work.note(shown.get("other_open_work") or [])
+            return str(shown["review_markdown"]) + ("\n\n" + "\n".join(other) if other else "")
     return None
 
 

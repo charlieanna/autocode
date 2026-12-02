@@ -56,6 +56,11 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **Plan approval names other open work on the same files.** Each task starts from the project's committed HEAD,
+  so two unmerged tasks that change one file conflict when both merge, and the person approving the second plan
+  could not tell. The approval screen, the agent's `plan` and the status view's `displayed_plan.other_open_work`
+  now list each other `autocode/` branch not merged into the plan's base, and each other task worktree's
+  uncommitted files, that change a path the plan may change (`autocode_open_work`, read from Git alone).
 - **The plan an agent shows is the plan itself (#4363).** `agent-step` and the MCP server returned the plan as
   `--show-goal` prints it: 26 KB for one small plan, with the run directory, request ids, call counts, hashes and
   a contract diff, so agents paraphrased it and the person approved the paraphrase. `plan` is now the view's

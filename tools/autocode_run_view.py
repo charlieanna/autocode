@@ -28,6 +28,7 @@ try:
     from . import autocode_current_behavior as current_behavior
     from . import autocode_interaction_timing as interaction_timing
     from . import autocode_internal_failure_view as operational_block
+    from . import autocode_open_work as open_work
     from . import autocode_operational_block as operational_denial
     from . import autocode_plan_only as plan_only
     from . import autocode_runner_check as runner_check
@@ -40,6 +41,7 @@ except ImportError:
     import autocode_current_behavior as current_behavior
     import autocode_interaction_timing as interaction_timing
     import autocode_internal_failure_view as operational_block
+    import autocode_open_work as open_work
     import autocode_operational_block as operational_denial
     import autocode_plan_only as plan_only
     import autocode_runner_check as runner_check
@@ -793,6 +795,11 @@ def view(
                         }
                     ),
                 }
+                if state.get("status") == "AWAITING_GOAL_APPROVAL" and workspace is not None:
+                    # Unmerged work of another task that changes this plan's files is not in this one.
+                    other = open_work.found(workspace, open_work.plan_paths(contract["body"]))
+                    if other:
+                        result["displayed_plan"]["other_open_work"] = other
                 if (
                     state.get("status") == "AWAITING_GOAL_APPROVAL"
                     and run_dir is not None
