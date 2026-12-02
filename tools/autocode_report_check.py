@@ -43,6 +43,9 @@ try:
     from . import autocode_plan_retention as retention
     from . import autocode_plan_revision_reference as revision_reference
     from . import (
+        autocode_planning_faults as planning_faults,
+    )
+    from . import (
         autocode_planning_graph as planning_graph,
     )
     from . import autocode_progressive_state as progressive_state
@@ -89,6 +92,7 @@ except ImportError:
     import autocode_fail_first as fail_first
     import autocode_plan_retention as retention
     import autocode_plan_revision_reference as revision_reference
+    import autocode_planning_faults as planning_faults
     import autocode_planning_graph as planning_graph
     import autocode_progressive_state as progressive_state
     import autocode_requirement_coverage as requirement_coverage
@@ -183,6 +187,8 @@ def build_spec(
         # The run's coordination, which decides whether a bug fix's guard-only checkpoint is coverage (#3962).
         spec[fail_first.SPEC_KEY] = {"coordinated": fail_first.coordinated(state)}
         spec["read_only_discussion"] = discussion_scope.is_read_only_discussion(state)
+        # Shared decidable planning admission checks projected before submit (#4308).
+        spec[planning_faults.SPEC_KEY] = planning_faults.context(state, stage)
         spec["active_source_ids"] = [row["id"] for row in source_trace._turn_scoped(state, spec["sources"])]
         contract = state.get("goal_contract")
         if isinstance(contract, dict):
@@ -366,8 +372,12 @@ def _check_planning(stage: str, data: dict[str, Any], spec: dict[str, Any], erro
     workspace = str(spec.get("workspace") or "")
     if workspace and stage in ("draft_plan", "revise_plan") and isinstance(data.get("code_refs"), list):
         for ref in data["code_refs"]:
-            if problem := code_citations.citation_problem(workspace, str(ref), "code_refs"):
+            if (problem := code_citations.citation_problem(workspace, str(ref), "code_refs")) and problem not in errors:
                 errors.append(problem)
+    if isinstance(pf_ctx := spec.get(planning_faults.SPEC_KEY), dict):
+        for err in planning_faults.faults(stage, data, contract if isinstance(contract, dict) else None, pf_ctx):
+            if err not in errors:
+                errors.append(err)
     if stage == "revise_plan":
         concern_ids = [str(cid) for cid in (spec.get("concern_ids") or []) if str(cid).strip()]
         _check_revise_responses(data, concern_ids, errors)
