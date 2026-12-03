@@ -214,7 +214,7 @@ def validate_body(state: RunState, body, *, ready=False, allow_legacy=False, ori
         verification_plan.require_scaffolding(state.get("workspace"), first["affected_paths"], first["validation_plan"])
     questions = body["open_blocking_questions"]
     check_delegable(questions)
-    if not allow_legacy and origin not in (*UNAUTHORED_DRAFTS, "user_cli_edit", "fixture"):
+    if not allow_legacy and (origin is None or origin in PLANNER_DRAFT_ORIGINS):
         exempt = (
             set((state.get("clarification_episode") or {}).get("converted_to_decision") or ())
             | set(plan_defects.SINGLE_ROUND_IDS)
