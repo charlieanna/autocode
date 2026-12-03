@@ -165,8 +165,9 @@ def summarize(base_suite: dict | None, result: dict) -> dict:
         - base_passed
         - base_failed
     )
-    failures = list(result.get("failures") or [])
-    # Only a failure the engine kept speaks: it drops them all when it cannot tell which source its runner read.
+    # The engine's verdict says whether its failures stand. When it cannot tell which source its runner read
+    # (#4152) the verdict is UNVERIFIED and it attributes none of them, though the result still lists them.
+    failures = list(result.get("failures") or []) if result.get("verdict") == proof.FAIL else []
     named = [row for row in result.get("named_failures") or [] if row["reason"] in failures]
 
     def tests(kind) -> set:
@@ -222,6 +223,38 @@ def summarize(base_suite: dict | None, result: dict) -> dict:
     }
 
 
+def _dependencies(workspace) -> dict:
+    """What the scratch copies get from the checkout besides what Git holds.
+
+    The project's installed dependencies (node_modules, a virtualenv, an ignored vendor directory) are ignored
+    files, so Git gives a scratch copy none of them and a runner that needs them cannot start there. They come
+    from this checkout. Ignored code beside tracked code does not (``generated_unrecorded``): this checkout
+    holds the build output of the change, nothing records what the base's was, and a copy of it in the base
+    tree would make the original code fail as the change does.
+    """
+    return {"dependencies_from": workspace, "generated_unrecorded": True}
+
+
+def _replay(workspace, base_commit, evidence, proving: dict, supplied: dict):
+    """The suite's run on the base and the proof engine's result for the change, in scratch copies that get
+    ``supplied`` from the checkout."""
+    base_suite = (
+        proof.baseline(workspace, base_commit, evidence, **proving, **supplied) if proving["suite_command"] else None
+    )
+    result = proof.verify(
+        workspace,
+        base_commit,
+        evidence,
+        base_suite=base_suite,
+        new_behavior=True,
+        test_only_allowed=True,
+        note_unshown=True,
+        **proving,
+        **supplied,
+    )
+    return base_suite, result
+
+
 def check(
     workspace,
     *,
@@ -261,22 +294,21 @@ def check(
     else:
         framework = proof.detect_framework(workspace, python=proof.python_for(workspace))
         command, source = test_command(workspace, test_command_given, framework)
-        # The project's installed dependencies (node_modules, a virtualenv) are ignored files, so Git gives the
-        # scratch copies none: they come from this checkout, or a runner that needs them cannot start there.
         proving = {"framework": framework, "suite_command": command, "timeout": timeout}
-        proving["dependencies_from"] = workspace
-        base_suite = proof.baseline(workspace, base_commit, evidence, **proving) if command else None
-        result = proof.verify(
-            workspace,
-            base_commit,
-            evidence,
-            base_suite=base_suite,
-            new_behavior=True,
-            test_only_allowed=True,
-            note_unshown=True,
-            **proving,
-        )
+        try:
+            base_suite, result = _replay(workspace, base_commit, evidence, proving, _dependencies(workspace))
+            refused = None
+        except ValueError as error:
+            # The engine will not copy dependencies it cannot copy safely (a vendor directory that is a
+            # symlink). The replay then runs with none, as it did before it took any, and the report says so.
+            base_suite, result = _replay(workspace, base_commit, evidence, proving, {})
+            refused = str(error)
         report = summarize(base_suite, result) | {"nothing_to_check": False}
+        if refused:
+            report["unverified"].append(
+                f"The checkout's installed dependencies were not given to the scratch copies ({refused}), "
+                "so tests that need them may not have run"
+            )
         if command and not report["test_command"]:
             report["test_command"] = command
         report["test_command_source"] = source if command else None

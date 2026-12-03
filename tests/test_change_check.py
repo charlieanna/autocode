@@ -366,6 +366,37 @@ class ProofFailureCliTests(CalcProject):
         self.assertEqual((1, 1), (code, report["defects"]))
         self.assertIn("runner names no tests", report["regressions"][0])
 
+    def test_the_changes_own_ignored_build_output_never_reaches_the_copy_of_the_original_code(self):
+        # calc.py reads a table a build step writes and Git ignores, and the change rebuilt it wrongly. Copied
+        # into the copy of the original code with the dependencies, it made that code fail the same test: the
+        # break read as already failing, with nothing left unestablished. Nothing records what the original
+        # table was, so neither copy gets one, and the check says what it could not establish.
+        (self.root / ".gitignore").write_text("_table.py\n", encoding="utf-8")
+        (self.root / "_table.py").write_text("K = 0\n", encoding="utf-8")
+        self.edit("calc.py", CALC, "from _table import K\n\n\n" + CALC.replace("return a + b", "return a + b + K"))
+        git(self.root, "add", "-A")
+        git(self.root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "a generated table")
+        (self.root / "_table.py").write_text("K = 1\n", encoding="utf-8")
+        self.edit("calc.py", "return a - b", "return a - b  # rebuilt the table")
+        code, report, _ = self.checked()
+        self.assertNotIn(ADD, report["already_failing"])
+        self.assertTrue(report["unverified"], report)
+        self.assertEqual("not_checked", report["outcome"])
+
+    def test_dependencies_the_engine_will_not_copy_leave_the_replay_as_it_was_and_say_so(self):
+        # A vendor directory that is a symlink is one the engine refuses to copy from. The replay then runs
+        # without the checkout's dependencies, as it did before it took any, and still finds the break.
+        elsewhere = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (self.root / "vendor").symlink_to(elsewhere, target_is_directory=True)
+        (self.root / ".gitignore").write_text("vendor\n", encoding="utf-8")
+        git(self.root, "add", ".gitignore")
+        git(self.root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "ignore vendor")
+        self.break_sub()
+        code, report, _ = self.checked()
+        self.assertEqual((1, [SUB]), (code, report["regressions"]))
+        [note] = [reason for reason in report["unverified"] if "dependencies" in reason]
+        self.assertIn("symlinked root", note)
+
     def test_a_new_test_that_fails_is_counted_once(self):
         self.edit("calc.py", CALC, CALC + "\n\ndef mul(a, b):\n    return a + b\n")
         self.edit("tests/test_calc.py", TESTS, TESTS + MUL_TEST)
@@ -405,6 +436,7 @@ class SummarizeTests(unittest.TestCase):
         lost = "Tests that pass on base did not pass on the candidate (skipped, …): a, b"
         narrowed = "The base suite definition fails against the candidate code"
         result = {
+            "verdict": "FAIL",
             "failures": [lost, narrowed],
             "named_failures": [{"kind": "lost", "reason": lost, "tests": ["a", "b"]}],
         }
@@ -421,6 +453,7 @@ class SummarizeTests(unittest.TestCase):
         said = "Tests that pass on base did not pass on the candidate (skipped, …): a"
         result = {
             "checks": {"suite_on_candidate": candidate},
+            "verdict": "FAIL",
             "failures": [said],
             "named_failures": [{"kind": "lost", "reason": said, "tests": ["a"]}],
         }
@@ -434,6 +467,7 @@ class SummarizeTests(unittest.TestCase):
         said = "The project suite passes on base but fails on the candidate"
         result = {
             "checks": {"suite_on_candidate": {"exit_code": 1, "results": None}},
+            "verdict": "FAIL",
             "failures": [said],
             "named_failures": [{"kind": "suite_failed", "reason": said, "tests": []}],
         }
@@ -444,6 +478,7 @@ class SummarizeTests(unittest.TestCase):
         said = "The regression tests fail on the candidate (no test results were reported)"
         result = {
             "checks": {"regression_on_candidate": {"exit_code": 1, "results": None, "timed_out": False} | receipt},
+            "verdict": "FAIL",
             "failures": [said],
             "named_failures": [{"kind": "changed_run_failed", "reason": said, "tests": []}],
         }
@@ -473,6 +508,7 @@ class SummarizeTests(unittest.TestCase):
                 "regression_on_candidate": {"exit_code": None, "results": None, "timed_out": True},
                 "suite_on_candidate": {"exit_code": 1, "results": None},
             },
+            "verdict": "FAIL",
             "failures": [timed_out, suite],
             "named_failures": [
                 {"kind": "changed_run_failed", "reason": timed_out, "tests": []},
@@ -487,11 +523,19 @@ class SummarizeTests(unittest.TestCase):
         said, report = self.changed_run()
         self.assertEqual((1, [said], []), (report["defects"], report["other_failures"], report["unverified"]))
 
-    def test_a_failure_the_engine_dropped_is_not_itemized(self):
-        # With no failure left (the engine could not tell which source its runner read), its records say nothing.
-        result = {"failures": [], "named_failures": [{"kind": "lost", "reason": "gone", "tests": ["a"]}]}
+    def test_failures_the_engine_does_not_attribute_are_not_defects(self):
+        # It could not tell which source its runner read (#4152): the verdict is UNVERIFIED, and what it had
+        # recorded as failures is still in the result. None of it is a defect; the reason is under unverified.
+        gone = "Tests that pass on base did not pass on the candidate (skipped, …): a"
+        result = {
+            "verdict": "UNVERIFIED",
+            "failures": [gone, "Existing tests were removed: t.py::a"],
+            "named_failures": [{"kind": "lost", "reason": gone, "tests": ["a"]}],
+            "unverified": ["Runner source resolution is not established — the runner read outside its copy"],
+        }
         report = change_check.summarize(None, result)
         self.assertEqual(([], [], 0), (report["lost_tests"], report["other_failures"], report["defects"]))
+        self.assertEqual(result["unverified"], report["unverified"])
 
     def test_a_new_test_that_fails_is_a_changed_test_and_not_a_regression(self):
         base = {"receipt": {"exit_code": 0, "results": {"passed": ["old"], "failed": []}}}
@@ -499,6 +543,7 @@ class SummarizeTests(unittest.TestCase):
         suite, changed = "Tests that pass on base fail on the candidate: new", "The regression tests fail: new"
         result = {
             "checks": {"suite_on_candidate": failing, "regression_on_candidate": failing},
+            "verdict": "FAIL",
             "failures": [changed, suite],
             "named_failures": [
                 {"kind": "changed_failed", "reason": changed, "tests": ["new"]},
@@ -519,6 +564,7 @@ class SummarizeTests(unittest.TestCase):
         said = "The regression tests fail on the candidate: flaky"
         result = {
             "checks": {"suite_on_candidate": failing, "regression_on_candidate": failing},
+            "verdict": "FAIL",
             "failures": [said],
             "named_failures": [{"kind": "changed_failed", "reason": said, "tests": ["flaky"]}],
         }
