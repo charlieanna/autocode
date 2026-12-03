@@ -1394,7 +1394,7 @@ def execution_identity(
 _SOURCE_IDENTITY_KEYS = ("source_revision", "source_metadata", "generated_sources", "unbound_source_symlinks")
 
 
-def baseline_identity(
+def runtime_binding(
     workspace,
     *,
     command=None,
@@ -1402,33 +1402,26 @@ def baseline_identity(
     generated_record=None,
     generated_unrecorded=False,
     ignored_inputs=None,
+    framework=None,
+    identity=None,
 ):
-    """Runtime/dependency identity of a base-suite run, never the candidate tree.
+    """The one runtime/dependency binding of a base-suite run, never the candidate tree.
 
-    The base suite is executed on a scratch tree of the base commit (plus an
-    optional base patch). Builder edits to the candidate workspace cannot change
-    its result, so this binding omits source revision, per-file metadata and
-    generated sources. Generated inputs copied from the dependency checkout,
-    dependency trees, interpreter, environment and platform stay: they do
-    determine the base result.
-
-    Reuse is offered when the remaining binding is complete enough to notice a
-    runtime change (no unbound editables or relative PYTHONPATH, and dependency
-    roots hashed or none present). Unlike ``execution_identity``, an isolated
-    Python virtualenv is not required: npm, Go and a global interpreter still
-    get a stable cache key. With ``ignored_inputs`` (make_tree's), the ignored
-    vendored files are bound by what it supplies, not the whole ``vendor`` tree.
-    Direct Node tests still execute fresh: external preloads, loaders and module
-    resolution are not completely bound by these dependency roots.
+    Source revision, per-file metadata and generated sources are omitted; dependency trees,
+    interpreter, environment and platform stay. Reuse needs a binding complete enough to notice a
+    runtime change; an isolated virtualenv is not required, and Direct Node tests and a JUnit suite
+    (``framework``) execute fresh. Both caches that decide whether a saved result may run again read
+    this one answer: the base-suite cache (``baseline_identity``) and the proof-reuse gate (#4381).
     """
-    identity = execution_identity(
-        workspace,
-        command=command,
-        dependencies_from=dependencies_from,
-        generated_record=generated_record,
-        generated_unrecorded=generated_unrecorded,
-        ignored_inputs=ignored_inputs,
-    )
+    if identity is None:  # not supplied: compute it for these same inputs
+        identity = execution_identity(
+            workspace,
+            command=command,
+            dependencies_from=dependencies_from,
+            generated_record=generated_record,
+            generated_unrecorded=generated_unrecorded,
+            ignored_inputs=ignored_inputs,
+        )
     environment = {**test_environment(workspace), **test_env.bytecode_cache_environment()}
     roots = test_env.dependency_roots(dependencies_from or workspace)
     dependencies = []
@@ -1453,7 +1446,14 @@ def baseline_identity(
             or not any((root / name).exists() for name in DEPENDENCY_DIRS for root in roots)
         )
     )
+    if framework is not None and getattr(framework, "name", None) == "junit":
+        bound["reuse_supported"] = False
+        bound["cache_policy"] = "fresh_junit_runtime_execution"
     return bound
+
+
+# The base-suite cache's name for the one rule: both it and the proof-reuse gate read this answer.
+baseline_identity = runtime_binding
 
 
 ScratchPatchError = scratch_preparation.ScratchPatchError

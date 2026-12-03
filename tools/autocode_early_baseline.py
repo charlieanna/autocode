@@ -206,11 +206,9 @@ def compute_binding(
             command=suite,
             dependencies_from=dependencies.get("dependencies_from"),
             ignored_inputs=inputs,
+            framework=framework,
         ),
     }
-    if framework is not None and getattr(framework, "name", None) == "junit":
-        binding["runtime"]["reuse_supported"] = False
-        binding["runtime"]["cache_policy"] = "fresh_junit_runtime_execution"
     return binding
 
 

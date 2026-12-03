@@ -76,6 +76,7 @@ try:
     from . import autocode_component_plan as component_plan
     from . import autocode_diff_coverage as diff_coverage
     from . import autocode_early_baseline as early_baseline
+    from . import autocode_efficiency as efficiency
     from . import autocode_fail_first as fail_first
     from . import autocode_first_suite as first_suite
     from . import autocode_focused_suite as focused_suite
@@ -129,6 +130,7 @@ except ImportError:
     import autocode_component_plan as component_plan
     import autocode_diff_coverage as diff_coverage
     import autocode_early_baseline as early_baseline
+    import autocode_efficiency as efficiency
     import autocode_fail_first as fail_first
     import autocode_first_suite as first_suite
     import autocode_focused_suite as focused_suite
@@ -653,12 +655,9 @@ def _baseline(
         "base_patch": schedule.tree_identity(base_patch) if base_patch else None,
         "timeout": suite_timeout(state),
         "runtime": verify.baseline_identity(
-            workspace, command=suite, dependencies_from=dependencies, ignored_inputs=inputs
+            workspace, command=suite, dependencies_from=dependencies, ignored_inputs=inputs, framework=framework
         ),
     }
-    if framework is not None and framework.name == "junit":
-        binding["runtime"]["reuse_supported"] = False
-        binding["runtime"]["cache_policy"] = "fresh_junit_runtime_execution"
     # The whole suite's result is kept beside the suite that replaced it (_without_unloadable), so a later
     # proof of the run reads both instead of running the original code's suite twice more.
     for record, replaced in ((cached, False), (cached.get("whole") or {}, True)):
@@ -719,10 +718,8 @@ def _baseline(
         proj_runtime = (
             binding["runtime"]
             if proj_root == Path(workspace).resolve() and inputs is None
-            else verify.baseline_identity(proj_root, command=suite, dependencies_from=dependencies)
+            else verify.baseline_identity(proj_root, command=suite, dependencies_from=dependencies, framework=framework)
         )
-        if framework is not None and framework.name == "junit":
-            proj_runtime["reuse_supported"] = False
         if project_suite_health.baseline_eligible(
             base_patch=base_patch,
             ignored_inputs=inputs,
@@ -900,6 +897,36 @@ def prove(state: RunState, workspace, run_dir, *, all_due=False):
         raise
 
 
+def _record_reuse(state: RunState, saved, runtime_binding):
+    """Record that this proof reused a saved PASS instead of running it again (#4381).
+
+    A runner reuse observation in ``efficiency_observations`` (``autocode_efficiency``), so the
+    saved work is visible in the status view's efficiency summary: it names the stage that asked
+    for the proof, the operation and the proof it reused. Best-effort and idempotent, with one
+    distinct event id per reuse.
+    """
+    ledger = state.get("efficiency_observations") or []
+    efficiency.record_observation(
+        state,
+        event_id=f"regression-proof:reuse:{saved.get('receipt_sha256')}:{len(ledger)}",
+        kind="reuse",
+        category="functional_proof",
+        reason="duplicate_no_new_information",
+        provenance={
+            "stage": state.get("next_stage"),
+            "operation": "regression proof",
+            "reused_proof": saved.get("path"),
+            "receipt_sha256": saved.get("receipt_sha256"),
+            "source_revision": saved.get("source_revision"),
+            "verdict": saved.get("verdict"),
+            "runtime_binding": {
+                key: runtime_binding.get(key) if isinstance(runtime_binding, dict) else None
+                for key in ("cache_policy", "cache_binding_complete", "reuse_supported")
+            },
+        },
+    )
+
+
 def _prove_once(state: RunState, workspace, run_dir, current, *, all_due=False):
     schedule.guard(Path(run_dir) / "check-replay" / "obligations")
     saved = state.get("regression_proof") or {}
@@ -1031,6 +1058,35 @@ def _prove_once(state: RunState, workspace, run_dir, current, *, all_due=False):
     # Stored only in regression_proof; prove reads it before reusing evidence.
     # A repaired test environment must invalidate a prior failure (or PASS)
     # even when the source and acceptance criteria have not changed.
+    proof_command = options.get("test_command") or (framework.suite if framework else None)
+    identity = (
+        verify.execution_identity(
+            workspace,
+            command=proof_command,
+            dependencies_from=state.get("project_workspace"),
+            source_paths=source_scope.paths(state),
+            ignored_inputs=inputs,
+        )
+        if base
+        else {"source_revision": current, "reuse_supported": False}
+    )
+    # The proof's runtime binding, from the same command, dependency source and ignored inputs the
+    # identity above uses, computed by the one shared rule the base-suite cache reads (#4381). The
+    # whole-context comparison below invalidates reuse when a dependency tree or the environment
+    # changes; the identity field stays exactly execution_identity's output for the per-window
+    # comparison in continue_proof.
+    proof_runtime_binding = (
+        verify.runtime_binding(
+            workspace,
+            command=proof_command,
+            dependencies_from=state.get("project_workspace"),
+            ignored_inputs=inputs,
+            framework=framework,
+            identity=identity,
+        )
+        if base
+        else {"reuse_supported": False}
+    )
     execution_context = {
         "changed_code_policy": changed_code.VERSION,
         "test_role_policy": role_policy.VERSION,
@@ -1042,15 +1098,8 @@ def _prove_once(state: RunState, workspace, run_dir, current, *, all_due=False):
         "regression_command": options.get("regression_command"),
         **({"plan_command": adopted} if adopted else {}),
         "timeout": suite_timeout(state),
-        "identity": verify.execution_identity(
-            workspace,
-            command=options.get("test_command") or (framework.suite if framework else None),
-            dependencies_from=state.get("project_workspace"),
-            source_paths=source_scope.paths(state),
-            ignored_inputs=inputs,
-        )
-        if base
-        else {"source_revision": current, "reuse_supported": False},
+        "identity": identity,
+        "runtime_binding": proof_runtime_binding,
         "base": base,
         "base_patch": schedule.tree_identity(reviewed_patch(state, workspace))
         if reviewed_patch(state, workspace)
@@ -1088,7 +1137,7 @@ def _prove_once(state: RunState, workspace, run_dir, current, *, all_due=False):
         and saved.get("case_scope", scope) == scope
         and saved.get("execution_context") == execution_context
         and saved.get("verdict") == verify.PASS
-        and execution_context["identity"]["reuse_supported"]
+        and proof_runtime_binding["reuse_supported"]
         and not (inputs and inputs.unverified)
     ):
         reusable = False
@@ -1107,6 +1156,7 @@ def _prove_once(state: RunState, workspace, run_dir, current, *, all_due=False):
         except (OSError, ValueError, TypeError, KeyError):
             pass
         if reusable:
+            _record_reuse(state, saved, proof_runtime_binding)
             return changed_code_continuation.continue_proof(
                 state,
                 workspace,
@@ -1174,8 +1224,7 @@ def _retention_family(saved, execution_context, run_dir):
     if not isinstance(study, dict) or study.get("collected") is not True:
         return None
     context = saved.get("execution_context")
-    identity = context.get("identity") if isinstance(context, dict) else None
-    if not isinstance(identity, dict) or identity.get("reuse_supported") is not True:
+    if not changed_code_continuation.runtime_reusable(context):
         return None
     if changed_code.retention_context(context) != changed_code.retention_context(execution_context):
         return None
