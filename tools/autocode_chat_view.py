@@ -363,13 +363,15 @@ def project(state: RunState, public, *, run_dir=None, workspace=None):
             else ("Send message" if (state.get("settings") or {}).get("spec_first") else "Send plan feedback"),
             "--feedback",
         )
-    elif status == acceptance_tests_job.PAUSE and not pause_authority.feedback_refusal(state):
-        # The Tester's pause says --feedback revises the plan; offer it so a client can take it (#1869).
-        action = ("feedback", "Send plan feedback", "--feedback")
-    elif status == run_status.DESIGN_CONFLICT and not pause_authority.feedback_refusal(state):
-        # The design check's stop says --feedback records the person's decision. Without this offer a
-        # client read a typed decision at "Continue? [y/N]" as a no and left the chat (live run, 2026-11-11).
-        action = ("feedback", "Send your decision", "--feedback")
+    elif (
+        status in run_status.PLAN_FEEDBACK_PAUSES
+        and not need.get("new_run_required")
+        and (state.get("user_request") or {}).get("kind") != "human_review"
+        and not pause_authority.feedback_refusal(state)
+    ):
+        # Every plan-feedback pause names --feedback in its guidance; offer it from one list (#1869, #4496).
+        label = "Send your decision" if status == run_status.DESIGN_CONFLICT else "Send plan feedback"
+        action = ("feedback", label, "--feedback")
     elif (
         status == "RUNNING"
         and need.get("kind") == "continue"

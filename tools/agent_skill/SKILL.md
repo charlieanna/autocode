@@ -291,6 +291,13 @@ Then, by `needs.kind`:
   autocode agent-step resume
   ```
 
+- A pause whose `explanation` names `--feedback` to revise the plan or record a
+  decision (such as `PAUSED_ACCEPTANCE_TESTS`, `PAUSED_DESIGN_CONFLICT`,
+  `PAUSED_PLANNING_STALLED`, `PAUSED_PLANNING_BUDGET` or `PAUSED_COMPONENT_PLAN`):
+  explain it in plain words and ask whether the person wants to revise the plan
+  or run `next_command` in their terminal. When they ask to revise the plan, pass
+  on their words with `autocode agent-step revise "..."`; never revise it yourself.
+
 - Anything else (a review, a `retry_job`, a recovery, a budget, or a `resume`
   whose `confirmation_required` is not false): it is the person's. Explain it
   in plain words, show them the exact `next_command` as the command they can

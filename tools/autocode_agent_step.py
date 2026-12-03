@@ -95,12 +95,11 @@ WORKING_EXPLANATION = (
     "(status --wait) and act on that."
 )
 # What respond() can do. approve_plan, answer, continue and resume are each the needs.kind they answer;
-# revise_plan sends the person's changes to a plan waiting for approval (needs.kind approve_plan),
-# follow_up asks a finished run for the next change on the same branch, pause and stop_now take the
-# pause the view offers while the run works, and open_pr takes a done run's pull-request step.
+# revise_plan sends the person's changes to a plan waiting for approval or a pause whose chat input offers
+# --feedback to revise the plan (#4496), follow_up asks a finished run for the next change on the same branch,
+# pause and stop_now take the pause the view offers while the run works, and open_pr takes a done run's
+# pull-request step.
 ACTIONS = ("approve_plan", "revise_plan", "answer", "continue", "follow_up", "pause", "stop_now", "resume", "open_pr")
-# The stop each action other than its own needs.kind is taken at.
-ACTION_NEEDS = {"revise_plan": "approve_plan"}
 # The actions taken while the run works: the view's own pause offer (view.pause), never queued work.
 WHILE_WORKING = ("pause", "stop_now")
 # AutoResolver requests about recovering the run, not questions about the work: the person's (docs/task-run.md).
@@ -793,6 +792,19 @@ def _answers(question_id, text, answers) -> dict[str, str]:
     return given
 
 
+def _revises_plan(view: dict) -> bool:
+    """Whether ``view`` offers ``revise_plan``: a plan waiting for approval, or a stop whose chat input
+    offers ``--feedback`` to revise the plan (#4496)."""
+    need = view.get("needs") or {}
+    kind = need.get("kind")
+    if kind == "approve_plan":
+        return True
+    if kind in ("answer", "continue") or (kind == "resume" and need.get("confirmation_required") is False):
+        return False
+    offered = (view.get("chat") or {}).get("input") or {}
+    return offered.get("kind") == "feedback" and bool(offered.get("next_command"))
+
+
 def _not_now(view: dict, action: str) -> str | None:
     """Why ``action`` is not this stop's, or None when it is."""
     need = view.get("needs") or {}
@@ -814,7 +826,10 @@ def _not_now(view: dict, action: str) -> str | None:
         return "This pause needs the person to settle its cause before it resumes. Show them the status" + (
             f" and the command they run: {command}" if command else "."
         )
-    if kind == ACTION_NEEDS.get(action, action) and not (
+    if action == "revise_plan":
+        if _revises_plan(view):
+            return None
+    elif kind == action and not (
         # A route question (a stopped model's ``route``) is answered with --answer, as docs/task-run.md says:
         # the person's model choice, bound to the token they were shown, is relayed like a plan approval
         # (#4466). Every other operational request takes its own response command.
