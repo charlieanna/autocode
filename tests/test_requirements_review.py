@@ -142,6 +142,31 @@ class SettingTests(unittest.TestCase):
         self.assertTrue(review.resume_refused({}, True))
         self.assertTrue(review.resume_refused({"spec_first": True}, False))
 
+    def test_a_plain_approval_approves_and_any_other_word_corrects(self):
+        state = {"settings": {"spec_first": True}, "requirements_handoff": {"report": {"intended_outcome": "x"}}}
+        for text in (
+            "plan",
+            "Approved",
+            "yes",
+            "LGTM!",
+            "approved — use the proposed understanding and plan",
+            "Looks good, go ahead.",
+            "Yes, that's what I want, start planning",
+        ):
+            with self.subTest(text=text):
+                self.assertTrue(review.approves(state, {"text": text}))
+        for text in (
+            "",
+            "no",
+            "not quite",
+            "Yes, but also reject empty files",
+            "approved except the colour",
+            "Also greet in French when --fr is given",
+            "go with option B",
+        ):
+            with self.subTest(text=text):
+                self.assertFalse(review.approves(state, {"text": text}))
+
     def test_the_question_shows_the_handoff_and_a_new_round_asks_again(self):
         report = {
             "intended_outcome": "Greet by name",
@@ -773,6 +798,18 @@ class RequirementsReviewCliTests(unittest.TestCase):
         )
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
         self.assertEqual("continue", (run.status().get("needs") or {}).get("kind"))
+
+    def test_a_plain_approval_in_the_persons_words_releases_the_planner(self):
+        # #4301: "approved" ran Requirements again and asked the same review under a new id.
+        run, view = self.start(*JOINT, "--spec-first")
+        need, question = self.review_need(view)
+        view = run.answer(
+            question, "approved — use the proposed understanding and plan", resolver_token=need["resolver_token"]
+        )
+        self.assertEqual("continue", view["needs"]["kind"])
+        view = run.advance_until_input()
+        self.assertEqual("approve_plan", (view.get("needs") or {}).get("kind"), view.get("needs"))
+        self.assertEqual(1, self.stages(run).count("requirements_gather"), self.stages(run))
 
     def test_a_correction_runs_requirements_again_and_asks_again(self):
         run, view = self.start(*JOINT, "--spec-first")

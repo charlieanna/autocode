@@ -2,7 +2,7 @@
 
 A person's answer to a runner-written question is saved as a human source (autocode_source_log), and
 every criterion set must quote every sentence of every source. Some answers are not requirements:
-"plan" to a Requirements review starts planning; "Keep the approved wording" declines a rewording.
+"plan" or a plain "approved" to a Requirements review starts planning; "Keep the approved wording" declines a rewording.
 Quoting them cost a Planner reasoning, and a plan that rightly left them uncited failed the Plan
 Reviewer's seal. The registry below is runner-owned and keyed by the runner's own question ids; a
 question the model wrote can never join it, and any other reply to these questions (a correction)
@@ -20,7 +20,6 @@ except ImportError:
     import autocode_rewording_question as rewording
 
 REPLIES = {
-    requirements_review.PREFIX: (requirements_review.APPROVE,),
     rewording.PREFIX: (rewording.ACCEPT, rewording.KEEP),
 }
 
@@ -34,6 +33,8 @@ def control_record(record) -> bool:
     if not isinstance(record, dict) or record.get("kind") != "user_answer":
         return False
     ident = str(record.get("id") or "").removeprefix("answer:")
+    if ident.startswith(requirements_review.PREFIX):
+        return requirements_review.plain_approval(record.get("text"))
     return any(
         ident.startswith(prefix) and _bare(record.get("text")) in {_bare(reply) for reply in replies}
         for prefix, replies in REPLIES.items()

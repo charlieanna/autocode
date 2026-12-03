@@ -858,6 +858,7 @@ class ControlReplyTests(unittest.TestCase):
         for question_id, text in (
             ("requirements-review-0123abcd", "plan"),
             ("requirements-review-0123abcd", "  PLAN\n"),
+            ("requirements-review-0123abcd", "approved — use the proposed understanding and plan"),
             ("rewording-0123abcd", "Keep the approved wording"),
             ("rewording-0123abcd", "accept the new wording"),
         ):
@@ -867,6 +868,7 @@ class ControlReplyTests(unittest.TestCase):
     def test_anything_else_is_still_a_source(self):
         for question_id, text, kind in (
             ("requirements-review-0123abcd", "Also reject empty files.", "user_answer"),
+            ("requirements-review-0123abcd", "Yes, but also reject empty files.", "user_answer"),
             ("rewording-0123abcd", "Use the wording from the ticket.", "user_answer"),
             ("rewording-0123abcd", "plan", "user_answer"),  # a reply belongs to its own question
             ("Q1", "plan", "user_answer"),  # a model-written question never joins the registry

@@ -322,10 +322,29 @@ def approach_asks(state: RunState) -> bool:
     return approach_sketch.asks(state, current_turn_handoff(state), _report(state), skipped=skipped)
 
 
+# A plain approval in the person's own words (#4301): every word is one of these, and one of the first set
+# says yes. Any other word ("but", "add", "no", a name) makes the answer a correction, as before.
+_APPROVING = frozenset(
+    "plan approve approved approves yes yep yeah y ok okay lgtm confirm confirmed correct proceed go good fine "
+    "great right sure matches perfect".split()
+)
+_ALSO = frozenset(
+    "use the proposed understanding and this that it looks look sounds please ahead with as is to on thanks thank "
+    "you all exactly s what i want start planning do so".split()
+)
+
+
+def plain_approval(text) -> bool:
+    """Whether ``text`` only says yes to the review: ``plan``, or approval words such as "approved, go ahead"."""
+    words = re.sub(r"[^a-z0-9]+", " ", str(text or "").lower()).split()
+    return bool(words) and set(words) <= _APPROVING | _ALSO and not set(words).isdisjoint(_APPROVING)
+
+
 def approves(state: RunState, answer) -> bool:
-    """Whether an answer to the review question confirms it: ``plan``, or the label of a sketched alternative."""
+    """Whether an answer to the review question confirms it: a plain approval (``plan``, "approved"), or the
+    label of a sketched alternative."""
     text = str((answer or {}).get("text", "") if isinstance(answer, dict) else answer or "").strip().lower()
-    return text == APPROVE or approach_sketch.chosen(_report(state), text) is not None
+    return plain_approval(text) or approach_sketch.chosen(_report(state), text) is not None
 
 
 def awaits_confirmation(state: RunState) -> bool:
