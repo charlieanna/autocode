@@ -659,6 +659,59 @@ class ProofTests(unittest.TestCase):
         window.assert_called_once()
         self.assertEqual(1, len(self.state["stages"]))
 
+    def test_ac10_continuation_admits_a_proof_reusable_by_runtime_binding(self):
+        first = self.partial()
+        identity = first["execution_context"]["identity"]
+        global_context = {
+            **first["execution_context"],
+            "identity": {**identity, "reuse_supported": False},
+            "runtime_binding": {"reuse_supported": True},
+        }
+        venv_context = {**first["execution_context"], "identity": {**identity, "reuse_supported": True}}
+        unbound_context = {
+            **first["execution_context"],
+            "identity": {**identity, "reuse_supported": False},
+            "runtime_binding": {"reuse_supported": False},
+        }
+
+        def continues(context):
+            proof = {**first, "execution_context": context}
+            with mock.patch.object(continuation, "_window", side_effect=lambda *args, **kwargs: proof) as window:
+                with mock.patch.object(continuation, "allowance", return_value=3600):
+                    continuation.continue_proof(
+                        self.state,
+                        self.root,
+                        self.run_dir,
+                        proof,
+                        None,
+                        None,
+                        lambda: context["identity"],
+                    )
+            return bool(window.mock_calls)
+
+        def defers(context):
+            state = {
+                **self.state,
+                "regression_proof": {
+                    **first,
+                    "execution_context": context,
+                    "changed_code_inputs": {
+                        **first["changed_code_inputs"],
+                        "mutation_refresh_failure": {"kind": "window_budget_exhausted"},
+                    },
+                },
+            }
+            with mock.patch.object(continuation, "allowance", return_value=3600):
+                return continuation.defer_review(state, None)
+
+        self.assertTrue(defers(venv_context))
+        self.assertTrue(continues(venv_context))
+        self.assertTrue(defers(global_context))
+        self.assertTrue(continues(global_context))
+        self.assertEqual(defers(venv_context), defers(global_context))
+        self.assertEqual(continues(venv_context), continues(global_context))
+        self.assertEqual((False, False), (continues(unbound_context), defers(unbound_context)))
+
 
 class BudgetTests(unittest.TestCase):
     def proof(self, attempted):

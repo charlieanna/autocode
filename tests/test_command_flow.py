@@ -18,8 +18,6 @@ import autocode_providers
 import autocode_run_view as run_view
 import autocode_workspaces
 
-from tests import operational_fixtures
-
 
 class ConfigToolFlow(unittest.TestCase):
     def setUp(self):
@@ -128,7 +126,7 @@ class ConfigToolFlow(unittest.TestCase):
         ''')
         )
 
-    def launch(self, *args, answers="CLI\nyes\n"):
+    def launch(self, *args, answers="CLI\nyes\n", timeout=90):
         try:
             return subprocess.run(
                 [*self.entry, "--provider", "fixturetool", "--workspace", str(self.project), "--in-place", *args],
@@ -137,7 +135,7 @@ class ConfigToolFlow(unittest.TestCase):
                 input=answers,
                 capture_output=True,
                 text=True,
-                timeout=90,
+                timeout=timeout,
             )
         except subprocess.TimeoutExpired as error:
             if os.environ.get("BUILD_AUDIT_ARTIFACTS"):
@@ -437,30 +435,34 @@ class ConfigToolFlow(unittest.TestCase):
         self.assertNotEqual("builder", saved.get("active_stage", {}).get("stage"))
         self.assertTrue(any(stage.get("recovered_at") for stage in saved["stages"] if stage["stage"] == "builder"))
 
-    def test_a_plain_text_429_is_a_rate_limit_that_is_never_replayed(self):
-        # #562: ``codex exec`` without --json ends a rate-limited stage with plain ERROR lines and no JSON
-        # error event. It is read as a rate limit, never replayed. With no route to change, the exhausted
-        # recovery is AutoCode's own: it stops blocked and asks nothing, and a resume launches nothing (#3682).
+    def test_a_plain_text_429_retries_with_backoff_and_pauses_resumably(self):
+        # #562 + #4391: ``codex exec`` without --json ends a rate-limited stage with plain ERROR lines
+        # and no JSON error event. It is classified as PAUSED_RATE_LIMIT, retried with bounded backoff
+        # (respecting Retry-After), pauses resumably once retries are spent, and resumes once cleared.
         self.configure_fixture(track_invocations=True)
         self.env["AUTOCODE_FIXTURE_PLAIN_ERROR"] = (
-            "ERROR: exceeded retry limit, last status: 429 Too Many Requests\n" * 2
+            "ERROR: exceeded retry limit, last status: 429 Too Many Requests (Retry-After: 1)\n" * 2
         )
-        paused = self.launch("--chat", "Build a greeting tool")
+        paused = self.launch("--chat", "Build a greeting tool", timeout=240)
         self.assertEqual(2, paused.returncode, paused.stdout + paused.stderr)
         run = next((self.project / ".autocode/runs").iterdir())
-        self.assertIn("tester exited 1", operational_fixtures.kept_cause(run))
+        paused_state = json.loads((run / "state.json").read_text())
+        view = run_view.view(paused_state)
+        self.assertEqual("PAUSED_RATE_LIMIT", view["status"], view["stop_reason"])
+        self.assertEqual("model_or_provider", view["pause_category"])
+        self.assertEqual("recovery", view["recovery"]["category"])
+        self.assertEqual("resume", (view["needs"] or {}).get("kind"))
+        self.assertIn("--resume-paused", view["next_command"] or "")
+        self.assertEqual(3, len(paused_state.get("automatic_rate_limit_recoveries") or []))
+        self.assertEqual(4, (run / "invocations.txt").read_text().splitlines().count("tester"))
 
         del self.env["AUTOCODE_FIXTURE_PLAIN_ERROR"]
         resumed = self.launch("--run-dir", str(run), "--resume-paused", "--no-chat", answers="")
 
-        self.assertEqual(2, resumed.returncode, resumed.stdout + resumed.stderr)
-        view = run_view.view(json.loads((run / "state.json").read_text()))
-        self.assertEqual("PAUSED_RATE_LIMIT", view["status"], view["stop_reason"])
-        self.assertEqual("blocked", view["recovery"]["category"])
-        self.assertIsNone(view["needs"])
-        self.assertIn("The Tester step stopped", view["stop_reason"])
-        self.assertIn("tester exited 1", operational_fixtures.kept_cause(run))
-        self.assertEqual(1, (run / "invocations.txt").read_text().splitlines().count("tester"))  # never replayed
+        self.assertEqual(0, resumed.returncode, resumed.stdout + resumed.stderr)
+        done = run_view.view(json.loads((run / "state.json").read_text()))
+        self.assertEqual("TASK_COMPLETE", done["status"], done.get("stop_reason"))
+        self.assertEqual(5, (run / "invocations.txt").read_text().splitlines().count("tester"))
 
     def test_sessionless_incomplete_checkpoints_pause_without_relaunch(self):
         run, state = self.complete_run(track_invocations=True)

@@ -77,14 +77,39 @@ def minimum_window(proof):
     return mutation.MUTANT_FLOOR_SECONDS + observed
 
 
+def runtime_reusable(context):
+    """Whether a saved proof's runtime may be continued or deferred across invocations.
+
+    The isolated-virtualenv identity (``autocode_verify.execution_identity``) admits a proof
+    directly, and the runtime binding (``autocode_verify.runtime_binding``, the one rule the
+    base-suite cache reads) admits one whose binding is complete, a global interpreter included
+    (#4381). A context with neither is fresh-only, exactly as before this shared admission.
+
+    One shape is still refused on the identity alone: an identity that both declares its own
+    binding complete and marks the runtime fresh-execution-only. No identity
+    ``execution_identity`` returns is shaped like that (one ``full`` verdict drives both
+    fields), so it can only be a patched, legacy or hand-edited record, and #3951's bar for
+    such fresh-only records is kept: a runtime recorded under it never continues.
+    """
+    if not isinstance(context, dict):
+        return False
+    identity = context.get("identity")
+    if isinstance(identity, dict) and identity.get("reuse_supported") is True:
+        return True
+    binding = context.get("runtime_binding")
+    if not isinstance(binding, dict) or binding.get("reuse_supported") is not True:
+        return False
+    contradictory = isinstance(identity, dict) and identity.get("cache_policy") == "fresh_execution_only"
+    return not (contradictory and identity.get("cache_binding_complete") is True)
+
+
 def defer_review(state: RunState, previous):
     """Progressing local work gets another bounded step before a provider review."""
     current = state.get("regression_proof") or {}
     left = pending(current)
     if current.get("verdict") != verify.PASS or not left:
         return False
-    identity = (current.get("execution_context") or {}).get("identity") or {}
-    if not isinstance(identity, dict) or identity.get("reuse_supported") is not True:
+    if not runtime_reusable(current.get("execution_context")):
         return False
     inputs = current.get("changed_code_inputs") or {}
     if mutation_checkpoint.FAILURE in inputs:
@@ -119,12 +144,13 @@ def continue_proof(state: RunState, workspace, run_dir, proof, framework, inputs
     runtime between its last check and the next window, and each window still compares the identity
     it was measured with. Without that, a study larger than one window could never finish on such a
     runtime, every unrun line stayed without evidence, and the run paused for a person (#3950).
-    A saved proof from an earlier invocation still needs a reusable identity.
+    A saved proof from an earlier invocation still needs a reusable runtime: its identity
+    (isolated virtualenv) or its runtime binding (the base-suite cache's one rule, #4381).
     """
     if proof.get("verdict") != verify.PASS or not pending(proof):
         return proof
     context = proof.get("execution_context") or {}
-    if not fresh and not (context.get("identity") or {}).get("reuse_supported"):
+    if not fresh and not runtime_reusable(context):
         return proof
     deadline = time.monotonic() + allowance(state)
     with runner_check.track(

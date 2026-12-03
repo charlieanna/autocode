@@ -44,7 +44,6 @@ STATUSES = (
     "PAUSED_TIMEOUT_RECOVERY",
     "PAUSED_PROVIDER_CAPACITY",
     "PAUSED_PLANNING_BUDGET",
-    "PAUSED_RATE_LIMIT",
     "PAUSED_TIME_LIMIT",
     "PAUSED_COST_LIMIT",
     "PAUSED_ITERATION_LIMIT",
@@ -71,7 +70,7 @@ SAMPLE = (
     "PAUSED_RESOLVER_OPERATIONAL",
     "PAUSED_TIMEOUT_RECOVERY",
     "PAUSED_PLANNING_BUDGET",
-    "PAUSED_RATE_LIMIT",
+    "PAUSED_PROVIDER_CAPACITY",
     "PAUSED_TIME_LIMIT",
     "PAUSED_ITERATION_LIMIT",
     "PAUSED_NO_PROGRESS",
@@ -435,8 +434,8 @@ class OperationalPauseAuthorityTests(unittest.TestCase):
         self.assert_intervention_adds_nothing("PAUSED_TIMEOUT_RECOVERY", process=True)
         # Applied by --resume-paused itself, at a stop the answer alone continues: the queued pause was bound
         # into nothing the information was sent for, so it neither retires that answer nor stands in for it.
-        self.assertEqual([], self.admitted_after_answer("PAUSED_RATE_LIMIT"))
-        self.assert_intervention_adds_nothing("PAUSED_RATE_LIMIT", process=True, applied_by=("--resume-paused",))
+        self.assertEqual([], self.admitted_after_answer("PAUSED_PROVIDER_CAPACITY"))
+        self.assert_intervention_adds_nothing("PAUSED_PROVIDER_CAPACITY", process=True, applied_by=("--resume-paused",))
 
     def test_pause_intervention_never_releases_an_unanswered_operational_pause(self):
         self.checkpoint()
@@ -563,7 +562,9 @@ class OperationalPauseAuthorityTests(unittest.TestCase):
 
     def test_queued_feedback_never_releases_an_operational_pause(self):
         # Only plan feedback acknowledges a pause: the exhausted plan-review budget.
-        self.assert_held(self.queued_feedback("PAUSED_RATE_LIMIT", "settings write", process=True), "PAUSED_RATE_LIMIT")
+        self.assert_held(
+            self.queued_feedback("PAUSED_PROVIDER_CAPACITY", "settings write", process=True), "PAUSED_PROVIDER_CAPACITY"
+        )
         for status, variant in itertools.product(SAMPLE, ("settings write", "unanswered", "answered")):
             with self.subTest(status=status, variant=variant):
                 result = self.queued_feedback(status, variant)
@@ -597,7 +598,7 @@ class OperationalPauseAuthorityTests(unittest.TestCase):
                 if paused:
                     self.submit_pause()
                     self.assert_held(self.invoke(), status, settled=False)
-                if status == "PAUSED_RATE_LIMIT" and not paused:  # the reported unattended call, as a process
+                if status == "PAUSED_PROVIDER_CAPACITY" and not paused:  # the reported unattended call, as a process
                     probe = self.flow.root / f"launch-{next(self.launches)}.jsonl"
                     result = subprocess.run(
                         [
@@ -861,7 +862,7 @@ class OperationalPauseAuthorityTests(unittest.TestCase):
         cases = [
             *((status, "answered") for status in STATUSES),
             *((status, "unanswered") for status in SAMPLE),
-            ("PAUSED_RATE_LIMIT", "paused"),
+            ("PAUSED_PROVIDER_CAPACITY", "paused"),
         ]
         for status, variant in cases:
             with self.subTest(status=status, variant=variant):

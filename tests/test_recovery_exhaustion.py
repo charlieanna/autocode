@@ -118,6 +118,30 @@ class RecoveryExhaustionTests(unittest.TestCase):
         self.state["settings"]["limits"]["no_progress_batches"] = 5
         self.assertFalse(exhaustion.spent(self.state))
 
+    def test_investigate_stuck_stage_does_not_clear_spent_recovery_allowance(self):
+        import autocode_recovery_accounting as accounting
+
+        self.spend(count=3)
+        self.state["stages"] = [
+            {
+                "stage": "investigate_stuck",
+                "exit_code": 0,
+                "output": "inv.json",
+                "events": "inv.jsonl",
+                "schema": "inv.schema.json",
+                "finished_at": AT,
+            }
+        ]
+        accounting.stage_saved(self.state)
+        self.assertEqual(3, accounting.spent(self.state))
+        self.assertTrue(exhaustion.spent(self.state))
+        self.assertTrue(
+            exhaustion.conclude_pause(
+                self.state, support.Paused(exhaustion.STATUS, "Automatic recovery budget exhausted"), at=AT
+            )
+        )
+        self.assertEqual("could_not_finish", stop.outcome(self.state)["result"])
+
 
 if __name__ == "__main__":
     unittest.main()

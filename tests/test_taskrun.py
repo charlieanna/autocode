@@ -252,6 +252,7 @@ class RunViewTests(unittest.TestCase):
                 "replay_progress",
                 "replay_result",
                 "interaction_timing",
+                "delivery_timing",
                 "conversation",
                 "controller",
                 "execution",
@@ -1283,6 +1284,10 @@ class TaskRunTests(unittest.TestCase):
         self.assertIsNotNone(timing["first_plan_seconds"])
         self.assertIsNone(timing["first_builder_at"])
         self.assertEqual(timing, run.status()["interaction_timing"])  # reads never stamp displays
+        waiting = view["delivery_timing"]  # the plan shown for approval is an open wait (#4381)
+        self.assertEqual([view["needs"]["token"]], [row["id"] for row in waiting["open_waits"]], waiting)
+        self.assertFalse(waiting["complete"], waiting)
+        self.assertIsNone(waiting["verified_result_seconds"], waiting)
         with self.assertRaisesRegex(taskrun.TaskRunError, "approve plan exited"):
             run.approve_plan("not-the-displayed-token")
         token = view["needs"]["token"]
@@ -1306,6 +1311,31 @@ class TaskRunTests(unittest.TestCase):
         self.assertIsNotNone(finished_timing["first_builder_at"])
         self.assertGreaterEqual(finished_timing["first_builder_seconds"], finished_timing["first_plan_seconds"])
         self.assertEqual(finished_timing, run.evidence_report()["document"]["run"]["interaction_timing"])
+        delivery = view["delivery_timing"]  # time to a verified result, the plan wait split out (#4381)
+        self.assertEqual([], delivery["open_waits"], delivery)
+        self.assertIsNotNone(delivery["verified_result_seconds"], delivery)
+        self.assertEqual(delivery["elapsed_seconds"], delivery["verified_result_seconds"], delivery)
+        self.assertIsNotNone(delivery["human_wait_seconds"], delivery)
+        self.assertAlmostEqual(
+            delivery["elapsed_seconds"], delivery["active_seconds"] + delivery["human_wait_seconds"], places=6
+        )
+        if delivery["stage_wall_union_seconds"] is not None:
+            self.assertAlmostEqual(
+                delivery["elapsed_seconds"],
+                delivery["stage_wall_union_seconds"]
+                + delivery["human_wait_seconds"]
+                - delivery["stage_wait_overlap_seconds"]
+                + delivery["other_runner_seconds"],
+                places=6,
+            )
+        ledger = [
+            json.loads(line)
+            for line in (self.workspace / ".autocode" / "usage.jsonl").read_text().splitlines()
+            if line.strip()
+        ]
+        row = next(item for item in ledger if item["run"] == run.run_dir.name)
+        self.assertEqual(delivery["verified_result_seconds"], row["delivery_timing"]["verified_result_seconds"])
+        self.assertEqual(delivery["human_wait_seconds"], row["delivery_timing"]["human_wait_seconds"])
         self.assertEqual(token, view["approved_contract"]["token"])  # a completed run keeps the plan it approved
         self.assertEqual(0, view["efficiency"]["by_category"].get("report_repair", {}).get("attempts", 0))
         self.assertTrue((self.workspace / "greet.py").is_file())

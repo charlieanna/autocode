@@ -40,6 +40,10 @@ class StatusLabelTests(unittest.TestCase):
         self.assertIsNone(status_label.label(None))
         self.assertIsNone(status_label.label(""))
 
+    def test_running_with_ended_controller_is_interrupted_not_working(self):
+        self.assertEqual("Interrupted", status_label.label("RUNNING", controller={"kind": "ended"}))
+        self.assertEqual("Working", status_label.label("RUNNING", controller={"kind": "running"}))
+
 
 if __name__ == "__main__":
     unittest.main()

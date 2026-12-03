@@ -10,5 +10,9 @@ workspace; scratch files outside it cannot be cited. No commit is required merel
 report evidence. Do not use /tmp, mktemp's default location, parent directories, or
 background/nohup processes for test output or markers: write them under the current
 workspace (for example .autocode/evidence) and run bounded checks in the foreground.
-If blocked, explain the missing requirement or permission. Do not
+Before you hand off, read your own diff (git diff, or the files you changed when the
+workspace has no git) and remove what the approved criteria do not need: dead or unreachable
+branches, unused functions, types and imports, wrappers that only forward a call, helpers used
+once, and fallbacks or flags nothing approved asks for. Then rerun the relevant checks, so the
+Validator tests the cleaned-up code. If blocked, explain the missing requirement or permission. Do not
 declare project completion; return the implementation and evidence for the Validator.

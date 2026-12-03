@@ -579,6 +579,10 @@ READY = (
     "moves only when someone runs the next command.",
     "The next command (--status names it) continues the run from its saved checkpoint.",
 )
+ENDED = (
+    "The controller ended before this step finished; no worker is running and the interrupted checkpoint needs reconciliation.",
+    "Run the offered reconciliation or continue command (--status names it) to settle the interrupted step without losing saved work.",
+)
 
 
 def explain(
@@ -588,6 +592,7 @@ def explain(
     needs=None,
     held_cause: str = "",
     ready: bool = False,
+    ended: bool = False,
     internal_failure=None,
     recovery=None,
 ) -> dict:
@@ -654,7 +659,7 @@ def explain(
             "what_the_command_does": does,
             "explanation": f"{happened} {means} {does}",
         }
-    entry = READY if status == "RUNNING" and ready else TABLE.get(status)
+    entry = ENDED if status == "RUNNING" and ended else READY if status == "RUNNING" and ready else TABLE.get(status)
     means, does = (
         entry
         if entry

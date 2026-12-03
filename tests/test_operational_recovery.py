@@ -128,20 +128,19 @@ class OperationalRecoveryTests(unittest.TestCase):
                 self.assertFalse(self.boundary())
                 self.assertEqual(2, self.state["planning"]["plan_review_calls"])
 
-    def test_provider_rate_limit_is_resolver_owned_without_switching_billing(self):
+    def test_provider_rate_limit_remains_resumable_without_switching_billing(self):
         self.state.update(status="PAUSED_RATE_LIMIT", next_stage="draft_plan")
         roles = copy.deepcopy(self.state["settings"]["roles"])
         error = s.Paused("PAUSED_RATE_LIMIT", "Provider returned an actual rate limit")
-        self.assertTrue(resolver.record_operational_exhaustion(runner, self.state, self.run, error))
+        self.assertFalse(resolver.record_operational_exhaustion(runner, self.state, self.run, error))
         runner.write_json(self.run / "state.json", self.state)
         self.assertIsNone(runner.resolver_human.current(self.state))
-        origin = disposition.held(self.state)["receipt"]["evidence"]
-        self.assertEqual("PAUSED_RATE_LIMIT", origin["status"])
-        self.assertEqual("provider_or_spending_guard", origin["budget"]["category"])
+        self.assertIsNone(disposition.held(self.state))
+        self.assertEqual("PAUSED_RATE_LIMIT", self.state["status"])
         self.assertEqual(roles, self.state["settings"]["roles"])
         self.assertNotIn("reviewer_route_fallbacks", self.state["planning"])
 
-    def test_saved_legacy_rate_limit_is_reconciled_before_any_new_provider_call(self):
+    def test_saved_rate_limit_does_not_launch_provider_without_resume_and_stays_resumable(self):
         self.state.update(
             status="PAUSED_RATE_LIMIT",
             next_stage="draft_plan",
@@ -161,7 +160,8 @@ class OperationalRecoveryTests(unittest.TestCase):
         launch.assert_not_called()
         saved = s.read(self.run / "state.json")
         self.assertIsNone(runner.resolver_human.current(saved))
-        self.assertEqual("PAUSED_RATE_LIMIT", disposition.held(saved)["receipt"]["evidence"]["status"])
+        self.assertIsNone(disposition.held(saved))
+        self.assertEqual("PAUSED_RATE_LIMIT", saved["status"])
 
     def test_two_timeouts_fund_challenge_then_final_not_extra_debate(self):
         self.boundary()

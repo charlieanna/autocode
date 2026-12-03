@@ -41,7 +41,6 @@ if TYPE_CHECKING:
 try:
     from . import autocode_output_cap as output_cap
     from . import autocode_quota_route as quota_route
-    from . import autocode_role_route as role_route
     from . import autocode_route_fit as route_fit
     from . import autocode_run_status as run_status
     from . import autocode_source_scope as source_scope
@@ -50,7 +49,6 @@ try:
 except ImportError:
     import autocode_output_cap as output_cap
     import autocode_quota_route as quota_route
-    import autocode_role_route as role_route
     import autocode_route_fit as route_fit
     import autocode_run_status as run_status
     import autocode_source_scope as source_scope
@@ -146,8 +144,6 @@ def recover(runtime, state: RunState, run_dir, workspace, error) -> bool:
         return False
     role, stage, model = stopped.get("role"), stopped.get("stage"), stopped.get("model")
     settings = state.get("settings") or {}
-    if (settings.get("effort_origins") or {}).get(role) == role_route.USER_EXPLICIT:
-        return False  # a level the person typed stays exact
     level = record.get("reasoning_effort")
     offered = route_fit.offered(settings, model)
     # A default route's run records no listing at launch (#3316); read the tool's own answer
@@ -202,6 +198,26 @@ def recover(runtime, state: RunState, run_dir, workspace, error) -> bool:
     )
     runtime.count_automatic_recovery(candidate)
     runtime.abandon_stage(candidate, Path(run_dir), Path(workspace), stopped["attempt_id"], actor="runner")
+    visible_tokens = max(0, tokens["output_tokens"] - tokens["reasoning_tokens"])
+    candidate["recovery_context"] = {
+        "kind": REASON,
+        "attempt_id": stopped["attempt_id"],
+        "stage": stage,
+        "role": role,
+        "model": model,
+        "reasoning_tokens": tokens["reasoning_tokens"],
+        "output_tokens": tokens["output_tokens"],
+        "visible_output_tokens": visible_tokens,
+        "from_effort": level,
+        "to_effort": lower[-1],
+        "instruction": (
+            f"Your previous {stage} attempt on {model} at reasoning effort {level!r} hit the output token limit "
+            f"after spending {tokens['reasoning_tokens']} of {tokens['output_tokens']} output tokens on reasoning "
+            f"({visible_tokens} visible output tokens) without producing the required JSON report. "
+            f"This retry runs at {lower[-1]!r} effort: keep reasoning brief, write the required JSON report "
+            "directly without exhaustive enumeration, and return open_blocking_questions if requirements conflict."
+        ),
+    }
     run_status.running(candidate, state.get("phase") or "PLANNING", next_stage=stage)
     runtime.write_json(Path(run_dir) / "state.json", candidate)
     cast(dict, state).clear()

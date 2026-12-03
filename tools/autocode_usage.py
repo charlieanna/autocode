@@ -778,8 +778,11 @@ def _upsert(ledger, row):
             util.unlock_file(lock)
 
 
-def record(path, state: RunState):
-    """Keep this run's ledger row current. Best effort: a failure never fails the checkpoint or the run."""
+def record(path, state: RunState, *, delivery_timing=None):
+    """Keep this run's ledger row current. Best effort: a failure never fails the checkpoint or the run.
+
+    ``delivery_timing`` is the run's delivery timing record (autocode_delivery_timing), computed by the
+    caller, which can reach the stage wall union this module sits below; None leaves it out of the row."""
     try:
         run_dir = Path(path).resolve().parent
         # A parallel Builder's attempts are charged to its parent run (autocode_dispatch.account_workers copies
@@ -800,6 +803,8 @@ def record(path, state: RunState):
             model_of=_model,
             run_dir=run_dir,
         )
+        if isinstance(delivery_timing, dict):
+            extra["delivery_timing"] = delivery_timing
         signature = json.dumps([state.get("status"), totals, extra], sort_keys=True)
         if _written.get(str(run_dir)) == signature:
             return

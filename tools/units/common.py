@@ -13,6 +13,7 @@ try:
     from .. import autocode_acceptance_tests as acceptance_tests
     from .. import autocode_assignment as assignment
     from .. import autocode_check_replay as check_replay
+    from .. import autocode_diff_review as diff_review
     from .. import autocode_goals as goals
     from .. import autocode_names as names
     from .. import autocode_prompt_layout as prompt_layout
@@ -30,6 +31,7 @@ except ImportError:
     import autocode_acceptance_tests as acceptance_tests
     import autocode_assignment as assignment
     import autocode_check_replay as check_replay
+    import autocode_diff_review as diff_review
     import autocode_goals as goals
     import autocode_names as names
     import autocode_prompt_layout as prompt_layout
@@ -112,6 +114,7 @@ def execution_request(state: "RunState", stage, state_path, schema_dir, *, repor
             notes=test_cases.builder_note(state)
             + acceptance_tests.builder_note(state)
             + review_only.builder_note(state)
+            + diff_review.builder_note(state)
             + assignment.BUILD_OUTPUT_NOTE,
         )
         metrics = prompt_layout.refresh_metrics(prompt, metrics)

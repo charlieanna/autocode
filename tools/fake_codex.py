@@ -472,6 +472,15 @@ if stage in PLANNING_STAGES and "ready" not in schema.get("properties", {}) and 
     )
 
 
+def _diff_event():
+    return json.dumps(
+        {
+            "type": "item.completed",
+            "item": {"id": "diff", "type": "command_execution", "command": "git diff", "exit_code": 0},
+        }
+    )
+
+
 def adaptive_task(draft, implement):
     """An adaptive-planning Planner draft carries its initial_task: kind none while a blocking question is open."""
     if "ADAPTIVE PLANNING" not in prompt:
@@ -837,6 +846,21 @@ elif stage.removesuffix("_report_repair") in TASK_PLANNER_STAGES and stage != "r
     if stage == "review_completion" and rework and os.environ.get("AUTOCODE_FIXTURE_INCOMPLETE_REWORK"):
         # Exercise Resolver routing with a valid rejection that still needs a repair plan.
         result["next_task"]["validation_plan"] = []
+elif stage == "builder" and os.environ.get("AUTOCODE_FIXTURE_BUILDER_EDIT_EVENTS") and "DIFF REVIEW." in prompt:
+    # The cleanup pass the runner sent back for (autocode_diff_review): read the diff, nothing to remove.
+    print(_diff_event())
+    result = {
+        **common,
+        "summary": "Read the diff; nothing to remove",
+        "changed_files": [],
+        "commands_run": ["git diff"],
+        "results": ["Nothing to remove"],
+        "remaining_risks": [],
+        "evidence_refs": ["event:diff"],
+        "addressed_requirements": data["current_task"]["requirements"],
+        "untested_behavior": [],
+        "recommended_checks": [],
+    }
 elif stage == "builder":
     # A rework fixture's Builder corrects its work only for a reviewer's finding: the runner's own proof
     # finding (source runner), which comes back before any Tester, leaves the first attempt as it was.
@@ -858,6 +882,11 @@ elif stage == "builder":
     if os.environ.get("AUTOCODE_CONSUMER_BARRIER"):
         with Path("greet.py").open("a") as fixture_output:
             fixture_output.write("# revision " + str(uuid.uuid4()) + "\n")
+    if edit_events := os.environ.get("AUTOCODE_FIXTURE_BUILDER_EDIT_EVENTS"):
+        # The edits as a real provider reports them; "review" also reads the diff afterwards (#4477).
+        print(json.dumps({"type": "item.completed", "item": {"id": "edit", "type": "file_change", "changes": []}}))
+        if edit_events == "review":
+            print(_diff_event())
     result = {
         **common,
         "summary": "Greeting written",

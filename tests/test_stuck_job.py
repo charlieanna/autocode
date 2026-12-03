@@ -2010,3 +2010,7 @@ class ProbeTests(unittest.TestCase):
             self.apply(state, run_dir, workspace, example="x")
         with self.assertRaisesRegex(ValueError, "must cite the files"):
             self.apply(state, run_dir, workspace, example="x", untestable="judgement", evidence_refs=[])
+
+    def test_investigator_prompt_forbids_internal_cli_flags_in_user_question(self):
+        self.assertIn("--grant-recovery", stuck.PROMPT)
+        self.assertIn("Never ask the user about AutoCode's own machinery", stuck.PROMPT)

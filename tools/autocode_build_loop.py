@@ -419,8 +419,8 @@ def run(runner, args, state: RunState, state_path, run_dir, workspace, *, checko
         except support.Paused as error:
             if getattr(runner, "native_calls", None) is not None:
                 raise  # No automatic authority, allowance or report repair in Scope 3.
-            if error.status != "PAUSED_MILESTONE_TIME_LIMIT" or not runner.recover_default_budget(
-                current, run_dir, workspace, "milestone_max_seconds"
+            if error.status not in ("PAUSED_MILESTONE_BUDGET", "PAUSED_MILESTONE_TIME_LIMIT") or not (
+                runner.recover_default_budget(current, run_dir, workspace, "milestone_max_seconds")
             ):
                 raise
             milestones.dispatch_guard(current, stage)

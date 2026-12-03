@@ -438,7 +438,7 @@ class ArenaTests(unittest.TestCase):
             "completion-reasoning-effort",
             "resolver-reasoning-effort",
         ):
-            invalid.append((("--" + name + "=unsupported",), "invalid choice"))
+            invalid.append((("--" + name + "=bad level",), "invalid choice"))
         with patch("autocode_taskrun.run_process") as child:
             for tokens, error in invalid:
                 with self.subTest(tokens=tokens):
@@ -492,7 +492,7 @@ class ArenaTests(unittest.TestCase):
         self.assertEqual([("--engine", "codex", *options)], [tuple(row) for row in seen])
         self.assertEqual(list(options), json.loads(stopped.stdout)["options"][2:])
         refused = self.call(
-            "run", "greeting", "--cohort", "routes", "--fixture", "--option=--sol-reasoning-effort=extreme"
+            "run", "greeting", "--cohort", "routes", "--fixture", "--option=--sol-reasoning-effort=bad level"
         )
         self.assertIn("invalid choice", refused.stderr)
 
@@ -745,7 +745,7 @@ class RunnerOptionTests(unittest.TestCase):
             (renamed.builder_reasoning_effort, renamed.planner_model, renamed.pin_model_role),
         )
         for refused in (
-            ("--sol-reasoning-effort", "extreme"),
+            ("--sol-reasoning-effort", "bad level"),
             ("--investigator-reasoning-effort", "extreme"),
             ("--pin-model-role", "planner"),
             ("--workspace", "/tmp"),
@@ -763,7 +763,13 @@ class RunnerOptionTests(unittest.TestCase):
         for name in (*arena.RUNNER_VALUES, *arena.EFFORT_FLAGS, "pin-model-role", "joint-planning"):
             self.assertIn("--" + name, actions)
         for name in arena.EFFORT_FLAGS:
-            self.assertEqual(list(arena.EFFORTS), list(actions["--" + name].choices), name)
+            actual = list(actions["--" + name].choices)
+            expected = (
+                list(arena.EFFORTS)
+                if name in ("reasoning-effort", "investigator-reasoning-effort")
+                else list(arena.route_fit.VARIANT_CHOICES)
+            )
+            self.assertEqual(expected, actual, name)
         self.assertEqual(list(arena.PIN_ROLES), list(actions["--pin-model-role"].choices))
 
 

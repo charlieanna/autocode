@@ -372,6 +372,10 @@ class CommandProvider:
         for part in self._config["command"]:
             if part == codex_sandbox.TOKEN:
                 command.extend(codex_sandbox.arguments(sandbox, workspace, run_dir, report))
+            elif not values["effort"] and part == 'model_reasoning_effort="{effort}"':
+                # The config assignment and its switch are one optional argument pair.
+                if command and command[-1] in ("-c", "--config"):
+                    command.pop()
             elif not values["effort"] and part in ("--variant", "{effort}"):
                 # A route with no reasoning level omits the variant arguments rather
                 # than passing an empty --variant "" (#1426 step 5): the model then

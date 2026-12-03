@@ -428,6 +428,39 @@ class RenderedPromptTests(unittest.TestCase):
                 self.assertIn("Never invent progress", prompt)
                 self.assertIn("final report must still follow its exact schema", prompt)
 
+    def test_simplification_happens_before_the_tests_and_completion_checks_only_bloat(self):
+        """Owner decision 2026-12-03: planning and the Builder keep a change small; the read-only
+        completion review sends work back only for three objective kinds of bloat."""
+        # Stage prompts proper; containment, scratch and report-repair prompts carry no stage policy.
+        stage_prompts = ("execution", "milestones", "progressive", "review", "unit", "workflow")
+        builder = review = planning = 0
+        for name, prompt in rendered_cases().items():
+            family, stage = (name.split("/") + [""])[:2]
+            with self.subTest(case=name):
+                if name == "package/terra" or (family in stage_prompts and stage == "builder"):
+                    builder += 1
+                    self.assertIn(support.SIMPLICITY, prompt)
+                    self.assertIn("read your own diff", prompt)
+                    self.assertIn("Then rerun the relevant checks", prompt)
+                    self.assertNotIn(support.BLOAT_CHECKS, prompt)
+                elif family in stage_prompts and stage in ("review_completion", "review_checkpoint"):
+                    review += 1
+                    self.assertIn(support.BLOAT_CHECKS, prompt)
+                    self.assertIn("You never edit code.", prompt)
+                    self.assertNotIn(support.SIMPLICITY, prompt)
+                elif family == "planning" and stage in planner.SIMPLE_PLAN_STAGES:
+                    planning += 1
+                    self.assertIn(support.SIMPLICITY + planner.SIMPLE_PLAN_RULE, prompt)
+                elif family != "resolver":  # the Resolver reuses the completion review's rules
+                    self.assertNotIn(support.BLOAT_CHECKS, prompt)
+                    self.assertNotIn(support.SIMPLICITY, prompt)
+        self.assertEqual((7, 14, 40), (builder, review, planning))
+        self.assertIn("scope_exclusions", planner.SIMPLE_PLAN_RULE)
+        bloat = support.BLOAT_CHECKS
+        for trigger in ("nothing uses or can reach", "outside the approved plan", "duplicates an existing"):
+            self.assertIn(trigger, bloat)
+        self.assertIn("could be simpler, shorter or cleaner is otherwise never a blocking finding", bloat)
+
     def test_compact_final_review_keeps_progress_guidance_and_saved_contract(self):
         state = fixed_state()
         state["goal_contract"] = {

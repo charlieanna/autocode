@@ -45,6 +45,13 @@ except ImportError:
     import autocode_util as util
 
 
+_EXPLICIT_RECOVERY_OPS = frozenset({"report", "failure_retry", "resolver_retry", "abandon", "grant"})
+
+
+def _has_stop_or_pause(pending) -> bool:
+    return any(isinstance(item, dict) and item.get("kind") in ("pause", "stop") for item in pending or ())
+
+
 def _same_context(state: RunState, binding):
     return disposition.same_context(state, binding)
 
@@ -209,7 +216,8 @@ def guard(runner, args, parser, state: RunState, state_path, run_dir, workspace,
         decided.owner_lane = False
         return None
     if not operations:
-        if human.pending_interruptions(run_dir).get("pending"):
+        pending = human.pending_interruptions(run_dir).get("pending")
+        if pending:
             _normalize(runner, state, state_path, run_dir, row, decided.operational_incident)
             runner.consume_interventions(state, run_dir, workspace, released=False)
             return refuse()
@@ -221,10 +229,14 @@ def guard(runner, args, parser, state: RunState, state_path, run_dir, workspace,
         return refuse()
     if not decided.operational_incident or not (same_context or planning_input):
         return refuse()
-    if human.pending_interruptions(run_dir).get("pending"):
-        _normalize(runner, state, state_path, run_dir, row, decided.operational_incident)
-        runner.consume_interventions(state, run_dir, workspace, released=False)
-        return refuse()
+    pending = human.pending_interruptions(run_dir).get("pending")
+    if pending:
+        stop_or_pause = _has_stop_or_pause(pending)
+        explicit_recovery = any(operation.name in _EXPLICIT_RECOVERY_OPS for operation in operations)
+        if not (explicit_recovery and not stop_or_pause):
+            _normalize(runner, state, state_path, run_dir, row, decided.operational_incident)
+            runner.consume_interventions(state, run_dir, workspace, released=False)
+            return refuse()
     if any(operation.frontier_bound for operation in operations) and not _frontier_matches(state, binding):
         return refuse()
     inspecting_request = state.get("status") in ("WAITING_FOR_USER", "RESOLVER_PENDING")

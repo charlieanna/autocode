@@ -463,10 +463,10 @@ def _tool_swap_problem(state: RunState, config, model):
     does (autocode_roles), in prose.
     """
     roles = state["settings"]["roles"]
-    vendor = independence.same_vendor_engine(state["settings"])
     replacement = config.get("checker_model") or DEFAULTS["checker_model"]
     routed = {route.get("model") for route in roles.values() if isinstance(route, dict)}
     for role in colliding_checkers(state, model):
+        vendor = independence.same_vendor_engine(state["settings"], "builder", role)
         route = roles[role]
         if not independence.shares(model, route.get("model"), vendor_engine=vendor):
             return f"a Tester or Completion Reviewer route names it {route.get('model')}"
@@ -482,12 +482,15 @@ def _tool_swap_problem(state: RunState, config, model):
 def colliding_checkers(state: RunState, model):
     """Checker roles the dispatch guard would refuse with the given Builder model, or that may run it."""
     roles = state["settings"]["roles"]
-    vendor = independence.same_vendor_engine(state["settings"])
     return [
         role
         for role in CHECKERS
         if isinstance(roles.get(role), dict)
-        and independence.may_share(model, roles[role].get("model"), vendor_engine=vendor)
+        and independence.may_share(
+            model,
+            roles[role].get("model"),
+            vendor_engine=independence.same_vendor_engine(state["settings"], "builder", role),
+        )
     ]
 
 
@@ -501,10 +504,10 @@ def swap_checkers(state: RunState, current, config, model):
     # Runs saved before checker_model existed use the default rather than check their own work.
     replacement = config.get("checker_model") or DEFAULTS["checker_model"]
     swapped = {}
-    vendor = independence.same_vendor_engine(state["settings"])
-    for role in (
-        colliding_checkers(state, model) if not independence.may_share(model, replacement, vendor_engine=vendor) else ()
-    ):
+    for role in colliding_checkers(state, model):
+        vendor = independence.same_vendor_engine(state["settings"], "builder", role)
+        if independence.may_share(model, replacement, vendor_engine=vendor):
+            continue
         route = state["settings"]["roles"][role]
         if not _movable(state, route):
             continue

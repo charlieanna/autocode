@@ -52,6 +52,7 @@ try:
     from . import autocode_project_config as project_config
     from . import autocode_providers as providers
     from . import autocode_roles as roles
+    from . import autocode_route_backend as route_backend
     from . import autocode_route_discovery as route_discovery
     from . import autocode_route_fit as route_fit
     from . import autocode_stage_backend as stage_backend
@@ -67,6 +68,7 @@ except ImportError:
     import autocode_project_config as project_config
     import autocode_providers as providers
     import autocode_roles as roles
+    import autocode_route_backend as route_backend
     import autocode_route_discovery as route_discovery
     import autocode_route_fit as route_fit
     import autocode_stage_backend as stage_backend
@@ -187,8 +189,8 @@ def load(file=None) -> dict:
             effort = choice.get("effort") if isinstance(choice, dict) else None
             if not isinstance(model, str) or not _MODEL.fullmatch(model):
                 raise ValueError(f"{file}: [{backend}] {role} needs a model name")
-            if effort is not None and effort not in route_fit.SCALE:
-                raise ValueError(f"{file}: [{backend}] {role} effort must be one of {', '.join(route_fit.SCALE)}")
+            if effort is not None and not route_fit.valid_variant(effort):
+                raise ValueError(f"{file}: [{backend}] {role} effort must be a valid reasoning variant")
             found.setdefault(backend, {})[role] = {"model": model, "effort": effort}
     return found
 
@@ -374,17 +376,20 @@ def defaults(backend, *, resolve=None) -> dict:
 def effort_choices(option) -> list[str]:
     """The levels a person may pick for ``option``, lowest first, or its own default when it lists none.
 
-    A listing prints its variants in no useful order; a level outside the scale keeps its place after them.
+    Standard levels have a known order; other provider-declared variants retain their listing order.
     """
-    rank = {level: number for number, level in enumerate(route_fit.SCALE)}
-    return sorted(option["levels"], key=lambda level: rank.get(level, len(rank))) or [OWN_DEFAULT]
+    levels = [level for level in option["levels"] if route_fit.valid_variant(level)]
+    return (
+        [level for level in route_fit.SCALE if level in levels]
+        + list(dict.fromkeys(level for level in levels if level not in route_fit.SCALE))
+    ) or [OWN_DEFAULT]
 
 
 class CrossCheckError(ValueError):
     """A pick refused because a stage would share a model with a stage it checks, or that checks it."""
 
 
-def unavailable(role, model, effective, *, backend) -> str | None:
+def unavailable(role, model, effective, *, backend, backends=None) -> str | None:
     """Why ``role`` may not run ``model`` beside the other stages' models, or None.
 
     ``effective`` maps each other role to the model it will run (a choice, or a default the backend
@@ -394,12 +399,14 @@ def unavailable(role, model, effective, *, backend) -> str | None:
     vendor = backend in ("claude", "codex", "gemini", "agy")
     checkers = []
     for producer, verifier, _label in independence.PAIRS:
-        other = effective.get(producer if role == verifier else verifier)
-        if role == verifier and other and independence.shares(other, model, vendor_engine=vendor):
+        other_role = producer if role == verifier else verifier
+        other = effective.get(other_role)
+        pair_vendor = vendor and (backends is None or backends.get(other_role) == backend)
+        if role == verifier and other and independence.shares(other, model, vendor_engine=pair_vendor):
             return (
                 f"the {LABELS[verifier]} checks the {LABELS[producer]}'s work, and the {LABELS[producer]} runs {other}"
             )
-        if role == producer and other and independence.shares(model, other, vendor_engine=vendor):
+        if role == producer and other and independence.shares(model, other, vendor_engine=pair_vendor):
             checkers.append((LABELS[verifier], other))
     if len(checkers) == 1:
         ((label, other),) = checkers
@@ -443,8 +450,8 @@ def _build(backend, file, saved, fallback, options, stop, effective=None, *, pro
         default = dict(fallback[role])
         offered = next((row for row in rows if row["model"] == default["model"]), None)
         if offered is not None and default["effort"] and offered["levels_listed"]:
-            # A default level the model does not declare runs at the nearest one it does (autocode_route_fit).
-            default["effort"] = route_fit.nearest(default["effort"], offered["levels"]) or default["effort"]
+            # An unsupported default fits a declared level or uses the model's own default.
+            default["effort"] = route_fit.nearest(default["effort"], offered["levels"])
         defaults[role] = {**default, "offered": offered is not None}
         stages.append(
             {
@@ -537,7 +544,7 @@ def _candidate(option) -> dict:
     }
 
 
-def run_view(backend, routes, set_command, workspace=None, *, resolve=None, discover=None) -> dict:
+def run_view(backend, routes, set_command, workspace=None, *, resolve=None, discover=None, backends=None) -> dict:
     """The same stage list for one started run: ``routes`` (``{role: {"model", "effort"}}``) is what it runs.
 
     A started run keeps its own routes (autocode_run_stage_models changes them), so each stage's
@@ -545,18 +552,27 @@ def run_view(backend, routes, set_command, workspace=None, *, resolve=None, disc
     run's other routes, and ``set.next_command`` is ``set_command(role)``, with the same ``MODEL`` and
     ``EFFORT`` placeholders. There is nothing to reset and no file: ``reset`` and ``file`` are null.
     """
-    try:
-        options, stop = offers(backend, workspace, resolve=resolve, discover=discover), None
-    except captured.ProcessError:
-        raise
-    except (RuntimeError, ValueError, OSError) as error:
-        options, stop = [], str(error)
+    backends = backends or {role: backend for role in routes}
+    listings = {}
+    stops = []
+    # A run without saved routes still reports whether its backend's catalogue is available.
+    for tool in dict.fromkeys(backends.values() or (backend,)):
+        try:
+            listings[tool] = offers(tool, workspace, resolve=resolve, discover=discover)
+        except captured.ProcessError:
+            raise
+        except (RuntimeError, ValueError, OSError) as error:
+            listings[tool] = []
+            stops.append(f"{tool}: {error}")
+    stop = "; ".join(stops) or None
     effective = {role: route["model"] for role, route in routes.items()}
     stages = []
     for role, _job, does, advice in STAGES:
         if role not in routes:
             continue  # a run saved before this stage had its own route
-        rows = _rows(role, options, effective, backend)
+        tool = backends[role]
+        options = listings[tool]
+        rows = _rows(role, options, effective, tool, backends=backends)
         current = {"model": routes[role]["model"], "effort": routes[role].get("effort")}
         stages.append(
             {
@@ -585,14 +601,14 @@ def run_view(backend, routes, set_command, workspace=None, *, resolve=None, disc
     }
 
 
-def _rows(role, options, effective, backend) -> list[dict]:
+def _rows(role, options, effective, backend, *, backends=None) -> list[dict]:
     """``options`` for ``role``: each with the levels a person may pick and why it may not run, if so."""
     others = {other: model for other, model in effective.items() if other != role}
     return [
         {
             **option,
             "effort_choices": effort_choices(option),
-            "unavailable": unavailable(role, option["model"], others, backend=backend),
+            "unavailable": unavailable(role, option["model"], others, backend=backend, backends=backends),
         }
         for option in options
     ]
@@ -705,15 +721,16 @@ def _configured_routes(
             if not offered["levels"]:
                 return None
             if effort:
-                return route_fit.nearest(effort, offered["levels"]) or effort
+                return route_fit.nearest(effort, offered["levels"])
         return effort
 
-    def explicit_effort(role: str) -> tuple[str, str] | None:
+    def explicit_effort(role: str) -> tuple[str | None, str] | None:
         entry = efforts.get(role)
         if entry is not None:
-            return entry
+            return (None if entry[0] == OWN_DEFAULT else entry[0], entry[1])
         if backend == "codex" and role in ("requirements", "planner", "plan_reviewer") and "task_planner" in efforts:
-            return efforts["task_planner"]
+            entry = efforts["task_planner"]
+            return (None if entry[0] == OWN_DEFAULT else entry[0], entry[1])
         if shared_effort is not None and (backend == "codex" or role in _SHARED_EFFORT_ROLES):
             return shared_effort
         return None
@@ -822,7 +839,7 @@ def chat_view(
         }
         stage["chat_reset"] = {"next_command": [*list_command, *picked(without=role), *tail]} if pick else None
         if pick:
-            start += [stage["flag"], pick[0]] + ([stage["effort_flag"], pick[1]] if pick[1] != OWN_DEFAULT else [])
+            start += [stage["flag"], pick[0], stage["effort_flag"], pick[1]]
     current["chat"] = {"start_args": start, "next_command": [*list_command, *picked(), *tail]}
     return current
 
@@ -943,7 +960,7 @@ def _level(option, wanted) -> str | None:
     levels = [level for level in effort_choices(option) if level != OWN_DEFAULT]
     if not levels:
         return None
-    return route_fit.nearest(wanted or "medium", levels) or levels[0]
+    return route_fit.nearest(wanted or "medium", levels)
 
 
 def apply(args, backend, *, file=None, say=None) -> list[str]:
@@ -962,10 +979,11 @@ def apply(args, backend, *, file=None, say=None) -> list[str]:
     args.allowed_models = allowed(backend, file)
     saved = load(file).get(backend, {})
     shared_effort = getattr(args, "reasoning_effort", None) is not None
+    external = route_backend.requested(getattr(args, "role_transport", ()))
     taken, levels = [], []
     for role in ORDER:
         choice = saved.get(role)
-        if not choice or getattr(args, f"{role}_provider", None):
+        if not choice or role in external or getattr(args, f"{role}_provider", None):
             continue
         typed_model = getattr(args, f"{role}_model", None)
         if typed_model and typed_model != choice["model"]:
@@ -974,8 +992,8 @@ def apply(args, backend, *, file=None, say=None) -> list[str]:
         if not typed_model:
             setattr(args, f"{role}_model", choice["model"])
             used = True
-        if choice["effort"] and not shared_effort and getattr(args, f"{role}_reasoning_effort", None) is None:
-            setattr(args, f"{role}_reasoning_effort", choice["effort"])
+        if not shared_effort and getattr(args, f"{role}_reasoning_effort", None) is None:
+            setattr(args, f"{role}_reasoning_effort", choice["effort"] or OWN_DEFAULT)
             levels.append(role)
             used = True
         if used:

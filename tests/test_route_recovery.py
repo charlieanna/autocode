@@ -1207,6 +1207,178 @@ class RouteRecoveryTests(unittest.TestCase):
         # The next launch fits the dropped level, never the unavailable 'high' the destination lists.
         self.assertIsNone(route_fit.fit(state["settings"], "plan_reviewer").effort)
 
+    def test_reasoning_bound_output_cap_does_not_swap_models_in_route_recovery(self):
+        # #4396: reasoning-bound PAUSED_OUTPUT_CAP is handled by effort reduction/Investigator,
+        # never by silently swapping the role onto a different model.
+        fixture = (
+            Path(__file__).resolve().parent / "fixtures" / "output_cap" / "mimo-requirements-reasoning-length.jsonl"
+        )
+        events = self.root / "draft-plan-01.jsonl"
+        events.write_text(fixture.read_text())
+        state = {
+            "status": "RUNNING",
+            "phase": "PLANNING",
+            "goal_contract": {"approved": False},
+            "settings": {
+                "engine": "opencode",
+                "roles": {
+                    "planner": {"model": MIMO, "reasoning_effort": "high"},
+                    "plan_reviewer": {"model": GLM, "reasoning_effort": "high"},
+                },
+            },
+            "sessions": {},
+            "active_stage": {
+                "stage": "draft_plan",
+                "role": "planner",
+                "route_role": "planner",
+                "iteration": 1,
+                "output": str(self.root / "draft-plan-01.json"),
+                "events": str(events),
+                "launch_route": {"model": MIMO, "reasoning_effort": "high"},
+            },
+        }
+        offers = [
+            {"model": SOL, "billing": "subscription", "account": "ChatGPT login", "levels": ["low", "medium", "high"]}
+        ]
+        self.assertFalse(
+            route_recovery.recover(
+                self.runtime,
+                state,
+                self.root,
+                self.root,
+                support.Paused("PAUSED_OUTPUT_CAP", "output token limit"),
+                offers_fn=lambda backend, ws: offers,
+            )
+        )
+        self.assertEqual(MIMO, state["settings"]["roles"]["planner"]["model"])
+        self.assertNotIn("user_events", state)
+
+    def test_user_explicit_or_pinned_role_not_silently_rotated_on_output_cap(self):
+        # #4397: a role whose route was explicitly chosen by the user (or model_pinned) must not be
+        # silently swapped to another model on PAUSED_OUTPUT_CAP.
+        length_event = {
+            "type": "step_finish",
+            "part": {"reason": "length", "tokens": {"input": 1000, "output": 60000, "reasoning": 1000}},
+        }
+        for label, extra_settings in (
+            ("user_explicit route_origin", {"route_origins": {"planner": "user_explicit"}}),
+            ("model_pinned flag", {"roles_pin": True}),
+        ):
+            with self.subTest(label):
+                events = self.make_events(length_event, f"planner-{label[:4]}.jsonl")
+                planner_route = {"model": MIMO, "reasoning_effort": "medium"}
+                if extra_settings.get("roles_pin"):
+                    planner_route["model_pinned"] = True
+                settings = {
+                    "engine": "opencode",
+                    "roles": {
+                        "planner": planner_route,
+                        "plan_reviewer": {"model": GLM, "reasoning_effort": "high"},
+                    },
+                }
+                if "route_origins" in extra_settings:
+                    settings["route_origins"] = extra_settings["route_origins"]
+                state = {
+                    "status": "RUNNING",
+                    "phase": "PLANNING",
+                    "goal_contract": {"approved": False},
+                    "settings": settings,
+                    "sessions": {},
+                    "active_stage": {
+                        "stage": "draft_plan",
+                        "role": "planner",
+                        "route_role": "planner",
+                        "iteration": 1,
+                        "output": str(self.root / "draft-plan-pin.json"),
+                        "events": str(events),
+                        "launch_route": {"model": MIMO},
+                    },
+                }
+                offers = [{"model": SOL, "billing": "subscription", "account": "ChatGPT login"}]
+                self.assertFalse(
+                    route_recovery.recover(
+                        self.runtime,
+                        state,
+                        self.root,
+                        self.root,
+                        support.Paused("PAUSED_OUTPUT_CAP", "output token limit"),
+                        offers_fn=lambda backend, ws: offers,
+                    )
+                )
+                self.assertEqual(MIMO, state["settings"]["roles"]["planner"]["model"])
+                self.assertNotIn("user_events", state)
+
+    def test_route_pool_never_paired_swaps_pinned_partner_and_skips_subscription_tier_on_output_cap(self):
+        # #4397: paired swap must never silently move a user-pinned verifier/producer partner,
+        # and ordinary PAUSED_OUTPUT_CAP must not jump to an unrelated Tier-3 subscription model.
+        state = {
+            "status": "RUNNING",
+            "phase": "PLANNING",
+            "goal_contract": {"approved": False},
+            "settings": {
+                "engine": "opencode",
+                "roles": {
+                    "planner": {"model": SOL, "reasoning_effort": "high"},
+                    "plan_reviewer": {"model": OPUS, "reasoning_effort": "high"},
+                },
+                "route_origins": {"plan_reviewer": "user_explicit"},
+            },
+            "stages": [],
+        }
+        # Paired swap on PAUSED_CONTENT_FILTER would normally swap planner <-> plan_reviewer,
+        # but plan_reviewer is user-pinned so paired swap must be refused.
+        choice = route_pool.choose(
+            self.runtime,
+            state,
+            self.root,
+            "planner",
+            SOL,
+            "PAUSED_CONTENT_FILTER",
+            offers_fn=lambda backend, ws: [],
+        )
+        self.assertIsNone(choice)
+
+        # Tier-3 subscription offers must not be chosen for an ordinary stage on PAUSED_OUTPUT_CAP
+        # (even when the stopped role itself is unpinned and no Tier-2 route is eligible), whereas
+        # the same state on PAUSED_CONTENT_FILTER still uses Tier-3 subscription offers.
+        tier3_state = {
+            "status": "RUNNING",
+            "phase": "PLANNING",
+            "goal_contract": {"approved": False},
+            "settings": {
+                "engine": "opencode",
+                "roles": {
+                    "planner": {"model": SOL, "reasoning_effort": "high"},
+                    "plan_reviewer": {"model": GLM, "reasoning_effort": "high"},
+                },
+                "route_origins": {"plan_reviewer": "user_explicit"},
+            },
+            "stages": [],
+        }
+        offers = [{"model": MIMO, "billing": "subscription", "account": "Xiaomi Token Plan (Singapore)"}]
+        self.assertIsNone(
+            route_pool.choose(
+                self.runtime,
+                tier3_state,
+                self.root,
+                "planner",
+                SOL,
+                "PAUSED_OUTPUT_CAP",
+                offers_fn=lambda backend, ws: offers,
+            )
+        )
+        content_choice = route_pool.choose(
+            self.runtime,
+            tier3_state,
+            self.root,
+            "planner",
+            SOL,
+            "PAUSED_CONTENT_FILTER",
+            offers_fn=lambda backend, ws: offers,
+        )
+        self.assertIsNotNone(content_choice)
+        self.assertEqual(MIMO, content_choice["primary"]["model"])
+
 
 if __name__ == "__main__":
     unittest.main()

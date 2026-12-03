@@ -14,19 +14,25 @@ touches that is not named here.
 
 from __future__ import annotations
 
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 
 class InteractionTiming(TypedDict):
     """The timing record written by interaction_timing and read by the view.
 
     Keep its shape beside RunState so the contract does not import a writer.
+    The display maps carry the first display time of each shown plan token and
+    question id, written only by interaction_timing at the presented boundary
+    and read by the delivery timing record; their absence marks a record begun
+    before per-request displays existed, whose human wait stays unknown.
     """
 
     launched_at: str
     first_question_at: str | None
     first_plan_at: str | None
     first_builder_at: str | None
+    plan_displays: NotRequired[dict[str, str]]
+    question_displays: NotRequired[dict[str, str]]
 
 
 class RequirementsObservationSeal(TypedDict, total=False):
@@ -106,10 +112,12 @@ KEYS: frozenset[str] = frozenset(
         "applied_interventions",
         "automatic_capacity_recoveries",
         "automatic_permission_recoveries",
+        "automatic_rate_limit_recoveries",
         "automatic_recoveries_since_resume",
         "automatic_timeout_recoveries",
         "base_commit",
         "brief_feedback",
+        "builder_diff_reviews",
         "builder_failure_hold",
         "builder_retries",
         "builder_retry_decisions",
@@ -387,6 +395,8 @@ class RunState(TypedDict, total=False):
     # the bounded facts and qualify_routes records them without legacy backfill.
     stages: list  # runner's saved dict records; optional data metadata: StageObservationMetadata
     active_stage: dict | None  # the in-flight stage record
+    # configure writes settings.allowed_models_by_backend: dict[str, list[str] | None],
+    # the external backends' start-time allowed-model choices; route_pool reads them during recovery.
     settings: dict  # roles, budgets, engine, workflow mode; configure owns effort_origins (reviewer effort policy)
     prompts_hash: str  # written once by run_setup; read by run_view/evidence_export; launch prompt set
     acceptance_criteria: list  # the approved criteria; written by goals
@@ -461,6 +471,7 @@ class RunState(TypedDict, total=False):
     job_failure: dict  # job_failure writes the classified failure; quota_route reads it
     failure_history: dict  # failure identity -> attempts (builder_failure)
     builder_retries: dict  # retry allowances by lane
+    builder_diff_reviews: list[dict]  # autocode_diff_review: one row per Builder attempt with edits; read by its note
     no_progress_batches: int  # consecutive no-progress batches
 
     # --- human review / approvals ---
@@ -515,6 +526,7 @@ class RunState(TypedDict, total=False):
     applied_interventions: Any
     automatic_capacity_recoveries: Any
     automatic_permission_recoveries: Any
+    automatic_rate_limit_recoveries: list[dict]
     automatic_recoveries_since_resume: int  # legacy name: recovery_accounting tracks failures since valid saved stage
     automatic_timeout_recoveries: list[dict]  # stage_recovery appends; recovery_accounting reads legacy spend
     builder_failure_hold: Any
@@ -545,7 +557,8 @@ class RunState(TypedDict, total=False):
     conversation_handoff: Any
     conversation_id: Any
     created_at: Any
-    # Written only by autocode_interaction_timing; read by view/evidence and sweep timing reports.
+    # Written only by autocode_interaction_timing; read by view/evidence, sweep timing
+    # reports and the delivery timing record (autocode_delivery_timing).
     interaction_timing: InteractionTiming
     decisions: Any
     deferred_backlog: Any

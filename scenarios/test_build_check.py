@@ -82,9 +82,15 @@ def report(**changes) -> dict:
         "untested": False,
         "unverified": [],
         "defects": 0,
+        "outcome": "no_defects",
         "review": {"reviewer": "Codex", "findings": [], "blocking": 0, "unverified": []},
     }
     return clean | changes
+
+
+# What `autocode verify` reports when no test shows the change and no model reviewed it, and when no file changed.
+NOT_CHECKED = {"outcome": "not_checked", "untested": True, "proven_by": [], "review": {"reviewer": None}}
+NOTHING = {"outcome": "nothing_to_check", "proven_by": [], "nothing_to_check": True}
 
 
 def answered(exit_code: int, body) -> str:
@@ -178,6 +184,17 @@ class FindingsTests(unittest.TestCase):
         self.assertTrue(build_check.needs_repair(report(defects=1)))
         self.assertTrue(build_check.needs_repair(report(untested=True)))
         self.assertFalse(build_check.needs_repair(report(review={"findings": [ADVISORY], "blocking": 0})))
+
+    def test_only_a_check_that_says_it_checked_and_found_nothing_lets_the_flow_claim(self):
+        self.assertTrue(build_check.claims(report()))
+        self.assertFalse(build_check.claims(report(defects=1, outcome="defects")))
+        self.assertFalse(build_check.claims(report(**NOT_CHECKED)))  # 0 defects, and nothing looked
+        self.assertFalse(build_check.claims(report(**NOTHING)))
+        self.assertTrue(build_check.claims(report(outcome="no_defects_tests_only")))  # the tests looked (#4409)
+        self.assertFalse(build_check.claims(report(outcome="some_later_outcome")))
+        older = {key: value for key, value in report().items() if key != "outcome"}
+        self.assertTrue(build_check.claims(older))  # a check from before `outcome` existed
+        self.assertFalse(build_check.claims(older | {"defects": 1}))
 
 
 class CheckTests(unittest.TestCase):
@@ -279,6 +296,17 @@ class FlowTests(unittest.TestCase):
         code, record = self.flow([answered(0, report(untested=True, proven_by=[])), answered(0, report())])
         self.assertEqual((0, True), (code, record["claimed"]))
         self.assertIn(f"- {build_check.UNTESTED}", self.stubs.calls("claude")[1]["prompt"])
+
+    def test_a_change_the_check_could_not_check_is_a_stop_though_it_holds_no_defect(self):
+        # No test shows the change, before the repair or after it, and no model reviewed it: 0 defects, unchecked.
+        unchecked = answered(0, report(**NOT_CHECKED))
+        code, record = self.flow([unchecked, unchecked])
+        self.assertEqual((1, False), (code, record["claimed"]))
+        self.assertEqual(["build", "check-1", "repair", "check-final"], self.steps(record))
+
+    def test_a_build_that_changed_no_file_is_a_stop(self):
+        code, record = self.flow([answered(0, report(**NOTHING))])
+        self.assertEqual((1, False, ["build", "check-1"]), (code, record["claimed"], self.steps(record)))
 
     def test_a_check_that_cannot_run_is_a_stop_and_nothing_is_repaired(self):
         code, record = self.flow([answered(2, {"error": "base is not a commit"})])

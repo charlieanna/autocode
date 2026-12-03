@@ -36,6 +36,7 @@ owns what counts as one; this module imports no controller and no provider facad
 
 from __future__ import annotations
 
+from copy import copy
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -44,10 +45,14 @@ if TYPE_CHECKING:
 try:
     from . import autocode_role_transport as role_transport
     from . import autocode_roles as roles
+    from . import autocode_route_backend as route_backend
+    from . import autocode_route_fit as route_fit
     from . import autocode_stage_roles as stage_roles
 except ImportError:
     import autocode_role_transport as role_transport
     import autocode_roles as roles
+    import autocode_route_backend as route_backend
+    import autocode_route_fit as route_fit
     import autocode_stage_roles as stage_roles
 
 # The origins a choice writes when it makes one; the rest (``quota_assigned``,
@@ -133,14 +138,7 @@ def engine(settings, role):
 
 def provider(settings, role):
     """The tool that runs ``role``; the engine's own name when it is not launched through one."""
-    settings = settings or {}
-    engine_name = engine(settings, role)
-    if engine_name != "opencode":
-        return engine_name
-    named = ((settings.get("roles") or {}).get(role) or {}).get("provider")
-    if named not in (None, "openai", "opencode"):
-        return named
-    return settings.get("provider") or "opencode"
+    return route_backend.provider(settings, role)
 
 
 def origin(settings, role, route, *, assignments=(), escalations=(), retries=()):
@@ -247,6 +245,20 @@ def _named(args, role, models) -> bool:
     )
 
 
+def normalized_effort_args(args):
+    """Keep explicit model defaults as route markers without modifying the caller's options."""
+    defaults = {
+        role for role in route_fit.FLAGGED_ROLES if getattr(args, f"{role}_reasoning_effort", None) == "default"
+    }
+    if not defaults:
+        return args
+    normalized = copy(args)
+    for role in defaults:
+        setattr(normalized, f"{role}_reasoning_effort", None)
+    normalized._default_effort_roles = tuple(sorted(defaults))
+    return normalized
+
+
 def record_efforts(args, settings, *, fresh):
     """Every configured role's effort provenance, for the launch-boundary fit (#2057).
 
@@ -265,10 +277,18 @@ def _record_effort(args, settings, role, *, fresh):
     if not isinstance(route, dict):
         return
     named = getattr(args, f"{role}_reasoning_effort", None)
+    default_named = role in (getattr(args, "_default_effort_roles", None) or ())
+    if default_named:
+        route["reasoning_effort"] = None
     global_effort = getattr(args, "reasoning_effort", None)
-    if named is not None and role in (getattr(args, "stage_choice_efforts", None) or ()):
+    if (named is not None or default_named) and role in (getattr(args, "stage_choice_efforts", None) or ()):
         chosen = STAGE_CHOICE
-    elif named is not None or global_effort is not None and route.get("reasoning_effort") == global_effort:
+    elif (
+        named is not None
+        or default_named
+        or global_effort is not None
+        and route.get("reasoning_effort") == global_effort
+    ):
         chosen = USER_EXPLICIT
     elif fresh:
         selected = ((settings.get("route_selection") or {}).get("routes") or {}).get(role) or {}

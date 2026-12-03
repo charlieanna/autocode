@@ -26,6 +26,9 @@ def timestamp(value):
     return util.aware_time(value)
 
 
+INTERNAL_RECOVERY_STAGES = frozenset({"investigate_stuck", "resolve_repair", "diagnose"})
+
+
 def saved_checkpoint(record):
     return (
         isinstance(record, dict)
@@ -33,6 +36,8 @@ def saved_checkpoint(record):
         and record["exit_code"] == 0
         and not any(record.get(key) for key in ("runner_owned", "rejected", "abandoned", "timed_out", "interrupted"))
         and all(record.get(key) for key in ("stage", "output", "events", "schema"))
+        and record.get("stage") not in INTERNAL_RECOVERY_STAGES
+        and record.get("original_stage") not in INTERNAL_RECOVERY_STAGES
         and timestamp(record.get("finished_at")) is not None
     )
 

@@ -253,6 +253,19 @@ class ConfiguredRouteOriginTests(unittest.TestCase):
                 opencode=runner.opencode,
             )
 
+    def test_model_default_effort_is_preserved_at_new_run_and_resume(self):
+        for role in ("builder", "tester", "planner", "requirements", "plan_reviewer", "task_planner"):
+            with self.subTest(role=role):
+                args = {f"{role}_reasoning_effort": "default"}
+                settings = self.configure({"workspace": "/fixture", "iteration": 0}, **args)
+                self.assertIsNone(settings["roles"][role]["reasoning_effort"])
+                self.assertEqual("user_explicit", settings["effort_origins"][role])
+                state = {"workspace": "/fixture", "iteration": 0, "settings": settings}
+                settings["roles"][role]["reasoning_effort"] = "high"
+                resumed = self.configure(state, **args)
+                self.assertIsNone(resumed["roles"][role]["reasoning_effort"])
+                self.assertEqual("user_explicit", resumed["effort_origins"][role])
+
     def test_reviewer_effort_origin_is_independent_of_explicit_model(self):
         for effort, origin in ((None, "runner_default"), ("medium", "user_explicit")):
             with self.subTest(effort=effort):

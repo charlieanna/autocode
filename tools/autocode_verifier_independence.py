@@ -22,9 +22,11 @@ from __future__ import annotations
 try:
     from . import autocode_model_identity as model_identity
     from . import autocode_roles as roles
+    from . import autocode_route_backend as route_backend
 except ImportError:
     import autocode_model_identity as model_identity
     import autocode_roles as roles
+    import autocode_route_backend as route_backend
 
 
 def _label(producer_job, verifier_job):
@@ -88,11 +90,16 @@ def clash(producer_model, verifier_model, *, vendor_engine=False):
     return f"same family {model_identity.family(producer_model)} ({producer_model} / {verifier_model})"
 
 
-def same_vendor_engine(settings):
-    """Whether the run's engine can reach only one vendor's models: the built-in Claude Code or Gemini CLI
-    provider, or Codex."""
-    settings = settings or {}
-    return settings.get("provider") in VENDOR_PROVIDERS or settings.get("engine") == "codex"
+def same_vendor_engine(settings, producer=None, verifier=None):
+    """The exception belongs only to routes on the same single-vendor backend.
+
+    Callers without a pair get the exception only for a homogeneous run. A run's
+    primary backend cannot grant it to a checker using an unrestricted gateway.
+    """
+    settings = {"engine": "opencode", **(settings or {})}
+    roles = (producer, verifier) if producer is not None else tuple(settings.get("roles") or ()) or (None,)
+    backends = {route_backend.provider(settings, role) for role in roles}
+    return len(backends) == 1 and next(iter(backends)) in (*VENDOR_PROVIDERS, "codex")
 
 
 def clashes(settings):
@@ -112,7 +119,7 @@ def clashes(settings):
         verifier_model = (roles.get(verifier) or {}).get("model")
         if not producer_model or not verifier_model:
             continue
-        problem = clash(producer_model, verifier_model, vendor_engine=same_vendor_engine(settings))
+        problem = clash(producer_model, verifier_model, vendor_engine=same_vendor_engine(settings, producer, verifier))
         if problem:
             found.append(
                 {

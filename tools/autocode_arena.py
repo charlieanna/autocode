@@ -31,6 +31,7 @@ try:
     from . import autocode_github as github
     from . import autocode_linked_issues as linked_issues
     from . import autocode_names as names
+    from . import autocode_route_fit as route_fit
     from . import autocode_util as util
     from .autocode_arena_store import ArenaError, Store, digest, encode, read_json, write_json
     from .autocode_issue import brief
@@ -42,6 +43,7 @@ except ImportError:
     import autocode_github as github
     import autocode_linked_issues as linked_issues
     import autocode_names as names
+    import autocode_route_fit as route_fit
     import autocode_util as util
     from autocode_arena_store import ArenaError, Store, digest, encode, read_json, write_json
     from autocode_issue import brief
@@ -287,7 +289,13 @@ def runner_options(options) -> argparse.Namespace:
     for name in RUNNER_VALUES:
         config.add_argument(*names.spellings("--" + name), dest=_dest(name))
     for name in EFFORT_FLAGS:
-        config.add_argument(*names.spellings("--" + name), dest=_dest(name), choices=EFFORTS)
+        config.add_argument(
+            *names.spellings("--" + name),
+            dest=_dest(name),
+            choices=EFFORTS
+            if name in ("reasoning-effort", "investigator-reasoning-effort")
+            else route_fit.VARIANT_CHOICES,
+        )
     # An old route name (astra) names its renamed route, as the runner's own flag takes it.
     config.add_argument("--pin-model-role", action="append", type=names.current_route, choices=PIN_ROLES)
     config.add_argument("--role-transport", action="append", default=[])

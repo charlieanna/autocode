@@ -1125,6 +1125,7 @@ def run_locked(
             owner = ownership.enter_context(
                 controller_owner.Owner(state, run_dir, runner.write_json, can_interrupt=True)
             )
+            args._reconcile_prior_execution = copy.deepcopy(state.get("execution"))
             worker_binding.bind(args, state, run_dir, workspace, owner, runner.write_json)
             guard_local_requirements(fresh=not getattr(args, "run_dir", None))
             code = runner.run_actions.handle(runner, args, parser, state, state_path, run_dir, workspace)

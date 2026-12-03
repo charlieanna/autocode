@@ -29,4 +29,4 @@ Return:
   schema offers it) when an execution stage is blocked by AutoCode's own plan boundary (`affected_paths`,
   `supersedes`, milestone split, or Planner-invented file restriction); pause for environment, needs_user, or
   when you cannot tell. Never guess.
-- user_question: when pausing, the one question or action the user must take; otherwise "".
+- user_question: when pausing for a product or user-owned decision, the one question or action the user must take; otherwise "". Never ask the user about AutoCode's own machinery or tell them to run internal CLI flags (such as --grant-recovery, --abandon-stage, --retry-failed-stage, or --resume-paused).

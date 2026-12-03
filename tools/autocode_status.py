@@ -198,6 +198,20 @@ def record(state: RunState, *, timestamp=None):
     return entry
 
 
+def _ledger_delivery_timing(state: RunState, delivery_timing, now):
+    """The run's delivery timing for its usage.jsonl row (#4381), once the run has stopped moving.
+
+    A running run's elapsed time changes at every checkpoint, which would rewrite its ledger row each
+    time; its row takes the timing when it completes, pauses or waits for the person. Best effort: a
+    failure leaves the row without it, never fails the checkpoint."""
+    if state.get("status") == "RUNNING":
+        return None
+    try:
+        return delivery_timing.project(state, now, state.get("status") in ("TASK_COMPLETE", "COMPLETE"))
+    except Exception:  # noqa: BLE001 - measurement only; the ledger reports it as not recorded
+        return None
+
+
 def persist(path, state: RunState, *, before_commit=None, after_commit=None):
     """Publish an update only after its checkpoint is durably saved."""
     import sys
@@ -205,11 +219,13 @@ def persist(path, state: RunState, *, before_commit=None, after_commit=None):
     try:
         from . import autocode_activity_log as activity_log
         from . import autocode_checkpoints as checkpoints
+        from . import autocode_delivery_timing as delivery_timing
         from . import autocode_usage as token_usage
         from . import autocode_util as util
     except ImportError:
         import autocode_activity_log as activity_log
         import autocode_checkpoints as checkpoints
+        import autocode_delivery_timing as delivery_timing
         import autocode_usage as token_usage
         import autocode_util as util
     try:
@@ -227,7 +243,7 @@ def persist(path, state: RunState, *, before_commit=None, after_commit=None):
         else:
             util.atomic_json(path, state, before_commit=before_commit, after_commit=after_commit)
     activity_log.record(path, state)
-    token_usage.record(path, state)
+    token_usage.record(path, state, delivery_timing=_ledger_delivery_timing(state, delivery_timing, util.now()))
     # Publication uses the durable owned checkpoint, not a model's prose. Its
     # adapter imports only domain helpers and never the completion/controller.
     try:

@@ -1195,7 +1195,7 @@ their deterministic qualification before this opt-in mode is exposed.
 | Explicit pause | Submit the existing request-ID-bound pause offer. Save the active step, then wait at the core's boundary. |
 | Explicit stop or interrupt | Use a core-named action with its own confirmation and scope. No new immediate-kill control is included in the first delivery; missing controls remain unavailable. Stop, when offered, remains terminal for the conversation. |
 | Worker/controller loss while a viewer survives | Show the current controller/liveness inspection and retained attempt. Use the existing reconciliation action only when offered; never infer a paid replay from a quiet log. |
-| Lost ordinary supervisor | Fresh status may name private `--reconcile-only -` when owner, keeper and provider are positively dead. With clean controller-loss cleanup, a source-read-only stage and unchanged launch inputs, Core archives the unfinished response, keeps usage and current independent evidence, and spends one existing recovery allowance. Its next named continuation passes normal stage, model and spending admission; missing independent evidence returns to verification. No response is adopted and reconciliation itself launches no provider. Other uncertainty stays held. A changed checkpoint, live/unknown role or stop refuses, and status does not offer it while a stop is applied or pending. Native visual workers and durable service actions remain outside this control. |
+| Lost ordinary supervisor | Fresh status may name private `--reconcile-only -` when owner, keeper and provider are positively dead (and for `durable_local` runs, when fresh service inspection positively confirms the prior service is absent alongside an ended controller). With clean controller-loss cleanup, a source-read-only stage and unchanged launch inputs, Core archives the unfinished response, keeps usage and current independent evidence, and spends one existing recovery allowance. Its next named continuation passes normal stage, model and spending admission; missing independent evidence returns to verification. No response is adopted and reconciliation itself launches no provider. Other uncertainty stays held. A changed checkpoint, live/unknown role, live/uninspected durable service or stop refuses, and status does not offer it while a stop is applied or pending. Native visual workers remain outside this control. |
 | Source inventory unavailable | Keep the failed read and retained attempt. Fresh ordinary status may name `--resume-paused --expected-recovery-token -` as a `continue` only after source is readable and any retained supervisor is positively stopped with confirmed cleanup. The writer rechecks under its run lock, records runner recovery and preserves all limits, usage, model choices, failure history and Resolver/report allowances. Existing reconciliation and approval gates still apply. Unreadable source, unknown cleanup, stops and native/durable authority stay held without asking a person to operate Git. No trust setting is changed. |
 | Host reboot | Work is interrupted, not transparently resumed. After reconnect, inspect ownership and attempts and expose the ordinary recovery boundary. Unknown provider outcomes stay uncertain. |
 | Two viewers act on one gate | Both may inspect. The first current action admitted under the core's locks changes the run; a competing stale token is refused and refreshed. No client leader or second controller is introduced. |
@@ -1376,6 +1376,31 @@ launch. A later resume does not fabricate their history. Canonical completion
 reports bind these facts and show them in JSON and Markdown. The generated
 [reliability table](reliability-table.md) lists dated samples and medians of
 recorded values, keeping fake and live profiles separate.
+
+## Delivery timing
+
+`status()["delivery_timing"]` (`tools/autocode_delivery_timing.py`, #4381) measures one run's time per
+delivery and keeps the person's waits apart from execution:
+
+| Field | Meaning |
+| --- | --- |
+| `launched_at` | The same launch time as `interaction_timing`. |
+| `first_question_seconds`, `first_plan_seconds`, `first_builder_seconds` | Seconds from launch to the first question, approval-ready plan and Builder dispatch. |
+| `verified_result_seconds` | Seconds from launch to the saved completion of a run whose view says `done`; `null` otherwise. |
+| `elapsed_seconds` | Seconds from launch to completion, or to now for a run that is not done. Includes every wait. |
+| `human_wait_seconds` | Every plan shown for approval (by its exact token) and every question shown (by its id) until the person's matching saved event (the approval, the answer, brief feedback), and every answered AutoResolver request; overlapping waits count once. |
+| `active_seconds` | `elapsed_seconds` minus `human_wait_seconds`. |
+| `stage_wall_union_seconds` | The stage attempts' wall union, the `efficiency` measurement's number. |
+| `stage_wait_overlap_seconds`, `other_runner_seconds` | Stage time that falls inside a wait, and runner time inside neither, so that stage + wait - overlap + other = elapsed exactly. |
+| `open_waits` | Requests still waiting for the person, each with `kind`, `id` and `shown_at`; an open wait counts up to now. |
+| `complete`, `unknown_reasons` | `complete` is true only for a done run with every part measured and no open wait; anything that cannot be measured is `null` and named here, never zero. |
+
+The first display time of each request is latched in `interaction_timing` (`plan_displays`,
+`question_displays`) when it is shown. A run started before those maps existed reports its wait as
+unknown. The usage ledger takes the same record into a run's `usage.jsonl` row whenever the run is not
+running, and `autocode usage report` groups it per cohort as `delivery_timing`: the delivered runs' times,
+every recorded attempt's elapsed, active and waiting time, and elapsed time per verified delivery (all
+attempts' elapsed over the deliveries). An early stop therefore never counts as a faster delivery.
 
 ## Canonical completion evidence
 

@@ -18,13 +18,13 @@ import copy
 import re
 
 try:
-    from . import autocode_names as names
     from . import autocode_providers as providers
+    from . import autocode_route_backend as route_backend
     from . import autocode_transport_difference as difference
     from . import autocode_util as util
 except ImportError:
-    import autocode_names as names
     import autocode_providers as providers
+    import autocode_route_backend as route_backend
     import autocode_transport_difference as difference
     import autocode_util as util
 
@@ -260,19 +260,14 @@ def configure(settings, args, workspace):
     base = "codex" if settings.get("engine") == "codex" else settings.get("provider") or "opencode"
     if settings.get("replay_recording") or getattr(args, "single_model", None):
         raise ValueError("--role-transport cannot combine with replay or --single-model")
-    parsed = {}
-    for item in requested:
-        if not isinstance(item, str) or item.count("=") != 1:
-            raise ValueError("--role-transport requires ROLE=PROVIDER")
-        role, name = item.split("=", 1)
-        role = names.current_route(role)  # an old route name (astra=…) names its renamed route
-        if role not in settings["roles"] or role in parsed:
+    parsed = route_backend.requested(requested)
+    for role, name in parsed.items():
+        if role not in settings["roles"]:
             raise ValueError("--role-transport needs an existing role named exactly once")
         if name == base:
             raise ValueError(f"--role-transport {role}={name} names the run's own tool; every role runs there already")
         if not getattr(args, f"{role}_model", None):
             raise ValueError(f"--role-transport {role} requires an explicit --{role.replace('_', '-')}-model")
-        parsed[role] = name
     # Validate all selections before changing any route. Never infer a provider from a model name.
     bindings = {}
     for role, name in parsed.items():

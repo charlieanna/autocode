@@ -11,6 +11,26 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Added
 
+- **An agent sets AutoCode up and chooses its models (#4440, #4465, #4466).** `autocode setup --json` now
+  returns `routes`: each stage's tool, model, level and why (`default`, `second_vendor` or `chosen`), read
+  without a model call, and the text output lists each stage's model. The agent skill has a "Set up AutoCode
+  and its models" section: read `setup --json`, keep the default stage models, give the person only the
+  sign-in they need, and answer a stopped stage's `route-` question itself on a signed-in subscription. Setup
+  also names the backend the runner takes (a signed-in Claude Code, then Codex, before OpenCode) instead of
+  OpenCode first (#4440).
+- **The skill says what an agent does with setup's `agents` list.** It reports a coding agent without
+  AutoCode in one line and leaves adding it to `autocode setup` in the person's terminal; it never runs the
+  listed command, edits an agent's config or imports AutoCode's modules to do what no step offers.
+- **A repeated regression proof is reused (#4381).** A retried Tester on an unchanged candidate reuses the
+  saved PASS proof on any runtime the base-suite cache trusts (a global interpreter, Go, npm), not only an
+  isolated virtualenv, and on a feature whose new test cannot load on the original code; one rule,
+  `verify.runtime_binding`, decides both. A changed test, command, environment or dependency still proves
+  again, and each reuse is recorded as an efficiency observation.
+- **Time per delivery (#4381).** The status view's `delivery_timing` reports seconds to the first question,
+  plan, Builder and verified result, the person's waits (each plan and question shown until their answer,
+  overlaps counted once) apart from active time, and stage, wait and runner time that add up to the elapsed
+  total. `autocode usage report` groups it per cohort, with elapsed time per verified delivery counting every
+  attempt, so a run that stops early never looks like a faster delivery ([delivery timing](docs/task-run.md#delivery-timing)).
 - **GLM-5.4 routes and `glm54-agy` scenario profile.** Added `glm-5.4` declared reasoning variants (`low`, `high`, `max` in `autocode_route_fit.KNOWN_DECLARED`), `worker` tier in `model_catalogue.TIERS`, API-equivalent pricing for `zai-coding-plan/glm-5.4`, `zhipuai-coding-plan/glm-5.4`, and `kilo/z-ai/glm-5.4` in `autocode_prices.json`, and the `glm54-agy` cross-vendor scenario profile (`zai-coding-plan/glm-5.4` planning/building checked by Antigravity CLI `gemini-4-neon`).
 - **Agent conformance check.** `tools/agent_conformance.py` runs Claude Code, Codex or Cursor headless
   against a scripted AutoCode (the real agent-step command line and MCP server, answering at once) and
@@ -30,6 +50,17 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Changed
 
+- **The Builder's cleanup pass runs and is recorded (#4477).** The runner reads each Builder attempt's own
+  events: an attempt that edited files and ran no `git diff` after its last edit goes back to the Builder once
+  per task, its work kept, with a note asking for the pass. Each pass is recorded under `builder_diff_reviews`.
+  New runs only; nothing is refused.
+- **Simplification moves upstream of the completion review (owner decision 2026-12-03).** The Planner,
+  Plan Reviewer and Builder read one simplicity rule (fewest files, no single-use helpers, no unrequested
+  shims, fallbacks, wrappers, flags or speculative error handling); the planning stages name tempting
+  abstractions in `scope_exclusions`, and the Builder strips its own diff and reruns its checks before the
+  Tester. The Completion Reviewer stays read-only and sends work back for size only on unused or
+  unreachable added code, a new file, flag or abstraction outside the plan, or a helper that duplicates an
+  existing utility; a view that code could be simpler is never blocking.
 - **New default models for each stage (owner decision 2026-12-02).** With nothing chosen, Requirements runs Opus 5.5
   at medium, the Planner, Resolver and per-task Planner Opus 5.5 at high, and the Builder Sonnet 5.5 at medium. The
   Plan Reviewer (high), Tester (medium) and Completion Reviewer (high) run GPT-6.2 Sol on a signed-in Codex, else
@@ -180,6 +211,40 @@ PR template asks for an entry here; a change without one is incomplete.
 - **Faster `autocode runs --all --json` inventory (#4305).** `autocode runs` and `registry` listings now share a
   thread-safe per-listing read cache for workspace snapshots and runtime source digests, and `resolver_human`
   short-circuits cheap binding mismatches before hashing workspaces, cutting full fleet listing time from ~21s to ~7s.
+- **Milestone time budgets auto-extend consistently, ignore infrastructure kills, and expose `--max-milestone-seconds` (#4403).**
+  `PAUSED_MILESTONE_BUDGET` now triggers the same default-budget extension path as `PAUSED_MILESTONE_TIME_LIMIT`,
+  accepts fresh in-force Investigator retry guidance as progress evidence once, accounts keeper/signal-killed
+  attempts separately (`interrupted_seconds`) instead of consuming milestone active time, and classifies as an
+  adjustable `"limit"` pause instead of a terminal `"machinery"` block.
+- **Investigator completions preserve recovery streaks and `--grant-recovery` adds usable allowance (#4401).**
+  Internal recovery stages (`investigate_stuck`, `resolve_repair`, `diagnose`) no longer zero
+  `automatic_recoveries_since_resume` or `consecutive_timeout_recoveries`; `--grant-recovery N` records net
+  bonus allowance (`remaining_allowed`) even when `N` exceeds or equals `0` spent; pause refusals omit
+  `"(AutoResolver's request names how)"` when no live request exists; and the Investigator prompt forbids
+  putting internal CLI flags in `user_question`.
+- **Queued feedback no longer self-deadlocks recovery controls and can be withdrawn (#4402).** Added
+  `autocode intervention withdraw --workspace W --run-dir R --request-id ID [--json]` to cancel unconsumed
+  pending requests; allowed pre-contract `PAUSED_RESOLVER_OPERATIONAL` planning pauses to accept committed
+  `brief_feedback`; and stopped pending feedback from blocking explicit recovery flags (`--retry-report`,
+  `--retry-failed-stage`, `--abandon-stage`, `--grant-recovery`).
+- **Lost `durable_local` supervisors offer reconciliation cleanly and never report `"Working"` (#4394).**
+  When `controller.kind == "ended"` and launchd/systemd inspection positively confirms the service is gone
+  (`checked=True, present=False`) with no live processes, the status view shows `"Interrupted"` with an
+  accurate stop explanation and offers `--reconcile-only -`, validating the token against the pre-bind
+  execution snapshot.
+- **Transient HTTP 429 rate limits retry with bounded backoff and persistent 429s pause resumably (#4391).**
+  Added `autocode_rate_limit_recovery` to `RECOVERY_CHAIN` (up to 3 bounded retries per stage episode on
+  unchanged source, respecting `Retry-After` when present and falling back to 15s / 30s / 60s), and moved
+  `PAUSED_RATE_LIMIT` out of terminal operational-exhaustion holds so persistent rate limits pause resumably
+  with `--resume-paused`.
+- **Reasoning-bound `PAUSED_OUTPUT_CAP` lowers effort with truncation context and stops silent route rotation (#4396, #4397).**
+  A stage that exhausts its output cap on internal reasoning now steps down effort even when `effort_origins`
+  is `user_explicit` and injects a concrete `output_cap_reasoning` instruction into the Planner retry prompt;
+  `route_recovery` and `route_pool` refuse to swap models on reasoning-bound output caps, protect user-pinned
+  roles and paired partners from silent rotation, and skip Tier-3 subscription models on `PAUSED_OUTPUT_CAP`.
+- **`--stage-model` is repeatable for atomic coupled-role swaps (#4398).** Passing multiple
+  `--stage-model STAGE MODEL EFFORT` flags in one invocation validates verifier independence against the
+  prospective final route table and commits atomically, while rejecting duplicate stage entries without saving.
 - **`autocode verify` no longer reports "0 defects" for a change nothing checked (#4362).** On a machine with only
   Claude Code signed in, a change Claude Code wrote was never reviewed, and an untested change then read
   `defects: 0`. The first signed-in tool now reviews it when no other vendor can, and the report says it is the

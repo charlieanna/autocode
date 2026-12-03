@@ -36,10 +36,12 @@ PAUSED = {
 }
 
 
-def label(status: object) -> str | None:
+def label(status: object, *, controller: dict | None = None) -> str | None:
     """The person's words for ``status``; None when there is no status to describe."""
     if not isinstance(status, str) or not status.strip():
         return None
+    if status == "RUNNING" and isinstance(controller, dict) and controller.get("kind") == "ended":
+        return "Interrupted"
     if status in FIXED:
         return FIXED[status]
     cause = pause_category.category(status)

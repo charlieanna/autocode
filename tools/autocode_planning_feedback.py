@@ -19,7 +19,7 @@ except ImportError:
     import autocode_run_status as run_status
 
 
-PLANNING_REPORT_STOPS = ("PAUSED_REPEATED_FAILURE", "PAUSED_REPORT_REPAIR_LIMIT")
+PLANNING_REPORT_STOPS = ("PAUSED_REPEATED_FAILURE", "PAUSED_REPORT_REPAIR_LIMIT", "PAUSED_RESOLVER_OPERATIONAL")
 
 
 def unapproved_planning_contract(contract: dict | None) -> bool:

@@ -409,6 +409,68 @@ class InterventionTests(unittest.TestCase):
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
         self.assertIsNone(json.loads(result.stdout)["receipt"]["observed_goal_token"])
 
+    def test_withdraw_removes_only_unconsumed_pending_request(self):
+        submit_res = self.cli(
+            "submit",
+            "--workspace",
+            str(self.workspace),
+            "--run-dir",
+            str(self.run),
+            "--request-id",
+            "req-1",
+            "--kind",
+            "feedback",
+            "--text",
+            "Never mind",
+            "--json",
+        )
+        self.assertEqual(0, submit_res.returncode, submit_res.stdout + submit_res.stderr)
+        withdraw_res = self.cli(
+            "withdraw",
+            "--workspace",
+            str(self.workspace),
+            "--run-dir",
+            str(self.run),
+            "--request-id",
+            "req-1",
+            "--json",
+        )
+        self.assertEqual(0, withdraw_res.returncode, withdraw_res.stdout + withdraw_res.stderr)
+        payload = json.loads(withdraw_res.stdout)
+        self.assertEqual("withdraw", payload["operation"])
+        self.assertTrue(payload["withdrawn"])
+        self.assertEqual(0, payload["pending_count"])
+        self.assertEqual([], interventions.inspect(self.workspace, self.run)["requests"])
+        # Unknown request returns request_not_found.
+        missing = self.cli(
+            "withdraw",
+            "--workspace",
+            str(self.workspace),
+            "--run-dir",
+            str(self.run),
+            "--request-id",
+            "req-1",
+            "--json",
+        )
+        self.assertEqual(2, missing.returncode)
+        self.assertEqual("request_not_found", json.loads(missing.stdout)["error"]["code"])
+        # Already consumed request returns already_applied.
+        state = json.loads(self.state_path.read_text())
+        state["applied_interventions"] = [{"id": "req-consumed", "kind": "feedback", "text": "done"}]
+        self.state_path.write_text(json.dumps(state))
+        consumed = self.cli(
+            "withdraw",
+            "--workspace",
+            str(self.workspace),
+            "--run-dir",
+            str(self.run),
+            "--request-id",
+            "req-consumed",
+            "--json",
+        )
+        self.assertEqual(2, consumed.returncode)
+        self.assertEqual("already_applied", json.loads(consumed.stdout)["error"]["code"])
+
 
 if __name__ == "__main__":
     unittest.main()

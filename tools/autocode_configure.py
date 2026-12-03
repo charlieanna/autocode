@@ -37,6 +37,7 @@ try:
     from . import autocode_codex_settings as codex_settings
     from . import autocode_compact_planning as compact_planning
     from . import autocode_design_manifest as design_manifest
+    from . import autocode_diff_review as diff_review
     from . import autocode_fast_lane as fast_lane
     from . import autocode_figma as figma
     from . import autocode_goals as goals
@@ -80,6 +81,7 @@ except ImportError:
     import autocode_codex_settings as codex_settings
     import autocode_compact_planning as compact_planning
     import autocode_design_manifest as design_manifest
+    import autocode_diff_review as diff_review
     import autocode_fast_lane as fast_lane
     import autocode_figma as figma
     import autocode_goals as goals
@@ -249,12 +251,19 @@ def _listed_for_settings(settings, provider_mod, workspace, models) -> dict:
     if not role_transport.enabled(settings):
         return _listed_levels(provider_mod, workspace, models, engine=settings.get("engine"))
     found: dict = {}
+    grouped: set = set()
     root = Path(workspace) if workspace is not None else None
     for facade, routes, _identity in role_transport.groups(settings, provider_mod, root):
         group_models = {(route or {}).get("model") for route in routes.values() if isinstance(route, dict)} & models
         if group_models:
-            found.update(_listed_levels(facade, workspace, group_models, engine=settings.get("engine")))
-    remaining = models - set(found)
+            role = next(iter(routes))
+            backend = role_route.provider(settings, role)
+            engine = "codex" if backend == "codex" else role_route.engine(settings, role)
+            found.update(_listed_levels(facade, workspace, group_models, engine=engine))
+            grouped.update(group_models)
+    # A failed or empty external listing is unknown; the run's primary tool
+    # cannot supply evidence about that role's model.
+    remaining = models - grouped
     if remaining:
         found.update(_listed_levels(provider_mod, workspace, remaining, engine=settings.get("engine")))
     return found
@@ -425,7 +434,9 @@ def _auto_select(
     result["candidates"] = route_selector.permitted_set(found["candidates"])
     for role, route in result["routes"].items():
         explicit_effort = getattr(args, f"{role}_reasoning_effort", None) or getattr(args, "reasoning_effort", None)
-        if explicit_effort is not None:
+        if role in (getattr(args, "_default_effort_roles", None) or ()):
+            route["reasoning_effort"] = None
+        elif explicit_effort is not None:
             route["reasoning_effort"] = explicit_effort
         if role in pinned or role not in roles:
             continue
@@ -535,6 +546,7 @@ def _new_run_policy_settings(settings, args, joint: bool, v2: bool, *, task: str
         getattr(args, "requirements_triage", None), joint, v2, task=task
     )
     wrong_implementations.configure_new_run(settings, args)  # needs spec-first, decided above (#3977)
+    settings[diff_review.SETTING] = True  # the Builder's cleanup pass is observed and recorded (#4477)
 
 
 def _check_figma(args, *, manifest_input, figma_file, saved_figma, engine, started):
@@ -932,6 +944,7 @@ def configure(args, state: RunState, *, planning, milestones, autopilot, opencod
     provenance = evidence_provenance.configured(state.get("settings") or {}, getattr(args, "evidence_provenance", None))
     if opencode is None:
         opencode = autocode_opencode
+    args = role_route.normalized_effort_args(args)
     started = bool(state.get("settings") or state.get("sessions") or state.get("history"))
     _check_review_choices(state.get("settings") or {}, args, started=started)
     if getattr(args, "review_routing", None) == "combined" and getattr(args, "milestone_checkpoints", False):
@@ -1273,6 +1286,19 @@ def _selected_effort(settings, role):
 def _configure_transports(settings, args, workspace):
     """Bind the roles a new run runs on another tool, and keep the launch's second-vendor decision as evidence."""
     role_transport.configure(settings, args, workspace)
+    # The allowed models are a new-run choice. Capture each external tool's
+    # list now; later changes in stages.toml cannot widen a running task.
+    try:
+        from . import autocode_stage_choices as stage_choices
+    except ImportError:
+        import autocode_stage_choices as stage_choices
+    primary = role_route.provider(settings, None)
+    tools = {role_route.provider(settings, role) for role in settings.get("roles", {})} - {primary}
+    if tools:
+        saved = {tool: stage_choices.allowed(tool) for tool in sorted(tools)}
+        settings["allowed_models_by_backend"] = {
+            tool: list(models) if models is not None else None for tool, models in saved.items()
+        }
     moved = getattr(args, "_second_vendor", None)
     if moved:
         # Why the checks moved (autocode_second_vendor), as the run's settings show it to reviewers and the report.

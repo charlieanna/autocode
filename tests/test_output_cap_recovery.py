@@ -224,7 +224,6 @@ class ReasoningExhaustionTests(unittest.TestCase):
         )
         cases = {
             "a long report, not reasoning": self.state(events=long_report),
-            "a level the person typed": self.state(origin="user_explicit"),
             "the model's lowest level": self.state(level="low"),
         }
         repeated = self.state()
@@ -291,6 +290,56 @@ class ReasoningExhaustionTests(unittest.TestCase):
         fresh["version"] = 3
         fresh.pop("active_stage")
         self.assertFalse(stuck_job.intercept(fresh, output_cap.STATUS, "stop"))
+
+    def test_reasoning_bound_output_cap_lowers_user_explicit_effort_and_injects_truncation_context(self):
+        # #4396: when a stage with user_explicit reasoning effort exhausts its output cap on internal
+        # reasoning tokens, lower effort one step on the same model and persist truncation-awareness
+        # recovery_context that autoplanner injects into the retry prompt.
+        from units import autoplanner
+
+        state = self.state(level="high", origin="user_explicit")
+        state["phase"] = "PLANNING"
+        state["next_stage"] = "draft_plan"
+        state["task"] = "Add a health endpoint"
+        state["workspace"] = str(self.root)
+        state["settings"]["roles"] = {
+            "planner": {"model": MIMO, "reasoning_effort": "high", "engine": "opencode"},
+            "plan_reviewer": {"model": "openai/gpt-6-sol", "reasoning_effort": "high", "engine": "opencode"},
+        }
+        state["settings"]["effort_origins"] = {"planner": "user_explicit"}
+        state["settings"]["route_origins"] = {"planner": "user_explicit"}
+        state["sessions"] = {"planner": "ses_planner_1"}
+        state["active_stage"].update(
+            stage="draft_plan",
+            role="planner",
+            route_role="planner",
+            launch_route={"engine": "opencode", "model": MIMO, "reasoning_effort": "high"},
+            reasoning_effort="high",
+        )
+        output, log = io.StringIO(), io.StringIO()
+        with redirect_stdout(output), redirect_stderr(log):
+            self.assertTrue(recovery.recover(self.runtime, state, self.root, self.root, STOP))
+        saved = json.loads((self.root / "state.json").read_text())
+        self.assertEqual(MIMO, saved["settings"]["roles"]["planner"]["model"])
+        self.assertEqual("medium", saved[recovery.KEY][-1]["to"])
+        launch_level, launch_decision = review_effort.launch(
+            saved, "draft_plan", "planner", False, saved["settings"]["roles"]["planner"]
+        )
+        self.assertEqual("medium", launch_level)
+        self.assertEqual(recovery.REASON, (launch_decision or {}).get("reason"))
+        rc = saved.get("recovery_context") or {}
+        self.assertEqual("output_cap_reasoning", rc.get("kind"))
+        self.assertEqual("draft_plan", rc.get("stage"))
+        self.assertEqual("high", rc.get("from_effort"))
+        self.assertEqual("medium", rc.get("to_effort"))
+        self.assertEqual(79076, rc.get("reasoning_tokens"))
+        self.assertEqual(79213, rc.get("output_tokens"))
+        self.assertIn("reasoning", rc.get("instruction", ""))
+        self.assertIn("medium", rc.get("instruction", ""))
+
+        # Verify autoplanner surfaces the concrete truncation instruction in the next draft_plan prompt.
+        rendered, _metrics = autoplanner.context(saved, "draft_plan", self.root / "state.json")
+        self.assertIn(rc["instruction"], rendered)
 
 
 if __name__ == "__main__":

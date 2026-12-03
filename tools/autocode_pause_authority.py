@@ -46,12 +46,14 @@ planning_incident_acknowledges = planning_feedback.planning_incident_acknowledge
 
 # Every pause AutoResolver publishes an operational_exhaustion request for
 # (autocode_resolver_runtime.record_operational_exhaustion asks for these only).
+# PAUSED_RATE_LIMIT is intentionally excluded (#4391): after bounded automatic
+# retries with backoff, a persistent provider 429 pauses resumably so the
+# operator can resume with --resume-paused once the limit window clears.
 OPERATIONAL_PAUSES = (
     "PAUSED_RESOLVER_OPERATIONAL",
     "PAUSED_TIMEOUT_RECOVERY",
     "PAUSED_PROVIDER_CAPACITY",
     "PAUSED_PLANNING_BUDGET",
-    "PAUSED_RATE_LIMIT",
     "PAUSED_TIME_LIMIT",
     "PAUSED_COST_LIMIT",
     "PAUSED_ITERATION_LIMIT",
@@ -341,6 +343,17 @@ def operational(status):
     return status in OPERATIONAL_PAUSES
 
 
+def _has_published_request(state: RunState) -> bool:
+    """Whether a live AutoResolver human request is currently published for the person."""
+    if state.get("status") != "WAITING_FOR_USER":
+        return False
+    published = state.get(RESOLVER_REQUEST_KEY)
+    if not isinstance(published, dict) or not published.get("request_id"):
+        return False
+    entry = ((state.get("resolver") or {}).get("human_escalations") or {}).get(published["request_id"])
+    return isinstance(entry, dict) and entry.get("status") == "asked"
+
+
 def correction_refusal(state: RunState, correction):
     """Why ``correction`` (feedback, an edited goal, a design revision) may not restart planning past the held pause.
 
@@ -350,9 +363,8 @@ def correction_refusal(state: RunState, correction):
     """
     pause = (interrupted(state) or {}).get("status") or held_origin(state).get("pause_status")
     if operational(pause) and not feedback_acknowledges(state, pause):
-        return (
-            f"{correction} does not acknowledge {pause}; resolve that pause first (AutoResolver's request names how)."
-        )
+        suffix = " (AutoResolver's request names how)" if _has_published_request(state) else ""
+        return f"{correction} does not acknowledge {pause}; resolve that pause first{suffix}."
     return None
 
 

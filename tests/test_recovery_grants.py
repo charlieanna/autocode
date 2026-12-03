@@ -279,3 +279,33 @@ class RecoveryGrantTests(unittest.TestCase):
             self.assertEqual(0, state["consecutive_timeout_recoveries"])
             self.assertEqual(["recovery_grant"], [e["kind"] for e in state["user_events"]])
             persist.assert_called_once()
+
+    def test_grant_above_spent_records_usable_allowance_and_prints_remaining_allowed(self):
+        import contextlib
+        import io
+
+        import autocode_recovery_limits as recovery_limits
+
+        self.state["status"] = "PAUSED_TIMEOUT_RECOVERY"
+        self.state["automatic_recoveries_since_resume"] = 0
+        self.state["consecutive_timeout_recoveries"] = 0
+        self.state["stages"] = []
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            remaining = grants.grant(
+                self.state,
+                Path("/run"),
+                2,
+                previous_settings=None,
+                current_request=lambda _state: None,
+                count=0,
+                maximum=3,
+                supersede=self.supersede,
+                persist=self.persist,
+            )
+        self.assertEqual(0, remaining)
+        self.assertEqual(5, self.state["recovery_grants"][-1]["remaining_allowed"])
+        self.assertIn("5 allowed remaining", buf.getvalue())
+        self.assertFalse(recovery_limits.allowance_spent(self.state, 4, 3))
+        self.assertTrue(recovery_limits.allowance_spent(self.state, 5, 3))
+        grants.committed_outcome(self.state, remaining)

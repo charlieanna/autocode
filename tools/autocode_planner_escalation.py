@@ -82,10 +82,12 @@ def _offered(rungs, available):
         return [list(rung) for rung in rungs]
     available = sorted(model for model in available if isinstance(model, str))
     kept = []
+    seen = set()
     for model, effort, label in rungs:
         spelled = model if model in available else _same_model(model, available)
-        if spelled:
+        if spelled and (spelled, effort) not in seen:
             kept.append([spelled, effort, label])
+            seen.add((spelled, effort))
     return kept
 
 
@@ -165,7 +167,7 @@ def decide(settings, escalations=()):
     if any(model_identity.identity(model) == current for model, _effort, _label in TARGETS):
         return {"stay": "already_strong"}
     reviewer = (roles.get("plan_reviewer") or {}).get("model")
-    vendor = independence.same_vendor_engine(settings)
+    vendor = independence.same_vendor_engine(settings, ROLE, "plan_reviewer")
     for model, effort, label in candidates:
         model = _permitted(settings, model, effort)
         if model is None:
