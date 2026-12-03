@@ -70,6 +70,14 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **A stopped stage recovers instead of asking the person (#4421, #4422, #4465, #4466, #4424).** Resuming a run
+  paused at process cleanup no longer crashes the controller when the stopped job's recovery authorized its own
+  retry. A stage stopped on a signal after running its whole hard limit is recognized as a deadline stop, so it
+  retries with a longer deadline instead of the same hour. A quota stop moves the stopped stage to another signed-in
+  tool in the decided second-vendor order (`autocode_quota_fallback`) instead of asking for `TOOL:MODEL`, and a route
+  question the run still asks takes the person's answer through `agent-step`. A plan whose command runs a relative
+  program the main checkout has and the task worktree lacks (`.venv/bin/python`) goes back to the Planner on every
+  engine, and the pause for such a program names the worktree, not the host.
 - **A progressive run's first Builder starts after its own acceptance tests (#4434).** A spec-first plan saves
   its acceptance tests after the task is assigned, and that change refused the first Builder launch, so every
   progressive run paused `PAUSED_PROGRESSIVE_AUTHORITY` for the person. The launch now excuses exactly the
