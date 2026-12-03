@@ -37,10 +37,11 @@ CHAIN_ORDER = (
     "capacity",
     "timeout",
     "external_directory_denial",
+    "read_only_drift",
     "no_progress",
 )
 
-# Where each row's recoverer lives: ten in their own modules, four on the runner.
+# Where each row's recoverer lives: eleven in their own modules, four on the runner.
 MODULE_ROWS = {
     "verification_preparation": (recovery_dispatch.verification_failure_recovery, "recover"),
     "job_failure": (recovery_dispatch.job_failure, "recover"),
@@ -51,6 +52,7 @@ MODULE_ROWS = {
     "resumed_context": (recovery_dispatch.resumed_context_recovery, "recover"),
     "route": (recovery_dispatch.route_recovery, "recover"),
     "reasoning_exhaustion": (recovery_dispatch.output_cap_recovery, "recover"),
+    "read_only_drift": (recovery_dispatch.read_only_drift, "recover"),
     "no_progress": (recovery_dispatch.resolver_recovery, "recover_no_progress"),
 }
 

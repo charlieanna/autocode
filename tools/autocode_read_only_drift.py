@@ -12,7 +12,8 @@ so the run's evidence shows what changed and why the stage ran again. A planning
 its report is only read against the source it saw, so reading again is the whole recovery. Builder-side
 stages, workflow jobs (whose recovery restores an admitted capture) and report repairs keep the pause.
 
-A row of the shared recovery chain (autocode_recovery_dispatch); imports only lower-level modules.
+A row of the shared recovery chain (autocode_recovery_dispatch); imports only lower-level modules, and
+reaches the run's records through the runner it is given, which keeps it out of the import cycles.
 """
 
 from __future__ import annotations
@@ -26,14 +27,12 @@ if TYPE_CHECKING:
 try:
     from . import autocode_attempt_ledger as attempt_ledger
     from . import autocode_job_failure as job_failure
-    from . import autocode_run_records as records
     from . import autocode_run_status as run_status
     from . import autocode_source_scope as source_scope
     from . import autocode_support as support
 except ImportError:
     import autocode_attempt_ledger as attempt_ledger
     import autocode_job_failure as job_failure
-    import autocode_run_records as records
     import autocode_run_status as run_status
     import autocode_source_scope as source_scope
     import autocode_support as support
@@ -61,20 +60,20 @@ def recover(runtime, state: RunState, run_dir, workspace, error) -> bool:
     events = state.setdefault("user_events", [])
     if sum(1 for row in events if row.get("kind") == EVENT and row.get("stage") == stage) >= MAX_RERUNS:
         return False
-    before = records.read_json(Path(record["before_ref"]))
+    before = runtime.read_json(Path(record["before_ref"]))
     after = source_scope.snapshot(workspace, state, base_snapshot=support.snapshot)
     after_path = Path(record["output"]).with_suffix(".after.json")
-    records.write_json(after_path, after)
+    runtime.write_json(after_path, after)
     changed = support.changed_paths(before, after)
     record["metrics"] = support.event_metrics(record["events"])
-    records.account_stage(state, record)
+    runtime.account_stage(state, record)
     record.update(after_ref=str(after_path), source_revision=after["revision"], changed_files=changed)
     reason = "The folder changed while this stage read it; it runs again on the current source"
-    attempt = records.attempt_id(record)
-    originals = records.archive_rejected_stage(state, run_dir, record, reason)
+    attempt = runtime.attempt_id(record)
+    originals = runtime.archive_rejected_stage(state, run_dir, record, reason)
     state.get("sessions", {}).pop(record.get("route_role", record["role"]), None)
     events.append(
-        {"kind": EVENT, "actor": "runner", "at": records.now(), "stage": stage, "attempt_id": attempt}
+        {"kind": EVENT, "actor": "runner", "at": runtime.now(), "stage": stage, "attempt_id": attempt}
         | {"changed_files": changed, "decision": reason}
     )
     phase = state.get("phase")
