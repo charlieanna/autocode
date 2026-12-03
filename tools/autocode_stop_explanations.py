@@ -207,8 +207,9 @@ TABLE: dict[str, tuple[str, str]] = {
         "--resume-paused re-checks; if it persists, the provider setup needs attention.",
     ),
     "PAUSED_TRANSPORT_CHANGED": (
-        "The provider transport changed under the run.",
-        "--accept-transport-change records it, then --resume-paused.",
+        "A tool's settings, account or executable changed under the run (its own update alone does not stop it).",
+        "On a run on one tool, --resume-paused --accept-transport-change records the change; on a run whose "
+        "stages use several tools, start a new task.",
     ),
     "PAUSED_TRANSPORT_MIGRATION": (
         "A transport migration is in progress.",

@@ -9,9 +9,11 @@ if TYPE_CHECKING:
 
 try:
     from . import autocode_role_transport as role_transport
+    from . import autocode_tool_update as tool_update
     from . import autocode_transport_difference as difference
 except ImportError:
     import autocode_role_transport as role_transport
+    import autocode_tool_update as tool_update
     import autocode_transport_difference as difference
 
 
@@ -48,7 +50,9 @@ def check(state: RunState, workspace, *, engine_for, support, opencode, check_su
             except RuntimeError as error:
                 raise support.Paused("PAUSED_BILLING_ROUTE", str(error)) from error
             current = facade.local_settings(workspace)
-            if facade.transport_drift(current, saved):
+            if facade.transport_drift(current, saved) and not tool_update.adopt(
+                state["settings"], saved, current, binding=getattr(facade, "NAME", None) or "opencode"
+            ):
                 changes.append(difference.describe(current, saved))
     if changes:
         base = "A joint-planning CLI/auth/provider configuration changed"

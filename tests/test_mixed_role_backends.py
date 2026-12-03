@@ -97,8 +97,27 @@ class MixedRoleBackendsTests(unittest.TestCase):
                         discover=lambda *_, **__: LISTING,
                     )
                 rows = {row["id"]: row for row in result["stages"]}
-                expected = set(CLAUDE.available_models()) if other == "claude" else set(choices.CODEX_MODELS)
-                self.assertEqual(expected, {row["model"] for row in rows["tester"]["options"]})
+                tester = rows["tester"]
+                self.assertEqual(other, tester["tool"])
+                # A role bound to Codex on the facade engine lists through the bundled config, as it runs (#4445).
+                expected = (
+                    set(CLAUDE.available_models())
+                    if other == "claude"
+                    else {
+                        row["model"]
+                        for row in choices.offers(
+                            "codex", "/ws", resolve=resolve, discover=lambda *_, **__: LISTING, facade=True
+                        )
+                    }
+                )
+                own = {row["model"] for row in tester["options"] if row["tool"] == other}
+                self.assertEqual(expected, own)
+                elsewhere = {row["model"] for row in tester["options"] if row["tool"] != other}
+                if settings["engine"] == "opencode":
+                    # The run's own tool stays offered, named TOOL:MODEL, so the stage can move back.
+                    self.assertTrue(elsewhere and all(model.startswith(f"{primary}:") for model in elsewhere))
+                else:
+                    self.assertEqual(set(), elsewhere, "a Codex-engine run keeps each stage's tool")
 
     def test_kilo_launch_keeps_the_provider_declared_variant(self):
         file = Path(__file__).resolve().parents[1] / "tools/providers/configs/kilocode.toml"

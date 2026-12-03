@@ -637,8 +637,9 @@ left out) are kept beside the log as `<stage>.claude.jsonl`.
   cache (2x); on two measured runs that cut 26% and 29% of model cost.
 - **Identity.** A saved run records the launch policy (hashed), the resolved `claude`, its version, a
   hash of `<workspace>/.claude/settings.json` and hashes of `ANTHROPIC_BASE_URL` and
-  `CLAUDE_CONFIG_DIR`. A change pauses it with `PAUSED_TRANSPORT_CHANGED`; after a `claude` update,
-  or an AutoCode update that changes the launch policy (the tools it pre-approves, the environment it
+  `CLAUDE_CONFIG_DIR`. A `claude` update that changes only its version is followed by itself (see
+  [A tool's own update](#a-tools-own-update)). Any other change pauses it with `PAUSED_TRANSPORT_CHANGED`;
+  after an AutoCode update that changes the launch policy (the tools it pre-approves, the environment it
   sets, its edit hook), `autocode resume --accept-transport-change` re-checks the login and continues.
   `CLAUDE_CODE_MAX_OUTPUT_TOKENS` is not part of it.
 - **Cost.** Each stage's reported cost is that call's share of Claude Code's `total_cost_usd`
@@ -734,8 +735,9 @@ original schema locally. Antigravity's raw rows are kept beside the log as `<sta
 - **Login.** At run start, in `autocode doctor` and in `autocode connections`, AutoCode runs
   `agy --version` and `agy models` (no model call) and refuses `modelProvider = "gemini"` in
   `~/.gemini/antigravity-cli/settings.json` (which bills a `GEMINI_API_KEY` per token).
-- **Identity.** A saved run records the launch policy (hashed), the resolved `agy` and its version. A
-  change pauses it with `PAUSED_TRANSPORT_CHANGED`; resume with `--accept-transport-change`.
+- **Identity.** A saved run records the launch policy (hashed), the resolved `agy` and its version. An
+  `agy` self-update is followed by itself ([A tool's own update](#a-tools-own-update)); any other change
+  pauses it with `PAUSED_TRANSPORT_CHANGED`; resume with `--accept-transport-change`.
 
 **Stops.**
 
@@ -811,7 +813,8 @@ work as for any stage. Gemini's raw rows are kept beside the log as `<stage>.gem
   stage), minus `GEMINI_DEBUG_LOG_FILE`, `GEMINI_SYSTEM_MD` and `GEMINI_CLI_SYSTEM_SETTINGS_PATH`.
   `GOOGLE_CLOUD_PROJECT` passes through.
 - **Identity.** A saved run records the launch policy (hashed), the resolved `gemini` and its version.
-  A change pauses it with `PAUSED_TRANSPORT_CHANGED`; resume with `--accept-transport-change`.
+  A version-only update is followed by itself ([A tool's own update](#a-tools-own-update)); any other
+  change pauses it with `PAUSED_TRANSPORT_CHANGED`; resume with `--accept-transport-change`.
 - **Cost.** Gemini CLI reports tokens, not prices; a stage's cost is the dated price estimate, which
   for a Google sign-in is list price, not your plan's spend.
 
@@ -888,7 +891,8 @@ after-stage workspace snapshot, not by the sandbox.
 `{effort}` reaches the tool only if the command uses it.
 Use `{{` and `}}` for literal braces in a command argument, such as
 `${{VAR}}` or `{{"key":1}}`; single braces are reserved for placeholders.
-Changing the config file or the tool version pauses a saved run. `version_command` must be a
+Changing the config file pauses a saved run; a tool update that changes only its version does not
+([A tool's own update](#a-tools-own-update)). `version_command` must be a
 read-only check, such as `kilo --version`. If it times out after 15 seconds, AutoCode retries it
 once with 30 seconds. A second timeout stops the run before any agent launches.
 
@@ -968,9 +972,19 @@ moves the stopped role to the next signed-in tool itself, or the answer
 with `--stage-model STAGE TOOL:MODEL EFFORT` ([Changing a started run's models](models.md#changing-a-started-runs-models)). Do not repeat `--role-transport`
 when advancing or reattaching with `TaskRun`; pass it in `start_options` only.
 A missing or mismatched saved identity cannot fall back to the default tool.
-Changes to a bound config fingerprint, executable path or version pause rather than move its
+Changes to a bound config fingerprint or executable path pause rather than move its
 session to another tool; `--accept-transport-change` does not replace these
-bindings. This selection cannot combine with `--single-model` or recorded
+bindings. A bound tool's own update that changes only its version does not pause
+([A tool's own update](#a-tools-own-update)).
+
+### A tool's own update
+
+Coding tools update themselves in the background, and a run of an hour or more often spans one. When
+the only difference between a tool's saved identity and the current one is its version (the same
+executable path, launch policy, settings and environment digests), the run records the update under
+its settings' `tool_updates` (binding, tool, from, to, reason) and goes on, before a stage starts and
+when a finished stage's report is read; the tool's own model and billing checks still run at every
+launch (#4473). Any other difference still pauses `PAUSED_TRANSPORT_CHANGED` for the person. This selection cannot combine with `--single-model` or recorded
 replay.
 
 Ordinary transport compatibility does **not** qualify a tool for native role

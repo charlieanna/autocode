@@ -81,6 +81,11 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **A signed-in tool's own update no longer stops a run (#4473).** The Antigravity CLI updated itself from 1.5.22
+  to 1.5.23 while three runs were in flight, and each paused `PAUSED_TRANSPORT_CHANGED` for the person, one with a
+  finished Plan Reviewer's answer set aside and two with no recovery that worked. When only a tool's version
+  changed, the run now records the update under `settings.tool_updates` and continues; any other identity change
+  still pauses, and its explanation now names the recovery the CLI accepts.
 - **A stopped stage recovers instead of asking the person (#4421, #4422, #4465, #4466, #4424).** Resuming a run
   paused at process cleanup no longer crashes the controller when the stopped job's recovery authorized its own
   retry. A stage stopped on a signal after running its whole hard limit is recognized as a deadline stop, so it

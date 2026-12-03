@@ -53,6 +53,7 @@ try:
     from . import autocode_storage_budget as storage_budget
     from . import autocode_support as support
     from . import autocode_tool_admission as tool_admission
+    from . import autocode_tool_update as tool_update
     from . import autocode_transport_difference as transport_difference
     from . import autocode_transport_relocation as transport_relocation
     from . import autocode_workflow as workflow
@@ -93,6 +94,7 @@ except ImportError:
     import autocode_storage_budget as storage_budget
     import autocode_support as support
     import autocode_tool_admission as tool_admission
+    import autocode_tool_update as tool_update
     import autocode_transport_difference as transport_difference
     import autocode_transport_relocation as transport_relocation
     import autocode_workflow as workflow
@@ -340,7 +342,11 @@ def run(runner, args, state: RunState, state_path, run_dir, workspace, *, checko
                 runner.check_joint_transports(current, workspace)
             if using_opencode:
                 current_settings = runner.opencode.local_settings(workspace)
-                drifted = runner.opencode.transport_drift(current_settings, current["settings"]["transport_identity"])
+                drifted = runner.opencode.transport_drift(
+                    current_settings, current["settings"]["transport_identity"]
+                ) and not tool_update.adopt(
+                    current["settings"], current["settings"]["transport_identity"], current_settings, binding="opencode"
+                )
             else:
                 current_settings = support.local_settings()
                 drifted = support.transport_drift(
