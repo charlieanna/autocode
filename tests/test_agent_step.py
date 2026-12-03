@@ -365,7 +365,9 @@ class SkillCommandLineTests(StepCommandLine):
         run = Path(planned["run_dir"])
         launch = json.loads((self.workspace / background.RECORDS / f"{run.name}.launch.json").read_text())
         for _ in range(240):
-            if "Builder" in (self.summary("status").get("progress") or ""):
+            current = self.summary("status", "--full")
+            liveness = (current.get("view") or {}).get("liveness") or {}
+            if "Builder" in (current.get("progress") or "") and (liveness.get("provider") or {}).get("alive") is True:
                 break
             subprocess.run([sys.executable, "-c", "import time; time.sleep(0.5)"], check=True)
         for pid in [*_descendants(launch["pid"]), launch["pid"]]:

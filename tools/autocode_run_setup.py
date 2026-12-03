@@ -66,6 +66,7 @@ try:
     from . import autocode_pause_authority as pause_authority
     from . import autocode_planning as planning
     from . import autocode_planning_artifacts as planning_artifacts
+    from . import autocode_process as processes
     from . import autocode_project_memory_lifecycle as project_memory_lifecycle
     from . import autocode_project_notes_lifecycle as project_notes_lifecycle
     from . import autocode_prompts as prompts
@@ -123,6 +124,7 @@ except ImportError:
     import autocode_pause_authority as pause_authority
     import autocode_planning as planning
     import autocode_planning_artifacts as planning_artifacts
+    import autocode_process as processes
     import autocode_project_memory_lifecycle as project_memory_lifecycle
     import autocode_project_notes_lifecycle as project_notes_lifecycle
     import autocode_prompts as prompts
@@ -1171,9 +1173,12 @@ def run_locked(
             blocked = operational_block.record(state, error, run_dir=run_dir, workspace=workspace)
             if not blocked:
                 link_policy = error.policy if isinstance(error, util.PinnedSourceLinkRefusal) else None
+                default_status = (
+                    "PAUSED_PROCESS_CLEANUP" if isinstance(error, processes.ProcessError) else "PAUSED_INVALID_OUTPUT"
+                )
                 run_status.pause(
                     state,
-                    getattr(error, "status", "PAUSED_INVALID_OUTPUT"),
+                    getattr(error, "status", default_status),
                     str(error),
                     paused_at=runner.now(),
                     **({"source_link_recovery": link_policy} if link_policy else {}),
