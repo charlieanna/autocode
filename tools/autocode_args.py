@@ -1012,11 +1012,8 @@ def _find_run(parser, args, explicit, resume_only, flags):
     if resume_only and new_run:
         parser.error(f"autocode resume continues a saved run; {new_run[0]} only applies to a new one")
     if args.run_dir is not None:
-        if "workspace" not in explicit:
-            # The run's own checkout, so the run can be named from any directory.
-            checkout = run_finder.checkout_of(args.run_dir)
-            if checkout is not None:
-                args.workspace = checkout
+        if "workspace" not in explicit and (checkout := run_finder.checkout_of(args.run_dir)) is not None:
+            args.workspace = checkout  # The run's own checkout, so the run can be named from any directory.
         return None
     given = [flag for flag, present in user_actions(args).items() if present]
     if args.task is not None or new_run or len(given) > 1:
