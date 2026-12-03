@@ -11,6 +11,11 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Added
 
+- **A repeated regression proof is reused (#4381).** A retried Tester on an unchanged candidate reuses the
+  saved PASS proof on any runtime the base-suite cache trusts (a global interpreter, Go, npm), not only an
+  isolated virtualenv, and on a feature whose new test cannot load on the original code; one rule,
+  `verify.runtime_binding`, decides both. A changed test, command, environment or dependency still proves
+  again, and each reuse is recorded as an efficiency observation.
 - **Time per delivery (#4381).** The status view's `delivery_timing` reports seconds to the first question,
   plan, Builder and verified result, the person's waits (each plan and question shown until their answer,
   overlaps counted once) apart from active time, and stage, wait and runner time that add up to the elapsed
