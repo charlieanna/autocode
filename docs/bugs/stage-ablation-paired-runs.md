@@ -117,6 +117,29 @@ ran after they were installed.
   B ran at a99b8b230, before those fixes. A rerun on current master is needed before B says anything about
   stage count.
 
+## Arm B again, on master with the fixes (2026-12-02)
+
+Arm B ran again on master c6c854acb, with every fix above, on the same 36 tasks with the same routes and the same
+45-minute budget.
+
+- **First pass.** 25 runs, started under heavy load on the Mac, never began: `claude --version` overran its 15-second
+  bound once and the run was refused (#4430). Those runs are kept apart and were run again.
+- **28 catalog tasks.** Correct on 10 (95%: 21–54%). The delivery was right on 26, hidden tests passed on 25/26, and
+  one run was wrong but claimed done. 16 runs stopped with the delivery right, most at the 45-minute budget. Total
+  time was 15.1 h (median 1900 s) and cost $24.05; budget-cut runs record no cost.
+- **8 real-repository fixes.** Correct on 1, delivery right on 7.
+
+The lean flow writes the right code at least as often as the full pipeline (26 against A's 25 of 28). But on this
+host it rarely finishes inside 45 minutes:
+
+- **GLM reviews.** A single GLM-5.3 combined review often took 1050–1200 s, and 16 of the 36 runs were cut at the
+  budget, most of them inside one.
+- **AutoCode defects.** The rest stopped on defects filed as #4430, #4460, #4461, #4462 and #4463, and on Z.AI rate
+  limits (#4391).
+
+The owner made the slow lane the default again on 2026-12-02, and this result does not support widening what Auto
+sends to the fast lane.
+
 ## Confounds
 
 - **Host and revision.** A ran in a cloud container on master as of 2026-11-30 20:00 UTC. B, C and Ch ran on a
