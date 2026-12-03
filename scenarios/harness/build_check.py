@@ -225,8 +225,9 @@ def main(argv=None) -> int:
         return build_review.claude(project, prompt, args.builder_model, args.builder_effort, session, timeout)
 
     if args.plan_scenario:
-        # Beside this run's evidence (OUT/STAMP-ID-LABEL-xxxx/ID-baseline/project), not inside it: a planning
-        # project nested there has paths long enough that AutoCode's stages cannot show what they read (#4388).
+        # Beside this run's evidence (OUT/STAMP-ID-LABEL-xxxx/ID-baseline/project), not inside it: the planning
+        # run is a run of its own, and a project nested there had paths too long for AutoCode's stages to show
+        # what they read (#4388, since fixed).
         plan_out = (args.plan_out or project.parents[2]).resolve()
         planning = save("plan", plan(args.plan_scenario, plan_out, runner, args.plan_timeout_minutes))
         if not planning["ok"]:

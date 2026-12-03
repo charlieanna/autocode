@@ -234,8 +234,9 @@ both fixed in pull request 4412 before the results above were taken, and one in 
   the proof engine's receipts.
 - **Dependencies:** its scratch copies had no `node_modules` and no virtualenv, so the two Vitest tasks were
   never replayed. Their first runs stopped on a false defect and are kept apart; the rows above are the reruns.
-- **#4388, still open:** a stage on Claude Code logged the files it read cut at 200 characters, so in a project
-  with longer paths every answer that cited a file was rejected. The planning runs were given short paths.
+- **#4388:** a stage on Claude Code logged the files it read cut at 200 characters, so in a project with longer
+  paths every answer that cited a file was rejected. It was fixed on master after these runs; the planning runs
+  here were given short paths.
 
 Three more were filed on the way and are not fixed here: #4426 (a test that fails at random), and #4436 and
 #4439 (two places where the proof engine reports a failure it cannot attribute).

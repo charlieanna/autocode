@@ -23,9 +23,9 @@ fixes from #4296.
 
 From a checkout with a virtualenv (`python3 -m venv .venv && .venv/bin/pip install psutil`), the `claude`
 CLI signed in to a Claude subscription and `kilo` signed in to the Z.AI Coding Plan (`kilo auth list`). Keep
-`--out` outside any repository: Claude Code loads the `CLAUDE.md` files of a workspace's ancestors. Keep it
-short too (`~/ablation-runs`, not a deep temporary folder): until #4388 is fixed, an AutoCode stage on Claude
-Code cannot show which files it read once their absolute paths pass 200 characters, and its answers are
+`--out` outside any repository: Claude Code loads the `CLAUDE.md` files of a workspace's ancestors. A short
+folder such as `~/ablation-runs` is still the safer choice: until #4388 was fixed, a stage on Claude Code
+could not show which files it read once their absolute paths passed 200 characters, and its answers were
 rejected.
 
 ```sh
