@@ -249,7 +249,46 @@ def _tail(path):
         return stream.read().decode("utf-8", "replace")
 
 
-def run(
+# A launch the host refused, or whose keeper never armed, ran nothing: no keeper owned it and the command
+# was never released (autocode_supervision.LaunchRefused, LaunchLimitExpired). During a host-wide stall that
+# failure is transient (#4463: a check of a Tester report failed this way and the run charged it to the model's
+# report repair). The launch is tried again after these pauses, within the command's own deadline.
+PRE_ADMISSION_RETRY_SECONDS = (5, 30)
+
+
+def run(command, cwd, log_path, *, timeout, env, held_launch=None, deadline_monotonic=None, **options):
+    """``_run``, tried again when a launch ran nothing because supervision never admitted it (#4463).
+
+    Only an ordinary launch is retried: a native held launch seals one exact output slot. The deadline of the
+    first try bounds every later one; a failure that persists, or no time left, raises as before.
+    """
+    first = util.monotonic()  # the wrapper's own clock: a caller's patched one belongs to the launch
+    deadline = first + timeout if timeout is not None else None
+    if deadline_monotonic is not None:
+        deadline = min(deadline, deadline_monotonic) if deadline is not None else deadline_monotonic
+    bound = deadline_monotonic  # the first try keeps the caller's own; a retry is held to the first try's deadline
+    for pause in (*PRE_ADMISSION_RETRY_SECONDS, None):
+        try:
+            return _run(
+                command,
+                cwd,
+                log_path,
+                timeout=timeout,
+                env=env,
+                held_launch=held_launch,
+                deadline_monotonic=bound,
+                **options,
+            )
+        except (supervision.LaunchRefused, supervision.LaunchLimitExpired):
+            late = deadline is not None and util.monotonic() + pause >= deadline if pause is not None else True
+            if held_launch is not None or late:
+                raise
+            util.sleep(pause)
+            bound = deadline
+    raise AssertionError("unreachable")
+
+
+def _run(
     command,
     cwd,
     log_path,

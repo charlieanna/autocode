@@ -78,6 +78,13 @@ PR template asks for an entry here; a change without one is incomplete.
   question the run still asks takes the person's answer through `agent-step`. A plan whose command runs a relative
   program the main checkout has and the task worktree lacks (`.venv/bin/python`) goes back to the Planner on every
   engine, and the pause for such a program names the worktree, not the host.
+- **An orphaned attempt or an unadmitted check no longer stops the run (#4442, #4463).** A finished attempt that left
+  its artifacts and no stage record is recorded as interrupted, with its usage, and archived when the next launch
+  would take its number, instead of pausing PAUSED_UNCERTAIN_STAGE with no way to settle it; only once its
+  supervision receipt shows every process gone and no record names its files. A command whose supervision never
+  admitted it (the keeper did not arm, the host refused the launch) ran nothing and is tried again after 5 and 30
+  seconds within its own deadline; a runner check that still cannot start is an undetermined check
+  (PAUSED_VERIFICATION_UNCERTAIN), never a report rejection charged to the stage's repair allowance.
 - **A progressive run's first Builder starts after its own acceptance tests (#4434).** A spec-first plan saves
   its acceptance tests after the task is assigned, and that change refused the first Builder launch, so every
   progressive run paused `PAUSED_PROGRESSIVE_AUTHORITY` for the person. The launch now excuses exactly the

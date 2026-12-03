@@ -75,6 +75,7 @@ try:
     from . import autocode_regression as regression, autocode_checkout_lock as checkout_lock, autocode_format_correction as format_correction, autocode_cmd_only_report as cmd_only, autocode_check_refs as check_refs, autocode_planning_metadata as planning_metadata, autocode_preflight_attempts as preflight_attempts, model_catalogue, autocode_provider_launch as provider_launch, autocode_verification_plan as verification_plan, autocode_task_preflight as task_preflight, autocode_resolver_recovery as resolver_recovery, autocode_visual_runtime as visual_runtime, autocode_visual_profile as visual_profile  # noqa: F401 - compatibility API
     from . import autocode_dependency as dependency, autocode_status_command as status_command, autocode_json_output as json_output, autocode_follow_up as follow_up, autocode_util as util, autocode_stray_writes as stray_writes, autocode_verbose as verbose, autocode_status, autocode_artifacts as artifacts, autocode_report_repair_context as report_repair_context, autocode_report_edits as report_edits, autocode_provider_report_schema as provider_report_schema, autocode_receipt_repair_context as receipt_repair_context, autocode_stuck_repair_context as stuck_repair_context  # noqa: F401 - compatibility API
     from . import autocode_project_delivery as project_delivery
+    from . import autocode_orphan_attempt as orphan_attempt
     from . import autocode_stop as stop_policy, autocode_status as status_records, autocode_readonly_events as readonly_events  # noqa: F401 - compatibility API
     from . import autocode_run_status as run_status, autocode_report_repair_queue as report_repair_queue, autocode_rejection_route as rejection_route, autocode_review_effort as review_effort, autocode_route_fit as route_fit, autocode_report_identity as report_identity
     from . import autocode_source_scope as source_scope, autocode_source_diff as source_diff, autocode_source_snapshot as source_snapshot, autocode_stage_access as stage_access  # noqa: F401 - compatibility API
@@ -94,6 +95,7 @@ except ImportError:
     import autocode_verbose as verbose
     import autocode_status
     import autocode_artifacts as artifacts
+    import autocode_orphan_attempt as orphan_attempt
     import autocode_report_repair_context as report_repair_context
     import autocode_report_edits as report_edits
     import autocode_provider_report_schema as provider_report_schema
@@ -446,6 +448,7 @@ def run_role(
     if stage == "diagnose" and not dry_run:
         resolver_runtime.check_diagnostic_capacity(sys.modules[__name__], state, run_dir)
     attempt = 1 + sum(r.get("stage") == stage and r.get("iteration") == iteration for r in state.get("stages", []))
+    attempt = orphan_attempt.number(state, run_dir, iteration, stage, attempt, (role, route_role), save, dry_run)
     base = artifacts.reserve(run_dir, iteration, stage, attempt)
     output, events, prompt_file = base.with_suffix(".json"), base.with_suffix(".jsonl"), base.with_suffix(".prompt.md")
     prompt_file.parent.mkdir(parents=True, exist_ok=True)

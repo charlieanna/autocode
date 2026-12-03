@@ -496,6 +496,23 @@ class JobFailureTaskRunTests(JobHarness):
             run.retry_job(token)
         self.assertEqual(2, self.count())
 
+    def test_a_finished_attempt_left_without_a_record_does_not_block_the_retry(self):
+        # #4442: an attempt whose provider stopped left its artifacts but no stage record; the next launch took its
+        # number and paused PAUSED_UNCERTAIN_STAGE with no action that could settle it.
+        run = self.start()
+        token = self.paused(run)["job_retry_token"]
+        [archived] = [p for p in (run.run_dir / "iterations").rglob("archived-*") if p.is_dir()]
+        orphan = archived.parent / archived.name.removeprefix("archived-").rsplit("-", 1)[0].replace("-01", "-02")
+        orphan.with_name(orphan.name + ".prompt.md").write_text("an earlier attempt's prompt\n")
+        orphan.with_name(orphan.name + ".jsonl").write_text(json.dumps({"type": "thread.started"}) + "\n")
+        run.env["JOB_MODE"] = "success"
+        self.finished(run.retry_job(token))
+        self.assertEqual(2, self.count())
+        state = json.loads((run.run_dir / "state.json").read_text())
+        [settled] = [r for r in state["stages"] if r.get("orphaned_attempt")]
+        self.assertTrue(settled["interrupted"])
+        self.assertFalse(orphan.with_name(orphan.name + ".jsonl").exists())
+
     def test_t4_retry_rejects_stale_source_revision(self):
         run = self.start()
         token = self.paused(run)["job_retry_token"]

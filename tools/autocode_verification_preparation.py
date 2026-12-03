@@ -19,6 +19,7 @@ from contextvars import ContextVar
 from pathlib import Path
 
 try:
+    from . import autocode_check_outcome as check_outcome
     from . import autocode_command_supervision as commands
     from . import autocode_preparation_source_failure as source_failure
     from . import autocode_process as processes
@@ -29,6 +30,7 @@ try:
     from . import autocode_wrapped_runner as wrapped_runner
     from .autocode_verification_budget import PREPARATION_ALLOWANCE_SECONDS
 except ImportError:
+    import autocode_check_outcome as check_outcome
     import autocode_command_supervision as commands
     import autocode_preparation_source_failure as source_failure
     import autocode_process as processes
@@ -246,6 +248,14 @@ def launch(operation, workspace, out, parameters, *, timeout, env):
         or answer.get("nonce") != admission["nonce"]
     ):
         recovery.hold("preparation worker result does not bind its request")
+    if answer.get("supervision_unavailable"):
+        # The check could not start, so it established nothing about the report it was checking: a check
+        # outcome, never a report rejection that spends the stage's repair allowance (#4463).
+        raise check_outcome.CheckUndetermined(
+            "A check AutoCode runs could not start because process supervision did not admit it: "
+            + str(answer["supervision_unavailable"]),
+            outcome={"outcome": check_outcome.UNDETERMINED, "reason": check_outcome.RUNNER_NOT_STARTED},
+        )
     if "source_refusal" in answer:
         source_failure.rethrow(
             answer,
