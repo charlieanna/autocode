@@ -14,19 +14,25 @@ touches that is not named here.
 
 from __future__ import annotations
 
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 
 class InteractionTiming(TypedDict):
     """The timing record written by interaction_timing and read by the view.
 
     Keep its shape beside RunState so the contract does not import a writer.
+    The display maps carry the first display time of each shown plan token and
+    question id, written only by interaction_timing at the presented boundary
+    and read by the delivery timing record; their absence marks a record begun
+    before per-request displays existed, whose human wait stays unknown.
     """
 
     launched_at: str
     first_question_at: str | None
     first_plan_at: str | None
     first_builder_at: str | None
+    plan_displays: NotRequired[dict[str, str]]
+    question_displays: NotRequired[dict[str, str]]
 
 
 class RequirementsObservationSeal(TypedDict, total=False):
@@ -545,7 +551,8 @@ class RunState(TypedDict, total=False):
     conversation_handoff: Any
     conversation_id: Any
     created_at: Any
-    # Written only by autocode_interaction_timing; read by view/evidence and sweep timing reports.
+    # Written only by autocode_interaction_timing; read by view/evidence, sweep timing
+    # reports and the delivery timing record (autocode_delivery_timing).
     interaction_timing: InteractionTiming
     decisions: Any
     deferred_backlog: Any
