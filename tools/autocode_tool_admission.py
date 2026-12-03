@@ -114,6 +114,15 @@ def failure(error, *, kilo_readonly=False, isolation=None):
         if isinstance(error, containment.SetupCheckTimeout)
         # The plan's command, not the tool: a plan is checked for this before approval (#4015), and resuming
         # this plan pauses here again, since the approved commands do not change.
+        # A relative program (``.venv/bin/python``) is missing from the run's own workspace, not from the host:
+        # a task worktree has no ignored environment (#4424). The plan check sends it to the Planner.
+        else f". The approved plan runs `{error.program}`, which is not in this run's workspace (a task worktree "
+        "has no ignored environment such as .venv); the plan's commands go back to the Planner to name a program "
+        "that exists there"
+        if isinstance(error, toolchain.Unadmitted)
+        and error.missing
+        and "/" in str(error.program)
+        and not str(error.program).startswith("/")
         else f". The approved plan runs `{error.program}`, which is not installed on this host; install it and "
         "resume, or revise the plan's commands with plan feedback"
         if isinstance(error, toolchain.Unadmitted) and error.missing

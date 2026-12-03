@@ -313,6 +313,46 @@ class WorktreeEnvironmentTests(WorkspaceCase):
         self.assertNotIn("not in this task's worktree", event["text"])
 
 
+class UncontainedWorktreeTests(WorkspaceCase):
+    """#4424: every engine runs the plan's commands in the run's workspace, contained or not.
+
+    A Claude Code run in a fresh task worktree approved `.venv/bin/python -m pytest`, which the person's folder has
+    and the worktree does not; every stage then failed and the pause said the program was not installed on this host.
+    """
+
+    worktree = WorktreeEnvironmentTests.worktree
+
+    def test_a_relative_program_missing_from_the_worktree_goes_back_to_the_planner_on_any_engine(self):
+        tree, python = self.worktree()
+        command = ".venv/bin/python -m pytest -q"
+        for engine in ("codex", "opencode"):
+            with self.subTest(engine):
+                current = self.state(engine=engine, allow_uncontained_tools=True)
+                current["workspace"] = str(tree)
+                lifecycle.install_draft(current, plan("python3 -m pytest -q", command), origin="planner_draft")
+                [event] = [e for e in current["user_events"] if e.get("settled_as") == plan_defects.KIND]
+                self.assertIn("C2", event["text"])
+                self.assertNotIn("C1", event["text"])
+                self.assertIn("not in this run's workspace", event["text"])
+                self.assertIn(f"`{python}`", event["text"])
+
+    def test_a_program_the_worktree_has_or_an_absolute_or_bare_program_is_not_questioned(self):
+        tree, python = self.worktree()
+        (tree / "scripts").mkdir()
+        script = tree / "scripts" / "check.sh"
+        script.write_text("#!/bin/sh\nexit 0\n")
+        script.chmod(0o755)
+        # A program the plan adds is in neither checkout before the Builder: never questioned.
+        new = "./scripts/new-check.sh --all"
+        for command in ("./scripts/check.sh", f"{python} -m pytest -q", "python3 -m pytest -q", new):
+            with self.subTest(command):
+                self.assertEqual([], admission.missing_programs(tree, plan(command)))
+                current = self.state(engine="codex")
+                current["workspace"] = str(tree)
+                lifecycle.install_draft(current, plan(command), origin="planner_draft")
+                self.assertEqual([], [e for e in current["user_events"] if e.get("settled_as") == plan_defects.KIND])
+
+
 class PauseTextTests(unittest.TestCase):
     def test_the_pause_names_the_plan_s_program_not_kilo(self):
         unsupported = toolchain.Unadmitted("Contained toolchain discovery does not support uv", "uv")
@@ -323,6 +363,15 @@ class PauseTextTests(unittest.TestCase):
         self.assertNotIn("Restore a qualified Kilo", str(paused))
         missing = toolchain.Unadmitted("Approved tool is unavailable before launch: tox", "tox", missing=True)
         self.assertIn("not installed on this host; install it and resume", str(tool_admission.failure(missing)))
+
+    def test_a_relative_program_missing_from_the_worktree_is_not_blamed_on_the_host(self):
+        # #4424: `.venv/bin/python` exists in the person's folder; the run's fresh worktree has no ignored files.
+        missing = toolchain.Unadmitted(
+            "Approved tool is unavailable before launch: .venv/bin/python", ".venv/bin/python", missing=True
+        )
+        text = str(tool_admission.failure(missing))
+        self.assertIn("not in this run's workspace", text)
+        self.assertNotIn("not installed on this host", text)
 
 
 if __name__ == "__main__":

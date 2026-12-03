@@ -93,17 +93,7 @@ def contained(settings) -> bool:
 def refusals(workspace, body, environment=None) -> list[tuple[str, str, str]]:
     """(criterion id, command, refusal) for each criterion command the boundary does not admit."""
     environment = tool_admission.environment() if environment is None else environment
-    rows: list[tuple[str, str]] = []
-    for row in (body or {}).get("acceptance_criteria") or []:
-        if not isinstance(row, dict) or row.get("human_review"):
-            continue
-        try:
-            rows.extend(
-                (str(row.get("id", "")), command)
-                for command in verification_plan.commands(row.get("verification_method", ""))
-            )
-        except ValueError:
-            continue  # the plan check owns a method it cannot read
+    rows = _criterion_commands(body)
     key = (str(workspace), tuple(rows), environment.get("PATH", ""))
     if key not in _ANSWERS:
         _ANSWERS[key] = _refused(workspace, rows, environment)
@@ -170,6 +160,7 @@ def question(found, workspace=None) -> dict:
         f"is `{path}`, which the boundary admits by that absolute path."
         for name, path in programs.items()
     )
+    missing = all("does not exist in this run's workspace" in error for _ident, _command, error in found)
     return {
         "id": QUESTION_ID,
         "kind": "plan_defect",
@@ -177,7 +168,10 @@ def question(found, workspace=None) -> dict:
         "delegable": False,
         "convention_ref": "",
         "question": (
-            f"{', '.join(ids)} {'runs' if len(ids) == 1 else 'run'} {', '.join(commands)}, which this run's "
+            f"{', '.join(ids)} {'runs' if len(ids) == 1 else 'run'} {', '.join(commands)}, whose program is not in "
+            f"this run's workspace.{where} Which command runs these checks with a program that exists there?"
+            if missing
+            else f"{', '.join(ids)} {'runs' if len(ids) == 1 else 'run'} {', '.join(commands)}, which this run's "
             f"tool boundary does not admit.{where} Which command runs these checks with a program it admits?"
         ),
         "why": (
@@ -192,14 +186,58 @@ def question(found, workspace=None) -> dict:
     }
 
 
+def _criterion_commands(body) -> list[tuple[str, str]]:
+    rows: list[tuple[str, str]] = []
+    for row in (body or {}).get("acceptance_criteria") or []:
+        if not isinstance(row, dict) or row.get("human_review"):
+            continue
+        try:
+            rows.extend(
+                (str(row.get("id", "")), command)
+                for command in verification_plan.commands(row.get("verification_method", ""))
+            )
+        except ValueError:
+            continue  # the plan check owns a method it cannot read
+    return rows
+
+
+def missing_programs(workspace, body) -> list[tuple[str, str, str]]:
+    """(criterion id, command, reason) for each relative program the main checkout has and ``workspace`` lacks.
+
+    Every engine runs the plan's commands in the run's own workspace, contained or not. A task worktree is a
+    fresh checkout without the person's ignored environment, so ``.venv/bin/python`` the person's folder has is
+    not there, and every stage that runs it fails (#4424). Observed, not guessed: the program is an executable
+    in the main checkout (``main_checkout_programs``) and is not one in the workspace the stages run in. A
+    program the plan itself adds (``./scripts/check.sh``) is in neither before the Builder, so it is never
+    questioned. The Planner is told the main checkout's path and corrects the plan.
+    """
+    root = Path(workspace)
+    rows = []
+    for ident, command in _criterion_commands(body):
+        try:
+            words = toolchain.program_words(command)
+        except ValueError:
+            continue
+        name = words[0] if words else ""
+        if not name or "/" not in name or Path(name).is_absolute():
+            continue
+        candidate = root / name
+        if not (candidate.is_file() and os.access(candidate, os.X_OK)):
+            rows.append((ident, command, f"`{name}` does not exist in this run's workspace {root}"))
+    elsewhere = main_checkout_programs(workspace, rows)
+    return [row for row in rows if toolchain.program_words(row[1])[0] in elsewhere]
+
+
 def defect(state: RunState, body):
-    """The plan-defect question for criterion commands the boundary would refuse, or None."""
-    if not contained(state.get("settings")):
-        return None
+    """The plan-defect question for criterion commands the run's stages could not start, or None.
+
+    A contained run checks every command with the boundary's own admission. Any other run checks what it can
+    observe without one: a relative program that is not in the run's workspace (#4424).
+    """
     workspace = state.get("workspace")
     if not workspace or not Path(workspace).is_dir():
         return None
-    found = refusals(workspace, body)
+    found = refusals(workspace, body) if contained(state.get("settings")) else missing_programs(workspace, body)
     return question(found, workspace) if found else None
 
 
@@ -224,7 +262,7 @@ def reopen(state: RunState) -> bool:
     except ImportError:
         import autocode_goals as goals
     contract.update(approval_status="draft", approval_event=None)
-    goals.invalidate(state, "The approved plan runs a program the tool boundary does not admit (#4015)")
+    goals.invalidate(state, "The approved plan runs a program its stages cannot start (#4015, #4424)")
     planning_cycle.internal_answer_restart(state)
     run_status.running(
         state,
