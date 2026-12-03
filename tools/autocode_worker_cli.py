@@ -54,6 +54,8 @@ def inspect(launch_id, *, services=None):
             reason = "The host rebooted; inspect retained attempts through the run status"
         elif record["request"]["source"] != binding.runtime_identity():
             reason = "The controller runtime changed; no automatic adoption or replay is allowed"
+        elif record["phase"] == "prepared":
+            reason = "It was not dispatched; the current offer may be submitted again"
         elif bound:
             checkpoint = util.read_object(Path(bound["run_dir"]) / "state.json")
             execution = checkpoint.get("execution") or {}
@@ -111,21 +113,41 @@ def launch(workspace, run_dir, argv, *, checkpoint=None, request_id=None, servic
         authority_hash=authority,
     )
     root = binding.storage()
-    record, _ = records.prepare(root, wanted)
-    if record["dispatch_count"]:
-        return inspect(record["id"], services=services)
+    # Reconcile an identical retained receipt before any write or admission check.
+    retained = root / (records.identity(wanted) + ".json")
+    if root.exists() and (retained.exists() or retained.is_symlink()):
+        prior = records.read(root, records.identity(wanted))
+        if prior["request"] != wanted:
+            raise ValueError("Durable request ID already names different content")
+        if prior["dispatch_count"]:
+            return inspect(prior["id"], services=services)
     if fresh:
         if run_dir.parent != workspace / ".autocode" / "runs" or run_dir.exists():
-            raise ValueError("New durable runs require a fresh immediate run destination")
+            raise ValueError("New durable runs require a fresh immediate run destination; refresh the view")
     else:
         state = util.read_object(run_dir / "state.json")
         if state.get("workspace") != str(workspace) or util.digest(state) != checkpoint:
             raise ValueError("Durable action checkpoint or workspace is stale; refresh the view")
         saved = state.get("execution") or {}
         if saved.get("mode") != "durable_local" or saved.get("runtime") != wanted["source"]:
-            raise ValueError("Legacy or changed-runtime runs cannot silently acquire durable execution")
-    if not (services or service.UserServices()).capability()["available"]:
-        raise service.ServiceUnavailable("Durable execution is unavailable; no launch was attempted")
+            raise ValueError(
+                "Legacy or changed-runtime runs cannot silently acquire durable execution; refresh the view"
+            )
+    capability = (services or service.UserServices()).capability()
+    if not capability.get("available"):
+        reason = capability.get("reason")
+        if isinstance(reason, str) and reason:
+            raise service.ServiceUnavailable(
+                "Durable execution is unavailable: "
+                + reason
+                + "; the ordinary owned mode is still available; no launch was attempted"
+            )
+        raise service.ServiceUnavailable(
+            "Durable execution is unavailable; the ordinary owned mode is still available; no launch was attempted"
+        )
+    record, _ = records.prepare(root, wanted)
+    if record["dispatch_count"]:
+        return inspect(record["id"], services=services)
     record, dispatch = records.begin_dispatch(root, record["id"], record["request_hash"])
     if dispatch:
         # The sealed receipt is retained even if manager access disappeared.

@@ -28,7 +28,9 @@ BOOT = Path("/proc/sys/kernel/random/boot_id")
 GUEST = "/opt/autocode"
 USER = "autocode"
 ACCELERATOR = "tcg"
-COORDINATOR_SECONDS = 22 * 60
+# 32 minutes since 2026-12-03 (#4380): the guest reached the held Tester 364 seconds into a 372-second
+# preparation allowance under 22, as the fixture task now runs more stages before its Tester.
+COORDINATOR_SECONDS = 32 * 60
 RESERVES = {"reboot_request": 45, "reboot": 300, "inspection": 135, "diagnostics": 45, "cleanup": 15}
 TRANSPORT_SECONDS = 15
 TRACE_FIELDS = {
@@ -343,13 +345,14 @@ class VM:
     def ssh(self, args, *, timeout=15, check=True):
         if self.deadline is not None:
             timeout = remaining_timeout(self.deadline, timeout)
-        return subprocess.run(
-            ["ssh", *self.ssh_options, "-p", str(self.port), f"{USER}@127.0.0.1", shlex.join(args)],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=check,
-        )
+        command = ["ssh", *self.ssh_options, "-p", str(self.port), f"{USER}@127.0.0.1", shlex.join(args)]
+        reply = subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False)
+        if check and reply.returncode:
+            # The guest's own account of a failed phase is the only evidence the job log keeps.
+            print(f"guest command exited {reply.returncode}; its stderr ends:", file=sys.stderr)
+            print(reply.stderr[-6000:], file=sys.stderr)
+            raise subprocess.CalledProcessError(reply.returncode, command, reply.stdout, reply.stderr)
+        return reply
 
     def wait(self, args, *, seconds, changed_boot=None):
         deadline = time.monotonic() + seconds

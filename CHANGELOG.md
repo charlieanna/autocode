@@ -24,6 +24,9 @@ PR template asks for an entry here; a change without one is incomplete.
   sign-in they need, and answer a stopped stage's `route-` question itself on a signed-in subscription. Setup
   also names the backend the runner takes (a signed-in Claude Code, then Codex, before OpenCode) instead of
   OpenCode first (#4440).
+- **The skill says what an agent does with setup's `agents` list.** It reports a coding agent without
+  AutoCode in one line and leaves adding it to `autocode setup` in the person's terminal; it never runs the
+  listed command, edits an agent's config or imports AutoCode's modules to do what no step offers.
 - **A repeated regression proof is reused (#4381).** A retried Tester on an unchanged candidate reuses the
   saved PASS proof on any runtime the base-suite cache trusts (a global interpreter, Go, npm), not only an
   isolated virtualenv, and on a feature whose new test cannot load on the original code; one rule,
@@ -53,6 +56,10 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Changed
 
+- **The Builder's cleanup pass runs and is recorded (#4477).** The runner reads each Builder attempt's own
+  events: an attempt that edited files and ran no `git diff` after its last edit goes back to the Builder once
+  per task, its work kept, with a note asking for the pass. Each pass is recorded under `builder_diff_reviews`.
+  New runs only; nothing is refused.
 - **Simplification moves upstream of the completion review (owner decision 2026-12-03).** The Planner,
   Plan Reviewer and Builder read one simplicity rule (fewest files, no single-use helpers, no unrequested
   shims, fallbacks, wrappers, flags or speculative error handling); the planning stages name tempting
@@ -128,6 +135,19 @@ PR template asks for an entry here; a change without one is incomplete.
   took longer than one slice. The slice-budget pause now names `--max-milestone-seconds`, not a plain resume. A
   Resolver offer to raise a suite, tool or stage timeout is taken by AutoCode within the run's total time limit
   and recorded, at most twice a run, instead of being asked.
+- **Reconnecting to a durable run no longer stops its controller from starting (#4467).** A person who listed
+  a run's launches (`worker launches`) or repeated a launch whose reply was lost, while the dispatched controller
+  started, had that command read as a second runner: the controller refused with "Existing run process ... is
+  active" and the launch never bound. Subcommands that only read, list or dispatch runs are now read as viewers,
+  as the chat and agent clients already were; `worker execute`, which becomes the controller, is still a runner.
+- **A refused durable launch says why and leaves no receipt (#4380).** On a host whose user service manager
+  can't be reached, `autocode worker launch` and the client now name the reason and say the ordinary owned mode
+  still works, instead of only "Durable execution is unavailable". A refused request (no service manager, a stale
+  checkpoint, a destination that isn't fresh, a legacy run) no longer leaves a receipt that `worker launches`
+  listed as "do not replay", and a receipt that was received but never dispatched now says the current offer may
+  be submitted again. Repeating a request that was already dispatched still returns that launch, even while the
+  capability is refused. SSH disconnect, lost reply, two-session, worker-loss and unsupported-host cases now run
+  on the real-host CI job ([qualification](docs/bugs/2026-12-02-remote-cli-ssh-qualification.md)).
 - **A progressive run's first Builder starts after its own acceptance tests (#4434).** A spec-first plan saves
   its acceptance tests after the task is assigned, and that change refused the first Builder launch, so every
   progressive run paused `PAUSED_PROGRESSIVE_AUTHORITY` for the person. The launch now excuses exactly the

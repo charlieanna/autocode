@@ -222,7 +222,7 @@ class RebootOracleTests(unittest.TestCase):
 
 class PreparationBudgetTests(unittest.TestCase):
     def test_actual_remaining_time_reserves_every_later_phase(self):
-        assigned = vm.preparation_allowance(1320, 485)
+        assigned = vm.preparation_allowance(1320, 485)  # a 22-minute cap with 485 seconds spent
         self.assertEqual(
             {"reboot_request": 45, "reboot": 300, "inspection": 135, "diagnostics": 45, "cleanup": 15},
             assigned["reserves"],
@@ -314,7 +314,7 @@ class PreparationBudgetTests(unittest.TestCase):
 class GuestPreparationTests(unittest.TestCase):
     def test_one_guest_deadline_covers_every_command_without_resetting(self):
         clock = {"now": 100.0}
-        budget = guest.Budget(20, clock=lambda: clock["now"])
+        budget = guest.Budget(guest.CALL_SECONDS + 5, clock=lambda: clock["now"])
 
         def command(args, **kwargs):
             clock["now"] += 8
@@ -323,10 +323,12 @@ class GuestPreparationTests(unittest.TestCase):
         with mock.patch.object(guest.subprocess, "run", side_effect=command) as run:
             guest.run_bounded(["fixture", "one"], budget, env={}, operation="one")
             guest.run_bounded(["fixture", "two"], budget, env={}, operation="two")
-            clock["now"] = 120
+            clock["now"] = 100 + guest.CALL_SECONDS + 5
             with self.assertRaises(guest.PublicFailure):
                 guest.run_bounded(["fixture", "three"], budget, env={}, operation="three")
-        self.assertEqual([15, 12], [row.kwargs["timeout"] for row in run.call_args_list])
+        # The first call gets the per-call ceiling; the second only what the one deadline has left.
+        expected = [guest.CALL_SECONDS, guest.CALL_SECONDS + 5 - 8]
+        self.assertEqual(expected, [row.kwargs["timeout"] for row in run.call_args_list])
         self.assertEqual(2, run.call_count)
 
     def test_invalid_guest_budgets_cannot_authorize_commands(self):
@@ -709,14 +711,18 @@ class CoordinatorSafetyTests(unittest.TestCase):
                 self.assertEqual("passed", phases["outcome"])
             if elapsed_before_prepare is not None:
                 assigned = json.loads((evidence / "preparation-budget.json").read_text())
-                self.assertEqual(0.0 if no_budget else 295.0, assigned["ssh_seconds"])
-                self.assertEqual(0.0 if no_budget else 280.0, assigned["guest_seconds"])
+                # What remains of the coordinator's cap after the 540 reserved seconds, less 15 for transport.
+                left = vm.COORDINATOR_SECONDS - elapsed_before_prepare - 540
+                self.assertEqual(0.0 if no_budget else left, assigned["ssh_seconds"])
+                self.assertEqual(0.0 if no_budget else left - 15, assigned["guest_seconds"])
 
     def test_invalid_baseline_preserves_captured_preparation_progress(self):
         self.completed_fixture_with_cleanup(fails=False, invalid_baseline=True)
 
     def test_exhausted_preparation_budget_never_starts_prepare(self):
-        self.completed_fixture_with_cleanup(fails=False, elapsed_before_prepare=900.0, no_budget=True)
+        # Less than the reserved 540 seconds plus transport remain.
+        elapsed = float(vm.COORDINATOR_SECONDS - 540)
+        self.completed_fixture_with_cleanup(fails=False, elapsed_before_prepare=elapsed, no_budget=True)
 
     def test_preparation_uses_actual_remaining_budget(self):
         self.completed_fixture_with_cleanup(fails=False, elapsed_before_prepare=485.0)
@@ -754,11 +760,28 @@ class CoordinatorSafetyTests(unittest.TestCase):
         machine = vm.VM(Path("/ci/private"), 22222, "guest-instance", "outer-boot")
         supplied = ["echo", "literal; reboot"]
         with mock.patch.object(vm.subprocess, "run") as run:
+            run.return_value.returncode = 0
             machine.ssh(supplied)
         argv = run.call_args.args[0]
         self.assertEqual(["autocode@127.0.0.1", shlex.join(supplied)], argv[-2:])
         self.assertIn("StrictHostKeyChecking=yes", argv)
         self.assertNotIn("shell", run.call_args.kwargs)
+
+    def test_a_failed_guest_command_keeps_its_stderr_in_the_job_log(self):
+        import io
+        from contextlib import redirect_stderr
+        from pathlib import Path
+
+        machine = vm.VM(Path("/ci/private"), 22222, "guest-instance", "outer-boot")
+        failed = vm.subprocess.CompletedProcess([], 1, stdout="", stderr="guest: the fixture could not start\n")
+        logged = io.StringIO()
+        with mock.patch.object(vm.subprocess, "run", return_value=failed), redirect_stderr(logged):
+            with self.assertRaises(vm.subprocess.CalledProcessError) as raised:
+                machine.ssh(["prepare"])
+        self.assertIn("guest: the fixture could not start", logged.getvalue())
+        self.assertEqual("guest: the fixture could not start\n", raised.exception.stderr)
+        with mock.patch.object(vm.subprocess, "run", return_value=failed):
+            self.assertIs(failed, machine.ssh(["probe"], check=False))
 
 
 if __name__ == "__main__":

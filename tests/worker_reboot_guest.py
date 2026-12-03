@@ -121,6 +121,12 @@ def handle() -> dict:
     return json.loads((FIXTURE / "handle.json").read_text())
 
 
+# One public CLI call's ceiling inside the shared deadline. 60 seconds since 2026-12-03 (#4380): the
+# guest runs without hardware acceleration, where AutoCode's own start takes about 10 seconds, and a
+# `worker launch` passed 15 seconds there.
+CALL_SECONDS = 60.0
+
+
 class Budget:
     """One wall deadline for a guest phase, including fixture imports and reads."""
 
@@ -139,7 +145,7 @@ class Budget:
         remaining = self.remaining()
         if remaining <= 0:
             raise TimeoutError("The guest operation budget expired")
-        return min(15.0, remaining)
+        return min(CALL_SECONDS, remaining)
 
     def pause(self) -> None:
         time.sleep(min(0.05, self.timeout()))

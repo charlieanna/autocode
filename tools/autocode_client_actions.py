@@ -153,6 +153,9 @@ def worker_transport(execution: dict, argv: list[str], workspace: Path, run_dir:
     prefix = execution.get("next_command")
     if fresh:
         if execution.get("id") != "durable_local" or execution.get("available") is not True:
+            reason = execution.get("reason")
+            if isinstance(reason, str) and reason:
+                raise ClientGap("Durable execution is unavailable on this host: " + reason)
             raise ClientGap("Durable execution is unavailable on this host")
         wanted = [
             "autocode",

@@ -15,7 +15,7 @@ concurrency:
 jobs:
   disposable-guest:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -46,7 +46,7 @@ jobs:
             "$RUNNER_TEMP/autocode-c4-noble-amd64.img" | sha256sum --check -
       - name: Qualify one literal guest reboot with offline providers
         run: |
-          timeout --signal=TERM --kill-after=15s 22m \
+          timeout --signal=TERM --kill-after=15s 32m \
             .venv/bin/python -m tests.worker_reboot_vm \
             --image "$RUNNER_TEMP/autocode-c4-noble-amd64.img"
       - uses: actions/upload-artifact@v4
