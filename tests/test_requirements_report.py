@@ -113,3 +113,70 @@ class RequirementsReportTests(unittest.TestCase):
         state["goal_contract"] = {"revision": 2, "hash": "turn2", "body": {}}
         with self.assertRaises(ValueError):
             self.load(self.raw(), state)
+
+    def test_synonymous_assumption_keys_and_non_inferable_promotion(self):
+        """#4393: alias keys map to text and non-inferable assumptions promote to blocking open_questions."""
+        for alias in ("statement", "assumption", "description", "summary"):
+            with self.subTest(alias=alias):
+                value = report(
+                    intended_outcome="Export CSV",
+                    required_behaviors=["Export rows"],
+                    acceptance_tests=["Rows exported"],
+                    open_questions=[],
+                )
+                value["proposed_assumptions"] = [
+                    {
+                        "id": "A1",
+                        alias: "Use UTF-8 encoding",
+                        "kind": "inferable",
+                        "category": "behavior",
+                        "convention_ref": "cli.py:1",
+                        "rationale": "Standard encoding",
+                        "supports": ["R1"],
+                    }
+                ]
+                loaded, record = self.load(value, {"task": "Export CSV", "settings": {}, "stages": []})
+                self.assertEqual("Use UTF-8 encoding", loaded["proposed_assumptions"][0]["text"])
+                self.assertNotIn(alias, loaded["proposed_assumptions"][0])
+                self.assertIn("proposed_assumptions.text", record["defaulted_fields"])
+
+        # Non-inferable category promotes mechanically to a blocking open decision question and updates audit.
+        value = report(
+            intended_outcome="Export CSV",
+            required_behaviors=["Export rows"],
+            acceptance_tests=["Rows exported"],
+            open_questions=[],
+        )
+        value["ambiguity_audit"] = {
+            "outcome_scope": {"status": "specified_in_source", "refs": ["task"]},
+            "inputs_and_edge_cases": {"status": "not_applicable", "refs": []},
+            "error_and_failure_behavior": {"status": "not_applicable", "refs": []},
+            "compatibility_and_callers": {"status": "not_applicable", "refs": []},
+            "ux_and_output_contract": {"status": "not_applicable", "refs": []},
+            "state_and_side_effects": {"status": "not_applicable", "refs": []},
+        }
+        value["proposed_assumptions"] = [
+            {
+                "id": "A1",
+                "statement": "Delete old files automatically",
+                "kind": "inferable",
+                "category": "external_side_effect",
+                "convention_ref": "",
+                "rationale": "Avoid stale artifacts",
+                "supports": ["R1"],
+            }
+        ]
+        loaded, record = self.load(value, {"task": "Export CSV", "settings": {}, "stages": []})
+        self.assertEqual([], loaded["proposed_assumptions"])
+        self.assertEqual(1, len(loaded["open_questions"]))
+        promoted = loaded["open_questions"][0]
+        self.assertEqual("Q_A1", promoted["id"])
+        self.assertEqual("decision", promoted["kind"])
+        self.assertEqual("external_side_effect", promoted["category"])
+        self.assertFalse(promoted["delegable"])
+        self.assertIn("Delete old files automatically", promoted["question"])
+        self.assertEqual(
+            {"status": "open_question", "refs": ["Q_A1"]},
+            loaded["ambiguity_audit"]["state_and_side_effects"],
+        )
+        self.assertIn("proposed_assumptions.promoted_to_open_questions", record["defaulted_fields"])

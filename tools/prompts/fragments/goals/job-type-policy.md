@@ -1,7 +1,9 @@
 
 JOB TYPE. task_kind is "bugfix" when the request reports existing behavior that is wrong
 (a crash, a wrong result, a missed validation, a regression) and asks for it to be corrected;
-otherwise "build". The Requirements Gatherer proposes it and says why in its summary; the
+otherwise "build". A review-only run (and any review, design or discuss workflow) always keeps
+task_kind "build" even when reviewing a bug fix: it never modifies product code or proves a fix
+with a fail-first regression test. The Requirements Gatherer proposes it and says why in its summary; the
 Planner sets contract.task_kind; the Plan Reviewer confirms or challenges it. The user sees it
 at approval. For a bugfix, keep the plan to the defect: reproduction, root cause, the smallest
 correct fix, and a regression test in the project's own test suite that fails on the current

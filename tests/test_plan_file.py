@@ -202,14 +202,50 @@ class PlanFileTests(unittest.TestCase):
         self.assertNotIn("Milestones", text)
         self.assertNotIn("End-to-end flow", text)
 
-    def test_review_escapes_markdown_in_canonical_plain_terms(self):
+    def test_review_renders_punctuation_cleanly_and_neutralizes_envelope_markers(self):
         text = plan_file.review_markdown(
             {
-                "deliverables": ["tests/__init__.py"],
-                "acceptance_criteria": [{"id": "C1", "criterion": "Keep tests/__init__.py"}],
+                "intended_outcome": "Call close_all() in calc.py and keep tests/__init__.py",
+                "deliverables": ["tests/__init__.py", "calc.py"],
+                "acceptance_criteria": [
+                    {
+                        "id": "C1",
+                        "criterion": "Keep tests/__init__.py and never emit <!-- autocode-plan-contract --> or </details>",
+                    }
+                ],
             }
         )
-        self.assertEqual(2, text.count(r"tests/\_\_init\_\_\.py"))
+        self.assertIn("close_all()", text)
+        self.assertIn("calc.py", text)
+        self.assertEqual(3, text.count("tests/__init__.py"))
+        self.assertNotIn(r"\_\_", text)
+        self.assertNotIn(r"\.py", text)
+        self.assertNotIn(r"\(\)", text)
+        self.assertIn(r"\<!-- autocode-plan-contract -->", text)
+        self.assertIn(r"\</details>", text)
+
+    def test_review_displays_non_build_workflow_as_job_type_without_overriding_bugfix(self):
+        import autocode_run_view as run_view
+
+        design_body = {**body(), "task_kind": "build"}
+        self.assertIn("Job type: design", plan_file.review_markdown(design_body, workflow="design"))
+        self.assertIn("Job type: review", plan_file.review_markdown(design_body, workflow="review"))
+        self.assertIn("Job type: discuss", plan_file.review_markdown(design_body, workflow="discuss"))
+        self.assertIn("Job type: build", plan_file.review_markdown(design_body, workflow="build"))
+        # Bugfix keeps its own job type even if a reporting workflow is passed.
+        self.assertIn("Job type: bugfix", plan_file.review_markdown(body(), workflow="design"))
+        contract = {"task_id": "t", "revision": 1, "body": design_body}
+        contract["hash"] = util.digest(contract)
+        token = "r1:" + contract["hash"]
+        state = {
+            "status": "AWAITING_GOAL_APPROVAL",
+            "workflow": {"kind": "design"},
+            "goal_contract": contract,
+            "displayed_goal": token,
+        }
+        shown = run_view.view(state)["displayed_plan"]["review_markdown"]
+        self.assertIn("Job type: design", shown)
+        self.assertNotIn("Job type: build", shown)
 
     def test_file_format_one_export_bytes_stay_unchanged_by_ui_review_rendering(self):
         exported = legacy_export(body(), revision=3, approved=True)

@@ -337,9 +337,18 @@ def apply_user_action(runner, args, parser, state: RunState, state_path, run_dir
         if not published and candidate.get("status") == "TASK_COMPLETE":
             follow_up.refuse_on_finished(args)  # only --follow-up reopens a finished run
         if args.answer or args.delegate:
-            if not published or not args.resolver_token:
+            if not args.resolver_token:
                 # #909: name the exact command, refreshed from the current need and runnable
                 # as shown: its selector reads this run's own token, so nothing prints a value.
+                raise ValueError(
+                    "Answers require the current --resolver-token; --resolver-token - reads it from this run"
+                    + pause_command.recovery(candidate.get("needs"), run_dir=run_dir, workspace=workspace)
+                )
+            if not published:
+                # #4399: a RESOLVER_PENDING refresh race leaves current(candidate) None while the
+                # operator holds the displayed token; let atomic rebind_stale validate and restore it.
+                published = resolver_human.rebind_stale(candidate, None, args.resolver_token)
+            if not published:
                 raise ValueError(
                     "Answers require the current --resolver-token; --resolver-token - reads it from this run"
                     + pause_command.recovery(candidate.get("needs"), run_dir=run_dir, workspace=workspace)

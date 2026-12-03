@@ -156,8 +156,9 @@ class EntryStage(unittest.TestCase):
             )
             self.assertFalse(adaptive.requirements_judge_clarity(pinned))
 
-            # 2. Round 1 person-facing open_questions seal "vague" even if report says "clear",
-            # and Round 2 cannot overwrite it back to "clear".
+            # 2. Round 1 person-facing open_questions record initial_clarity="vague" even if report says "clear";
+            # once the person answers, Requirements re-judges clarity (#4414) and refreshes clarity="clear"
+            # while keeping initial_clarity="vague" for telemetry.
             multi = fresh_state("Make the dashboard better.")
             workflows.begin_requirements(multi)
             q1 = {
@@ -185,9 +186,11 @@ class EntryStage(unittest.TestCase):
                 queue=mock.Mock(),
             )
             self.assertEqual("vague", multi["workflow"]["clarity"])
+            self.assertEqual("vague", multi["workflow"]["initial_clarity"])
             self.assertFalse(adaptive.requirements_judge_clarity(multi))
             multi["pending_questions"] = [q1]
             goals.answer(multi, "Q1", "CLI table")
+            self.assertTrue(adaptive.requirements_judge_clarity(multi))
             handoff.accept(
                 multi,
                 base_report(multi, clarity="clear"),
@@ -195,7 +198,9 @@ class EntryStage(unittest.TestCase):
                 check_code_refs=mock.Mock(),
                 queue=mock.Mock(),
             )
-            self.assertEqual("vague", multi["workflow"]["clarity"])
+            self.assertEqual("clear", multi["workflow"]["clarity"])
+            self.assertEqual("vague", multi["workflow"]["initial_clarity"])
+            self.assertFalse(adaptive.requirements_judge_clarity(multi))
 
             # 3. A conversational "hi" opener does not seal clarity before the real request arrives.
             greeting = fresh_state("hi", spec_first=True)

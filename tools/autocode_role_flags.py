@@ -15,6 +15,34 @@ except ImportError:
     import autocode_route_fit as route_fit
 
 
+def add_planning_arguments(parser) -> None:
+    """Add the independent planning and Resolver route flags."""
+    role_efforts = route_fit.VARIANT_CHOICES
+    parser.add_argument(
+        *names.spellings("--glm-reasoning-effort"),
+        dest="planner_reasoning_effort",
+        choices=role_efforts,
+        help="Override planner draft and revision reasoning effort",
+    )
+    for role, model_help, effort_help in (
+        (
+            "requirements",
+            "Independent requirements-gatherer model for the saved engine",
+            "independent requirements-gatherer",
+        ),
+        ("resolver", "Override the saved Resolver model without changing its engine", "the saved Resolver"),
+        (
+            "plan-reviewer",
+            "Override the independent plan-reviewer model for the saved engine",
+            "independent plan-reviewer",
+        ),
+    ):
+        parser.add_argument(f"--{role}-model", help=model_help)
+        parser.add_argument(
+            f"--{role}-reasoning-effort", choices=role_efforts, help=f"Override {effort_help} reasoning effort"
+        )
+
+
 def add_arguments(parser, default_models, role_models, efforts) -> None:
     """Add the per-task Planner, Builder, Tester and Completion Reviewer model, provider and effort flags."""
     for role, model in role_models.items():

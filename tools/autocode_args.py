@@ -45,7 +45,6 @@ try:
     from . import autocode_review_only as review_only
     from . import autocode_role_flags as role_flags
     from . import autocode_role_transport as role_transport
-    from . import autocode_route_fit as route_fit
     from . import autocode_run_finder as run_finder
     from . import autocode_skip_requirements as skip_requirements
     from . import autocode_subcommands as subcommands
@@ -78,7 +77,6 @@ except ImportError:
     import autocode_review_only as review_only
     import autocode_role_flags as role_flags
     import autocode_role_transport as role_transport
-    import autocode_route_fit as route_fit
     import autocode_run_finder as run_finder
     import autocode_skip_requirements as skip_requirements
     import autocode_subcommands as subcommands
@@ -147,6 +145,14 @@ def commands_help() -> str:
         width=78,
         break_on_hyphens=False,
     )
+
+
+class _PlaceAction(argparse.Action):  # last-flag-wins for --in-place / --build-in-worktree (#4392)
+    def __init__(self, option_strings, dest, **kwargs):
+        super().__init__(option_strings, dest, nargs=0, default=False, **kwargs)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        namespace.in_place, namespace.build_in_worktree = True, self.dest == "build_in_worktree"
 
 
 def build_parser(unit, default_models) -> argparse.ArgumentParser:
@@ -219,12 +225,12 @@ def build_parser(unit, default_models) -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--in-place",
-        action="store_true",
+        action=_PlaceAction,
         help="Use this checkout directly; otherwise new tasks get independent worktrees from HEAD",
     )
     parser.add_argument(
         "--build-in-worktree",
-        action="store_true",
+        action=_PlaceAction,
         help="Gather requirements in this checkout, then plan and build in a new task worktree and branch from HEAD",
     )
     parser.add_argument(
@@ -346,32 +352,8 @@ def build_parser(unit, default_models) -> argparse.ArgumentParser:
         "Automatic by default, with fixed-route fallback when selection is unavailable; explicitly enabling it refuses instead. See "
         "`autocode models --selection` first",
     )
-    role_efforts = route_fit.VARIANT_CHOICES
-    parser.add_argument(
-        *names.spellings("--glm-reasoning-effort"),
-        dest="planner_reasoning_effort",
-        choices=role_efforts,
-        help="Override planner draft and revision reasoning effort",
-    )
-    parser.add_argument("--requirements-model", help="Independent requirements-gatherer model for the saved engine")
-    parser.add_argument(
-        "--requirements-reasoning-effort",
-        choices=role_efforts,
-        help="Override independent requirements-gatherer reasoning effort",
-    )
-    parser.add_argument("--resolver-model", help="Override the saved Resolver model without changing its engine")
-    parser.add_argument(
-        "--resolver-reasoning-effort", choices=role_efforts, help="Override the saved Resolver reasoning effort"
-    )
+    role_flags.add_planning_arguments(parser)
     autopilot.stuck.add_arguments(parser)
-    parser.add_argument(
-        "--plan-reviewer-model", help="Override the independent plan-reviewer model for the saved engine"
-    )
-    parser.add_argument(
-        "--plan-reviewer-reasoning-effort",
-        choices=role_efforts,
-        help="Override independent plan-reviewer reasoning effort",
-    )
 
     verification_config.add_arguments(parser)
     package_scope.add_arguments(parser)
@@ -624,9 +606,10 @@ def build_parser(unit, default_models) -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--stage-model",
+        action="append",
         nargs=3,
         metavar=("STAGE", "MODEL", "EFFORT"),
-        help="Change the model and reasoning level one stage runs in this saved run, between stages",
+        help="Change the model and reasoning level a stage runs in this saved run, between stages (repeatable for atomic swaps)",
     )
     parser.add_argument(
         "--feedback",
@@ -1008,11 +991,8 @@ def _find_run(parser, args, explicit, resume_only, flags):
     if resume_only and new_run:
         parser.error(f"autocode resume continues a saved run; {new_run[0]} only applies to a new one")
     if args.run_dir is not None:
-        if "workspace" not in explicit:
-            # The run's own checkout, so the run can be named from any directory.
-            checkout = run_finder.checkout_of(args.run_dir)
-            if checkout is not None:
-                args.workspace = checkout
+        if "workspace" not in explicit and (checkout := run_finder.checkout_of(args.run_dir)) is not None:
+            args.workspace = checkout  # The run's own checkout, so the run can be named from any directory.
         return None
     given = [flag for flag, present in user_actions(args).items() if present]
     if args.task is not None or new_run or len(given) > 1:

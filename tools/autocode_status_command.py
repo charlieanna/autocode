@@ -295,14 +295,13 @@ def render(runner, state: "RunState", args, workspace, run_dir, *, design_input_
     except ImportError:
         import autocode_evidence_export as evidence_export
     if isinstance(state.get("evidence_export"), dict):
+        export_error = cast(dict, state["evidence_export"]).get("error")
+        acct = (public_view.get("usage") or {}).get("accounting")
         public_view["evidence_report"] = evidence_export.read(
             run_dir,
             state["evidence_export"],
-            expected_binding=(
-                None
-                if cast(dict, state["evidence_export"]).get("error")
-                else evidence_export.binding(state, (public_view.get("usage") or {}).get("accounting"))
-            ),
+            expected_binding=None if export_error else evidence_export.binding(state, acct),
+            legacy_binding=None if export_error else evidence_export.binding(state, acct, include_backend=False),
             current=completion_current is True and (inspected is None or inspected["freshness"] == "current"),
             include=getattr(args, "inspect_evidence", False),
         )

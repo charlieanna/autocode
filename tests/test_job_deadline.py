@@ -75,6 +75,23 @@ class PlanTests(unittest.TestCase):
         self.assertIn("on 2 longer deadlines on the same model", job_deadline.exhausted("Investigator", 2))
         self.assertIn("on 1 longer deadline on", job_deadline.exhausted("Investigator", 1))
 
+    def test_planning_report_fault_investigation_does_not_double_its_deadline(self):
+        """#4413: planning-stage report-fault Investigator runs on a bounded timeout without doubling."""
+        run = state()
+        run["stuck_investigation"] = {
+            "identity": "requirements_gather:PAUSED_INVALID_OUTPUT",
+            "stage": "requirements_gather",
+            "status": "PAUSED_INVALID_OUTPUT",
+            "reason": "missing field",
+        }
+        stuck_failure = {**FAILURE, "stage": "investigate_stuck"}
+        self.assertTrue(job_deadline.is_planning_report_fault_investigation(run, "investigate_stuck"))
+        self.assertIsNone(job_deadline.plan(run, stuck_failure, RECOVERY, abandoned=False))
+        # Non-planning (builder) investigation keeps normal deadline extension.
+        run["stuck_investigation"]["stage"] = "builder"
+        self.assertFalse(job_deadline.is_planning_report_fault_investigation(run, "investigate_stuck"))
+        self.assertIsNotNone(job_deadline.plan(run, stuck_failure, RECOVERY, abandoned=False))
+
 
 class LaunchLimitTests(unittest.TestCase):
     """#2823: an extended deadline belongs to the stopped job's authorized retry, never to the run."""

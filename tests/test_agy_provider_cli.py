@@ -142,8 +142,8 @@ class AgyProviderCliTests(unittest.TestCase):
         self.assertEqual("warn", checks["engine:agy"]["status"], checks["engine:agy"])
         self.assertIn("not signed in", checks["engine:agy"]["detail"])
 
-    def test_setup_lists_a_signed_in_agy_and_how_it_checks_claude_code(self):
-        done = subprocess.run(
+    def setup_shown(self):
+        return subprocess.run(
             [sys.executable, str(TOOLS / "autocode.py"), "setup"],
             env=self.env,
             capture_output=True,
@@ -151,8 +151,15 @@ class AgyProviderCliTests(unittest.TestCase):
             timeout=120,
             cwd=self.project,
             stdin=subprocess.DEVNULL,
-        )
-        shown = done.stdout
+        ).stdout
+
+    def test_setup_lists_a_signed_in_agy_and_how_it_checks_claude_code(self):
+        # With Codex signed in as well, Codex checks first (owner decision 2026-12-02); agy checks without it.
+        shown = self.setup_shown()
+        self.assertIn("✔ Antigravity CLI: signed in", shown)
+        self.assertIn("Codex is signed in too, so it checks the work of new runs on Claude Code", shown)
+        (self.bin / "codex").unlink()
+        shown = self.setup_shown()
         self.assertIn("✔ Antigravity CLI: signed in", shown)
         self.assertIn("New runs use Claude Code", shown)
         self.assertIn(

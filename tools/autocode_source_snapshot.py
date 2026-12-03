@@ -120,12 +120,22 @@ def snapshot(workspace, *, paths=(), base_snapshot=None, withhold=None):
     Missing selected files are absent (creation/deletion changes the files map).
     """
     selected = literal_paths(paths)
+    scoped = util.current_read_cache()
+    cache_key = (
+        (os.path.realpath(workspace), tuple(selected), id(base_snapshot))
+        if scoped is not None and withhold is None
+        else None
+    )
+    if cache_key is not None and cache_key in scoped["scoped_snapshots"]:
+        return util.copy_snapshot(scoped["scoped_snapshots"][cache_key])
     root = Path(workspace)
     if withhold is None:
         original = (base_snapshot or util.snapshot)(root)
     else:
         original = util.snapshot(root, withhold=withhold)
     if not selected:
+        if cache_key is not None:
+            scoped["scoped_snapshots"][cache_key] = util.copy_snapshot(original)
         return original
     # A supplied reader may return a cached value. Do not mutate its inventory.
     result = {**original, "files": dict(original["files"])}
@@ -140,6 +150,8 @@ def snapshot(workspace, *, paths=(), base_snapshot=None, withhold=None):
     if result["files"] != original["files"]:
         result["revision"] = util.digest({"head": result["head"], "files": result["files"]})
     result["source_paths"] = selected
+    if cache_key is not None:
+        scoped["scoped_snapshots"][cache_key] = util.copy_snapshot(result)
     return result
 
 

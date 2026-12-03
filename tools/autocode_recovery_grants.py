@@ -65,7 +65,11 @@ def eligible(
         raw_origin = proposal.get("origin")
         origin = raw_origin if isinstance(raw_origin, dict) else {}
         origin_cause = origin.get("pause_status")
-        return origin_cause in GRANTABLE_CAUSES or count >= maximum or _consecutive_exhausted(state)
+        return (
+            origin_cause in GRANTABLE_CAUSES
+            or count >= accounting.effective_maximum(state, maximum)
+            or _consecutive_exhausted(state)
+        )
     if issued is None:
         issued = current_request(state)
         if issued is None and previous_settings is not None:
@@ -76,7 +80,11 @@ def eligible(
         return False
     # An audited grant may replenish a spent automatic-recovery budget at the
     # operational-exhaustion stop that names it, whatever the originating pause.
-    return cause in GRANTABLE_CAUSES or count >= maximum or _consecutive_exhausted(state)
+    return (
+        cause in GRANTABLE_CAUSES
+        or count >= accounting.effective_maximum(state, maximum)
+        or _consecutive_exhausted(state)
+    )
 
 
 def _consecutive_exhausted(state: RunState) -> bool:
@@ -86,7 +94,8 @@ def _consecutive_exhausted(state: RunState) -> bool:
     budget exhaustion, so the grant must accept exactly that stop.
     """
     limit = (state.get("settings") or {}).get("limits", {}).get("no_progress_batches", 3)
-    return bool(limit) and accounting.consecutive_timeouts(state) >= limit
+    effective_limit = (limit + accounting.granted_bonus(state)) if limit else 0
+    return bool(effective_limit) and accounting.consecutive_timeouts(state) >= effective_limit
 
 
 def grant(
@@ -145,7 +154,8 @@ def grant(
                 state.pop("settings", None)
     else:
         supersede(state, reason)
-    remaining = accounting.record_grant(state, amount, request_id, count)
+    remaining = accounting.record_grant(state, amount, request_id, count, maximum=maximum)
+    remaining_allowed = state["recovery_grants"][-1]["remaining_allowed"]
     state.setdefault("user_events", []).append(
         {
             "kind": "recovery_grant",
@@ -164,7 +174,7 @@ def grant(
     persist(run_dir / "state.json", state)
     print(
         f"Recovery grant recorded: {amount} more automatic timeout recoveries authorized "
-        f"({count} -> {remaining} counted); history retained.",
+        f"({count} -> {remaining} counted); history retained ({remaining_allowed} allowed remaining).",
         flush=True,
     )
     return remaining

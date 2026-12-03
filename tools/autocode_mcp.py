@@ -97,6 +97,8 @@ INSTRUCTIONS = (
     "asks. Never show raw approval or resolver tokens to the person; pass them only to autocode_respond on their "
     "decision. "
     "worktree says where the run changes files (its own branch, by default); autocode_changes shows the diff. "
+    "When second_vendor is present on a status summary, tell the person second_vendor.line once so they know which "
+    "second vendor checks the run. "
     "Do not change or commit in the run's worktree or on its branch, even after it completes: report what you "
     "find, and a fix is a follow-up or a new task the person asks for. "
     "When a finished run offers pull_request, open it with action open_pr only when the person asks. "
@@ -118,9 +120,11 @@ INSTRUCTIONS = (
     "is not a run and needs no plan; pass producer as your own tool when you wrote the change, or person when "
     "the person did. It works in the "
     "background like a run: while working is true, call autocode_verify with its check and wait_seconds. Then "
-    "tell the person the defects (report.regressions, report.failing_changed_tests, the review's findings) and "
+    "tell the person the defects (report.regressions, report.failing_changed_tests, report.lost_tests, "
+    "report.other_failures, the review's findings) and "
     "what report says was not established; when outcome is not_checked, say the change was not checked, never "
-    "that it has no defects; fix them only if the person asks."
+    "that it has no defects; when outcome is no_defects_tests_only (review_ran is false), say tests pass and "
+    "no model reviewed the change rather than claiming a full 0-defect review; fix them only if the person asks."
 )
 # The longest one call waits, whatever it asks for: below the 60-second tool limit of Claude Code and Codex, so a
 # decision call that waits is never ended by the client (#4360). The step's own limit is MAX_WAIT_SECONDS.
@@ -298,7 +302,9 @@ TOOLS: tuple[dict[str, Any], ...] = (
         "the base and on the change in scratch copies, then has another vendor's model review the diff, and changes "
         "nothing but its evidence. It works in the background: the call returns its check id with working true; "
         "call again with that check (and wait_seconds) until working is false. Then report holds the tests the "
-        "change breaks (regressions), changed tests that fail, the review's findings and what was not established; "
+        "change breaks (regressions), changed tests that fail, tests that passed before and are now removed, "
+        "renamed or skipped (lost_tests), whatever else the tests fail the change for (other_failures), the "
+        "review's findings and what was not established; "
         "defects counts them. state failed or lost means the check did not finish: error says why.",
         "inputSchema": {
             "type": "object",
@@ -512,7 +518,7 @@ class Server:
         finally:
             step.progress = None
         return {
-            "content": [{"type": "text", "text": json.dumps(value, indent=2)}],
+            "content": [{"type": "text", "text": json.dumps(value, separators=(",", ":"))}],
             "structuredContent": value,
             "isError": False,
         }

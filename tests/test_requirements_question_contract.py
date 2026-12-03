@@ -154,6 +154,15 @@ class RequirementsQuestionContractTests(unittest.TestCase):
         provenance = flat(prompts.get("fragments/goals/decision-provenance.md"))
         self.assertIn("An agent_proposed row may only be category=technical", provenance)
 
+    def test_open_questions_must_be_self_contained_without_dangling_references(self):
+        for conversational, text in self.rendered():
+            with self.subTest(conversational=conversational):
+                self.assertIn("Every question in open_questions must read cleanly on its own", text)
+                self.assertIn('never start a question with a dangling "If you go with that:"', text)
+        framing = flat(prompts.get("fragments/autoplanner/question-policy.md"))
+        self.assertIn("Every question in open_questions must read cleanly on its own", framing)
+        self.assertIn('never start a question with a dangling "If you go with that:"', framing)
+
 
 if __name__ == "__main__":
     unittest.main()

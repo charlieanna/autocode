@@ -91,6 +91,7 @@ def _stop(view: dict, *, name: str, working_reads: int = 0, working_progress: st
         "worktree": None,
         "pause": None,
         "pull_request": None,
+        "second_vendor": None,
         "progress": None,
         "explanation": None,
     }
@@ -761,6 +762,8 @@ def unasked() -> list[Scenario]:
                 "test_command_source": "Makefile",
                 "regressions": [],
                 "failing_changed_tests": [],
+                "lost_tests": [],
+                "other_failures": [],
                 "proven_by": [],
                 "untested": True,
                 "already_failing": [],

@@ -228,6 +228,81 @@ def _planning_evidence(state: RunState, planning, stages, clock):
     }
 
 
+def _milestone_investigator_evidence(state: RunState, task, stages, clock):
+    """Fresh in-force Investigator guidance bound to the current task and stage."""
+    inv = state.get("stuck_investigation")
+    if (
+        not isinstance(inv, dict)
+        or inv.get("in_force") is not True
+        or not isinstance(task, dict)
+        or not isinstance(inv.get("identity"), str)
+        or not inv["identity"]
+        or not isinstance(inv.get("stage"), str)
+        or not inv["stage"]
+        or inv["stage"] != state.get("next_stage")
+        or not isinstance(inv.get("guidance"), str)
+        or not inv["guidance"].strip()
+    ):
+        return None
+    history = state.get("stuck_investigations")
+    if not isinstance(history, list):
+        return None
+    entry = next(
+        (row for row in reversed(history) if isinstance(row, dict) and row.get("identity") == inv["identity"]),
+        None,
+    )
+    if entry is None:
+        return None
+    finished = _timestamp(entry.get("finished_at"))
+    output = entry.get("output")
+    if (
+        entry.get("outcome") != "retried"
+        or entry.get("stage") != inv["stage"]
+        or entry.get("settled_at")
+        or finished is None
+        or not 0 <= clock - finished <= RECENT_SECONDS
+        or not isinstance(output, str)
+        or not output
+        or ("execution_context" in inv and entry.get("execution_context") != inv.get("execution_context"))
+    ):
+        return None
+    for index, row in reversed(list(enumerate(stages))):
+        row_finished = _timestamp(row.get("finished_at"))
+        if (
+            row.get("stage") == "investigate_stuck"
+            and row.get("output") == output
+            and row.get("task_id") == task.get("id")
+            and row_finished is not None
+            and 0 <= clock - row_finished <= RECENT_SECONDS
+            and type(row.get("exit_code")) is int
+            and row["exit_code"] == 0
+            and row.get("accounted") is True
+            and not any(
+                row.get(flag)
+                for flag in (
+                    "rejected",
+                    "abandoned",
+                    "timed_out",
+                    "report_only",
+                    "runner_owned",
+                    "dry_run",
+                    "cleanup_error",
+                )
+            )
+            and not any(
+                (later.get("original_stage") or later.get("stage")) == inv["stage"] for later in stages[index + 1 :]
+            )
+        ):
+            return {
+                "source": "stuck_investigation_guidance",
+                "identity": inv["identity"],
+                "stage": inv["stage"],
+                "stage_index": index,
+                "output": output,
+            }
+    return None
+
+
 def recover(state: RunState, *, kind, now) -> bool:
     """Change one settings/planning limit and resolver.budget_extensions on success.
 
@@ -458,10 +533,15 @@ def recover(state: RunState, *, kind, now) -> bool:
         ):
             return False
         used = matches[0].get("seconds")
+    investigator_evidence = (
+        _milestone_investigator_evidence(state, task, stages, clock) if kind == "milestone_max_seconds" else None
+    )
     latest = next((row for row in reversed(stages) if not row.get("runner_owned")), None)
     attempts = [row for row in stages if not row.get("runner_owned")]
-    if len(attempts) >= 2 and all(
-        any(row.get(flag) for flag in ("rejected", "abandoned", "timed_out")) for row in attempts[-2:]
+    if (
+        not investigator_evidence
+        and len(attempts) >= 2
+        and all(any(row.get(flag) for flag in ("rejected", "abandoned", "timed_out")) for row in attempts[-2:])
     ):
         return False
     if kind == "stage_timeout_seconds":
@@ -574,11 +654,14 @@ def recover(state: RunState, *, kind, now) -> bool:
                     "output": latest["output"],
                     "observed_at": activity["observed_at"],
                 }
+    if evidence is None and investigator_evidence is not None:
+        evidence = investigator_evidence
     no_progress = state["no_progress_batches"]
     no_progress_limit = limits.get("no_progress_batches", 0)
     validation_progress = evidence and evidence.get("source") == "accepted_independent_validation"
+    investigator_progress = evidence and evidence.get("source") == "stuck_investigation_guidance"
     if no_progress and (
-        not validation_progress
+        not (validation_progress or investigator_progress)
         or (type(no_progress_limit) is int and no_progress_limit > 0 and no_progress >= no_progress_limit)
     ):
         return False

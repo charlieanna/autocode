@@ -139,6 +139,83 @@ class RunStageModelsCLITests(unittest.TestCase):
         self.assertNotIn("acceptance_tester", updated.get("sessions", {}))
         self.assertIn("acceptance_tester", updated["user_events"][-1]["inherited_routes"])
 
+    def test_repeatable_stage_model_swaps_coupled_roles_atomically_and_rejects_clash_or_duplicate(self):
+        # #4398: swapping builder <-> tester (or planner <-> plan_reviewer) requires checking verifier
+        # independence on the prospective final route table, not one flag at a time.
+        run = self.at_plan_approval(
+            "--builder-model",
+            "gpt-5.6-terra",
+            "--builder-reasoning-effort",
+            "medium",
+            "--tester-model",
+            "gpt-5.6-sol",
+            "--tester-reasoning-effort",
+            "high",
+            "--completion-model",
+            "gpt-5.6-sol",
+            "--completion-reasoning-effort",
+            "high",
+        )
+        state_path = run / "state.json"
+        before = state_path.read_bytes()
+
+        # Single-flag clash gives the atomic-swap hint and saves nothing.
+        clash = self.launch(
+            ["--run-dir", str(run), "--stage-model", "builder", "gpt-5.6-sol", "high"],
+            2,
+        )
+        self.assertIn("multiple --stage-model", clash.stderr)
+        self.assertEqual(before, state_path.read_bytes())
+
+        # Duplicate role in one command is refused without saving.
+        dup = self.launch(
+            [
+                "--run-dir",
+                str(run),
+                "--stage-model",
+                "builder",
+                "gpt-6-astra",
+                "high",
+                "--stage-model",
+                "builder",
+                "gpt-6-luna",
+                "high",
+            ],
+            2,
+        )
+        self.assertIn("Duplicate --stage-model", dup.stderr)
+        self.assertEqual(before, state_path.read_bytes())
+
+        # Atomic swap of builder + tester + completion in one command succeeds!
+        swapped = self.launch(
+            [
+                "--run-dir",
+                str(run),
+                "--stage-model",
+                "builder",
+                "gpt-5.6-sol",
+                "high",
+                "--stage-model",
+                "tester",
+                "gpt-5.6-terra",
+                "high",
+                "--stage-model",
+                "completion",
+                "gpt-5.6-terra",
+                "high",
+            ],
+            0,
+        )
+        self.assertIn("The Builder now runs gpt-5.6-sol at high", swapped.stdout)
+        self.assertIn("The Tester now runs gpt-5.6-terra at high", swapped.stdout)
+        self.assertIn("The Completion Reviewer now runs gpt-5.6-terra at high", swapped.stdout)
+        after = self.status(run)
+        self.assertEqual("gpt-5.6-sol", after["routes"]["builder"]["model"])
+        self.assertEqual("gpt-5.6-terra", after["routes"]["tester"]["model"])
+        self.assertEqual("gpt-5.6-terra", after["routes"]["completion"]["model"])
+        for role in ("builder", "tester", "completion"):
+            self.assertEqual("user_explicit", after["routes"][role]["origin"])
+
 
 if __name__ == "__main__":
     unittest.main()

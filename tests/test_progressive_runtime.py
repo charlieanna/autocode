@@ -1,6 +1,7 @@
 """Public stage/approval boundary tests with real source and replay evidence."""
 
 import copy
+import hashlib
 import json
 import subprocess
 import tempfile
@@ -512,6 +513,67 @@ class ProgressiveRuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "immutable"):
             progressive.check_result_binding(self.state, record, snapshot)
         self.state["current_task"] = task
+
+    def acceptance_tests_saved(self, text: str = "import unittest\n") -> dict:
+        """The runner's own write_acceptance_tests stage after the assignment: it saves a protected test file and
+        leaves its stage record, with its before and after snapshots, in the run's history."""
+        launched = util.snapshot(self.workspace)
+        (self.workspace / "test_accept.py").write_text(text, encoding="utf-8")
+        saved = util.snapshot(self.workspace)
+        refs = {}
+        for name, snap in (("before", launched), ("after", saved)):
+            refs[f"{name}_ref"] = str(self.run_dir / f"acceptance-tests-01.{name}.json")
+            Path(refs[f"{name}_ref"]).write_text(json.dumps(snap), encoding="utf-8")
+        self.state.setdefault("history", []).append({"stage": "write_acceptance_tests", **refs})
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        return {"test_accept.py": {"sha256": digest, "archive": "unused"}}
+
+    def builder_record(self, snapshot: dict) -> dict:
+        return {
+            "stage": "builder",
+            "role": "builder",
+            "output": str(self.run_dir / "builder.json"),
+            "source_revision": snapshot["revision"],
+        }
+
+    def test_the_runners_own_acceptance_tests_do_not_refuse_the_first_builder(self):
+        # #4434: a spec-first plan saves its acceptance tests after the task is assigned, which changed the
+        # source revision, so every progressive run paused PAUSED_PROGRESSIVE_AUTHORITY before its first Builder.
+        self.approve()
+        task = self.state["current_task"]
+        assigned = self.state["progressive"]["tasks"][task["id"]]["assignment_source"]
+        self.assertEqual(assigned, util.snapshot(self.workspace)["revision"])
+        protected = self.acceptance_tests_saved()
+        current = util.snapshot(self.workspace)
+        self.assertNotEqual(assigned, current["revision"])
+        progressive.admit_attempt(self.state, self.builder_record(current), current, protected)
+        [attempt] = self.state["progressive"]["attempts"].values()
+        self.assertEqual(["test_accept.py"], attempt["acceptance_tests_since_assignment"])
+        self.assertEqual((assigned, current["revision"]), (attempt["assignment_source"], attempt["launch_source"]))
+
+    def test_any_other_change_since_the_assignment_still_refuses_the_first_builder(self):
+        self.approve()
+        protected = self.acceptance_tests_saved()
+        saved = copy.deepcopy(self.state)
+        cases = {
+            "no saved acceptance tests": (lambda: None, {}),
+            "a person's file": (lambda: (self.workspace / "notes.txt").write_text("mine\n"), protected),
+            "a person's edit to the acceptance test": (
+                lambda: (self.workspace / "test_accept.py").write_text("import unittest  # edited\n"),
+                protected,
+            ),
+        }
+        for name, (change, files) in cases.items():
+            with self.subTest(name):
+                self.state = copy.deepcopy(saved)
+                change()
+                current = util.snapshot(self.workspace)
+                with self.assertRaises(util.Paused) as refused:
+                    progressive.admit_attempt(self.state, self.builder_record(current), current, files)
+                self.assertIn("source changed between reviewed assignment", str(refused.exception))
+                self.assertFalse(self.state["progressive"].get("attempts"))
+                (self.workspace / "notes.txt").unlink(missing_ok=True)
+                (self.workspace / "test_accept.py").write_text("import unittest\n", encoding="utf-8")
 
     def test_source_changed_since_final_review_refuses_approval_atomically(self):
         self.plan()

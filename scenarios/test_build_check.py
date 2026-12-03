@@ -76,13 +76,21 @@ def report(**changes) -> dict:
     clean = {
         "regressions": [],
         "failing_changed_tests": [],
+        "lost_tests": [],
+        "other_failures": [],
         "proven_by": ["tests.test_pager.PagerTests.test_partial_page"],
         "untested": False,
         "unverified": [],
         "defects": 0,
+        "outcome": "no_defects",
         "review": {"reviewer": "Codex", "findings": [], "blocking": 0, "unverified": []},
     }
     return clean | changes
+
+
+# What `autocode verify` reports when no test shows the change and no model reviewed it, and when no file changed.
+NOT_CHECKED = {"outcome": "not_checked", "untested": True, "proven_by": [], "review": {"reviewer": None}}
+NOTHING = {"outcome": "nothing_to_check", "proven_by": [], "nothing_to_check": True}
 
 
 def answered(exit_code: int, body) -> str:
@@ -151,14 +159,19 @@ class FindingsTests(unittest.TestCase):
         found = report(
             regressions=["tests.test_pager.PagerTests.test_exact"],
             failing_changed_tests=["tests.test_pager.PagerTests.test_new"],
+            lost_tests=["tests.test_pager.PagerTests.test_empty"],
+            other_failures=["Existing tests were removed: tests/test_pager.py::test_empty"],
             untested=True,
-            defects=3,
+            defects=5,
             review={"findings": [BLOCKING, ADVISORY]},
         )
         self.assertEqual(
             [
                 "A test that passed on the original code fails with your change: tests.test_pager.PagerTests.test_exact",
                 "A test you added or changed fails: tests.test_pager.PagerTests.test_new",
+                "A test that passed on the original code is gone or no longer runs (removed, renamed or skipped): "
+                "tests.test_pager.PagerTests.test_empty",
+                "The test replay fails your change: Existing tests were removed: tests/test_pager.py::test_empty",
                 "pager/__init__.py:7: page_count(0, 5) is 1",
                 "pager/__init__.py: a huge size may be slow (advisory: no failing input was shown)",
                 build_check.UNTESTED,
@@ -171,6 +184,17 @@ class FindingsTests(unittest.TestCase):
         self.assertTrue(build_check.needs_repair(report(defects=1)))
         self.assertTrue(build_check.needs_repair(report(untested=True)))
         self.assertFalse(build_check.needs_repair(report(review={"findings": [ADVISORY], "blocking": 0})))
+
+    def test_only_a_check_that_says_it_checked_and_found_nothing_lets_the_flow_claim(self):
+        self.assertTrue(build_check.claims(report()))
+        self.assertFalse(build_check.claims(report(defects=1, outcome="defects")))
+        self.assertFalse(build_check.claims(report(**NOT_CHECKED)))  # 0 defects, and nothing looked
+        self.assertFalse(build_check.claims(report(**NOTHING)))
+        self.assertTrue(build_check.claims(report(outcome="no_defects_tests_only")))  # the tests looked (#4409)
+        self.assertFalse(build_check.claims(report(outcome="some_later_outcome")))
+        older = {key: value for key, value in report().items() if key != "outcome"}
+        self.assertTrue(build_check.claims(older))  # a check from before `outcome` existed
+        self.assertFalse(build_check.claims(older | {"defects": 1}))
 
 
 class CheckTests(unittest.TestCase):
@@ -272,6 +296,17 @@ class FlowTests(unittest.TestCase):
         code, record = self.flow([answered(0, report(untested=True, proven_by=[])), answered(0, report())])
         self.assertEqual((0, True), (code, record["claimed"]))
         self.assertIn(f"- {build_check.UNTESTED}", self.stubs.calls("claude")[1]["prompt"])
+
+    def test_a_change_the_check_could_not_check_is_a_stop_though_it_holds_no_defect(self):
+        # No test shows the change, before the repair or after it, and no model reviewed it: 0 defects, unchecked.
+        unchecked = answered(0, report(**NOT_CHECKED))
+        code, record = self.flow([unchecked, unchecked])
+        self.assertEqual((1, False), (code, record["claimed"]))
+        self.assertEqual(["build", "check-1", "repair", "check-final"], self.steps(record))
+
+    def test_a_build_that_changed_no_file_is_a_stop(self):
+        code, record = self.flow([answered(0, report(**NOTHING))])
+        self.assertEqual((1, False, ["build", "check-1"]), (code, record["claimed"], self.steps(record)))
 
     def test_a_check_that_cannot_run_is_a_stop_and_nothing_is_repaired(self):
         code, record = self.flow([answered(2, {"error": "base is not a commit"})])
@@ -381,6 +416,31 @@ class BaselineAgentTests(unittest.TestCase):
         self.assertEqual((0, False, []), (checked["defects"], checked["untested"], checked["regressions"]))
         self.assertTrue(checked["proven_by"])  # the fix's own regression test fails without it
         self.assertIsNone(checked["review"]["reviewer"])  # reviews by another vendor are off in tests
+
+    def test_a_wrong_fix_that_replaces_the_test_it_breaks_is_not_claimed_done(self):
+        # The scenario's own broken variant: page_count gains "+ 1", which breaks exact multiples, and the
+        # test of an exact multiple is replaced by one the wrong code passes. The check read 0 defects (#4386).
+        stubs = Stubs()
+        self.addCleanup(stubs.cleanup)
+        out = stubs.tmp / "evidence"
+        agent = f"{sys.executable} {build_check.__file__} {{project}}"
+        done = subprocess.run(
+            [sys.executable, str(RUN), "baseline", "bugfix-trivial", "--label", "armd", "--out", str(out)]
+            + ["--baseline-command", agent, "--i-authorize-live-model-spend"],
+            env=stubs.env(CLAUDE_STUB_SOLUTION=str(catalog.load("bugfix-trivial").dir / "broken" / "plus-one")),
+            capture_output=True,
+            text=True,
+        )
+        [evidence] = out.glob("*-bugfix-trivial-armd-*")
+        record = json.loads((evidence / "bugfix-trivial-baseline" / build_check.RECORD).read_text())
+        self.assertFalse(record["claimed"], done.stdout + done.stderr)
+        self.assertEqual(["build", "check-1", "repair", "check-final"], [call["step"] for call in record["calls"]])
+        final = record["calls"][-1]["report"]
+        self.assertEqual(["tests.test_pager.PagerTests.test_exact_multiple"], final["lost_tests"])
+        self.assertTrue(final["defects"])
+        told = stubs.calls("claude")[1]["prompt"]  # the repair names the test that is gone
+        self.assertIn("is gone or no longer runs", told)
+        self.assertIn("tests.test_pager.PagerTests.test_exact_multiple", told)
 
 
 if __name__ == "__main__":

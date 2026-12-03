@@ -55,7 +55,8 @@ class RouteAdvisoryCliTests(unittest.TestCase):
         self.assertIn("Saved; no agent launched", result.stdout)
         view = json.loads(self.launch(["--run-dir", str(run), "--status"], 0).stdout)["view"]
         self.assertEqual("gpt-5.6-terra", view["routes"]["task_planner"]["model"])
-        self.assertEqual("resume", view["needs"]["kind"])
+        # The quota stop's attempt was set aside, so resuming it is AutoCode's own step, not the person's (#4358).
+        self.assertEqual(("continue", "--resume-paused"), (view["needs"]["kind"], view["needs"].get("action")))
 
 
 if __name__ == "__main__":

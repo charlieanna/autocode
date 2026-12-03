@@ -4,7 +4,9 @@ The agent builds and AutoCode only judges (owner request 2026-12-02). Claude Cod
 session, as in arm C (build_review.py). `autocode verify` then checks the uncommitted change: it replays the
 project's tests on the original code and on the change, and another vendor's model reviews the diff. What it
 finds goes back to the same Claude session once, and a last check decides what the flow claims: exit 0 only
-when AutoCode's check ran and found no defect. A change it still faults, or could not check, is a stop.
+when AutoCode's check ran, found no defect and says it checked the change (its ``outcome`` is ``no_defects``).
+A change it still faults, could not run on, or could not check (no test shows it and no model reviewed it) is
+a stop, and so is a build that changed no file.
 
 Arm E adds AutoCode's planning before the build. With ``--plan-scenario ID`` the flow first runs the scenario
 through Requirements, the Planner and the Plan Reviewer alone (``scenarios/run.py run ID --profile
@@ -139,10 +141,17 @@ def check(project: Path, autocode: list[str], producer: str, timeout: int) -> di
 
 
 def problems(report: dict) -> list[str]:
-    """What the check found, one line each for the builder: broken and failing tests, the review's findings
-    and a change no test shows. An advisory finding is passed on but marked: the reviewer had no failing input."""
+    """What the check found, one line each for the builder: broken, failing and lost tests, whatever else the
+    test replay fails the change for, the review's findings and a change no test shows. An advisory finding is
+    passed on but marked: the reviewer had no failing input."""
     rows = [f"A test that passed on the original code fails with your change: {name}" for name in report["regressions"]]
     rows += [f"A test you added or changed fails: {name}" for name in report["failing_changed_tests"]]
+    # A check before #4386 had neither list.
+    rows += [
+        f"A test that passed on the original code is gone or no longer runs (removed, renamed or skipped): {name}"
+        for name in report.get("lost_tests") or []
+    ]
+    rows += [f"The test replay fails your change: {reason}" for reason in report.get("other_failures") or []]
     for finding in (report.get("review") or {}).get("findings") or []:
         line = (finding.get("lines") or [0])[0]
         where = f"{finding.get('file', '')}:{line}" if line else finding.get("file", "")
@@ -157,6 +166,17 @@ def needs_repair(report: dict) -> bool:
     """A defect (a broken or failing test, a blocking finding) or a change no test shows. An advisory finding
     alone does not send the change back."""
     return bool(report["defects"] or report.get("untested"))
+
+
+def claims(report: dict) -> bool:
+    """Whether the check lets the flow claim completion: it found no defect, and it says it checked.
+
+    `autocode verify` says what it could establish (``outcome``, #4362): ``not_checked`` when no test shows the
+    change and no model reviewed it, and ``nothing_to_check`` when the builder changed no file. Neither is a
+    pass, so neither is a claim. An outcome that begins ``no_defects`` says the check looked, whatever it adds
+    about how (the tests alone, #4409). A check from before ``outcome`` existed claims by its defect count alone.
+    """
+    return not report["defects"] and str(report.get("outcome", "no_defects")).startswith("no_defects")
 
 
 def main(argv=None) -> int:
@@ -205,8 +225,9 @@ def main(argv=None) -> int:
         return build_review.claude(project, prompt, args.builder_model, args.builder_effort, session, timeout)
 
     if args.plan_scenario:
-        # Beside this run's evidence (OUT/STAMP-ID-LABEL-xxxx/ID-baseline/project), not inside it: a planning
-        # project nested there has paths long enough that AutoCode's stages cannot show what they read (#4388).
+        # Beside this run's evidence (OUT/STAMP-ID-LABEL-xxxx/ID-baseline/project), not inside it: the planning
+        # run is a run of its own, and a project nested there had paths too long for AutoCode's stages to show
+        # what they read (#4388, since fixed).
         plan_out = (args.plan_out or project.parents[2]).resolve()
         planning = save("plan", plan(args.plan_scenario, plan_out, runner, args.plan_timeout_minutes))
         if not planning["ok"]:
@@ -226,7 +247,7 @@ def main(argv=None) -> int:
         last = None
     if last is None:
         last = save("check-final", check(project, autocode, args.producer, timeout))
-    record["claimed"] = bool(last["ok"] and not last["report"]["defects"])
+    record["claimed"] = bool(last["ok"] and claims(last["report"]))
     out.write_text(json.dumps(record, indent=2))
     return 0 if record["claimed"] else 1
 

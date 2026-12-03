@@ -61,8 +61,11 @@ RAW_LIMIT = 64 * 1024 * 1024
 STDERR_LIMIT = 16 * 1024
 SHELL_TOOL = "run_shell_command"
 FILE_TOOLS = {"write_file": "add", "replace": "update"}
+READ_TOOLS = {"read_file": "Read", "grep_search": "Grep"}
 DISPLAY_INPUTS = ("file_path", "dir_path", "path", "pattern", "query", "url", "description")
+DISPLAY_PATH_INPUTS = frozenset({"file_path", "dir_path", "path"})
 DISPLAY_LIMIT = 200
+DISPLAY_PATH_LIMIT = 4096
 # Gemini CLI's exit code for a missing or unusable login (FatalAuthenticationError, 0.71).
 AUTH_EXIT = 41
 UNKNOWN_EXIT = "Gemini CLI does not report a command's exit code in its stream"
@@ -280,9 +283,9 @@ class Translator:
             path = arguments.get("file_path") or arguments.get("path") or ""
             tool = {"id": identifier, "type": "file_change", "changes": [{"path": str(path), "kind": FILE_TOOLS[name]}]}
         else:
-            tool = {"id": identifier, "type": "tool_call", "name": name}
+            tool = {"id": identifier, "type": "tool_call", "name": READ_TOOLS.get(name, name)}
             shown = {
-                key: value[:DISPLAY_LIMIT]
+                key: value[: DISPLAY_PATH_LIMIT if key in DISPLAY_PATH_INPUTS else DISPLAY_LIMIT]
                 for key in DISPLAY_INPUTS
                 if isinstance(value := arguments.get(key), str) and value.strip()
             }

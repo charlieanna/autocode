@@ -701,6 +701,101 @@ class SharedCheckpointReaderTests(unittest.TestCase):
         self.assertNotIn("state", record["diagnostic"])
         self.assertEqual("RUNNING", record["diagnostic"]["status"])
 
+    def test_runs_listing_deduplicates_workspace_snapshots_without_stale_cross_call_cache(self):
+        import subprocess
+
+        import autocode_resolver_human as resolver_human
+        import autocode_source_scope as source_scope
+        import autocode_support as support
+        import autocode_util as util
+
+        with tempfile.TemporaryDirectory() as folder:
+            ws = Path(folder).resolve()
+            subprocess.run(["git", "init", "-q"], cwd=ws, check=True)
+            (ws / "app.py").write_text("x = 1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "app.py"], cwd=ws, check=True)
+            subprocess.run(
+                ["git", "-c", "user.name=T", "-c", "user.email=t@e", "commit", "-q", "-m", "init"],
+                cwd=ws,
+                check=True,
+            )
+            # Create three WAITING_FOR_USER runs in the same workspace with authentic fresh human escalations.
+            question = {
+                "id": "q1",
+                "question": "Which?",
+                "why": "fork",
+                "options": ["A", "B"],
+                "proposed_default": "A",
+            }
+            for name in ("r1", "r2", "r3"):
+                rdir = ws / ".autocode" / "runs" / name
+                rdir.mkdir(parents=True)
+                contract = {
+                    "task_id": f"task-{name}",
+                    "revision": 1,
+                    "body": {"open_blocking_questions": [question]},
+                }
+                contract.update(hash=support.digest(contract), approval_status="draft", approval_event=None)
+                state = {
+                    "version": 3,
+                    "task_id": f"task-{name}",
+                    "workspace": str(ws),
+                    "run_dir": str(rdir),
+                    "task": f"task {name}",
+                    "status": "RUNNING",
+                    "next_stage": "draft_plan",
+                    "settings": {},
+                    "answers": {},
+                    "user_events": [],
+                    "stages": [],
+                    "history": [],
+                    "goal_contract": contract,
+                    "iteration": 1,
+                }
+                resolver_human.queue(
+                    state,
+                    "clarification",
+                    {"stage": "draft_plan"},
+                    questions=[question],
+                    phase="DISCOVERING",
+                    next_stage="draft_plan",
+                )
+                self.assertEqual("escalate", resolver_human.evaluate(state))
+                (rdir / "state.json").write_text(json.dumps(state), encoding="utf-8")
+
+            calls = 0
+            orig_snapshot = util.snapshot
+
+            def counting_snapshot(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                return orig_snapshot(*args, **kwargs)
+
+            with (
+                mock.patch.object(util, "snapshot", side_effect=counting_snapshot),
+                mock.patch.object(support, "snapshot", side_effect=counting_snapshot),
+            ):
+                first = runs.rows(ws)
+                self.assertEqual(3, len(first))
+                self.assertTrue(all(item["needs"] == "answer" for item in first), first)
+                self.assertEqual(1, calls, "three runs in one workspace should hash the workspace once")
+                # Modifying the workspace between separate listings must be observed (no stale cross-call cache).
+                (ws / "app.py").write_text("x = 2\n", encoding="utf-8")
+                second = runs.rows(ws)
+                self.assertEqual(2, calls)
+                # Source moved, so the retained binding is now stale -> RESOLVER_PENDING (not answer).
+                self.assertTrue(all(item["status"] == "RESOLVER_PENDING" for item in second), second)
+
+            # Cheap binding mismatch (e.g. stale runtime_sources) short-circuits without hashing the workspace at all.
+            rdir = ws / ".autocode" / "runs" / "r1"
+            stale_state = json.loads((rdir / "state.json").read_text(encoding="utf-8"))
+            req_id = next(iter(stale_state["resolver"]["human_escalations"]))
+            stale_state["resolver"]["human_escalations"][req_id]["identity"]["binding"]["runtime_sources"] = (
+                "old-runtime"
+            )
+            with mock.patch.object(source_scope, "snapshot", side_effect=AssertionError("must short-circuit")):
+                self.assertIsNone(resolver_human.current(stale_state))
+
 
 if __name__ == "__main__":
     unittest.main()

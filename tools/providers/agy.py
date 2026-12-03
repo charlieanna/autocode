@@ -272,10 +272,11 @@ def _probe(workspace, env) -> tuple[str, Callable[..., Any], dict[str, str], str
 
 
 def _version(executable: str, call: Callable[..., Any]) -> str:
+    timeout = 15
     try:
-        result = call([executable, "--version"], timeout=15)
+        result = call([executable, "--version"], timeout=timeout)
     except subprocess.TimeoutExpired as error:
-        raise RuntimeError("agy version check timed out; no agent was launched") from error
+        raise RuntimeError(f"agy version check timed out after {timeout} seconds; no agent was launched") from error
     except OSError as error:
         raise RuntimeError(f"agy version check cannot start: {error}; no agent was launched") from error
     if result.returncode:
@@ -286,10 +287,11 @@ def _version(executable: str, call: Callable[..., Any]) -> str:
 
 def _listing(executable: str, call: Callable[..., Any]) -> dict[str, list[str]]:
     """The account's available models and per-model effort levels from ``agy models``."""
+    timeout = 30
     try:
-        result = call([executable, "models"], timeout=30)
+        result = call([executable, "models"], timeout=timeout)
     except subprocess.TimeoutExpired as error:
-        raise RuntimeError("agy model listing timed out; no agent was launched") from error
+        raise RuntimeError(f"agy model listing timed out after {timeout} seconds; no agent was launched") from error
     except OSError as error:
         raise RuntimeError(f"agy model listing cannot start: {error}; no agent was launched") from error
     combined = ((result.stderr or "") + "\n" + (result.stdout or "")).strip()

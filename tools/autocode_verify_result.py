@@ -61,6 +61,8 @@ def assemble(run, *, verdict, source_revision, test_files, source_files, stats, 
         "test_prerequisites": proof.get("test_prerequisites"),
         "test_support": proof.get("test_support"),
         **({"deleted_test_ids": proof["deleted_test_ids"]} if proof.get("deleted_test_ids") else {}),
+        # The tests behind the failures that name them, in full; only the ones still in ``failures`` count.
+        "named_failures": proof.get("named_failures") or [],
         "checks": run.checks,
     }
 

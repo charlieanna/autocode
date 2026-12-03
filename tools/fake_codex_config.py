@@ -7,7 +7,8 @@ answer it, then keeps each check's evidence the way the config's output contract
 check again through the handoff's ``capture_command`` and cites the receipt in place of the Codex event
 reference, because a report-file provider's commands are evidence only through capture receipts. Every other
 call (``login status`` and the scripted fixture runs ``fake_claude.py`` makes) goes to the
-scripted fixture unchanged; ``--version`` answers as Codex 0.161 does.
+scripted fixture unchanged; ``--version`` answers as Codex 0.161 does, and ``debug models`` prints a catalog
+shaped as Codex 0.167 prints its own (a hidden entry included), which the config reads as its model list.
 """
 
 import json
@@ -23,6 +24,13 @@ SCRIPTED = str(Path(__file__).with_name("codex-scripted"))
 if ARGS == ["--version"]:
     # The config's version check: the codex_artifacts sandbox needs Codex 0.160.0 or newer.
     print("codex-cli 0.161.0")
+    raise SystemExit(0)
+if ARGS == ["debug", "models"]:
+    listed = ("gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-5.6-sol", "gpt-5.6-terra")
+    catalog = [{"slug": slug, "visibility": "list"} for slug in listed] + [
+        {"slug": "gpt-reserve", "visibility": "hide"}
+    ]
+    print(json.dumps({"models": catalog}))
     raise SystemExit(0)
 if "--ephemeral" not in ARGS:
     os.execv(sys.executable, [sys.executable, SCRIPTED, *ARGS])

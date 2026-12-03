@@ -192,7 +192,9 @@ class DecideTests(unittest.TestCase):
             ("max", True, "hard_plan", ["vague_request"]), key(decide(pinned, "review_plan", "plan_reviewer"))
         )
 
-        # 2. Multi-round Q&A: Round 1 open_questions seal "vague" even when Round 2 sees an answered spec.
+        # 2. Multi-round Q&A: Round 1 open_questions record initial_clarity="vague"; once the person answers
+        # and Round 2 has no open questions and judges "clear" (#4414), clarity refreshes to "clear" so Planner
+        # effort is no longer raised for vague_request (while initial_clarity stays "vague" for telemetry).
         multi = base_state()
         question = {
             "id": "Q1",
@@ -211,6 +213,9 @@ class DecideTests(unittest.TestCase):
             check_code_refs=mock.Mock(),
             queue=mock.Mock(),
         )
+        self.assertEqual(
+            ("vague", "vague"), (multi["workflow"].get("clarity"), multi["workflow"].get("initial_clarity"))
+        )
         multi["answers"]["Q1"] = {"kind": "answer", "text": "Full refunds only", "question": question}
         multi["pending_questions"] = []
         handoff.accept(
@@ -227,9 +232,42 @@ class DecideTests(unittest.TestCase):
             check_code_refs=mock.Mock(),
             queue=mock.Mock(),
         )
-        self.assertEqual("vague", multi["workflow"].get("clarity"))
+        self.assertEqual(
+            ("clear", "vague"), (multi["workflow"].get("clarity"), multi["workflow"].get("initial_clarity"))
+        )
         multi["goal_contract"] = {"body": body()}
-        self.assertEqual(("xhigh", True, "hard_plan", ["vague_request"]), key(decide(multi, "draft_plan", "planner")))
+        self.assertIsNone(decide(multi, "draft_plan", "planner"))
+
+        # 2b. If Round 2 still judges "vague" after answers, Planner effort still gets vague_request.
+        still_vague = base_state()
+        handoff.accept(
+            still_vague,
+            req_report(clarity="vague", questions=[question]),
+            {"output": "/fixture/req-v1.json"},
+            check_code_refs=mock.Mock(),
+            queue=mock.Mock(),
+        )
+        still_vague["answers"]["Q1"] = {"kind": "answer", "text": "Maybe later", "question": question}
+        still_vague["pending_questions"] = []
+        handoff.accept(
+            still_vague,
+            {
+                **req_report(clarity="vague", questions=()),
+                "requirements": [
+                    {"id": "R1", "text": "Support refunds", "source_quote": "Make the shop refund handling better."},
+                    {"id": "R2", "text": "Maybe later", "source_quote": "Maybe later"},
+                ],
+                "source_refs": ["task", "Q1"],
+            },
+            {"output": "/fixture/req-v2.json"},
+            check_code_refs=mock.Mock(),
+            queue=mock.Mock(),
+        )
+        self.assertEqual("vague", still_vague["workflow"].get("clarity"))
+        still_vague["goal_contract"] = {"body": body()}
+        self.assertEqual(
+            ("xhigh", True, "hard_plan", ["vague_request"]), key(decide(still_vague, "draft_plan", "planner"))
+        )
 
         # 3. Saved-run compatibility: an older state.json without workflow.clarity keeps its saved level cleanly.
         legacy = run_state()

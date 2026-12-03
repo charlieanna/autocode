@@ -36,6 +36,7 @@ owns what counts as one; this module imports no controller and no provider facad
 
 from __future__ import annotations
 
+from copy import copy
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -244,14 +245,18 @@ def _named(args, role, models) -> bool:
     )
 
 
-def normalize_default_efforts(args):
-    """Preserve an explicit model-default choice as a role marker until its route is built."""
-    defaults = set(getattr(args, "_default_effort_roles", ()) or ())
-    for role in route_fit.FLAGGED_ROLES:
-        if getattr(args, f"{role}_reasoning_effort", None) == "default":
-            defaults.add(role)
-            setattr(args, f"{role}_reasoning_effort", None)
-    args._default_effort_roles = tuple(sorted(defaults))
+def normalized_effort_args(args):
+    """Keep explicit model defaults as route markers without modifying the caller's options."""
+    defaults = {
+        role for role in route_fit.FLAGGED_ROLES if getattr(args, f"{role}_reasoning_effort", None) == "default"
+    }
+    if not defaults:
+        return args
+    normalized = copy(args)
+    for role in defaults:
+        setattr(normalized, f"{role}_reasoning_effort", None)
+    normalized._default_effort_roles = tuple(sorted(defaults))
+    return normalized
 
 
 def record_efforts(args, settings, *, fresh):

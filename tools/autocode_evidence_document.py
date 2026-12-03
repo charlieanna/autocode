@@ -54,7 +54,7 @@ def select(row, keys):
     return {key: deepcopy(row.get(key)) for key in keys}
 
 
-def accounting_facts(accounting, *, role_context=None):
+def accounting_facts(accounting, *, role_context=None, include_backend: bool = True):
     """Copy exactly the usage facts rendered by a completed checkpoint report.
 
     Native request/log bookkeeping and status inspection metadata are not report
@@ -69,7 +69,6 @@ def accounting_facts(accounting, *, role_context=None):
                 "identity",
                 "stage",
                 "engine",
-                "backend",
                 "model",
                 "source_revision",
                 "started_at",
@@ -87,6 +86,8 @@ def accounting_facts(accounting, *, role_context=None):
                 "request_coverage_complete",
             ),
         )
+        if include_backend and "backend" in row:
+            attempt["backend"] = deepcopy(row["backend"])
         if "prompts_hash" in row:
             attempt["prompts_hash"] = deepcopy(row["prompts_hash"])
         attempt["role"] = roles.screen_name(row.get("stage") or "", role_context) or row.get("role") or "Runner"

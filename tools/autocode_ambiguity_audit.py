@@ -113,14 +113,16 @@ def validate(state: RunState, report: dict) -> None:
 
 
 def relabel(report: dict, *, sources, cite, catalog_ok) -> tuple[dict, list[dict]]:
-    """Deterministically correct a ``specified_in_source`` dimension whose refs are all code this
-    stage read (#3975): it becomes ``repo_convention``, the status that cites read workspace code.
-    The refs are unchanged; only the label is corrected, so no gate is weakened. A dimension with a
-    ref that is not verified code (a source id, an unread or nonexistent file, or a mix) is left for
-    ``problems`` to reject, as is a ``repo_convention`` dimension citing source ids, which stays a
-    repair case. Pure: returns a corrected copy and one receipt per relabel, never mutating the
-    input; ``cite`` None (a greenfield workspace with nothing to read) relabels nothing. The callers
-    bind ``cite`` to what they can decide, exactly as for ``problems``."""
+    """Deterministically normalize mechanical ref-kind mismatches (#3975, #4393):
+
+    - a ``specified_in_source`` dimension whose refs are all verified read code becomes ``repo_convention``;
+    - a ``specified_in_source`` dimension mixing valid source refs with verified read code drops the
+      redundant code refs and keeps the valid source refs;
+    - a ``repo_convention`` dimension whose refs are all valid source refs becomes ``specified_in_source``.
+
+    Any ref that is neither a valid source id nor verified read code (an unread or nonexistent file,
+    an unknown requirement id) is left untouched so ``problems`` still rejects it. Pure: never mutates
+    the input; ``cite`` None (greenfield) relabels nothing."""
     audit = report.get(FIELD)
     if cite is None or not isinstance(audit, dict) or set(audit) != set(DIMENSIONS):
         return report, []
@@ -135,14 +137,33 @@ def relabel(report: dict, *, sources, cite, catalog_ok) -> tuple[dict, list[dict
     relabeled = dict(audit)
     for dimension in DIMENSIONS:
         entry = audit[dimension] if isinstance(audit[dimension], dict) else {}
-        status, refs = entry.get("status"), [ref for ref in entry.get("refs") or [] if isinstance(ref, str)]
-        if status != "specified_in_source" or not refs:
+        status = entry.get("status")
+        refs = [ref for ref in entry.get("refs") or [] if isinstance(ref, str) and ref.strip()]
+        if not refs:
             continue
         label = f"{FIELD}.{dimension}"
-        missing = [ref for ref in refs if not valid_source(ref)]
-        if missing and all(cite(ref, label) is None for ref in refs):
-            relabeled[dimension] = {**entry, "status": "repo_convention"}
-            corrections.append({"dimension": dimension, "from": status, "to": "repo_convention", "refs": refs})
+        if status == "specified_in_source":
+            valid_sources = [ref for ref in refs if valid_source(ref)]
+            non_sources = [ref for ref in refs if not valid_source(ref)]
+            if not non_sources:
+                continue
+            if not valid_sources and all(cite(ref, label) is None for ref in refs):
+                relabeled[dimension] = {**entry, "status": "repo_convention"}
+                corrections.append({"dimension": dimension, "from": status, "to": "repo_convention", "refs": refs})
+            elif valid_sources and all(cite(ref, label) is None for ref in non_sources):
+                relabeled[dimension] = {**entry, "refs": valid_sources}
+                corrections.append(
+                    {
+                        "dimension": dimension,
+                        "from": status,
+                        "to": status,
+                        "refs": valid_sources,
+                        "dropped_code_refs": non_sources,
+                    }
+                )
+        elif status == "repo_convention" and all(valid_source(ref) for ref in refs):
+            relabeled[dimension] = {**entry, "status": "specified_in_source"}
+            corrections.append({"dimension": dimension, "from": status, "to": "specified_in_source", "refs": refs})
     if not corrections:
         return report, []
     return {**report, FIELD: relabeled}, corrections
@@ -185,7 +206,8 @@ def problems(report: dict, *, sources, cite, catalog_ok) -> list[str]:
     named: set[str] = set()
     for dimension in DIMENSIONS:
         entry = audit[dimension] if isinstance(audit[dimension], dict) else {}
-        status, refs = entry.get("status"), [ref for ref in entry.get("refs") or [] if isinstance(ref, str)]
+        status = entry.get("status")
+        refs = [ref for ref in entry.get("refs") or [] if isinstance(ref, str) and ref.strip()]
         label = f"{FIELD}.{dimension}"
         if status not in STATUSES:
             found.append(f"{label} has no status from {', '.join(STATUSES)}")

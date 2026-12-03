@@ -343,7 +343,7 @@ def _clock() -> datetime:
     return datetime.now(UTC)
 
 
-def _launch_names(active: dict) -> tuple[str, str]:
+def _launch_names(active: dict, *, default_provider: str | None = None) -> tuple[str, str]:
     """The backend tool and the model an attempt runs, as a person knows them ("Kilo", "glm-5.3").
 
     A stage record keeps its model in ``launch_route`` and its backend in ``provider`` (Kilo, Claude
@@ -352,11 +352,11 @@ def _launch_names(active: dict) -> tuple[str, str]:
     launch = active.get("launch_route")
     route: dict = launch if isinstance(launch, dict) else {}
     model = str(route.get("model") or active.get("model") or "").strip()
-    backend = stage_backend.name(active) or ""
+    backend = stage_backend.name(active, default_provider=default_provider) or ""
     return stage_choices.BACKEND_LABELS.get(backend, ""), model
 
 
-def _start_note(active: dict, agent: str, *, started: bool) -> list[dict]:
+def _start_note(active: dict, agent: str, *, started: bool, default_provider: str | None = None) -> list[dict]:
     """One message saying what runs before the stage's first reply, and how long it has taken so far.
 
     Before the provider writes its first event the log was empty and the chat showed only "Requirements
@@ -368,7 +368,7 @@ def _start_note(active: dict, agent: str, *, started: bool) -> list[dict]:
     at = active.get("started_at")
     if not isinstance(at, str):
         return []
-    backend, model = _launch_names(active)
+    backend, model = _launch_names(active, default_provider=default_provider)
     who = model or "the model"
     if started:
         text = f"{backend or 'The backend'} started; {who} is replying."
@@ -431,6 +431,13 @@ def project(
         agent = _agent(str(active.get("stage") or ""), state, milestone)
         found.extend(_effort_note(active, agent))
         entries = _attempt(active, Path(run_dir), workspace, agent)
-        found.extend(_start_note(active, agent, started=bool(entries)))
+        found.extend(
+            _start_note(
+                active,
+                agent,
+                started=bool(entries),
+                default_provider=(state.get("settings") or {}).get("provider"),
+            )
+        )
         found.extend(entries)
     return found + _workers(state, workspace, supervised)

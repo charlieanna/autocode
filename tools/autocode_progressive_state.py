@@ -911,18 +911,60 @@ def bind_task(state: RunState):
     view(state).setdefault("tasks", {})[task["id"]] = binding
 
 
+# The stage that writes a spec-first plan's acceptance tests (autocode_acceptance_tests.STAGE).
+ACCEPTANCE_STAGE: Final = "write_acceptance_tests"
+
+
+def acceptance_tests_since(state: RunState, assigned: str, current: dict, protected: dict) -> list[str] | None:
+    """The files the runner's own acceptance-test stage wrote between the assignment and ``current``, or None.
+
+    A spec-first plan's ``write_acceptance_tests`` stage runs after the task is assigned and saves its
+    protected test files, which changes the source revision before the first Builder launch (#4434). That
+    change is excused only when the saved acceptance-test stages, in order, lead from the assigned revision to
+    ``current`` (each launched on the revision the one before it saved), change no file but the receipts'
+    test files, and each of those files still has the bytes its receipt recorded. Any other change since
+    the assignment, a person's edit to one of those same files included, still refuses the launch.
+    ``protected`` is the receipts' files, {path: {"sha256", ...}} (autocode_acceptance_tests.all_files).
+    """
+    if not protected:
+        return None
+    revision, changed = assigned, set()
+    for row in state.get("history") or []:
+        if not isinstance(row, dict) or (row.get("original_stage") or row.get("stage")) != ACCEPTANCE_STAGE:
+            continue
+        if row.get("rejected") or not row.get("before_ref") or not row.get("after_ref"):
+            continue
+        try:
+            launched = json.loads(Path(row["before_ref"]).read_text(encoding="utf-8"))
+            saved = json.loads(Path(row["after_ref"]).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if launched.get("revision") != revision:
+            continue  # a stage before the assignment, or one on another revision
+        changed.update(util.changed_paths(launched, saved))
+        revision = saved.get("revision")
+    if revision != current.get("revision") or not changed or not changed <= set(protected):
+        return None
+    for path in changed:
+        identity = str((current.get("files") or {}).get(path) or "").removeprefix("executable:")
+        if identity != protected[path].get("sha256"):
+            return None
+    return sorted(changed)
+
+
 def attempt_identity(record):
     return str(record["output"])
 
 
-def admit_attempt(state: RunState, record, before):
+def admit_attempt(state: RunState, record, before, acceptance_files: dict | None = None):
+    """``acceptance_files`` is the run's saved acceptance-test files (autocode_acceptance_tests.all_files)."""
     try:
-        return _admit_attempt(state, record, before)
+        return _admit_attempt(state, record, before, acceptance_files or {})
     except (ValueError, KeyError, TypeError, AttributeError, OSError) as error:
         raise util.Paused("PAUSED_PROGRESSIVE_AUTHORITY", str(error)) from error
 
 
-def _admit_attempt(state: RunState, record, before):
+def _admit_attempt(state: RunState, record, before, acceptance_files: dict):
     """Called under the existing admission lock before durable save and launch."""
     if not enabled(state):
         return
@@ -981,8 +1023,11 @@ def _admit_attempt(state: RunState, record, before):
         if not binding or binding["slice_id"] != task.get("slice_id"):
             raise util.Paused("PAUSED_PROGRESSIVE_AUTHORITY", "Task lacks immutable slice assignment")
         prior = [row for row in ledger.get("attempts", {}).values() if row.get("task_id") == task["id"]]
+        excused = None
         if not prior and before["revision"] != binding["assignment_source"]:
-            raise ValueError("source changed between reviewed assignment and its first provider launch")
+            excused = acceptance_tests_since(state, binding["assignment_source"], before, acceptance_files)
+            if excused is None:
+                raise ValueError("source changed between reviewed assignment and its first provider launch")
         attempt = {
             **binding,
             "attempt": 1 + sum(row.get("task_id") == task["id"] for row in ledger.get("attempts", {}).values()),
@@ -990,6 +1035,9 @@ def _admit_attempt(state: RunState, record, before):
             "stage": stage,
             "role": record.get("role"),
         }
+        if excused is not None:
+            # The runner's own acceptance tests, saved after the assignment, are part of it (#4434).
+            attempt["acceptance_tests_since_assignment"] = excused
         previous = ledger.setdefault("attempts", {}).get(identity)
         if previous and any(
             previous.get(key) != attempt.get(key) for key in (*binding, "launch_source", "stage", "role")

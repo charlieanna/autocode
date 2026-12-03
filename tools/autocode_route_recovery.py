@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
 try:
     from . import autocode_model_identity as model_identity
+    from . import autocode_output_cap_recovery as output_cap_recovery
     from . import autocode_quota_route as quota_route
     from . import autocode_route_pool as route_pool
     from . import autocode_run_status as run_status
@@ -35,6 +36,7 @@ try:
     from . import autocode_worker_quota as worker_quota
 except ImportError:
     import autocode_model_identity as model_identity
+    import autocode_output_cap_recovery as output_cap_recovery
     import autocode_quota_route as quota_route
     import autocode_route_pool as route_pool
     import autocode_run_status as run_status
@@ -381,7 +383,13 @@ def recover(runtime, state: RunState, run_dir, workspace, error, *, offers_fn=No
     role = stopped.get("role")
     if role not in quota_route.ROLES:
         return False
-    route = ((state.get("settings") or {}).get("roles") or {}).get(role) or {}
+    settings = state.get("settings") or {}
+    if error.status == quota_route.OUTPUT_STATUS and (
+        output_cap_recovery._reasoning_bound(state.get("active_stage") or {}) is not None
+        or route_pool.role_pinned(settings, role)
+    ):
+        return False
+    route = (settings.get("roles") or {}).get(role) or {}
     dead = stopped.get("model") or route.get("model")
     if not dead:
         return False

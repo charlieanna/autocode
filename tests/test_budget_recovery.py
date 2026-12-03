@@ -680,6 +680,107 @@ class PlanningBudgetRecoveryTests(unittest.TestCase):
         self.assertEqual(first, json.dumps(state["resolver"]["budget_extensions"][0]))
         self.assertEqual(2, state["planning"]["plan_review_calls"])
 
+    def test_milestone_budget_accepts_fresh_in_force_investigator_guidance_once(self):
+        state = fixture()
+        state.update(
+            status="PAUSED_MILESTONE_BUDGET",
+            next_stage="builder",
+            no_progress_batches=0,
+            current_task={"id": "task-1", "milestone_id": "M1", "contract_hash": state["goal_contract"]["hash"]},
+            milestone_progress={
+                "h:M1": {
+                    "id": "M1",
+                    "contract_hash": state["goal_contract"]["hash"],
+                    "seconds": 5400,
+                    "reviews_without_progress": 0,
+                }
+            },
+            stages=[
+                {
+                    "stage": "builder",
+                    "task_id": "task-1",
+                    "exit_code": 1,
+                    "timed_out": True,
+                    "accounted": True,
+                    "duration_seconds": 2700,
+                    "finished_at": "2026-09-27T09:30:00+00:00",
+                    "output": "/tmp/run/b1.json",
+                    "metrics": {"provider_tokens": {"input_tokens": 100, "output_tokens": 20}},
+                },
+                {
+                    "stage": "builder",
+                    "task_id": "task-1",
+                    "exit_code": 1,
+                    "timed_out": True,
+                    "accounted": True,
+                    "duration_seconds": 2700,
+                    "finished_at": "2026-09-27T09:50:00+00:00",
+                    "output": "/tmp/run/b2.json",
+                    "metrics": {"provider_tokens": {"input_tokens": 100, "output_tokens": 20}},
+                },
+                {
+                    "stage": "investigate_stuck",
+                    "task_id": "task-1",
+                    "exit_code": 0,
+                    "accounted": True,
+                    "duration_seconds": 30,
+                    "finished_at": "2026-09-27T09:55:00+00:00",
+                    "output": "/tmp/run/inv.json",
+                    "metrics": {"provider_tokens": {"input_tokens": 200, "output_tokens": 50}},
+                },
+            ],
+            stuck_investigation={
+                "identity": "builder:PAUSED_TIMEOUT_RECOVERY",
+                "stage": "builder",
+                "status": "PAUSED_TIMEOUT_RECOVERY",
+                "guidance": "Run targeted pytest instead of full suite.",
+                "diagnosis": "Builder timed out running unrelated integration tests.",
+                "execution_context": "ctx-1",
+                "in_force": True,
+            },
+            stuck_investigations=[
+                {
+                    "identity": "builder:PAUSED_TIMEOUT_RECOVERY",
+                    "stage": "builder",
+                    "status": "PAUSED_TIMEOUT_RECOVERY",
+                    "outcome": "retried",
+                    "execution_context": "ctx-1",
+                    "output": "/tmp/run/inv.json",
+                    "finished_at": "2026-09-27T09:55:00+00:00",
+                }
+            ],
+        )
+        state["settings"]["milestone_checkpoints"] = {"enabled": True, "max_seconds": 5400}
+        state["settings"]["budget_origins"]["milestone_max_seconds"] = "runner_default"
+        # Reject if investigation is not in force, wrong stage, or already retried.
+        not_in_force = copy.deepcopy(state)
+        not_in_force["stuck_investigation"]["in_force"] = False
+        self.assertFalse(recover(not_in_force, kind="milestone_max_seconds", now=NOW))
+        already_retried = copy.deepcopy(state)
+        already_retried["stages"].append(
+            {
+                "stage": "builder",
+                "task_id": "task-1",
+                "exit_code": 1,
+                "timed_out": True,
+                "accounted": True,
+                "duration_seconds": 100,
+                "finished_at": "2026-09-27T09:58:00+00:00",
+                "output": "/tmp/run/b3.json",
+                "metrics": {"provider_tokens": {"input_tokens": 100, "output_tokens": 20}},
+            }
+        )
+        self.assertFalse(recover(already_retried, kind="milestone_max_seconds", now=NOW))
+        # Fresh in-force Investigator retry extends default milestone bound once and records evidence.
+        self.assertTrue(recover(state, kind="milestone_max_seconds", now=NOW))
+        self.assertEqual(10800, state["settings"]["milestone_checkpoints"]["max_seconds"])
+        ext = state["resolver"]["budget_extensions"][-1]
+        self.assertEqual("milestone_max_seconds", ext["kind"])
+        self.assertEqual("stuck_investigation_guidance", ext["evidence"]["source"])
+        self.assertEqual("builder:PAUSED_TIMEOUT_RECOVERY", ext["evidence"]["identity"])
+        # Second automatic extension is still denied.
+        self.assertFalse(recover(state, kind="milestone_max_seconds", now=NOW))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -941,8 +941,7 @@ def configure(args, state: RunState, *, planning, milestones, autopilot, opencod
     provenance = evidence_provenance.configured(state.get("settings") or {}, getattr(args, "evidence_provenance", None))
     if opencode is None:
         opencode = autocode_opencode
-    args = copy.copy(args)
-    role_route.normalize_default_efforts(args)
+    args = role_route.normalized_effort_args(args)
     started = bool(state.get("settings") or state.get("sessions") or state.get("history"))
     _check_review_choices(state.get("settings") or {}, args, started=started)
     if getattr(args, "review_routing", None) == "combined" and getattr(args, "milestone_checkpoints", False):

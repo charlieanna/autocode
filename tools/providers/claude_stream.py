@@ -156,8 +156,10 @@ FILE_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 # What a tool call names, kept on its item for the chat's live log ("Searched tools for “x”"): only
 # these inputs, each a bounded string. Not ``arguments``: that names a call's full signature, which
 # the stuck-loop check compares (autocode_tool_activity), and this is display text only.
-DISPLAY_INPUTS = ("file_path", "path", "pattern", "query", "url", "description")
+DISPLAY_INPUTS = ("file_path", "path", "notebook_path", "pattern", "query", "url", "description")
+DISPLAY_PATH_INPUTS = frozenset({"file_path", "path", "notebook_path"})
 DISPLAY_LIMIT = 200
+DISPLAY_PATH_LIMIT = 4096
 USAGE_LIMIT_ERRORS = ("usage_limit_reached", "model_requires_usage_credits")
 AUTH_ERRORS = (
     "authentication_failed",
@@ -193,7 +195,7 @@ def _dict(value: Any) -> dict:
 def _display_input(arguments: dict) -> dict:
     """The inputs of a tool call that say what it looked at, each a bounded string."""
     return {
-        key: value[:DISPLAY_LIMIT]
+        key: value[: DISPLAY_PATH_LIMIT if key in DISPLAY_PATH_INPUTS else DISPLAY_LIMIT]
         for key in DISPLAY_INPUTS
         if isinstance(value := arguments.get(key), str) and value.strip()
     }

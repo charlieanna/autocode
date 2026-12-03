@@ -448,6 +448,10 @@ def install_draft(state: RunState, body, *, origin, allow_legacy=False, changes=
     # On the auto lane the Planner's first complete draft picks the lane; a fast one discloses the combined review.
     # A first task listing a criterion by the plan's own wording lists it by its id.
     body, _ = criteria_wording.name_initial_task(body)
+    if isinstance(body, dict) and "task_kind" in body:
+        effective = workflows.effective_task_kind(state, body.get("task_kind"))
+        if effective != body.get("task_kind"):
+            body = {**body, "task_kind": effective}
     lane = auto_lane.choose(state, body, origin)
     body = review_routing.contract_body(state, body, combined=auto_lane.combined(lane))
     body = brief_obligations.prepare_body(state, body, origin, record)
@@ -910,7 +914,7 @@ def render(state: RunState, run_dir=None, *, details=True):
     if state.get("discovery_summary"):
         lines += ["", "Planning: " + state["discovery_summary"]]
     lines += plan_preview(state)
-    if body.get("task_kind") == "bugfix":
+    if workflows.effective_task_kind(state, body.get("task_kind")) == "bugfix":
         lines += [
             "",
             "Job type: bug fix. Before completion the runner itself checks that a new or changed",

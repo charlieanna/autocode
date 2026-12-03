@@ -149,6 +149,22 @@ class ChooseTests(unittest.TestCase):
         )
         self.assertIsNone(auto_lane.choose(self.state, draft(milestones=3), "planner_draft"), "decided once per run")
 
+    def test_a_request_clarified_by_a_persons_answer_qualifies_for_the_fast_lane(self):
+        """#4414: answering the single clarifying question refreshes clarity to 'clear' so auto_lane picks fast."""
+        import autocode_workflows as workflows
+
+        state = {
+            **self.state,
+            "settings": {**self.state["settings"], "adaptive_planning": True},
+            "workflow": {"kind": "build", "source": "user", "then": "draft_plan"},
+        }
+        workflows.seal_clarity(state, {"clarity": "clear"}, open_questions=[{"id": "Q1"}])
+        self.assertEqual(("vague", "vague"), (state["workflow"]["clarity"], state["workflow"]["initial_clarity"]))
+        workflows.seal_clarity(state, {"clarity": "clear"}, open_questions=())
+        self.assertEqual(("clear", "vague"), (state["workflow"]["clarity"], state["workflow"]["initial_clarity"]))
+        decision = auto_lane.choose(state, draft(), "planner_draft")
+        self.assertEqual(("fast", []), (decision["lane"], decision["reasons"]))
+
     def test_each_reason_keeps_the_slow_lane(self):
         def lane_for(body, **state):
             decision = auto_lane.choose({**self.state, **state}, body, "planner_draft")

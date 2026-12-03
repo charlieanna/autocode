@@ -26,6 +26,7 @@ try:
     from . import autocode_brief_obligations as brief_obligations
     from . import autocode_completion_continuity as completion_continuity
     from . import autocode_current_behavior as current_behavior
+    from . import autocode_delivery_timing as delivery_timing
     from . import autocode_interaction_timing as interaction_timing
     from . import autocode_internal_failure_view as operational_block
     from . import autocode_open_work as open_work
@@ -34,11 +35,13 @@ try:
     from . import autocode_runner_check as runner_check
     from . import autocode_scope_pause as scope_pause
     from . import autocode_stop as stop
+    from . import autocode_util as util
 except ImportError:
     import autocode_acceptance_recovery as acceptance_recovery
     import autocode_brief_obligations as brief_obligations
     import autocode_completion_continuity as completion_continuity
     import autocode_current_behavior as current_behavior
+    import autocode_delivery_timing as delivery_timing
     import autocode_interaction_timing as interaction_timing
     import autocode_internal_failure_view as operational_block
     import autocode_open_work as open_work
@@ -47,6 +50,7 @@ except ImportError:
     import autocode_runner_check as runner_check
     import autocode_scope_pause as scope_pause
     import autocode_stop as stop
+    import autocode_util as util
 
 try:
     from . import autocode_acceptance_retry_exhaustion as acceptance_exhaustion
@@ -115,6 +119,7 @@ try:
     from . import autocode_roles as roles
     from . import autocode_route_ladder as route_ladder
     from . import autocode_run_stage_models as run_stage_models
+    from . import autocode_second_vendor as second_vendor
     from . import autocode_stage_decisions as stage_decisions
     from . import autocode_stage_pipeline as stage_pipeline
     from . import autocode_stage_policy as stage_policy
@@ -198,6 +203,7 @@ except ImportError:
     import autocode_route_ladder as route_ladder
     import autocode_run_metrics
     import autocode_run_stage_models as run_stage_models
+    import autocode_second_vendor as second_vendor
     import autocode_stage_decisions as stage_decisions
     import autocode_stage_pipeline as stage_pipeline
     import autocode_stage_policy as stage_policy
@@ -410,7 +416,12 @@ def view(
         None
         if (operational_block.presentation(saved_state, include_hold=True)) or recovery_exhaustion.pending(saved_state)
         else reconciliation.offer(
-            saved_state, liveness, controller=controller, stop_pending=stop_pending, workspace=workspace
+            saved_state,
+            liveness,
+            controller=controller,
+            stop_pending=stop_pending,
+            workspace=workspace,
+            execution_inspection=execution_inspection,
         )
     )
     if reconcile is not None:
@@ -545,7 +556,7 @@ def view(
         "pause_category_label": next_action["pause_category_label"],
         "status": status,
         # The status in a person's words, as the run list words it (autocode_status_label).
-        "status_label": status_label.label(status),
+        "status_label": status_label.label(status, controller=controller),
         "next_command": next_action["next_command"],
         "liveness": stage_liveness,
         "done": status in COMPLETE and not simulated and not invalid_replay,
@@ -574,6 +585,7 @@ def view(
             needs=need,
             held_cause=pause_authority.answered_cause(saved_state),
             ready=(controller or {}).get("kind") == "ready",
+            ended=(controller or {}).get("kind") == "ended",
             internal_failure=None
             if report_incident_offer
             else operational_block.presentation(saved_state, include_hold=True),
@@ -642,6 +654,8 @@ def view(
         # The provider those OpenCode-engine routes launch through ("opencode", "claude", a configured
         # tool's name); None when every role runs on Codex (#717).
         "provider": quota_route.provider(state),
+        # Checks moved to a second signed-in vendor at launch (autocode_second_vendor, #4383); None when none moved.
+        "second_vendor": second_vendor.project(state.get("settings")),
         # The selected source receipt is a read-only binding for cross-run citation checks.
         "source_catalog_receipt": state.get("source_catalog_receipt")
         if state.get("source_catalog_receipt") is None or isinstance(state.get("source_catalog_receipt"), str)
@@ -737,11 +751,18 @@ def view(
     )
     if simulated or invalid_replay:
         result["completion_current"] = False
+    measured_at = util.now()
     result["efficiency"] = autocode_efficiency.summary(
         state,
+        measured_at,
         accounting=result["usage"]["accounting"],
         completion_current=completion_current,
         visual_acceptance=visual_acceptance,
+    )
+    # Time to the first question, plan, Builder and verified result, with the person's waits and the
+    # execution between them reconciled to the elapsed total (#4381), from the same stage wall union.
+    result["delivery_timing"] = delivery_timing.project(
+        state, measured_at, result["done"], efficiency_timing=result["efficiency"].get("time")
     )
     # Where the spend went, what was spent again, and what the checking stages produced,
     # read from the cost, usage, efficiency, recoveries and evidence above (display only).
@@ -775,7 +796,9 @@ def view(
                         status="approved" if contract_identity.approved(state) else "not approved",
                     ),
                     "review_markdown": plan_file.review_markdown(
-                        contract["body"], observed_behavior=(current_behavior.evidence(state) or {}).get("text", "")
+                        contract["body"],
+                        observed_behavior=(current_behavior.evidence(state) or {}).get("text", ""),
+                        workflow=(state.get("workflow") or {}).get("kind"),
                     ),
                     **{
                         key: deepcopy(contract["body"].get(key))

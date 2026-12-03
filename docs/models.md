@@ -152,7 +152,7 @@ Other engines keep their own defaults, set where each engine is configured:
 | Engine or provider | Defaults |
 | --- | --- |
 | `--engine codex` | `gpt-5.6-terra` for the Builder; `gpt-5.6-sol` for the Resolver, Tester and Completion Reviewer (`DEFAULT_ROLE_MODELS` in `tools/autocode_configure.py`); with `--joint-planning`, Requirements and the Planner take the Resolver's model and a new Plan Reviewer takes `gpt-6-astra`, or `gpt-5.6-sol` when the Planner runs `gpt-6-astra` (`CODEX_PLAN_REVIEWER_MODELS`) |
-| `--engine claude` (or `--provider claude`) | `claude-haiku-4-5-20251001` for the Builder; `claude-sonnet-5-5` for Requirements, the Planner and the Tester; `claude-opus-5-5` for the Plan Reviewer, the Resolver and the Completion Reviewer; every role at `medium` (`tools/providers/claude.py`, [Claude Code provider](providers.md#claude-code-provider)) |
+| `--engine claude` (or `--provider claude`) | The owner's defaults (2026-12-02): `claude-opus-5-5` for Requirements (`medium`), the Planner (`high`) and the Resolver and per-task Planner (`high`); `claude-sonnet-5-5` for the Builder (`medium`). With Codex signed in, `gpt-6.2-sol` on Codex runs the Plan Reviewer (`high`), the Tester (`medium`) and the Completion Reviewer (`high`) ([checks by a second vendor](#checks-by-a-second-vendor)); then Gemini 4 Neon on a signed-in Antigravity CLI, then Gemini CLI; with neither, `claude-fable-5-2` reviews the plan, so no model reviews its own plan, and `claude-opus-5-5` tests and completes, at the same levels (`tools/providers/claude.py`, [Claude Code provider](providers.md#claude-code-provider)) |
 | `--provider kilocode` | `openai/gpt-5.6-terra` for the Builder, `zai-coding-plan/glm-5.3` for the Planner, `openai/gpt-5.6-sol` for every other role (`tools/providers/configs/kilocode.toml`) |
 | a user-level provider | whatever its `~/.config/autocode/providers/<name>.toml` `[roles]` specify |
 
@@ -188,14 +188,15 @@ are three ways to get that:
 - **Sign in to a second vendor's tool; AutoCode uses it by itself.** A new run on Claude
   Code, Codex, Antigravity CLI or Gemini CLI with another of them also signed in runs its Plan
   Reviewer, Tester and Completion Reviewer on the other tool, with that tool's default
-  model for each (Opus and Sonnet on Claude Code; `gpt-6-astra` and `gpt-5.6-sol` on Codex;
+  model for each (Fable and Opus on Claude Code; `gpt-6.2-sol` on Codex;
   on Antigravity CLI the strongest Gemini model your account lists, such as `gemini-4-neon`;
   on Gemini CLI the newest Pro your Google account lists, `gemini-2.5-pro` when it lists no
   newer one). A second tool never takes a final review with a model older than the one it
   builds with itself: while your account's newest Pro is behind Gemini CLI's own
   `gemini-3.5-flash`, only the Tester moves to it, and the Plan Reviewer and Completion
   Reviewer stay on the run's own tool (the run's one line and its `second_vendor` setting say
-  so, as `own`). A Claude Code run takes Antigravity CLI, then Gemini CLI, then Codex; an
+  so, as `own`). A Claude Code run takes Codex, then Antigravity CLI, then Gemini CLI (owner
+  decision 2026-12-02: GPT-6.2 Sol checks, and without a ChatGPT login Gemini 4 Neon); an
   Antigravity CLI or Gemini CLI run takes Claude Code, then Codex; a Codex run takes Claude Code,
   then Antigravity CLI, then Gemini CLI. Codex
   checks through its bundled [provider config](providers.md#codex-for-one-role), so it needs
@@ -653,7 +654,7 @@ model, changing reasoning effort rather than changing the model.
 A tool registered with a TOML file can name its own stronger model, and the model its
 checkers move to, in a `[builder_retry]` table
 ([Providers](providers.md#builder-retry-on-a-tool)); `--builder-strong-model` still wins.
-The built-in claude provider declares Sonnet for a Haiku Builder, with Opus checking that attempt.
+The built-in claude provider declares Opus for a Sonnet Builder, with Fable checking that attempt.
 When the run's provider config lists its models (`models = [...]`) and the strong model is
 not among them, the run gets no stronger attempt: the Builder gets one more ordinary retry in its
 place, then pauses, and `--builder-strong-model` (or `[builder_retry]`) must name one of the

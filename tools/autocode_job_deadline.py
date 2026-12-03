@@ -25,11 +25,43 @@ if TYPE_CHECKING:
 
 try:
     from . import autocode_budget_state as budget_state
+    from . import autocode_roles as roles
 except ImportError:
     import autocode_budget_state as budget_state
+    import autocode_roles as roles
 
 MAX_EXTENSIONS = 2
 EVENT = "automatic_job_stage_deadline_extended"
+PLANNING_INVESTIGATION_TIMEOUT = 600
+_REPORT_FAULT_STATUSES = frozenset(
+    {"PAUSED_INVALID_OUTPUT", "PAUSED_REPORT_REPAIR_LIMIT", "PAUSED_REPORT_REPAIR_INPUT"}
+)
+
+
+def is_planning_report_fault_investigation(state: RunState, stage: str | None) -> bool:
+    """Whether ``stage`` is an Investigator call diagnosing a planning-stage report fault (#4413)."""
+    if stage != "investigate_stuck":
+        return False
+    req = state.get("stuck_investigation")
+    if not isinstance(req, dict) or req.get("in_force") or req.get("mode") == "builder_failure":
+        return False
+    if str(req.get("stage") or "") not in roles.ALL_PLANNING_STAGES:
+        return False
+    if req.get("status") in _REPORT_FAULT_STATUSES:
+        return True
+    if req.get("status") == "PAUSED_REPEATED_FAILURE":
+        latest = next(
+            (
+                row
+                for row in reversed(state.get("stuck_investigations") or [])
+                if isinstance(row, dict) and row.get("identity") == req.get("identity")
+            ),
+            None,
+        )
+        if isinstance(latest, dict) and latest.get("trigger") == "rejected_output":
+            return True
+        return "report repair" in str(req.get("reason") or "").lower()
+    return False
 
 
 def _number(value):
@@ -60,6 +92,7 @@ def plan(state: RunState, failure: dict, recovery: dict, *, abandoned: bool, dea
     """
     if (
         abandoned
+        or is_planning_report_fault_investigation(state, failure.get("stage"))
         or failure.get("kind") != "timeout"
         or recovery.get("timeout_kind") != "stage"
         or recovery.get("attempt_id") != failure.get("attempt_id")

@@ -474,6 +474,28 @@ class RecordAfterTests(unittest.TestCase):
         self.assertEqual("decorated", result)
         self.assertEqual("read-only", received["sandbox"])
 
+    def test_planning_report_fault_investigator_gets_bounded_stage_timeout(self):
+        """#4413: planning report-fault investigate_stuck launches are capped at 600s."""
+        state = {
+            "settings": {"limits": {"stage_timeout_seconds": 1800}},
+            "stuck_investigation": {
+                "identity": "requirements_gather:PAUSED_INVALID_OUTPUT",
+                "stage": "requirements_gather",
+                "status": "PAUSED_INVALID_OUTPUT",
+                "reason": "bad schema",
+            },
+        }
+        timeout, _meta, _budget = role_launch.stage_deadline_and_progress(
+            state, "investigate_stuck", 1800, report_only=False
+        )
+        self.assertEqual(600, timeout)
+        # Shorter explicit timeout stays exact.
+        shorter, _, _ = role_launch.stage_deadline_and_progress(state, "investigate_stuck", 300, report_only=False)
+        self.assertEqual(300, shorter)
+        # Unset timeout still gets bounded to 600s.
+        unset, _, _ = role_launch.stage_deadline_and_progress(state, "investigate_stuck", None, report_only=False)
+        self.assertEqual(600, unset)
+
     def test_record_after_records_sandbox_write_rejections_on_readonly_stages(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory) / "discovery-02"

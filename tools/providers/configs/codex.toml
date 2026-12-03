@@ -11,16 +11,20 @@ command = ["codex", "exec", "--ephemeral", "{sandbox_args}", "-C", "{workspace}"
 prompt = "stdin"
 output = "report_file"
 version_command = ["codex", "--version"]
-models = ["gpt-5.6-terra", "gpt-5.6-sol", "gpt-6-astra"]
+# Codex's own catalog, not a list kept here: a model Codex adds is offered and one it retires is refused
+# (owner decision 2026-12-02). `codex debug models` prints it as JSON; the models Codex hides are left out.
+models_command = ["codex", "debug", "models"]
+models_format = "codex_catalog"
 
-# The models and levels the Codex engine itself defaults to (autocode_stage_choices.CODEX_DEFAULTS).
+# The checking stages Codex takes on a Claude Code or Gemini CLI run (autocode_second_vendor): GPT-6.2 Sol, at the
+# levels the owner chose for them (2026-12-02). The other roles serve a `--role-transport` a person names.
 [roles]
-task_planner = { model = "gpt-5.6-sol", effort = "medium" }
-builder = { model = "gpt-5.6-terra", effort = "medium" }
-tester = { model = "gpt-5.6-sol", effort = "high" }
-completion = { model = "gpt-5.6-sol", effort = "medium" }
-planner = { model = "gpt-5.6-sol", effort = "medium" }
-plan_reviewer = { model = "gpt-6-astra", effort = "high" }
+task_planner = { model = "gpt-6.2-sol", effort = "high" }
+builder = { model = "gpt-6.1-terra", effort = "medium" }
+tester = { model = "gpt-6.2-sol", effort = "medium" }
+completion = { model = "gpt-6.2-sol", effort = "high" }
+planner = { model = "gpt-6.2-astra", effort = "high" }
+plan_reviewer = { model = "gpt-6.2-sol", effort = "high" }
 
 # Codex bills the ChatGPT subscription only on a ChatGPT login; an API key in the environment would bill per token.
 [auth]

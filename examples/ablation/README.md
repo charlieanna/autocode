@@ -14,7 +14,7 @@ run on the same catalog tasks and are judged by the same oracle:
 The first results, from 2026-12-01, are in [docs/bugs/stage-ablation-paired-runs.md](../../docs/bugs/stage-ablation-paired-runs.md).
 Arms D and E were added on 2026-12-02, after AutoCode's own clients were retired and a coding agent became
 the way a person reaches it: that agent can build, so the arms ask what AutoCode adds when it plans and
-checks but does not build.
+checks but does not build. Their results are at the end of the same note.
 
 `tasks.txt` holds the 28 tasks of the lane and triage comparisons; `oss.txt` holds the 8 real-repository bug
 fixes from #4296.
@@ -23,9 +23,9 @@ fixes from #4296.
 
 From a checkout with a virtualenv (`python3 -m venv .venv && .venv/bin/pip install psutil`), the `claude`
 CLI signed in to a Claude subscription and `kilo` signed in to the Z.AI Coding Plan (`kilo auth list`). Keep
-`--out` outside any repository: Claude Code loads the `CLAUDE.md` files of a workspace's ancestors. Keep it
-short too (`~/ablation-runs`, not a deep temporary folder): until #4388 is fixed, an AutoCode stage on Claude
-Code cannot show which files it read once their absolute paths pass 200 characters, and its answers are
+`--out` outside any repository: Claude Code loads the `CLAUDE.md` files of a workspace's ancestors. A short
+folder such as `~/ablation-runs` is still the safer choice: until #4388 was fixed, a stage on Claude Code
+could not show which files it read once their absolute paths passed 200 characters, and its answers were
 rejected.
 
 ```sh
@@ -63,16 +63,22 @@ median time, and cost. AutoCode's cost is its own ledger; arm C's is Claude Code
 reported cost for the reviews. A subscription login can report $0 for its calls, so compare token counts too.
 
 Arms C and the two new ones differ in who decides "done". Arm C exits 0 after its repair whatever the review
-said. Arms D and E exit 0 only when the last `autocode verify` ran and found no defect, so a change the check
-still faults counts as stopped, and so does a planning run (arm E) that ends anywhere but at an accepted plan.
+said. Arms D and E exit 0 only when the last `autocode verify` ran, found no defect and says it checked the
+change (its `outcome` is `no_defects`). So a change the check still faults counts as stopped, and so do a change
+it could not check (no test shows it and no model reviewed it), a build that changed no file, and a planning
+run (arm E) that ends anywhere but at an accepted plan.
 Their cost is Claude Code's reported cost for the build and the repair, plus the planning run's own ledger in
 arm E. `autocode verify` reports no cost for its review call, so that call is left out and the summary says
 how many runs hold one.
 
-Two limits to read the results by:
+Three limits to read the results by:
 
 - **The check does not know the task.** `autocode verify` takes no brief and no plan: its review reads the
   diff and the test results alone. Arm C's reviewer is given the task. So arm D can catch a broken or
   untested change, but not a requirement the change never addressed; in arm E only the builder sees the plan.
+- **The check has no plan to excuse a replaced test.** It counts a test that passed before and is now
+  removed, renamed or skipped as a defect (#4386). Where the right fix replaces an existing test
+  (`bugfix-superseded-test`), these arms stop on a correct delivery; a planned run's approved plan lists the
+  test it replaces.
 - **The reviewer differs from arm C's.** Arm C reviews with GLM-5.3 through Kilo; `autocode verify` picks the
   first signed-in tool of another vendor. `build_check.json` names the reviewer of each check.

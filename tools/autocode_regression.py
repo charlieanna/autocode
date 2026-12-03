@@ -2030,6 +2030,7 @@ def _proving(
         "started_at": started_at,
         "finished_at": util.now(),
         "runner_owned": True,
+        "exit_code": 0,
         "engine": "runner",
         "duration_seconds": proof["duration_seconds"],
         "metrics": {

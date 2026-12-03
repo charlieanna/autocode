@@ -78,6 +78,62 @@ class CodeCitationTests(Workspace):
         )
         self.assertEqual(frozenset({"app.py", "pkg/util.py"}), citations.read_paths(self.state, "requirements_gather"))
 
+    def test_long_workspace_paths_pass_citations_through_claude_and_gemini_streams(self):
+        """#4388: a >260-char workspace path survives stream translation and passes citation verification."""
+        from providers import claude_stream, gemini_stream
+
+        nested = self.workspace / "/".join(["dir_" + "x" * 35 for _ in range(6)])
+        nested.mkdir(parents=True)
+        target = nested / "deep_module.py"
+        target.write_text("value = 1\n")
+        self.assertGreater(len(str(target)), 260)
+        rel = target.relative_to(self.workspace).as_posix()
+
+        claude_translator = claude_stream.Translator(clock=lambda: 0.0)
+        claude_rows = []
+        for row in (
+            {"type": "system", "subtype": "init", "session_id": "11111111-2222-4333-8444-555555555555"},
+            {
+                "type": "assistant",
+                "message": {
+                    "id": "m1",
+                    "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": str(target)}}],
+                },
+            },
+            {
+                "type": "user",
+                "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]},
+            },
+            {
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "session_id": "11111111-2222-4333-8444-555555555555",
+            },
+        ):
+            claude_rows += claude_translator.feed(row)
+        self.record(claude_rows)
+        self.assertIn(rel, citations.read_paths(self.state, "requirements_gather"))
+        self.assertIsNone(citations.verify_citation(self.state, "requirements_gather", f"{rel}:1"))
+
+        self.state["stages"].clear()
+        gem_translator = gemini_stream.Translator(clock=lambda: 0.0)
+        gem_rows = []
+        for row in (
+            {"type": "init", "session_id": "s1", "model": "gemini-2.5-pro"},
+            {"type": "tool_use", "tool_id": "g1", "tool_name": "read_file", "parameters": {"file_path": str(target)}},
+            {"type": "tool_result", "tool_id": "g1", "status": "success", "output": "value = 1\n"},
+            {"type": "result", "status": "success", "stats": {"input_tokens": 1, "output_tokens": 1}},
+        ):
+            gem_rows += gem_translator.feed(row)
+        self.record(gem_rows)
+        self.assertIn(rel, citations.read_paths(self.state, "requirements_gather"))
+        self.assertIsNone(citations.verify_citation(self.state, "requirements_gather", f"{rel}:1"))
+        # Unnormalized legacy Gemini tool names are also accepted directly.
+        self.state["stages"].clear()
+        self.record([claude_tool("g2", "read_file", file_path=str(target))])
+        self.assertIn(rel, citations.read_paths(self.state, "requirements_gather"))
+
     def test_shell_arguments_nested_shells_and_search_hits_count_as_reads(self):
         rows = [
             codex_command("x1", "/bin/bash -lc \"sed -n '1,80p' app.py | head\"", "one\n"),

@@ -52,6 +52,7 @@ except ImportError:
 import copy
 import json
 import re
+import shlex
 import shutil
 from pathlib import Path
 
@@ -70,9 +71,11 @@ try:
     from . import autocode_test_cases as test_cases
     from . import autocode_unreached_skip as unreached_skip
     from . import autocode_util as util
+    from . import autocode_verification_commands as verification_commands
+    from . import autocode_vitest_tests as vitest_tests
     from . import autocode_wrapped_runner as wrapped_runner
     from .autocode_report_repair_queue import ExecutionEvidenceRequired
-    from .autocode_verify import is_test_path, run_command
+    from .autocode_verify import detect_framework, is_test_path, run_command
 except ImportError:
     import autocode_acceptance_provenance as provenance
     import autocode_acceptance_reference as reference
@@ -88,9 +91,11 @@ except ImportError:
     import autocode_test_cases as test_cases
     import autocode_unreached_skip as unreached_skip
     import autocode_util as util
+    import autocode_verification_commands as verification_commands
+    import autocode_vitest_tests as vitest_tests
     import autocode_wrapped_runner as wrapped_runner
     from autocode_report_repair_queue import ExecutionEvidenceRequired
-    from autocode_verify import is_test_path, run_command
+    from autocode_verify import detect_framework, is_test_path, run_command
 
 STAGE = acceptance.STAGE
 PAUSE = "PAUSED_ACCEPTANCE_TESTS"
@@ -165,11 +170,70 @@ class RunnerDidNotStart(ExecutionEvidenceRequired):
         self.run = run
 
 
-def _case(case: dict, inherited=False) -> dict:
+def _package_framework(ws_path: Path) -> str | None:
+    package = ws_path / "package.json"
+    if not package.is_file():
+        return None
+    try:
+        data = json.loads(package.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    deps = {
+        *(data.get("dependencies") or {}),
+        *(data.get("devDependencies") or {}),
+    }
+    for name in ("vitest", "jest", "mocha"):
+        if name in deps:
+            return name
+    script = (data.get("scripts") or {}).get("test")
+    if isinstance(script, str):
+        for name in ("vitest", "jest", "mocha"):
+            if name in script:
+                return name
+        if "node --test" in script or "node -test" in script:
+            return "node"
+    return None
+
+
+def _workspace_framework(state: RunState) -> str | None:
+    settings = state.get("settings") or {}
+    explicit = settings.get("test_command")
+    ws = state.get("workspace")
+    ws_path = Path(ws) if ws and Path(ws).is_dir() else None
+    if isinstance(explicit, str) and explicit.strip():
+        found = _run_framework({"command": explicit}, ws_path)
+        if found:
+            return found
+    if ws_path is not None:
+        detected = detect_framework(ws_path)
+        if detected is not None:
+            return detected.name
+        if found := _package_framework(ws_path):
+            return found
+        if (ws_path / "Cargo.toml").is_file():
+            return "cargo"
+        if (ws_path / ".rspec").is_file() or (ws_path / "spec" / "spec_helper.rb").is_file():
+            return "rspec"
+    return None
+
+
+def _case_test_name(case: dict, framework: str | None) -> str:
+    if case.get("test_name"):
+        return case["test_name"]
+    if framework in test_cases.NATIVE_RUNNERS and case.get("native_name"):
+        return case["native_name"]
+    if framework in test_cases.TITLE_RUNNERS and case.get("title"):
+        return case["title"]
+    return test_cases.case_test_name(case["id"])
+
+
+def _case(case: dict, inherited=False, *, framework: str | None = None) -> dict:
     return {
         "id": case["id"],
         "criterion": test_cases.case_text(case),
-        "test_name": case.get("test_name") or test_cases.case_test_name(case["id"]),
+        "test_name": _case_test_name(case, framework),
         "kind": (
             "test: already delivered with authenticated fail-first provenance; retain its existing test, which may pass today; "
             "fresh original-reference fail-first proof remains required"
@@ -183,12 +247,13 @@ def _case(case: dict, inherited=False) -> dict:
 
 def packet(state: RunState, inventory: dict | None = None, engine: str | None = None) -> dict:
     inherited = provenance.inherited_cases(state, workspace=state.get("workspace"))
+    framework = _workspace_framework(state)
     return {
         "stage": STAGE,
         "task": state["task"],
         "workspace": state.get("workspace"),
         "execution_engine": engine,
-        "cases": [_case(case, case["id"] in inherited) for case in acceptance.job_cases(state)],
+        "cases": [_case(case, case["id"] in inherited, framework=framework) for case in acceptance.job_cases(state)],
         "goal_contract": state.get("goal_contract"),
         "current_task": state.get("current_task"),
         "saved_answers": state.get("answers") or {},
@@ -396,6 +461,32 @@ def _output_excerpt(run: dict, *, keep: int = 3, limit: int = 400) -> str:
     return "\n".join(kept[-keep:])[-limit:]
 
 
+def _run_framework(run: dict, workspace) -> str | None:
+    """The framework name for a scratch acceptance run, for title/native guard matching (R2-7)."""
+    if isinstance(run.get("framework"), str) and run["framework"].strip():
+        return run["framework"].strip()
+    command = run.get("command")
+    ws_path = Path(workspace) if workspace and Path(workspace).is_dir() else None
+    if isinstance(command, str) and command.strip():
+        found = verification_commands.command_framework(command)
+        if found is not None:
+            return found.name
+        if vitest_tests.command_words(command, ws_path):
+            return "vitest"
+        try:
+            tokens = {Path(word).name for word in shlex.split(command)}
+        except ValueError:
+            tokens = set()
+        for name in ("vitest", "jest", "mocha", "rspec"):
+            if name in tokens or f"{name}.cmd" in tokens:
+                return name
+    if ws_path is not None:
+        detected = detect_framework(ws_path)
+        if detected is not None:
+            return detected.name
+    return None
+
+
 def _verdicts(
     state: RunState, cases: list[dict], value: dict, workspace, run: dict, *, inherited=(), retained=()
 ) -> dict[str, str]:
@@ -426,24 +517,36 @@ def _verdicts(
         raise ExecutionEvidenceRequired(
             "The acceptance tests reported no per-test results; write standard tests for the project"
         )
-    rows = {row["case_id"]: row for row in value["tests"]}
-    # The final regression proof finds each test by the approved name, else by the case id
-    # (test_ac1_...): a test named otherwise would pass here and never count there.
-    misnamed = [
-        f"{case['id']}: {rows[case['id']]['test_name']}"
-        for case in cases
-        if case.get("test_name") != rows[case["id"]]["test_name"]
-        and not (
-            not case.get("test_name")
-            and test_cases.match_cases([{"id": case["id"]}], [rows[case["id"]]["test_name"]])[case["id"]]
-        )
+    framework = _run_framework(run, workspace)
+    all_result_ids = [
+        *(results.get("passed") or []),
+        *(results.get("failed") or []),
+        *(results.get("skipped") or []),
     ]
+    resolved = test_cases.titled(test_cases.bound(cases, framework), framework, all_result_ids)
+    rows = {row["case_id"]: row for row in value["tests"]}
+    # The final regression proof finds each test by the approved name (or bound title/native name),
+    # else by the case id (test_ac1_...): a test named otherwise would pass here and never count there.
+    misnamed = []
+    for case in resolved:
+        reported_name = rows[case["id"]]["test_name"]
+        expected = case.get("test_name")
+        if expected == reported_name:
+            continue
+        if expected and test_cases.match_cases([case], [reported_name], framework=framework)[case["id"]]:
+            continue
+        if (
+            not expected
+            and test_cases.match_cases([{"id": case["id"]}], [reported_name], framework=framework)[case["id"]]
+        ):
+            continue
+        misnamed.append(f"{case['id']}: {reported_name}")
     if misnamed:
         raise ValueError(f"Name each test as its case says (the approved name, else test_<case id>_...): {misnamed}")
-    named = [{**case, "test_name": case.get("test_name") or rows[case["id"]]["test_name"]} for case in cases]
-    passed = reference.wholly_passing(named, results)
-    failed = test_cases.match_cases(named, results.get("failed") or [])
-    skipped = test_cases.match_cases(named, results.get("skipped") or [])
+    named = [{**case, "test_name": case.get("test_name") or rows[case["id"]]["test_name"]} for case in resolved]
+    passed = reference.wholly_passing(named, results, framework=framework)
+    failed = test_cases.match_cases(named, results.get("failed") or [], framework=framework)
+    skipped = test_cases.match_cases(named, results.get("skipped") or [], framework=framework)
     # A bug's reproduction must run and fail; a file that cannot load is no reproduction (autocode_proof_seam).
     unloadable = bool(results.get("collection_errors")) and not test_cases.bugfix(state)
     verdicts, wrong, skipped_again, failing_guards = {}, [], [], {}
@@ -722,7 +825,8 @@ def apply(
         if check_outcome.classify(run)["reason"] != check_outcome.RUNNER_NOT_STARTED:
             verification_retry.runner_started(state)
         inherited = provenance.inherited_cases(state, reports=value["tests"], workspace=workspace)
-        selected = reference.passing(cases, value["tests"], run, inherited)
+        framework = _run_framework(run, workspace)
+        selected = reference.passing(cases, value["tests"], run, inherited, framework=framework)
         if selected and run_reference is not None:
             if problem := reference.candidate_problem(run):
                 raise ReferenceEvidenceRequired(problem)

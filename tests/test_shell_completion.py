@@ -75,7 +75,7 @@ class InventoryTests(unittest.TestCase):
     def test_a_subcommand_completes_from_the_parser_it_reads(self):
         found = completion.inventory().own_parser
         doctor = {option.names[-1]: option for option in found["doctor"].options}
-        self.assertEqual({"-h", "--help", "--workspace", "--engine", "--json"}, flags(found["doctor"].options))
+        self.assertEqual({"-h", "--help", "--workspace", "--engine", "--all", "--json"}, flags(found["doctor"].options))
         self.assertEqual(autocode_doctor.ENGINES, doctor["--engine"].choices)
         self.assertTrue(doctor["--workspace"].path)
         self.assertEqual({}, found["doctor"].words)
@@ -168,11 +168,11 @@ class BashTests(unittest.TestCase):
             (("--wor",), ["--workspace", "--workflow", "--worktree-branch"]),
             (("--unit", ""), list(unit)),
             (("--unit", "=", "auto"), [choice for choice in unit if choice.startswith("auto")]),
-            (("doctor", "--"), ["--help", "--workspace", "--engine", "--json"]),
+            (("doctor", "--"), ["--help", "--workspace", "--engine", "--all", "--json"]),
             (("doctor", "--engine", ""), list(autocode_doctor.ENGINES)),
             (("doctor", "--engine", "=", "c"), ["codex", "claude"]),
             (("doctor", "--workspace", "bri"), ["brief.md"]),
-            (("doctor", "--json", "--"), ["--help", "--workspace", "--engine", "--json"]),
+            (("doctor", "--json", "--"), ["--help", "--workspace", "--engine", "--all", "--json"]),
             (("output", ""), ["read", "retrieve", "status"]),
             (("output", "--mode", ""), ["raw", "conservative"]),
             (("output", "--"), ["--help", "--store", "--mode"]),
@@ -231,7 +231,9 @@ _autocode
         self.assertIn("resume", self.complete("res"))  # compadd filters by prefix itself
         self.assertEqual(["--workflow", "--workspace", "--worktree-branch"], sorted(self.complete("--wor")))
         self.assertEqual(list(unit), self.complete("--unit", ""))
-        self.assertEqual(["--engine", "--help", "--json", "--workspace"], sorted(self.complete("doctor", "--")))
+        self.assertEqual(
+            ["--all", "--engine", "--help", "--json", "--workspace"], sorted(self.complete("doctor", "--"))
+        )
         self.assertEqual(list(autocode_doctor.ENGINES), self.complete("doctor", "--engine", ""))
         self.assertEqual(["FILES"], self.complete("doctor", "--workspace", ""))
         self.assertEqual(["FILES"], self.complete("doctor", ""))
@@ -287,7 +289,9 @@ class FishTests(unittest.TestCase):
         for words, expected in AGREED.items():
             with self.subTest(words=words):
                 self.assertEqual(expected, sorted(got["autocode " + " ".join(words) + " --"].split()))
-        self.assertEqual(["--engine", "--help", "--json", "--workspace"], sorted(got["autocode doctor --"].split()))
+        self.assertEqual(
+            ["--all", "--engine", "--help", "--json", "--workspace"], sorted(got["autocode doctor --"].split())
+        )
         self.assertEqual(sorted(autocode_doctor.ENGINES), sorted(got["autocode doctor --engine "].split()))
         self.assertEqual(["read", "retrieve", "status"], sorted(got["autocode output "].split()))
         self.assertEqual(["conservative", "raw"], sorted(got["autocode output --mode "].split()))

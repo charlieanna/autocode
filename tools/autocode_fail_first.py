@@ -47,6 +47,7 @@ try:
     from . import autocode_test_cases as test_cases
     from . import autocode_test_support as test_support
     from . import autocode_util as util
+    from . import autocode_workflows as workflows
 except ImportError:
     import autocode_contract_identity as contracts
     import autocode_progressive_state as progressive_state
@@ -56,6 +57,7 @@ except ImportError:
     import autocode_test_cases as test_cases
     import autocode_test_support as test_support
     import autocode_util as util
+    import autocode_workflows as workflows
 
 # A runner-built draft (autocode_goal_lifecycle.UNAUTHORED_DRAFTS); plan review and approval still follow.
 ORIGIN = "fail_first_correction"
@@ -142,7 +144,7 @@ def unprovable(state: RunState, body, *, coordinated_run=None) -> list[str]:
 
     ``coordinated_run`` is the run's coordination when the caller already knows it (report-check's spec), else
     it is read from ``state`` only when a checkpoint's cases are all guards."""
-    if not isinstance(body, dict) or body.get("task_kind") != "bugfix":
+    if not isinstance(body, dict) or workflows.effective_task_kind(state, body.get("task_kind")) != "bugfix":
         return []
     milestones = _milestones(body)
     if len(milestones) < 2:
@@ -340,7 +342,7 @@ def send_back(state: RunState, install) -> bool:
         import autocode_roles as roles
     contract = state.get("goal_contract") or {}
     body = contract.get("body") or {}
-    if not isinstance(body, dict) or body.get("task_kind") != "bugfix":
+    if not isinstance(body, dict) or workflows.effective_task_kind(state, body.get("task_kind")) != "bugfix":
         return False
     if not contracts.approved(state):
         return False

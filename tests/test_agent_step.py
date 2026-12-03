@@ -365,7 +365,9 @@ class SkillCommandLineTests(StepCommandLine):
         run = Path(planned["run_dir"])
         launch = json.loads((self.workspace / background.RECORDS / f"{run.name}.launch.json").read_text())
         for _ in range(240):
-            if "Builder" in (self.summary("status").get("progress") or ""):
+            current = self.summary("status", "--full")
+            liveness = (current.get("view") or {}).get("liveness") or {}
+            if "Builder" in (current.get("progress") or "") and (liveness.get("provider") or {}).get("alive") is True:
                 break
             subprocess.run([sys.executable, "-c", "import time; time.sleep(0.5)"], check=True)
         for pid in [*_descendants(launch["pid"]), launch["pid"]]:
@@ -843,6 +845,19 @@ class AgentStepTests(unittest.TestCase):
                 self.step.respond("answer", token="t", question_id="q", text="yes")
         answer.assert_not_called()
 
+    def test_answer_on_resolver_pending_delegates_to_core_instead_of_dropping_answers(self):
+        """#4399: RESOLVER_PENDING/continue does not pre-reject answer so core can rebind_stale atomically."""
+        pending_view = {"status": "RESOLVER_PENDING", "done": False, "needs": {"kind": "continue"}}
+        after_answer = {"status": "RUNNING", "done": False, "needs": {"kind": "continue"}}
+        with (
+            mock.patch.object(taskrun.TaskRun, "status", return_value=pending_view),
+            mock.patch.object(taskrun.TaskRun, "answer_many", return_value=after_answer) as answer_many,
+            mock.patch.object(self.step, "_launch"),
+            mock.patch.object(self.step, "_settled", return_value={"status": "RUNNING"}),
+        ):
+            self.step.respond("answer", token="displayed-tok", question_id="Q1", text="Keep strict mode")
+        answer_many.assert_called_once_with({"Q1": "Keep strict mode"}, resolver_token="displayed-tok")
+
     def test_a_finished_run_takes_no_decision(self):
         view = {"status": "TASK_COMPLETE", "done": True, "needs": None}
         for action in set(agent_step.ACTIONS) - {"follow_up", "open_pr"}:
@@ -1027,6 +1042,25 @@ class AgentStepTests(unittest.TestCase):
             os.utime(later, (asked + 1, asked + 1))
             with self.assertRaisesRegex(agent_step.StepError, "has 2 runs"):  # a run saved since is newer news
                 agent_step.AgentStep(self.workspace, spawn=agent_step.in_process).status()
+        with self.assertRaisesRegex(agent_step.StepError, "did not start .*Cannot enumerate provider"):
+            agent_step.AgentStep(self.workspace).status(failed)
+
+        starting = failed.with_name("four-starting")
+        background.launch(self.workspace, starting, {"operation": "start"}, ["drive"], {}, lambda *_: os.getpid())
+        fresh = agent_step.AgentStep(self.workspace)
+        with self.assertRaisesRegex(agent_step.StepError, "did not start .*Cannot enumerate provider"):
+            fresh.status(failed)
+        self.assertTrue(fresh.status(starting)["working"])
+        lookalike = self.workspace / "different" / failed.name
+        with self.assertRaisesRegex(agent_step.StepError, "is not a run"):
+            fresh.status(lookalike)
+
+    def test_start_rejects_wait_in_core_options(self):
+        step = agent_step.AgentStep(self.workspace, ("--wait", "25"), spawn=agent_step.in_process)
+        with mock.patch.object(agent_step.AgentStep, "_list", side_effect=self.listed):
+            with self.assertRaisesRegex(agent_step.StepError, "unrecognized arguments: --wait"):
+                step.start("Fix it")
+        self.assertFalse((self.workspace / background.RECORDS).exists())
 
     def test_a_wait_is_a_bounded_number_of_seconds(self):
         for wait in (-1, agent_step.MAX_WAIT_SECONDS + 1, "5", True):
@@ -1210,11 +1244,164 @@ class WhereOptionsTests(unittest.TestCase):
 
     def test_a_run_named_after_the_step_is_the_run_acted_on(self):
         with tempfile.TemporaryDirectory() as folder:
-            err = io.StringIO()
-            with contextlib.redirect_stderr(err):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 code = agent_step.main(["--workspace", folder, "status", "--run-dir", str(Path(folder) / "elsewhere")])
         self.assertEqual(1, code)
         self.assertIn("is not a run in", err.getvalue())
+        self.assertIn("is not a run in", json.loads(out.getvalue())["error"])
+
+    def test_approve_accepts_positional_or_token_flag_and_rejects_missing_or_conflicting(self):
+        for argv, expected in (
+            (["approve", "r1:pos"], "r1:pos"),
+            (["approve", "--token", "r1:flag"], "r1:flag"),
+            (["approve", "--approve-goal", "r1:alias"], "r1:alias"),
+        ):
+            with (
+                self.subTest(argv=argv),
+                mock.patch.object(agent_step.AgentStep, "respond", return_value={}) as respond,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(0, agent_step.main(argv))
+                self.assertEqual(
+                    ("approve_plan", expected), (respond.call_args.args[0], respond.call_args.kwargs["token"])
+                )
+        for bad_argv in (
+            ["approve"],
+            ["approve", "r1:a", "--token", "r1:b"],
+            ["approve", "r1:a", "--approve-goal", "r1:a"],
+        ):
+            err = io.StringIO()
+            with (
+                self.subTest(bad_argv=bad_argv),
+                contextlib.redirect_stderr(err),
+                mock.patch.object(agent_step.AgentStep, "respond") as respond,
+            ):
+                self.assertEqual(2, agent_step.main(bad_argv))
+                respond.assert_not_called()
+                self.assertTrue(err.getvalue())
+
+    def test_start_omits_default_place_args_when_explicit_place_flag_is_passed(self):
+        for flag in (
+            ("--in-place",),
+            ("--build-in-worktree",),
+            ("--worktree-branch", "feat"),
+            ("--worktree-branch=feat",),
+        ):
+            with tempfile.TemporaryDirectory() as folder:
+                ws = Path(folder).resolve()
+                step = agent_step.AgentStep(ws, options=flag, spawn=agent_step.in_process)
+                with (
+                    self.subTest(flag=flag),
+                    mock.patch.object(step, "_mode_args", return_value=["--auto-lane"]),
+                    mock.patch.object(
+                        step, "_place_args", side_effect=AssertionError("must omit default place")
+                    ) as place,
+                    mock.patch.object(taskrun, "validate_start_options") as validate,
+                    mock.patch.object(step, "_launch") as launch,
+                    mock.patch.object(step, "_settled", return_value={"working": True}),
+                ):
+                    step.start("Fix calc.py")
+                place.assert_not_called()
+                self.assertEqual(["--auto-lane"], launch.call_args.args[1]["start_args"])
+                self.assertIn(flag[0], validate.call_args.kwargs["start_options"])
+
+    def test_moved_worktree_and_issue_run_dirs_are_accepted_and_share_launch_records(self):
+        with tempfile.TemporaryDirectory() as folder:
+            ws = Path(folder).resolve()
+            moved_run = ws / ".autocode" / "worktrees" / "task-one" / ".autocode" / "runs" / "r-moved"
+            moved_run.mkdir(parents=True)
+            (moved_run / "state.json").write_text(
+                json.dumps({"workspace": str(moved_run.parent.parent.parent)}), encoding="utf-8"
+            )
+            stub_run = ws / ".autocode" / "runs" / "r-moved"
+            stub_run.mkdir(parents=True)
+            (stub_run / "state.json").write_text(
+                json.dumps(
+                    {
+                        "workspace": str(ws),
+                        "build_worktree": {"state": "moved", "moved_to": {"run_dir": str(moved_run)}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # Launch recorded under pre-move path matches moved worktree path (same run id in same workspace).
+            background.launch(ws, stub_run, {"operation": "start"}, ["drive"], {}, lambda *_: None)
+            request = background.read_request(ws / background.RECORDS / "r-moved.request.json")
+            background.finish(request, {"state": "stopped"})
+            self.assertEqual("stopped", background.state(ws, moved_run)["state"])
+            step = agent_step.AgentStep(ws, spawn=agent_step.in_process)
+            seen_workspaces = []
+
+            def fake_status(self_run):
+                seen_workspaces.append((self_run.workspace, self_run.run_dir))
+                return {"status": "RUNNING", "needs": {"kind": "continue"}}
+
+            with mock.patch.object(taskrun.TaskRun, "status", fake_status):
+                # Explicit moved worktree run_dir is accepted and uses the worktree as TaskRun.workspace.
+                res = step.status(moved_run)
+                self.assertEqual(str(moved_run), res["run_dir"])
+                self.assertEqual((moved_run.parent.parent.parent, moved_run), seen_workspaces[-1])
+                # Pre-move stub handle still works too.
+                res_stub = step.status(stub_run)
+                self.assertEqual(str(stub_run), res_stub["run_dir"])
+                self.assertEqual((ws, stub_run), seen_workspaces[-1])
+                # Auto-selection does not double-count the stub + moved worktree pair.
+                fresh = agent_step.AgentStep(ws, spawn=agent_step.in_process)
+                self.assertEqual(str(stub_run), fresh.status()["run_dir"])
+            # Issue worktree run is accepted as well.
+            issue_run = ws / ".autocode" / "issues" / "issue-42" / ".autocode" / "runs" / "r-issue"
+            issue_run.mkdir(parents=True)
+            (issue_run / "state.json").write_text("{}", encoding="utf-8")
+            with mock.patch.object(taskrun.TaskRun, "status", fake_status):
+                res_issue = step.status(issue_run)
+                self.assertEqual(str(issue_run), res_issue["run_dir"])
+                self.assertEqual((issue_run.parent.parent.parent, issue_run), seen_workspaces[-1])
+
+    def test_summary_projects_second_vendor_clears_plain_resume_next_command_and_bounds_full_view(self):
+        with tempfile.TemporaryDirectory() as folder:
+            ws = Path(folder).resolve()
+            run_dir = ws / ".autocode" / "runs" / "r1"
+            run_dir.mkdir(parents=True)
+            (run_dir / "state.json").write_text("{}", encoding="utf-8")
+            step = agent_step.AgentStep(ws, spawn=agent_step.in_process)
+            raw_view = {
+                "status": "PAUSED_INTERVENTION",
+                "done": False,
+                "needs": {"kind": "resume", "confirmation_required": False},
+                "next_command": "autocode --run-dir r1 --resume-paused",
+                "second_vendor": {
+                    "provider": "agy",
+                    "label": "Antigravity CLI",
+                    "roles": {"tester": "gemini-4-neon"},
+                    "kept": [],
+                    "reason": "Antigravity CLI is signed in",
+                    "line": "Checks by a second vendor: Antigravity CLI runs the Tester (gemini-4-neon).",
+                },
+                "usage": {
+                    "accounting": {
+                        "attempts": [{"stage": "builder", "model": "m", "requests": [{"id": 1}, {"id": 2}]}],
+                        "tokens": {"input_tokens": 10},
+                    }
+                },
+                "request_context": {
+                    "last_completed_stage": {"stage": "builder", "accounting": {"requests": [{"id": 1}], "tokens": 5}},
+                    "last": {"accounting": {"requests": [{"id": 2}], "tokens": 6}},
+                },
+                "chat": {"messages": [{"text": "hi"}], "log": [{"line": "huge"}], "activity": [{"step": 1}]},
+            }
+            snapshot_before = json.dumps(raw_view, sort_keys=True)
+            with mock.patch.object(taskrun.TaskRun, "status", return_value=raw_view):
+                summary = step.status(run_dir, full=True)
+            self.assertEqual(raw_view["second_vendor"], summary["second_vendor"])
+            self.assertIsNone(summary["next_command"])
+            self.assertNotIn("requests", summary["view"]["usage"]["accounting"]["attempts"][0])
+            self.assertNotIn("requests", summary["view"]["request_context"]["last_completed_stage"]["accounting"])
+            self.assertNotIn("requests", summary["view"]["request_context"]["last"]["accounting"])
+            self.assertNotIn("log", summary["view"]["chat"])
+            self.assertNotIn("activity", summary["view"]["chat"])
+            self.assertEqual([{"text": "hi"}], summary["view"]["chat"]["messages"])
+            self.assertEqual(snapshot_before, json.dumps(raw_view, sort_keys=True))
 
 
 class SkillFileTests(unittest.TestCase):
@@ -1248,6 +1435,9 @@ class SkillFileTests(unittest.TestCase):
         self.assertIn("Never print raw approval or resolver", text)
         self.assertIn("unchanged `progress`", text)
         self.assertIn("`retry_job`", text)
+        self.assertIn("`second_vendor`", text)
+        self.assertIn("`second_vendor.line`", text)
+        self.assertLess(text.index("AUTOCODE_PYTHON"), text.index("If `autocode` is not found"))
         # Packaged copy shipped by `autocode setup` stays byte-for-byte identical.
         self.assertEqual(text, (ROOT / "tools" / "agent_skill" / "SKILL.md").read_text(encoding="utf-8"))
 

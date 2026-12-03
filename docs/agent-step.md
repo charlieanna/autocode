@@ -30,7 +30,8 @@ Your decisions stay yours. Every operation returns the status view's own fields
 that say what happens next, unchanged: `status`, `done`, `pause_category`,
 `pause_category_label`, `needs`, `next_command`, `workflow`, `stop_reason`,
 `worktree` (where the run changes files), `pause` (the pause a working run
-offers) and `pull_request` (a finished run's pull request step), with the `progress` line, the `explanation`, the `run_dir`, and, while a plan
+offers), `pull_request` (a finished run's pull request step) and `second_vendor`
+(the second vendor checking the run, with its `line`), with the `progress` line, the `explanation`, the `run_dir`, and, while a plan
 waits for approval, the `plan`: the plan's own terms as the status view's
 `displayed_plan.review_markdown` holds them (what it delivers, each criterion and the test that
 proves it, the tests it replaces, scope and limits), with none of the runner's records. The run
@@ -41,7 +42,8 @@ The summary's `token` is the token the stop's step takes, whichever the stop (`n
 for an approval, `needs.resolver_token` for an answer), and `token_variable` names the
 environment variable a `-` reads it from; both are null while the run works or needs no token.
 `answer` also takes `QUESTION_ID=TEXT` and `--resolver-token`, the shape the view's
-`next_command` writes.
+`next_command` writes; `approve` accepts either positional `TOKEN` or `--token TOKEN`
+(alias `--approve-goal`).
 
 - **Plan approval** (`needs.kind` `approve_plan`) takes `needs.token` from the view
   whose plan you approved. Approval authorizes AutoCode to change files, so the
@@ -337,9 +339,12 @@ is by another vendor (Claude Code is also recognized without it), and `person` w
 tool of another vendor is signed in, the first signed-in tool reviews it anyway and the report says it is
 the same vendor (`review.same_vendor`), so a machine with only Claude Code still gets a review (#4362). The check works in a process of its
 own, like a run, so no call waits longer than `wait`. It ends `done` with `report` (the tests the change
-breaks as `regressions`, changed tests that fail, the review's `findings`, and what it could not
-establish as `unverified`) and `defects`, its count of the tests it breaks, failing changed tests and
-blocking findings, and `outcome`: `defects`, `no_defects`, or `not_checked` when no test shows the
+breaks as `regressions`, changed tests that fail, tests that passed before and are now removed, renamed or
+skipped as `lost_tests`, whatever else the tests fail the change for as `other_failures`, the review's
+`findings`, and what it could not establish as `unverified`) and `defects`, its count of the tests it breaks,
+failing changed tests, lost tests, other failures and blocking findings, and `outcome`: `defects`, `no_defects`
+when a model reviewed the change, `no_defects_tests_only` (`review_ran: false`) when tests show the change
+without a model review, or `not_checked` when no test shows the
 change and no model reviewed it, with `defects` then null rather than 0; or `failed` with `error` when it could not check (not a Git checkout, an unknown
 base). The agent tells you the defects and fixes them only when you ask: fixing is a task, planned and
 approved like any other.

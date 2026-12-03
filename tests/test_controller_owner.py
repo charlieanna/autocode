@@ -715,6 +715,8 @@ class ControllerExitCliTests(unittest.TestCase):
                 self.assertEqual("RUNNING", payload["status"], payload)
                 self.assertTrue(payload["stale"], payload)
                 self.assertEqual("ended", payload["view"]["controller"]["kind"])
+                self.assertEqual("Interrupted", payload["view"]["status_label"])
+                self.assertNotIn("Work is in progress", payload["view"]["explanation"]["explanation"])
                 if key == "active_stage":
                     self.assertIn("The Resolver must settle the interrupted attempt", payload["next_action"])
                     self.assertIn(payload["attempt_id"], payload["next_action"])

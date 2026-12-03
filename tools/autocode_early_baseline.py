@@ -416,6 +416,7 @@ def get_or_join(
             "started_at": handle.started_at,
             "finished_at": handle.finished_at or util.now(),
             "runner_owned": True,
+            "exit_code": 0,
             "engine": "runner",
             "duration_seconds": handle.duration_seconds,
             "started_early": True,

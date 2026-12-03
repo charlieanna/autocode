@@ -55,7 +55,7 @@ def requirements_report(*, error_refs, source_refs, requirements=None):
         "source_refs": list(source_refs),
         "proposed_assumptions": [],
         "open_questions": [],
-        "requirements": requirements or [{"id": "r4", "text": "Add --json to app.py", "source_quote": TASK}],
+        "requirements": requirements or [{"id": "R1", "text": "Add --json to app.py", "source_quote": TASK}],
         "ignored_statements": [],
         "conflicts": [],
         "ambiguity_audit": audit(entry("repo_convention", *error_refs)),
@@ -268,14 +268,35 @@ class RequirementsParityTests(unittest.TestCase):
 
     def test_a_semantic_audit_fault_is_not_relabelled_and_still_rejects(self):
         # A ref that is not verified code (an unread file, a nonexistent file, or a source id mixed
-        # with code) is not a mechanical mislabel: the gate still rejects it, unchanged (#3975).
-        for refs in (["README.md"], ["missing.py"], ["task", "app.py:2"]):
+        # with an unread file) is not a mechanical mislabel: the gate still rejects it (#3975, #4393).
+        for refs in (["README.md"], ["missing.py"], ["task", "README.md"]):
             with self.subTest(refs=refs):
                 report = requirements_report(error_refs=["app.py:2"], source_refs=["app.py:2"])
                 report["ambiguity_audit"]["error_and_failure_behavior"] = entry("specified_in_source", *refs)
                 error = self.rejection(report)
                 self.assertIs(ValueError, type(error))
                 self.assertIn("ambiguity_audit.error_and_failure_behavior", str(error))
+
+    def test_report_check_catches_assumption_and_empty_audit_faults_before_submission(self):
+        """#4393: report-check validates proposed_assumptions and empty specified_in_source refs pre-submit."""
+        report = ac7_requirements_report()
+        report["proposed_assumptions"] = [
+            {
+                "id": "A1",
+                "text": "Drop old records",
+                "kind": "inferable",
+                "category": "external_side_effect",
+                "convention_ref": "",
+                "rationale": "Cleanup",
+                "supports": ["R9"],
+            }
+        ]
+        report["ambiguity_audit"]["outcome_scope"] = entry("specified_in_source", " ")
+        spec, _path = self.spec_file()
+        errors = report_check.check_report(json.dumps(report), spec=spec)
+        self.assertTrue(any("supports an unknown requirement id" in err for err in errors), errors)
+        self.assertTrue(any("cannot be inferable or assumed" in err for err in errors), errors)
+        self.assertTrue(any("outcome_scope is specified_in_source but cites nothing" in err for err in errors), errors)
 
     def test_ac21_admission_names_bad_dimension_ref_and_unread_source_together(self):
         report = ac1_report()

@@ -145,7 +145,12 @@ def classify(proposal):
         return "invalid"
     origin = proposal.get("origin") or {}
     status = origin.get("pause_status")
-    if status in ("PAUSED_COST_LIMIT", "PAUSED_PLANNING_CALL_LIMIT"):
+    if status in (
+        "PAUSED_COST_LIMIT",
+        "PAUSED_PLANNING_CALL_LIMIT",
+        "PAUSED_MILESTONE_BUDGET",
+        "PAUSED_MILESTONE_TIME_LIMIT",
+    ):
         return "limit"
     bound = origin.get("budget") or {}
     kind = (
@@ -332,8 +337,20 @@ class _Ledger:
                     if not any(facts == receipt for receipt in applied.get(util.digest(facts), ())):
                         continue
                 contract = event.get("contract_token")
-                if isinstance(contract, str):
+                if isinstance(contract, str) or contract is None:
                     self.feedback.setdefault(contract, []).append((position, event))
+        if token is None:
+            allowed: list[str | None] = [None, ""]
+            req_token = self.state.get("requirements_artifact_token")
+            if isinstance(req_token, str) and req_token:
+                allowed.append(req_token)
+            earliest = None
+            for key in allowed:
+                candidates = self.feedback.get(key, [])
+                index = bisect_left(candidates, start, key=lambda candidate: candidate[0])
+                if index < len(candidates) and (earliest is None or candidates[index][0] < earliest[0]):
+                    earliest = candidates[index]
+            return earliest[1] if earliest is not None else None
         candidates = self.feedback.get(token, [])
         index = bisect_left(candidates, start, key=lambda candidate: candidate[0])
         return candidates[index][1] if index < len(candidates) else None
@@ -492,6 +509,14 @@ def planning_input(state: RunState, row, *, _ledger=None):
     ) or not same_run(state, binding):
         return None
     contract = binding.get("contract")
+    if contract is None:
+        ledger = _ledger or _Ledger(state)
+        if ledger.prefix(binding) is None:
+            return None
+        event = ledger.feedback_after(binding, None)
+        if event:
+            return {"kind": "brief_feedback", "event_id": event["id"], "contract_token": event.get("contract_token")}
+        return None
     if not (
         isinstance(contract, dict)
         and type(contract.get("revision")) is int

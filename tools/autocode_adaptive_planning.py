@@ -165,14 +165,28 @@ def _turn_judged_requirements(state: RunState) -> bool:
     )
 
 
-def requirements_judge_clarity(state: RunState) -> bool:
-    """Whether Requirements reports clarity: on the current turn's first software-goal pass (#3651).
+def _has_new_human_answers(state: RunState) -> bool:
+    """Whether the person answered at least one question after the latest Requirements handoff."""
+    answers = state.get("answers") or {}
+    if not isinstance(answers, dict) or not answers:
+        return False
+    handoff = state.get("requirements_handoff")
+    seen = set((handoff or {}).get("answers_seen") or ()) if isinstance(handoff, dict) else set()
+    return any(
+        qid not in seen and (not isinstance(entry, dict) or entry.get("actor") != "technical_default")
+        for qid, entry in answers.items()
+    )
 
-    Judged once per turn in every adaptive run — including --workflow pins — before initial clarity
-    is sealed, so multi-round clarification never overwrites the turn's initial brief judgment.
-    """
+
+def requirements_judge_clarity(state: RunState) -> bool:
+    """Whether Requirements reports clarity: on the current turn's first software-goal pass (#3651),
+    and when re-running after the person answers clarifying questions on a vague request (#4414)."""
     workflow = state.get("workflow")
-    return enabled(state) and isinstance(workflow, dict) and not _turn_judged_requirements(state)
+    if not (enabled(state) and isinstance(workflow, dict)):
+        return False
+    if not _turn_judged_requirements(state):
+        return True
+    return workflow.get("clarity") == "vague" and _has_new_human_answers(state)
 
 
 def report_schema(state: RunState, stage: str, base: dict, planning_body: dict) -> dict:

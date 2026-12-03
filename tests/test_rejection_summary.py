@@ -117,6 +117,47 @@ class RejectedAnswerStopTests(unittest.TestCase):
     def test_other_stops_are_left_to_their_own_text(self):
         self.assertIsNone(rejection_summary.summary({}, "PAUSED_JOB_FAILURE", "Builder", "builder"))
 
+    def test_stale_investigator_diagnosis_is_not_stacked_under_a_newer_or_failed_investigation(self):
+        """#4393: obsolete diagnoses from an earlier fault or before an investigation_failed row are omitted."""
+        # Case 1: newer investigation_failed row stops lookup from falling back to an older diagnosis.
+        state = {
+            "status": "PAUSED_INVALID_OUTPUT",
+            "next_stage": "requirements_gather",
+            "stages": [rejected("requirements_gather", "ambiguity_audit.outcome_scope cites README.md")],
+            "stuck_investigations": [
+                {
+                    "stage": "requirements_gather",
+                    "status": "PAUSED_INVALID_OUTPUT",
+                    "outcome": "retried",
+                    "reason": "Completed requirements_gather output was rejected (missing text on A1); attempt archived.",
+                    "diagnosis": "Old diagnosis about assumption A1.",
+                    "finished_at": "2026-11-30T10:00:00+00:00",
+                },
+                {
+                    "stage": "requirements_gather",
+                    "status": "PAUSED_INVALID_OUTPUT",
+                    "outcome": "investigation_failed",
+                    "error": "Timed out after 600s",
+                    "finished_at": "2026-11-30T10:15:00+00:00",
+                },
+            ],
+        }
+        text = view(state)["recovery"]["what_happened"]
+        self.assertNotIn("Old diagnosis about assumption A1", text)
+
+        # Case 2: single retried investigation for fault A is not stacked under newer different fault B.
+        state["stuck_investigations"] = state["stuck_investigations"][:1]
+        state["stages"] = [
+            rejected(
+                "requirements_gather",
+                "ambiguity_audit.outcome_scope cites README.md",
+                started_at="2026-11-30T10:05:00+00:00",
+                finished_at="2026-11-30T10:06:00+00:00",
+            )
+        ]
+        text2 = view(state)["recovery"]["what_happened"]
+        self.assertNotIn("Old diagnosis about assumption A1", text2)
+
 
 if __name__ == "__main__":
     unittest.main()
