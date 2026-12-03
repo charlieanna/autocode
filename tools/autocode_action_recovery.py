@@ -200,7 +200,12 @@ def gate_failures(runner, args, parser, state: RunState, state_path, run_dir, wo
         and job_failure.recover(runner, state, run_dir, workspace)
         and not args.retry_failed_stage
     ):
-        print(state["stop_reason"])
+        if job_failure.retry_authorized(state):
+            # Recovering the stopped job authorized its own automatic retry (a longer deadline or a
+            # provider-error retry): the run is running again with no stop to report (#4421).
+            decided.gate = "authorize"
+            return None
+        print(state.get("stop_reason") or f"The run is at {state.get('status')}.")
         return 2
     # A job stopped on quota or a content-filter refusal takes another model with its retry token (#463).
     routed = job_route.answer(runner, args, state, run_dir, workspace)

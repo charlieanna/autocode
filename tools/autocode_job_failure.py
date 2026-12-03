@@ -257,6 +257,10 @@ def recover(runtime, state: RunState, run_dir, workspace, error=None, *, abandon
         runtime.assert_stage_stopped(record)
     except util.Paused:
         return False
+    if not abandoned:
+        # A stop at the hard limit that another path finished (a cleanup pause reconciled as an
+        # interrupted exit) is still the deadline's stop, and is recovered as one (#4422).
+        job_deadline.mark_deadline(record)
     kind, reason = _reason(runtime, record, error)
     original_attempt = runtime.attempt_id(record)
     if abandoned:
@@ -789,6 +793,19 @@ def supersede(state: RunState):
     """Drop a job failure a later non-job pause replaced. Its token must not retry the old stage."""
     state.pop("job_failure", None)
     state.pop("job_retry_authorization", None)
+
+
+def retry_authorized(state: RunState) -> bool:
+    """True when the stopped job's one retry is authorized and not yet taken (an automatic recovery)."""
+    authorization = state.get("job_retry_authorization")
+    failure = state.get("job_failure")
+    return (
+        isinstance(authorization, dict)
+        and isinstance(failure, dict)
+        and not authorization.get("consumed")
+        and authorization.get("token") == failure.get("job_retry_token")
+        and authorization.get("stage") == failure.get("stage")
+    )
 
 
 def resume_gate(state: RunState, *, resume, retry, token):

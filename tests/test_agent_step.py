@@ -845,6 +845,30 @@ class AgentStepTests(unittest.TestCase):
                 self.step.respond("answer", token="t", question_id="q", text="yes")
         answer.assert_not_called()
 
+    def test_a_route_question_relays_the_persons_model_choice(self):
+        # #4466: "Plan Reviewer's quota is exhausted; name the model to continue on" was refused as
+        # person-only, and the person had to leave the agent and type a CLI command with a token.
+        view = {
+            "status": "WAITING_FOR_USER",
+            "done": False,
+            "needs": {
+                "kind": "answer",
+                "resolver_scope": "operational_exhaustion",
+                "resolver_token": "t",
+                "route": {"role": "plan_reviewer"},
+                "questions": [{"id": "route-plan_reviewer"}],
+            },
+        }
+        after = {"status": "PAUSED_STAGE_ABANDONED", "done": False, "needs": {"kind": "continue"}}
+        with (
+            mock.patch.object(taskrun.TaskRun, "status", return_value=view),
+            mock.patch.object(taskrun.TaskRun, "answer_many", return_value=after) as answer_many,
+            mock.patch.object(self.step, "_launch"),
+            mock.patch.object(self.step, "_settled", return_value={"status": "RUNNING"}),
+        ):
+            self.step.respond("answer", token="t", question_id="route-plan_reviewer", text="agy:gemini-4-neon")
+        answer_many.assert_called_once_with({"route-plan_reviewer": "agy:gemini-4-neon"}, resolver_token="t")
+
     def test_answer_on_resolver_pending_delegates_to_core_instead_of_dropping_answers(self):
         """#4399: RESOLVER_PENDING/continue does not pre-reject answer so core can rebind_stale atomically."""
         pending_view = {"status": "RESOLVER_PENDING", "done": False, "needs": {"kind": "continue"}}

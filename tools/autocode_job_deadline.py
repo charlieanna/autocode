@@ -81,6 +81,48 @@ def _seconds(value):
     return value if type(value) is int and value > 0 else None
 
 
+# How close to its hard limit a signalled stop must come to count as that limit's stop: the larger of
+# this many seconds (the supervision receipts' own suspension tolerance) and one percent of the limit.
+DEADLINE_TOLERANCE_SECONDS = 30
+
+
+def reached_deadline(record: dict) -> bool:
+    """Whether a stopped attempt not recorded as timed out ran out its hard stage limit (#4422).
+
+    A stage stopped at its limit can be finished on another path than the deadline's own: the
+    keeper's cleanup outran its bound and the run paused at process cleanup, and the attempt was
+    then reconciled as interrupted, ``exit -15 without a terminal report``. Its recorded duration
+    against the limit it ran under shows what stopped it, so the recovery that follows is the
+    deadline's (a longer deadline, #2605), not a retry on the same hour. Observed, not guessed: the
+    provider ended on a signal, and it ran within the tolerance of its whole limit.
+    """
+    if record.get("timed_out") or record.get("abandoned"):
+        return False
+    limit = _seconds(record.get("stage_timeout_seconds"))
+    duration = _number(record.get("duration_seconds"))
+    exit_code = record.get("exit_code")
+    if limit is None or duration is None or not (exit_code is None or (type(exit_code) is int and exit_code < 0)):
+        return False
+    return duration >= limit - max(DEADLINE_TOLERANCE_SECONDS, limit / 100)
+
+
+def mark_deadline(record: dict) -> bool:
+    """Record a stop ``reached_deadline`` recognizes as the hard-deadline stop it was; True when it did."""
+    if not reached_deadline(record):
+        return False
+    limit = record["stage_timeout_seconds"]
+    record.update(
+        timed_out=True,
+        timeout_kind="stage",
+        timeout_reason=(
+            f"Stage reached its {limit}-second hard runtime limit "
+            f"(stopped after {record['duration_seconds']:.0f} seconds on signal {record.get('exit_code')})"
+        ),
+        timeout_evidence="duration",
+    )
+    return True
+
+
 def plan(state: RunState, failure: dict, recovery: dict, *, abandoned: bool, deadline=None) -> dict | None:
     """The extension to apply for this stopped job, or None when the stop is not one AutoCode settles.
 

@@ -103,6 +103,7 @@ def _apply_step(
         attempt=attempt,
         current=current,
         actor="runner",
+        tool=step.get("tool"),
     )
     event = candidate["user_events"][-1]
     if prior_routes is not None:

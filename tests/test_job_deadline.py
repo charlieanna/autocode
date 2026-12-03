@@ -149,3 +149,51 @@ class DeadlineStopTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReachedDeadlineTests(unittest.TestCase):
+    """#4422: a stop at the hard limit finished on another path (a cleanup pause) is still the deadline's."""
+
+    def record(self, **fields):
+        return {"stage_timeout_seconds": 3600, "duration_seconds": 3593.9, "exit_code": -15, **fields}
+
+    def test_a_signalled_stop_at_the_whole_limit_is_marked_a_deadline_stop(self):
+        # The live run: two Tester attempts ended at 3593.9 s and 3598.2 s of 3600 on signal -15,
+        # were recorded as "exit -15 without a terminal report" and retried on the same hour.
+        for duration in (3593.9, 3598.2, 3570.0, 3700.0):
+            record = self.record(duration_seconds=duration)
+            with self.subTest(duration=duration):
+                self.assertTrue(job_deadline.mark_deadline(record))
+                self.assertEqual(
+                    (True, "stage", "duration"),
+                    (record["timed_out"], record["timeout_kind"], record["timeout_evidence"]),
+                )
+                self.assertIn("3600-second hard runtime limit", record["timeout_reason"])
+
+    def test_a_stop_that_ended_its_limit_early_or_on_its_own_is_left_as_it_was(self):
+        for fields in (
+            {"duration_seconds": 3500.0},  # stopped well before the limit
+            {"exit_code": 1},  # the provider exited by itself
+            {"exit_code": 0},
+            {"stage_timeout_seconds": 0},  # no limit
+            {"stage_timeout_seconds": None},
+            {"duration_seconds": None},
+            {"abandoned": True},  # a person set it aside
+            {"timed_out": True, "timeout_kind": "idle"},  # already recorded as its own limit's stop
+        ):
+            record = self.record(**fields)
+            before = dict(record)
+            with self.subTest(fields=fields):
+                self.assertFalse(job_deadline.mark_deadline(record))
+                self.assertEqual(before, record)
+
+    def test_a_missing_exit_code_counts_as_a_signalled_stop(self):
+        self.assertTrue(job_deadline.reached_deadline(self.record(exit_code=None)))
+
+    def test_a_marked_stop_qualifies_for_the_longer_deadline(self):
+        record = self.record()
+        job_deadline.mark_deadline(record)
+        failure = {"kind": "timeout", "stage": "write_acceptance_tests", "attempt_id": "001/acceptance-tests-01"}
+        recovery = {"timeout_kind": record["timeout_kind"], "attempt_id": "001/acceptance-tests-01"}
+        planned = job_deadline.plan(state(stage_seconds=3600, max_seconds=43200), failure, recovery, abandoned=False)
+        self.assertEqual({"from": 3600, "to": 7200, "extension": 1, "of": 2}, planned)

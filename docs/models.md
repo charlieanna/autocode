@@ -938,6 +938,19 @@ saves it: the job's tool, with the tool's identity, and the `route_assignment` r
 `tool: {from, to}`. Answering the job's own tool name, or no tool, keeps its tool. A
 parallel Builder and a Codex run keep their own tool.
 
+AutoCode makes that move itself first (#4465). When no other model on the stopped job's
+own tool can take it (they share the account whose quota ran out), it moves the job to the
+next signed-in tool in the owner's decided order: for a checking stage (Plan Reviewer,
+Tester, Completion Reviewer) the run's second vendors (`autocode_second_vendor`: on a
+Claude Code run Codex, then Antigravity, then Gemini CLI) and then the run's own tool; for
+any other stage the run's own tool first. It takes that tool's own default model for the
+stage, only when the tool is installed, passes the same sign-in and billing checks a launch
+runs, and keeps every independence rule, and never a tool that already ran out in this run.
+The `route_assignment` it records has `actor: runner` and `tool: {from, to}`. The question
+above is asked only when no signed-in tool can take the job; an agent relays the person's
+answer through `autocode agent-step answer` (#4466). `--single-model` and `--no-auto-select`
+keep every stage where it is.
+
 A model is refused, and the run stays paused with the question open, when a launch
 would refuse it:
 

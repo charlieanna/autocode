@@ -9,7 +9,9 @@ or output-limit stop, AutoCode searches for a replacement model in three tiers:
    requires moving a checker that has not yet judged work produced by its proposed family;
 3. Other connected ``subscription`` models on the same backend (``stage_choices`` /
    ``stages.toml``), never unconfigured ``pay per token`` accounts — first single-role, then
-   paired swap.
+   paired swap;
+4. At a quota stop only, another signed-in tool, in the owner's decided order, on that tool's own
+   model for the stage (``autocode_quota_fallback``).
 
 Pure selection helper: writes no files, mutates no run state and stays below the controller.
 """
@@ -27,6 +29,7 @@ if TYPE_CHECKING:
 try:
     from . import autocode_allowed_models as allowed_models
     from . import autocode_model_identity as model_identity
+    from . import autocode_quota_fallback as quota_fallback
     from . import autocode_quota_route as quota_route
     from . import autocode_role_transport as role_transport
     from . import autocode_route_selector as route_selector
@@ -38,6 +41,7 @@ try:
 except ImportError:
     import autocode_allowed_models as allowed_models
     import autocode_model_identity as model_identity
+    import autocode_quota_fallback as quota_fallback
     import autocode_quota_route as quota_route
     import autocode_role_transport as role_transport
     import autocode_route_selector as route_selector
@@ -701,8 +705,59 @@ def choose(
     failed_for_role: list[str] | tuple[str, ...] = (),
     offers_fn=None,
     stages_file=None,
+    which=None,
+    resolve=None,
 ) -> dict | None:
-    """Choose the next valid route (and any required paired checker swap) for a stopped model."""
+    """Choose the next valid route (and any required paired checker swap) for a stopped model.
+
+    Tiers 1 to 3 stay on the stopped role's own tool. Tier 4 (a quota stop only, never a parallel
+    Builder worker) moves the role to another signed-in tool (``autocode_quota_fallback``, #4465).
+    """
+    plan = _choose_on_own_tool(
+        runtime,
+        state,
+        workspace,
+        role,
+        dead,
+        pause_status,
+        worker=worker,
+        workflow_job=workflow_job,
+        failed_for_role=failed_for_role,
+        offers_fn=offers_fn,
+        stages_file=stages_file,
+    )
+    if plan is not None or worker is not None or pause_status != quota_route.QUOTA_STATUS:
+        return plan
+    settings = state.get("settings") or {}
+    seen_signatures = _seen_signatures(state)
+
+    def valid(model: str) -> bool:
+        return _valid_assignment(state, workspace, settings, {role: model}, seen_signatures)
+
+    options = {key: value for key, value in (("which", which), ("resolve", resolve)) if value is not None}
+    moved = quota_fallback.choose(runtime, state, workspace, role, pause_status, valid=valid, **options)
+    if moved is None:
+        return None
+    item = {"model": moved["model"], "account": moved["tool"], "billing": "subscription", "levels": None}
+    plan = _build_plan(role, item, [], settings.get("route_selection") or {}, quota_fallback.TIER)
+    plan["primary"]["tool"] = {"provider": moved["tool"], "identity": moved["binding"]["identity"]}
+    return plan
+
+
+def _choose_on_own_tool(
+    runtime,
+    state: RunState,
+    workspace,
+    role: str,
+    dead: str,
+    pause_status: str,
+    *,
+    worker: dict | None = None,
+    workflow_job: bool = False,
+    failed_for_role: list[str] | tuple[str, ...] = (),
+    offers_fn=None,
+    stages_file=None,
+) -> dict | None:
     settings = state.get("settings") or {}
     if settings.get("single_model_mode") or settings.get("auto_select_disabled"):
         return None

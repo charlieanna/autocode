@@ -812,7 +812,10 @@ def _not_now(view: dict, action: str) -> str | None:
             f" and the command they run: {command}" if command else "."
         )
     if kind == ACTION_NEEDS.get(action, action) and not (
-        kind == "answer" and need.get("resolver_scope") in OPERATIONAL_SCOPES
+        # A route question (a stopped model's ``route``) is answered with --answer, as docs/task-run.md says:
+        # the person's model choice, bound to the token they were shown, is relayed like a plan approval
+        # (#4466). Every other operational request takes its own response command.
+        kind == "answer" and need.get("resolver_scope") in OPERATIONAL_SCOPES and not need.get("route")
     ):
         return None
     if action == "answer" and view.get("status") == "RESOLVER_PENDING":

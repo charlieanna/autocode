@@ -113,6 +113,8 @@ if mode=='abandon':
 if mode not in ('success','terminal','abandon','exit42','capacity','rate','external','lock','filtered','apierror'):
  real_deadline=autocode.processes.wait_for_stage
  def deadline(child, seconds, checkpoint, *, activity=None, **kwargs):
+  # deadcleanup: the stage's own provider is recorded, then exits: nothing of it is alive at the resume (#4421).
+  row=autocode.processes.process_table({child.pid}).get(child.pid) if mode=='deadcleanup' else None
   code=child.wait(timeout=10)
   if os.environ.get('JOB_TIMEOUTS') and len(Path(os.environ['JOB_CALLS']).read_text().splitlines())>int(os.environ['JOB_TIMEOUTS']):
    if os.environ.get('JOB_SLOW_RETRY_START'):
@@ -124,8 +126,8 @@ if mode not in ('success','terminal','abandon','exit42','capacity','rate','exter
     if stopped:
      checkpoint([]);activity.timeout=stopped;return code,True
    return real_deadline(child, seconds, checkpoint, activity=activity, **kwargs)
-  checkpoint([])
-  if mode=='cleanup':raise autocode.processes.ProcessError('injected cleanup cannot be proved')
+  checkpoint([autocode.processes.identity(row)] if row else [])
+  if mode in ('cleanup','deadcleanup'):raise autocode.processes.ProcessError('injected cleanup cannot be proved')
   if mode=='idle':
    # Move the real monitor run_role built past its limit: its own reason is the stop reason.
    later=activity.clock()+activity.idle_limit;activity.clock=lambda:later
@@ -796,6 +798,21 @@ class JobFailureTaskRunTests(JobHarness):
         self.assertEqual(BROKEN, (self.workspace / "calc.py").read_text())
         self.assertFalse(list(run.run_dir.rglob("*.witness.json")))
         self.assertFalse(list(run.run_dir.rglob("archived-design-check-*")))
+
+    def test_resuming_a_process_cleanup_pause_retries_the_job_instead_of_crashing(self):
+        # #4421: the resume after PAUSED_PROCESS_CLEANUP authorized the job's automatic retry,
+        # which leaves no stop_reason, and the controller then crashed on KeyError 'stop_reason'.
+        options = list(self.options)
+        options[options.index("--max-seconds") + 1] = "5000"
+        self.options = tuple(options)
+        run = self.start("deadcleanup")
+        self.assertEqual("PAUSED_PROCESS_CLEANUP", run.status()["status"])
+        self.env["JOB_MODE"] = "success"
+        view = run.resume_paused()
+        self.assertNotEqual("PAUSED_CONTROLLER_EXIT", view["status"], view)
+        self.finished(view)
+        self.assertEqual(2, self.count())
+        self.assertEqual(ORIGINAL, (self.workspace / "calc.py").read_text())
 
     def test_generic_retry_boolean_does_not_authorize_a_job(self):
         run = self.start()
