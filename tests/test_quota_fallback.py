@@ -13,9 +13,19 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import autocode_activity_log as activity_log
+import autocode_job_failure as job_failure
+import autocode_job_source as job_source
+import autocode_model_identity as model_identity
 import autocode_quota_fallback as quota_fallback
 import autocode_quota_route as quota_route
+import autocode_role_route as role_route
+import autocode_route_discovery as route_discovery
+import autocode_route_pool as route_pool
 import autocode_route_recovery as route_recovery
+import autocode_route_selector as route_selector
+import autocode_run_view as run_view
+import autocode_util as util
 
 QUOTA_EVENT = {"type": "error", "error": {"message": "You've hit your usage limit. Try again at 10:20 PM."}}
 
@@ -216,6 +226,453 @@ class QuotaStopRecoveryTests(QuotaFallbackTests):
             self.assertFalse(state.get("pending_questions"))
             # The other stages stay where they were.
             self.assertEqual("claude", state["settings"]["roles"]["builder"]["provider"])
+
+    def test_cursor_acp_and_opencode_kilo_subscription_routes_are_used_never_pay_per_token(self):
+        # #4478: cursor-acp is registered as a subscription route across role_route, discovery, selector,
+        # model_identity, and account_key, and quota_fallback checks OpenCode/Kilo subscription routes
+        # once built-in tools are exhausted — never choosing pay-per-token API keys or Gateway credits.
+        self.assertEqual(("Cursor", "subscription"), role_route.plan("cursor-acp/claude-opus-5-5"))
+        self.assertEqual("subscription", role_route.billing("cursor-acp/gpt-6-sol"))
+        self.assertIn("Cursor", route_discovery.OPENCODE_ROUTES)
+        self.assertEqual("the Cursor login", route_selector.ACCOUNT_LABELS["cursor-acp"])
+        self.assertEqual("openai", model_identity.family("cursor-acp/gpt-6-sol"))
+        self.assertEqual("claude-opus-5.5", model_identity.identity("cursor-acp/claude-opus-5-5"))
+        self.assertEqual(
+            "cursor-acp", route_pool.account_key("cursor-acp/gpt-6-sol", "opencode", {"engine": "opencode"})
+        )
+        self.assertEqual(
+            "kilocode:cursor-acp",
+            route_pool.account_key(
+                "cursor-acp/gpt-6-sol",
+                "opencode",
+                {"engine": "opencode", "provider": "kilocode"},
+            ),
+        )
+
+        # Exhaust agy/gemini/codex, and make claude conflict or spent; install opencode + kilo.
+        self.installed = {"codex", "opencode", "kilo"}
+
+        class OpenCodeFacade(SimpleNamespace):
+            CONFIGURED = False
+
+            def check_models(self, routes, workspace):
+                for r in routes.values():
+                    if r["model"] not in self.listed:
+                        raise RuntimeError(f"missing {r['model']}")
+
+            def check_subscription_routes(self, routes, workspace):
+                return None
+
+            def local_settings(self, workspace):
+                return {
+                    "engine": "opencode",
+                    "identity_version": 2,
+                    "executable": "/usr/bin/opencode",
+                    "version": "1.18.33",
+                    "config_hashes": {},
+                    "environment_config_hashes": {},
+                }
+
+        opencode_listed = {
+            "anthropic/claude-sonnet-5-5",
+            "opencode/glm-5.3-flash-free",
+            "cursor-acp/auto",
+            "cursor-acp/gpt-6-sol",
+            "zai-coding-plan/glm-5.3",
+        }
+        self.tools["opencode"] = OpenCodeFacade(name="opencode", DEFAULT_MODELS={}, listed=opencode_listed)
+        kilo_listed = {"kilo/openai/gpt-6-sol", "alibaba-token-plan/qwen3.8-max"}
+        self.tools["kilocode"] = Facade(
+            name="kilocode", DEFAULT_MODELS={"plan_reviewer": "alibaba-token-plan/qwen3.8-max"}, refuse=False
+        )
+        self.tools["kilocode"].check_models = lambda routes, ws: [
+            (_ for _ in ()).throw(RuntimeError("missing")) for r in routes.values() if r["model"] not in kilo_listed
+        ]
+
+        def fake_discover(provider, workspace=None):
+            if getattr(provider, "name", "") == "opencode":
+                return {
+                    "tool": "opencode",
+                    "candidates": [
+                        {
+                            "model": "anthropic/claude-sonnet-5-5",
+                            "tool": "opencode",
+                            "account": "Anthropic",
+                            "billing": "pay per token",
+                        },
+                        {
+                            "model": "opencode/glm-5.3-flash-free",
+                            "tool": "opencode",
+                            "account": "OpenCode Zen",
+                            "billing": "pay per token",
+                        },
+                        {
+                            "model": "cursor-acp/auto",
+                            "tool": "opencode",
+                            "account": "Cursor",
+                            "billing": "subscription",
+                        },
+                        {
+                            "model": "cursor-acp/gpt-6-sol",
+                            "tool": "opencode",
+                            "account": "Cursor",
+                            "billing": "subscription",
+                        },
+                        {
+                            "model": "zai-coding-plan/glm-5.3",
+                            "tool": "opencode",
+                            "account": "Z.AI Coding Plan",
+                            "billing": "subscription",
+                        },
+                    ],
+                }
+            return {
+                "tool": "kilocode",
+                "candidates": [
+                    {
+                        "model": "kilo/openai/gpt-6-sol",
+                        "tool": "kilocode",
+                        "account": "Kilo Gateway",
+                        "billing": "pay per token",
+                    },
+                    {
+                        "model": "alibaba-token-plan/qwen3.8-max",
+                        "tool": "kilocode",
+                        "account": "Alibaba Token Plan",
+                        "billing": "subscription",
+                    },
+                ],
+            }
+
+        state = {
+            "settings": settings(),
+            "user_events": [
+                {
+                    "kind": quota_route.KIND,
+                    "pause_status": quota_route.QUOTA_STATUS,
+                    "tool": {"from": "claude", "to": "codex"},
+                },
+            ],
+        }
+        moved = quota_fallback.choose(
+            self.runtime,
+            state,
+            None,
+            "plan_reviewer",
+            quota_route.QUOTA_STATUS,
+            valid=lambda model, *_a: True,
+            which=self.which,
+            resolve=self.resolve,
+            discover=fake_discover,
+        )
+        # Picks qualified Cursor subscription route on OpenCode; skips router cursor-acp/auto and pay-per-token routes.
+        self.assertEqual(
+            ("opencode", "cursor-acp/gpt-6-sol", "Cursor"), (moved["tool"], moved["model"], moved["account"])
+        )
+
+        # When OpenCode has ONLY pay-per-token routes and router auto, OpenCode is skipped and Kilo's subscription wins.
+        def pay_per_token_opencode(provider, workspace=None):
+            if getattr(provider, "name", "") == "opencode":
+                return {
+                    "tool": "opencode",
+                    "candidates": [
+                        {
+                            "model": "anthropic/claude-opus-5-5",
+                            "tool": "opencode",
+                            "account": "Anthropic",
+                            "billing": "pay per token",
+                        },
+                        {
+                            "model": "opencode/glm-5.3-flash-free",
+                            "tool": "opencode",
+                            "account": "OpenCode Zen",
+                            "billing": "pay per token",
+                        },
+                        {
+                            "model": "cursor-acp/auto",
+                            "tool": "opencode",
+                            "account": "Cursor",
+                            "billing": "subscription",
+                        },
+                    ],
+                }
+            return fake_discover(provider, workspace)
+
+        moved_kilo = quota_fallback.choose(
+            self.runtime,
+            state,
+            None,
+            "plan_reviewer",
+            quota_route.QUOTA_STATUS,
+            valid=lambda model, *_a: True,
+            which=self.which,
+            resolve=self.resolve,
+            discover=pay_per_token_opencode,
+        )
+        self.assertEqual(("kilocode", "alibaba-token-plan/qwen3.8-max"), (moved_kilo["tool"], moved_kilo["model"]))
+
+    def test_sibling_second_vendor_roles_move_proactively_until_reset_and_pinned_roles_stay(self):
+        # #4491: when plan_reviewer hits quota on unpinned second_vendor codex:gpt-6.2-sol, sibling unpinned
+        # roles on codex (tester, completion) move proactively to agy:gemini-4-neon so write_acceptance_tests
+        # does not waste an attempt on exhausted Codex; once reset_at passes, sync_before_launch restores them.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            events = root / "plan-challenge-01.jsonl"
+            events.write_text(
+                json.dumps({"type": "thread.started", "thread_id": "t"})
+                + "\n"
+                + json.dumps(
+                    {"type": "error", "error": {"message": "You've hit your usage limit. Try again in 30 minutes."}}
+                )
+                + "\n"
+            )
+            self.tools["agy"] = facade(
+                "agy",
+                {
+                    "plan_reviewer": "gemini-4-neon",
+                    "tester": "gemini-4-neon",
+                    "completion": "gemini-4-neon",
+                    "builder": "gemini-4-hydrogen",
+                },
+            )
+            cfg = settings()
+            cfg["second_vendor"] = {
+                "provider": "codex",
+                "kept": ["completion"],  # completion was explicitly kept/pinned by the person
+                "roles": {
+                    "plan_reviewer": "gpt-6.2-sol",
+                    "tester": "gpt-6.2-sol",
+                    "completion": "gpt-6.2-sol",
+                },
+            }
+            cfg["route_origins"] = {
+                "plan_reviewer": "user_explicit",
+                "tester": "user_explicit",
+                "completion": "user_explicit",
+            }
+            cfg["roles"]["tester"] = {"engine": "opencode", "provider": "codex", "model": "gpt-6.2-sol"}
+            cfg["roles"]["completion"] = {"engine": "opencode", "provider": "codex", "model": "gpt-6.2-sol"}
+            cfg["transport_identities"]["role:tester"] = {"provider": "codex", "identity": identity("codex")}
+            cfg["transport_identities"]["role:completion"] = {"provider": "codex", "identity": identity("codex")}
+            state = {
+                "status": "RUNNING",
+                "settings": cfg,
+                "active_stage": {
+                    "stage": "finalize_plan",
+                    "role": "task_planner",
+                    "route_role": "plan_reviewer",
+                    "iteration": 1,
+                    "attempt": 1,
+                    "attempt_id": "001/finalize-plan-01",
+                    "events": str(events),
+                    "pid": 4242,
+                    "finished_at": "2026-12-03T15:00:00Z",
+                    "exit_code": 1,
+                    "model": "gpt-6.2-sol",
+                },
+                "user_events": [],
+            }
+            runtime = SimpleNamespace(
+                now=lambda: "2026-12-03T15:00:00Z",
+                native_calls=None,
+                opencode=self.tools["claude"],
+                timeout_recovery_guard=mock.Mock(),
+                count_automatic_recovery=mock.Mock(),
+                abandon_stage=mock.Mock(
+                    side_effect=lambda st, *_a, **_kw: st.setdefault("stages", []).append(
+                        {**st.pop("active_stage"), "abandoned": True}
+                    )
+                ),
+                write_json=lambda path, value: path.write_text(json.dumps(value)),
+            )
+            self.assertTrue(
+                route_recovery.recover(
+                    runtime,
+                    state,
+                    root,
+                    root,
+                    SimpleNamespace(status=quota_route.QUOTA_STATUS),
+                    offers_fn=lambda backend, where: [],
+                    which=self.which,
+                    resolve=self.resolve,
+                )
+            )
+            self.assertEqual(
+                ("agy", "gemini-4-neon"),
+                (
+                    state["settings"]["roles"]["plan_reviewer"]["provider"],
+                    state["settings"]["roles"]["plan_reviewer"]["model"],
+                ),
+            )
+            # Unpinned sibling tester moved proactively to agy:gemini-4-neon!
+            self.assertEqual(
+                ("agy", "gemini-4-neon"),
+                (state["settings"]["roles"]["tester"]["provider"], state["settings"]["roles"]["tester"]["model"]),
+            )
+            # Person-kept completion stayed on codex!
+            self.assertEqual(
+                ("codex", "gpt-6.2-sol"),
+                (
+                    state["settings"]["roles"]["completion"]["provider"],
+                    state["settings"]["roles"]["completion"]["model"],
+                ),
+            )
+
+            # Once reset_at (15:31:00Z) has passed, sync_before_launch restores tester back to codex:gpt-6.2-sol!
+            self.assertTrue(
+                route_recovery.sync_before_launch(
+                    runtime,
+                    state,
+                    root,
+                    root,
+                    "tester",
+                    stage="tester",
+                    now="2026-12-03T15:35:00Z",
+                )
+            )
+            self.assertEqual(
+                ("codex", "gpt-6.2-sol"),
+                (state["settings"]["roles"]["tester"]["provider"], state["settings"]["roles"]["tester"]["model"]),
+            )
+
+    def test_workflow_job_quota_reroutes_across_tools_and_needs_route_reports_actual_backend(self):
+        # #4491: write_acceptance_tests (acceptance_tester) on codex hits PAUSED_BUDGET; recover_job moves it
+        # across tools to agy:gemini-4-neon with a matching retry token (admit succeeds), and needs.route.engine
+        # + stage_finished.provider report "codex" rather than "opencode".
+        with tempfile.TemporaryDirectory() as temp:
+            import subprocess
+
+            root = Path(temp)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "--allow-empty",
+                    "-qm",
+                    "init",
+                ],
+                cwd=root,
+                check=True,
+            )
+            (root / "app.py").write_text("x = 1\n")
+            events = root / "write-acceptance-01.jsonl"
+            events.write_text(json.dumps(QUOTA_EVENT) + "\n")
+            self.tools["agy"] = facade(
+                "agy",
+                {"tester": "gemini-4-neon", "plan_reviewer": "gemini-4-neon", "builder": "gemini-4-hydrogen"},
+            )
+            cfg = settings()
+            cfg["roles"]["tester"] = {"engine": "opencode", "provider": "codex", "model": "gpt-6.2-sol"}
+            cfg["roles"]["acceptance_tester"] = {"engine": "opencode", "provider": "codex", "model": "gpt-6.2-sol"}
+            cfg["transport_identities"]["role:tester"] = {"provider": "codex", "identity": identity("codex")}
+            cfg["transport_identities"]["role:acceptance_tester"] = {"provider": "codex", "identity": identity("codex")}
+            src_id = util.digest(job_source.identity(root, source_paths=["app.py"]))
+            state = {
+                "status": "PAUSED_JOB_FAILURE",
+                "phase": "PAUSED_OR_BLOCKED",
+                "next_stage": "write_acceptance_tests",
+                "settings": cfg,
+                "stages": [
+                    {
+                        "stage": "write_acceptance_tests",
+                        "role": "tester",
+                        "route_role": "acceptance_tester",
+                        "engine": "opencode",
+                        "provider": "codex",
+                        "command": ["codex", "exec", "--model", "gpt-6.2-sol"],
+                        "iteration": 1,
+                        "attempt_id": "001/write-acceptance-01",
+                        "events": str(events),
+                        "started_at": "2026-12-03T15:05:49Z",
+                        "finished_at": "2026-12-03T15:06:00Z",
+                        "duration_seconds": 11.0,
+                        "exit_code": 1,
+                        "rejected": True,
+                        "job_failure_kind": "quota",
+                    }
+                ],
+                "user_events": [],
+            }
+            attempt_info = {
+                "kind": "job",
+                "role": "acceptance_tester",
+                "stage": "write_acceptance_tests",
+                "attempt_id": "001/write-acceptance-01",
+                "model": "gpt-6.2-sol",
+                "pause_status": quota_route.QUOTA_STATUS,
+            }
+            asked = quota_route.question(state, attempt_info)
+            self.assertEqual("codex", asked["engine"])
+            state["job_failure"] = {
+                "stage": "write_acceptance_tests",
+                "attempt_id": "001/write-acceptance-01",
+                "job_retry_token": "jr:initial",
+                "reason": "Tester: quota exhausted on gpt-6.2-sol",
+                "kind": "quota",
+                "pause_status": quota_route.QUOTA_STATUS,
+                "source_identity": src_id,
+                "source_paths": ["app.py"],
+                "configuration": job_failure.configuration(state),
+                "archive": str(root),
+                "write_diagnosis": {"restored": [], "deleted": [], "unrestored": []},
+                "unrestored": [],
+                "route": asked,
+            }
+            state["recovery_context"] = {
+                "kind": "job_failure",
+                "stage": "write_acceptance_tests",
+                "attempt_id": "001/write-acceptance-01",
+                "events": str(events),
+            }
+
+            # Public view before reroute reports engine="codex", not "opencode", and activity log reports provider="codex".
+            shown = run_view.view(state)
+            self.assertEqual("codex", shown["needs"]["route"]["engine"])
+            act_events = activity_log.events(None, activity_log.snapshot(state), state)
+            finished = [e for e in act_events if e["event"] == "stage_finished"][0]
+            self.assertEqual(("codex", "Codex"), (finished["provider"], finished["backend"]))
+
+            runtime = SimpleNamespace(
+                now=lambda: "2026-12-03T15:06:01Z",
+                native_calls=None,
+                opencode=self.tools["claude"],
+                dispatch=SimpleNamespace(enforce_cross_model_verification=lambda _s: None),
+                timeout_recovery_guard=mock.Mock(),
+                count_automatic_recovery=mock.Mock(),
+            )
+            self.assertTrue(
+                route_recovery.recover_job(
+                    runtime,
+                    runtime,
+                    state,
+                    root,
+                    root,
+                    reroute=job_failure.reroute,
+                    offers_fn=lambda backend, where: [],
+                    which=self.which,
+                    resolve=self.resolve,
+                )
+            )
+            self.assertEqual("RUNNING", state["status"])
+            self.assertEqual(
+                ("agy", "gemini-4-neon"),
+                (
+                    state["settings"]["roles"]["acceptance_tester"]["provider"],
+                    state["settings"]["roles"]["acceptance_tester"]["model"],
+                ),
+            )
+            # Admission accepts the new cross-tool configuration without stale-retry refusal.
+            retry_record = {
+                "stage": "write_acceptance_tests",
+                "job_source": {"before_identity": src_id, "source_paths": ["app.py"]},
+            }
+            job_failure.admit(state, retry_record, root)
+            self.assertTrue(state["job_retry_authorization"]["consumed"])
 
 
 if __name__ == "__main__":

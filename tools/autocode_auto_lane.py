@@ -156,6 +156,7 @@ def choose(state: RunState, body: dict, origin: str) -> dict | None:
     size = adaptive.plan_size(body)
     return {
         "lane": SLOW if found else FAST,
+        "skip_plan_review": not found,
         "reasons": found,
         "text": "; ".join(REASONS[reason] for reason in found) or SKIP_TEXT,
         "size": size["size"],
@@ -190,6 +191,7 @@ def settle_at_approval(state: RunState) -> None:
             state,
             {
                 "lane": SLOW,
+                "skip_plan_review": False,
                 "reasons": ["not_decided"],
                 "text": REASONS["not_decided"],
                 "origin": "approval",

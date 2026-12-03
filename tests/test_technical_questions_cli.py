@@ -24,10 +24,15 @@ class TechnicalQuestionsCliTests(unittest.TestCase):
             limit = 2 if os.environ["QUESTION_REPEAT"] == "1" else 1
             if stage == os.environ["QUESTION_STAGE"] and not repairing and count < limit:
                 asked.write_text(str(count + 1))
+                options = (
+                    []
+                    if os.environ["QUESTION_CATEGORY"] == "technical"
+                    else ["Use the complete input and Python command.", "Choose a different input."]
+                )
                 report["contract"]["open_blocking_questions"] = [{
                     "id": "internal-proof", "question": "May AC4 use the executable fixture?",
                     "why": "The example needs a complete input and exact Python invocation.",
-                    "options": [], "proposed_default": "Use the complete input and Python command.",
+                    "options": options, "proposed_default": "Use the complete input and Python command.",
                     "kind": "decision", "category": os.environ["QUESTION_CATEGORY"],
                     "delegable": False, "convention_ref": ""}]
                 if count:

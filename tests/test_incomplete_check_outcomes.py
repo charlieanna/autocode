@@ -625,6 +625,188 @@ class IncompleteCheckOutcomeTests(unittest.TestCase):
         self.assertIs(True, results["complete"])
         self.assertEqual(["tests.test_a::test_two"], results["failed"])
 
+    def judge_regression(self, candidate, base=None, *, known=()):
+        fail, unverified, notes, proof, review_reasons, found = [], [], [], {}, [], []
+        judgment.judge_regression(
+            candidate,
+            base,
+            fail,
+            unverified,
+            notes,
+            proof,
+            review_reasons,
+            known_failures=lambda: set(known),
+            found=found,
+        )
+        return fail, unverified, notes, found
+
+    def test_regression_runner_not_started_is_unverified_not_failed(self):
+        """#4436: a targeted regression run whose runner never started did not observe a test failure."""
+        not_started = {
+            "exit_code": 1,
+            "timed_out": False,
+            "results": None,
+            "results_expected": True,
+            "results_file_written": False,
+            "tail": 'npm error npx canceled due to missing packages and no YES option: ["vitest"]\n',
+        }
+        fail, unverified, _notes, found = self.judge_regression(not_started)
+        self.assertEqual(([], []), (fail, found))
+        self.assertEqual(
+            [
+                "The regression run could not start its test runner (exit 1): npm error npx canceled due to missing "
+                'packages and no YES option: ["vitest"] on the candidate; no complete fail-to-pass proof exists'
+            ],
+            unverified,
+        )
+
+    def test_regression_timeout_and_session_abort_are_unverified_unless_a_test_already_failed(self):
+        timed_out = {
+            "exit_code": None,
+            "timed_out": True,
+            "duration_seconds": 900,
+            "results": None,
+            "results_expected": True,
+        }
+        fail, unverified, _notes, found = self.judge_regression(timed_out)
+        self.assertEqual(([], []), (fail, found))
+        self.assertEqual(
+            ["The regression run timed out after 900 s on the candidate; no complete fail-to-pass proof exists"],
+            unverified,
+        )
+
+        timed_out_with_failure = {
+            **timed_out,
+            "results": {
+                "passed": ["tests.test_a::test_one"],
+                "failed": ["tests.test_a::test_two"],
+                "skipped": [],
+                "collection_errors": [],
+                "uncollected": [],
+                "total": 2,
+                "complete": False,
+            },
+        }
+        fail, unverified, _notes, found = self.judge_regression(timed_out_with_failure)
+        self.assertEqual(["The regression tests fail on the candidate: tests.test_a::test_two"], fail)
+        self.assertEqual(
+            [{"kind": judgment.CHANGED_FAILED, "reason": fail[0], "tests": ["tests.test_a::test_two"]}], found
+        )
+        self.assertEqual(
+            ["The regression run timed out after 900 s on the candidate; no complete fail-to-pass proof exists"],
+            unverified,
+        )
+        fail, _unverified, notes, _found = self.judge_regression(
+            timed_out_with_failure, known=("tests.test_a::test_two",)
+        )
+        self.assertEqual([], fail)
+        self.assertTrue(any("already fail on base" in note for note in notes), notes)
+
+        collection_abort = {
+            "exit_code": 3,
+            "timed_out": False,
+            "results_expected": True,
+            "results": self.parse(
+                COLLECTION_ABORT_XML,
+                {"exit_code": 3, "timed_out": False, "tail": "INTERNALERROR> ValueError: bad marker"},
+            ),
+        }
+        fail, unverified, _notes, found = self.judge_regression(collection_abort)
+        self.assertEqual(([], []), (fail, found))
+        self.assertEqual(
+            [
+                "The regression run aborted its test session (exit 3): ValueError: bad marker in "
+                "pytest_collection_modifyitems on the candidate; no complete fail-to-pass proof exists"
+            ],
+            unverified,
+        )
+
+        abort_after_test = {
+            "exit_code": 3,
+            "timed_out": False,
+            "results_expected": True,
+            "results": self.parse(
+                ABORT_AFTER_TEST_XML,
+                {"exit_code": 3, "timed_out": False, "tail": "INTERNALERROR> RuntimeError: plugin crashed"},
+            ),
+        }
+        fail, unverified, _notes, _found = self.judge_regression(abort_after_test)
+        self.assertEqual(["The regression tests fail on the candidate: tests.test_a::test_two"], fail)
+        self.assertTrue(any("aborted its test session (exit 3)" in entry for entry in unverified), unverified)
+
+        interrupted = {
+            **passing_base()["receipt"],
+            "supervision": {"receipt": "/missing/supervision.json"},
+            "supervision_sha256": "0" * 64,
+            "supervision_errors": ["keeper exited before collection"],
+        }
+        fail, unverified, _notes, _found = self.judge_regression(interrupted)
+        self.assertEqual([], fail)
+        self.assertEqual(["Command ownership was interrupted; no complete regression proof exists"], unverified)
+
+    def test_suite_runner_not_started_and_session_abort_do_not_report_false_suite_failures(self):
+        not_started = {
+            "exit_code": 1,
+            "timed_out": False,
+            "results": None,
+            "results_expected": True,
+            "results_file_written": False,
+            "tail": "/usr/bin/python3: No module named pytest\n",
+        }
+        fail, unverified, _notes = self.judge_suite(not_started, passing_base())
+        self.assertEqual([], fail)
+        self.assertEqual(
+            [
+                "The project suite could not start its test runner (exit 1): /usr/bin/python3: No module named pytest "
+                "on the candidate; preservation is unproven"
+            ],
+            unverified,
+        )
+
+        aborted_without_failure_xml = ABORT_AFTER_TEST_XML.replace(
+            '<testcase classname="tests.test_a" name="test_two" time="0.001"><failure message="assert 1 == 2">'
+            "assert 1 == 2</failure></testcase>\n",
+            "",
+        )
+        aborted_clean = {
+            "exit_code": 3,
+            "timed_out": False,
+            "results_expected": True,
+            "results": self.parse(
+                aborted_without_failure_xml,
+                {"exit_code": 3, "timed_out": False, "tail": "INTERNALERROR> RuntimeError: plugin crashed"},
+            ),
+        }
+        fail, unverified, _notes = self.judge_suite(aborted_clean, passing_base())
+        self.assertEqual([], fail)
+        self.assertTrue(
+            any(
+                entry == "The project suite aborted its test session (exit 3): RuntimeError: plugin crashed on the "
+                "candidate; preservation is unproven"
+                for entry in unverified
+            ),
+            unverified,
+        )
+
+        aborted_with_regression = {
+            "exit_code": 3,
+            "timed_out": False,
+            "results_expected": True,
+            "results": {
+                "passed": ["tests/test_a.py::test_one"],
+                "failed": ["tests/test_a.py::test_two"],
+                "skipped": [],
+                "collection_errors": [],
+                "uncollected": [],
+                "total": 2,
+                "complete": False,
+                "aborted": {"exit_code": 3, "diagnostic": "RuntimeError: plugin crashed"},
+            },
+        }
+        fail, unverified, _notes = self.judge_suite(aborted_with_regression, passing_base())
+        self.assertEqual(["Tests that pass on base fail on the candidate: tests/test_a.py::test_two"], fail)
+        self.assertTrue(any("aborted its test session (exit 3)" in entry for entry in unverified), unverified)
+
 
 if __name__ == "__main__":
     unittest.main()

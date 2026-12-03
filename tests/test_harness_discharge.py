@@ -62,7 +62,7 @@ class HarnessDischargeTests(unittest.TestCase):
             self.assertRaisesRegex(
                 supervision.SupervisionError,
                 "^Harness keeper discharge did not finish within its bound: "
-                "receipt armed 8.000 s after the finished message$",
+                f"receipt armed {supervision.KEEPER_CLEANUP_WAIT_SECONDS:.3f} s after the finished message$",
             ) as raised,
             supervision.protect_owner(
                 self.lifeline, receipt_path=self.receipt, timeout=30, owner_identity=OWNER, nonce=NONCE
@@ -72,9 +72,9 @@ class HarnessDischargeTests(unittest.TestCase):
         # The CLI's exit handling reports a RuntimeError (exit 2), not an uncaught traceback.
         self.assertIsInstance(raised.exception, RuntimeError)
         self.assertIsInstance(raised.exception.__cause__, subprocess.TimeoutExpired)
-        # The finished message was sent once and the eight-second bound itself is unchanged.
+        # The finished message was sent once and the 30-second bound (#4422) is used.
         self.assertEqual([{"finished": NONCE}], sent[1:])
-        self.assertEqual([8], slow.waits)
+        self.assertEqual([30], slow.waits)
 
     def test_stop_timing_reports_bounded_marks_before_publication(self):
         published = 110.0

@@ -182,6 +182,14 @@ class DecideTests(unittest.TestCase):
 
     def test_a_sealed_observation_record_in_the_draft_is_reviewed(self):
         self.assertEqual(["needs_reviewer_observations"], self.reasons(draft(source_trace={"version": 1})))
+        self.assertIn(
+            "only the Plan Reviewer may seal",
+            fast_lane._reviewer_reason_detail(self.state, draft(source_trace={"version": 1})),
+        )
+        self.assertIn(
+            "the brief or its risks",
+            fast_lane._reviewer_reason_detail(self.state, draft(**{fast_lane.brief_obligations.KEY: []})),
+        )
 
     def test_only_the_first_draft_of_a_fast_lane_run_is_considered(self):
         queued = []

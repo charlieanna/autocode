@@ -1278,8 +1278,11 @@ class ChatClient:
             self.say("\n" + notice)
         self.started = True
         self.note_boot(options, mode_label)
+        placement = (
+            () if any(opt in ("--in-place", "--build-in-worktree") for opt in (*start_args, *options)) else PLACEMENT
+        )
         self.advance(
-            [brief, *PLACEMENT, "--no-chat", *start_args, *options]
+            [brief, *placement, "--no-chat", *start_args, *options]
             + ["--workspace", str(workspace), "--new-run-dir", str(self.run_dir)]
         )
 
@@ -2156,10 +2159,13 @@ def start(
     if created is not None:
         created(client)
     try:
+        placement = (
+            () if any(opt in ("--in-place", "--build-in-worktree") for opt in (*start_args, *options)) else PLACEMENT
+        )
         client.advance(
             [
                 brief,
-                *PLACEMENT,
+                *placement,
                 "--no-chat",
                 *start_args,
                 *options,

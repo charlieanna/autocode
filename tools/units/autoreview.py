@@ -29,13 +29,13 @@ try:
     from .. import autocode_design_intake as design_intake
     from .. import autocode_goals as goals
     from .. import autocode_launch_inputs as launch_inputs
+    from .. import autocode_plan_environment as plan_environment
     from .. import autocode_quota_route as quota_route
     from .. import autocode_recovery_novelty as novelty
     from .. import autocode_role_transport as role_transport
     from .. import autocode_run_status as run_status
     from .. import autocode_task_authority as task_authority
     from .. import autocode_tool_handoff as tool_handoff
-    from .. import autocode_toolchain_requirements as toolchain_requirements
     from .. import autocode_variant_patch as variant_patch
     from .. import autocode_verification_commands as command_policy
     from .. import autocode_verification_plan as verification_plan
@@ -49,13 +49,13 @@ except ImportError:
     import autocode_design_intake as design_intake
     import autocode_goals as goals
     import autocode_launch_inputs as launch_inputs
+    import autocode_plan_environment as plan_environment
     import autocode_quota_route as quota_route
     import autocode_recovery_novelty as novelty
     import autocode_role_transport as role_transport
     import autocode_run_status as run_status
     import autocode_task_authority as task_authority
     import autocode_tool_handoff as tool_handoff
-    import autocode_toolchain_requirements as toolchain_requirements
     import autocode_variant_patch as variant_patch
     import autocode_verification_commands as command_policy
     import autocode_verification_plan as verification_plan
@@ -233,19 +233,10 @@ def job_request(state: RunState, job, role, route):
     return ModelRequest(role, route, prompt, metrics, schema, True)
 
 
-def _planned_go_targeted(state: RunState, tests):
-    """The approved plan's recognized Go suite command narrowed to these files (#3091).
-
-    With no saved ``--test-command`` the proof must not tree-detect a plain ``go test ./...``
-    and drop the env prefix the plan's own command carries."""
-    for entry in toolchain_requirements.initial_validation(state):
-        for command in verification_plan.commands(entry):
-            framework = command_policy.command_framework(command)
-            if framework is not None and framework.name == "go":
-                narrowed = framework.targeted(list(tests))
-                if narrowed:
-                    return narrowed
-    return None
+def _planned_targeted(state: RunState, tests):
+    return command_policy.configured_targeted(state.get("settings"), tests) or plan_environment.scratch_targeted(
+        state, tests
+    )
 
 
 def apply_job(stage, state: RunState, value, record, workspace, run_dir=None, runtime=None):
@@ -268,8 +259,7 @@ def apply_job(stage, state: RunState, value, record, workspace, run_dir=None, ru
                 workspace,
                 evidence_dir / "acceptance-proof",
                 tests=tests,
-                command=command_policy.configured_targeted(state.get("settings"), tests)
-                or _planned_go_targeted(state, tests),
+                command=_planned_targeted(state, tests),
                 acceptance_preflight=True,
                 timeout=verify.DEFAULT_TIMEOUT,
             ),
@@ -281,8 +271,7 @@ def apply_job(stage, state: RunState, value, record, workspace, run_dir=None, ru
                 evidence_dir / "acceptance-reference",
                 selected,
                 tests,
-                command=command_policy.configured_targeted(state.get("settings"), tests)
-                or _planned_go_targeted(state, tests),
+                command=_planned_targeted(state, tests),
                 # Which original-code failures count as evidence depends on the task, as in the regression proof.
                 new_behavior=goals.task_kind(state) != "bugfix",
             ),
@@ -357,7 +346,7 @@ def _study_tests(state: RunState, clean_run, workspace, evidence_dir, patch, fil
         evidence_dir / "wrong-implementations",
         files=variant["files"],
         tests=files,
-        command=command_policy.configured_targeted(state.get("settings"), files) or _planned_go_targeted(state, files),
+        command=_planned_targeted(state, files),
         timeout=verify.DEFAULT_TIMEOUT,
     )
     results = run.get("results")

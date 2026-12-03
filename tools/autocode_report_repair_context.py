@@ -199,7 +199,7 @@ def _original_overlay(original, latest) -> dict:
 
 def historical_author_report(stage: str, original: dict, latest: dict | None) -> tuple[str, dict | None]:
     """Keep every older author/reviewer value inline without duplicating JSON subtrees."""
-    if latest is None:
+    if latest is None or latest.get("unchanged_repair"):
         return "", None
     if (
         stage not in (retention.AUTHORS - retention.FINAL) | report_edits.REVIEW_STAGES
@@ -238,6 +238,12 @@ def sources(pending: dict, read_source) -> tuple[dict, dict]:
     # An empty report-only answer is input, never a report: the next repair corrects the
     # pinned original instead (#2426). Planning and execution stages share this rule.
     latest = read_source(pending["latest_rejected"], allow_empty=True) if pending.get("latest_rejected") else original
+    if (
+        pending.get("latest_rejected")
+        and not latest.get("empty_response")
+        and latest.get("sha256") == original.get("sha256")
+    ):
+        return original, {**original, "unchanged_repair": True}
     return original, latest
 
 
@@ -391,6 +397,14 @@ def prompt_parts(
             "clarification context and protected contract; do not repeat the empty response. The original "
             "remains rejected until all ordinary validation succeeds. Do not invent evidence or approval.\n"
             if latest.get("empty_response")
+            else ""
+        )
+        + (
+            "UNCHANGED REPAIR RESPONSE. The previous repair attempt returned output byte-identical to "
+            "rejected_report.content (same sha256) without correcting the recorded defect. Do not repeat "
+            "the identical output: apply the needed fix at the reported failure site (using repair_report "
+            "bounded edits against rejected_report.sha256 when offered, or returning a corrected report).\n"
+            if latest.get("unchanged_repair")
             else ""
         )
         + report_edits.instruction(stage, latest),

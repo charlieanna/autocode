@@ -27,6 +27,8 @@ try:
     from . import autocode_draft_examples as examples
     from . import autocode_goals as goals
     from . import autocode_native_test_names as native_test_names
+    from . import autocode_plan_consistency as plan_consistency
+    from . import autocode_plan_defects as plan_defects
     from . import autocode_proof_declarations as proof_declarations
     from . import autocode_superseded_tests as superseded_tests
     from . import autocode_task_feasibility as task_feasibility
@@ -40,6 +42,8 @@ except ImportError:
     import autocode_draft_examples as examples
     import autocode_goals as goals
     import autocode_native_test_names as native_test_names
+    import autocode_plan_consistency as plan_consistency
+    import autocode_plan_defects as plan_defects
     import autocode_proof_declarations as proof_declarations
     import autocode_superseded_tests as superseded_tests
     import autocode_task_feasibility as task_feasibility
@@ -89,6 +93,11 @@ def context(state: RunState, stage: str) -> dict[str, Any]:
         for row in (handoff.get("open_questions") or [])
         if isinstance(row, dict) and row.get("id") and str(row["id"]) not in answers
     ]
+    deferred_obligation_ids = [
+        str(row["id"])
+        for row in (state.get("deferred_obligations") or [])
+        if isinstance(row, dict) and row.get("id") and row.get("status") != "resolved"
+    ]
     settings = state.get("settings") or {}
     protected_files = sorted((settings.get("protected_tests") or {}).get("files") or [])
     prior_body = (state.get("goal_contract") or {}).get("body") or {}
@@ -105,10 +114,12 @@ def context(state: RunState, stage: str) -> dict[str, Any]:
         "requirements": requirements,
         "requested_native_test_names": list(native_test_names.requested(state)),
         "pending_handoff_question_ids": pending_handoff_questions,
+        "deferred_obligation_ids": deferred_obligation_ids,
         "has_protected_tests_config": "protected_tests" in settings,
         "protected_test_files": protected_files,
         "has_investigation_request": isinstance(inv, dict) and inv.get("stage") == stage,
         "prior_contract_body": prior_body if isinstance(prior_body, dict) else {},
+        "authorized_texts": plan_consistency.authorized_texts(state),
     }
 
 
@@ -168,6 +179,15 @@ def _check_body_structure(contract: dict[str, Any], ctx: dict[str, Any], errors:
         goals.check_delegable(questions)
     except ValueError as exc:
         errors.append(str(exc))
+    exempt_qids = (
+        set(ctx.get("pending_handoff_question_ids") or ())
+        | set(ctx.get("deferred_obligation_ids") or ())
+        | set(plan_defects.SINGLE_ROUND_IDS)
+    )
+    if refused := plan_defects.question_refusal(
+        contract, exempt=exempt_qids, greenfield=not ctx.get("has_inventory", True)
+    ):
+        errors.append(refused)
     if not questions and not criteria and "acceptance_criteria" in contract:
         errors.append("Each required criterion needs a stable ID, behavior and verification method")
     for rows in (questions, criteria, milestones):
@@ -293,6 +313,14 @@ def faults(stage: str, data: dict[str, Any], contract: dict[str, Any] | None, ct
             )
 
         _check_body_structure(contract, ctx, errors)
+        errors.extend(
+            plan_consistency.faults(
+                contract,
+                workspace=ctx.get("workspace") or None,
+                authorized_texts=ctx.get("authorized_texts") or (),
+                check_script_binaries=True,
+            )
+        )
 
         # Verification plan command syntax & git status guard (runs in install_draft at :459).
         criteria = [row for row in (contract.get("acceptance_criteria") or []) if isinstance(row, dict)]

@@ -19,12 +19,16 @@ if TYPE_CHECKING:
 try:
     from . import autocode_ambiguity_audit as ambiguity_audit
     from . import autocode_assumption_ledger as assumption_ledger
+    from . import autocode_discussion_scope as discussion_scope
     from . import autocode_requirements_review as requirements_review
+    from . import autocode_review_only as review_only
     from . import autocode_workflows as workflows
 except ImportError:
     import autocode_ambiguity_audit as ambiguity_audit
     import autocode_assumption_ledger as assumption_ledger
+    import autocode_discussion_scope as discussion_scope
     import autocode_requirements_review as requirements_review
+    import autocode_review_only as review_only
     import autocode_workflows as workflows
 
 ASSUMPTION_TEXT_ALIASES = ("statement", "assumption", "description", "summary")
@@ -145,6 +149,30 @@ def promote_non_inferable_assumptions(report: dict) -> tuple[dict, list[str]]:
 def normalize(value, state: RunState | None, schema, record):
     stage = str(record.get("original_stage") or record.get("stage", "")).removesuffix("_report_repair")
     if isinstance(value, dict) and state is not None:
+        workflow = state.get("workflow") or {}
+        pinned_kind = (
+            "review"
+            if review_only.enabled(state)
+            else workflow.get("kind")
+            if workflow.get("source") == "user" and workflow.get("kind") in workflows.WORKFLOWS
+            else None
+        )
+        if (
+            stage == "requirements_gather"
+            and pinned_kind is not None
+            and "job" in value
+            and value.get("job") not in ("publish", pinned_kind)
+        ):
+            value = {**value, "job": pinned_kind}
+            record["defaulted_fields"] = sorted({*record.get("defaulted_fields", []), "job"})
+        if pinned_kind == "bugfix":
+            if "task_kind" in value and value.get("task_kind") != "bugfix":
+                value = {**value, "task_kind": "bugfix"}
+                record["defaulted_fields"] = sorted({*record.get("defaulted_fields", []), "task_kind"})
+            contract = value.get("contract")
+            if isinstance(contract, dict) and "task_kind" in contract and contract.get("task_kind") != "bugfix":
+                value = {**value, "contract": {**contract, "task_kind": "bugfix"}}
+                record["defaulted_fields"] = sorted({*record.get("defaulted_fields", []), "contract.task_kind"})
         if value.get("task_kind") == "bugfix" and workflows.effective_task_kind(state, "bugfix") != "bugfix":
             value = {**value, "task_kind": "build"}
             record["defaulted_fields"] = sorted({*record.get("defaulted_fields", []), "task_kind"})
@@ -156,6 +184,14 @@ def normalize(value, state: RunState | None, schema, record):
         ):
             value = {**value, "contract": {**contract, "task_kind": "build"}}
             record["defaulted_fields"] = sorted({*record.get("defaulted_fields", []), "contract.task_kind"})
+        contract = value.get("contract")
+        if (
+            isinstance(contract, dict)
+            and contract.get("git_delivery") is not None
+            and (review_only.enabled(state) or discussion_scope.is_read_only_discussion(state))
+        ):
+            value = {**value, "contract": {**contract, "git_delivery": None}}
+            record["defaulted_fields"] = sorted({*record.get("defaulted_fields", []), "contract.git_delivery"})
     if stage == "requirements_gather" and isinstance(value, dict):
         backfilled = backfill_assumption_text(value)
         if backfilled is not value:

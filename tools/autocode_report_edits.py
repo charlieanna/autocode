@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from pathlib import Path
 
 try:
@@ -39,6 +40,17 @@ RULE = (
     "Earlier instructions to return a complete report also permit this exact-bound edit form; it retains "
     "every unedited value.\n"
 )
+
+
+def starts_with_envelope(text: str) -> bool:
+    """Whether raw malformed text begins with a ``repair_report`` wrapper."""
+    if not isinstance(text, str):
+        return False
+    stripped = text.lstrip()
+    if stripped.startswith("```"):
+        newline = stripped.find("\n")
+        stripped = stripped[newline + 1 :].lstrip() if newline >= 0 else ""
+    return bool(re.match(r'^\{\s*"repair_report"\s*:', stripped))
 
 
 def eligible(stage, source):

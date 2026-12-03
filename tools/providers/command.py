@@ -212,13 +212,22 @@ class CommandProvider:
 
     def check_models(self, roles, workspace=None, *, env=None, inventory=None):
         available = self._available_models(workspace, env) if inventory is None else inventory
-        missing = []
         for entry in roles.values():
             model = entry.get("model")
             if not isinstance(model, str) or not model.strip() or any(char.isspace() for char in model):
                 raise RuntimeError(f"{self._config['name']} model names must be non-empty and contain no whitespace")
-            if available is not None and model not in available:
-                missing.append(model)
+        missing = [
+            entry["model"] for entry in roles.values() if available is not None and entry["model"] not in available
+        ]
+        if missing and inventory is None and self._config.get("models") is None and self._config.get("models_command"):
+            available = self._available_models(workspace, env, fresh=True)
+            missing = [
+                entry["model"] for entry in roles.values() if available is not None and entry["model"] not in available
+            ]
+            if missing:
+                command, options = self._models_check(workspace, env)
+                if command:
+                    env_prep.forget(command, self._preflight_environment(env), **options)
         if missing:
             raise RuntimeError(
                 f"Models unavailable in {self._config['name']}: "
@@ -503,7 +512,7 @@ class CommandProvider:
             return _opencode_events.normalized_events(rows)
         return [row for row in rows if isinstance(row, dict)]
 
-    def _available_models(self, workspace, env=None):
+    def _available_models(self, workspace, env=None, *, fresh: bool = False):
         listed = self._config.get("models")
         if listed is not None:
             return set(listed)
@@ -513,7 +522,9 @@ class CommandProvider:
         self.warm_checks(workspace, env=env)
         try:
             # Asked once more when it overruns its bound under load (#3313).
-            result = env_prep.preflight_listing(command, self._preflight_environment(env), **options)
+            result = env_prep.preflight_listing(
+                command, self._preflight_environment(env), **options, **({"fresh": True} if fresh else {})
+            )
         except subprocess.TimeoutExpired as error:
             message = (
                 f"{self._config['name']} model listing timed out after {env_prep.listing_bounds(30)}; "

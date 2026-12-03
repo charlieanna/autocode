@@ -150,7 +150,13 @@ def selected_tools(fallback, state: RunState, workspace, run_dir):
     if settings.get("replay_recording"):
         return
     groups: list[tuple] = []
-    for facade, routes, identity in role_transport.groups(settings, fallback, workspace):
+    try:
+        resolved = list(role_transport.groups(settings, fallback, workspace))
+    except (util.Paused, processes.ProcessError):
+        raise
+    except RuntimeError as error:
+        raise util.Paused("PAUSED_TRANSPORT_UNVERIFIED", str(error)) from error
+    for facade, routes, identity in resolved:
         if type(facade) is not KiloProvider:
             continue
         same = next(

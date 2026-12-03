@@ -30,12 +30,21 @@ if TYPE_CHECKING:
     from .autocode_run_state import RunState
 
 try:
+    from . import autocode_roles as roles
+    from . import autocode_run_status as run_status
     from . import autocode_util as util
 except ImportError:
+    import autocode_roles as roles
+    import autocode_run_status as run_status
     import autocode_util as util
 
 KIND = "plan_defect"
 SCOPE_REPLAN_KIND = "plan_scope_replan"
+GRANT_KIND = "plan_defect_grant"
+STALLED_STATUS = "PAUSED_PLANNING_STALLED"
+MAX_DEFECT_ROUNDS = 2
+# Runner-synthesized pre-approval checks (#4015) get one pass per question without spending reviewer defect rounds.
+SINGLE_ROUND_IDS = frozenset({"plan-tool-boundary", "plan-guard-base"})
 # The person's input that starts a new round. Approving the corrected plan is one: a defect found after
 # it (the tool boundary refusing an approved plan's command) is a new correction, not the same loop.
 USER_INPUT = ("answer", "brief_feedback", "goal_edit", "goal_approval")
@@ -65,42 +74,152 @@ def active_scope_replan(state: RunState, previous_contract: dict | None = None) 
     return False
 
 
-def plan_ids(body) -> set[str]:
-    """The ids of the plan's acceptance criteria and milestones."""
+def _criterion_ids(body) -> set[str]:
     return {
+        row["id"]
+        for row in (body or {}).get("acceptance_criteria") or []
+        if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"].strip()
+    }
+
+
+def plan_ids(body) -> set[str]:
+    """The ids of the plan's acceptance criteria, milestones, and initial_task milestone."""
+    ids = {
         row["id"]
         for key in ("acceptance_criteria", "milestones")
         for row in (body or {}).get(key) or []
         if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"].strip()
     }
+    first = (body or {}).get("initial_task")
+    if isinstance(first, dict) and isinstance(first.get("milestone_id"), str) and first["milestone_id"].strip():
+        ids.add(first["milestone_id"].strip())
+    return ids
+
+
+def _names_id(text: str, ident: str) -> bool:
+    return bool(re.search(r"(?<![A-Za-z0-9_.-])" + re.escape(ident) + r"(?![A-Za-z0-9_])", text))
 
 
 def named_parts(question, body) -> list[str]:
     """The plan's criterion and milestone ids the question names as whole words in its question or why."""
     text = " ".join(str(question.get(key) or "") for key in ("question", "why"))
-    return sorted(
-        ident
-        for ident in plan_ids(body)
-        if re.search(r"(?<![A-Za-z0-9_.-])" + re.escape(ident) + r"(?![A-Za-z0-9_])", text)
+    return sorted(ident for ident in plan_ids(body) if _names_id(text, ident))
+
+
+def is_human_decision_capable(question: dict) -> bool:
+    """Whether ``question`` frames a genuine non-technical choice with >= 2 options and a default (#4468)."""
+    if question.get("category") == "technical":
+        return False
+    options = [str(opt).strip() for opt in (question.get("options") or []) if str(opt).strip()]
+    return len(options) >= 2 and bool(str(question.get("proposed_default") or "").strip())
+
+
+def question_refusal(body, *, exempt: set[str] | frozenset[str] = frozenset(), greenfield: bool = False) -> str | None:
+    """Refuse non-plan_defect questions that lack options/defaults or expose internal milestones when ``milestones=[]`` (#4468, #4476, #4482)."""
+    if not isinstance(body, dict):
+        return None
+    questions = body.get("open_blocking_questions") or []
+    first = body.get("initial_task")
+    initial_mid = (
+        first["milestone_id"].strip()
+        if isinstance(first, dict) and isinstance(first.get("milestone_id"), str) and first["milestone_id"].strip()
+        else ""
     )
+    empty_milestones = body.get("milestones") == []
+    criteria_ids = _criterion_ids(body)
+    for question in questions:
+        if not isinstance(question, dict):
+            continue
+        kind = question.get("kind") or "decision"
+        if kind == KIND:
+            continue
+        qid = str(question.get("id") or "?")
+        if qid not in exempt and kind != "discoverable":
+            options = [str(opt).strip() for opt in (question.get("options") or []) if str(opt).strip()]
+            default = str(question.get("proposed_default") or "").strip()
+            convention_ref = str(question.get("convention_ref") or "").strip()
+            tech_settleable = (
+                question.get("category") == "technical" and bool(default) and (bool(convention_ref) or greenfield)
+            )
+            if not (tech_settleable or len(options) >= 2):
+                if question.get("category") == "technical":
+                    return (
+                        f"Technical question {qid} cannot be asked without at least two concrete options, "
+                        "or a proposed_default with convention_ref; use kind='plan_defect' for a plan defect"
+                    )
+                return (
+                    f"Question {qid} cannot reach the person without at least two concrete options; "
+                    "use kind='plan_defect' when the plan itself is incomplete (#4476, #4482)"
+                )
+        if empty_milestones and initial_mid and initial_mid not in criteria_ids:
+            text = " ".join(str(question.get(key) or "") for key in ("question", "why"))
+            if _names_id(text, initial_mid):
+                return f"Question {qid} names milestone {initial_mid} while milestones=[]; use kind='plan_defect' or describe the behavior without internal milestone IDs"
+    return None
 
 
-def settled_this_round(state: RunState) -> bool:
-    """Whether AutoCode has settled a plan defect since the person's last answer, feedback or approval."""
+def already_settled_id(state: RunState, question_id: str) -> bool:
+    """Whether ``question_id`` (or an unkeyed legacy plan defect) was already settled since the person's last input."""
     for event in reversed(state.get("user_events") or []):
+        if not isinstance(event, dict):
+            continue
         if event.get("actor") == "user_cli" and event.get("kind") in USER_INPUT:
-            return False
-        if event.get("kind") == "technical_decision" and event.get("settled_as") == KIND:
+            break
+        if (
+            event.get("kind") == "technical_decision"
+            and event.get("settled_as") == KIND
+            and event.get("question_id") in (question_id, None, "")
+        ):
             return True
     return False
 
 
-def correction(question, parts) -> str:
+def settled_rounds(state: RunState) -> int:
+    """Number of distinct non-runner plan-defect correction passes since the person's last answer, feedback or approval."""
+    tokens: set[str] = set()
+    grants = 0
+    for index, event in enumerate(reversed(state.get("user_events") or [])):
+        if not isinstance(event, dict):
+            continue
+        if event.get("actor") == "user_cli" and event.get("kind") in USER_INPUT:
+            break
+        if event.get("kind") != "technical_decision":
+            continue
+        if event.get("settled_as") == GRANT_KIND:
+            grants += 1
+        elif event.get("settled_as") == KIND and event.get("question_id") not in SINGLE_ROUND_IDS:
+            token = str(event.get("contract_token") or f"event:{index}")
+            tokens.add(token)
+    return max(0, len(tokens) - grants)
+
+
+def settled_this_round(state: RunState) -> bool:
+    """Whether AutoCode has settled a plan defect since the person's last answer, feedback or approval."""
+    return settled_rounds(state) > 0 or any(already_settled_id(state, qid) for qid in SINGLE_ROUND_IDS)
+
+
+def _display_parts(parts: list[str], body) -> list[str]:
+    if not isinstance(body, dict) or body.get("milestones"):
+        return parts
+    first = body.get("initial_task")
+    initial_mid = (
+        first["milestone_id"].strip()
+        if isinstance(first, dict) and isinstance(first.get("milestone_id"), str) and first["milestone_id"].strip()
+        else ""
+    )
+    if not initial_mid:
+        return parts
+    criteria_ids = _criterion_ids(body)
+    return ["initial_task" if part == initial_mid and part not in criteria_ids else part for part in parts]
+
+
+def correction(question, parts, body=None) -> str:
+    shown = _display_parts(parts, body)
     return (
         "Correct the plan instead of asking the person: "
         + str(question.get("question", "")).strip()
         + " Revise "
-        + ", ".join(parts)
+        + ", ".join(shown)
         + " so the plan's parts agree with each other and every acceptance criterion can be "
         "carried out as written, keeping every outcome the person asked for. If the correction needs a choice "
         "only the person can make, ask that choice as a decision question."
@@ -115,20 +234,24 @@ def _asked(question, reason):
 def settle(state: RunState, questions, body, contract_token):
     """Record AutoCode's correction for each plan-defect question and return the questions the person answers."""
     obligations = {row["id"] for row in state.get("deferred_obligations", []) if row.get("status") != "resolved"}
-    spent = settled_this_round(state)
+    rounds = settled_rounds(state)
     human = []
+    stalled: list[dict] = []
     for question in questions:
         if question.get("kind") != KIND:
             human.append(question)
             continue
         parts = named_parts(question, body)
-        if not parts:
-            human.append(_asked(question, "It names no acceptance criterion or milestone of the plan."))
-        elif question.get("id") in obligations:
-            human.append(_asked(question, "It concerns an assumption the person rejected."))
-        elif spent:
-            human.append(_asked(question, "AutoCode already asked the Planner to correct the plan this round."))
-        else:
+        can_ask_human = is_human_decision_capable(question)
+        qid = str(question.get("id") or "")
+        within_budget = (
+            (not already_settled_id(state, qid)) if qid in SINGLE_ROUND_IDS else (rounds < MAX_DEFECT_ROUNDS)
+        )
+        if qid not in obligations and within_budget:
+            target_parts = parts or ([] if can_ask_human else ["goal_contract"])
+            if not target_parts:
+                human.append(_asked(question, "It names no acceptance criterion or milestone of the plan."))
+                continue
             state.setdefault("user_events", []).append(
                 {
                     "kind": "technical_decision",
@@ -137,11 +260,31 @@ def settle(state: RunState, questions, body, contract_token):
                     "at": util.now(),
                     "question_id": question["id"],
                     "question": copy.deepcopy(question),
-                    "plan_parts": parts,
-                    "text": correction(question, parts),
+                    "plan_parts": target_parts,
+                    "text": correction(question, target_parts, body),
                     "reason": "The question asks whether the plan will be corrected, and the parts it names are in "
                     "the plan, so the Planner corrects them and the person approves the corrected plan.",
                     "contract_token": contract_token,
                 }
             )
+            continue
+        if can_ask_human:
+            reason = (
+                "It concerns an assumption the person rejected."
+                if question.get("id") in obligations
+                else "AutoCode already asked the Planner to correct the plan this round."
+            )
+            human.append(_asked(question, reason))
+        else:
+            stalled.append(question)
+    if stalled:
+        first = stalled[0]
+        run_status.pause(
+            state,
+            STALLED_STATUS,
+            f"Planning could not resolve technical plan defect {first.get('id', '?')} within "
+            f"{MAX_DEFECT_ROUNDS} correction passes: {str(first.get('question') or '').strip()}",
+            next_stage="requirements" if roles.planning_flow(state) == "v2" else "draft_plan",
+            pending_questions=[],
+        )
     return human

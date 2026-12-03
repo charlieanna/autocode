@@ -18,13 +18,11 @@ if TYPE_CHECKING:
 
 try:
     from . import autocode_brief_acceptance as acceptance
-    from . import autocode_conversation as conversation
     from . import autocode_source_log as source_log
     from . import autocode_source_trace as source_trace
     from . import autocode_util as util
 except ImportError:
     import autocode_brief_acceptance as acceptance
-    import autocode_conversation as conversation
     import autocode_source_log as source_log
     import autocode_source_trace as source_trace
     import autocode_util as util
@@ -46,6 +44,20 @@ def handoff_task(task, records):
     for row in records or []:
         if isinstance(row, dict) and row.get("text") == task and row.get("id"):
             return f"see source_inventory id {row['id']}"
+    if (framed := source_log.split_framed_task(task)) is not None:
+        ids = [
+            next(
+                (
+                    row["id"]
+                    for row in (records or [])
+                    if isinstance(row, dict) and row.get("text") == text and row.get("id")
+                ),
+                None,
+            )
+            for _, text in framed
+        ]
+        if ids and all(ids):
+            return f"see source_inventory ids {', '.join(ids)}"
     return task
 
 
@@ -54,11 +66,8 @@ def sources(state: RunState):
     if logged is not None:
         return logged
     task = state.get("task") or ""
-    texts = conversation.task_user_texts(task) if task else None
     records = [
-        {"id": f"task:{i}", "kind": "conversation_user" if texts is not None else "task", "text": text}
-        for i, text in enumerate(texts if texts is not None else [task])
-        if text
+        {"id": f"task:{i}", "kind": kind, "text": text} for i, (kind, text) in enumerate(source_log.task_pairs(task))
     ]
     # Preserve the actual human-event order. A replacement cannot point back to
     # an older answer or revive an earlier declaration through a cycle.
@@ -309,6 +318,8 @@ def reviewed_body(state: RunState, body, proposals, record, *, changes=(), trace
 
 def prepare_body(state: RunState, body, origin, record=None):
     result = copy.deepcopy(body)
+    if result.get(source_trace.KEY) is None:
+        source_trace.strip_framing_citations(result, sources(state))
     result = source_trace.prepare(state, result, origin, record)
     previous = _wrapper((state.get("goal_contract") or {}).get("body"))
     supplied = _wrapper(result)

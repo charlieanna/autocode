@@ -41,6 +41,7 @@ except ImportError:
     import autocode_prompts as prompts
 
 
+import json
 from pathlib import Path
 
 try:
@@ -53,6 +54,7 @@ try:
     from . import autocode_stuck_repair_context as stuck_repair_context
     from . import autocode_support as support
     from . import autocode_tool_containment as tool_containment
+    from .autocode_report_bounds import MAX_REPORT_BYTES
     from .autocode_run_records import stage_completed, stage_supports_sessions
 except ImportError:
     import autocode_cmd_only_report as cmd_only
@@ -64,6 +66,7 @@ except ImportError:
     import autocode_stuck_repair_context as stuck_repair_context
     import autocode_support as support
     import autocode_tool_containment as tool_containment
+    from autocode_report_bounds import MAX_REPORT_BYTES
     from autocode_run_records import stage_completed, stage_supports_sessions
 
 FORMAT_ERROR = "OpenCode final message is not a JSON report"
@@ -305,9 +308,50 @@ def record_repair_session(record, session: str | None, fresh_reason: str | None)
 
 
 REFUSAL_BYTES = 8000
+SNIPPET_RADIUS = 80
 
 
-def prompt(error: str, *, refusal: bool = False, guidance: str = "") -> str:
+def _syntax_diagnostic(original: dict | None) -> str:
+    """Return exact line/column/position and ~160-char snippet when saved raw output fails json.loads."""
+    if not isinstance(original, dict):
+        return ""
+    paths: list[Path] = []
+    if isinstance(original.get("response_text"), str) and original["response_text"]:
+        paths.append(Path(original["response_text"]))
+    if isinstance(original.get("output"), str) and original["output"]:
+        out = Path(original["output"])
+        sibling = out.with_suffix(".response.txt")
+        if sibling not in paths:
+            paths.append(sibling)
+        if out not in paths:
+            paths.append(out)
+    for path in paths:
+        try:
+            if not path.is_file() or path.stat().st_size > MAX_REPORT_BYTES:
+                continue
+            raw = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if not raw.strip():
+            continue
+        try:
+            json.loads(raw)
+        except json.JSONDecodeError as err:
+            start = max(0, err.pos - SNIPPET_RADIUS)
+            end = min(len(raw), err.pos + SNIPPET_RADIUS)
+            snippet = raw[start : err.pos] + "<<<HERE>>>" + raw[err.pos : end]
+            return (
+                f"JSON syntax error at line {err.lineno}, column {err.colno}, position {err.pos}: {err.msg}.\n"
+                f"Snippet around position {err.pos} (<<<HERE>>> marks the parser failure offset):\n"
+                f"{json.dumps(snippet, ensure_ascii=False)}\n"
+                "Fix the syntax error at that offset and re-emit the complete JSON report without adding or removing fields."
+            )
+        return ""
+    return ""
+
+
+def prompt(error: str, *, refusal: bool = False, guidance: str = "", original: dict | None = None) -> str:
+    diagnostic = ""
     if cmd_only.matches(error):
         text = cmd_only.CORRECTION
     elif leaked_markup.matches(error):
@@ -320,14 +364,21 @@ def prompt(error: str, *, refusal: bool = False, guidance: str = "") -> str:
             + reason
             + prompts.get("fragments/format-correction/refusal-02.md")
         )
+        diagnostic = _syntax_diagnostic(original)
     else:
         text = (
             prompts.get("fragments/format-correction/prompt-02.md")
             + error[:200]
             + prompts.get("fragments/format-correction/prompt.md")
         )
+        diagnostic = _syntax_diagnostic(original)
+    parts = [text]
+    if diagnostic:
+        parts.append(diagnostic)
     extra = guidance.strip() if isinstance(guidance, str) else ""
-    return f"{text}\n\n{extra}" if extra else text
+    if extra:
+        parts.append(extra)
+    return "\n\n".join(parts)
 
 
 def execute(runtime, state: RunState, run_dir, workspace) -> bool:
@@ -352,6 +403,7 @@ def execute(runtime, state: RunState, run_dir, workspace) -> bool:
                 pending.get("error") or "",
                 refusal=refusal_correction(state, original, route_role),
                 guidance=guidance,
+                original=original,
             ),
             sandbox="read-only",
             workspace=workspace,

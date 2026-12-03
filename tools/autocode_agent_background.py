@@ -202,6 +202,38 @@ def working(workspace: Path) -> list[Path]:
     ]
 
 
+def _candidate_roots(workspace: Path | str | None, run_dir: Path | str) -> list[Path]:
+    roots: list[Path] = []
+
+    def add(candidate: Path) -> None:
+        resolved = candidate.resolve()
+        if resolved not in roots:
+            roots.append(resolved)
+        if (
+            len(resolved.parents) >= 3
+            and resolved.parent.name in ("worktrees", "issues")
+            and resolved.parents[1].name == ".autocode"
+        ):
+            outer = resolved.parents[2]
+            if outer not in roots:
+                roots.append(outer)
+
+    if workspace is not None:
+        add(Path(workspace))
+    target = Path(run_dir).resolve()
+    if len(target.parents) >= 3 and target.parent.name == "runs" and target.parents[1].name == ".autocode":
+        add(target.parents[2])
+    return roots
+
+
+def lost(workspace: Path | str | None, run_dir: Path | str | None) -> bool:
+    """Whether ``agent-step``'s latest background process for ``run_dir`` ended without recording a result."""
+    if not run_dir:
+        return False
+    target = Path(run_dir).resolve()
+    return any((state(root, target) or {}).get("state") == "lost" for root in _candidate_roots(workspace, target))
+
+
 def _alive(pid) -> bool:
     if not isinstance(pid, int) or pid <= 0:
         return False
@@ -220,7 +252,11 @@ def _zombie(pid: int) -> bool:
     try:
         stat = Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="replace")
     except OSError:
-        return False  # no /proc (macOS): a process found by kill() is taken as alive, as before
+        try:
+            proc = subprocess.run(["ps", "-o", "state=", "-p", str(pid)], capture_output=True, text=True, timeout=5)
+        except OSError:
+            return False
+        return proc.stdout.strip().startswith("Z")
     return stat[stat.rfind(")") + 2 : stat.rfind(")") + 3] == "Z"
 
 

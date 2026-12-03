@@ -280,6 +280,56 @@ class EarlyBaselineTests(unittest.TestCase):
         self.assertEqual(2, len(calls), "Timed-out early baseline must not be reused as passing evidence")
         self.assertEqual("passing", result["health"])
 
+    def test_settled_timeout_from_early_baseline_is_reused_without_repeating_whole_suite(self):
+        project = Project({"app.py": "x = 1\n", "test_app.py": "import unittest\n"})
+        self.addCleanup(project.close)
+        run_dir = project.root / ".autocode" / "run-settled"
+        run_dir.mkdir(parents=True, exist_ok=True)
+
+        state = {
+            "base_commit": "base-rev-settled-timeout",
+            "settings": {"regression": {"test_command": self.command}},
+        }
+        calls: list[int] = []
+
+        def always_timeout(workspace, base, out_dir, **kwargs):
+            calls.append(len(calls))
+            return self._receipt(base, out_dir, timed_out=True)
+
+        with mock.patch.object(verify, "baseline", side_effect=always_timeout):
+            handle = early_baseline.maybe_start(state, project.root, run_dir)
+            self.assertIsNotNone(handle)
+            handle.join(timeout=5.0)
+            self.assertTrue(handle.timed_out)
+
+            framework = verify.command_framework(self.command)
+            first = regression._baseline(
+                state,
+                project.root,
+                run_dir,
+                "base-rev-settled-timeout",
+                framework,
+                self.command,
+                project.root,
+                settled_timeout=True,
+            )
+            second = regression._baseline(
+                state,
+                project.root,
+                run_dir,
+                "base-rev-settled-timeout",
+                framework,
+                self.command,
+                project.root,
+                settled_timeout=True,
+            )
+
+        self.assertEqual(1, len(calls), "proof-01 must reuse early_baseline settled timeout without re-running")
+        self.assertEqual("timeout", first["health"])
+        self.assertEqual("timeout", second["health"])
+        self.assertTrue(state.get("regression_settled_timeouts"))
+        self.assertTrue(state["regression_baseline"].get("settled_timeouts"))
+
     def test_reconcile_at_boundary_stops_the_running_command_and_its_thread(self):
         # #3859: the pause boundary only marked the check stopped. Its thread and command kept
         # writing into the run directory after the run paused, and a test's temporary directory

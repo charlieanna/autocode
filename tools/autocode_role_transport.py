@@ -65,7 +65,8 @@ def inherit(settings, role, source_role=None):
     routes = settings.get("roles", {})
     route = routes.get(role, {})
     provider = route.get("provider")
-    if provider in (None, "opencode", "openai", settings.get("provider")):
+    own = settings.get("provider") or "opencode"
+    if provider in (None, "openai", own) or (provider == "opencode" and own == "opencode"):
         # The role runs on the run's own tool, so there is no external identity to copy:
         # a copied one would contradict its route, and `_entry` refuses that pairing.
         identities.pop(target_key, None)
@@ -175,7 +176,8 @@ def _entry(settings, role):
         or set(selected) != {"provider", "identity"}
         or not isinstance(selected["provider"], str)
         or not re.fullmatch(r"[a-z][a-z0-9_]{0,62}", selected["provider"])
-        or selected["provider"] in ("opencode", "openai")
+        or selected["provider"] == "openai"
+        or (selected["provider"] == "opencode" and (settings.get("provider") or "opencode") == "opencode")
         or not valid_identity(selected["identity"], selected["provider"])
         or route.get("provider") != selected["provider"]
         or route.get("engine", settings.get("engine")) != "opencode"
@@ -194,8 +196,8 @@ def valid_identity(identity, provider):
     Every facade records ``engine`` (its name), an integer ``identity_version``, its executable and an
     optional version string. Version 1 (a configured command tool, the direct connection) carries its
     config's ``config_sha256``, and a command tool its ``config_path``; version 2 (the built-in claude
-    provider) carries ``launch_policy_sha256`` instead. Any other shape is refused: a saved binding
-    never falls back to another tool.
+    provider) carries ``launch_policy_sha256``, or for ``opencode`` its configuration hash maps. Any other
+    shape is refused: a saved binding never falls back to another tool.
     """
     if not isinstance(identity, dict) or identity.get("engine") != provider:
         return False
@@ -210,6 +212,10 @@ def valid_identity(identity, provider):
         if "config_path" in identity and (not isinstance(identity["config_path"], str) or not identity["config_path"]):
             return False
         return _sha256_field(identity.get("config_sha256"))
+    if provider == "opencode":
+        return isinstance(identity.get("config_hashes"), dict) and isinstance(
+            identity.get("environment_config_hashes"), dict
+        )
     return _sha256_field(identity.get("launch_policy_sha256"))
 
 
@@ -241,7 +247,10 @@ def entry(settings, role):
 
 def configured(settings, role, fallback=False):
     """Recognize role overrides and the saved whole-run provider without loading a live facade."""
-    if entry(settings, role) is not None or fallback:
+    selected = entry(settings, role)
+    if selected is not None:
+        return selected["provider"] != "opencode"
+    if fallback:
         return True
     settings = settings or {}
     route = settings.get("roles", {}).get(role, {})
@@ -336,7 +345,7 @@ def adapter(settings, role, fallback, workspace=None):
     if selected is None:
         return fallback
     facade = providers.resolve(selected["provider"])
-    if not getattr(facade, "CONFIGURED", False):
+    if not getattr(facade, "CONFIGURED", False) and selected["provider"] != "opencode":
         raise ValueError("Saved role transport requires its configured tool; no fallback")
     if workspace is not None:
         current = facade.local_settings(workspace)

@@ -2127,6 +2127,64 @@ class GreenfieldManifestAndVitestGuardTests(unittest.TestCase):
             rs_cases = {row["id"]: row for row in job.packet({**rs_state, "task": "Rust"})["cases"]}
             self.assertEqual("exact_multiple", rs_cases["G1"]["test_name"])
 
+    def test_node_test_approved_plan_runs_node_instead_of_vitest_in_acceptance_proof(self):
+        """#4417: an approved node --test plan command overrides vitest in package.json for acceptance proofs."""
+        import autocode_acceptance_tests_job as job
+        import autocode_plan_environment as plan_environment
+        from units import autoreview
+
+        with tempfile.TemporaryDirectory() as root:
+            ws = Path(root) / "node-app"
+            (ws / "tests").mkdir(parents=True)
+            (ws / "package.json").write_text(json.dumps({"devDependencies": {"vitest": "^4.0.0"}}))
+            (ws / "tests" / "feature.test.js").write_text(
+                "import test from 'node:test';\nimport assert from 'node:assert/strict';\n"
+                "test('test_ac1_feature', () => assert.equal(1, 2));\n"
+            )
+            state = {
+                "workspace": str(ws),
+                "settings": {"spec_first": True},
+                "current_task": {"acceptance_criteria": ["AC1"]},
+                "goal_contract": {
+                    "hash": "h1",
+                    "approval_status": "approved",
+                    "body": {
+                        "acceptance_criteria": [
+                            {
+                                "id": "AC1",
+                                "criterion": "Feature works",
+                                "verification_method": "test: test_ac1_feature",
+                            }
+                        ],
+                        "initial_task": {
+                            "acceptance_criteria": ["AC1"],
+                            "validation_plan": ["npx --no-install vitest run", "node --test tests/feature.test.js"],
+                        },
+                    },
+                },
+            }
+            self.assertEqual("node", job._workspace_framework(state))
+            self.assertEqual(
+                "node --test tests/feature.test.js",
+                plan_environment.planned_targeted(state, ["tests/feature.test.js"]),
+            )
+            calls, captured = [], {}
+
+            def clean_run(workspace, run_dir, **kwargs):
+                calls.append(kwargs)
+                return {"results": None, "error": "stub"}
+
+            with (
+                mock.patch.object(autoreview.launch_inputs, "runners", return_value=(clean_run, None)),
+                mock.patch.object(
+                    autoreview.acceptance_tests_job, "apply", side_effect=lambda *a, **k: captured.update(k)
+                ),
+            ):
+                record = {"output": str(ws / "iterations" / "tester.jsonl")}
+                autoreview.apply_job(job.STAGE, state, {}, record, ws, run_dir=ws)
+                captured["run_tests"](["tests/feature.test.js"])
+            self.assertEqual(["node --test tests/feature.test.js"], [call["command"] for call in calls])
+
 
 if __name__ == "__main__":
     unittest.main()

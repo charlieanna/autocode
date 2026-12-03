@@ -32,6 +32,7 @@ try:
     from . import autocode_goal_lifecycle as lifecycle
     from . import autocode_goals as goals
     from . import autocode_review_routing as review_routing
+    from . import autocode_roles as roles
     from . import autocode_run_status as run_status
     from . import autocode_support as support
 except ImportError:
@@ -45,6 +46,7 @@ except ImportError:
     import autocode_goal_lifecycle as lifecycle
     import autocode_goals as goals
     import autocode_review_routing as review_routing
+    import autocode_roles as roles
     import autocode_run_status as run_status
     import autocode_support as support
 
@@ -74,11 +76,45 @@ def final_only(state: RunState):
     return state.get("settings", {}).get("workflow", {}).get("mode") == FINAL_MODE
 
 
-def guard(state: RunState):
+PRE_APPROVAL_STAGES = (*roles.ALL_PLANNING_STAGES, "collect_design", "check_design")
+
+
+def requires_approved_plan(state: RunState, stage: str | None) -> bool:
+    """Whether ``stage`` executes an approved plan and therefore requires active workflow approval (#4460).
+
+    After an initial plan approval binds ``settings['workflow']``, a replan or reopened draft puts
+    ``goal_contract`` back in ``draft`` so planning stages can draft and review the replacement plan
+    for fresh exact-token approval before any execution or verification stage runs.
+    """
+    base = roles.base_stage(stage or "")
+    if base in PRE_APPROVAL_STAGES:
+        return False
+    if base in ("investigate_stuck", "resolve_repair"):
+        record = (
+            state.get("stuck_investigation") if base == "investigate_stuck" else state.get("resolve_repair_request")
+        )
+        target = roles.base_stage(str((record or {}).get("stage") or ""))
+        if target in PRE_APPROVAL_STAGES:
+            return False
+        return not (not goals.approved(state) and state.get("phase") in ("DISCOVERING", "PLANNING"))
+    return True
+
+
+def _guard_milestone_conflict(state: RunState) -> None:
     if state.get("settings", {}).get("milestone_checkpoints", {}).get("enabled") and enabled(state):
         raise support.Paused(
             "PAUSED_WORKFLOW_CONFLICT", "Milestone checkpoints require Builder → Validator → Plan Reviewer routing"
         )
+
+
+def stage_guard(state: RunState, stage: str | None) -> None:
+    _guard_milestone_conflict(state)
+    if requires_approved_plan(state, stage):
+        guard(state)
+
+
+def guard(state: RunState):
+    _guard_milestone_conflict(state)
     if not enabled(state):
         return
     policy = state["settings"]["workflow"]
@@ -177,7 +213,7 @@ def implementation_schema(schema_dir):
 
 
 def dispatch_guard(state: RunState, stage, workspace):
-    guard(state)
+    stage_guard(state, stage)
     if not final_only(state):
         return
     if stage not in ("tester", "review_checkpoint"):

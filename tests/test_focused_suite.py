@@ -736,6 +736,87 @@ class BoundedScopeTests(unittest.TestCase):
             self.assertEqual(verify.PASS, again["verdict"], again)
             self.assertEqual(2, len(base_runs), base_runs)
 
+    def test_narrowest_tier_runs_first_and_bounds_broader_focus_timeout_proportionally(self):
+        project = Project(
+            {
+                "controller.py": "def run(): return 0\n",
+                "tests/__init__.py": "",
+                "tests/test_controller.py": (
+                    "import unittest\nfrom controller import run\n"
+                    "class Ctrl(unittest.TestCase):\n def test_base(self): self.assertEqual(0, run())\n"
+                ),
+                "tests/test_cli_slow.py": (
+                    "import unittest\nclass SlowCli(unittest.TestCase):\n def test_slow(self): pass\n"
+                ),
+            }
+        )
+        self.addCleanup(project.close)
+        project.write(
+            {
+                "controller.py": "def run(): return 1\n",
+                "tests/test_controller.py": (
+                    "import unittest\nfrom controller import run\n"
+                    "class Ctrl(unittest.TestCase):\n"
+                    " def test_base(self): self.assertEqual(0, run() if False else 0)\n"
+                    " def test_fix(self): self.assertEqual(1, run())\n"
+                ),
+            }
+        )
+        run_dir = project.root / ".autocode" / "runs" / "proof-proportional"
+        run_dir.mkdir(parents=True)
+        contract = self.approved_contract(
+            [],
+            validation_plan=[f"{sys.executable} -m unittest tests.test_cli_slow tests.test_controller"],
+        )
+        state = {
+            "workspace": str(project.root),
+            "base_commit": project.base,
+            "iteration": 1,
+            "stages": [],
+            "history": [],
+            "settings": {"regression": {"test_timeout": 1800}},
+            "goal_contract": contract,
+        }
+        base_calls: list[tuple[str, int | None]] = []
+        real = verify.run_suite
+
+        def run(framework, command, tree, directory, label, **options):
+            if label == "suite-on-base":
+                base_calls.append((command, options.get("timeout")))
+                if "discover" in command or "test_cli_slow" in command:
+                    output = Path(directory) / (label + ".log")
+                    output.parent.mkdir(parents=True, exist_ok=True)
+                    output.write_text("(timed out)\n")
+                    return guarded_command_receipt(
+                        {
+                            "command": command,
+                            "exit_code": None,
+                            "timed_out": True,
+                            "output": str(output),
+                            "output_sha256": util.file_hash(output),
+                            "tail": "",
+                            "results_expected": True,
+                            "results": None,
+                        }
+                    )
+            return real(framework, command, tree, directory, label, **options)
+
+        with (
+            mock.patch.object(verify, "run_suite", side_effect=run),
+            mock.patch.object(verify.diff_coverage, "collect", return_value=None),
+        ):
+            proof = regression.prove(state, project.root, run_dir)
+
+        self.assertEqual(verify.PASS, proof["verdict"], proof)
+        # Order: (1) whole discover @ 1800s -> (2) narrowest test_controller -> (3) broader focus @ 60s (no 4th re-run!)
+        self.assertEqual(3, len(base_calls), base_calls)
+        self.assertIn("discover", base_calls[0][0])
+        self.assertEqual(1800, base_calls[0][1])
+        self.assertIn("test_controller", base_calls[1][0])
+        self.assertNotIn("test_cli_slow", base_calls[1][0])
+        self.assertIn("test_cli_slow", base_calls[2][0])
+        self.assertEqual(60, base_calls[2][1])
+
 
 if __name__ == "__main__":
     unittest.main()

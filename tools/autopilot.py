@@ -619,7 +619,7 @@ def apply_planning(state: RunState, stage, value, record, *, run_dir=None):
         if not value["contract"]["open_blocking_questions"] and "initial_task" not in value["contract"]:
             raise ValueError("Final plan needs an initial_task so approval does not spend another Plan Reviewer call")
         _bind_plan(state, value, stage, record)
-        planning["final_token"] = goals.token(state["goal_contract"])
+        planning_unit.stamp_final_token(state, unresolved)
     # Adaptive approval can replace the planning record with its validated candidate.
     state["planning"]["reports"][stage] = {"report": copy.deepcopy(value), "output": record["output"]}
     state["discovery_summary"] = value["summary"]
@@ -762,13 +762,13 @@ def apply_review_result(runtime, state: RunState, stage, value, record, workspac
     progressive_state.require_reported_checks(state, value["checks"])
     evidence_options = {**runtime.check_evidence_options(record), "hidden_exit": []}  # replay must see these (#4165)
     support.verify_checks(value["checks"], workspace, record["events"], **evidence_options)
-    check_refs.resolve(value)  # check:<n> evidence names a check whose event the runner just attached
+    check_refs.resolve(value, current_proof=(proof_ref := changed_code_review_application.proof_path(state, record)))
     design_refs = design_coverage.report_refs(state, value, stage=stage)
     cited = [ref for row in value["criterion_results"] for ref in row.get("evidence_refs") or []]
     unbound = check_refs.unbound_refs(
         value,
         {c["evidence_ref"] for c in value["checks"]}
-        | set(design_refs)
+        | set(filter(None, (*design_refs, proof_ref)))
         | {r for r in cited if check_refs.runner_receipt(workspace, r)},
     )
     if unbound:

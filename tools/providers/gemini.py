@@ -245,14 +245,17 @@ def _probe(workspace, env) -> tuple[str, Callable[..., Any], dict[str, str], str
     if not executable:
         raise RuntimeError(NOT_ON_PATH)
 
-    def call(command: list[str], extra: Mapping[str, str] | None = None, timeout: int = 30) -> Any:
-        return env_prep.preflight_run(
+    def call(
+        command: list[str], extra: Mapping[str, str] | None = None, timeout: int = 30, *, fresh: bool = False
+    ) -> Any:
+        return env_prep.preflight_listing(
             command,
             {**effective, **(extra or {})},
             require_executable=env is not None,
             cwd=cwd,
             capture_output=True,
             text=True,
+            fresh=fresh,
             timeout=timeout,
         )
 
@@ -264,7 +267,9 @@ def _version(executable: str, call: Callable[..., Any]) -> str:
     try:
         result = call([executable, "--version"], timeout=timeout)
     except subprocess.TimeoutExpired as error:
-        raise RuntimeError(f"gemini version check timed out after {timeout} seconds; no agent was launched") from error
+        raise RuntimeError(
+            f"gemini version check timed out after {env_prep.listing_bounds(timeout)}; no agent was launched"
+        ) from error
     except OSError as error:
         raise RuntimeError(f"gemini version check cannot start: {error}; no agent was launched") from error
     if result.returncode:
@@ -273,27 +278,38 @@ def _version(executable: str, call: Callable[..., Any]) -> str:
     return parse_version(text) or text
 
 
-def _listing(executable: str, call: Callable[..., Any]) -> tuple[list[str], str]:
+def _listing(
+    executable: str, call: Callable[..., Any], *, fresh: bool = False, with_log: bool = True
+) -> tuple[list[str], str]:
     """The account's model ids and what Gemini CLI logged while refreshing its login for them."""
     timeout = 30
-    with tempfile.TemporaryDirectory(prefix="autocode-gemini-") as folder:
-        log = Path(folder) / "debug.log"
+    args = [executable, "models", "list", "--output-format", "json"]
+    logged = ""
+    if with_log:
+        with tempfile.TemporaryDirectory(prefix="autocode-gemini-") as folder:
+            log = Path(folder) / "debug.log"
+            try:
+                extra = {"GEMINI_DEBUG_LOG_FILE": str(log)}
+                result = (
+                    call(args, extra, timeout=timeout, fresh=fresh) if fresh else call(args, extra, timeout=timeout)
+                )
+            except subprocess.TimeoutExpired as error:
+                raise RuntimeError(
+                    f"gemini model listing timed out after {env_prep.listing_bounds(timeout)}; no agent was launched"
+                ) from error
+            except OSError as error:
+                raise RuntimeError(f"gemini model listing cannot start: {error}; no agent was launched") from error
+            with contextlib.suppress(OSError):
+                logged = log.read_text(errors="replace")
+    else:
         try:
-            result = call(
-                [executable, "models", "list", "--output-format", "json"],
-                {"GEMINI_DEBUG_LOG_FILE": str(log)},
-                timeout=timeout,
-            )
+            result = call(args, timeout=timeout, fresh=fresh) if fresh else call(args, timeout=timeout)
         except subprocess.TimeoutExpired as error:
             raise RuntimeError(
-                f"gemini model listing timed out after {timeout} seconds; no agent was launched"
+                f"gemini model listing timed out after {env_prep.listing_bounds(timeout)}; no agent was launched"
             ) from error
         except OSError as error:
             raise RuntimeError(f"gemini model listing cannot start: {error}; no agent was launched") from error
-        try:
-            logged = log.read_text(errors="replace")
-        except OSError:
-            logged = ""
     if result.returncode:
         said = gemini_stream.stderr_reason(result.stderr or "")
         raise RuntimeError(f"cannot list Gemini models (exit {result.returncode}): {said or 'no reason given'}")
@@ -387,16 +403,16 @@ def transport_drift(current, checkpoint) -> bool:
     return current != checkpoint
 
 
-def _listed(workspace, env) -> list[str]:
+def _listed(workspace, env, *, fresh: bool = False) -> list[str]:
     """The account's own models, without Gemini CLI's ``auto`` routers (they pick a model per request)."""
     executable, call, _, _ = _probe(workspace, env)
-    models, _logged = _listing(executable, call)
+    models, _logged = _listing(executable, call, fresh=fresh, with_log=False)
     return [model for model in models if not model.startswith("auto")]
 
 
-def available_models(workspace=None, *, env=None) -> set[str]:
+def available_models(workspace=None, *, env=None, fresh: bool = False) -> set[str]:
     try:
-        listed = _listed(workspace, env)
+        listed = _listed(workspace, env, fresh=fresh)
     except RuntimeError:
         listed = []
     return set(listed or LISTED_MODELS)
@@ -435,13 +451,26 @@ def list_models(workspace=None, *, env=None) -> list[str]:
 
 def check_models(roles, workspace=None, *, env=None, inventory=None) -> None:
     available = inventory if inventory is not None else available_models(workspace, env=env)
-    missing = []
     for entry in roles.values():
         model = entry.get("model")
         if not isinstance(model, str) or not model.strip() or any(char.isspace() for char in model):
             raise RuntimeError("gemini model names must be non-empty and contain no whitespace")
-        if model not in available:
-            missing.append(model)
+    missing = [entry["model"] for entry in roles.values() if entry["model"] not in available]
+    if missing and inventory is None:
+        available = available_models(workspace, env=env, fresh=True)
+        missing = [entry["model"] for entry in roles.values() if entry["model"] not in available]
+        if missing:
+            cwd = str(workspace) if workspace is not None and Path(workspace).is_dir() else None
+            effective = child_environment(env)
+            executable = env_prep.resolve_executable("gemini", effective, cwd=cwd, allow_default_path=env is None)
+            if executable:
+                env_prep.forget(
+                    [executable, "models", "list", "--output-format", "json"],
+                    effective,
+                    cwd=cwd,
+                    capture_output=True,
+                    text=True,
+                )
     if missing:
         raise RuntimeError(
             "Models unavailable in gemini: "

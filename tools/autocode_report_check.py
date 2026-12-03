@@ -21,6 +21,8 @@ try:
     from . import (
         autocode_acceptance_tests as acceptance_tests,
     )
+    from . import autocode_adaptive_planning as adaptive
+    from . import autocode_auto_lane as auto_lane
     from . import (
         autocode_brief_obligations as brief_obligations,
     )
@@ -38,8 +40,11 @@ try:
     from . import autocode_completion_continuity as completion_continuity
     from . import autocode_criteria_wording as criteria_wording
     from . import autocode_discussion_scope as discussion_scope
+    from . import autocode_event_matching as event_matching
     from . import autocode_expected_exit_conflicts as expected_exit
     from . import autocode_fail_first as fail_first
+    from . import autocode_fast_lane as fast_lane
+    from . import autocode_git_delivery_policy as git_delivery_policy
     from . import autocode_plan_retention as retention
     from . import autocode_plan_revision_reference as revision_reference
     from . import (
@@ -48,6 +53,7 @@ try:
     from . import (
         autocode_planning_graph as planning_graph,
     )
+    from . import autocode_progressive_plan as progressive_plan
     from . import autocode_progressive_state as progressive_state
     from . import (
         autocode_requirement_coverage as requirement_coverage,
@@ -64,6 +70,7 @@ try:
     from . import (
         autocode_requirements_report as requirements_report,
     )
+    from . import autocode_review_only as review_only
     from . import (
         autocode_source_scope as source_scope,
     )
@@ -80,6 +87,8 @@ try:
 except ImportError:
     import autocode_acceptance_test_repair as acceptance_test_repair
     import autocode_acceptance_tests as acceptance_tests
+    import autocode_adaptive_planning as adaptive
+    import autocode_auto_lane as auto_lane
     import autocode_brief_obligations as brief_obligations
     import autocode_changed_code_review as changed_code_review
     import autocode_check_refs as check_refs
@@ -89,18 +98,23 @@ except ImportError:
     import autocode_completion_continuity as completion_continuity
     import autocode_criteria_wording as criteria_wording
     import autocode_discussion_scope as discussion_scope
+    import autocode_event_matching as event_matching
     import autocode_expected_exit_conflicts as expected_exit
     import autocode_fail_first as fail_first
+    import autocode_fast_lane as fast_lane
+    import autocode_git_delivery_policy as git_delivery_policy
     import autocode_plan_retention as retention
     import autocode_plan_revision_reference as revision_reference
     import autocode_planning_faults as planning_faults
     import autocode_planning_graph as planning_graph
+    import autocode_progressive_plan as progressive_plan
     import autocode_progressive_state as progressive_state
     import autocode_requirement_coverage as requirement_coverage
     import autocode_requirement_cues as requirement_cues
     import autocode_requirement_quotes as requirement_quotes
     import autocode_requirements_faults as requirements_faults
     import autocode_requirements_report as requirements_report
+    import autocode_review_only as review_only
     import autocode_source_scope as source_scope
     import autocode_source_trace as source_trace
     import autocode_superseded_tests as superseded_tests
@@ -120,6 +134,7 @@ _VALIDATOR_STAGES = (
 )
 _CHECK_REF_RE = re.compile(r"\bcheck:(\d+)\b")
 _EVIDENCE_JSON_RE = re.compile(r"(?<![A-Za-z0-9_./-])(?:\./)?(\.autocode/evidence/[A-Za-z0-9_./-]+\.json)\b")
+_AUTOCODE_DIR_RE = re.compile(r"(?:^|[\s'\"=:/])\.autocode(?:/|$|[\s'\"])")
 
 
 def _conversation_schema(schema: dict[str, Any]) -> bool:
@@ -166,6 +181,15 @@ def build_spec(
         # Design or visual evidence verifies citations besides checks and receipts (autocode_design_coverage).
         settings = state.get("settings") or {}
         spec["design_evidence"] = bool(settings.get("design_manifest") or settings.get("figma_file"))
+        try:
+            source_revision = source_scope.snapshot(workspace, state)["revision"]
+        except (OSError, ValueError, RuntimeError, util.Paused):
+            source_revision = (state.get("implementation") or {}).get("source_revision") or (
+                state.get("source_snapshot") or {}
+            ).get("revision")
+        spec["current_proof_available"] = bool(
+            changed_code_review.proof_path(state.get("regression_proof"), source_revision)
+        )
         # The approved required commands, so a PASS criterion citing only them is refused here as the runner
         # refuses it (autocode_tester_probes), on either Tester route.
         try:
@@ -189,16 +213,29 @@ def build_spec(
         # The run's coordination, which decides whether a bug fix's guard-only checkpoint is coverage (#3962).
         spec[fail_first.SPEC_KEY] = {"coordinated": fail_first.coordinated(state)}
         spec["read_only_discussion"] = discussion_scope.is_read_only_discussion(state)
+        spec["workflow_kind"] = (state.get("workflow") or {}).get("kind")
+        spec["review_only"] = review_only.enabled(state)
+        spec["workflow_mode"] = ((state.get("settings") or {}).get("workflow") or {}).get("mode")
         # Shared decidable planning admission checks projected before submit (#4308).
         spec[planning_faults.SPEC_KEY] = planning_faults.context(state, stage)
         spec["active_source_ids"] = [row["id"] for row in source_trace._turn_scoped(state, spec["sources"])]
+        if stage == "draft_plan" and (fast_lane.enabled(state) or auto_lane.enabled(state)):
+            spec["check_strict_source_trace"] = True
+        if stage == "draft_plan" and adaptive.feedback_requirements(state):
+            spec["feedback_revision"] = True
+        spec["progressive_enabled"] = progressive_state.enabled(state)
+        if candidate := progressive_state.view(state).get("candidate"):
+            with_disc = progressive_plan.disclosure(
+                candidate["proposal"], candidate["criteria"], limits=candidate["limits"]
+            )
+            spec["progressive_candidate_disclosure"] = with_disc
         contract = state.get("goal_contract")
         if isinstance(contract, dict):
             spec["retained_contract"] = copy.deepcopy(
                 {key: contract[key] for key in ("task_id", "revision", "hash", "body") if key in contract}
             )
             spec["retained_requirement_trace"] = retention.validated_trace(state)
-        if stage == "revise_plan":
+        if stage in ("revise_plan", "finalize_plan"):
             planning_state = state.get("planning") or {}
             review_report = ((planning_state.get("reports") or {}).get("review_plan") or {}).get("report") or {}
             concerns = review_report.get("concerns") or []
@@ -272,6 +309,32 @@ def _check_revise_responses(data: dict[str, Any], concern_ids: list[str], errors
         errors.append("Plan revision responses must answer each review concern once (" + "; ".join(parts) + ")")
 
 
+def _check_finalize_decisions(
+    data: dict[str, Any], contract: dict[str, Any] | None, concern_ids: list[str], errors: list[str]
+) -> None:
+    rows = data.get("decisions")
+    if not isinstance(rows, list):
+        return
+    expected = set(concern_ids)
+    matched = [
+        row for row in rows if isinstance(row, dict) and (not expected or str(row.get("concern_id") or "") in expected)
+    ]
+    seen: list[str] = []
+    for row in matched:
+        cid = str(row.get("concern_id") or "")
+        for key, val in row.items():
+            if isinstance(val, str) and not val.strip():
+                errors.append(f"Decision field {key!r} for concern {cid or '?'} cannot be blank")
+        if cid in expected:
+            seen.append(cid)
+    if expected and (len(seen) != len(set(seen)) or set(seen) != expected):
+        errors.append("Every plan-review concern needs exactly one response/decision using its ID")
+    unresolved = [row for row in matched if not row.get("resolved")]
+    questions = contract.get("open_blocking_questions") if isinstance(contract, dict) else None
+    if unresolved and not questions:
+        errors.append("Unresolved planning decisions must return to the user as blocking questions")
+
+
 def _active_sources(spec: dict[str, Any], records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Reconstruct the runner's recorded scope, retaining all sources for citation authentication."""
     if "active_source_ids" not in spec:
@@ -306,7 +369,7 @@ def _check_planning(stage: str, data: dict[str, Any], spec: dict[str, Any], erro
     try:
         active_sources = _active_sources(spec, records)
         data = revision_reference.normalize_nullable_reference(data, spec.get("schema") or {})
-        data = retention.expand(context, stage, data)
+        data = retention.expand(context, stage, data, feedback_revision=bool(spec.get("feedback_revision")))
     except ValueError as exc:
         errors.append(str(exc))
         return
@@ -328,7 +391,7 @@ def _check_planning(stage: str, data: dict[str, Any], spec: dict[str, Any], erro
                 source_trace.check_citations(contract, records)
             except ValueError as exc:
                 errors.append(str(exc))
-            if stage == "finalize_plan" and any(
+            if (stage == "finalize_plan" or (stage == "draft_plan" and spec.get("check_strict_source_trace"))) and any(
                 row.get("sources") for row in (contract.get("acceptance_criteria") or []) if isinstance(row, dict)
             ):
                 try:
@@ -359,6 +422,14 @@ def _check_planning(stage: str, data: dict[str, Any], spec: dict[str, Any], erro
             contract, read_only=bool(spec.get("read_only_discussion"))
         ):
             errors.append(refused)
+        if refused := git_delivery_policy.delivery_refusal(
+            contract,
+            workflow_kind=spec.get("workflow_kind"),
+            review_only=bool(spec.get("review_only")),
+            read_only_discussion=bool(spec.get("read_only_discussion")),
+            workflow_mode=spec.get("workflow_mode"),
+        ):
+            errors.append(refused)
         if refused := superseded_tests.superseded_twice(contract.get("acceptance_criteria")):
             errors.append(refused)
         if refused := superseded_tests.kept_and_replaced(contract.get("acceptance_criteria")):
@@ -373,6 +444,51 @@ def _check_planning(stage: str, data: dict[str, Any], spec: dict[str, Any], erro
             errors.append(
                 criteria_wording.refusal("initial_task.acceptance_criteria", entries, contract["acceptance_criteria"])
             )
+        if "progressive_proposal" in data:
+            proposal = data.get("progressive_proposal")
+            prior_disc = spec.get("progressive_candidate_disclosure") or {}
+            check_body = copy.deepcopy(contract)
+            if isinstance(prior_disc, dict):
+                for field in ("constraints", "technical_approach"):
+                    check_body[field] = [
+                        line for line in (check_body.get(field) or []) if line not in (prior_disc.get(field) or [])
+                    ]
+            prefixes = (
+                progressive_plan.DISCLOSURE_DELEGATION,
+                progressive_plan.DISCLOSURE_SLICE,
+                progressive_plan.DISCLOSURE_OUTSTANDING,
+            )
+            shown = [
+                line
+                for field in ("constraints", "technical_approach")
+                for line in (check_body.get(field) or [])
+                if isinstance(line, str) and line.startswith(prefixes)
+            ]
+            if not spec.get("progressive_enabled"):
+                proposal, _ = progressive_plan.normalize_ordinary_plan(proposal)
+            if not progressive_plan.declares(proposal):
+                if shown:
+                    errors.append(
+                        "the plan card carries progressive disclosure without a progressive_proposal; "
+                        "only the runner's generated disclosure may delegate"
+                    )
+            elif not spec.get("progressive_enabled"):
+                cids = [
+                    str(row.get("id") or "")
+                    for row in (check_body.get("acceptance_criteria") or [])
+                    if isinstance(row, dict)
+                ]
+                try:
+                    progressive_plan.validate_proposal(proposal, cids, initial=True)
+                    verification_plan.refuse_new_plan(progressive_plan.check_rows(proposal))
+                    if isinstance(proposal, dict):
+                        progressive_state.validate_product_paths(check_body, proposal)
+                        progressive_state.product_checklist(
+                            check_body, [chk for srow in proposal["slices"] for chk in srow["checks"]]
+                        )
+                except ValueError as exc:
+                    if str(exc) not in errors:
+                        errors.append(str(exc))
     workspace = str(spec.get("workspace") or "")
     if workspace and stage in ("draft_plan", "revise_plan") and isinstance(data.get("code_refs"), list):
         for ref in data["code_refs"]:
@@ -385,6 +501,9 @@ def _check_planning(stage: str, data: dict[str, Any], spec: dict[str, Any], erro
     if stage == "revise_plan":
         concern_ids = [str(cid) for cid in (spec.get("concern_ids") or []) if str(cid).strip()]
         _check_revise_responses(data, concern_ids, errors)
+    elif stage == "finalize_plan":
+        concern_ids = [str(cid) for cid in (spec.get("concern_ids") or []) if str(cid).strip()]
+        _check_finalize_decisions(data, contract if isinstance(contract, dict) else None, concern_ids, errors)
 
 
 def _iter_evidence_strings(data: Any) -> list[str]:
@@ -412,31 +531,139 @@ def _testing_report(stage: str, data: dict[str, Any]) -> dict[str, Any] | None:
     return data
 
 
-def _check_validator(data: dict[str, Any], workspace: Path, errors: list[str]) -> None:
+def _references_autocode_dir(command: str, workspace: Path) -> bool:
+    words = event_matching._plain_words(command)
+    if (
+        words
+        and "--" in words
+        and (
+            (Path(words[0]).name == "autocode" and words[1:2] == ["capture"])
+            or (len(words) > 2 and Path(words[1]).name == "autocode.py" and words[2] == "capture")
+        )
+    ):
+        command = shlex.join(words[words.index("--") + 1 :])
+    scrubbed = command
+    if str(workspace):
+        for root in (str(workspace.resolve()), str(workspace)):
+            if root and root != ".":
+                scrubbed = scrubbed.replace(root.rstrip("/"), "<WORKSPACE>")
+    return bool(_AUTOCODE_DIR_RE.search(scrubbed))
+
+
+def _hydrate_validator_checks(checks: list[Any], workspace: Path, errors: list[str]) -> list[Any]:
+    hydrated: list[Any] = []
+    has_workspace = bool(str(workspace))
+    autocode_root = (workspace / ".autocode").resolve() if has_workspace else None
+    for pos, raw in enumerate(checks, 1):
+        if not isinstance(raw, dict):
+            hydrated.append(raw)
+            continue
+        check = dict(raw)
+        if "evidence_ref" in check:
+            ref = check.get("evidence_ref")
+            if not isinstance(ref, str) or not ref.strip():
+                errors.append(f"Check {pos}: evidence_ref must be 'event:' or an autocode capture JSON receipt")
+            elif not ref.startswith("event:") and has_workspace and autocode_root is not None:
+                path = Path(ref) if Path(ref).is_absolute() else workspace / ref
+                if not path.resolve().is_relative_to(autocode_root):
+                    errors.append(
+                        f"Check {pos} ({ref!r}): executed check receipt must be captured under project .autocode"
+                    )
+                else:
+                    try:
+                        receipt = json.loads(path.read_text(encoding="utf-8"))
+                    except OSError as exc:
+                        errors.append(
+                            f"Check {pos} ({ref!r}): cannot read check receipt {path}: {exc}. "
+                            "Cite 'event:' or an autocode capture JSON receipt."
+                        )
+                    except (UnicodeDecodeError, ValueError) as exc:
+                        errors.append(
+                            f"Check {pos} ({ref!r}): {ref} is not an autocode capture JSON receipt ({exc}); "
+                            "checks requires 'event:' or an autocode capture JSON receipt, not a .log file."
+                        )
+                    else:
+                        if not isinstance(receipt, dict):
+                            errors.append(
+                                f"Check {pos} ({ref!r}): {ref} is not a JSON object capture receipt; "
+                                "checks requires 'event:' or an autocode capture JSON receipt."
+                            )
+                        else:
+                            argv = receipt.get("command")
+                            if (
+                                check.get("command") is None
+                                and isinstance(argv, list)
+                                and argv
+                                and all(isinstance(word, str) for word in argv)
+                            ):
+                                check["command"] = shlex.join(argv)
+                            rec_exit = receipt.get("exit_code")
+                            if type(rec_exit) is int:
+                                if check.get("exit_code") is None:
+                                    check["exit_code"] = rec_exit
+                                elif check.get("exit_code") != rec_exit:
+                                    errors.append(
+                                        f"Check {pos} ({ref!r}) reports exit_code {check['exit_code']} "
+                                        f"but receipt recorded {rec_exit}"
+                                    )
+        if isinstance(check.get("command"), str):
+            captured = event_matching.capture_invocation(check["command"])
+            if captured:
+                check["command"] = shlex.join(captured[1])
+        hydrated.append(check)
+    return hydrated
+
+
+def _check_validator(data: dict[str, Any], workspace: Path, errors: list[str], *, replay_stage: bool = True) -> None:
     raw_checks = data.get("checks")
     checks: list[Any] = raw_checks if isinstance(raw_checks, list) else []
-    passing_claim = data.get("status") == "PASS"
+    hydrated = _hydrate_validator_checks(checks, workspace, errors)
+    verdict_or_status = data.get("verdict") or data.get("status")
+    passing_claim = verdict_or_status == "PASS"
     evidence_strings = _iter_evidence_strings(data)
     for text in evidence_strings:
         for match in _CHECK_REF_RE.finditer(text):
             index = int(match.group(1))
-            if index < 1 or index > len(checks):
+            if index < 1 or index > len(hydrated):
                 errors.append(f"Evidence check:{index} names no listed check; checks are numbered from 1")
             elif (
                 passing_claim
-                and isinstance(checks[index - 1], dict)
-                and checks[index - 1].get("exit_code") not in (0, None)
+                and isinstance(hydrated[index - 1], dict)
+                and hydrated[index - 1].get("exit_code") not in (0, None)
             ):
-                code = checks[index - 1].get("exit_code")
+                code = hydrated[index - 1].get("exit_code")
                 errors.append(f"Passing validation cites check:{index} with nonzero exit_code {code}")
         if str(workspace):
             for match in _EVIDENCE_JSON_RE.finditer(text):
                 rel = match.group(1)
                 if not (workspace / rel).is_file():
                     errors.append(f"Cited evidence file does not exist in workspace: {rel}")
-    if "checks" in data and passing_claim and not any(isinstance(c, dict) and c.get("exit_code") == 0 for c in checks):
-        errors.append("Technically passing validation lists no check with exit_code 0")
-    if "checks" in data and "status" in data:
+    if "checks" in data and passing_claim:
+        for pos, check in enumerate(hydrated, 1):
+            if not isinstance(check, dict):
+                continue
+            if check.get("exit_code") not in (0, None):
+                errors.append(
+                    f"Technically passing validation lists failed check {pos} (exit {check['exit_code']}): "
+                    "every listed check must exit 0 for PASS; omit uncited exploratory failures or report FAIL"
+                )
+            cmd = check.get("command")
+            if replay_stage and isinstance(cmd, str) and _references_autocode_dir(cmd, workspace):
+                errors.append(
+                    f"Check {pos} command `{cmd}` reads from .autocode/, which does not exist in the runner's "
+                    "clean source replay; run checks against repository files only"
+                )
+        if not any(
+            isinstance(c, dict)
+            and (
+                c.get("exit_code") == 0
+                or (c.get("exit_code") is None and "evidence_ref" not in c)
+                or (c.get("exit_code") is None and str(c.get("evidence_ref") or "").startswith("event:"))
+            )
+            for c in hydrated
+        ):
+            errors.append("Technically passing validation lists no check with exit_code 0")
+    if "checks" in data and ("status" in data or "verdict" in data):
         try:
             check_refs.require_passing_evidence(data)
         except ValueError as exc:
@@ -490,8 +717,43 @@ def _check_evidence_binding(stage: str, data: dict[str, Any], spec: dict[str, An
         errors.extend(check_refs.unbound_message(*row) for row in check_refs.public_unbound_events(target))
         if spec.get("design_evidence") is False and spec.get("workspace"):
             # A named file the gate refuses, as it does in a run without design or visual evidence.
-            files = check_refs.public_unbound_files(target, Path(spec["workspace"]))
-            errors.extend(check_refs.unbound_message(*row) for row in files)
+            has_proof = spec.get("current_proof_available") is not False
+            files = check_refs.public_unbound_files(target, Path(spec["workspace"]), current_proof=has_proof)
+            errors.extend(
+                check_refs.unbound_message(cid, ref)
+                for cid, ref in files
+                if has_proof or ref.strip() != check_refs.CURRENT_PROOF
+            )
+
+
+def _check_current_proof(testing: dict[str, Any], spec: dict[str, Any], errors: list[str]) -> None:
+    """Refuse ``proof:current`` when the run has no current regression proof for this source (#4461)."""
+    if spec.get("current_proof_available") is not False:
+        return
+    decisions = testing.get(changed_code_review.FIELD)
+    if isinstance(decisions, list) and any(
+        isinstance(row, dict)
+        and isinstance(row.get("evidence_refs"), list)
+        and any(isinstance(ref, str) and ref == check_refs.CURRENT_PROOF for ref in row["evidence_refs"])
+        for row in decisions
+    ):
+        errors.append(f"Changed-code reasons cite unauthenticated evidence: {json.dumps([check_refs.CURRENT_PROOF])}.")
+    rows = [*(testing.get("criterion_results") or []), *(testing.get("milestone_results") or [])]
+    flow = testing.get("end_to_end_result")
+    if isinstance(flow, dict):
+        rows.append(flow)
+        if isinstance(flow.get("technical_result"), dict):
+            rows.append(flow["technical_result"])
+    if (
+        any(
+            isinstance(row, dict)
+            and isinstance(row.get("evidence_refs"), list)
+            and any(isinstance(ref, str) and ref.strip() == check_refs.CURRENT_PROOF for ref in row["evidence_refs"])
+            for row in rows
+        )
+        and check_refs.NO_CURRENT_PROOF not in errors
+    ):
+        errors.append(check_refs.NO_CURRENT_PROOF)
 
 
 def _check_claims(stage: str, data: dict[str, Any], spec: dict[str, Any], workspace: Path, errors: list[str]):
@@ -597,7 +859,12 @@ def check_report(raw_text: str, *, spec: dict[str, Any]) -> list[str]:
         _check_planning(stage, data, spec, errors)
     elif stage in _VALIDATOR_STAGES or stage == "review_plan":
         # A combined review lists its checks under ``validation``, so its check:<n> citations number those.
-        _check_validator(testing if testing is not None else data, workspace, errors)
+        _check_validator(
+            testing if testing is not None else data,
+            workspace,
+            errors,
+            replay_stage=stage in check_refs.TESTING_STAGES,
+        )
         _check_evidence_binding(stage, data, spec, errors)
         _check_claims(stage, data, spec, workspace, errors)
         if stage == "review_checkpoint":
@@ -613,6 +880,7 @@ def check_report(raw_text: str, *, spec: dict[str, Any]) -> list[str]:
                 )
         if stage in ("tester", "review_checkpoint") and testing is not None:
             _check_tester_probes(testing, spec, workspace, errors)
+            _check_current_proof(testing, spec, errors)
             # The runner's shape rule for each changed-line decision (autocode_changed_code_review.bind, #4318).
             errors.extend(changed_code_review.decision_problems(testing.get(changed_code_review.FIELD)))
     elif stage == "investigate_stuck":

@@ -15,11 +15,13 @@ from pathlib import Path, PurePosixPath
 
 try:
     from . import autocode_node_tests as node_tests
+    from . import autocode_npm_scripts as npm_scripts
     from . import autocode_project_kinds as project_kinds
     from . import autocode_python_tests as python_tests
     from .autocode_test_framework import Framework
 except ImportError:
     import autocode_node_tests as node_tests
+    import autocode_npm_scripts as npm_scripts
     import autocode_project_kinds as project_kinds
     import autocode_python_tests as python_tests
     from autocode_test_framework import Framework
@@ -142,7 +144,11 @@ def detect(root, files, is_test_path) -> Framework | None:
         return Framework("go", "go test ./...")
     if modules := go_workspace(root, files):
         return Framework("go", "go test " + " ".join(modules))
-    node_files = node_tests.test_files(root, [p for p in files if is_test_path(p)])
+    test_candidates = [p for p in files if is_test_path(p)]
+    js_test_files = [
+        p for p in test_candidates if PurePosixPath(p).suffix in (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts")
+    ]
+    node_files = node_tests.test_files(root, test_candidates)
     if "package.json" in files:
         try:
             package = json.loads(_read(root / "package.json") or "{}")
@@ -151,15 +157,29 @@ def detect(root, files, is_test_path) -> Framework | None:
         deps = {**package.get("dependencies", {}), **package.get("devDependencies", {})}
         script = package.get("scripts", {}).get("test", "")
         suite = "npm test --silent" if script and "no test specified" not in script else None
-        for name in ("vitest", "jest", "mocha"):
-            if name in deps:
-                return Framework(name, suite or f"npx --no-install {'vitest run' if name == 'vitest' else name}")
         if steps := node_tests.script_steps(script):
             # `BUILD && node --test ...`: a targeted run builds first, as the script does.
             return Framework(
                 "node", suite, node_files=node_files, invocation=steps[1], setup=node_tests.build_command(steps[0])
             )
-        if node_files or node_tests.command_words(script):
+        if node_tests.command_words(script):
+            return Framework(
+                "node",
+                suite or ("node --test " + " ".join(map(shlex.quote, node_files)) if node_files else script),
+                node_files=node_files,
+            )
+        all_node = bool(node_files) and set(js_test_files) <= set(node_files)
+        for name in ("vitest", "jest", "mocha"):
+            if name in deps:
+                uninstalled = npm_scripts.find_local_bin(root, name) is None
+                if name not in script and (all_node or (bool(node_files) and uninstalled)):
+                    return Framework(
+                        "node",
+                        suite or "node --test " + " ".join(map(shlex.quote, node_files)),
+                        node_files=node_files,
+                    )
+                return Framework(name, suite or f"npx --no-install {'vitest run' if name == 'vitest' else name}")
+        if node_files:
             return Framework(
                 "node", suite or "node --test " + " ".join(map(shlex.quote, node_files)), node_files=node_files
             )

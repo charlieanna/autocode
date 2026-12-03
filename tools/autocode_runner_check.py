@@ -15,7 +15,9 @@ if TYPE_CHECKING:
 
 import os
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from pathlib import Path
 
@@ -39,6 +41,16 @@ except ImportError:
     import autocode_util as util
     import autocode_verification_recovery as verification_recovery
     import autocode_verification_schedule as schedule
+
+
+PROGRESS: ContextVar[Callable[..., None] | None] = ContextVar("autocode_runner_progress", default=None)
+
+
+def report_progress(summary: str, *, phase: str | None = None) -> None:
+    """Publish live status for a deferred runner check once it begins subprocess work (#4487)."""
+    callback = PROGRESS.get()
+    if callback is not None:
+        callback(summary, phase=phase)
 
 
 def _reconcile(record):
@@ -288,7 +300,14 @@ def track(state: RunState, run_dir, stage, summary, persist, *, deferred=False):
         total=None,
         elapsed_seconds=None,
     ):
+        nonlocal published
         _reconcile(record)
+        if not published:
+            pid = os.getpid()
+            owner = processes.identity(processes.process_table({pid})[pid])
+            record["processes"] = [owner]
+            state["active_runner_check"] = record
+            published = True
         record.pop("supervision", None)
         elapsed = (
             round(max(0.0, float(elapsed_seconds)), 1)
@@ -327,6 +346,7 @@ def track(state: RunState, run_dir, stage, summary, persist, *, deferred=False):
         persist(Path(run_dir) / "state.json", state)
 
     token = command_supervision.CHECKPOINT.set(checkpoint)
+    progress_token = PROGRESS.set(update)
 
     def cancellation():
         applied = {item.get("id") for item in state.get("applied_interventions", [])}
@@ -369,6 +389,7 @@ def track(state: RunState, run_dir, stage, summary, persist, *, deferred=False):
             cancelled = True  # retain even a dead uncertain inventory until cancellation cleanup is authenticated
         raise
     finally:
+        PROGRESS.reset(progress_token)
         command_supervision.CANCELLATION.reset(cancellation_token)
         command_supervision.CHECKPOINT.reset(token)
         if published and not cancelled:

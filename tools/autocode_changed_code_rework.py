@@ -197,9 +197,10 @@ def route(state: RunState, record, *, investigation_enabled, rejected=()):
         "EXECUTING",
         next_stage="builder",
         next_action=(
-            reason + ". Add meaningful tests for these exact lines, or retain a precise reason "
-            "for the independent Tester to check. Preserve the approved product scope and existing tests; "
-            "do not install a coverage dependency or ask the person to resolve test machinery."
+            reason + ". Add meaningful tests for these exact lines (one focused test per open line, without "
+            "duplicating blocks across tests or modifying existing guard: tests not in supersedes), or retain a "
+            "precise reason for the independent Tester to check. Preserve the approved product scope and existing "
+            "tests; do not install a coverage dependency or ask the person to resolve test machinery."
             + scope_note
             + "".join(
                 f"\nTester rejected a reason for {row['path']}:{row['line']}: {row['reason']}"

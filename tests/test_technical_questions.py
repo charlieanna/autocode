@@ -227,7 +227,7 @@ class TechnicalDraftTests(ReadCitations):
     def test_mixed_draft_publishes_only_the_human_question(self):
         current = state()
         draft = body()
-        draft["open_blocking_questions"] = [question(), question("Q2", category="behavior")]
+        draft["open_blocking_questions"] = [question(), question("Q2", category="behavior", options=["Object", "None"])]
         lifecycle.install_draft(current, draft, origin="planner_draft")
         lifecycle.human.evaluate(current)
         self.assertEqual("WAITING_FOR_USER", current["status"])

@@ -28,7 +28,10 @@ if TYPE_CHECKING:
 try:
     from . import autocode_model_identity as model_identity
     from . import autocode_output_cap_recovery as output_cap_recovery
+    from . import autocode_quota_fallback as quota_fallback
     from . import autocode_quota_route as quota_route
+    from . import autocode_quota_wait as quota_wait
+    from . import autocode_route_backend as route_backend
     from . import autocode_route_pool as route_pool
     from . import autocode_run_status as run_status
     from . import autocode_support as support
@@ -37,7 +40,10 @@ try:
 except ImportError:
     import autocode_model_identity as model_identity
     import autocode_output_cap_recovery as output_cap_recovery
+    import autocode_quota_fallback as quota_fallback
     import autocode_quota_route as quota_route
+    import autocode_quota_wait as quota_wait
+    import autocode_route_backend as route_backend
     import autocode_route_pool as route_pool
     import autocode_run_status as run_status
     import autocode_support as support
@@ -176,7 +182,241 @@ def _apply_plan(
             selection=selection,
             paired_with=primary["role"],
         )
+    if (attempt.get("pause_status") or quota_route.QUOTA_STATUS) == quota_route.QUOTA_STATUS:
+        reset_iso = quota_wait.attempt_reset_at(
+            attempt.get("events"),
+            now=at or None,
+            fallback_text=str(attempt.get("reason") or ""),
+        )
+        if reset_iso:
+            primary_event["reset_at"] = reset_iso
     return primary_event, changed, was, now
+
+
+def _propagate_tool_siblings(
+    runtime,
+    candidate: RunState,
+    workspace,
+    *,
+    primary_role: str,
+    exhausted_tool: str,
+    at: str,
+    attempt: dict,
+    selection: dict,
+    reset_at: str | None,
+    offers_fn=None,
+    stages_file=None,
+    which=None,
+    resolve=None,
+    discover=None,
+) -> list[str]:
+    """Proactively move other unpinned roles bound to ``exhausted_tool`` so they do not launch into a dead account."""
+    moved_roles: list[str] = []
+    roles_map = candidate["settings"].get("roles") or {}
+    scan = []
+    for name in (*route_pool._ROLE_SCAN_ORDER, *list(roles_map)):
+        if name != primary_role and name not in scan and isinstance(roles_map.get(name), dict):
+            scan.append(name)
+    sibling_attempt = {
+        "stage": attempt.get("stage"),
+        "attempt_id": attempt.get("attempt_id"),
+        "pause_status": quota_route.QUOTA_STATUS,
+        "events": attempt.get("events"),
+    }
+    for other_role in scan:
+        if (
+            other_role in quota_route.INHERITED_ROLES
+            and not quota_route.derived_overridden(candidate, other_role)
+            and quota_route.derived_parent(candidate["settings"], other_role)
+        ):
+            quota_route.sync_derived_role(candidate, other_role)
+            continue
+        if route_pool.person_pinned(candidate, other_role):
+            continue
+        if route_backend.provider(candidate["settings"], other_role) != exhausted_tool:
+            continue
+        other_model = (candidate["settings"]["roles"].get(other_role) or {}).get("model")
+        if not isinstance(other_model, str) or not other_model:
+            continue
+        sib_plan = route_pool.choose(
+            runtime,
+            candidate,
+            workspace,
+            other_role,
+            other_model,
+            quota_route.QUOTA_STATUS,
+            offers_fn=offers_fn,
+            stages_file=stages_file,
+            which=which,
+            resolve=resolve,
+            discover=discover,
+            now=at or None,
+        )
+        if sib_plan is None:
+            continue
+        trial = copy.deepcopy(candidate)
+        sib_event, _c, _w, _n = _apply_step(
+            trial,
+            sib_plan["primary"],
+            at=at,
+            attempt=sibling_attempt,
+            current=other_model,
+            selection=selection,
+        )
+        sib_event["proactive_sibling_of"] = primary_role
+        if reset_at:
+            sib_event["proactive_until"] = reset_at
+        if independence.violations(trial["settings"]):
+            continue
+        cast(dict, candidate).clear()
+        candidate.update(trial)
+        moved_roles.append(other_role)
+    return moved_roles
+
+
+def sync_before_launch(
+    runtime,
+    state: RunState,
+    run_dir,
+    workspace,
+    role: str,
+    *,
+    stage: str | None = None,
+    offers_fn=None,
+    stages_file=None,
+    which=None,
+    resolve=None,
+    discover=None,
+    now: str | None = None,
+) -> bool:
+    """Before launching ``role``, restore expired proactive moves or reroute off an actively exhausted subscription."""
+    settings = state.get("settings") or {}
+    if (
+        getattr(runtime, "native_calls", None) is not None
+        or settings.get("single_model_mode")
+        or settings.get("auto_select_disabled")
+        or settings.get("replay_recording")
+    ):
+        return False
+    auth = state.get("job_retry_authorization") or {}
+    if isinstance(auth, dict) and auth.get("consumed") is False and auth.get("token"):
+        return False
+    now_fn = getattr(runtime, "now", None)
+    timestamp = now if now is not None else (now_fn() if callable(now_fn) else "")
+    now_dt = quota_fallback._parse_iso(timestamp)
+    target_role = role
+    if (
+        role in quota_route.INHERITED_ROLES
+        and not quota_route.derived_overridden(state, role)
+        and (parent := quota_route.derived_parent(settings, role))
+    ):
+        target_role = parent
+
+    changed_any = False
+    exhausted = route_pool.active_quota_exhausted_accounts(state, settings, now=now_dt)
+
+    # Restore a proactive move once its stated reset time has passed.
+    if now_dt is not None:
+        role_events = [
+            ev
+            for ev in (state.get("user_events") or ())
+            if isinstance(ev, dict) and ev.get("kind") == quota_route.KIND and ev.get("role") == target_role
+        ]
+        if role_events:
+            last_ev = role_events[-1]
+            until_dt = quota_fallback._parse_iso(last_ev.get("proactive_until"))
+            cur_model = ((settings.get("roles") or {}).get(target_role) or {}).get("model")
+            if (
+                last_ev.get("proactive_sibling_of")
+                and until_dt is not None
+                and until_dt <= now_dt
+                and cur_model == last_ev.get("to")
+                and isinstance(last_ev.get("from"), str)
+            ):
+                from_tool = (
+                    last_ev["tool"]["from"]
+                    if isinstance(last_ev.get("tool"), dict) and last_ev["tool"].get("from")
+                    else route_backend.provider(settings, target_role)
+                )
+                orig_bucket = route_pool.account_key(
+                    last_ev["from"],
+                    quota_route.engine(settings, target_role),
+                    settings,
+                    role=target_role,
+                    backend=from_tool,
+                )
+                if orig_bucket not in exhausted:
+                    trial = copy.deepcopy(state)
+                    restored_settings = quota_route.unassigned({"user_events": [last_ev]}, trial["settings"])
+                    if not independence.violations(restored_settings):
+                        trial["settings"] = restored_settings
+                        if target_role != role:
+                            quota_route.sync_derived_role(trial, role, parent_role=target_role)
+                        cast(dict, state).clear()
+                        state.update(trial)
+                        settings = state["settings"]
+                        changed_any = True
+
+    if route_pool.person_pinned(state, target_role):
+        return changed_any
+    cur_route = (settings.get("roles") or {}).get(target_role) or {}
+    cur_model = cur_route.get("model")
+    if not isinstance(cur_model, str) or not cur_model:
+        return changed_any
+    cur_bucket = route_pool.account_key(
+        cur_model, quota_route.engine(settings, target_role), settings, role=target_role
+    )
+    if cur_bucket not in exhausted:
+        return changed_any
+
+    plan = route_pool.choose(
+        runtime,
+        state,
+        workspace,
+        target_role,
+        cur_model,
+        quota_route.QUOTA_STATUS,
+        offers_fn=offers_fn,
+        stages_file=stages_file,
+        which=which,
+        resolve=resolve,
+        discover=discover,
+        now=timestamp or None,
+    )
+    if plan is None:
+        return changed_any
+    source_ev = next(
+        (
+            ev
+            for ev in reversed(state.get("user_events") or ())
+            if isinstance(ev, dict)
+            and ev.get("kind") == quota_route.KIND
+            and ev.get("pause_status") == quota_route.QUOTA_STATUS
+            and not ev.get("proactive_sibling_of")
+        ),
+        {},
+    )
+    trial = copy.deepcopy(state)
+    selection = settings.get("route_selection") or {}
+    ev, _c, _w, _n = _apply_plan(
+        trial,
+        plan,
+        at=timestamp,
+        attempt={"stage": stage or role, "pause_status": quota_route.QUOTA_STATUS},
+        dead=cur_model,
+        selection=selection,
+    )
+    ev["via"] = "proactive_quota"
+    ev["proactive_sibling_of"] = source_ev.get("role") or target_role
+    if source_ev.get("reset_at"):
+        ev["proactive_until"] = source_ev["reset_at"]
+    if target_role != role:
+        quota_route.sync_derived_role(trial, role, parent_role=target_role)
+    if independence.violations(trial["settings"]):
+        return changed_any
+    cast(dict, state).clear()
+    state.update(trial)
+    return True
 
 
 def _recover_worker(
@@ -277,6 +517,11 @@ def recover_job(
     reroute,
     offers_fn=None,
     stages_file=None,
+    which=None,
+    resolve=None,
+    discover=None,
+    clock=None,
+    sleep=None,
 ) -> bool:
     """Switch a model-stopped workflow job and authorize its one exact retry on the new route."""
     owner_runtime = launch or runtime
@@ -308,7 +553,10 @@ def recover_job(
         and event.get("role") == role
         and event.get("actor") == "runner"
         and not event.get("paired_partner")
+        and not event.get("proactive_sibling_of")
     ]
+    now_fn = clock or getattr(owner_runtime, "now", None) or getattr(runtime, "now", None)
+    timestamp = now_fn() if callable(now_fn) else ""
     plan = route_pool.choose(
         owner_runtime,
         state,
@@ -320,25 +568,63 @@ def recover_job(
         failed_for_role=failed,
         offers_fn=offers_fn,
         stages_file=stages_file,
+        which=which,
+        resolve=resolve,
+        discover=discover,
+        now=timestamp or None,
     )
     if plan is None:
+        if pause_status == quota_route.QUOTA_STATUS:
+            return quota_wait.recover_job(
+                owner_runtime,
+                state,
+                run_dir,
+                workspace,
+                failure,
+                role,
+                dead,
+                reroute=reroute,
+                guard_recovery_budget=_guard_recovery_budget,
+                clock=clock,
+                sleep=sleep,
+                which=which,
+                resolve=resolve,
+            )
         return False
     candidate = copy.deepcopy(state)
     if not _guard_recovery_budget(owner_runtime, state, candidate):
         return False
-    now_fn = getattr(owner_runtime, "now", None) or getattr(runtime, "now", None)
-    timestamp = now_fn() if callable(now_fn) else ""
     attempt = {
         "role": role,
         "stage": failure.get("stage"),
         "attempt_id": failure.get("attempt_id"),
         "pause_status": pause_status,
         "events": (candidate.get("recovery_context") or {}).get("events"),
+        "reason": failure.get("reason"),
     }
     selection = (state.get("settings") or {}).get("route_selection") or {}
     primary_event, changed, was, now = _apply_plan(
         candidate, plan, at=timestamp, attempt=attempt, dead=dead, selection=selection
     )
+    if plan.get("tier") == quota_fallback.TIER and isinstance(primary_event.get("tool"), dict):
+        exhausted_tool = primary_event["tool"].get("from")
+        if exhausted_tool and exhausted_tool != (candidate["settings"].get("provider") or "opencode"):
+            _propagate_tool_siblings(
+                owner_runtime,
+                candidate,
+                workspace,
+                primary_role=role,
+                exhausted_tool=exhausted_tool,
+                at=timestamp,
+                attempt=attempt,
+                selection=selection,
+                reset_at=primary_event.get("reset_at"),
+                offers_fn=offers_fn,
+                stages_file=stages_file,
+                which=which,
+                resolve=resolve,
+                discover=discover,
+            )
     if independence.violations(candidate["settings"]):
         return False
     try:
@@ -360,7 +646,21 @@ def recover_job(
     return True
 
 
-def recover(runtime, state: RunState, run_dir, workspace, error, *, offers_fn=None, stages_file=None) -> bool:
+def recover(
+    runtime,
+    state: RunState,
+    run_dir,
+    workspace,
+    error,
+    *,
+    offers_fn=None,
+    stages_file=None,
+    which=None,
+    resolve=None,
+    discover=None,
+    clock=None,
+    sleep=None,
+) -> bool:
     """One quota-class stop, one automatic switch; False leaves the pause standing."""
     if getattr(runtime, "native_calls", None) is not None:
         return False
@@ -401,7 +701,10 @@ def recover(runtime, state: RunState, run_dir, workspace, error, *, offers_fn=No
         and event.get("role") == role
         and event.get("actor") == "runner"
         and not event.get("paired_partner")
+        and not event.get("proactive_sibling_of")
     ]
+    now_fn = clock or getattr(runtime, "now", None)
+    timestamp = now_fn() if callable(now_fn) else ""
     plan = route_pool.choose(
         runtime,
         state,
@@ -412,8 +715,27 @@ def recover(runtime, state: RunState, run_dir, workspace, error, *, offers_fn=No
         failed_for_role=failed,
         offers_fn=offers_fn,
         stages_file=stages_file,
+        which=which,
+        resolve=resolve,
+        discover=discover,
+        now=timestamp or None,
     )
     if plan is None:
+        if error.status == quota_route.QUOTA_STATUS:
+            return quota_wait.recover_stage(
+                runtime,
+                state,
+                run_dir,
+                workspace,
+                stopped,
+                dead,
+                planning_stages=_PLANNING_STAGES,
+                guard_recovery_budget=_guard_recovery_budget,
+                clock=clock,
+                sleep=sleep,
+                which=which,
+                resolve=resolve,
+            )
         return False
     if state.get("pause_requested") or (Path(run_dir) / "pause-requested").exists():
         return False
@@ -425,9 +747,28 @@ def recover(runtime, state: RunState, run_dir, workspace, error, *, offers_fn=No
     if not _guard_recovery_budget(runtime, state, candidate):
         return False
     selection = (state.get("settings") or {}).get("route_selection") or {}
-    _primary_event, changed, was, now = _apply_plan(
-        candidate, plan, at=runtime.now(), attempt=stopped, dead=dead, selection=selection
+    primary_event, changed, was, now = _apply_plan(
+        candidate, plan, at=timestamp, attempt=stopped, dead=dead, selection=selection
     )
+    if plan.get("tier") == quota_fallback.TIER and isinstance(primary_event.get("tool"), dict):
+        exhausted_tool = primary_event["tool"].get("from")
+        if exhausted_tool and exhausted_tool != (candidate["settings"].get("provider") or "opencode"):
+            _propagate_tool_siblings(
+                runtime,
+                candidate,
+                workspace,
+                primary_role=role,
+                exhausted_tool=exhausted_tool,
+                at=timestamp,
+                attempt=stopped,
+                selection=selection,
+                reset_at=primary_event.get("reset_at"),
+                offers_fn=offers_fn,
+                stages_file=stages_file,
+                which=which,
+                resolve=resolve,
+                discover=discover,
+            )
     if independence.violations(candidate["settings"]):
         return False
     runtime.abandon_stage(candidate, Path(run_dir), Path(workspace), stopped["attempt_id"], actor="runner")

@@ -33,17 +33,17 @@ class PhaseTimingCLI(unittest.TestCase):
         for attempt in attempts:
             rows = [row for row in observations if row["provenance"]["stage"] == attempt["stage"]]
             phases = {row["provenance"]["phase"]: row for row in rows}
-            self.assertEqual(
-                {
-                    "request_assembly",
-                    "source_launcher_preparation",
-                    "prompt_preparation",
-                    "prompt_write",
-                    "after_snapshot",
-                    "report_loading",
-                },
-                set(phases),
-            )
+            expected_phases = {
+                "request_assembly",
+                "source_launcher_preparation",
+                "prompt_preparation",
+                "prompt_write",
+                "after_snapshot",
+                "report_loading",
+            }
+            if "plan_checks" in phases:
+                expected_phases.add("plan_checks")
+            self.assertEqual(expected_phases, set(phases))
             start = dt.datetime.fromisoformat(attempt["started_at"])
             finish = dt.datetime.fromisoformat(attempt["finished_at"])
             for phase, row in phases.items():
@@ -55,7 +55,7 @@ class PhaseTimingCLI(unittest.TestCase):
                 self.assertGreaterEqual(row["provenance"]["duration_seconds"], 0)
                 left, right = (dt.datetime.fromisoformat(row[key]) for key in ("started_at", "finished_at"))
                 self.assertLessEqual(left, right)
-                if phase in ("after_snapshot", "report_loading"):
+                if phase in ("after_snapshot", "report_loading", "plan_checks"):
                     self.assertGreaterEqual(left, finish)
                 else:
                     self.assertLessEqual(right, start)

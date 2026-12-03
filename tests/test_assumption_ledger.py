@@ -180,6 +180,62 @@ class RequirementsStopRenderTests(unittest.TestCase):
         )
         self.assertNotIn(public["request_token"], screen)
 
+    def test_outer_agent_context_grounds_assumptions_for_admission_and_still_requires_person_confirmation(self):
+        # #4481: context-settled decisions may be recorded in proposed_assumptions (never protected categories)
+        # without being rejected by problems(), while unconfirmed() still holds them for the confirmation summary.
+        context = "Settled in outer chat: invalid regex exits 2; use JSON Lines output; target Python 3.12."
+        behavior = row(
+            "A1",
+            category="behavior",
+            convention_ref="outer_agent_context",
+            rationale="Outer session settled exit status 2.",
+        )
+        outcome = row(
+            "A2",
+            category="requested_outcome",
+            convention_ref="use JSON Lines output",
+            rationale="Outer session settled JSON Lines output.",
+        )
+        technical = row(
+            "A3",
+            category="technical",
+            convention_ref="outer_agent_context: target Python 3.12",
+            rationale="Outer session settled Python 3.12.",
+        )
+        self.assertEqual(
+            [],
+            ledger.problems(
+                [behavior, outcome, technical],
+                known_requirement_ids=(),
+                verify=read_only(),
+                agent_context_text=context,
+            ),
+        )
+        # Without outer_agent_context, requested_outcome and unread technical assumptions are rejected.
+        errs_without = ledger.problems(
+            [behavior, outcome, technical],
+            known_requirement_ids=(),
+            verify=read_only(),
+            agent_context_text=None,
+        )
+        self.assertTrue(any("A2" in e and "open decision question" in e for e in errs_without), errs_without)
+        self.assertTrue(any("A3" in e and "was never read" in e for e in errs_without), errs_without)
+        # Protected categories stay forbidden even with outer_agent_context.
+        for protected in ("cost", "quota", "permission", "external_side_effect"):
+            errs_prot = ledger.problems(
+                [row("AP", category=protected, convention_ref="outer_agent_context", rationale="context")],
+                known_requirement_ids=(),
+                verify=read_only(),
+                agent_context_text=context,
+            )
+            self.assertTrue(any("open decision question" in e for e in errs_prot), (protected, errs_prot))
+        # Unconfirmed still holds all three for the person's single confirmation summary before planning.
+        pending = ledger.unconfirmed([behavior, outcome, technical], confirmed_ids=(), verify=read_only())
+        self.assertEqual(["A1", "A2", "A3"], [r["id"] for r in pending])
+        self.assertEqual(
+            [], ledger.unconfirmed([behavior, outcome, technical], confirmed_ids={"A1", "A2", "A3"}, verify=read_only())
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -37,6 +37,7 @@ try:
     from . import autocode_milestones as milestones
     from . import autocode_operational_information as operational_information
     from . import autocode_pause_authority as pause_authority
+    from . import autocode_plan_environment as plan_environment
     from . import autocode_planning as planning
     from . import autocode_planning_review_usage as review_usage
     from . import autocode_progressive_state as progressive
@@ -46,6 +47,7 @@ try:
     from . import autocode_scope_pause as scope_pause
     from . import autocode_stop as stop
     from . import autocode_support as support
+    from . import autocode_verification_commands as command_policy
     from . import autocode_verify as verify
 except ImportError:
     import autocode_acceptance_recovery as acceptance_recovery
@@ -60,6 +62,7 @@ except ImportError:
     import autocode_milestones as milestones
     import autocode_operational_information as operational_information
     import autocode_pause_authority as pause_authority
+    import autocode_plan_environment as plan_environment
     import autocode_planning as planning
     import autocode_planning_review_usage as review_usage
     import autocode_progressive_state as progressive
@@ -69,6 +72,7 @@ except ImportError:
     import autocode_scope_pause as scope_pause
     import autocode_stop as stop
     import autocode_support as support
+    import autocode_verification_commands as command_policy
     import autocode_verify as verify
 
 
@@ -271,6 +275,8 @@ def settle(runner, args, parser, state: RunState, state_path, run_dir, workspace
                     workspace,
                     run_dir / "check-replay" / "acceptance-recovery",
                     tests=tests,
+                    command=command_policy.configured_targeted(candidate.get("settings"), tests)
+                    or plan_environment.scratch_targeted(candidate, tests),
                     acceptance_preflight=True,
                     timeout=verify.DEFAULT_TIMEOUT,
                 )

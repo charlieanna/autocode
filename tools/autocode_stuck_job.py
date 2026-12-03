@@ -143,6 +143,7 @@ RETRYABLE = frozenset(
         "PAUSED_REPEATED_FAILURE",
         "PAUSED_INVALID_OUTPUT",
         "PAUSED_PLANNING_BUDGET",
+        "PAUSED_PLANNING_STALLED",
         "PAUSED_NO_PROGRESS",
         "PAUSED_COMPLETION_REVIEW",
         # When spec-first write_acceptance_tests reports cannot_write (a host/capability limitation),
@@ -1210,6 +1211,10 @@ def grant_one_attempt(state: RunState, request: dict) -> None:
         # (autocode_recovery_limits.stop_reason); the recovery history stays intact.
         state["automatic_recoveries_since_resume"] = max(0, recovery_accounting.spent(state) - 1)
         state["consecutive_timeout_recoveries"] = max(0, recovery_accounting.consecutive_timeouts(state) - 1)
+    elif status == "PAUSED_PLANNING_STALLED":
+        state.setdefault("user_events", []).append(
+            {"kind": "technical_decision", "actor": "autocode", "settled_as": "plan_defect_grant"}
+        )
 
 
 def launched(state: RunState, request: dict) -> bool:
@@ -1525,6 +1530,11 @@ def drive(
         try:
             while active(state):
                 if before and before(state) is skip:
+                    if investigate and state.get("status") == "PAUSED_PLANNING_STALLED":
+                        raise paused(
+                            "PAUSED_PLANNING_STALLED",
+                            state.get("stop_reason") or "Planning stalled on technical plan defect",
+                        )
                     continue
                 stage = state.get("next_stage")
                 if not isinstance(stage, str) or not stage:
@@ -1541,6 +1551,11 @@ def drive(
                 resolve_repair_job.settle(state, stage)
                 if investigate:
                     settle(state, stage)
+                if investigate and state.get("status") == "PAUSED_PLANNING_STALLED":
+                    raise paused(
+                        "PAUSED_PLANNING_STALLED",
+                        state.get("stop_reason") or "Planning stalled on technical plan defect",
+                    )
         except paused as error:
             if not investigate:
                 raise

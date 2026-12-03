@@ -19,6 +19,7 @@ try:
     from . import autocode_operational_block_view as block_view
     from . import autocode_operational_disposition as disposition
     from . import autocode_owned_operations as operation_contract
+    from . import autocode_process as processes
     from . import autocode_recovery_accounting as recovery_accounting
     from . import autocode_resolver_human as human
     from . import autocode_resolver_runtime as resolver_runtime
@@ -35,6 +36,7 @@ except ImportError:
     import autocode_operational_block_view as block_view
     import autocode_operational_disposition as disposition
     import autocode_owned_operations as operation_contract
+    import autocode_process as processes
     import autocode_recovery_accounting as recovery_accounting
     import autocode_resolver_human as human
     import autocode_resolver_runtime as resolver_runtime
@@ -475,6 +477,10 @@ def work_guard(runner, args, parser, state: RunState, state_path, run_dir, works
                 print(f"{state['status']}: {state['stop_reason']}", file=sys.stderr)
                 return 2
             raise
+        except (util.Paused, processes.ProcessError):
+            raise
+        except RuntimeError as error:
+            raise util.Paused("PAUSED_TRANSPORT_UNVERIFIED", str(error)) from error
     return None
 
 

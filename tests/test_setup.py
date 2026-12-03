@@ -45,6 +45,7 @@ class SetupTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         os.environ.pop("AUTOCODE_PROVIDER", None)
+        os.environ.pop(setup.connected_engine.OFF_SWITCH, None)
         # The coding agents on the machine running the tests are not the ones a test describes.
         agents = mock.patch.object(setup.agent_clients, "plan", return_value=[])
         agents.start()
@@ -85,6 +86,38 @@ class SetupTests(unittest.TestCase):
         use = setup.new_runs_use([CLAUDE_IN, OPENCODE_MISSING], choose=lambda: CLAUDE_CHOSEN)
         self.assertEqual(("claude", "Claude Code"), (use["id"], use["label"]))
         self.assertIsNone(setup.new_runs_use([OPENCODE_MISSING], choose=lambda: None))
+
+    def test_new_runs_use_shares_the_runner_and_connections_backend_order(self):
+        opencode_in = row("opencode", "OpenCode", "credentials_present")
+        codex_in = row("codex", "Codex", "credentials_present")
+        agy_in = row("agy", "Antigravity CLI", "credentials_present")
+        gemini_in = row("gemini", "Gemini CLI", "credentials_present")
+        for signed_in, expected in (
+            ([CLAUDE_IN, opencode_in], "claude"),
+            ([codex_in, opencode_in], "codex"),
+            ([opencode_in, agy_in, gemini_in], "opencode"),
+            ([agy_in, gemini_in], "agy"),
+        ):
+            with self.subTest(signed_in=[item["id"] for item in signed_in]):
+                found = [
+                    *signed_in,
+                    *[
+                        row(name, name, "", missing=True)
+                        for name, _ in setup.BACKENDS
+                        if name not in {i["id"] for i in signed_in}
+                    ],
+                ]
+                use = setup.new_runs_use(found, choose=lambda: self.fail("re-probed instead of reading rows"))
+                self.assertEqual(expected, use["id"])
+                self.assertEqual(expected, setup.connections.new_runs(rows=found)["id"])
+        with mock.patch.dict(os.environ, {setup.connected_engine.OFF_SWITCH: "off"}):
+            self.assertEqual("opencode", setup.new_runs_use([CLAUDE_IN, codex_in, opencode_in])["id"])
+        self.assertIsNone(setup.new_runs_use([OPENCODE_MISSING]))
+        with tempfile.TemporaryDirectory() as workspace:
+            (Path(workspace) / ".autocode").mkdir()
+            (Path(workspace) / ".autocode" / "config.toml").write_text('engine = "gemini"\n')
+            use = setup.new_runs_use([CLAUDE_IN, gemini_in], workspace=workspace)
+            self.assertEqual(("gemini", "Gemini CLI"), (use["id"], use["label"]))
 
     def test_a_configured_default_provider_is_what_new_runs_use(self):
         (self.config / "autocode").mkdir()

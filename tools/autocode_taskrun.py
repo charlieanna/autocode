@@ -34,6 +34,8 @@ try:
     from .autocode_captured_process import ProcessError
     from .autocode_captured_process import run as run_captured
     from .autocode_control_tokens import private_command
+    from .autocode_source_log import CONVERSATION_HEADER as CONVERSATION_HEADER
+    from .autocode_source_log import PERSON_HEADER as PERSON_HEADER
 except ImportError:
     import autocode_capability_startup as capability_startup
     import autocode_conversation_session as conversation_session
@@ -45,6 +47,8 @@ except ImportError:
     from autocode_captured_process import ProcessError
     from autocode_captured_process import run as run_captured
     from autocode_control_tokens import private_command
+    from autocode_source_log import CONVERSATION_HEADER as CONVERSATION_HEADER
+    from autocode_source_log import PERSON_HEADER as PERSON_HEADER
 
 AUTOCODE = (sys.executable, str(Path(__file__).resolve().parent / "autocode.py"))
 # How long the pull-request step (`autocode pr --open`: a push and GitHub calls) may take.
@@ -62,6 +66,15 @@ def run_process(argv, *, env=None, cwd=None, timeout=None, advancing=False) -> s
     if advancing:
         return run_captured(argv, timeout=timeout, env=env, cwd=cwd)
     return subprocess.run(argv, capture_output=True, text=True, env=env, cwd=cwd, timeout=timeout)
+
+
+_PLACE_FLAGS = frozenset({"--in-place", "--build-in-worktree", "--worktree-branch"})
+
+
+def _default_place(options=(), start_options=()) -> tuple[str, ...]:
+    if any(str(opt).split("=", 1)[0] in _PLACE_FLAGS for opt in (*options, *start_options)):
+        return ()
+    return ("--in-place",)
 
 
 def validate_start_options(
@@ -93,7 +106,7 @@ def validate_start_options(
         str(Path(workspace).resolve()),
         "--brief",
         safe_brief,
-        "--in-place",
+        *_default_place(options, start_options),
         "--no-chat",
         *options,
         *start_options,
@@ -175,7 +188,7 @@ class TaskRun:
             receipt = worker_driver.dispatch(
                 workspace,
                 run_dir,
-                ["--brief", brief, "--in-place", *options],
+                ["--brief", brief, *_default_place(options), *options],
                 execution=execution,
                 fresh=True,
                 command=command,
@@ -264,7 +277,7 @@ class TaskRun:
             proc = run._invoke(
                 "start",
                 brief,
-                "--in-place",
+                *_default_place(run.options, start_options),
                 "--no-chat",
                 *run.options,
                 *start_options,

@@ -306,6 +306,109 @@ class OlderCheckerTests(unittest.TestCase):
         # Own-kept final reviews are preserved in the projection.
         with_own = {"second_vendor": {**settings["second_vendor"], "own": ["plan_reviewer", "completion"]}}
         self.assertEqual(["plan_reviewer", "completion"], second_vendor.project(with_own)["own"])
+        # Rerouting one checker off the second vendor omits it from roles and line (#4469).
+        rerouted = {
+            "engine": "opencode",
+            "provider": "claude",
+            "roles": {
+                "plan_reviewer": {"engine": "opencode", "provider": "codex", "model": "gpt-6.2-sol"},
+                "tester": {"engine": "opencode", "provider": "agy", "model": "gemini-4-hydrogen"},
+                "completion": {"engine": "opencode", "provider": "agy", "model": "gemini-4-neon"},
+            },
+            "second_vendor": settings["second_vendor"],
+        }
+        updated = second_vendor.project(rerouted)
+        self.assertEqual({"tester": "gemini-4-hydrogen", "completion": "gemini-4-neon"}, updated["roles"])
+        self.assertNotIn("Plan Reviewer", updated["line"])
+        self.assertIn("Tester (gemini-4-hydrogen)", updated["line"])
+        # Once no checker remains on the second vendor, project returns None.
+        all_gone = {
+            **rerouted,
+            "roles": {
+                role: {"engine": "opencode", "provider": "claude", "model": "claude-opus-5-5"}
+                for role in ("plan_reviewer", "tester", "completion")
+            },
+        }
+        self.assertIsNone(second_vendor.project(all_gone))
+
+    def test_configured_second_vendor_routes_record_second_vendor_origin_and_declared_variants(self):
+        from unittest import mock
+
+        import autocode_configure
+        import autocode_milestones as milestones
+        import autocode_planning as planning
+        import autocode_role_route as role_route
+        import autocode_route_pool as route_pool
+        import autocode_route_suggestion as route_suggestion
+        import autopilot
+        import providers.claude as claude_mod
+
+        from . import test_planning
+
+        agy_identity = {
+            "engine": "agy",
+            "identity_version": 2,
+            "executable": "/bin/agy",
+            "version": "1.0.0",
+            "launch_policy_sha256": "a" * 64,
+        }
+        claude_identity = {
+            "engine": "claude",
+            "identity_version": 2,
+            "executable": "/bin/claude",
+            "version": "2.1.0",
+            "launch_policy_sha256": "b" * 64,
+        }
+        fake_agy = types.SimpleNamespace(
+            CONFIGURED=True,
+            LABEL="Antigravity CLI",
+            DEFAULT_MODELS={role: "gemini-4-neon" for role in second_vendor.CHECKERS},
+            login_check=lambda workspace=None: {"loggedIn": True},
+            check_models=lambda roles, workspace=None: None,
+            check_subscription_routes=lambda roles, workspace=None: None,
+            local_settings=lambda workspace=None: agy_identity,
+            transport_drift=lambda current, saved: False,
+            model_levels=lambda workspace=None: {"gemini-4-neon": ["low", "medium"]},
+        )
+        fake_claude = types.SimpleNamespace(
+            CONFIGURED=True,
+            LABEL="Claude Code",
+            DEFAULT_MODELS=claude_mod.DEFAULT_MODELS,
+            DEFAULT_REASONING_EFFORTS=claude_mod.DEFAULT_REASONING_EFFORTS,
+            EFFORTS=claude_mod.EFFORTS,
+            LISTED_MODELS=claude_mod.LISTED_MODELS,
+            local_settings=lambda workspace=None: claude_identity,
+            transport_drift=lambda current, saved: False,
+        )
+        cfg_args = test_planning.PlanningTests().configure_args(engine="opencode", provider="claude")
+        second_vendor.apply(
+            cfg_args,
+            "claude",
+            which=lambda name: f"/bin/{name}" if name == "agy" else None,
+            resolve={"claude": fake_claude, "agy": fake_agy}.__getitem__,
+            environ={},
+        )
+        with mock.patch(
+            "autocode_providers.resolve",
+            side_effect={"claude": fake_claude, "agy": fake_agy}.__getitem__,
+        ):
+            settings = autocode_configure.configure(
+                cfg_args,
+                {"workspace": "/fixture", "iteration": 0},
+                planning=planning,
+                milestones=milestones,
+                autopilot=autopilot,
+                opencode=fake_claude,
+            )
+        for role in ("plan_reviewer", "tester", "completion"):
+            self.assertEqual("second_vendor", settings["route_origins"][role], role)
+            self.assertEqual("second_vendor", role_route.record({"settings": settings}, role)["origin"])
+            self.assertFalse(route_pool.role_pinned(settings, role), role)
+            self.assertNotIn(settings["route_origins"][role], route_suggestion.PERSON_ORIGINS)
+        for role in ("requirements", "planner", "builder", "task_planner"):
+            self.assertEqual("runner_default", settings["route_origins"][role], role)
+        self.assertEqual(["low", "medium"], settings["declared_variants"]["gemini-4-neon"])
+        self.assertEqual("medium", settings["roles"]["plan_reviewer"]["reasoning_effort"])
 
     @staticmethod
     def models(given):

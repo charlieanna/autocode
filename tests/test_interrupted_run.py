@@ -48,6 +48,58 @@ class SettleTests(unittest.TestCase):
         refused = {"status": "PAUSED_PROCESS_CLEANUP", "stop_reason": f"Provider session {HOST[0]} here"}
         self.assertIs(need, interrupted.settle(refused, need, HOST))
 
+    def test_lost_background_drive_and_external_signal_stops_are_settled_for_autocode(self):
+        import tempfile
+        from pathlib import Path
+
+        import autocode_agent_background as background
+        import autocode_pause_category as pause_category
+        import autocode_run_view as run_view
+
+        need = {"kind": "resume", "reason": "Capture helper returned no valid cleanup result"}
+        # Without a lost background launch, PAUSED_INVALID_OUTPUT remains a model/provider stop for the person.
+        self.assertIs(
+            need,
+            interrupted.settle({"status": "PAUSED_INVALID_OUTPUT", "stop_reason": need["reason"]}, need, HOST),
+        )
+        # With background_lost=True (#4426), the plain resume becomes continue with AutoCode pause category.
+        settled = interrupted.settle(
+            {"status": "PAUSED_INVALID_OUTPUT", "stop_reason": need["reason"]}, need, HOST, background_lost=True
+        )
+        self.assertEqual({"kind": "continue", "action": "--resume-paused", "reason": need["reason"]}, settled)
+        self.assertEqual("autocode", pause_category.category("PAUSED_INVALID_OUTPUT", settled))
+        # Person-requested pauses stay the person's even if the background wrapper died.
+        for person_status in ("PAUSED_REQUESTED", "PAUSED_INTERVENTION"):
+            self.assertIs(need, interrupted.settle({"status": person_status}, need, HOST, background_lost=True))
+        # External signal PAUSED_INTERRUPTED (SIGTERM/SIGHUP) is also AutoCode's to continue.
+        sig_state = {"status": "PAUSED_INTERRUPTED", "stop_reason": "Capture helper failed (SIGTERM)"}
+        sig_settled = interrupted.settle(sig_state, need, HOST)
+        self.assertEqual({"kind": "continue", "action": "--resume-paused", "reason": need["reason"]}, sig_settled)
+        self.assertEqual("autocode", pause_category.category("PAUSED_INTERRUPTED", sig_settled))
+
+        # Worktree run_dir resolves the outer workspace's lost agent-step record (#4426).
+        with tempfile.TemporaryDirectory() as folder:
+            outer = Path(folder).resolve()
+            orig_run = outer / ".autocode" / "runs" / "20261203-agent-dead01"
+            wt = outer / ".autocode" / "worktrees" / "wt-1"
+            moved_run = wt / ".autocode" / "runs" / "20261203-agent-dead01"
+            moved_run.mkdir(parents=True)
+            background.launch(outer, orig_run, {"operation": "approve"}, ["echo"], {}, lambda *_a: 99999999)
+            self.assertTrue(background.lost(wt, moved_run))
+            shown = run_view.view(
+                {
+                    "status": "PAUSED_INVALID_OUTPUT",
+                    "stop_reason": "Capture helper returned no valid cleanup result",
+                    "workspace": str(wt),
+                    "run_dir": str(moved_run),
+                },
+                run_dir=moved_run,
+                workspace=wt,
+            )
+            self.assertEqual("autocode", shown["pause_category"])
+            self.assertEqual("continue", shown["needs"]["kind"])
+            self.assertEqual("--resume-paused", shown["needs"]["action"])
+
 
 if __name__ == "__main__":
     unittest.main()

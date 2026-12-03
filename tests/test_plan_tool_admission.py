@@ -280,29 +280,58 @@ class WorktreeEnvironmentTests(WorkspaceCase):
     """
 
     def worktree(self):
-        git = ["git", "-C", str(self.root), "-c", "user.email=a@b", "-c", "user.name=n"]
-        (self.root / "README.md").write_text("x\n")
+        root = self.root.resolve()
+        git = ["git", "-C", str(root), "-c", "user.email=a@b", "-c", "user.name=n"]
+        (root / "README.md").write_text("x\n")
         subprocess.run([*git, "add", "-A"], check=True)
         subprocess.run([*git, "commit", "-qm", "init"], check=True)
-        tree = self.root.parent / (self.root.name + "-tree")
+        tree = root.parent / (root.name + "-tree")
         subprocess.run([*git, "worktree", "add", "-q", str(tree), "-b", "task"], check=True)
         self.addCleanup(subprocess.run, ["rm", "-rf", str(tree)], check=False)
-        python = self.root / ".venv" / "bin" / "python"
+        python = root / ".venv" / "bin" / "python"
         python.parent.mkdir(parents=True)
         python.symlink_to(sys.executable)
         return tree, python
 
     def test_the_correction_names_the_main_checkout_s_program_and_the_boundary_admits_it(self):
         tree, python = self.worktree()
-        command = ".venv/bin/python -m pytest -q"
+        custom = self.root.resolve() / ".local-env" / "bin" / "python"
+        custom.parent.mkdir(parents=True)
+        custom.symlink_to(sys.executable)
+        command = ".local-env/bin/python -m pytest -q"
         self.assertEqual([("C1", command)], [(i, c) for i, c, _ in admission.refusals(tree, plan(command))])
         current = self.state()
         current["workspace"] = str(tree)
         lifecycle.install_draft(current, plan(command), origin="planner_draft")
         [event] = [e for e in current["user_events"] if e.get("settled_as") == plan_defects.KIND]
-        self.assertIn(f"`{python}`", event["text"])
-        self.assertIn("`.venv/bin/python` is not in this task's worktree", event["text"])
-        self.assertEqual([], admission.refusals(tree, plan(f"{python} -m pytest -q")))
+        self.assertIn(f"`{custom}`", event["text"])
+        self.assertIn("`.local-env/bin/python` is not in this task's worktree", event["text"])
+        self.assertEqual([], admission.refusals(tree, plan(f"{custom} -m pytest -q")))
+        # #4488: standard project venv commands (.venv/bin/python and bare python3) resolve deterministically
+        # at draft install without bouncing back to the Planner or asking the person.
+        current_venv = self.state()
+        current_venv["workspace"] = str(tree)
+        draft = plan(".venv/bin/python -m pytest -q", "PYTHONPATH=src python3 -m unittest tests.test_x")
+        draft["initial_task"] = {
+            "objective": "Implement",
+            "affected_paths": ["README.md"],
+            "kind": "implement",
+            "milestone_id": "M1",
+            "requirements": ["x"],
+            "acceptance_criteria": ["C1"],
+            "validation_plan": ["Run `python3 -m unittest tests.test_x`."],
+        }
+        lifecycle.install_draft(current_venv, draft, origin="planner_draft")
+        self.assertEqual([], [e for e in current_venv["user_events"] if e.get("settled_as") == plan_defects.KIND])
+        [settled] = [e for e in current_venv["user_events"] if e.get("settled_as") == "project_interpreter"]
+        self.assertEqual(str(python), settled["interpreter"])
+        criteria = current_venv["goal_contract"]["body"]["acceptance_criteria"]
+        self.assertIn(f"`{python} -m pytest -q`", criteria[0]["verification_method"])
+        self.assertIn(f"`PYTHONPATH=src {python} -m unittest tests.test_x`", criteria[1]["verification_method"])
+        self.assertIn(
+            f"`{python} -m unittest tests.test_x`",
+            current_venv["goal_contract"]["body"]["initial_task"]["validation_plan"][0],
+        )
 
     def test_a_program_the_main_checkout_does_not_have_is_not_named(self):
         tree, _python = self.worktree()
@@ -324,7 +353,10 @@ class UncontainedWorktreeTests(WorkspaceCase):
 
     def test_a_relative_program_missing_from_the_worktree_goes_back_to_the_planner_on_any_engine(self):
         tree, python = self.worktree()
-        command = ".venv/bin/python -m pytest -q"
+        custom = self.root.resolve() / ".local-env" / "bin" / "python"
+        custom.parent.mkdir(parents=True)
+        custom.symlink_to(sys.executable)
+        command = ".local-env/bin/python -m pytest -q"
         for engine in ("codex", "opencode"):
             with self.subTest(engine):
                 current = self.state(engine=engine, allow_uncontained_tools=True)
@@ -334,7 +366,11 @@ class UncontainedWorktreeTests(WorkspaceCase):
                 self.assertIn("C2", event["text"])
                 self.assertNotIn("C1", event["text"])
                 self.assertIn("not in this run's workspace", event["text"])
-                self.assertIn(f"`{python}`", event["text"])
+                self.assertIn(f"`{custom}`", event["text"])
+                self.assertIn(
+                    f"`{python} -m pytest -q`",
+                    current["goal_contract"]["body"]["acceptance_criteria"][0]["verification_method"],
+                )
 
     def test_a_program_the_worktree_has_or_an_absolute_or_bare_program_is_not_questioned(self):
         tree, python = self.worktree()

@@ -661,7 +661,12 @@ def test_environment(tree, env=None):
     whose regular ``tests`` package would capture this tree's ``tests/``
     directory is left off the path. Credentials and launcher call markers are withheld.
     """
-    environment = dict(agent_env.scrubbed(os.environ if env is None else env), PYTHONDONTWRITEBYTECODE="1", CI="1")
+    environment = dict(
+        agent_env.scrubbed(os.environ if env is None else env),
+        PYTHONDONTWRITEBYTECODE="1",
+        CI="1",
+        npm_config_offline="true",
+    )
     environment = without_call_markers(environment)
     roots = [str(Path(tree) / "src")] if (Path(tree) / "src").is_dir() else []
     roots.append(str(tree))
@@ -1271,6 +1276,8 @@ def execution_identity(
     paths = [(Path(p) if Path(p).is_absolute() else workspace / p).resolve() for p in paths if p]
     roots = test_env.external_roots(paths, workspace)
     editable_sources, unbound_editables = {}, []
+    own_roots = {workspace.resolve(), *([Path(dependencies_from).resolve()] if dependencies_from else [])}
+    controller_root = Path(__file__).resolve().parent.parent
     for site in set(paths):
         for metadata in site.glob("*.dist-info/direct_url.json"):
             try:
@@ -1285,11 +1292,11 @@ def execution_identity(
                 if (
                     url.scheme != "file"
                     or url.netloc not in ("", "localhost")
-                    or target not in (workspace.resolve(), Path(__file__).resolve().parent.parent)
+                    or target not in (*own_roots, controller_root)
                 ):
                     unbound_editables.append(str(metadata))
                     continue
-                if target != workspace.resolve():
+                if target not in own_roots:
                     # The install exposes only the package directory (pyproject maps autocode_cli to tools/). The
                     # rest of the checkout (tests, docs, run output) is not importable through it, and binding it
                     # let a file another process wrote there change the identity mid-proof (#665).
@@ -2511,7 +2518,7 @@ def verify(
     unverified += _incomplete_receipts(checks)
     stats = diff_stats(workspace, base, changes, roles=roles, allow_ambiguous=bool(ambiguous))
     review_reasons += _file_kind_reasons(stats)
-    verdict, fail = verify_result.classified(fail, unverified)
+    verdict, run.fail = verify_result.classified(fail, unverified)
     return verify_result.assemble(
         run,
         verdict=verdict,

@@ -78,6 +78,34 @@ class RecordedInterpreterTests(unittest.TestCase):
         self.assertEqual(self.venv, test_environment.run_python(self.state({}), root))
         self.assertEqual(self.venv, test_environment.run_python(None, root))
 
+    def test_resolved_command_programs_and_planner_context_expose_project_interpreter(self):
+        # #4488: planning packet and resolved_command_programs share the same project interpreter answer.
+        import json
+        from pathlib import Path
+
+        from units import autoplanner
+
+        root = self.project.root
+        programs = test_environment.resolved_command_programs(self.state({}), root)
+        self.assertEqual(self.venv, programs["python"])
+        self.assertEqual(self.venv, programs["python3"])
+        self.assertEqual(self.venv, programs[".venv/bin/python"])
+        prompt_state = {
+            "version": 3,
+            "task_id": "t-4488",
+            "task": "Fix calc.",
+            "workspace": str(root),
+            "status": "RUNNING",
+            "stages": [],
+            "answers": {},
+            "user_events": [],
+            "acceptance_criteria": [],
+            "settings": {"joint_planning": True, "roles": {"planner": {"model": "m", "engine": "codex"}}},
+        }
+        prompt, _ = autoplanner.context(prompt_state, "draft_plan", Path(root / "state.json"))
+        packet = json.loads(prompt.split("CURRENT HANDOFF DATA\n", 1)[1])
+        self.assertEqual(self.venv, packet["project_test_interpreter"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1908,7 +1908,7 @@ class OwnerDeadlineTests(unittest.TestCase):
         self.assertEqual(108, result["clock"])
         self.assertEqual(110, result["send"].call_args_list[0].args[1]["deadline"])
         self.assertEqual(110, result["read"].call_args.args[1])
-        result["keeper"].wait.assert_called_once_with(timeout=8)
+        result["keeper"].wait.assert_called_once_with(timeout=supervision.KEEPER_CLEANUP_WAIT_SECONDS)
 
     def test_relative_caller_also_consumes_setup_time_and_admission_budget(self):
         result = self.exercise_setup(pass_deadline=False)
@@ -1976,7 +1976,7 @@ class KeeperDischargeTimeoutTests(unittest.TestCase):
             keeper.pid = native_keeper["pid"]
             keeper.returncode = None if timeout else returncode
             keeper.poll.return_value = None
-            raw_timeout = subprocess.TimeoutExpired(["controlled-keeper"], 8)
+            raw_timeout = subprocess.TimeoutExpired(["controlled-keeper"], supervision.KEEPER_CLEANUP_WAIT_SECONDS)
             keeper.wait.side_effect = raw_timeout if timeout else None
             keeper.wait.return_value = returncode
             watcher = Mock(spec=["start", "join"])
@@ -2040,7 +2040,7 @@ class KeeperDischargeTimeoutTests(unittest.TestCase):
                     fixture["receipt_path"].write_bytes(retained)
             self.assertIs(fixture["raw_timeout"], caught.exception.__cause__)
             self.assertIsInstance(caught.exception, processes.ProcessError)
-            fixture["keeper"].wait.assert_called_once_with(timeout=8)
+            fixture["keeper"].wait.assert_called_once_with(timeout=supervision.KEEPER_CLEANUP_WAIT_SECONDS)
             self.assertEqual(retained, fixture["receipt_path"].read_bytes())
             self.assertEqual({"finished": fixture["nonce"]}, fixture["send"].call_args_list[-1].args[1])
             self.assert_no_keeper_replacement_or_signal(fixture)
@@ -2051,7 +2051,7 @@ class KeeperDischargeTimeoutTests(unittest.TestCase):
                 with fixture["context"]:
                     pass
             self.assertIs(fixture["raw_timeout"], caught.exception.__cause__)
-            fixture["keeper"].wait.assert_called_once_with(timeout=8)
+            fixture["keeper"].wait.assert_called_once_with(timeout=supervision.KEEPER_CLEANUP_WAIT_SECONDS)
             self.assertEqual(2, fixture["observe"].call_count)
             self.assert_no_keeper_replacement_or_signal(fixture)
 
@@ -2074,7 +2074,7 @@ class KeeperDischargeTimeoutTests(unittest.TestCase):
                 else:
                     with fixture["context"]:
                         pass
-                fixture["keeper"].wait.assert_called_once_with(timeout=8)
+                fixture["keeper"].wait.assert_called_once_with(timeout=supervision.KEEPER_CLEANUP_WAIT_SECONDS)
                 self.assertEqual(3, fixture["observe"].call_count)
                 self.assert_no_keeper_replacement_or_signal(fixture)
 
@@ -2087,7 +2087,7 @@ class KeeperDischargeTimeoutTests(unittest.TestCase):
                 with self.assertRaisesRegex(supervision.SupervisionError, "cleanup was uncertain"):
                     with fixture["context"]:
                         pass
-                fixture["keeper"].wait.assert_called_once_with(timeout=8)
+                fixture["keeper"].wait.assert_called_once_with(timeout=supervision.KEEPER_CLEANUP_WAIT_SECONDS)
                 self.assert_no_keeper_replacement_or_signal(fixture)
 
     def test_public_cli_reports_typed_discharge_timeout_without_traceback(self):
@@ -2110,7 +2110,7 @@ class KeeperDischargeTimeoutTests(unittest.TestCase):
                 self.assertEqual(2, runner.cli())
             self.assertIn("autocode: Harness keeper discharge did not finish within its bound", stderr.getvalue())
             self.assertNotIn("Traceback", stderr.getvalue())
-            fixture["keeper"].wait.assert_called_once_with(timeout=8)
+            fixture["keeper"].wait.assert_called_once_with(timeout=supervision.KEEPER_CLEANUP_WAIT_SECONDS)
             self.assert_no_keeper_replacement_or_signal(fixture)
 
 
@@ -2888,3 +2888,187 @@ class HostRestartObservationTests(unittest.TestCase):
         self.assertNotIn(
             "boot_ended", supervision.observe({"schema": 1, "nonce": "a" * 32, "receipt": "/missing", **current})
         )
+
+
+class KeeperCleanupBoundAndFastPathTests(unittest.TestCase):
+    """#4422: 30s keeper cleanup wait bound without double-waiting, and fast-path reaped discharge."""
+
+    def test_keeper_cleanup_wait_bound_is_30s_and_finally_does_not_double_wait(self):
+        self.assertEqual(30, supervision.KEEPER_CLEANUP_WAIT_SECONDS)
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            receipt_path = root / "receipt.json"
+            owner = {"pid": 5001, "birth_identity": 1.0}
+            keeper_id = {"pid": 5002, "birth_identity": 2.0}
+            provider_id = {"pid": 5003, "birth_identity": 3.0}
+
+            from unittest.mock import Mock
+
+            fake_keeper = Mock(spec=["pid", "returncode", "poll", "wait", "kill", "terminate"])
+            fake_keeper.pid = 5002
+            fake_keeper.returncode = None
+            fake_keeper.poll.return_value = None
+
+            fake_child = Mock(spec=["pid", "returncode", "poll", "wait", "kill", "terminate"])
+            fake_child.pid = 5003
+            fake_child.returncode = 0
+            fake_child.poll.side_effect = [None, 0, 0]
+
+            now_val = [100.0]
+
+            def fake_monotonic():
+                return now_val[0]
+
+            def wait_timeout(timeout=None):
+                now_val[0] += float(timeout or 0)
+                raise subprocess.TimeoutExpired(["keeper"], timeout)
+
+            fake_keeper.wait.side_effect = wait_timeout
+
+            def popen_side_effect(cmd, **_kw):
+                if "autocode_supervision_keeper.py" in str(cmd):
+                    return fake_keeper
+                return fake_child
+
+            armed_receipt = {
+                "phase": "armed",
+                "cause": None,
+                "cleanup_error": None,
+                "session_boundary": "linux-setsid-notify-v1",
+            }
+            stopped_direct = []
+
+            with (
+                patch.object(supervision.time, "monotonic", side_effect=fake_monotonic),
+                patch.object(supervision.subprocess, "Popen", side_effect=popen_side_effect),
+                patch.object(supervision, "_identity", side_effect=[owner, keeper_id, provider_id]),
+                patch.object(supervision, "_send"),
+                patch.object(
+                    supervision,
+                    "_read_line",
+                    side_effect=lambda _fd, _dl: {"armed": json.loads("{}")} if False else None,
+                ),
+            ):
+                # Patch _read_line dynamically to echo the generated launch nonce
+                sent_nonces = []
+
+                def record_send(_fd, msg):
+                    if "metadata" in msg:
+                        sent_nonces.append(msg["metadata"]["nonce"])
+
+                with (
+                    patch.object(supervision, "_send", side_effect=record_send),
+                    patch.object(supervision, "_read_line", side_effect=lambda _fd, _dl: {"armed": sent_nonces[0]}),
+                    patch.object(supervision, "receipt", return_value=armed_receipt),
+                    patch.object(supervision.processes, "live_processes", return_value=[keeper_id]),
+                    patch.object(supervision.threading, "Thread", return_value=Mock(spec=["start", "join"])),
+                    patch.object(supervision, "_stop_direct", side_effect=stopped_direct.append),
+                    patch.object(supervision.os, "write", return_value=1),
+                ):
+                    with self.assertRaisesRegex(
+                        supervision.SupervisionError, "Keeper cleanup did not finish within its bound"
+                    ):
+                        with supervision.launch(
+                            ["echo", "ok"], receipt_path=receipt_path, timeout=60, start_new_session=True
+                        ):
+                            pass
+
+            # Normal exit waited 30s once; finally saw remaining_wait == 0 and called _stop_direct immediately!
+            fake_keeper.wait.assert_called_once_with(timeout=30)
+            self.assertEqual([fake_keeper], stopped_direct)
+
+    def test_fast_path_reaped_discharge_skips_stop_when_empty_and_runs_stop_when_survivor_remains(self):
+        import autocode_supervision_keeper as keeper_mod
+
+        for survivor in (False, True):
+            with self.subTest(survivor=survivor), tempfile.TemporaryDirectory() as temp:
+                receipt_path = Path(temp) / "receipt.json"
+                guardian = {"pid": os.getpid(), "birth_identity": 10.0, "group": os.getpid(), "session": os.getpid()}
+                provider = {"pid": 999991, "birth_identity": 20.0, "group": 999991, "session": 999991}
+                metadata = {
+                    "schema": 1,
+                    "nonce": "f" * 32,
+                    "owner": guardian,
+                    "keeper": guardian,
+                    "provider": provider,
+                    "receipt": str(receipt_path),
+                    "started_at": "2026-12-03T00:00:00Z",
+                }
+                alive = [True]
+                stop_calls = [0]
+                settled_calls = [0]
+                sampled_once = threading.Event()
+
+                class FastTree:
+                    enumeration_seconds = 0.0
+
+                    def __init__(self, *args, **kwargs):
+                        self.known = {provider["pid"]: provider}
+
+                    def admitted_sessions(self):
+                        return []
+
+                    def inventory(self):
+                        return list(self.known.values())
+
+                    def active_inventory(self):
+                        return list(self.known.values()) if alive[0] else []
+
+                    def sample(self, **_kw):
+                        sampled_once.set()
+                        return [provider] if alive[0] else ([provider] if survivor else [])
+
+                    def signal(self, rows, sig):
+                        pass
+
+                    def stop(self, _obs):
+                        stop_calls[0] += 1
+
+                def fake_settled(tree, notify=False):
+                    settled_calls[0] += 1
+                    return tree.sample(notify=notify)
+
+                control_r, control_w = os.pipe()
+                ack_r, ack_w = os.pipe()
+                outcomes = []
+                try:
+                    with (
+                        patch.object(keeper_mod, "KeeperTree", FastTree),
+                        patch.object(keeper_mod.processes, "settled_sample", side_effect=fake_settled),
+                        patch.object(keeper_mod.processes, "process_table", return_value={os.getpid(): guardian}),
+                        patch.object(
+                            keeper_mod.processes,
+                            "live_processes",
+                            side_effect=lambda rows: [r for r in rows if r == guardian or (r == provider and alive[0])],
+                        ),
+                    ):
+                        t = threading.Thread(target=lambda: outcomes.append(keeper_mod.main(control_r, ack_w)))
+                        t.start()
+                        packet = {
+                            "metadata": metadata,
+                            "deadline": None,
+                            "timing": keeper_timing(None),
+                            "cleanup_policy": "freeze_tree",
+                        }
+                        os.write(control_w, (json.dumps(packet) + "\n").encode())
+                        self.assertEqual(
+                            {"armed": metadata["nonce"]}, supervision._read_line(ack_r, time.monotonic() + 5)
+                        )
+                        self.assertTrue(sampled_once.wait(5))
+                        # Caller reaps provider, then sends controller_finished
+                        alive[0] = False
+                        os.write(control_w, (json.dumps({"finished": metadata["nonce"]}) + "\n").encode())
+                        t.join(timeout=5)
+                        self.assertFalse(t.is_alive())
+                    self.assertEqual([0], outcomes)
+                    saved = json.loads(receipt_path.read_text())
+                    self.assertEqual(
+                        ("stopped", "controller_finished", None),
+                        (saved["phase"], saved["cause"], saved["cleanup_error"]),
+                    )
+                    self.assertEqual(1 if survivor else 0, stop_calls[0])
+                finally:
+                    for fd in (control_r, control_w, ack_r, ack_w):
+                        with contextlib.suppress(OSError):
+                            os.close(fd)

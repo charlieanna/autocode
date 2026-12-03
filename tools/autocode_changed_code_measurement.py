@@ -383,6 +383,21 @@ def mutation_envelope(report, *, source_revision, proof_context, receipts, root)
     result = {"source_revision": source_revision, "proof_context": proof_context, "files": []}
     if not isinstance(report, dict) or not isinstance(report.get("files"), list):
         return result
+    no_sites = report.get("no_sites") is True and report.get("collected") is not True
+    if (
+        report.get("collected") is not True
+        and not no_sites
+        and not any(
+            isinstance(file, dict)
+            and isinstance(file.get("mutants"), list)
+            and any(
+                isinstance(row, dict) and row.get("outcome") in ("timeout", "unsupported", "error")
+                for row in file["mutants"]
+            )
+            for file in report["files"]
+        )
+    ):
+        return result
     outputs = {}
     for receipt in receipts if isinstance(receipts, (list, tuple)) else ():
         if isinstance(receipt, dict) and isinstance(receipt.get("output"), str):
@@ -444,5 +459,6 @@ def mutation_envelope(report, *, source_revision, proof_context, receipts, root)
             if entry["outcome"] == "not_run" and row.get("outcome") in ("timeout", "unsupported", "error"):
                 entry["outcome"] = row["outcome"]
             made.append(entry)
-        result["files"].append({"path": file.get("path"), "sha256": file.get("sha256"), "mutants": made})
+        if eligible or made or (no_sites and not file["mutants"] and isinstance(file.get("sha256"), str)):
+            result["files"].append({"path": file.get("path"), "sha256": file.get("sha256"), "mutants": made})
     return result

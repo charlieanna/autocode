@@ -170,6 +170,42 @@ class CheckRefsTests(unittest.TestCase):
             with self.subTest(ref=ref):
                 self.assertFalse(check_refs.runner_receipt(workspace, ref))
 
+    def test_current_proof_resolves_and_tidies_only_when_current_proof_exists(self):
+        workspace = self.workspace()
+        proof_file = str(workspace / ".autocode/runs/r/regression/proof-01/verification.json")
+        report = self.report(["proof:current"])
+        report["end_to_end_result"]["evidence_refs"] = ["proof:current"]
+        report["end_to_end_result"]["technical_result"] = {
+            "status": "PASS",
+            "summary": "Flow",
+            "evidence_refs": ["proof:current"],
+        }
+        report["milestone_results"][0]["evidence_refs"] = ["proof:current"]
+        with self.assertRaisesRegex(ValueError, "Evidence proof:current requires a current runner regression proof"):
+            check_refs.resolve(self.report(["proof:current"]))
+        resolved = check_refs.resolve(report, current_proof=proof_file)
+        self.assertEqual([proof_file], resolved["criterion_results"][0]["evidence_refs"])
+        self.assertEqual([proof_file], resolved["milestone_results"][0]["evidence_refs"])
+        self.assertEqual([proof_file], resolved["end_to_end_result"]["evidence_refs"])
+        self.assertEqual([proof_file], resolved["end_to_end_result"]["technical_result"]["evidence_refs"])
+
+        with_extra = self.report(["proof:current", "README.md"])
+        self.assertEqual([], check_refs.public_unbound_files(with_extra, workspace, current_proof=True))
+        self.assertEqual(
+            [("AC1", "proof:current"), ("AC1", "README.md")],
+            check_refs.public_unbound_files(with_extra, workspace, current_proof=False),
+        )
+        record = {"stage": "tester"}
+        check_refs.tidy_tester_citations(record, with_extra, workspace, {}, current_proof=True)
+        self.assertEqual(["proof:current"], with_extra["criterion_results"][0]["evidence_refs"])
+        self.assertEqual([{"criterion": "AC1", "ref": "README.md"}], record["dropped_evidence_refs"])
+
+        # Without a current proof, proof:current is never silently dropped beside check:1; resolve still refuses it.
+        stale = self.report(["check:1", "proof:current"])
+        self.assertEqual([], check_refs.drop_unverified_extras(stale, workspace, current_proof=False))
+        with self.assertRaisesRegex(ValueError, "Evidence proof:current requires a current runner regression proof"):
+            check_refs.resolve(stale, current_proof=None)
+
 
 if __name__ == "__main__":
     unittest.main()

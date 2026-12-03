@@ -63,7 +63,9 @@ try:
     from . import autocode_acceptance_verification_retry as verification_retry
     from . import autocode_check_outcome as check_outcome
     from . import autocode_go_test_prerequisites as go_prerequisites
+    from . import autocode_guard_tests as guard_tests
     from . import autocode_handoff_dedup as handoff
+    from . import autocode_plan_environment as plan_environment
     from . import autocode_project_kinds as project_kinds
     from . import autocode_run_status as run_status
     from . import autocode_source_binding as source_binding
@@ -83,7 +85,9 @@ except ImportError:
     import autocode_acceptance_verification_retry as verification_retry
     import autocode_check_outcome as check_outcome
     import autocode_go_test_prerequisites as go_prerequisites
+    import autocode_guard_tests as guard_tests
     import autocode_handoff_dedup as handoff
+    import autocode_plan_environment as plan_environment
     import autocode_project_kinds as project_kinds
     import autocode_run_status as run_status
     import autocode_source_binding as source_binding
@@ -184,28 +188,30 @@ def _package_framework(ws_path: Path) -> str | None:
         *(data.get("dependencies") or {}),
         *(data.get("devDependencies") or {}),
     }
-    for name in ("vitest", "jest", "mocha"):
-        if name in deps:
-            return name
     script = (data.get("scripts") or {}).get("test")
     if isinstance(script, str):
+        if "node --test" in script or "node -test" in script:
+            return "node"
         for name in ("vitest", "jest", "mocha"):
             if name in script:
                 return name
-        if "node --test" in script or "node -test" in script:
-            return "node"
+    for name in ("vitest", "jest", "mocha"):
+        if name in deps:
+            return name
     return None
 
 
 def _workspace_framework(state: RunState) -> str | None:
     settings = state.get("settings") or {}
-    explicit = settings.get("test_command")
+    explicit = settings.get("test_command") or (settings.get("regression") or {}).get("test_command")
     ws = state.get("workspace")
     ws_path = Path(ws) if ws and Path(ws).is_dir() else None
     if isinstance(explicit, str) and explicit.strip():
         found = _run_framework({"command": explicit}, ws_path)
         if found:
             return found
+    if planned := plan_environment.planned_framework(state):
+        return planned.name
     if ws_path is not None:
         detected = detect_framework(ws_path)
         if detected is not None:
@@ -820,6 +826,12 @@ def apply(
                 "The independent review found defects in the protected acceptance tests. "
                 "Modify the defective tests so they prove the exact approved criteria (or report "
                 "host-bound untestable cases in cannot_write); unchanged files do not repair them."
+            )
+        if modified := guard_tests.modified_guards(state, workspace):
+            listed = ", ".join(f"{row['file']}::{row['qualname']} ({row['case_id']})" for row in modified)
+            raise TestsNeedRewriting(
+                f"Existing approved guard: function(s) were modified or deleted: {listed}. "
+                "Leave original guard: functions untouched and add one focused new test function for the gap."
             )
         run = (run_tests or (lambda tests: {"error": "no test runner was given"}))(files)
         if check_outcome.classify(run)["reason"] != check_outcome.RUNNER_NOT_STARTED:

@@ -319,6 +319,7 @@ def get_or_join(
     *,
     progress: Any = None,
     persist: Any = None,
+    allow_timed_out: bool = False,
 ) -> dict[str, Any] | None:
     """Retrieve the early baseline result if completed/matching, wait if in-flight, or discard."""
     run_dir_key = str(Path(run_dir).resolve())
@@ -372,12 +373,54 @@ def get_or_join(
                 state.pop("active_runner_check", None)
             return None
 
-        # A timed-out early run is not reused
+        # A timed-out early run is reused only as negative settled-timeout evidence when requested (#4457).
         if handle.timed_out:
             check = state.get("active_runner_check")
             if isinstance(check, dict) and check.get("stage") == STAGE:
                 state.pop("active_runner_check", None)
-            return None
+            if (
+                not allow_timed_out
+                or handle.sha256 is None
+                or not Path(handle.path).is_file()
+                or util.file_hash(handle.path) != handle.sha256
+            ):
+                return None
+            settled_key = util.digest(
+                {key: binding.get(key) for key in ("base", "command", "framework", "base_patch", "timeout")}
+            )
+            entry = {"path": str(handle.path), "sha256": handle.sha256}
+            cached = regression_state.mapping(state)
+            timeouts = dict(cached.get("settled_timeouts") or {})
+            timeouts[settled_key] = entry
+            regression_state.write_settled_timeouts(state, timeouts, base_record=cached)
+            state.setdefault("regression_settled_timeouts", {})[settled_key] = dict(entry)
+            stage_record = {
+                "stage": STAGE,
+                "role": "runner",
+                "iteration": state.get("iteration"),
+                "started_at": handle.started_at,
+                "finished_at": handle.finished_at or util.now(),
+                "runner_owned": True,
+                "exit_code": 0,
+                "engine": "runner",
+                "duration_seconds": handle.duration_seconds,
+                "started_early": True,
+                "metrics": {
+                    "provider_tokens": {
+                        "input_tokens": 0,
+                        "cached_input_tokens": 0,
+                        "output_tokens": 0,
+                        "reasoning_output_tokens": 0,
+                    }
+                },
+                "summary": f"Early base suite {handle.result['health']}",
+                "output": str(handle.path),
+            }
+            state.setdefault("stages", []).append(stage_record)
+            state.setdefault("history", []).append(stage_record)
+            if persist is not None:
+                persist(Path(run_dir) / "state.json", state)
+            return handle.result
 
         # Verify artifact integrity
         if util.file_hash(handle.path) != handle.sha256 or not schedule.intact(

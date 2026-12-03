@@ -4,6 +4,7 @@ import base64
 import binascii
 import json
 import os
+import shlex
 import sys
 from pathlib import Path
 
@@ -60,3 +61,36 @@ def _plan(encoded):
     if mode not in ("raw", "conservative"):
         raise ValueError("Invalid prepared capture batch plan")
     return {"mode": mode, "commands": plan["commands"], "directory": plan["directory"]}
+
+
+def rebind_for_tree(command: str, tree: str | Path) -> str:
+    """Aim a prepared capture batch command at ``tree``'s own ``.autocode/evidence`` directory."""
+    if not isinstance(command, str) or "\n" in command or "\r" in command:
+        return command
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return command
+    if len(words) != 3:
+        return command
+    helper = Path(__file__).resolve().with_name("autocode_ready_capture_batch.py")
+    tree_path = Path(tree)
+    try:
+        script = Path(words[1]).resolve()
+        if script not in {helper, (tree_path / "tools" / "autocode_ready_capture_batch.py").resolve()}:
+            return command
+        plan = _plan(words[2])
+    except (OSError, ValueError):
+        return command
+    if ".autocode" not in Path(plan["directory"]).parts:
+        return command
+    rebound = {
+        "mode": plan["mode"],
+        "commands": plan["commands"],
+        "directory": str(tree_path / ".autocode" / "evidence"),
+    }
+    raw = json.dumps(rebound, separators=(",", ":")).encode()
+    if len(raw) > MAX_PLAN_BYTES:
+        return command
+    encoded = base64.urlsafe_b64encode(raw).decode("ascii")
+    return shlex.join([words[0], words[1], encoded])

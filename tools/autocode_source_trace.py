@@ -53,6 +53,7 @@ try:
     from . import autocode_prompts as prompts
     from . import autocode_requirement_cues as cues
     from . import autocode_saved_names as saved_names
+    from . import autocode_source_log as source_log
     from . import autocode_source_metadata as source_metadata
     from . import autocode_util as util
     from .autocode_requirement_coverage import requirement_coverage_text
@@ -63,9 +64,12 @@ except ImportError:
     import autocode_prompts as prompts
     import autocode_requirement_cues as cues
     import autocode_saved_names as saved_names
+    import autocode_source_log as source_log
     import autocode_source_metadata as source_metadata
     import autocode_util as util
     from autocode_requirement_coverage import requirement_coverage_text
+
+FRAMING_HEADERS = (source_log.PERSON_HEADER, source_log.CONVERSATION_HEADER)
 
 KEY = "source_trace"
 TRACE_VERSION = 1
@@ -155,11 +159,52 @@ def quoted(quote, text) -> bool:
     return needle in " ".join(re.sub(r"(?m)^[ \t]*>[ \t]?", " ", raw).split())
 
 
+def is_framing_quote(quote: str) -> bool:
+    """Whether ``quote`` copies AutoCode's own conversation framing header rather than user text (#4486)."""
+    words = str(quote or "").split()
+    if len(words) < 6:
+        return False
+    normalized = " ".join(words)
+    return any(quoted(quote, header) for header in FRAMING_HEADERS) or normalized.startswith(
+        tuple(" ".join(header.split()) for header in FRAMING_HEADERS)
+    )
+
+
+def _valid_human_citation(citation, by_id) -> bool:
+    if not isinstance(citation, dict) or set(citation) != {"source_id", "quote"}:
+        return False
+    source = by_id.get(citation.get("source_id"))
+    quote = str(citation.get("quote", "")).strip()
+    return source is not None and bool(quote) and not is_framing_quote(quote) and quoted(quote, source["text"])
+
+
+def strip_framing_citations(contract, records) -> None:
+    """Rule 8 mechanical cleanup: strip extra framing-header citations when a criterion already cites human text."""
+    if not isinstance(contract, dict) or contract.get(KEY) is not None:
+        return
+    by_id = {row["id"]: row for row in records}
+    for row in contract.get("acceptance_criteria") or []:
+        citations = row.get("sources") if isinstance(row, dict) else None
+        if not isinstance(citations, list) or not any(_valid_human_citation(c, by_id) for c in citations):
+            continue
+        row["sources"] = [
+            citation
+            for citation in citations
+            if not (
+                isinstance(citation, dict)
+                and set(citation) == {"source_id", "quote"}
+                and isinstance(citation.get("quote"), str)
+                and is_framing_quote(citation["quote"])
+            )
+        ]
+
+
 def check_citations(body, records):
     """Every criterion citation names a live source and quotes it exactly.
 
     Names every failing criterion at once (#3054), so one repair can fix them all."""
     by_id = {row["id"]: row for row in records}
+    unsealed = body.get(KEY) is None
     failures = []
     for row in body.get("acceptance_criteria") or []:
         citations = row.get("sources")
@@ -175,7 +220,12 @@ def check_citations(body, records):
                 continue
             source = by_id.get(citation.get("source_id"))
             quote = str(citation.get("quote", "")).strip()
-            if source is None or not quote or not quoted(quote, source["text"]):
+            if unsealed and quote and is_framing_quote(quote):
+                failures.append(
+                    f"Criterion {row.get('id')} cites AutoCode's conversation framing header in "
+                    f"{citation.get('source_id')}; quote the person's own words instead"
+                )
+            elif source is None or not quote or not quoted(quote, source["text"]):
                 hint = " (no such sentence id)" if SENTENCE_ID.match(quote) else ""
                 failures.append(
                     f"Criterion {row.get('id')} cites {citation.get('source_id')} without quoting it verbatim{hint}"
@@ -486,7 +536,7 @@ def _coverage_errors(body, records, out_of_scope, *, coverage_records=None):
                     f"{record['id']} sentence is both covered and out of scope "
                     f"(criterion(s) {criterion_ids}; reason(s) {reason_text}): {sentence[:80]!r}"
                 )
-            elif not covered and not excluded_here:
+            elif not covered and not excluded_here and not is_framing_quote(sentence):
                 errors.append(f"{record['id']} sentence is neither cited nor out of scope: {sentence[:80]!r}")
     # Exclusions stay bound to the full authenticated inventory, even when a
     # new workflow turn scopes the obligations being checked to later sources.
@@ -545,6 +595,8 @@ def sentence_rows(state: RunState, records, requirement_rows=(), criteria=None):
     rows = []
     for record in _coverage_scoped(_turn_scoped(state, records)):
         for number, sentence in enumerate(cues.sentences(record["text"]), 1):
+            if is_framing_quote(sentence):
+                continue
             row = {
                 "id": f"{record['id']}#{number}",
                 "source_id": record["id"],
@@ -588,6 +640,7 @@ def resolve_sentence_ids(contract, records):
                 citation["quote"] = sentences[int(match["number"]) - 1]
         if isinstance(row.get("sources"), list):
             row["sources"] = _without_repeats(row["sources"])
+    strip_framing_citations(contract, records)
 
 
 def _without_repeats(citations):
@@ -628,7 +681,7 @@ def uncited_sentences(state: RunState, body, records):
         rows += [
             {"source_id": record["id"], "sentence": sentence}
             for sentence in cues.sentences(record["text"])
-            if not _covered(sentence, quotes, spans=True)
+            if not is_framing_quote(sentence) and not _covered(sentence, quotes, spans=True)
         ]
     return rows
 
@@ -742,6 +795,7 @@ def reviewed(state: RunState, body, trace, record, records):
         raise ValueError("A source trace requires the actual Plan Reviewer execution evidence")
     if output.is_symlink() or not output.is_file():
         raise ValueError("A source trace requires the actual Plan Reviewer report")
+    check_citations(body, records)
     out_of_scope = _normalize_entries(trace.get("out_of_scope"), "out_of_scope", records)
     waivers = _normalize_entries(trace.get("negation_waivers"), "negation_waivers", records)
     normalized = {"out_of_scope": out_of_scope, "negation_waivers": waivers}

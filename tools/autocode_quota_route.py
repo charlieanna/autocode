@@ -438,6 +438,7 @@ def question(
     role = attempt["role"]
     job = roles.screen_name(attempt.get("stage") or role, state)
     settings = state.get("settings") or {}
+    backend = role_route.provider(settings, role)
     current = current or ((settings.get("roles") or {}).get(role) or {}).get("model")
     stopped_on = attempt.get("model") or current
     asked = {
@@ -446,7 +447,7 @@ def question(
         "why": (
             f"The {job} stopped on {stopped_on}: its provider reported the quota, usage limit or "
             "credits used up. AutoCode never switches models on its own. Name a model for the "
-            f"same engine ({engine(settings, role)}) that does not share its producer's or "
+            f"same engine ({backend}) that does not share its producer's or "
             "checker's model family."
         ),
         "options": [],
@@ -457,7 +458,7 @@ def question(
         "route_role": role,
         "job": job,
         "current_model": current,
-        "engine": engine(settings, role),
+        "engine": backend,
         "cause": stop_cause(attempt.get("pause_status")) or "quota",
         "stopped_model": stopped_on,
     }
@@ -513,7 +514,7 @@ def question(
                 "compacted (summarized) the conversation to make it fit, so the response was not produced from the "
                 "whole handoff and is not accepted. An unchanged retry would send the same request. This stop "
                 "keeps the selected model. Name a model with a larger context window for the same engine "
-                f"({engine(settings, role)}) that passes the producer/checker independence rules, or set the attempt "
+                f"({backend}) that passes the producer/checker independence rules, or set the attempt "
                 "aside and give the job a smaller task (a narrower --package, or a split milestone). The attempt and "
                 "its usage remain retained."
             ),
@@ -537,7 +538,7 @@ def question(
                 "AutoCode never changes the model or token cap on its own."
                 + setting
                 + " Name a model with more output "
-                f"headroom for the same engine ({engine(settings, role)}) that passes the producer/checker "
+                f"headroom for the same engine ({backend}) that passes the producer/checker "
                 "independence rules. The incomplete attempt and its usage remain retained."
             ),
         )
@@ -572,7 +573,7 @@ def question(
         why=(
             f"The {job} stopped on {stopped_on}: its provider's content filter refused the response, "
             "and the same model is likely to refuse it again, so AutoCode does not replay it and never "
-            f"switches models on its own. Name a model for the same engine ({engine(settings, role)}), "
+            f"switches models on its own. Name a model for the same engine ({backend}), "
             "preferably from another provider, that does not share its producer's or checker's "
             "model family."
         ),
@@ -797,6 +798,7 @@ def cross_model_question(state: RunState) -> dict | None:
     row = rows[0]
     role = row["verifier"]
     settings = state.get("settings") or {}
+    backend = role_route.provider(settings, role)
     current = ((settings.get("roles") or {}).get(role) or {}).get("model")
     job = roles.screen_name(role, state)
     asked = {
@@ -805,7 +807,7 @@ def cross_model_question(state: RunState) -> dict | None:
         "why": (
             f"The {row['label']} route shares a model family ({row['problem']}). "
             f"A verifier never runs the model that produced the work it judges. "
-            f"Name a model for the same engine ({engine(settings, role)}) for the {job} "
+            f"Name a model for the same engine ({backend}) for the {job} "
             f"that does not share {row['producer_model']}'s family. "
             "AutoCode never switches models on its own."
         ),
@@ -817,7 +819,7 @@ def cross_model_question(state: RunState) -> dict | None:
         "route_role": role,
         "job": job,
         "current_model": current,
-        "engine": engine(settings, role),
+        "engine": backend,
         "cause": CROSS_CAUSE,
         "stopped_model": current,
     }

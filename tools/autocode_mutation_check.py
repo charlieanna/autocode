@@ -99,14 +99,21 @@ OUTCOMES = ("killed", "survived", "timeout", "not_run")
 NOT_PASSED = "not run: the proof did not pass"
 
 
-def record(note=None, files=(), *, collected=False, unavailable=None) -> dict:
+def record(note=None, files=(), *, collected=False, unavailable=None, no_sites=False) -> dict:
     result = {
         "collected": collected,
         "note": note,
         "limit_per_file": mutants.PER_FILE_LIMIT,
         "budget_seconds": BUDGET_SECONDS,
-        "files": list(files),
+        "files": [
+            {key: value for key, value in row.items() if (collected or no_sites) or key != "sha256"}
+            if isinstance(row, dict)
+            else row
+            for row in files
+        ],
     }
+    if no_sites:
+        result["no_sites"] = True
     if unavailable is not None:
         result["unavailable"] = unavailable
     return result
@@ -484,7 +491,11 @@ def _collect(
             row["sha256"] = hashlib.sha256(source).hexdigest()
         planned += [(row, target, source, times, mutant) for mutant in made]
     if not planned:
-        return record("no changed product line has a mutation site, so the mutation check ran no test", rows)
+        return record(
+            "no changed product line has a mutation site, so the mutation check ran no test",
+            rows,
+            no_sites=bool(rows),
+        )
     retained = {}
     if previous is not None:
         # The caller authenticates source, command, runtime and capture custody. A different selected-test

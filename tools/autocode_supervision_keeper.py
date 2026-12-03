@@ -53,6 +53,16 @@ class KeeperTree(processes.ProcessTree):
     def inventory(self):
         return list(self.known.values())
 
+    def _protected_pids(self) -> set[int]:
+        declarations = getattr(self, "declarations", None) or {}
+        return {
+            row["pid"]
+            for nested in declarations.values()
+            if isinstance(nested, dict)
+            for key in ("keeper", "provider")
+            if isinstance(row := nested.get(key), dict) and type(row.get("pid")) is int
+        }
+
     def admit(self, nested, owner):
         if (
             not isinstance(nested, dict)
@@ -414,14 +424,15 @@ def main(control, acknowledgement, external=None, checkout_lease=None):
                 value.update(phase="stopping", cause=cause)
                 triggered.set()
                 sample_wake.set()
-            if cause == "controller_finished" and external is not None:
-                return  # A normally exiting CLI discharges without signalling itself.
+            if cause == "controller_finished" and (external is not None or Observer(provider).poll() is not None):
+                return  # Normal discharge after caller reaped its provider skips redundant SIGSTOP/disk write (#4422).
 
             # Owner EOF and the hard deadline must not wait behind sampling or disk
             # writes. Recheck identities before signalling every recorded process.
             def signal_known(sig):
                 try:
-                    tree.signal(tree.inventory(), sig)
+                    targets = tree.active_inventory() if hasattr(tree, "active_inventory") else tree.inventory()
+                    tree.signal(targets, sig)
                 except BaseException as error:
                     monitor_error.append(type(error).__name__)
 
@@ -638,16 +649,19 @@ def main(control, acknowledgement, external=None, checkout_lease=None):
             remaining = [row for row in timed_sample("final") if row["pid"] != provider["pid"]]
             if remaining:
                 raise processes.ProcessError("CLI discharged with live child processes")
-        if not discharged and policy == "interrupt_root":
-            # A dead CLI's workers still have independent lifeline keepers. EOF
-            # lets them retain their pauses and settle even after the CLI itself
-            # was SIGKILLed. Root exit alone must not force-kill those keepers.
-            # A trigger's escalation clock is already running; do not restart it.
-            started = cleanup_started[0]
-            until = (time.monotonic() if started is None else started) + kill_after
-            while time.monotonic() < until and processes.settled_sample(tree, notify=False):
-                done.wait(0.02)
-        if not discharged:
+        elif reason[0] == "controller_finished" and Observer(provider).poll() is not None and not timed_sample("final"):
+            # Fast-path already-reaped discharge (#4422): one settled_sample confirmed zero survivors.
+            pass
+        else:
+            if policy == "interrupt_root":
+                # A dead CLI's workers still have independent lifeline keepers. EOF
+                # lets them retain their pauses and settle even after the CLI itself
+                # was SIGKILLed. Root exit alone must not force-kill those keepers.
+                # A trigger's escalation clock is already running; do not restart it.
+                started = cleanup_started[0]
+                until = (time.monotonic() if started is None else started) + kill_after
+                while time.monotonic() < until and processes.settled_sample(tree, notify=False):
+                    done.wait(0.02)
             tree.stop(Observer(provider))
         if listener is not None:
             until = time.monotonic() + 1

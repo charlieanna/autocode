@@ -367,6 +367,223 @@ class DraftPlanPromptTrimmingAndCompactionTests(unittest.TestCase):
             self.assertNotIn("contract", inv["prior_report"])
             self.assertEqual("Initial draft paused on base guard.", inv["prior_report"]["summary"])
 
+    def test_finalize_plan_report_check_and_final_token_reject_unresolved_without_questions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            (workspace / "app").mkdir()
+            (workspace / "app" / "parser.py").write_text("def parse_row(x):\n    return []\n")
+            (workspace / "tests").mkdir()
+            (workspace / "tests" / "test_parser.py").write_text("def test_parse_row_handles_empty():\n    pass\n")
+            state = _draft_state(workspace)
+            state["planning"] = {
+                "plan_review_calls": 2,
+                "final_token": None,
+                "reports": {
+                    "review_plan": {
+                        "report": {
+                            "concerns": [
+                                {
+                                    "id": "C1",
+                                    "concern": "Ambiguous empty-input behavior",
+                                    "blocking": True,
+                                    "requested_change": "Clarify empty input",
+                                    "acceptance_test": "test_parse_row_handles_empty",
+                                    "evidence_refs": ["app/parser.py:1"],
+                                }
+                            ]
+                        },
+                        "output": "r.json",
+                    }
+                },
+            }
+            spec = report_check.build_spec(
+                stage="finalize_plan", workspace=workspace, schema={"type": "object"}, state=state
+            )
+            self.assertEqual(["C1"], spec["concern_ids"])
+            body = _complete_body()
+            src_id = spec["sources"][0]["id"]
+            body["acceptance_criteria"][0]["sources"] = [{"source_id": src_id, "quote": f"{src_id}#1"}]
+            errs = report_check.check_report(
+                json.dumps(
+                    {
+                        "contract": body,
+                        "decisions": [{"concern_id": "C1", "resolved": False, "rationale": "Still unresolved"}],
+                    }
+                ),
+                spec=spec,
+            )
+            self.assertTrue(any("Unresolved planning decisions" in err for err in errs), errs)
+
+            missing_errs = report_check.check_report(json.dumps({"contract": body, "decisions": []}), spec=spec)
+            self.assertTrue(any("Every plan-review concern" in err for err in missing_errs), missing_errs)
+
+            # Also check stamp_final_token: bounced or question-bearing drafts do not stamp final_token.
+            lifecycle.install_draft(
+                state,
+                _complete_body(
+                    questions=[
+                        {
+                            "id": "Q1",
+                            "kind": "decision",
+                            "category": "requested_outcome",
+                            "question": "Return [] or None?",
+                            "why": "Changes API",
+                            "options": ["Return []", "Return None"],
+                            "proposed_default": "Return []",
+                        }
+                    ]
+                ),
+                origin="finalize_plan",
+            )
+            self.assertEqual("RESOLVER_PENDING", state["status"])
+            planner.stamp_final_token(state, {"C1"})
+            self.assertIsNone(state["planning"]["final_token"])
+
+            # Optionless technical decision or non-plan_defect naming M1 with milestones=[] is rejected pre-submit (#4468).
+            bad_q_body = _complete_body(
+                questions=[
+                    {
+                        "id": "Q-tech",
+                        "kind": "decision",
+                        "category": "technical",
+                        "question": "How should M1 run tests?",
+                        "why": "M1 command failed",
+                        "options": [],
+                        "proposed_default": "",
+                    }
+                ],
+                initial_kind="none",
+            )
+            bad_q_body["milestones"] = []
+            bad_q_body["technical_approach"] = []
+            with self.assertRaisesRegex(ValueError, "Technical question Q-tech"):
+                lifecycle.validate_body(state, bad_q_body)
+            m1_q_body = copy.deepcopy(bad_q_body)
+            m1_q_body["open_blocking_questions"] = [
+                {
+                    "id": "Q-m1",
+                    "kind": "decision",
+                    "category": "requested_outcome",
+                    "question": "Should M1 include the extra flag?",
+                    "why": "Scope",
+                    "options": ["Yes", "No"],
+                    "proposed_default": "No",
+                }
+            ]
+            with self.assertRaisesRegex(ValueError, "names milestone M1 while milestones=\\[\\]"):
+                lifecycle.validate_body(state, m1_q_body)
+            m1_errs = report_check.check_report(
+                json.dumps(
+                    {"contract": m1_q_body, "decisions": [{"concern_id": "C1", "resolved": False, "rationale": "r"}]}
+                ),
+                spec=spec,
+            )
+            self.assertTrue(any("names milestone M1 while milestones=[]" in err for err in m1_errs), m1_errs)
+
+            # Open-ended behavior/product questions with options=[] are also rejected pre-submit (#4476, #4482).
+            open_beh_body = copy.deepcopy(bad_q_body)
+            open_beh_body["open_blocking_questions"] = [
+                {
+                    "id": "Q-read-forms",
+                    "kind": "decision",
+                    "category": "behavior",
+                    "question": "How will C1 prove the read forms?",
+                    "why": "Plan proof incomplete",
+                    "options": [],
+                    "proposed_default": "",
+                }
+            ]
+            with self.assertRaisesRegex(
+                ValueError, "Question Q-read-forms cannot reach the person without at least two concrete options"
+            ):
+                lifecycle.validate_body(state, open_beh_body)
+            beh_errs = report_check.check_report(
+                json.dumps(
+                    {
+                        "contract": open_beh_body,
+                        "decisions": [{"concern_id": "C1", "resolved": False, "rationale": "r"}],
+                    }
+                ),
+                spec=spec,
+            )
+            self.assertTrue(any("Question Q-read-forms cannot reach the person" in err for err in beh_errs), beh_errs)
+
+    def test_draft_plan_report_check_normalizes_not_applicable_progressive_and_catches_invalid_two_slice_proposal(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            (workspace / "app").mkdir()
+            (workspace / "app" / "parser.py").write_text("def parse_row(x):\n    return []\n")
+            (workspace / "tests").mkdir()
+            (workspace / "tests" / "test_parser.py").write_text("def test_parse_row_handles_empty():\n    pass\n")
+            state = _draft_state(workspace)
+            spec = report_check.build_spec(
+                stage="draft_plan", workspace=workspace, schema={"type": "object"}, state=state
+            )
+            body = _complete_body()
+            src_id = spec["sources"][0]["id"]
+            body["acceptance_criteria"][0]["sources"] = [{"source_id": src_id, "quote": f"{src_id}#1"}]
+            ok_report = {
+                "contract": body,
+                "code_refs": ["app/parser.py:1"],
+                "requirement_trace": [],
+                "progressive_proposal": {
+                    "version": 0,
+                    "needed_because": "Not applicable — two-line fix.",
+                    "shared_decisions": [],
+                    "outstanding_criteria": [],
+                    "done_slices": [],
+                    "slices": [],
+                },
+            }
+            self.assertEqual([], report_check.check_report(json.dumps(ok_report), spec=spec))
+
+            bad_report = {
+                **ok_report,
+                "progressive_proposal": {
+                    "version": 1,
+                    "needed_because": "Real multi-slice attempt",
+                    "shared_decisions": [],
+                    "outstanding_criteria": [],
+                    "done_slices": [],
+                    "slices": [
+                        {
+                            "id": "S1",
+                            "intended_result": "First",
+                            "criterion_ids": ["AC1"],
+                            "paths": ["app"],
+                            "depends_on": [],
+                            "checks": [
+                                {
+                                    "id": "K1",
+                                    "method": "pytest tests/test_parser.py",
+                                    "relation": "contributes_to",
+                                    "criterion_ids": ["AC1"],
+                                }
+                            ],
+                            "tentative": False,
+                        },
+                        {
+                            "id": "S2",
+                            "intended_result": "Second",
+                            "criterion_ids": ["AC1"],
+                            "paths": ["app"],
+                            "depends_on": ["S1"],
+                            "checks": [
+                                {
+                                    "id": "K2",
+                                    "method": "sh -c 'test -z \"$(git status --porcelain app)\"'",
+                                    "relation": "fully_verify",
+                                    "criterion_ids": ["AC1"],
+                                }
+                            ],
+                            "tentative": True,
+                        },
+                    ],
+                },
+            }
+            errs = report_check.check_report(json.dumps(bad_report), spec=spec)
+            self.assertTrue(any("git status" in err for err in errs), errs)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -40,12 +40,14 @@ if TYPE_CHECKING:
 try:
     from . import autocode_captured_process as captured
     from . import autocode_codex_settings as codex_settings
+    from . import autocode_project_config as project_config
     from . import autocode_providers as providers
     from . import autocode_route_discovery as route_discovery
     from .providers import env_prep
 except ImportError:
     import autocode_captured_process as captured
     import autocode_codex_settings as codex_settings
+    import autocode_project_config as project_config
     import autocode_providers as providers
     import autocode_route_discovery as route_discovery
     from providers import env_prep
@@ -59,6 +61,9 @@ ORDER = (
     ("agy", "opencode", "agy", "Antigravity CLI"),
     ("gemini", "opencode", "gemini", "Gemini CLI"),
 )
+LABELS = {"opencode": "OpenCode", **{name: label for name, _engine, _provider, label in ORDER}}
+ENGINES = ("claude", "codex", "opencode", "kilocode", "agy", "gemini")
+CONNECTED = frozenset({"credentials_present"})
 EXECUTABLES = {"claude": "claude", "codex": "codex", "kilocode": "kilo", "agy": "agy", "gemini": "gemini"}
 # The subscriptions a new run takes before an installed OpenCode (owner decision 2026-12-02), in this order.
 SUBSCRIPTIONS_FIRST = ("claude", "codex")
@@ -66,6 +71,7 @@ SUBSCRIPTIONS_FIRST = ("claude", "codex")
 # scenario driver's fake runs): their fixture OpenCode stands in for the run's tool, and a real Claude Code or
 # Codex signed in on the developer's machine must never be handed a fixture run.
 OFF_SWITCH = "AUTOCODE_SUBSCRIPTION_FIRST"
+_ANOTHER = "pass --engine or --provider, or set default_provider in ~/.config/autocode/config.toml, to choose another"
 
 
 CHECK_TIMEOUT = env_prep.CONNECTION_TIMEOUT_SECONDS
@@ -207,7 +213,7 @@ def _not_connected(name, which, runner, workspace, resolve) -> str | None:
         if name == "claude":
             facade = resolve("claude")
             facade.check_forbidden_environment(workspace=workspace)
-            facade.login_check(workspace, run=runner)
+            facade.login_check(workspace, run=None if runner is _run else runner)
             return None
         if name == "codex":
             status = runner(["codex", "login", "status"])
@@ -234,3 +240,105 @@ def _not_connected(name, which, runner, workspace, resolve) -> str | None:
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
         return str(error).splitlines()[0]
     return f"{name} is not a connected backend"
+
+
+def _explicit_backend(target: str, origin: str, rows, *, named_reason: str) -> dict:
+    if rows is None:
+        return {"id": target, "label": LABELS.get(target, target), "reason": named_reason}
+    selected = next((row for row in rows if row["id"] == target), None)
+    if selected is not None and selected.get("connection_status") in CONNECTED:
+        return {"id": target, "label": selected.get("label") or LABELS.get(target, target), "reason": named_reason}
+    if selected is None:
+        next_step = f"check the configured provider name in {origin}"
+    elif selected.get("install_command"):
+        next_step = f"install it with `{selected['install_command']}`, then sign in"
+    else:
+        login = next(
+            (action["next_command"] for action in selected.get("actions", []) if action.get("id") == "login"),
+            None,
+        )
+        next_step = (
+            f"sign in with `autocode {' '.join(login)}`"
+            if login
+            else f"check {selected['label']} with `autocode connections check --provider {target}`"
+        )
+    return {
+        "id": None,
+        "label": None,
+        "reason": f"{origin} selects {target}, but it is not connected; {next_step}",
+        "configured_backend": target,
+    }
+
+
+def _choose_from_rows(rows) -> dict | None:
+    by_id = {row["id"]: row for row in rows}
+    opencode_row = by_id.get("opencode") or {}
+    opencode_installed = opencode_row.get("connection_status") not in (None, "unavailable")
+    if os.environ.get(OFF_SWITCH, "").strip().lower() != "off":
+        for name, _engine, _provider, label in ORDER:
+            if name not in SUBSCRIPTIONS_FIRST:
+                continue
+            if (by_id.get(name) or {}).get("connection_status") in CONNECTED:
+                where = (
+                    "a Claude or ChatGPT subscription runs a new task before OpenCode"
+                    if opencode_installed
+                    else "OpenCode is not installed"
+                )
+                return {
+                    "id": name,
+                    "label": by_id[name].get("label") or label,
+                    "reason": f"{label} is connected and is used when no default_provider is set ({where}); {_ANOTHER}",
+                }
+    if opencode_row.get("connection_status") in CONNECTED:
+        return {
+            "id": "opencode",
+            "label": opencode_row.get("label") or "OpenCode",
+            "reason": "OpenCode is installed and signed in",
+        }
+    absent = "OpenCode has no connected account" if opencode_installed else "OpenCode is not installed"
+    for name, _engine, _provider, label in ORDER:
+        if (by_id.get(name) or {}).get("connection_status") in CONNECTED:
+            return {
+                "id": name,
+                "label": by_id[name].get("label") or label,
+                "reason": f"{label} is connected and is used when no default_provider is set ({absent}); {_ANOTHER}",
+            }
+    return None
+
+
+def new_runs(workspace=".", *, rows=None, choose=None, raise_config_error=False) -> dict | None:
+    """The backend a new run in ``workspace`` that names none takes, or None when none is connected (#4440).
+
+    Evaluates in the runner's order:
+    1. ``project_config.read(workspace)`` ``engine`` across ``ENGINES``;
+    2. ``providers.default_choice()`` (``AUTOCODE_PROVIDER`` or ``default_provider`` in user config);
+    3. ``SUBSCRIPTIONS_FIRST`` -> ``opencode`` -> remaining ``ORDER``, reusing already-probed ``rows`` when
+       given (or ``choose`` when overridden) so ``setup`` and ``connections`` agree without probing twice.
+    """
+    if workspace is not None:
+        try:
+            engine = project_config.read(workspace).get("engine", (None, None))[0]
+        except (OSError, ValueError):
+            engine = None
+        if isinstance(engine, str) and engine in ENGINES:
+            return _explicit_backend(
+                engine,
+                "the project's engine setting",
+                rows,
+                named_reason="the project's engine setting names it",
+            )
+    try:
+        default, origin = providers.default_choice()
+    except (OSError, ValueError) as error:
+        if raise_config_error:
+            raise
+        return {"id": None, "label": None, "reason": f"your AutoCode config could not be read: {error}"}
+    if origin != "built-in default":
+        return _explicit_backend(default, origin, rows, named_reason=f"named by {origin}")
+    if rows is not None:
+        return _choose_from_rows(rows)
+    chosen = choose() if choose is not None else globals()["choose"](workspace=workspace)
+    if chosen is None:
+        return None
+    label = chosen.get("label") or LABELS.get(chosen["id"], chosen["id"])
+    return {"id": chosen["id"], "label": label, "reason": chosen.get("reason", "")}

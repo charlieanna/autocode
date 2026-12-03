@@ -34,21 +34,28 @@ Pure helpers over paths, frameworks and receipts: nothing here runs a command.
 
 from __future__ import annotations
 
-from pathlib import PurePosixPath
+import shlex
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 try:
     from . import autocode_command_receipt as command_receipt
+    from . import autocode_node_tests as node_tests
+    from . import autocode_npm_scripts as npm_scripts
     from . import autocode_package_scope as package_scope
     from . import autocode_project_kinds as project_kinds
     from . import autocode_source_binding as source_binding
     from . import autocode_verification_commands as verification_commands
+    from .autocode_test_framework import Framework
 except ImportError:
     import autocode_command_receipt as command_receipt
+    import autocode_node_tests as node_tests
+    import autocode_npm_scripts as npm_scripts
     import autocode_package_scope as package_scope
     import autocode_project_kinds as project_kinds
     import autocode_source_binding as source_binding
     import autocode_verification_commands as verification_commands
+    from autocode_test_framework import Framework
 
 ROOT = ""
 
@@ -92,10 +99,38 @@ def test_suites(root, root_framework, tests, detect_in, *, is_code=None) -> tupl
     """
     tests = sorted(tests)
     framework = package_scope.for_tests(root, root_framework, tests, detect_in) or root_framework
+    code_tests = [test for test in tests if is_code is None or is_code(test)]
+    node_imported = (
+        set(node_tests.test_files(root, code_tests))
+        if root is not None and code_tests and Path(root).is_dir()
+        else set()
+    )
+    if (
+        framework is not None
+        and framework.name in ("vitest", "jest", "mocha")
+        and node_imported
+        and set(code_tests) <= node_imported
+    ):
+        pkg_dir = getattr(framework, "directory", None)
+        inner_fw = getattr(framework, "inner", None) or framework
+        pkg_root = Path(root) / pkg_dir if pkg_dir else Path(root)
+        local_files = package_scope.inside(pkg_dir, sorted(node_imported)) if pkg_dir else sorted(node_imported)
+        keep_suite = inner_fw.suite == "npm test --silent" or (
+            npm_scripts.find_local_bin(pkg_root, inner_fw.name) is not None
+        )
+        node_suite = inner_fw.suite if keep_suite else "node --test " + " ".join(map(shlex.quote, local_files))
+        rebound = Framework("node", node_suite, node_files=local_files)
+        if pkg_dir:
+            rebound = package_scope.PackageFramework(rebound, pkg_dir)
+        return rebound, [], []
     stray = [
         test
         for test in tests
-        if (is_code is None or is_code(test)) and verification_commands.cannot_run(framework, [test])
+        if (is_code is None or is_code(test))
+        and (
+            verification_commands.cannot_run(framework, [test])
+            or (framework is not None and framework.name in ("vitest", "jest", "mocha") and test in node_imported)
+        )
     ]
     if framework is None or not stray:
         return framework, [], []

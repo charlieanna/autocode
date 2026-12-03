@@ -42,6 +42,39 @@ except ImportError:
     import autocode_requirements_review as requirements_review
 
 KEY: Final = "source_log"
+PERSON_HEADER: Final = (
+    "The person's earlier messages about this task, in order, as they wrote them. Where they agree to something "
+    "the agent said, the whole conversation is in outer_agent_context."
+)
+CONVERSATION_HEADER: Final = (
+    "The conversation that led to this request, as it happened. The person's messages are theirs; what the agent "
+    "said is a suggestion, not a decision, unless the person agreed to it."
+)
+
+
+def split_framed_task(task: str) -> list[tuple[str, str]] | None:
+    """Split an agent-step conversation-framed task into ``(kind, text)`` human source records.
+
+    Returns ``None`` when ``task`` carries no ``PERSON_HEADER`` framing block.
+    """
+    marker = f"\n\n{PERSON_HEADER}\n\n"
+    if not isinstance(task, str) or marker not in task:
+        return None
+    brief, framed = task.split(marker, 1)
+    rows: list[tuple[str, str]] = []
+    if brief.strip():
+        rows.append(("task", brief.strip()))
+    messages: list[str] = []
+    for line in framed.strip().splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith("Person:"):
+            messages.append(stripped[len("Person:") :].strip())
+        elif messages:
+            messages[-1] += "\n" + line
+    for message in messages:
+        if message.strip():
+            rows.append(("conversation_user", message.strip()))
+    return rows or None
 
 
 def _record(ident, kind, text):
@@ -66,14 +99,19 @@ def _append_linked_issues(state: RunState, parent_id: str, text: str) -> None:
     state[KEY].extend(linked_designs.fetch_linked_records(workspace, parent_id, text, existing_ids=seen))
 
 
+def task_pairs(task) -> list[tuple[str, str]]:
+    """``(kind, text)`` pairs for a run's initial task without UTF-8 digest encoding."""
+    texts = conversation.task_user_texts(task) if task else None
+    if texts is not None:
+        return [("conversation_user", text) for text in texts if text]
+    if (framed := split_framed_task(task)) is not None:
+        return framed
+    return [("task", task)] if task else []
+
+
 def task_records(task):
     """The records a run's initial task seeds, in the same projection sources() used."""
-    texts = conversation.task_user_texts(task) if task else None
-    return [
-        _record(f"task:{i}", "conversation_user" if texts is not None else "task", text)
-        for i, text in enumerate(texts if texts is not None else [task])
-        if text
-    ]
+    return [_record(f"task:{i}", kind, text) for i, (kind, text) in enumerate(task_pairs(task))]
 
 
 def seed(state: RunState):

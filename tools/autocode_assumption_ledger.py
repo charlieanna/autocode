@@ -34,9 +34,11 @@ if TYPE_CHECKING:
     from .autocode_run_state import RunState
 
 try:
+    from . import autocode_agent_context as agent_context
     from . import autocode_code_citations as code_citations
     from .autocode_user_authority import saved_user_basis
 except ImportError:
+    import autocode_agent_context as agent_context
     import autocode_code_citations as code_citations
     from autocode_user_authority import saved_user_basis
 
@@ -50,10 +52,13 @@ ASSUMPTION_CATEGORIES = (
     "technical",
     "other",
 )
+# Protected boundaries may never be assumed even when outer_agent_context mentions them.
+PROTECTED_CATEGORIES = frozenset({"cost", "quota", "permission", "external_side_effect"})
 # A choice in one of these categories changes cost, quota, permissions, external
 # side effects, or the user's literal requested outcome. It may never be silently
 # inferred from convention, and it may never be bulk-delegated.
-NON_INFERABLE_CATEGORIES = frozenset({"cost", "quota", "permission", "external_side_effect", "requested_outcome"})
+NON_INFERABLE_CATEGORIES = PROTECTED_CATEGORIES | frozenset({"requested_outcome"})
+OUTER_CONTEXT_REF = "outer_agent_context"
 # Who confirms an assumption. Only an engineering convention may rest on the code; every other
 # category is the person's to confirm. Delegation keeps its own, narrower set above.
 CONVENTION_CATEGORIES = frozenset({"technical"})
@@ -137,6 +142,36 @@ def cites_person(state: RunState):
     return lambda ref: saved_user_basis(state, "user_answer", ref) or saved_user_basis(state, "user_feedback", ref)
 
 
+def grounds_in_agent_context(row: dict, agent_context_text: str | None) -> bool:
+    """True when ``row`` cites ``outer_agent_context`` or a verbatim substring of ``agent_context_text`` (#4481).
+
+    Protected categories (cost, quota, permission, external_side_effect) are never grounded as assumptions.
+    Context-grounded assumptions still go through ``unconfirmed`` so the person confirms them on the
+    Requirements summary before planning rather than re-answering separate open_questions.
+    """
+    if not isinstance(agent_context_text, str) or not agent_context_text.strip():
+        return False
+    if row.get("category") in PROTECTED_CATEGORIES:
+        return False
+    ref = str(row.get("convention_ref") or "").strip()
+    rationale = str(row.get("rationale") or "").strip()
+    if not ref or not rationale:
+        return False
+    haystack = " ".join(agent_context_text.split())
+    if ref == OUTER_CONTEXT_REF:
+        return True
+    if ref.startswith(f"{OUTER_CONTEXT_REF}:"):
+        snippet = " ".join(ref[len(OUTER_CONTEXT_REF) + 1 :].strip().strip("`'\"").split())
+        return len(snippet) >= 4 and snippet in haystack
+    snippet = " ".join(ref.strip("`'\"").split())
+    return len(snippet) >= 6 and snippet in haystack
+
+
+def agent_context_for(state: RunState) -> str | None:
+    """The current turn's advisory outer-agent context, or None."""
+    return agent_context.current(state)
+
+
 _ID_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
 
 
@@ -146,6 +181,7 @@ def problems(
     *,
     verify: Callable[[str], str | None] | None = None,
     cites_person: Callable[[str], bool] = lambda ref: False,
+    agent_context_text: str | None = None,
 ) -> list[str]:
     """Every validation fault of ``proposed_assumptions``, mirroring ``autocode_goals.validate_assumptions`` (#4393)."""
     if not isinstance(rows, list):
@@ -176,7 +212,10 @@ def problems(
         if not set(row["supports"]) <= known:
             found.append(f"Assumption {row['id']} supports an unknown requirement id")
     for row in structured:
-        if row["category"] in NON_INFERABLE_CATEGORIES:
+        context_grounded = grounds_in_agent_context(row, agent_context_text)
+        if row["category"] in PROTECTED_CATEGORIES or (
+            row["category"] in NON_INFERABLE_CATEGORIES and not context_grounded
+        ):
             found.append(
                 f"Assumption {row['id']} in category {row['category']} cannot be inferable or assumed "
                 "under any kind; it must be an open decision question"
@@ -184,7 +223,7 @@ def problems(
             continue
         ref = row["convention_ref"].strip()
         if row["category"] in CONVENTION_CATEGORIES:
-            if not (ref and cites_person(ref)):
+            if not (ref and cites_person(ref)) and not context_grounded:
                 if verify is not None:
                     failure = verify(ref)
                     if failure is not None:
@@ -194,7 +233,7 @@ def problems(
                         )
                 elif not ref:
                     found.append(f"Assumption {row['id']} needs a convention_ref as evidence for the inference")
-        elif row["kind"] in ("inferable", "discoverable") and not ref:
+        elif row["kind"] in ("inferable", "discoverable") and not ref and not context_grounded:
             found.append(f"Assumption {row['id']} needs a convention_ref as evidence for the inference")
         if not row["rationale"].strip():
             found.append(f"Assumption {row['id']} needs a rationale for the inference")

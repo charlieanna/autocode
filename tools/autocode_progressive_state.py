@@ -173,12 +173,16 @@ def accept_proposal(state: RunState, value, *, origin):
         rules.check_disclosure(contract["body"], previous["proposal"], previous["criteria"], limits=previous["limits"])
         _strip_disclosure(body, old_disclosure)
         view(state)["draft_replacement"] = {"contract_token": goals.token(contract), "generated": old_disclosure}
+    if not enabled(state):
+        proposal, normalized = rules.normalize_ordinary_plan(proposal)
+        if normalized is not None:
+            value["progressive_proposal"] = proposal
     if not rules.declares(proposal):
         shown = [
             line
             for field in ("constraints", "technical_approach")
             for line in body.get(field) or []
-            if line.startswith(_PREFIXES)
+            if isinstance(line, str) and line.startswith(_PREFIXES)
         ]
         if shown:
             raise ValueError(

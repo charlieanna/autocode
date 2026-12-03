@@ -103,49 +103,9 @@ def rows(view=None):
     return found
 
 
-def new_runs_use(found, *, choose=None) -> dict | None:
-    """The backend a new run that names none takes, as the runner chooses it, or None when none is ready.
-
-    An explicit choice (``AUTOCODE_PROVIDER``, ``default_provider``) is reported as such; otherwise the
-    backend ``connected_engine.choose`` takes, the one rule the runner and ``autocode connections list
-    --new-runs`` read: a signed-in Claude Code, then Codex, before OpenCode (#4440). When it keeps the
-    built-in OpenCode, that is what new runs use if OpenCode is signed in.
-    """
-    try:
-        default, origin = providers.default_choice()
-    except (OSError, ValueError) as error:
-        return {"id": None, "label": None, "reason": f"your AutoCode config could not be read: {error}"}
-    if origin != "built-in default":
-        selected = next((row for row in found if row["id"] == default), None)
-        if selected is None or selected.get("connection_status") not in CONNECTED:
-            if selected is None:
-                next_step = f"check the configured provider name in {origin}"
-            elif selected.get("install_command"):
-                next_step = f"install it with `{selected['install_command']}`, then sign in"
-            else:
-                login = next(
-                    (action["next_command"] for action in selected.get("actions", []) if action.get("id") == "login"),
-                    None,
-                )
-                next_step = (
-                    f"sign in with `autocode {' '.join(login)}`"
-                    if login
-                    else f"check {selected['label']} with `autocode connections check --provider {default}`"
-                )
-            return {
-                "id": None,
-                "label": None,
-                "reason": f"{origin} selects {default}, but it is not connected; {next_step}",
-                "configured_backend": default,
-            }
-        return {"id": default, "label": selected["label"], "reason": f"named by {origin}"}
-    chosen = (choose or connected_engine.choose)()
-    if chosen is None:
-        status = {row["id"]: row.get("connection_status") for row in found}
-        if status.get("opencode") in CONNECTED:
-            return {"id": "opencode", "label": "OpenCode", "reason": "OpenCode is installed and signed in"}
-        return None
-    return {"id": chosen["id"], "label": chosen["label"], "reason": f"{chosen['label']} is connected"}
+def new_runs_use(found, workspace=".", *, choose=None) -> dict | None:
+    """The backend a new run that names none takes, as the runner chooses it, or None when none is ready (#4440)."""
+    return connected_engine.new_runs(workspace, rows=found, choose=choose)
 
 
 # Said when new runs use an engine that reaches one vendor's models: what checks the work, and the stronger option.

@@ -101,15 +101,71 @@ class RetryConfigurationChanged(ValueError):
     """The source and token are current, but the saved retry configuration differs."""
 
 
-def route_configuration_matches(state: RunState, failure, assignment):
-    """The concrete route assignment may change only its bound model and named effort."""
-    expected = copy.deepcopy(failure["configuration"])
-    bound = (expected.get("roles") or {}).get(assignment.get("role"))
+def _apply_assignment_to_expected(expected: dict, event: dict, *, had_identities: bool) -> bool:
+    role = event.get("role")
+    bound = (expected.get("roles") or {}).get(role)
     if not isinstance(bound, dict):
         return False
-    bound["model"] = assignment.get("to")
-    if isinstance(assignment.get("effort"), dict):
-        bound["reasoning_effort"] = assignment["effort"].get("to")
+    bound["model"] = event.get("to")
+    if isinstance(transport := event.get("transport"), dict) and isinstance(after_t := transport.get("to"), dict):
+        for key in ("engine", "provider"):
+            if after_t.get(key) is None:
+                bound.pop(key, None)
+            else:
+                bound[key] = after_t[key]
+        identities = expected.get("transport_identities")
+        tkey = f"role:{role}"
+        if after_t.get("identity") is None:
+            if isinstance(identities, dict):
+                identities.pop(tkey, None)
+                if not identities and not had_identities:
+                    expected["transport_identities"] = None
+        else:
+            if not isinstance(identities, dict):
+                identities = expected["transport_identities"] = {}
+            identities[tkey] = copy.deepcopy(after_t["identity"])
+    if isinstance(runner_effort := event.get("runner_effort_before"), dict):
+        if "to" in runner_effort and (runner_effort.get("to") is not None or runner_effort.get("present")):
+            bound["reasoning_effort"] = runner_effort.get("to")
+    elif isinstance(effort := event.get("effort"), dict):
+        bound["reasoning_effort"] = effort.get("to")
+    for child_role, child_change in (event.get("inherited_routes") or {}).items():
+        if isinstance(expected.get("roles"), dict) and isinstance(child_change.get("to"), dict):
+            expected["roles"][child_role] = copy.deepcopy(child_change["to"])
+        if "transport_identity" in child_change:
+            after_cid = child_change["transport_identity"].get("to")
+            identities = expected.get("transport_identities")
+            ckey = f"role:{child_role}"
+            if after_cid is None:
+                if isinstance(identities, dict):
+                    identities.pop(ckey, None)
+                    if not identities and not had_identities:
+                        expected["transport_identities"] = None
+            else:
+                if not isinstance(identities, dict):
+                    identities = expected["transport_identities"] = {}
+                identities[ckey] = copy.deepcopy(after_cid)
+    return True
+
+
+def route_configuration_matches(state: RunState, failure, assignment):
+    """The concrete route assignment may change only its bound model, effort, tool transport and synced siblings."""
+    expected = copy.deepcopy(failure["configuration"])
+    had_identities = isinstance(failure["configuration"].get("transport_identities"), dict)
+    if not _apply_assignment_to_expected(expected, assignment, had_identities=had_identities):
+        return False
+    attempt_id = assignment.get("attempt_id")
+    role = assignment.get("role")
+    for event in state.get("user_events") or ():
+        if (
+            isinstance(event, dict)
+            and event.get("kind") == quota_route.KIND
+            and attempt_id
+            and event.get("attempt_id") == attempt_id
+            and (event.get("paired_with") == role or event.get("proactive_sibling_of") == role)
+            and not _apply_assignment_to_expected(expected, event, had_identities=had_identities)
+        ):
+            return False
     return configuration(state) == expected
 
 

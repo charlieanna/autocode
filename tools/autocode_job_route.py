@@ -41,12 +41,14 @@ try:
     from . import autocode_quota_route as quota_route
     from . import autocode_role_transport as role_transport
     from . import autocode_roles as roles
+    from . import autocode_route_tool as route_tool
     from . import autocode_stuck_job as stuck_job
 except ImportError:
     import autocode_job_failure as job_failure
     import autocode_quota_route as quota_route
     import autocode_role_transport as role_transport
     import autocode_roles as roles
+    import autocode_route_tool as route_tool
     import autocode_stuck_job as stuck_job
 
 _RETRY = "--resume-paused --retry-failed-stage --job-retry-token - (reads AUTOCODE_JOB_RETRY_TOKEN)"
@@ -240,6 +242,22 @@ def answer(runner, args, state: RunState, run_dir, workspace):
         role = asked["route_role"]
         # MODEL@LEVEL also names the effort (#1902): the same model at a lighter variant is a change.
         model, effort = quota_route.split_effort(model)
+        tool = None
+        if quota_route.engine(candidate["settings"], role) == "opencode":
+            tool, model = role_transport.split_answer(model)
+        moved = (
+            route_tool.prepare(
+                candidate["settings"],
+                role,
+                tool,
+                model,
+                {"pause_status": quota_route.job_stop_status(failure)},
+                runner.opencode,
+                workspace,
+            )
+            if tool
+            else None
+        )
         requested_effort = effort
         effort = job_failure.retry_admission.answer_effort(state, failure, role, effort)
         if failure.get("pause_status") in (
@@ -258,15 +276,17 @@ def answer(runner, args, state: RunState, run_dir, workspace):
             candidate,
             role,
             model,
-            configured_tool=getattr(runner.opencode, "CONFIGURED", False),
+            configured_tool=moved["configured"] if moved else getattr(runner.opencode, "CONFIGURED", False),
             cross_check=runner.dispatch.enforce_cross_model_verification,
             job=asked.get("job"),
-            allow_unchanged=effort is not None or quota_route.job_stop_status(failure) == quota_route.TIMEOUT_STATUS,
+            allow_unchanged=bool(moved and moved["binding"])
+            or effort is not None
+            or quota_route.job_stop_status(failure) == quota_route.TIMEOUT_STATUS,
         )
         if effort is not None:
             quota_route.check_effort(candidate, role, model, effort, job=asked.get("job"))
         replay = bool(candidate["settings"].get("replay_recording"))
-        if quota_route.engine(candidate["settings"], role) == "opencode" and not replay:
+        if moved is None and quota_route.engine(candidate["settings"], role) == "opencode" and not replay:
             try:
                 facade = role_transport.adapter(candidate["settings"], role, runner.opencode, workspace)
                 facade.check_models({role: {"model": model}}, workspace)
@@ -285,6 +305,7 @@ def answer(runner, args, state: RunState, run_dir, workspace):
             via="answer",
             attempt=attempt,
             effort=effort,
+            tool=moved and moved["binding"],
             requested_effort=requested_effort,
         )
         if replay:

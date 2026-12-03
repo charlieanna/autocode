@@ -25,7 +25,8 @@ DECISION_KINDS = (*KINDS, *REJECT_KINDS)
 def proof_reference(proof, source_revision):
     """An exact citation choice for the core's current proof, never a model-derived path."""
     if (
-        isinstance(source_revision, str)
+        isinstance(proof, dict)
+        and isinstance(source_revision, str)
         and source_revision
         and proof.get("source_revision") == source_revision
         and isinstance(proof.get("path"), str)
@@ -37,6 +38,11 @@ def proof_reference(proof, source_revision):
             "source_revision": source_revision,
         }
     return {}
+
+
+def proof_path(proof, source_revision) -> str | None:
+    """The current proof's file path when ``proof`` matches ``source_revision``; None otherwise."""
+    return proof_reference(proof, source_revision).get("proof_reference")
 
 
 def _compact_gap_field(field: dict) -> dict:

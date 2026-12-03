@@ -202,6 +202,21 @@ def listing_bounds(timeout) -> str:
     return f"{timeout:g} seconds and again after {timeout * LISTING_RETRY_FACTOR:g} seconds"
 
 
+def forget(command, env: Mapping[str, str], **kwargs) -> bool:
+    """Drop a kept answer for ``command`` so a stale or shrunken listing is never reused."""
+    if _reuse is None:
+        return False
+    decoding = _decoding(kwargs)
+    key = _reuse_key(_execution_key(command, env, kwargs), decoding)
+    if key is None:
+        return False
+    try:
+        (_reuse / f"{key}.json").unlink()
+        return True
+    except OSError:
+        return False
+
+
 @contextlib.contextmanager
 def reuse_checks(run_dir):
     """While one run is driven, reuse its successful preflights (see the module docstring)."""

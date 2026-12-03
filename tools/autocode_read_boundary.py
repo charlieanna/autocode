@@ -220,7 +220,7 @@ def seatbelt_profile(rules, *, deny_writes=False):
     Seatbelt applies the last rule that matches, so the deeper rule wins as it does with bubblewrap.
     Only file contents and listings are denied (``file-read-data``): a path through a hidden
     directory still resolves, so the copy's links into installed dependencies keep working."""
-    lines = ["(version 1)", "(allow default)"]
+    lines = ["(version 1)", "(allow default)", agent_sandbox.SEATBELT_ALLOW_PS]
     if deny_writes:
         lines.append("(deny file-write*)")
     for rule, path in rules:

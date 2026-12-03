@@ -237,12 +237,12 @@ def _probe_version(workspace, *, env=None):
         )
     timeout = 15
     try:
-        result = env_prep.preflight_run(
+        result = env_prep.preflight_listing(
             [executable, "--version"], effective, cwd=cwd, capture_output=True, text=True, timeout=timeout
         )
     except subprocess.TimeoutExpired as error:
         raise RuntimeError(
-            f"OpenCode version check timed out after {timeout} seconds; no agent was launched"
+            f"OpenCode version check timed out after {env_prep.listing_bounds(timeout)}; no agent was launched"
         ) from error
     except OSError as error:
         raise RuntimeError("OpenCode version check cannot start; no provider request was launched") from error
@@ -317,7 +317,7 @@ def transport_drift(current, checkpoint):
     )
 
 
-def available_models(workspace=None, *, env=None):
+def available_models(workspace=None, *, env=None, fresh: bool = False):
     """The model IDs ``opencode models`` offers this login."""
     # Slow opencode installations can take well over 30s just to list models
     # (observed ~57s on a free cursor-acp plan with 250+ entries). The call is
@@ -328,17 +328,19 @@ def available_models(workspace=None, *, env=None):
         # The explicit environment cannot find the provider: nothing was started.
         raise RuntimeError("OpenCode is not on PATH; no agent was launched")
     try:
-        result = env_prep.preflight_run(
+        result = env_prep.preflight_listing(
             ["opencode", "models"],
             effective,
             cwd=workspace,
             capture_output=True,
             text=True,
             timeout=MODEL_LISTING_SECONDS,
+            **({"fresh": True} if fresh else {}),
         )
     except subprocess.TimeoutExpired as error:
         raise RuntimeError(
-            f"OpenCode model listing timed out after {MODEL_LISTING_SECONDS} seconds; no agent was launched"
+            f"OpenCode model listing timed out after {env_prep.listing_bounds(MODEL_LISTING_SECONDS)}; "
+            "no agent was launched"
         ) from error
     except OSError as error:
         # The roster subprocess could not even be spawned (issue #226's failure
@@ -354,6 +356,17 @@ def available_models(workspace=None, *, env=None):
 def check_models(roles, workspace=None, *, env=None, inventory=None):
     available = available_models(workspace, env=env) if inventory is None else inventory
     missing = [entry["model"] for entry in roles.values() if entry["model"] not in available]
+    if missing and inventory is None:
+        available = available_models(workspace, env=env, fresh=True)
+        missing = [entry["model"] for entry in roles.values() if entry["model"] not in available]
+        if missing:
+            env_prep.forget(
+                ["opencode", "models"],
+                env_prep.snapshot_environment(env),
+                cwd=workspace,
+                capture_output=True,
+                text=True,
+            )
     if missing:
         raise RuntimeError(
             "Models unavailable in OpenCode: "

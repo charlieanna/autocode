@@ -257,6 +257,89 @@ class CommandProviderTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "models_format"):
             command.load("badformat")
 
+    def test_stale_codex_catalog_rereads_fresh_and_never_keeps_shrunken_catalog(self):
+        import autocode_operational_admission as admission
+        import autocode_util as util
+
+        bin_dir = self.home / "bin"
+        bin_dir.mkdir()
+        codex_bin = bin_dir / "codex-fake"
+        codex_bin.write_text("#!/bin/sh\nexit 0\n")
+        codex_bin.chmod(0o755)
+        write_config(
+            self.home,
+            "codex",
+            f'name = "codex"\ncommand = ["{codex_bin}"]\nmodels_command = ["{codex_bin}", "debug", "models"]\n'
+            'models_format = "codex_catalog"\n' + ROLES,
+        )
+        provider = command.load("codex")
+        shrunken = SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"models": [{"slug": "gpt-6.1-sol", "visibility": "list"}]}),
+            stderr="",
+        )
+        restored = SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"models": [{"slug": "gpt-6.2-sol", "visibility": "list"}]}),
+            stderr="",
+        )
+        run_dir = self.home / ".autocode" / "runs" / "r1"
+        run_dir.mkdir(parents=True)
+        env = {"PATH": str(bin_dir), "HOME": str(self.home)}
+        with command.env_prep.reuse_checks(run_dir):
+            # 1. Transient fallback catalog on first read -> fresh re-read succeeds and replaces cache (#4469).
+            with mock.patch.object(command.env_prep.captured, "run_metadata", side_effect=[shrunken, restored]) as meta:
+                provider.check_models({"tester": {"model": "gpt-6.2-sol"}}, self.home, env=env)
+                self.assertEqual(2, meta.call_count)
+                # Subsequent check_models reuses the restored catalog without spawning again.
+                provider.check_models({"tester": {"model": "gpt-6.2-sol"}}, self.home, env=env)
+                self.assertEqual(2, meta.call_count)
+            # 2. Truly missing model -> re-reads fresh once AND evicts shrunken catalog from preflight-reuse (#4469).
+            with mock.patch.object(
+                command.env_prep.captured, "run_metadata", side_effect=[shrunken, shrunken, restored]
+            ) as meta:
+                command.env_prep.forget(
+                    [str(codex_bin), "debug", "models"], env, cwd=self.home, capture_output=True, text=True
+                )
+                with self.assertRaisesRegex(RuntimeError, "Models unavailable in codex: gpt-6.2-sol"):
+                    provider.check_models({"tester": {"model": "gpt-6.2-sol"}}, self.home, env=env)
+                self.assertEqual(2, meta.call_count)
+                self.assertEqual([], list((self.home / ".autocode" / "preflight-reuse").glob("*.json")))
+                # Next resume asks live immediately instead of failing from a 1-hour kept check.
+                provider.check_models({"tester": {"model": "gpt-6.2-sol"}}, self.home, env=env)
+                self.assertEqual(3, meta.call_count)
+        # 3. On a started run, work_guard classifies check_models RuntimeError as PAUSED_TRANSPORT_UNVERIFIED (#4469).
+        state = {
+            "status": "RUNNING",
+            "settings": {
+                "engine": "opencode",
+                "provider": "codex",
+                "transport_identity": {
+                    "engine": "codex",
+                    "identity_version": 1,
+                    "executable": str(codex_bin),
+                    "config_sha256": "a" * 64,
+                },
+                "roles": {"tester": {"engine": "opencode", "provider": None, "model": "gpt-6.2-sol"}},
+            },
+        }
+        runner = SimpleNamespace(opencode=provider)
+        decided = SimpleNamespace()
+        with mock.patch.object(command.env_prep.captured, "run_metadata", return_value=shrunken):
+            with self.assertRaises(util.Paused) as caught:
+                admission.work_guard(
+                    runner,
+                    SimpleNamespace(_model_inventory=None),
+                    None,
+                    state,
+                    run_dir / "state.json",
+                    run_dir,
+                    self.home,
+                    decided,
+                )
+        self.assertEqual("PAUSED_TRANSPORT_UNVERIFIED", caught.exception.status)
+        self.assertIn("Models unavailable in codex: gpt-6.2-sol", str(caught.exception))
+
     def test_launch_fills_read_only_and_write_sandboxes(self):
         write_config(
             self.home,

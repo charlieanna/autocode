@@ -59,6 +59,7 @@ def _stage_started(active: dict, *, default_provider: str | None = None) -> dict
         "route_role": active.get("route_role"),
         "iteration": active.get("iteration"),
         "engine": active.get("engine"),
+        "provider": stage_backend.name(active, default_provider=default_provider),
         # The tool that runs the stage ("Claude Code"); ``engine`` is only the route family (#4366, #4384).
         "backend": stage_backend.label(active, default_provider=default_provider) or None,
         "model": _model(active.get("command")),
@@ -78,6 +79,7 @@ def _stage_finished(attempt: attempt_ledger.JournalAttempt, *, default_provider:
         "route_role": record.get("route_role"),
         "iteration": record.get("iteration"),
         "engine": record.get("engine"),
+        "provider": stage_backend.name(record, default_provider=default_provider),
         "backend": stage_backend.label(record, default_provider=default_provider) or None,
         "model": _model(record.get("command")) or (own_model if isinstance(own_model, str) else None),
         "outcome": attempt.outcome,

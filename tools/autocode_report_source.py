@@ -8,6 +8,7 @@ except ImportError:
     import autocode_prompts as prompts
 
 
+import contextlib
 import copy
 import hashlib
 import json
@@ -18,12 +19,14 @@ if TYPE_CHECKING:
     from .autocode_run_state import RunState
 
 try:
+    from . import autocode_changed_code_review as changed_code_review
     from . import autocode_cmd_only_report as cmd_only
     from . import autocode_first_reply_budget as first_reply_budget
     from . import autocode_leaked_markup_report as leaked_markup
     from . import autocode_names as names
     from . import autocode_opencode as opencode
     from . import autocode_plan_revision_reference as revision_reference
+    from . import autocode_report_edits as report_edits
     from . import autocode_report_syntax as report_syntax
     from . import autocode_requirements_report as requirements_report
     from . import autocode_requirements_triage as requirements_triage
@@ -35,12 +38,14 @@ try:
     from .providers import claude as claude_provider
     from .providers import gemini as gemini_provider
 except ImportError:
+    import autocode_changed_code_review as changed_code_review
     import autocode_cmd_only_report as cmd_only
     import autocode_first_reply_budget as first_reply_budget
     import autocode_leaked_markup_report as leaked_markup
     import autocode_names as names
     import autocode_opencode as opencode
     import autocode_plan_revision_reference as revision_reference
+    import autocode_report_edits as report_edits
     import autocode_report_syntax as report_syntax
     import autocode_requirements_report as requirements_report
     import autocode_requirements_triage as requirements_triage
@@ -108,11 +113,24 @@ def syntax_report(record, error, *, persist):
     ):
         return None
     kind = corrected = None
+    inserted: list[dict] | None = None
     for name, correct in SYNTAX_CORRECTIONS:
         corrected = correct(cause.doc)
         if corrected is not None:
             kind = name
             break
+    if corrected is None:
+        schema = None
+        if record.get("schema"):
+            with contextlib.suppress(OSError, ValueError):
+                loaded = read_json(Path(record["schema"]))
+                if isinstance(loaded, dict):
+                    schema = report_edits.validation_schema(loaded)
+        unclosed = report_syntax.unclosed_delimiter(cause.doc, schema=schema)
+        if unclosed is not None:
+            kind = "unclosed_delimiter"
+            value, inserted = unclosed
+            corrected = (value, [])
     if corrected is None:
         return None
     output = Path(record["output"])
@@ -131,6 +149,7 @@ def syntax_report(record, error, *, persist):
         "kind": kind,
         "source_sha256": hashlib.sha256(raw).hexdigest(),
         "removed_offsets": offsets,
+        **({"inserted_offsets": inserted} if inserted is not None else {}),
     }
     persist(output, value)
     return value
@@ -268,7 +287,11 @@ def repair_report_source(record, *, allow_empty=False):
         "bytes": size,
         "truncated": False,
         "content": content,
-        **({"repair_response": True} if format_ == "text" and record.get("report_only") else {}),
+        **(
+            {"repair_response": True}
+            if format_ == "text" and record.get("report_only") and report_edits.starts_with_envelope(text)
+            else {}
+        ),
     }
 
 
@@ -437,7 +460,14 @@ def load_stage_report(runtime, record, workspace=None, evidence_record=None, sta
             **runtime.check_evidence_options(evidence_record),
         )
     # A Tester's extra citation beside a verified check costs a repair; the raw report stays as .reported.json.
-    runtime.check_refs.tidy_tester_citations(record, validation, workspace, (state or {}).get("settings"))
+    source_rev = record.get("source_revision") or evidence_record.get("source_revision")
+    runtime.check_refs.tidy_tester_citations(
+        record,
+        validation,
+        workspace,
+        (state or {}).get("settings"),
+        current_proof=bool(changed_code_review.proof_path((state or {}).get("regression_proof"), source_rev)),
+    )
     value = runtime.report_identity.adopt(
         value, record, state
     )  # a mistyped echo on a bound launch is no repair (#2135)

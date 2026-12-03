@@ -163,9 +163,10 @@ class ConnectionTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"AUTOCODE_PROVIDER": "kilocode"}):
                 self.assertEqual("kilocode", connections.new_runs(folder, choose=lambda: connected)["id"])
             (Path(folder) / ".autocode").mkdir()
-            (Path(folder) / ".autocode" / "config.toml").write_text('engine = "claude"\n')
-            with mock.patch.dict(os.environ, {"AUTOCODE_PROVIDER": "kilocode"}):
-                self.assertEqual("claude", connections.new_runs(folder, choose=lambda: connected)["id"])
+            for engine in ("claude", "codex", "opencode", "agy", "gemini"):
+                (Path(folder) / ".autocode" / "config.toml").write_text(f'engine = "{engine}"\n')
+                with mock.patch.dict(os.environ, {"AUTOCODE_PROVIDER": "kilocode"}):
+                    self.assertEqual(engine, connections.new_runs(folder, choose=lambda: connected)["id"])
 
     def test_codex_is_listed_as_an_engine_backend_and_checked_through_its_login_status(self):
         """The list had no Codex row, so a client could not offer a signed-in Codex (#2357)."""

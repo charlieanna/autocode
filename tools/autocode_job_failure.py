@@ -99,12 +99,29 @@ configuration = retry_admission.configuration
 def _reason(runtime, record, error):
     role = roles.screen_name(owner(record))
     if record.get("timed_out"):
+        if "stall_phase" not in record:
+            record.update(stall_recovery.classify_stall(record))
         reason = record.get("timeout_reason") or str(error)
         if setup := (record.get("context") or {}).get("investigation_setup"):
             # The deadline counted the workspace copy too: say so, or the model gets the blame (#2606).
             reason += "; " + investigation_workspace.setup_note(setup)
         stopped = record.get("timeout_kind") if record.get("timed_out") is True else None
-        kind = stopped if stop_kinds.unfailed(stopped) else "timeout"
+        if stop_kinds.unfailed(stopped):
+            kind = stopped
+        elif (
+            stopped == "idle"
+            and record.get("stall_phase") == stall_recovery.BEFORE_FIRST_EVENT
+            and not (record.get("changed_files") or [])
+            and (
+                (isinstance(record.get("activity"), dict) and record["activity"].get("first_event_observed") is False)
+                or str(reason).startswith(
+                    "Provider emitted no initial stream event before startup stream-liveness limit"
+                )
+            )
+        ):
+            kind = provider_retry.STARTUP_TIMEOUT
+        else:
+            kind = "timeout"
         return kind, role + ": " + reason
     path = Path(record.get("events", ""))
     raw = path.read_text(errors="replace") if path.is_file() else ""
@@ -291,6 +308,10 @@ def recover(runtime, state: RunState, run_dir, workspace, error=None, *, abandon
     )
     if restoration["unrestored"]:
         reason += "; unrestored source: " + ", ".join(restoration["unrestored"])
+    if kind == provider_retry.STARTUP_TIMEOUT and (
+        restoration["restored"] or restoration["deleted"] or restoration["unrestored"]
+    ):
+        kind = "timeout"
     record["metrics"] = runtime.support.event_metrics(record["events"])
     runtime.account_stage(state, record)
     record.update(job_failure_kind=kind, write_diagnosis=restoration, abandoned=abandoned)

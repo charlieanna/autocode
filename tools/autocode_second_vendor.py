@@ -42,9 +42,11 @@ from typing import Any
 
 try:
     from . import autocode_providers as providers
+    from . import autocode_route_backend as route_backend
     from . import autocode_stage_backend as stage_backend
 except ImportError:
     import autocode_providers as providers
+    import autocode_route_backend as route_backend
     import autocode_stage_backend as stage_backend
 
 # The stages that check work: each runs on a route role of this name.
@@ -68,10 +70,12 @@ OFF_SWITCH = "AUTOCODE_SECOND_VENDOR"
 
 def kept_roles(args, stage_choices_taken=()) -> list[str]:
     """The checking roles whose route the person chose, which a second vendor never takes."""
+    pinned = set(getattr(args, "pin_model_role", None) or ())
     kept = []
     for role in CHECKERS:
         if (
             role in stage_choices_taken
+            or role in pinned
             or getattr(args, f"{role}_model", None)
             or getattr(args, f"{role}_provider", None)
         ):
@@ -197,7 +201,7 @@ def summary_line(decision: Mapping[str, Any]) -> str:
 
 
 def project(settings: Mapping[str, Any] | None) -> dict[str, Any] | None:
-    """Read-only status-view projection of ``settings['second_vendor']``; None when none was chosen (#4383)."""
+    """Read-only status-view projection of ``settings['second_vendor']``; None when none remains (#4383, #4469)."""
     if not isinstance(settings, Mapping):
         return None
     raw = settings.get("second_vendor")
@@ -208,6 +212,14 @@ def project(settings: Mapping[str, Any] | None) -> dict[str, Any] | None:
     if not isinstance(provider, str) or not provider or not isinstance(roles, Mapping) or not roles:
         return None
     normalized_roles = {str(role): str(model) for role, model in roles.items() if isinstance(role, str) and model}
+    current_roles = settings.get("roles")
+    if isinstance(current_roles, Mapping) and current_roles:
+        active_roles: dict[str, str] = {}
+        for role, model in normalized_roles.items():
+            route = current_roles.get(role)
+            if isinstance(route, Mapping) and route_backend.provider(settings, role) == provider:
+                active_roles[role] = str(route.get("model") or model)
+        normalized_roles = active_roles
     if not normalized_roles:
         return None
     tool_label = stage_backend.LABELS.get(provider, provider)

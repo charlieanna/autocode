@@ -23,18 +23,24 @@ A suite the person typed (``--test-command``) says its own environment and is le
 from __future__ import annotations
 
 import copy
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 try:
     from . import autocode_command_environment as command_environment
+    from . import autocode_node_tests as node_tests
+    from . import autocode_npm_scripts as npm_scripts
     from . import autocode_plan_proof_command as plan_command
     from . import autocode_toolchain as toolchain
+    from . import autocode_toolchain_requirements as toolchain_requirements
     from . import autocode_verification_commands as verification_commands
 except ImportError:
     import autocode_command_environment as command_environment
+    import autocode_node_tests as node_tests
+    import autocode_npm_scripts as npm_scripts
     import autocode_plan_proof_command as plan_command
     import autocode_toolchain as toolchain
+    import autocode_toolchain_requirements as toolchain_requirements
     import autocode_verification_commands as verification_commands
 
 if TYPE_CHECKING:
@@ -119,3 +125,106 @@ def for_run(state: RunState, framework, *, typed=None):
         found.note = f"{framework.note} {why}.".strip() if framework.note else why[0].upper() + why[1:] + "."
         return found
     return framework
+
+
+_JS_RUNNERS = frozenset({"vitest", "jest", "mocha"})
+_JS_SUFFIXES = frozenset({".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"})
+
+
+def _planned_commands(state: RunState | None) -> list[str]:
+    if not isinstance(state, dict):
+        return []
+    contract = state.get("goal_contract")
+    if not isinstance(contract, dict) or contract.get("approval_status") not in (None, "approved"):
+        return []
+    body = contract.get("body") or {}
+    task = state.get("current_task") or {}
+    ids = set(task.get("acceptance_criteria") or [])
+    entries = list(toolchain_requirements.initial_validation(state))
+    entries += [
+        row.get("verification_method") or ""
+        for row in body.get("acceptance_criteria") or []
+        if isinstance(row, dict) and not row.get("human_review") and (not ids or row.get("id") in ids)
+    ]
+    found: list[str] = []
+    for entry in entries:
+        if not isinstance(entry, str) or not entry.strip():
+            continue
+        try:
+            found.extend(plan_command._commands(entry))
+        except ValueError:
+            continue
+    return list(dict.fromkeys(found))
+
+
+def planned_framework(state: RunState | None, tests=None):
+    """The approved plan's recognized runner for ``tests`` (or the workspace when ``tests`` is None).
+
+    File-specific approved commands matching ``tests`` win first; runner-level validation commands follow,
+    without choosing an uninstalled JS runner (or overriding ``node:test``) when ``tests`` imports ``node:test``.
+    """
+    commands = _planned_commands(state)
+    if not commands:
+        return None
+    test_paths = [str(p) for p in (tests or ())]
+    ws = (state or {}).get("workspace") if isinstance(state, dict) else None
+    ws_path = Path(ws) if isinstance(ws, (str, Path)) and str(ws) and Path(ws).is_dir() else None
+    js_tests = [p for p in test_paths if PurePosixPath(p).suffix in _JS_SUFFIXES]
+    node_imported = set(node_tests.test_files(ws_path, js_tests)) if ws_path is not None and js_tests else set()
+
+    def usable(framework, *, file_specific: bool, require_installed_js: bool = False) -> bool:
+        if framework is None:
+            return False
+        if test_paths and not framework.targeted(test_paths):
+            return False
+        if framework.name in _JS_RUNNERS:
+            uninstalled = ws_path is not None and npm_scripts.find_local_bin(ws_path, framework.name) is None
+            if require_installed_js and uninstalled:
+                return False
+            if node_imported:
+                if uninstalled:
+                    return False
+                if not file_specific and set(js_tests) <= node_imported:
+                    return False
+        return True
+
+    if test_paths:
+        for command in commands:
+            if verification_commands._mentions_tests(command, test_paths):
+                framework = verification_commands.command_framework(command)
+                if usable(framework, file_specific=True):
+                    return framework
+    for require_installed in (True, False):
+        for command in commands:
+            framework = verification_commands.command_framework(command)
+            if usable(framework, file_specific=False, require_installed_js=require_installed):
+                return framework
+    return None
+
+
+def planned_targeted(state: RunState | None, tests) -> str | None:
+    """The approved plan's recognized runner command narrowed to ``tests``, or None."""
+    test_paths = list(tests or ())
+    if not test_paths:
+        return None
+    framework = planned_framework(state, test_paths)
+    return framework.targeted(test_paths) if framework is not None else None
+
+
+def scratch_targeted(state: RunState | None, tests) -> str | None:
+    """Targeted command override for ``scratch_run``: keeps ``command=None`` for plain Python suites so
+    ``scratch_run`` preserves ``python_for(workspace)`` and ``test_homes``, while routing Go/Node/JS and
+    env-prefixed plan commands explicitly."""
+    test_paths = list(tests or ())
+    if not test_paths:
+        return None
+    framework = planned_framework(state, test_paths)
+    if framework is None:
+        return None
+    if (
+        framework.name in ("pytest", "unittest")
+        and getattr(framework, "python", None) in (None, "python", "python3")
+        and not command_environment.assignments(framework.suite or "")
+    ):
+        return None
+    return framework.targeted(test_paths)

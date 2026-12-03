@@ -147,12 +147,17 @@ def commands_help() -> str:
     )
 
 
-class _PlaceAction(argparse.Action):  # last-flag-wins for --in-place / --build-in-worktree (#4392)
+class _PlaceAction(argparse.Action):  # tracks explicit --in-place / --build-in-worktree (#4456)
     def __init__(self, option_strings, dest, **kwargs):
         super().__init__(option_strings, dest, nargs=0, default=False, **kwargs)
 
     def __call__(self, parser, namespace, values, option_string=None):
-        namespace.in_place, namespace.build_in_worktree = True, self.dest == "build_in_worktree"
+        seen = getattr(namespace, "_place_flags", None)
+        if seen is None:
+            seen = set()
+            namespace._place_flags = seen
+        seen.add(self.dest)
+        setattr(namespace, self.dest, True)
 
 
 def build_parser(unit, default_models) -> argparse.ArgumentParser:
@@ -757,6 +762,13 @@ def parse(unit, argv, default_models):
     if resume_only and _acknowledges_pause(args):
         args.resume_paused = True
     conversation_args.validate(args, parser)
+    place_flags = getattr(args, "_place_flags", set())
+    if "in_place" in place_flags and "build_in_worktree" in place_flags:
+        parser.error("--in-place and --build-in-worktree cannot be combined; choose one place for the run")
+    if "in_place" in place_flags and args.worktree_branch is not None:
+        parser.error(
+            "--in-place and --worktree-branch cannot be combined; use --build-in-worktree with --worktree-branch"
+        )
     if args.worktree_branch is not None and not args.build_in_worktree:
         parser.error("--worktree-branch requires --build-in-worktree")
     if args.build_in_worktree:

@@ -34,6 +34,13 @@ except ImportError:
     import autocode_util as util
 
 
+def proof_path(state: RunState | None, record: dict | None) -> str | None:
+    """The current enclosing regression proof path for ``record``'s source revision; None when absent."""
+    if not isinstance(state, dict) or not isinstance(record, dict):
+        return None
+    return review.proof_path(state.get("regression_proof"), record.get("source_revision"))
+
+
 def _spellings(ref, workspace):
     """A pinned file's exact path, and its workspace-relative form when it lies in the workspace.
 

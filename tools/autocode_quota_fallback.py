@@ -25,32 +25,72 @@ Layer: runtime helper over the provider facades; imports no controller module.
 
 from __future__ import annotations
 
+import datetime as dt
 import os
 import shutil
 from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .autocode_run_state import RunState
 
 try:
+    from . import autocode_allowed_models as allowed_models
+    from . import autocode_measured_routes as measured_routes
+    from . import autocode_model_identity as model_identity
     from . import autocode_providers as providers
     from . import autocode_quota_route as quota_route
+    from . import autocode_role_route as role_route
+    from . import autocode_route_discovery as route_discovery
+    from . import autocode_route_selector as route_selector
     from . import autocode_route_tool as route_tool
     from . import autocode_second_vendor as second_vendor
+    from . import autocode_stage_choices as stage_choices
 except ImportError:
+    import autocode_allowed_models as allowed_models
+    import autocode_measured_routes as measured_routes
+    import autocode_model_identity as model_identity
     import autocode_providers as providers
     import autocode_quota_route as quota_route
+    import autocode_role_route as role_route
+    import autocode_route_discovery as route_discovery
+    import autocode_route_selector as route_selector
     import autocode_route_tool as route_tool
     import autocode_second_vendor as second_vendor
+    import autocode_stage_choices as stage_choices
 
 TIER = "other_signed_in_tool"
+SUBSCRIPTION_TOOLS: tuple[tuple[str, str], ...] = (("opencode", "opencode"), ("kilocode", "kilo"))
+_DEFAULT_ROLE_FALLBACKS = {
+    "resolver": "task_planner",
+    "stuck_investigator": "task_planner",
+    "acceptance_tester": "tester",
+    "architect": "plan_reviewer",
+}
+
+
+def lookup_role(role: str, mapping: dict | None = None) -> str:
+    if mapping is not None and role in mapping:
+        return role
+    return _DEFAULT_ROLE_FALLBACKS.get(role, role)
+
+
+def _parse_iso(value: object) -> dt.datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=dt.UTC)
 
 
 def _order(run_tool: str, role: str) -> list[str]:
     """The tools that may take ``role`` of a run on ``run_tool``, most preferred first."""
     vendors = [name for name, _executable in second_vendor.SECOND_VENDORS.get(run_tool, ())]
-    ordered = [*vendors, run_tool] if role in second_vendor.CHECKERS else [run_tool, *vendors]
+    check_like = lookup_role(role) in second_vendor.CHECKERS
+    ordered = [*vendors, run_tool] if check_like else [run_tool, *vendors]
     seen: list[str] = []
     for name in ordered:
         if name and name not in seen:
@@ -63,21 +103,44 @@ def _executable(name: str) -> str:
         for vendor, executable in run_tool_vendors:
             if vendor == name:
                 return executable
+    for vendor, executable in SUBSCRIPTION_TOOLS:
+        if vendor == name:
+            return executable
     return name
 
 
-def spent_tools(state: RunState, role_tool: str) -> set[str]:
-    """Tools a quota stop already moved a stage away from in this run, and the stopped role's own tool."""
-    spent = {role_tool}
-    for event in state.get("user_events") or []:
+def spent_tools(state: RunState, role_tool: str, *, now: dt.datetime | str | None = None) -> set[str]:
+    """Tools a quota stop already moved a stage away from in this run (unless cleared by reset), and ``role_tool``."""
+    now_dt = now if isinstance(now, dt.datetime) else _parse_iso(now)
+    events = state.get("user_events") or []
+    cleared_index: dict[str, int] = {}
+    for idx, event in enumerate(events):
+        if (
+            isinstance(event, dict)
+            and event.get("kind") == "quota_reset_wait"
+            and event.get("quota_reset_cleared_at")
+            and isinstance(event.get("tool"), str)
+        ):
+            cleared_index[event["tool"]] = idx
+    spent: set[str] = set()
+    for idx, event in enumerate(events):
         if (
             isinstance(event, dict)
             and event.get("kind") == quota_route.KIND
             and event.get("pause_status") == quota_route.QUOTA_STATUS
+            and not event.get("proactive_sibling_of")
             and isinstance(event.get("tool"), dict)
             and event["tool"].get("from")
         ):
-            spent.add(event["tool"]["from"])
+            tool_from = event["tool"]["from"]
+            if idx < cleared_index.get(tool_from, -1):
+                continue
+            reset_dt = _parse_iso(event.get("reset_at"))
+            if now_dt is not None and reset_dt is not None and reset_dt <= now_dt:
+                continue
+            spent.add(tool_from)
+    if role_tool:
+        spent.add(role_tool)
     return spent
 
 
@@ -89,7 +152,7 @@ def candidates(
     which: Callable[[str], str | None] | None = None,
     resolve=None,
 ) -> list[dict]:
-    """``{"tool", "model", "facade"}`` for each tool that could take ``role``, in the decided order.
+    """``{"tool", "model", "facade"}`` for each built-in tool that could take ``role``, in the decided order.
 
     Pure but for ``which`` and ``resolve``: it checks installation and the tool's model for the stage,
     not its sign-in (``choose`` does, with the launch's own checks).
@@ -109,11 +172,126 @@ def candidates(
             continue
         if not getattr(facade, "CONFIGURED", False) and name != run_tool:
             continue
-        lookup = "task_planner" if role in ("resolver", "stuck_investigator") else role
-        model = (getattr(facade, "DEFAULT_MODELS", None) or {}).get(lookup)
+        defaults = getattr(facade, "DEFAULT_MODELS", None) or {}
+        model = defaults.get(lookup_role(role, defaults))
         if not model:
             continue
         rows.append({"tool": name, "model": model, "facade": facade})
+    return rows
+
+
+def _account_bucket(tool_name: str, model: str) -> str:
+    prefix = model.split("/", 1)[0] if "/" in model else ""
+    if prefix in ("xiaomi-token-plan-sgp", "mimo-token-plan"):
+        prefix = "xiaomi-token-plan"
+    if prefix:
+        return prefix if tool_name == "opencode" else f"{tool_name}:{prefix}"
+    return f"opencode:{tool_name if tool_name != 'opencode' else 'default'}"
+
+
+def _subscription_tool_candidates(
+    settings: dict,
+    role: str,
+    workspace,
+    *,
+    dead_accounts: set[str],
+    which: Callable[[str], str | None],
+    resolve,
+    discover=None,
+    stages_file=None,
+) -> list[dict]:
+    """Connected ``billing == 'subscription'`` routes across installed OpenCode and Kilo CLIs.
+
+    Never returns ``pay per token`` API keys, OpenCode Zen, or Kilo Gateway credit routes.
+    """
+    if settings.get("engine") != "opencode":
+        return []
+    discover_fn = discover or route_discovery.discover
+    target_role = lookup_role(role)
+    probe_doc = measured_routes.load()
+    probe_measured = measured_routes.measured(target_role, probe_doc)
+    qualified_entries = route_selector.qualified(target_role)
+    qualified_rank: dict[str, int] = {}
+    for index, entry in enumerate(qualified_entries):
+        for route_id in entry.get("routes") or [entry["model"]]:
+            qualified_rank.setdefault(model_identity.identity(route_id), entry.get("preference", index))
+
+    saved_all: dict = {}
+    if stages_file is not None:
+        try:
+            saved_all = stage_choices.load(Path(stages_file))
+        except (OSError, ValueError):
+            saved_all = {}
+
+    run_tool = settings.get("provider") or "opencode"
+    tool_order = sorted(SUBSCRIPTION_TOOLS, key=lambda pair: 0 if pair[0] == run_tool else 1)
+    rows: list[dict] = []
+    for tool_name, executable in tool_order:
+        if not which(executable):
+            continue
+        try:
+            facade = resolve(tool_name)
+            found = discover_fn(facade, workspace)
+        except Exception:  # noqa: BLE001 - unreadable tool listing cannot supply fallback routes
+            continue
+        raw = []
+        for cand in found.get("candidates") or ():
+            if not isinstance(cand, dict) or cand.get("billing") != "subscription":
+                continue
+            model = cand.get("model")
+            if not isinstance(model, str) or not model or "/" not in model:
+                continue
+            if model_identity.router(model):
+                continue
+            facts = cand.get("metadata") or {}
+            if isinstance(facts, dict) and facts.get("toolcall") is False:
+                continue
+            # Double-check static billing table so API-key prefixes never enter subscription fallback.
+            prefix_billing = role_route.plan(model, openai_auth="oauth" if model.startswith("openai/") else None)[1]
+            if prefix_billing != "subscription":
+                continue
+            if _account_bucket(tool_name, model) in dead_accounts:
+                continue
+            ident = model_identity.identity(model)
+            if probe_measured and ident not in qualified_rank:
+                continue
+            raw.append(cand)
+        if not raw:
+            continue
+        per_backend = settings.get("allowed_models_by_backend") or {}
+        allowed = settings.get("allowed_models") if tool_name == run_tool else per_backend.get(tool_name)
+        filtered = allowed_models.keep(raw, allowed) if allowed is not None else raw
+        defaults = getattr(facade, "DEFAULT_MODELS", None) or {}
+        default_model = defaults.get(lookup_role(role, defaults))
+        saved_backend = saved_all.get(tool_name) or {}
+        saved_model = (saved_backend.get(target_role) or {}).get("model")
+
+        def sort_key(item: dict, *, _saved=saved_model, _default=default_model) -> tuple[int, int, str]:
+            m = item["model"]
+            ident = model_identity.identity(m)
+            if _saved and m == _saved:
+                return (0, 0, m)
+            if ident in qualified_rank:
+                return (1, qualified_rank[ident], m)
+            if _default and m == _default:
+                return (2, 0, m)
+            return (3, 0, m)
+
+        seen_models: set[str] = set()
+        for cand in sorted(filtered, key=sort_key):
+            model = cand["model"]
+            if model in seen_models:
+                continue
+            seen_models.add(model)
+            rows.append(
+                {
+                    "tool": tool_name,
+                    "model": model,
+                    "facade": facade,
+                    "account": cand.get("account") or tool_name,
+                    "levels": cand.get("levels") if isinstance(cand.get("levels"), list) else None,
+                }
+            )
     return rows
 
 
@@ -124,13 +302,17 @@ def choose(
     role: str,
     pause_status: str,
     *,
-    valid: Callable[[str], bool],
+    valid: Callable[..., bool],
+    dead_accounts: set[str] | None = None,
     which: Callable[[str], str | None] | None = None,
     resolve=None,
+    discover=None,
+    stages_file=None,
+    now: dt.datetime | str | None = None,
 ) -> dict | None:
-    """The first signed-in tool that can take the quota-stopped ``role``: ``{"tool", "model", "binding"}``.
+    """The first signed-in tool or subscription route that can take the quota-stopped ``role``.
 
-    ``valid(model)`` is the route pool's own independence and history check for the role on that model.
+    ``valid(model)`` (or ``valid(model, provider)``) is the route pool's own independence and history check.
     """
     if pause_status != quota_route.QUOTA_STATUS:
         return None
@@ -143,19 +325,74 @@ def choose(
         return None
     if role not in (settings.get("roles") or {}):
         return None
-    resolve = resolve or providers.resolve
+    which_fn = which or shutil.which
+    resolve_fn = resolve or providers.resolve
     own = route_tool.current_tool(settings, role)
     fallback = getattr(runtime, "opencode", None)
-    for row in candidates(settings, role, spent=spent_tools(state, own), which=which, resolve=resolve):
-        if not valid(row["model"]):
+
+    def _is_valid(model: str, tool_name: str) -> bool:
+        try:
+            return valid(model, tool_name)
+        except TypeError:
+            return valid(model)
+
+    spent = spent_tools(state, own, now=now)
+    for row in candidates(settings, role, spent=spent, which=which_fn, resolve=resolve_fn):
+        if not _is_valid(row["model"], row["tool"]):
             continue
         try:
             if row["tool"] != (settings.get("provider") or "opencode"):
                 second_vendor.signed_in(row["facade"], {role: row["model"]}, workspace)
             moved = route_tool.bind(
-                settings, role, settings["roles"][role], row["tool"], row["model"], fallback, workspace, resolve=resolve
+                settings,
+                role,
+                settings["roles"][role],
+                row["tool"],
+                row["model"],
+                fallback,
+                workspace,
+                resolve=resolve_fn,
             )
         except Exception:  # noqa: BLE001 - any refusal of a launch check means this tool cannot take it
             continue
-        return {"tool": row["tool"], "model": row["model"], "binding": moved["binding"]}
+        return {
+            "tool": row["tool"],
+            "model": row["model"],
+            "account": row["tool"],
+            "levels": None,
+            "binding": moved["binding"],
+        }
+
+    for row in _subscription_tool_candidates(
+        settings,
+        role,
+        workspace,
+        dead_accounts=dead_accounts or set(),
+        which=which_fn,
+        resolve=resolve_fn,
+        discover=discover,
+        stages_file=stages_file,
+    ):
+        if not _is_valid(row["model"], row["tool"]):
+            continue
+        try:
+            moved = route_tool.bind(
+                settings,
+                role,
+                settings["roles"][role],
+                row["tool"],
+                row["model"],
+                fallback,
+                workspace,
+                resolve=resolve_fn,
+            )
+        except Exception:  # noqa: BLE001
+            continue
+        return {
+            "tool": row["tool"],
+            "model": row["model"],
+            "account": row["account"],
+            "levels": row.get("levels"),
+            "binding": moved["binding"],
+        }
     return None

@@ -138,7 +138,10 @@ def cue_sentences(text):
 def _task_sources(state: RunState):
     task = state.get("task") or ""
     human = task_user_texts(task)
-    return human if human is not None else [task]
+    if human is not None:
+        return human
+    framed = source_log.split_framed_task(task)
+    return [text for _, text in framed] if framed is not None else [task]
 
 
 def source_texts(state: RunState):

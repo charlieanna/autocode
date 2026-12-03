@@ -465,11 +465,11 @@ def review_markdown(
         out += [_review_text(body["intended_outcome"], legacy_escape=_legacy_escape), ""]
     if body.get("intended_user"):
         out += [f"For: {_review_text(body['intended_user'], legacy_escape=_legacy_escape)}", ""]
-    if body.get("task_kind"):
+    if body.get("task_kind") or (not _legacy_escape and workflow in ("design", "review", "discuss")):
         job_type = (
             workflow
-            if workflow in ("design", "review", "discuss") and body["task_kind"] != "bugfix"
-            else body["task_kind"]
+            if not _legacy_escape and workflow in ("design", "review", "discuss") and body.get("task_kind") != "bugfix"
+            else body.get("task_kind", "")
         )
         out += [f"Job type: {_review_text(job_type, legacy_escape=_legacy_escape)}", ""]
     out += _sections(body, review=True, legacy_escape=_legacy_escape)

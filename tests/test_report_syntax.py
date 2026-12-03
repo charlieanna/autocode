@@ -295,3 +295,100 @@ class LoaderTests(unittest.TestCase):
             base.runner.load_stage_report(record)
         self.assertEqual(raw, Path(record["response_text"]).read_text())
         self.assertEqual("stray_object_separators", record["syntax_corrections"]["kind"])
+
+    def test_single_unclosed_delimiter_recovers_only_when_unambiguous_and_keeps_schema_gate(self):
+        # Depth-1 flat object missing '}' has one valid placement even without a schema.
+        flat = '{"summary":"done"'
+        self.assertEqual(({"summary": "done"}, [{"offset": len(flat), "text": "}"}]), syntax.unclosed_delimiter(flat))
+
+        # Nested object missing '}' is ambiguous without a schema, and uniquely resolved with object-key ownership.
+        nested = '{"validation":{"verdict":"PASS","checks":[],"decision":{"status":"APPROVE"}}'
+        self.assertIsNone(syntax.unclosed_delimiter(nested))
+        schema_doc = {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["validation", "decision"],
+            "$defs": {
+                "validation": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["verdict", "checks"],
+                    "properties": {"verdict": {"type": "string"}, "checks": {"type": "array"}},
+                }
+            },
+            "properties": {
+                "validation": {"$ref": "#/$defs/validation"},
+                "decision": {
+                    "anyOf": [
+                        {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["status"],
+                            "properties": {"status": {"type": "string"}},
+                        },
+                        {"type": "null"},
+                    ]
+                },
+            },
+        }
+        recovered = syntax.unclosed_delimiter(nested, schema=schema_doc)
+        self.assertIsNotNone(recovered)
+        value, inserted = recovered
+        self.assertEqual("APPROVE", value["decision"]["status"])
+        self.assertEqual([{"offset": nested.index(',"decision"'), "text": "}"}], inserted)
+
+        # Single unclosed ']' before next root key is also recovered cleanly.
+        unclosed_arr = '{"checks":[{"command":"pytest","exit_code":0},"verdict":"PASS"}'
+        arr_schema = {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["checks", "verdict"],
+            "properties": {
+                "checks": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {"command": {"type": "string"}, "exit_code": {"type": "integer"}},
+                    },
+                },
+                "verdict": {"type": "string"},
+            },
+        }
+        arr_recovered = syntax.unclosed_delimiter(unclosed_arr, schema=arr_schema)
+        self.assertIsNotNone(arr_recovered)
+        self.assertEqual("PASS", arr_recovered[0]["verdict"])
+        self.assertEqual([{"offset": unclosed_arr.index(',"verdict"'), "text": "]"}], arr_recovered[1])
+
+        # Ambiguous schemas, multiple unclosed delimiters, unclosed strings, and code fences are declined.
+        permissive = {"type": "object", "additionalProperties": True}
+        self.assertIsNone(syntax.unclosed_delimiter(nested, schema=permissive))
+        for bad in (
+            '{"a":{"b":[1,2}',
+            '{"summary":"unterminated',
+            '```json\n{"summary":"done"\n```',
+            '{"x":"' + "x" * syntax.MAX_REPORT_BYTES + '"',
+        ):
+            with self.subTest(bad=bad[:32]):
+                self.assertIsNone(syntax.unclosed_delimiter(bad, schema=schema_doc))
+
+        # Leaf scalar type errors still pass through syntax_report to fail validate_schema with receipt intact.
+        schema = self.root / "unclosed.schema.json"
+        atomic_json(
+            schema,
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["summary"],
+                "properties": {"summary": {"type": "string"}},
+            },
+        )
+        raw = '{"summary":false'
+        self.output.write_text(raw)
+        record = {**self.record, "schema": str(schema), "stage": "review_checkpoint"}
+        with self.assertRaisesRegex(ValueError, "string"):
+            base.runner.load_stage_report(record)
+        self.assertEqual(raw, Path(record["response_text"]).read_text())
+        self.assertEqual("unclosed_delimiter", record["syntax_corrections"]["kind"])
+        self.assertEqual([], record["syntax_corrections"]["removed_offsets"])
+        self.assertEqual([{"offset": len(raw), "text": "}"}], record["syntax_corrections"]["inserted_offsets"])

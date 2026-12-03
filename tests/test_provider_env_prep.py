@@ -479,6 +479,39 @@ class ProviderEnvPrepTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "preserve it without automatic retry"):
             oc.final_report(events)
 
+    def test_forget_evicts_kept_preflight_entry_and_opencode_check_models_recovers_stale_catalog(self):
+        from tools.providers import env_prep
+
+        bin_dir = self.make_bin("stale-oc-bin")
+        marker = self.root / "serve-full-catalog"
+        self.install_fake(
+            bin_dir,
+            f"""import pathlib, sys
+if sys.argv[1:] == ['models']:
+    print('openai/gpt-6-sol' if pathlib.Path({str(marker)!r}).exists() else 'openai/gpt-5.6-sol')
+raise SystemExit(0)
+""",
+        )
+        mapping = self.mapping_for(bin_dir)
+        run_dir = self.workspace / ".autocode" / "runs" / "r1"
+        run_dir.mkdir(parents=True)
+        with env_prep.reuse_checks(run_dir):
+            # Seed a shrunken cached catalog first.
+            self.assertEqual({"openai/gpt-5.6-sol"}, oc.available_models(self.workspace, env=mapping))
+            kept_files = list((self.workspace / ".autocode" / "preflight-reuse").glob("*.json"))
+            self.assertEqual(1, len(kept_files))
+            # Once the live catalog restores gpt-6-sol, check_models re-reads fresh and passes (#4469).
+            marker.touch()
+            oc.check_models({"tester": {"model": "openai/gpt-6-sol"}}, self.workspace, env=mapping)
+            # Evict the valid cache, then serve a shrunken catalog again: check_models re-reads fresh once and never keeps the shrunken catalog (#4469).
+            self.assertTrue(
+                env_prep.forget(["opencode", "models"], mapping, cwd=self.workspace, capture_output=True, text=True)
+            )
+            marker.unlink()
+            with self.assertRaisesRegex(RuntimeError, "Models unavailable in OpenCode: openai/gpt-6-sol"):
+                oc.check_models({"tester": {"model": "openai/gpt-6-sol"}}, self.workspace, env=mapping)
+            self.assertEqual([], list((self.workspace / ".autocode" / "preflight-reuse").glob("*.json")))
+
 
 if __name__ == "__main__":
     unittest.main()

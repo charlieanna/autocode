@@ -128,14 +128,8 @@ LIST_TIMEOUT_SECONDS = 60
 # who said what. The person's messages join the brief, as theirs; the whole conversation, the agent's replies
 # with them, goes to the advisory context (autocode_agent_context), so no agent suggestion is recorded as a
 # requirement the person stated, and Requirements still sees what the person agreed to.
-PERSON_HEADER = (
-    "The person's earlier messages about this task, in order, as they wrote them. Where they agree to something "
-    "the agent said, the whole conversation is in outer_agent_context."
-)
-CONVERSATION_HEADER = (
-    "The conversation that led to this request, as it happened. The person's messages are theirs; what the agent "
-    "said is a suggestion, not a decision, unless the person agreed to it."
-)
+PERSON_HEADER = taskrun.PERSON_HEADER
+CONVERSATION_HEADER = taskrun.CONVERSATION_HEADER
 SPEAKERS = ("Person:", "Agent:")
 # The longest wait one call takes; an agent asks for less than its own tool time limit.
 MAX_WAIT_SECONDS = 3600
@@ -199,8 +193,8 @@ class AgentStep:
         # A review the agent asks for (its own change, judged) is the Review only mode, which changes nothing
         # but its findings; the core keeps such a run in the folder, where an uncommitted change under review is.
         mode_args = self._mode_args(mode, reviews=workflow == "review" and mode is None)
-        place_flags = ("--in-place", "--build-in-worktree", "--worktree-branch")
-        has_place = any(opt.split("=", 1)[0] in place_flags for opt in self.options)
+        place_flags = ("--in-place", "--build-in-worktree")
+        has_place = any(opt in place_flags for opt in (*mode_args, *self.options))
         start_args = [*mode_args, *([] if has_place else self._place_args())]
         _call(
             lambda: taskrun.validate_start_options(

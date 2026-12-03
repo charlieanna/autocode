@@ -64,6 +64,45 @@ class CaptureOutputLocationTests(unittest.TestCase):
         self.assertEqual(str(module), Path(saved["full_output"]).read_text().strip())
         self.assertFalse((module / ".autocode").exists())
 
+    def test_an_absolute_project_evidence_output_from_a_subfolder_is_accepted_and_isolated_across_nested_git(self):
+        """#4454: ready_capture_batch passes an absolute project .autocode/evidence path even from workspace/sub."""
+        import shlex
+
+        import autocode_ready_capture_batch as ready
+        import autocode_support as support
+
+        module = self.project / "client/v3"
+        module.mkdir(parents=True)
+        absolute = self.project / ".autocode/evidence/batch-absolute.json"
+        with unittest.mock.patch.dict(os.environ, {"AUTOCODE_OUTPUT_WORKSPACE": str(self.project)}):
+            code, errors = self.run_capture(module, absolute)
+        self.assertEqual(0, code, errors)
+        self.assertEqual(str(module), Path(json.loads(absolute.read_text())["full_output"]).read_text().strip())
+
+        capture_cmd = shlex.join([sys.executable, str(Path(support.__file__).with_name("autocode.py")), "capture"])
+        batch = ready.context(
+            capture_cmd,
+            [f"{shlex.quote(sys.executable)} -V", f"{shlex.quote(sys.executable)} -c 'print(1)'"],
+            str(self.project / ".autocode/evidence"),
+        )
+        ran = subprocess.run(
+            shlex.split(batch["command"]),
+            cwd=module,
+            env={**os.environ, "AUTOCODE_OUTPUT_WORKSPACE": str(self.project)},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(0, ran.returncode, ran.stderr)
+
+        # A nested Git checkout's subfolder still isolates its own .autocode boundary and refuses parent paths.
+        checkout = self.project / ".autocode/check-replay/copy-isolated"
+        (checkout / "client").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+        code, errors = self.run_capture(checkout / "client", self.project / ".autocode/evidence/escaped.json")
+        self.assertEqual(2, code)
+        self.assertIn("evidence output must be under this project's .autocode directory", errors)
+
     def test_nested_verification_checkout_does_not_reuse_its_parent_receipt(self):
         relative = Path(".autocode/evidence/check.json")
         original = self.project / relative

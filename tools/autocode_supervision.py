@@ -643,6 +643,7 @@ def _launch(command, *, receipt_path, timeout, checkpoint, cleanup_policy, provi
         raise SupervisionError("Supervision timing origin is invalid")
     marks = []  # (step, monotonic): where a launch limit went if the keeper never arms (#989)
     completed = False
+    cleanup_wait_started = None
     family_registration = None
     keeper_stderr = None
     # #815: the keeper's stderr carries its death cause (e.g. the -E stripped
@@ -911,8 +912,9 @@ def _launch(command, *, receipt_path, timeout, checkpoint, cleanup_policy, provi
             # keeper exited. The final receipt and exit status below decide.
             send_owned(control_w, {"finished": metadata["nonce"]})
         close_fd(control_w)
+        cleanup_wait_started = time.monotonic()
         try:
-            keeper.wait(timeout=8)
+            keeper.wait(timeout=KEEPER_CLEANUP_WAIT_SECONDS)
         except subprocess.TimeoutExpired as error:
             raise SupervisionError("Keeper cleanup did not finish within its bound") from error
         final = receipt(metadata)
@@ -944,10 +946,18 @@ def _launch(command, *, receipt_path, timeout, checkpoint, cleanup_policy, provi
         for fd in remaining_fds:
             close_fd(fd)
         if keeper is not None:
-            try:
-                keeper.wait(timeout=8)
-            except subprocess.TimeoutExpired:
-                _stop_direct(keeper)
+            if keeper.poll() is None:
+                elapsed_wait = (
+                    0.0 if cleanup_wait_started is None else max(0.0, time.monotonic() - cleanup_wait_started)
+                )
+                remaining_wait = max(0.0, KEEPER_CLEANUP_WAIT_SECONDS - elapsed_wait)
+                if remaining_wait <= 0:
+                    _stop_direct(keeper)
+                else:
+                    try:
+                        keeper.wait(timeout=remaining_wait)
+                    except subprocess.TimeoutExpired:
+                        _stop_direct(keeper)
             if monitor is not None:
                 final = receipt(metadata)
                 if (
@@ -979,6 +989,9 @@ def _launch(command, *, receipt_path, timeout, checkpoint, cleanup_policy, provi
 
 # The keeper's window between its SIGTERM and SIGKILL after owner loss or a deadline.
 DEFAULT_KILL_AFTER = 2
+# Deterministic keeper teardown (settled_sample + 4s freeze + 2s SIGTERM + 2s SIGKILL + 1s reap + watcher/lock)
+# can reach 12-15s on loaded macOS hosts (#4422); give the keeper 30s before declaring cleanup unverified.
+KEEPER_CLEANUP_WAIT_SECONDS = 30
 
 
 def _bounded(moment, owner_deadline):
@@ -1192,7 +1205,7 @@ def protect_owner(
                 finished_sent = time.monotonic()
                 close(control_w)
                 try:
-                    keeper.wait(timeout=8)
+                    keeper.wait(timeout=KEEPER_CLEANUP_WAIT_SECONDS)
                 except subprocess.TimeoutExpired as error:
                     # The admitted keeper retains cleanup authority and still publishes its terminal
                     # receipt, with its stop_timing phases, after this CLI exits; an unverified wait
@@ -1216,6 +1229,6 @@ def protect_owner(
         # after this CLI exits. Waiting here would deadlock interrupted teardown.
         if keeper is not None and metadata is None:
             try:
-                keeper.wait(timeout=8)
+                keeper.wait(timeout=KEEPER_CLEANUP_WAIT_SECONDS)
             except subprocess.TimeoutExpired:
                 _stop_direct(keeper)

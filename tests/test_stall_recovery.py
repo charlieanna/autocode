@@ -242,12 +242,37 @@ class StallRecoveryTests(unittest.TestCase):
         self.assertNotIn("partial_work", recovery)
         # The relaunch is the retry of a silent start, so it runs without a second startup budget.
         self.assertTrue(idle_policy.silent_start(self.state["recovery_context"], "builder"))
+        self.assertEqual(0, self.state.get("no_progress_batches", 0))
         self.assertEqual(
             (None, None),
             idle_policy.first_event_limit(
                 300,
                 "runner_default",
                 retry=idle_policy.silent_start(self.state["recovery_context"], self.state["next_stage"]),
+            ),
+        )
+        # A synthetic provider_start_failed terminal row written on SIGTERM is still before_first_event (#4430).
+        start_failed = Path(builder["events"])
+        start_failed.write_text(
+            json.dumps(
+                {
+                    "type": "turn.failed",
+                    "error": {
+                        "code": "provider_start_failed",
+                        "message": "Claude Code exited 143 before starting a session: no output",
+                    },
+                }
+            )
+            + "\n"
+        )
+        self.assertEqual(
+            {"stall_phase": "before_first_event", "completed_tool_calls": 0, "last_event_offset_seconds": None},
+            stall_recovery.classify_stall(
+                {
+                    "events": str(start_failed),
+                    "activity": {"first_event_observed": True, "last_event_offset_seconds": 90.0},
+                },
+                last_event_offset_seconds=90.0,
             ),
         )
 

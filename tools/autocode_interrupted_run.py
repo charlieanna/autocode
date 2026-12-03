@@ -25,18 +25,30 @@ if TYPE_CHECKING:
 
 # The pauses a stopped run process leaves (autocode_stop_explanations has each one's text).
 INTERRUPTED = frozenset({"PAUSED_CONTROLLER_EXIT", "PAUSED_PROCESS_CLEANUP", "PAUSED_STAGE_ABANDONED"})
+PERSON_PAUSES = frozenset({"PAUSED_REQUESTED", "PAUSED_INTERVENTION"})
+EXTERNAL_SIGNALS = ("SIGTERM", "SIGHUP")
 RESUME = "--resume-paused"
 # Need fields that say only what happened; any other field qualifies the resume and keeps it the person's.
 PLAIN_FIELDS = frozenset({"kind", "reason", "action"})
 
 
-def settle(state: RunState, need: dict, host_causes) -> dict:
+def _externally_stopped(state: RunState, *, background_lost: bool) -> bool:
+    status = str(state.get("status") or "")
+    if status in INTERRUPTED:
+        return True
+    reason = str(state.get("stop_reason") or "")
+    if status == "PAUSED_INTERRUPTED" and any(sig in reason for sig in EXTERNAL_SIGNALS):
+        return True
+    return bool(background_lost and status.startswith("PAUSED_") and status not in PERSON_PAUSES)
+
+
+def settle(state: RunState, need: dict, host_causes, *, background_lost: bool = False) -> dict:
     """``need``, or ``continue`` with ``--resume-paused`` when it is a plain resume of an interrupted run.
 
     ``host_causes`` are the stop-reason phrases of a host that refuses to start a provider at all
     (``autocode_stop_explanations.HOST_CAUSES``): resuming repeats that refusal, so it stays as it is.
     """
-    if state.get("status") not in INTERRUPTED or need.get("kind") != "resume":
+    if not _externally_stopped(state, background_lost=background_lost) or need.get("kind") != "resume":
         return need
     if not set(need) <= PLAIN_FIELDS or need.get("action") not in (None, RESUME):
         return need

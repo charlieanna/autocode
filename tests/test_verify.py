@@ -3332,6 +3332,43 @@ class VerifyCase(unittest.TestCase):
         self.assertIn("resolved into the live workspace", base["reason"])
         self.assertEqual([], result["failures"], result)
 
+    def test_unestablished_source_clears_earlier_failures_and_named_failures(self):
+        """#4439: verify() must not return failures or named_failures it refuses to attribute."""
+        project = self.project(
+            {
+                "app.py": "VALUE = 1\n",
+                "tests/__init__.py": "",
+                "tests/test_leak.py": (
+                    "import unittest\nfrom app import VALUE\n\nclass Leak(unittest.TestCase):\n"
+                    "    def test_kept(self):\n        self.assertEqual(1, VALUE)\n"
+                    "    def test_removed(self):\n        self.assertEqual(1, VALUE)\n"
+                ),
+            }
+        )
+        project.write(
+            {
+                "app.py": "VALUE = 2\n",
+                "leaked/__init__.py": "VALUE = 2\n",
+                "tests/test_leak.py": (
+                    "import unittest\n\nclass Leak(unittest.TestCase):\n"
+                    "    def test_candidate_value(self):\n"
+                    "        from leaked import VALUE\n        self.assertEqual(99, VALUE)\n"
+                ),
+            }
+        )
+        site = Path(project.temp.name) / "site"
+        site.mkdir()
+        pth = Path(project.temp.name) / "pth"
+        pth.mkdir()
+        (pth / "editable.pth").write_text(str(project.root) + "\n")
+        (site / "sitecustomize.py").write_text(f"import site\nsite.addsitedir({str(pth)!r})\n")
+        with mock.patch.dict(os.environ, {"PYTHONPATH": str(site)}):
+            result = project.verify()
+        self.assertEqual(verify.UNVERIFIED, result["verdict"], result)
+        self.assertTrue(any("Runner source resolution is not established" in reason for reason in result["unverified"]))
+        self.assertEqual([], result["failures"], result)
+        self.assertEqual([], result["named_failures"], result)
+
     def test_a_parent_tests_package_cannot_shadow_the_fixture_tests(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -3348,7 +3385,7 @@ class VerifyCase(unittest.TestCase):
             bare = root / "bare"
             bare.mkdir()
             env = verify.test_environment(bare, {"PYTHONPATH": inherited})
-            self.assertEqual([str(bare), str(parent), str(other)], env["PYTHONPATH"].split(os.pathsep))
+            self.assertEqual([str(bare), str(other)], env["PYTHONPATH"].split(os.pathsep))
             (tree / "tests" / "test_local.py").write_text(
                 "import unittest\n\nclass T(unittest.TestCase):\n"
                 "    def test_here(self):\n        self.assertIn('tree', __file__)\n"
@@ -4620,3 +4657,57 @@ class CommandBytecodeCacheTests(unittest.TestCase):
                 lines = Path(receipt["output"]).read_text().splitlines()
                 values.append(next(line for line in lines if line.startswith("value|")).split("|", 1)[1])
             self.assertEqual(["1", "2"], values)
+
+    def test_worktree_dependencies_from_editable_install_supports_reuse_while_external_editable_stays_unbound(self):
+        import venv
+
+        with tempfile.TemporaryDirectory() as temp:
+            base_dir = Path(temp).resolve()
+            main_checkout = base_dir / "main"
+            worktree = base_dir / "wt"
+            external_lib = base_dir / "external-lib"
+            main_checkout.mkdir()
+            external_lib.mkdir()
+            (main_checkout / "pkg.py").write_text("VALUE = 1\n")
+            git(main_checkout, "init", "-q")
+            git(main_checkout, "config", "maintenance.auto", "false")
+            git(main_checkout, "config", "gc.auto", "0")
+            git(main_checkout, "add", "-A")
+            git(main_checkout, "-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-qm", "seed")
+            git(main_checkout, "worktree", "add", "-q", "-b", "wt-branch", str(worktree))
+
+            venv_root = main_checkout / ".venv"
+            venv.EnvBuilder(with_pip=False).create(venv_root)
+            venv_python = venv_root / "bin" / "python"
+            site_dir = Path(
+                subprocess.check_output(
+                    [str(venv_python), "-c", "import site; print(site.getsitepackages()[0])"],
+                    text=True,
+                ).strip()
+            )
+            dist_info = site_dir / "own_pkg-0.1.0.dist-info"
+            dist_info.mkdir(parents=True, exist_ok=True)
+            (dist_info / "direct_url.json").write_text(
+                json.dumps({"url": main_checkout.as_uri(), "dir_info": {"editable": True}})
+            )
+
+            cmd = f"{shlex.quote(str(venv_python))} -m unittest"
+            ident_before = verify.baseline_identity(worktree, command=cmd, dependencies_from=main_checkout)
+            self.assertTrue(ident_before["reuse_supported"], ident_before)
+            self.assertEqual([], ident_before["unbound_editables"])
+            self.assertEqual({}, ident_before["editable_sources"])
+
+            # Working-tree edits in dependencies_from must not pollute editable_sources or invalidate baseline_identity
+            (main_checkout / "pkg.py").write_text("VALUE = 999\n")
+            ident_after = verify.baseline_identity(worktree, command=cmd, dependencies_from=main_checkout)
+            self.assertEqual(ident_before, ident_after)
+
+            # A third-party external editable package must remain unbound and force fresh execution
+            ext_info = site_dir / "thirdparty-0.1.0.dist-info"
+            ext_info.mkdir(parents=True, exist_ok=True)
+            (ext_info / "direct_url.json").write_text(
+                json.dumps({"url": external_lib.as_uri(), "dir_info": {"editable": True}})
+            )
+            ident_ext = verify.baseline_identity(worktree, command=cmd, dependencies_from=main_checkout)
+            self.assertFalse(ident_ext["reuse_supported"])
+            self.assertEqual([str(ext_info / "direct_url.json")], ident_ext["unbound_editables"])

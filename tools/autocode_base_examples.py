@@ -101,6 +101,12 @@ def differences(expected: str, base: str) -> list[str]:
     ]
 
 
+def needs_check(state: RunState) -> bool:
+    """True when ``check`` will execute planned commands against a fresh base copy (#4487)."""
+    rows = planned((state.get("goal_contract") or {}).get("body"))
+    return bool(rows) and (state.get("goal_base_check") or {}).get("examples") != _digest(rows)
+
+
 def check(state: RunState) -> dict:
     """Run the planned commands on the base revision and record the advisory notes (plan display only)."""
     rows = planned((state.get("goal_contract") or {}).get("body"))

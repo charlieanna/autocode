@@ -87,6 +87,21 @@ class PlanReviewViewTest(unittest.TestCase):
                     ("finalize_plan", verdict, blocking), (review["stage"], review["verdict"], review["blocking"])
                 )
                 self.assertEqual(["C1", "C2"], [row["id"] for row in review["concerns"]])
+                self.assertEqual(
+                    blocking,
+                    [row["id"] for row in review["concerns"] if row["blocking"]],
+                    "projected concerns must never carry stale blocking=True when finalize_plan resolved them (#4450)",
+                )
+
+    def test_finalize_plan_missing_decision_for_blocking_concern_stays_unresolved(self):
+        challenge = {"report": {"concerns": [concern("C1", True), concern("C2", False)]}, "output": "r.json"}
+        final = {
+            "report": {"decisions": [], "contract": {"open_blocking_questions": []}},
+            "output": "f.json",
+        }
+        review = plan_review_view.project(state({"review_plan": challenge, "finalize_plan": final}))
+        self.assertEqual(("unresolved", ["C1"]), (review["verdict"], review["blocking"]))
+        self.assertEqual([True, False], [row["blocking"] for row in review["concerns"]])
 
     def test_a_review_carried_over_from_an_earlier_plan_says_so(self):
         challenge = {"report": {"concerns": [concern("C1", True)]}, "output": "r.json"}

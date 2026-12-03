@@ -9,6 +9,8 @@ from pathlib import Path
 from unittest import mock
 
 import autocode_changed_code_continuation as continuation
+import autocode_changed_code_evidence as policy
+import autocode_changed_code_measurement as measurement
 import autocode_changed_code_proof as changed_code
 import autocode_command_receipt as command_receipt
 import autocode_mutation_check as mutation
@@ -956,6 +958,115 @@ class FreshRetentionTests(unittest.TestCase):
         )
         _, second = self.offered(first)
         self.assert_measured_again(first, second)
+
+    def test_newly_passing_test_in_unchanged_file_reruns_study_without_false_no_site(self):
+        # #4483: in progressive slices, an unchanged test file can gain a newly passing test when a later
+        # slice implements its product behavior. retention_identity matches, so changed_code.collect must
+        # detect the selected_tests shift and run a fresh study instead of aborting into runner_no_site.
+        (self.root / "other.py").write_text("READY = False\n" + OTHER_BASE)
+        multi_slice_test = (
+            "import unittest\n\nimport other\nfrom calc import limit\n\n\n"
+            "class LimitTests(unittest.TestCase):\n"
+            "    def test_t1_caps_large_values(self):\n"
+            "        self.assertEqual(9, limit(50))\n"
+            "        self.assertEqual(9, limit(11))\n"
+            "        self.assertEqual(10, limit(10))\n\n"
+            "    @unittest.skipUnless(other.READY, 'slice 2')\n"
+            "    def test_s2_picks_positive(self):\n"
+            "        self.assertEqual(2, other.pick(2))\n"
+            "        self.assertEqual(0, other.pick(1))\n"
+            "        self.assertEqual(0, other.pick(-1))\n"
+        )
+        (self.root / "tests" / "test_calc.py").write_text(multi_slice_test)
+        fixtures.git(self.root, "add", "other.py", "tests/test_calc.py")
+        (self.root / "calc.py").write_text(fixtures.LIMIT)
+        fixtures.git(self.root, "add", "calc.py")
+        fixtures.git(self.root, "-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-qm", "slices")
+        self.state["base_commit"] = fixtures.git(self.root, "rev-parse", "HEAD")
+
+        # Slice 1: calc.py is implemented and other.py is touched, while test_s2_picks_positive stays skipped.
+        (self.root / "calc.py").write_text(CALC)
+        (self.root / "other.py").write_text("READY = False\n" + OTHER)
+        first = self.prove()
+        self.assertTrue(first["mutation_check"]["collected"])
+        self.assertNotIn("tests.test_calc.LimitTests.test_s2_picks_positive", first["mutation_check"]["selected_tests"])
+
+        # Slice 2: tests/test_calc.py is untouched (same retention_identity), test_s2_picks_positive now
+        # passes, and other.py introduces an untested defect branch that must NOT become runner_no_site.
+        untested = "READY = True\ndef pick(n):\n    if n == 99:\n        return -1\n    if n > 1:\n        return n\n    return 0\n"
+        (self.root / "other.py").write_text(untested)
+        offered, second = self.offered(first)
+        self.assertIs(first, offered)
+        self.assertEqual(
+            first["changed_code_inputs"]["retention_identity"], second["changed_code_inputs"]["retention_identity"]
+        )
+        self.assertTrue(second["mutation_check"]["collected"], second["mutation_check"])
+        self.assertIn("tests.test_calc.LimitTests.test_s2_picks_positive", second["mutation_check"]["selected_tests"])
+        self.assert_measured_again(first, second)
+        self.assertEqual("UNVERIFIED", second["changed_code_evidence"]["status"], second["changed_code_evidence"])
+        defect_gaps = [
+            row
+            for row in second["changed_code_evidence"]["obligations"]
+            if row["path"] == "other.py" and row["line"] == 4
+        ]
+        self.assertEqual(1, len(defect_gaps))
+        self.assertEqual("reason_required", defect_gaps[0]["status"], defect_gaps[0])
+        self.assertEqual({"survived"}, set(defect_gaps[0]["mutation_outcomes"]), defect_gaps[0])
+        self.assertNotEqual(policy.RUNNER_NO_SITE, defect_gaps[0]["fallback"], defect_gaps[0])
+        self.assertFalse(regression.complete(self.state, second["source_revision"], all_due=True))
+
+    def test_uncollected_or_unauthenticated_mutation_report_never_grants_no_site(self):
+        # Defense-in-depth (#4483): neither an aborted retention-mismatch record nor an uncollected or
+        # baseline-unauthenticated report may expose processed-file empty mutants that settle runner_no_site.
+        first = self.prove()
+        mismatched = {**copy.deepcopy(first["mutation_check"]), "selected_tests": ["tests.other.Case.test_only"]}
+        aborted = mutation.collect_selected_tests(
+            "unittest",
+            f"{isolated_python(self)} -m unittest discover -v",
+            first["mutation_check"]["selected_tests"],
+            self.root,
+            self.run_dir / "aborted-check",
+            [("calc.py", "modified"), ("other.py", "modified")],
+            lambda chosen: verify.product_diff(self.root, self.state["base_commit"], chosen),
+            lambda *args: self.fail("mismatched study must stop before launching a command"),
+            enforcement=True,
+            previous=mismatched,
+        )
+        self.assertFalse(aborted["collected"])
+        self.assertTrue(all("sha256" not in row for row in aborted["files"]))
+
+        digest = util.file_hash(self.root / "calc.py")
+        inventory = [{"path": "calc.py", "sha256": digest, "lines": [2, 3]}]
+        for bad_report in (
+            aborted,
+            {"collected": False, "files": [{"path": "calc.py", "sha256": digest, "mutants": []}]},
+            {
+                "collected": True,
+                "selected_tests": ["tests.test_calc.LimitTests.test_t1_caps_large_values"],
+                "reference_output": str(self.run_dir / "missing-reference.log"),
+                "files": [{"path": "calc.py", "sha256": digest, "mutants": []}],
+            },
+        ):
+            with self.subTest(report=bad_report.get("note") or bad_report.get("collected")):
+                envelope = measurement.mutation_envelope(
+                    bad_report,
+                    source_revision="source-one",
+                    proof_context="context-one",
+                    receipts=[],
+                    root=self.run_dir,
+                )
+                self.assertEqual([], envelope["files"])
+                assessed = policy.assess(
+                    inventory,
+                    None,
+                    envelope,
+                    source_revision="source-one",
+                    proof_context="context-one",
+                    settle_no_site=True,
+                )
+                self.assertEqual("UNVERIFIED", assessed["status"])
+                self.assertTrue(all(row["status"] == "reason_required" for row in assessed["obligations"]))
+                self.assertTrue(all(row["fallback"] != policy.RUNNER_NO_SITE for row in assessed["obligations"]))
 
     def assert_measured_again(self, first, second):
         """No prior outcome transferred: the unchanged file was measured again, with its own captures."""

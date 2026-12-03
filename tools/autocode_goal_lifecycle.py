@@ -21,8 +21,11 @@ try:
     from . import autocode_discussion_scope as discussion_scope
     from . import autocode_expected_exit_conflicts as expected_exit
     from . import autocode_fail_first as fail_first
+    from . import autocode_git_delivery_policy as git_delivery_policy
+    from . import autocode_plan_consistency as plan_consistency
     from . import autocode_plan_defects as plan_defects
     from . import autocode_planning_faults as planning_faults
+    from . import autocode_review_only as review_only
     from . import autocode_roles as roles
     from . import autocode_source_scope as source_scope
     from . import autocode_stop_kinds as stop_kinds
@@ -36,8 +39,11 @@ except ImportError:
     import autocode_discussion_scope as discussion_scope
     import autocode_expected_exit_conflicts as expected_exit
     import autocode_fail_first as fail_first
+    import autocode_git_delivery_policy as git_delivery_policy
+    import autocode_plan_consistency as plan_consistency
     import autocode_plan_defects as plan_defects
     import autocode_planning_faults as planning_faults
+    import autocode_review_only as review_only
     import autocode_roles as roles
     import autocode_source_scope as source_scope
     import autocode_stop_kinds as stop_kinds
@@ -82,8 +88,10 @@ try:
     from . import autocode_open_work as open_work
     from . import autocode_operational_change as operational_change
     from . import autocode_operational_settle as operational_settle
+    from . import autocode_phase_timing as phase_timing
     from . import autocode_plan_base_guards as plan_base_guards
     from . import autocode_plan_chat as plan_chat
+    from . import autocode_plan_interpreter as plan_interpreter
     from . import autocode_plan_retention as plan_retention
     from . import autocode_plan_test_suite as plan_test_suite
     from . import autocode_plan_tool_admission as plan_tool_admission
@@ -96,6 +104,7 @@ try:
     from . import autocode_resolver_recommendation as recommendation
     from . import autocode_review_routing as review_routing
     from . import autocode_risk_obligations as risk_obligations
+    from . import autocode_runner_check as runner_check
     from . import autocode_scope_question as scope_question
     from . import autocode_source_log as source_log
     from . import autocode_superseded_tests as superseded_tests
@@ -144,8 +153,10 @@ except ImportError:
     import autocode_open_work as open_work
     import autocode_operational_change as operational_change
     import autocode_operational_settle as operational_settle
+    import autocode_phase_timing as phase_timing
     import autocode_plan_base_guards as plan_base_guards
     import autocode_plan_chat as plan_chat
+    import autocode_plan_interpreter as plan_interpreter
     import autocode_plan_retention as plan_retention
     import autocode_plan_test_suite as plan_test_suite
     import autocode_plan_tool_admission as plan_tool_admission
@@ -158,6 +169,7 @@ except ImportError:
     import autocode_resolver_recommendation as recommendation
     import autocode_review_routing as review_routing
     import autocode_risk_obligations as risk_obligations
+    import autocode_runner_check as runner_check
     import autocode_scope_question as scope_question
     import autocode_source_log as source_log
     import autocode_superseded_tests as superseded_tests
@@ -205,6 +217,20 @@ def validate_body(state: RunState, body, *, ready=False, allow_legacy=False, ori
         body, read_only=discussion_scope.is_read_only_discussion(state)
     ):
         raise ValueError(refused)
+    if (
+        not legacy
+        and (origin in PLANNER_DRAFT_ORIGINS or ready)
+        and (
+            refused := git_delivery_policy.delivery_refusal(
+                body,
+                workflow_kind=(state.get("workflow") or {}).get("kind"),
+                review_only=review_only.enabled(state),
+                read_only_discussion=discussion_scope.is_read_only_discussion(state),
+                workflow_mode=((state.get("settings") or {}).get("workflow") or {}).get("mode"),
+            )
+        )
+    ):
+        raise ValueError(refused)
     brief_obligations.validate_body(state, body, ready=ready)
     risk_obligations.validate_body(state, body, ready=ready)
     if "initial_task" in body and not (body["initial_task"]["kind"] == "none" and body["open_blocking_questions"]):
@@ -212,6 +238,25 @@ def validate_body(state: RunState, body, *, ready=False, allow_legacy=False, ori
         verification_plan.require_scaffolding(state.get("workspace"), first["affected_paths"], first["validation_plan"])
     questions = body["open_blocking_questions"]
     check_delegable(questions)
+    if not allow_legacy and (origin is None or origin in PLANNER_DRAFT_ORIGINS):
+        exempt = (
+            set((state.get("clarification_episode") or {}).get("converted_to_decision") or ())
+            | set(plan_defects.SINGLE_ROUND_IDS)
+            | {
+                str(row["id"])
+                for row in (((state.get("requirements_handoff") or {}).get("report") or {}).get("open_questions") or [])
+                if isinstance(row, dict) and row.get("id")
+            }
+            | {
+                str(row["id"])
+                for row in (state.get("deferred_obligations") or [])
+                if isinstance(row, dict) and row.get("id") and row.get("status") != "resolved"
+            }
+        )
+        if refused := plan_defects.question_refusal(
+            body, exempt=exempt, greenfield=assumption_ledger.verifier(state, None)("") is None
+        ):
+            raise ValueError(refused)
     criteria = body["acceptance_criteria"]
     milestones = body.get("milestones", [])
     if not questions and not criteria:
@@ -313,6 +358,15 @@ def validate_body(state: RunState, body, *, ready=False, allow_legacy=False, ori
         fail_first.refuse(state, body)
     design_plan.validate((state.get("settings") or {}).get("design_manifest"), body, ready=ready)
     if refused := source_scope.path_refusal(body):
+        raise ValueError(refused)
+    if origin != native_test_names.USER_EDIT and (
+        refused := plan_consistency.refusal(
+            body,
+            workspace=state.get("workspace"),
+            authorized_texts=plan_consistency.authorized_texts(state),
+            check_script_binaries=origin in plan_consistency.MODEL_PLAN_ORIGINS,
+        )
+    ):
         raise ValueError(refused)
 
 
@@ -461,6 +515,8 @@ def install_draft(state: RunState, body, *, origin, allow_legacy=False, changes=
     if not allow_legacy or any(key in body for key in BRIEF_FIELDS):  # a legacy body has no such box
         body = current_behavior.prepare_body(state, body, origin)
     merges = []
+    if origin in plan_consistency.MODEL_PLAN_ORIGINS:
+        body = plan_interpreter.apply(state, body, origin=origin)
     if origin in PLANNER_DRAFT_ORIGINS and not body.get("open_blocking_questions"):
         # A milestone whose checkpoint the regression proof can never accept joins the next one that can (#3962);
         # an unsafe merge refuses the draft with the correction, which goes back to the Planner as a report repair.
@@ -494,10 +550,21 @@ def install_draft(state: RunState, body, *, origin, allow_legacy=False, changes=
     if queue_human and origin not in UNAUTHORED_DRAFTS:
         # A command the contained code stages would refuse (#4015), and a guard the original code contradicts,
         # are the Planner's to correct before approval.
-        for found in (plan_tool_admission.defect(state, body), plan_base_guards.defect(state, body)):
-            if found:
-                held = [q for q in body.get("open_blocking_questions") or [] if q.get("id") != found["id"]]
-                body = {**body, "open_blocking_questions": [*held, found]}
+        measured_stage = (record or {}).get("stage") if isinstance(record, dict) else None
+        raw_attempt = (record or {}).get("attempt") if isinstance(record, dict) else None
+        out_match = (
+            re.search(r"-(\d+)\.json$", str((record or {}).get("output") or ""))
+            if isinstance(record, dict) and raw_attempt is None
+            else None
+        )
+        measured_attempt = (
+            raw_attempt if isinstance(raw_attempt, int) else (int(out_match.group(1)) if out_match else None)
+        )
+        with phase_timing.measure(state, "plan_checks", stage=measured_stage or origin, attempt=measured_attempt):
+            for found in (plan_tool_admission.defect(state, body), plan_base_guards.defect(state, body)):
+                if found:
+                    held = [q for q in body.get("open_blocking_questions") or [] if q.get("id") != found["id"]]
+                    body = {**body, "open_blocking_questions": [*held, found]}
     previous = state.get("goal_contract")
     if previous:
         state.setdefault("contract_history", []).append(copy.deepcopy(previous))
@@ -559,6 +626,11 @@ def install_draft(state: RunState, body, *, origin, allow_legacy=False, changes=
     # A question about the plan's own contradiction or unexecutable criterion is the Planner's to
     # correct (#3818); a technical default with read evidence is AutoCode's own (#3603).
     remaining = plan_defects.settle(state, questions, body, token(contract))
+    if state.get("status") == plan_defects.STALLED_STATUS:
+        contract["body"]["open_blocking_questions"] = copy.deepcopy(remaining)
+        contract["hash"] = s.digest({k: contract[k] for k in ("task_id", "revision", "body")})
+        state.pop(human.PRIVATE, None)
+        return
     remaining = technical_questions.settle(state, remaining, token(contract))
     if remaining != questions:
         contract["body"]["open_blocking_questions"] = copy.deepcopy(remaining)
@@ -926,9 +998,11 @@ def render(state: RunState, run_dir=None, *, details=True):
     elif "task_kind" in body and test_cases.design_only(state):
         lines += ["", f"Job type: design (not a bug fix): {approval_view.DESIGN}."]
     elif "task_kind" in body:
+        workflow_kind = "review" if review_only.enabled(state) else (state.get("workflow") or {}).get("kind")
+        job_label = workflow_kind if workflow_kind in ("review", "discuss") else "build"
         lines += [
             "",
-            'Job type: build (not a bug fix). Criteria verified by "test: ..." are proven by the runner at their milestone and at completion: each named test '
+            f'Job type: {job_label} (not a bug fix). Criteria verified by "test: ..." are proven by the runner at their milestone and at completion: each named test '
             + approval_view.RESTORE["build"]
             + ".",
         ]
@@ -1209,7 +1283,24 @@ def present(state: RunState, run_dir=None, *, details=True):
     if state.get("goal_contract"):
         # Advisory base-revision check (#676): runs the planned commands on the base revision once for each
         # distinct set of planned examples; render() only reads what this recorded.
-        base_examples.check(state)
+        if base_examples.needs_check(state):
+            with phase_timing.measure(state, "plan_base_examples", stage="goal_approval"):
+                if runner_check.PROGRESS.get() is not None:
+                    runner_check.report_progress("Checking planned base-revision examples", phase="plan_base_examples")
+                    base_examples.check(state)
+                elif run_dir is not None and Path(run_dir).is_dir():
+                    with runner_check.track(
+                        state,
+                        run_dir,
+                        "goal_approval",
+                        "Checking planned base-revision examples",
+                        s.atomic_json,
+                    ):
+                        base_examples.check(state)
+                else:
+                    base_examples.check(state)
+        else:
+            base_examples.check(state)
     rendered = render(state, run_dir, details=details)
     interaction_timing.presented(state, public, at=s.now())
     return rendered

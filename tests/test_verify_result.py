@@ -89,6 +89,64 @@ class FeedbackCase(unittest.TestCase):
     def test_verify_keeps_its_public_name(self):
         self.assertIs(verify_result.feedback, verify.feedback)
 
+    def test_assemble_drops_failures_and_named_failures_when_source_is_unestablished(self):
+        said = "The regression tests fail on the candidate: tests.test_a.Case.test_one"
+        kept = "Tests that pass on base fail on the candidate: tests.test_a.Case.test_two"
+        unestablished = "Runner source resolution is not established — candidate: resolved into the live workspace"
+        verdict, surviving = verify_result.classified([said], [unestablished])
+        self.assertEqual(("UNVERIFIED", []), (verdict, surviving))
+        run = SimpleNamespace(
+            proof={
+                "named_failures": [
+                    {"kind": "changed_failed", "reason": said, "tests": ["tests.test_a.Case.test_one"]},
+                    {"kind": "regressed", "reason": kept, "tests": ["tests.test_a.Case.test_two"]},
+                ]
+            },
+            base_suite=None,
+            base="abc123",
+            base_patch=None,
+            changes={"greet.py": "modified"},
+            commands={
+                "suite": "python -m unittest",
+                "suite_source": "detected",
+                "regression": "python -m unittest tests/test_a.py",
+                "regression_source": "derived",
+            },
+            framework=None,
+            fail=[said],
+            unverified=[unestablished],
+            notes=[],
+            review_reasons=[],
+            existing_guards=False,
+            checks={},
+        )
+        cleared = verify_result.assemble(
+            run,
+            verdict=verdict,
+            source_revision="abc123",
+            test_files=["tests/test_a.py"],
+            source_files=["greet.py"],
+            stats={},
+            ignored_test_files=[],
+            failures=surviving,
+        )
+        self.assertEqual(("UNVERIFIED", [], []), (cleared["verdict"], cleared["failures"], cleared["named_failures"]))
+        partial = verify_result.assemble(
+            run,
+            verdict="FAIL",
+            source_revision="abc123",
+            test_files=["tests/test_a.py"],
+            source_files=["greet.py"],
+            stats={},
+            ignored_test_files=[],
+            failures=[kept],
+        )
+        self.assertEqual([kept], partial["failures"])
+        self.assertEqual(
+            [{"kind": "regressed", "reason": kept, "tests": ["tests.test_a.Case.test_two"]}],
+            partial["named_failures"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

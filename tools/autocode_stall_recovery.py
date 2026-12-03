@@ -535,7 +535,25 @@ def classify_stall(record: object, *, last_event_offset_seconds: object = None) 
         else None
     )
     first_observed = bool(isinstance(activity, dict) and activity.get("first_event_observed"))
-    rows = _rows(record.get("events") if isinstance(record, dict) else None)
+    raw_rows = _rows(record.get("events") if isinstance(record, dict) else None)
+    only_start_failed = (
+        raw_rows is not None
+        and bool(raw_rows)
+        and all(
+            isinstance(row.get("error"), dict) and row["error"].get("code") == "provider_start_failed"
+            for row in raw_rows
+        )
+    )
+    startup_limit_stop = isinstance(record, dict) and str(record.get("timeout_reason") or "").startswith(
+        "Provider emitted no initial stream event before startup stream-liveness limit"
+    )
+    if only_start_failed or (not raw_rows and startup_limit_stop):
+        return {
+            "stall_phase": BEFORE_FIRST_EVENT,
+            "completed_tool_calls": 0,
+            "last_event_offset_seconds": None,
+        }
+    rows = raw_rows
     if not rows:
         if first_observed or clean_offset is not None:
             return {

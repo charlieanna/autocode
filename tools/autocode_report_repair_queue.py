@@ -63,22 +63,37 @@ def require_executed_passes(value, *, passing_claim: bool):
     if not failed:
         check_refs.require_passing_evidence(value)
         return
+    passing_refs = {
+        check["evidence_ref"]
+        for check in value["checks"]
+        if check["exit_code"] == 0 and isinstance(check.get("evidence_ref"), str)
+    }
+    failed_refs = {check["evidence_ref"] for _, check in failed if isinstance(check.get("evidence_ref"), str)}
     rows = [*value.get("criterion_results", []), *value.get("milestone_results", [])]
     flow = value.get("end_to_end_result") or {}
     rows += [flow, flow.get("technical_result") or {}]
-    cited = any(
-        check["evidence_ref"] in (row.get("evidence_refs") or [])
-        for _, check in failed
+    affected = [
+        row
         for row in rows
-        if row.get("status") != "FAIL"
-    )
+        if isinstance(row, dict)
+        and row.get("status") != "FAIL"
+        and failed_refs.intersection(row.get("evidence_refs") or [])
+    ]
     named = ", ".join(f"check {position} (exit {check['exit_code']})" for position, check in failed)
-    if cited:
+    if affected and (
+        not passing_refs or any(not passing_refs.intersection(row.get("evidence_refs") or []) for row in affected)
+    ):
         raise ExecutionEvidenceRequired(
             f"Technically passing validation cites failed {named}: a PASS report requires every listed check to "
             "exit 0, and a report-only repair cannot rerun a command or change its exit code. Re-run the stage "
             "so the command succeeds (a negative assertion must exit 0 when the condition holds) and cite that "
             "execution."
+        )
+    if affected:
+        raise ValueError(
+            f"Technically passing validation cites redundant failed {named} alongside passing check evidence: "
+            "every listed check must exit 0 for PASS. Omit the redundant failed check from checks and drop its "
+            "extra citation while keeping the passing check references; never change a recorded exit code."
         )
     raise ValueError(
         f"Technically passing validation lists failed {named}: every listed check must exit 0 for PASS. "

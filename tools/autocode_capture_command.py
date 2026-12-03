@@ -34,15 +34,29 @@ except ImportError:
     from autocode_util import atomic_json
 
 
+def _nearest_project_runner_dir(cwd: Path) -> Path | None:
+    if (cwd / ".autocode").is_dir() or investigation_workspace.owning_runner_dir(cwd):
+        return None
+    for folder in (cwd, *cwd.parents):
+        if folder.name == ".autocode":
+            return None
+        runner_dir = folder / ".autocode"
+        if runner_dir.is_dir() or os.path.lexists(folder / ".git"):
+            return runner_dir if folder != cwd else None
+    return None
+
+
 def evidence_roots(cwd: Path) -> list[Path]:
     """Where a receipt may be written: this directory's .autocode, and its project's own.
 
     The Investigator works in a scratch copy inside the project's .autocode, while its
     instructions place receipts under the project workspace. Refusing that path cost
     repeated model turns (#1630), so the owning project's .autocode is accepted there.
+    A subfolder of a project or monorepo likewise accepts its enclosing project's .autocode (#4454).
     """
     owner = investigation_workspace.owning_runner_dir(cwd)
-    return [cwd / ".autocode", *([owner] if owner else [])]
+    project = _nearest_project_runner_dir(cwd)
+    return [cwd / ".autocode", *([owner] if owner else []), *([project] if project else [])]
 
 
 def project_evidence_root(output: Path, cwd: Path) -> Path | None:
@@ -54,15 +68,9 @@ def project_evidence_root(output: Path, cwd: Path) -> Path | None:
     clean verification copy inside a run directory, owns its own relative receipt paths.
     Absolute paths and investigation scratch copies keep their existing meaning.
     """
-    if output.is_absolute() or output.parts[:1] != (".autocode",) or (cwd / ".autocode").is_dir():
+    if output.is_absolute() or output.parts[:1] != (".autocode",):
         return None
-    if investigation_workspace.owning_runner_dir(cwd):
-        return None
-    for folder in (cwd, *cwd.parents):
-        runner_dir = folder / ".autocode"
-        if runner_dir.is_dir() or os.path.lexists(folder / ".git"):
-            return runner_dir if folder != cwd else None
-    return None
+    return _nearest_project_runner_dir(cwd)
 
 
 def cli(argv=None, *, formatter=filters.compact_output):
