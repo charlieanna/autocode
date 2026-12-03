@@ -5,9 +5,9 @@ A read-only stage compares the source before and after it ran; when they differ 
 ``--abandon-stage`` and then ``--resume-paused``. A coding agent working beside AutoCode edits that folder
 all the time, so this asked a person about AutoCode's own machinery on ordinary use.
 
-For the stages that plan (Requirements, the Planner and the Plan Reviewer) the runner now does those two
-steps itself: the attempt is archived with its reason, and the same stage runs again on the folder as it is
-now, at most ``MAX_RERUNS`` times per stage in a run. Each rerun is a ``read_only_drift_rerun`` user event,
+For the stages that plan (Requirements, the Planner and the Plan Reviewer), before a plan is approved, the
+runner now does those two steps itself: the attempt is archived with its reason, and the same stage runs
+again on the folder as it is now, at most ``MAX_RERUNS`` times per stage in a run. Each rerun is a ``read_only_drift_rerun`` user event,
 so the run's evidence shows what changed and why the stage ran again. A planning stage writes no code and
 its report is only read against the source it saw, so reading again is the whole recovery. Builder-side
 stages, workflow jobs (whose recovery restores an admitted capture) and report repairs keep the pause.
@@ -51,6 +51,9 @@ def recover(runtime, state: RunState, run_dir, workspace, error) -> bool:
         or not record.get(attempt_ledger.UNUSABLE)
         or record.get("report_only")
         or record["stage"] not in STAGES
+        # Once a plan is approved, work was built on this source: an edit there may be the stage's own, and the
+        # pause keeps it from being built on (the progressive review in progressive-learning-journey).
+        or (state.get("goal_contract") or {}).get("approval_status") == "approved"
         or job_failure.owner(record)
         or not Path(record.get("before_ref") or "").is_file()
         or (run_dir / "pause-requested").exists()
