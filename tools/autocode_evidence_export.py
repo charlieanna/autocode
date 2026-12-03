@@ -33,7 +33,7 @@ def _role_context(state: RunState):
     return {"settings": {"workflow": (state.get("settings") or {}).get("workflow") or {}}}
 
 
-def binding(state: RunState, accounting):
+def binding(state: RunState, accounting, *, include_backend: bool = True):
     """Bind stable state and supplied document facts, never inspected liveness.
 
     Accounting may refresh explicit native logs. Bind the facts it supplies now,
@@ -92,7 +92,12 @@ def binding(state: RunState, accounting):
     if repairs:
         stable["changed_code_repairs"] = repairs
     return util.digest(
-        {"state": stable, "accounting": document.accounting_facts(accounting, role_context=_role_context(state))}
+        {
+            "state": stable,
+            "accounting": document.accounting_facts(
+                accounting, role_context=_role_context(state), include_backend=include_backend
+            ),
+        }
     )
 
 
@@ -201,7 +206,7 @@ def publish(root, state: RunState, view, provenance):
     return previous != state["evidence_export"]
 
 
-def read(root, anchor, *, expected_binding=None, current=False, include=False):
+def read(root, anchor, *, expected_binding=None, legacy_binding=None, current=False, include=False):
     result = {**anchor, "availability": "recorded", "reasons": []}
     if anchor.get("error"):
         return {**result, "availability": "export_failed", "reasons": [anchor["error"]]}
@@ -230,7 +235,15 @@ def read(root, anchor, *, expected_binding=None, current=False, include=False):
             or util.file_hash(markdown_path) != anchor["markdown_sha256"]
         ):
             raise ValueError("Canonical evidence pair is inconsistent")
-        if expected_binding is not None and expected_binding != value["binding"]:
+        expected = expected_binding
+        if (
+            expected_binding is not None
+            and legacy_binding is not None
+            and bool(value.get("attempts"))
+            and all("backend" not in row for row in value["attempts"])
+        ):
+            expected = legacy_binding
+        if expected is not None and expected != value["binding"]:
             result.update(
                 availability="stale",
                 reasons=["The run's approved plan, evidence, accounting snapshot or completion changed"],

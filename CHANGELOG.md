@@ -30,6 +30,14 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Changed
 
+- **New default models for each stage (owner decision 2026-12-02).** With nothing chosen, Requirements runs Opus 5.5
+  at medium, the Planner, Resolver and per-task Planner Opus 5.5 at high, and the Builder Sonnet 5.5 at medium. The
+  Plan Reviewer (high), Tester (medium) and Completion Reviewer (high) run GPT-6.2 Sol on a signed-in Codex, else
+  Gemini 4 Neon on a signed-in Antigravity CLI; on Claude Code alone Fable 5.2 reviews the plan and Opus tests and
+  completes. A signed-in Claude Code, then Codex, now runs a new task ahead of an installed OpenCode, and the bundled
+  Codex config reads Codex's own model catalog instead of a fixed list, so GPT-6.2 Sol is accepted
+  ([default models](docs/models.md), [default provider](docs/providers.md#default-provider)).
+
 - **Questions the repository answers.** The skill and the MCP instructions tell the agent to look up a fact
   the repository shows (such as the test command), show it beside AutoCode's question and pass it on only
   when you agree.
@@ -65,6 +73,21 @@ PR template asks for an entry here; a change without one is incomplete.
   be submitted again. Repeating a request that was already dispatched still returns that launch, even while the
   capability is refused. SSH disconnect, lost reply, two-session, worker-loss and unsupported-host cases now run
   on the real-host CI job ([qualification](docs/bugs/2026-12-02-remote-cli-ssh-qualification.md)).
+- **A progressive run's first Builder starts after its own acceptance tests (#4434).** A spec-first plan saves
+  its acceptance tests after the task is assigned, and that change refused the first Builder launch, so every
+  progressive run paused `PAUSED_PROGRESSIVE_AUTHORITY` for the person. The launch now excuses exactly the
+  runner's own saved test files, checked by their recorded digests; any other change since the assignment,
+  a person's edit to one of those files included, is still refused.
+- **`autocode verify` counts every reason its tests fail a change (#4386).** A change that removed, renamed or
+  skipped the test it broke, stopped a test module from loading (a syntax error among them), deleted a test
+  file, made the suite exit nonzero with every test passing, or narrowed a test script read 0 defects and exit
+  0, though the proof engine failed it. The report now reads the engine's own failures: `lost_tests` names the
+  tests that passed before and neither pass nor fail now, `other_failures` gives every further reason in the
+  engine's words, and both count in `defects`. A change no test shows is still a note (`untested`). A test or
+  test file that is only renamed is reported as lost too, as the engine cannot tell it from one replaced.
+  The scratch copies the tests run in now get the checkout's installed dependencies (`node_modules`, a
+  virtualenv): before, a project whose test runner needs them, such as Vitest, was never replayed and read as
+  untested. A run of the changed tests that could not start, or timed out, is reported as not established.
 - **The agent conformance check reads a phrase as words.** An agent that wrote "lines-only" or bolded the
   phrase no longer fails a check for "lines only"; a phrase with symbols, such as `--json`, must still appear as
   written ([Agent conformance](docs/agent-conformance.md)).
@@ -78,6 +101,36 @@ PR template asks for an entry here; a change without one is incomplete.
   `pipx upgrade autocode-supervisor` reinstalled 0.11.1, whose `agent-step` lacks `pause`, `verify`, `changes`
   and others. It now says `pipx install --force git+https://github.com/charlieanna/autocode`. Master reports
   `0.12.0.dev0`, so a master install and the 0.11.1 release no longer print the same version.
+- **Long workspace paths keep full code citations and Investigator guidance survives retries (#4388).** Claude Code
+  and Gemini CLI stream adapters no longer truncate file-path display inputs at 200 characters (preserving up to
+  4096 characters for path fields, and normalizing Gemini `read_file`/`grep_search` for citation verification).
+  Investigator lessons now persist across all retryable causes, automatic rejected-report retries, same-session
+  format corrections, and planning packets.
+- **Review-only and non-building runs never take a `bugfix` regression gate (#4416).** `effective_task_kind`
+  normalizes `review`, `design`, `discuss`, and `review_only` runs to `task_kind: "build"` across Requirements
+  normalization, plan approval rendering, regression selection, and fail-first checks, even when reviewing a bug fix.
+- **Answered clarifying questions refresh request clarity for Auto lane and effort sizing (#4414).** Requirements now
+  re-judges `workflow.clarity` after human answers are recorded while preserving `workflow.initial_clarity`, so a
+  request that becomes clear no longer keeps Auto lane or Planner/Review effort pinned to `"vague"`.
+- **Brief-literal checking preserves exact inline-code whitespace (#4400).** Literal extraction keeps verbatim spaces
+  in inline code spans (such as two-space columns) while matching either verbatim or whitespace-collapsed text across
+  `brief_literals`, `trace_coverage`, and `source_trace`.
+- **Requirements report normalization and Investigator planning-fault recovery (#4393, #4413).** Requirements reports
+  now alias synonymous assumption keys (`statement`, `assumption`, `description`, `summary`) into `text`, promote
+  non-inferable assumptions to blocking `open_questions`, clean mixed `specified_in_source`/`repo_convention` audit
+  refs, and surface assumption faults in `autocode report-check`. Planning report-fault investigations use a bounded
+  600s timeout without deadline doubling, preserve rejected-attempt details on abandonment, render
+  `investigation_failed` errors in `recovery_history`, and stop attaching stale earlier diagnoses to newer different
+  rejections.
+- **Answers to a `RESOLVER_PENDING` question round are rebound instead of dropped (#4399).** `resolver_human`,
+  `action_decisions`, `run_records`, `agent-step`, and the terminal chat now allow atomic `rebind_stale` on a
+  `RESOLVER_PENDING` run so a person's submitted answers are recorded instead of discarded.
+- **Spec-first acceptance tests handle greenfield repos and Vitest/JS guard titles.** Pre-build
+  `write_acceptance_tests` is skipped deterministically (with a recorded reason) on non-bugfix, guard-free plans
+  whose planned non-Python language has no project manifest yet, and acceptance test verdict matching now resolves
+  existing Vitest/JS `guard:` test titles using the scratch run's detected framework.
+- **`autocode verify` uses the configured default provider, reports all refused reviewers, distinguishes unreviewed passes, and keeps `.autocode/` excluded (#4407, #4408, #4409, #4410).** When every built-in CLI reviewer is refused or times out, `verify` now falls back to the configured `default_provider` (passing its Completion Reviewer model and effort), lists every tried candidate's reason without double-probing or conflating timeouts with billing refusals, headlines tested-but-unreviewed runs as `outcome: "no_defects_tests_only"` with `review_ran: false`, and appends `/.autocode/` to local `info/exclude` (including linked worktrees) while `autocode doctor` ignores `.autocode/` and `.autocode-ui/`.
+- **`autocode doctor` skips unneeded spare engines by default, probes concurrently, and reports version-check timeouts (#4411).** Doctor resolves the active engine/provider first, runs needed checks in parallel, adds `--all` to also probe installed spare engines, and includes timeout durations in provider version/listing timeout messages.
 - **Plan approval names other open work on the same files.** Each task starts from the project's committed HEAD,
   so two unmerged tasks that change one file conflict when both merge, and the person approving the second plan
   could not tell. The approval screen, the agent's `plan` and the status view's `displayed_plan.other_open_work`
@@ -94,6 +147,34 @@ PR template asks for an entry here; a change without one is incomplete.
   on tests the plan protects and asked to settle it. The draft is now refused at install and by
   `autocode report-check`, naming the criterion and the guard. On the 23 distinct saved plans on the audit
   machine it refuses one, the reported plan.
+- **Pre-#4371 evidence reports keep authenticating as current.** Reports saved before attempts recorded a `backend`
+  field now verify against the legacy backend-free accounting binding when their attempts carry no `backend`, while
+  new reports with `backend` still require an exact binding match.
+- **Runner-owned stage records and design-plan headers show accurate values.** Runner-owned stage rows (`dispatch`,
+  `early_baseline`, `regression_proof`, changed-line continuations and operational information receipts) record
+  explicit `exit_code` values instead of rendering `exit None` in `evidence.md`, and `review_markdown` displays
+  `design` / `review` / `discuss` workflows as `Job type` when the contract's `task_kind` is not `bugfix`.
+- **Replayed and legacy `opencode`-family stage records resolve to their actual backend (#4384).** Stage launch
+  routes record `adapter.NAME` when `engine == "opencode"` lacks an explicit provider, and usage/activity projections
+  fall back to `settings.provider` when legacy `opencode` records omit a per-stage provider.
+- **Readable plan reviews, flexible `agent-step approve --token`, and self-contained questions (#4415).** Plan
+  format 4 (`review_markdown` and `summary_markdown`) stops backslash-escaping ordinary punctuation (`close_all()`,
+  `calc.py`, `tests/__init__.py`) while neutralizing envelope markers (`<!--`, `<details>`/`</details>`) and keeping
+  Formats 1–3 byte-identical. `autocode agent-step approve` accepts either positional `TOKEN` or `--token` /
+  `--approve-goal`, and Requirements prompts forbid dangling `"If you go with that:"` openings on standalone
+  questions.
+- **Explicit `--in-place` overrides `--build-in-worktree` (#4392).** `--in-place` and `--build-in-worktree` now use
+  last-flag-wins semantics, and `agent-step start` omits its default worktree place flag when `-- --in-place`,
+  `-- --build-in-worktree`, or `-- --worktree-branch` is already passed.
+- **Agent clients relay second-vendor checks, accept moved worktree run directories, and keep payloads compact (#4383).**
+  The status view and `agent-step` / MCP summaries now project `second_vendor` (including its `line`); `agent-step`
+  and MCP accept moved task- and issue-worktree `run_dir` paths from `autocode runs`; `autocode_status(full=True)`
+  bounds per-request arrays and uses compact JSON in MCP `content`; `PAUSED_INTERVENTION` with
+  `confirmation_required: false` clears raw `next_command`; `StepError` also emits JSON on stdout; and `SKILL.md`
+  places `AUTOCODE_PYTHON` before the install instructions.
+- **Faster `autocode runs --all --json` inventory (#4305).** `autocode runs` and `registry` listings now share a
+  thread-safe per-listing read cache for workspace snapshots and runtime source digests, and `resolver_human`
+  short-circuits cheap binding mismatches before hashing workspaces, cutting full fleet listing time from ~21s to ~7s.
 - **`autocode verify` no longer reports "0 defects" for a change nothing checked (#4362).** On a machine with only
   Claude Code signed in, a change Claude Code wrote was never reviewed, and an untested change then read
   `defects: 0`. The first signed-in tool now reviews it when no other vendor can, and the report says it is the

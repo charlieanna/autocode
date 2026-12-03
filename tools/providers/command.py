@@ -532,6 +532,8 @@ class CommandProvider:
             raise RuntimeError(f"Cannot list {self._config['name']} models; no agent was launched") from error
         if result.returncode:
             raise RuntimeError(f"Cannot list {self._config['name']} models; no agent was launched")
+        if self._config.get("models_format") == "codex_catalog":
+            return codex_catalog(result.stdout, self._config["name"])
         return {
             line.split()[0]
             for line in (line.strip() for line in result.stdout.splitlines())
@@ -639,6 +641,8 @@ def _validate(name: str, config: dict) -> None:
             raise ValueError(f"{key} must be an array of non-empty strings")
     if "models" in config and not config["models"]:
         raise ValueError("models must list at least one model")
+    if config.get("models_format", "lines") not in MODELS_FORMATS:
+        raise ValueError("models_format must be one of " + ", ".join(MODELS_FORMATS))
     label = config.get("label")
     if label is not None and (not isinstance(label, str) or not label.strip()):
         raise ValueError("label must be a non-empty string")
@@ -652,6 +656,30 @@ def _validate(name: str, config: dict) -> None:
 
 
 BUILDER_RETRY_KEYS = ("strong_model", "checker_model", "strong_effort")
+# How models_command prints its models: one per line (the default), or Codex's own catalog as JSON.
+MODELS_FORMATS = ("lines", "codex_catalog")
+
+
+def codex_catalog(text, name="codex") -> set[str]:
+    """The models ``codex debug models`` lists: each entry's ``slug``, leaving out the ones Codex hides.
+
+    Codex prints its own catalog, so a model it adds is offered and one it retires is refused without
+    AutoCode keeping a list of its own (owner decision 2026-12-02). Anything else is refused as unreadable.
+    """
+    try:
+        entries = json.loads(text).get("models")
+    except (ValueError, AttributeError):
+        entries = None
+    if not isinstance(entries, list):
+        raise RuntimeError(f"Cannot read the {name} model catalog; no agent was launched")
+    return {
+        entry["slug"]
+        for entry in entries
+        if isinstance(entry, dict)
+        and isinstance(entry.get("slug"), str)
+        and entry["slug"].strip()
+        and entry.get("visibility") != "hide"
+    }
 
 
 def _validate_builder_retry(config) -> None:

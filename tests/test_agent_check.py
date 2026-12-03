@@ -176,8 +176,39 @@ class AgentVerifyTests(unittest.TestCase):
         (self.workspace / "calc.py").write_text("def add(a, b):\n    return a + b + 0\n", encoding="utf-8")
         step = agent_step.AgentStep(self.workspace, spawn=agent_step.in_process)
         result = step.verify(review=False)
-        self.assertEqual(("done", None, "not_checked"), (result["state"], result["defects"], result["outcome"]))
+        self.assertEqual(
+            ("done", None, "not_checked", False),
+            (result["state"], result["defects"], result["outcome"], result["review_ran"]),
+        )
         self.assertEqual((0, True), (result["report"]["defects"], result["report"]["untested"]))
+
+    def test_tested_change_without_review_reports_tests_only_and_keeps_git_status_clean(self):
+        # #4409 + #4410: tests-only verify reports outcome=no_defects_tests_only, review_ran=False,
+        # and excludes /.autocode/ so git status shows only the user's change.
+        (self.workspace / "calc.py").write_text(
+            "def add(a, b):\n    return a + b\n\n\ndef mul(a, b):\n    return a * b\n",
+            encoding="utf-8",
+        )
+        (self.workspace / "test_calc.py").write_text(
+            "import unittest\nfrom calc import add, mul\n\n\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_add(self):\n        self.assertEqual(add(2, 3), 5)\n\n"
+            "    def test_mul(self):\n        self.assertEqual(mul(2, 3), 6)\n",
+            encoding="utf-8",
+        )
+        step = agent_step.AgentStep(self.workspace, spawn=agent_step.in_process)
+        result = step.verify(review=False)
+        self.assertEqual(
+            ("done", 0, "no_defects_tests_only", False),
+            (result["state"], result["defects"], result["outcome"], result["review_ran"]),
+        )
+        porcelain = subprocess.run(
+            ["git", "-C", str(self.workspace), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.splitlines()
+        self.assertEqual([" M calc.py", " M test_calc.py"], sorted(porcelain))
 
 
 class McpVerifyTests(unittest.TestCase):

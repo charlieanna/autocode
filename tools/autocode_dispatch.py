@@ -1061,6 +1061,7 @@ def dispatch(state: RunState, workspace, run_dir):
         "started_at": started_at,
         "finished_at": s.now(),
         "runner_owned": True,
+        "exit_code": 0,
         "batch_id": batch["id"] if batch else None,
         "engine": "runner",
         "duration_seconds": 0,

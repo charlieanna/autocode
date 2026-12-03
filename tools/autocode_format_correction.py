@@ -50,6 +50,7 @@ try:
     from . import autocode_leaked_markup_report as leaked_markup
     from . import autocode_providers as providers
     from . import autocode_session_rotation as session_rotation
+    from . import autocode_stuck_repair_context as stuck_repair_context
     from . import autocode_support as support
     from . import autocode_tool_containment as tool_containment
     from .autocode_run_records import stage_completed, stage_supports_sessions
@@ -60,6 +61,7 @@ except ImportError:
     import autocode_leaked_markup_report as leaked_markup
     import autocode_providers as providers
     import autocode_session_rotation as session_rotation
+    import autocode_stuck_repair_context as stuck_repair_context
     import autocode_support as support
     import autocode_tool_containment as tool_containment
     from autocode_run_records import stage_completed, stage_supports_sessions
@@ -305,24 +307,27 @@ def record_repair_session(record, session: str | None, fresh_reason: str | None)
 REFUSAL_BYTES = 8000
 
 
-def prompt(error: str, *, refusal: bool = False) -> str:
+def prompt(error: str, *, refusal: bool = False, guidance: str = "") -> str:
     if cmd_only.matches(error):
-        return cmd_only.CORRECTION
-    if leaked_markup.matches(error):
-        return leaked_markup.CORRECTION
-    if refusal and not format_rejection_mod.is_format_rejection(error):
+        text = cmd_only.CORRECTION
+    elif leaked_markup.matches(error):
+        text = leaked_markup.CORRECTION
+    elif refusal and not format_rejection_mod.is_format_rejection(error):
         # The whole reason, bounded: a refusal names fields, ids and lines the correction must change.
         reason = error.encode("utf-8")[:REFUSAL_BYTES].decode("utf-8", "ignore")
-        return (
+        text = (
             prompts.get("fragments/format-correction/refusal.md")
             + reason
             + prompts.get("fragments/format-correction/refusal-02.md")
         )
-    return (
-        prompts.get("fragments/format-correction/prompt-02.md")
-        + error[:200]
-        + prompts.get("fragments/format-correction/prompt.md")
-    )
+    else:
+        text = (
+            prompts.get("fragments/format-correction/prompt-02.md")
+            + error[:200]
+            + prompts.get("fragments/format-correction/prompt.md")
+        )
+    extra = guidance.strip() if isinstance(guidance, str) else ""
+    return f"{text}\n\n{extra}" if extra else text
 
 
 def execute(runtime, state: RunState, run_dir, workspace) -> bool:
@@ -330,18 +335,24 @@ def execute(runtime, state: RunState, run_dir, workspace) -> bool:
     pending = state.get("pending_report_repair") or {}
     original = pending.get("original") or {}
     role = original.get("role")
+    stage = original.get("stage")
     # The route this correction launches on, which must be the one that started the session.
-    route_role = runtime.planning.route_for(state, original["stage"], role) if role and original.get("stage") else None
+    route_role = runtime.planning.route_for(state, stage, role) if role and stage else None
     thread = session_for(state, pending, route_role)
     if not thread:
         return False
     pending["correction_attempted"] = True  # one shot per rejection, surviving restarts
     state.update({"phase": "REPORT_REPAIR"})
     runtime.write_json(run_dir / "state.json", state)
+    guidance = stuck_repair_context.guidance(state, stage) if isinstance(stage, str) and stage else ""
     try:
         value, record = runtime.run_role(
             role=role,
-            prompt=prompt(pending.get("error") or "", refusal=refusal_correction(state, original, route_role)),
+            prompt=prompt(
+                pending.get("error") or "",
+                refusal=refusal_correction(state, original, route_role),
+                guidance=guidance,
+            ),
             sandbox="read-only",
             workspace=workspace,
             run_dir=run_dir,

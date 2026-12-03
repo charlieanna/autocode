@@ -53,6 +53,32 @@ class PlanOverviewTests(unittest.TestCase):
         self.assertIn("1 stages; 1 acceptance criteria", legacy)
         self.assertEqual(legacy, plan_file.rendered(legacy))
 
+    def test_format_three_keeps_its_original_bytes_after_format_four_drops_punctuation_escapes(self):
+        import hashlib
+
+        original = body()
+        exported = plan_file.document(
+            {
+                "autocode_plan": 3,
+                "goal_hash": util.digest(original),
+                "revision": 3,
+                "approval_status": "approved",
+                "contract": original,
+            }
+        )
+        self.assertEqual(
+            "c7f381ff5ff9e53fc990d730659c82da7261da2fb03acedd866dc8dea7fcbc8c",
+            hashlib.sha256(exported.encode()).hexdigest(),
+        )
+        self.assertEqual(3, plan_file.read(exported).format)
+        self.assertEqual(exported, plan_file.rendered(exported))
+        # Format 4 exports render punctuation cleanly without stray backslashes while round-tripping identically.
+        current = plan_file.export(original, revision=3, approved=True)
+        self.assertEqual(4, plan_file.read(current).format)
+        self.assertIsNone(plan_file.read(current).stale_line)
+        self.assertIn("shop/refunds.py", current)
+        self.assertNotIn(r"shop/refunds\.py", current)
+
     def test_export_leads_with_the_approach_before_contract_and_acceptance_evidence(self):
         for count in (1, 100):
             original = body()
@@ -83,8 +109,9 @@ class PlanOverviewTests(unittest.TestCase):
         before = copy.deepcopy(original)
         summary = plan_file.summary_markdown(original, revision=2, status="not approved")
         self.assertLess(len(summary), 3800)
-        self.assertIn(r"tests/\_\_init\_\_\.py", summary)
-        self.assertIn(r"\<literal\>", summary)
+        self.assertIn("tests/__init__.py", summary)
+        self.assertNotIn(r"\_\_", summary)
+        self.assertIn("<literal>", summary)
         self.assertIn("more", summary)
         self.assertIn("Which region?", summary)
         self.assertIn("not estimated", summary)

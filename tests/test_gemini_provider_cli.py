@@ -184,6 +184,9 @@ class GeminiProviderCliTests(unittest.TestCase):
         return done.stdout
 
     def test_setup_lists_a_signed_in_gemini_and_how_it_checks_claude_code(self):
+        # With Codex signed in as well, Codex checks first (owner decision 2026-12-02); Gemini CLI checks without it.
+        self.assertIn("Codex is signed in too, so it checks the work of new runs on Claude Code", self.setup_text())
+        (self.bin / "codex").unlink()
         shown = self.setup_text()
         self.assertIn("✔ Gemini CLI: signed in", shown)
         self.assertIn("New runs use Claude Code", shown)

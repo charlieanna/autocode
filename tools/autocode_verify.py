@@ -1954,6 +1954,8 @@ def _prove_regression(run: _Run, trees, test_changes, *, no_go_project, no_junit
         else None,
         base_suite_passed=lambda: first_suite.passed_on(base_suite, base),
         reloaded=lambda: first_suite.reloads(run, trees, run_suite),
+        found=proof.setdefault("named_failures", []),
+        unshown=run.unshown,
     )
 
 
@@ -2140,6 +2142,7 @@ def _preserve_suite(run: _Run, trees, *, no_go_project, no_junit_project) -> lis
         repaired=first_suite.repaired_evidence(proof, existing_failures, comparable, checks, on_candidate, run),
         quarantined=suite_flakes.for_proof(run, trees, on_candidate, comparable, (make_tree, suite, remove_tree)),
         replaced=run.replaced,
+        found=proof.setdefault("named_failures", []),
     )
     judgment.judge_retained_runner(None if untyped else base_definition, comparable, fail, unverified)
     # make_tree copies ignored test files into both trees, so a guard could rest on a test base never held.
@@ -2218,6 +2221,7 @@ def verify(
     test_side=(),
     support_from=None,
     progress=None,
+    note_unshown=False,
 ) -> dict:
     """Verify the candidate in ``workspace`` against ``base``; see module docstring.
 
@@ -2341,10 +2345,6 @@ def verify(
     removed = removed_python_tests(workspace, base, changes, roles=roles, replaced=replaced)
     if removed:
         fail.append("Existing tests were removed: " + ", ".join(removed[:20]))
-    if not runnable_tests and not (existing_guards or existing_failures or existing_exit) and not ambiguous:
-        (unverified if allow_no_test else fail).append(
-            "No regression test was added or changed, so the bug is not shown to be reproduced"
-        )
     stray = test_roots.outside(test_root, changes) if test_root is not None else []
     if stray:
         unverified.append(
@@ -2391,7 +2391,12 @@ def verify(
         replaced=replaced,
         test_side=test_side,
         progress=progress,
+        note_unshown=note_unshown,
     )
+    if not runnable_tests and not (existing_guards or existing_failures or existing_exit) and not ambiguous:
+        (unverified if allow_no_test else run.unshown).append(
+            "No regression test was added or changed, so the bug is not shown to be reproduced"
+        )
     trees, hidden = {}, []
     suite = source_binding.runner(run_suite, workspace)
     baseline_timed_out = bool(base_suite and (base_suite.get("receipt") or {}).get("timed_out") is True)
@@ -2487,7 +2492,7 @@ def verify(
                 else:
                     review_reasons.append("the regression proof rests on the whole suite's exit code")
                     if on_base["exit_code"] == 0 and not preserve:
-                        fail.append("The new tests pass on the unfixed base code, so they do not reproduce the bug")
+                        run.unshown.append(judgment.PASSES_ON_BASE)
         elif runnable_tests and sources and not baseline_timed_out and not ambiguous:
             unverified.append("No command to run the regression tests; pass --regression-command")
 

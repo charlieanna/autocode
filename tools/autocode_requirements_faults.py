@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 try:
     from . import autocode_acceptance_examples as acceptance_examples
     from . import autocode_ambiguity_audit as ambiguity_audit
+    from . import autocode_assumption_ledger as assumption_ledger
     from . import autocode_code_citations as code_citations
     from . import autocode_discussion_answer as discussion_answer
     from . import autocode_requirement_cues as requirement_cues
@@ -39,6 +40,7 @@ try:
 except ImportError:
     import autocode_acceptance_examples as acceptance_examples
     import autocode_ambiguity_audit as ambiguity_audit
+    import autocode_assumption_ledger as assumption_ledger
     import autocode_code_citations as code_citations
     import autocode_discussion_answer as discussion_answer
     import autocode_requirement_cues as requirement_cues
@@ -173,5 +175,18 @@ def faults(report: dict, ctx: dict, *, cite=None, catalog_ok=None) -> list[str]:
         )
     # JSON acceptance examples must discriminate a duplicate-accepting or build-dropping decoder (#3912).
     found += acceptance_examples.problems(report.get("acceptance_tests"))
+    if isinstance(report.get("proposed_assumptions"), list):
+        known_req_ids = {
+            row["id"]
+            for row in report.get("requirements") or []
+            if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"].strip()
+        }
+        person_refs = set(ctx.get("input_refs") or ()) - {"task"}
+        found += assumption_ledger.problems(
+            report["proposed_assumptions"],
+            known_req_ids,
+            verify=(lambda ref: cite(ref, "convention_ref")) if readable else None,
+            cites_person=lambda ref: ref in person_refs,
+        )
     found += discussion_faults(report, ctx)
     return found

@@ -1,4 +1,8 @@
-"""Run arm C (build_review.py as a plain agent) on each scenario once, resuming what is missing."""
+"""Run a plain-agent arm on each scenario once, resuming what is missing.
+
+Arm C by default (build_review.py). ``--script build_check.py`` runs arm D, and with the agent arguments
+``--plan-scenario {scenario}`` arm E; ``{scenario}`` in an agent argument is each scenario's id.
+"""
 
 import argparse
 import os
@@ -12,11 +16,17 @@ PRIV = ["setpriv", "--bounding-set=-sys_admin,-sys_ptrace"] if sys.platform.star
 
 
 def done(out, scenario, label):
-    return any((d / f"{scenario}-baseline" / "result.json").is_file() for d in out.glob(f"*-{scenario}-{label}-*"))
+    for d in out.glob(f"*-{scenario}-{label}-*"):
+        # Nothing but the random suffix may follow the label: `armd-haiku` is not a run of `armd`.
+        rest = d.name.split(f"-{scenario}-{label}-", 1)[1]
+        if "-" not in rest and (d / f"{scenario}-baseline" / "result.json").is_file():
+            return True
+    return False
 
 
 def launch(scenario, a):
-    agent = f"{REPO}/.venv/bin/python {REPO}/scenarios/harness/build_review.py {{project}} " + " ".join(a.agent_args)
+    arguments = " ".join(a.agent_args).replace("{scenario}", scenario)
+    agent = f"{REPO}/.venv/bin/python {REPO}/scenarios/harness/{a.script} {{project}} {arguments}"
     cmd = [
         *PRIV,
         str(REPO / ".venv/bin/python"),
@@ -42,6 +52,7 @@ p = argparse.ArgumentParser()
 p.add_argument("list", type=Path)
 p.add_argument("--out", type=Path, required=True)
 p.add_argument("--label", default="armc")
+p.add_argument("--script", default="build_review.py", help="the agent script in scenarios/harness")
 p.add_argument("--jobs", type=int, default=3)
 p.add_argument("--timeout-minutes", type=int, default=45)
 p.add_argument("agent_args", nargs="*")

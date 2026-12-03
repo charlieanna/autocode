@@ -73,11 +73,20 @@ class SurfaceTests(unittest.TestCase):
         )
         self.assertEqual(set(claude.DEFAULT_MODELS), set(claude.DEFAULT_REASONING_EFFORTS))
         self.assertLessEqual(set(claude.DEFAULT_MODELS.values()), set(claude.LISTED_MODELS))
-        self.assertEqual("claude-haiku-4-5-20251001", claude.DEFAULT_MODELS["builder"])
+        # The owner's defaults (2026-12-02): Opus gathers and plans, Sonnet builds, and no Claude model checks its own work.
+        self.assertEqual(
+            ("claude-opus-5-5", "claude-opus-5-5", "claude-sonnet-5-5"),
+            (claude.DEFAULT_MODELS["requirements"], claude.DEFAULT_MODELS["planner"], claude.DEFAULT_MODELS["builder"]),
+        )
+        self.assertEqual("claude-fable-5-2", claude.DEFAULT_MODELS["plan_reviewer"])
+        self.assertEqual(
+            {"requirements": "medium", "planner": "high", "builder": "medium", "tester": "medium"},
+            {role: claude.DEFAULT_REASONING_EFFORTS[role] for role in ("requirements", "planner", "builder", "tester")},
+        )
         for absent in ("parse_opencode_version", "transport_version", "openai_auth", "configuration_inputs"):
             self.assertFalse(hasattr(claude, absent), absent)
         policy = builder_policy.configured(None, claude)
-        self.assertEqual(("claude-sonnet-5-5", "claude-opus-5-5"), (policy["strong_model"], policy["checker_model"]))
+        self.assertEqual(("claude-opus-5-5", "claude-fable-5-2"), (policy["strong_model"], policy["checker_model"]))
         self.assertEqual("2.1.299", claude.parse_version("2.1.299 (Claude Code)"))
         self.assertIsNone(claude.parse_version("Claude Code"))
 

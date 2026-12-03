@@ -141,7 +141,8 @@ class ClaudeProviderCliTests(unittest.TestCase):
         self.assertIn("CLAUDE_CODE_MAX_OUTPUT_TOKENS", view["stop_reason"])
         builder = [call for call in self.prints() if call["prompt_head"].startswith("You are the Builder")]
         models = [call["argv"][call["argv"].index("--model") + 1] for call in builder]
-        self.assertEqual([claude.HAIKU, claude.BUILDER_RETRY["strong_model"], claude.FABLE], models)
+        # Sonnet builds; Opus runs the Tester and the Completion Reviewer, so it never takes over the Builder's work.
+        self.assertEqual([claude.SONNET, claude.FABLE, claude.HAIKU], models)
         self.assertEqual(models, [row["model"] for row in self.attempts(view, "builder")])
         switched = [row for row in view["route_assignments"] if row["role"] == "builder"]
         self.assertEqual(

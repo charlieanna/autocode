@@ -86,6 +86,8 @@ SUMMARY_FIELDS = (
     "pause",
     # A done run's pull-request step (branch, repository, url, label); null until one is offered.
     "pull_request",
+    # Second-vendor checking tool chosen at launch (provider, label, roles, kept, reason, line); null when none moved.
+    "second_vendor",
 )
 # What a working run's summary says in place of the view's stop explanation (#4302).
 WORKING_EXPLANATION = (
@@ -197,7 +199,9 @@ class AgentStep:
         # A review the agent asks for (its own change, judged) is the Review only mode, which changes nothing
         # but its findings; the core keeps such a run in the folder, where an uncommitted change under review is.
         mode_args = self._mode_args(mode, reviews=workflow == "review" and mode is None)
-        start_args = [*mode_args, *self._place_args()]
+        place_flags = ("--in-place", "--build-in-worktree", "--worktree-branch")
+        has_place = any(opt.split("=", 1)[0] in place_flags for opt in self.options)
+        start_args = [*mode_args, *([] if has_place else self._place_args())]
         _call(
             lambda: taskrun.validate_start_options(
                 self.workspace,
@@ -448,6 +452,13 @@ class AgentStep:
             # A check that could look at nothing reports no count, so "0 defects" never stands for it (#4362).
             "defects": report.get("defects") if report and report.get("outcome") != "not_checked" else None,
             "outcome": report.get("outcome") if report else None,
+            "review_ran": (
+                bool(report["review_ran"])
+                if report and "review_ran" in report
+                else bool((report.get("review") or {}).get("verdict"))
+                if report
+                else None
+            ),
             "report": report,
             "error": found["error"],
         }
@@ -518,13 +529,21 @@ class AgentStep:
         start had returned ``working`` and exit 0, and its error was only in the step's records (a Codex
         sandbox that stopped the worker supervising its processes), while ``status`` said "is not a run" or,
         with no run named, showed the workspace's earlier run as if nothing had happened."""
-        runs = list(dict.fromkeys(path.resolve() for path in (*TaskRun.runs_in(self.workspace), *self._starting())))
         chosen = run_dir or self.run_dir
-        failed = self._failed_start()
-        if failed is not None and (chosen is None or Path(chosen).expanduser().resolve() == failed):
-            error = (background.state(self.workspace, failed) or {}).get("error") or "no run was saved"
-            raise StepError(f"The run did not start ({failed}): {error}")
-        if chosen is None:
+        if chosen is not None:
+            named = Path(chosen).expanduser().resolve()
+            if not self._saved(named):
+                launch = background.state(self.workspace, named) or {}
+                if launch.get("operation") != "start":
+                    raise StepError(f"{named} is not a run in {self.workspace}")
+                if launch.get("state") != "working" and not self._saved(named):
+                    raise self._start_failure(named, launch)
+        else:
+            if (failed := self._failed_start()) is not None:
+                raise self._start_failure(failed, background.state(self.workspace, failed) or {})
+            runs = list(
+                dict.fromkeys(path.resolve() for path in (*TaskRun.workspace_runs(self.workspace), *self._starting()))
+            )
             if not runs:
                 raise StepError(f"{self.workspace} has no AutoCode run yet; start one")
             if len(runs) > 1:
@@ -533,12 +552,12 @@ class AgentStep:
                     f"name the run with {how}: {self.workspace} has {len(runs)} runs ({', '.join(map(str, runs))})"
                 )
             named = runs[0]
-        else:
-            named = Path(chosen).expanduser().resolve()
-            if named not in runs:
-                raise StepError(f"{named} is not a run in {self.workspace}")
         self.run_dir = named
         return named
+
+    @staticmethod
+    def _start_failure(run_dir: Path, launch: dict) -> StepError:
+        return StepError(f"The run did not start ({run_dir}): {launch.get('error') or 'no run was saved'}")
 
     def _failed_start(self) -> Path | None:
         """The workspace's latest launch when it was a start whose work ended before saving a run, else None."""
@@ -552,7 +571,9 @@ class AgentStep:
         # A run saved since (another client's start, or an older run taken further) is newer news.
         try:
             asked = (self.workspace / background.RECORDS / f"{latest.name}.request.json").stat().st_mtime
-            if any(Path(run).stat().st_mtime > asked for run in TaskRun.runs_in(self.workspace)):
+            if any(
+                Path(run).stat().st_mtime > asked for run in TaskRun.workspace_runs(self.workspace, include_moved=True)
+            ):
                 return None
         except OSError:
             return None
@@ -573,10 +594,10 @@ class AgentStep:
         return self._task_run(named)
 
     def _saved(self, run_dir: Path) -> bool:
-        return run_dir.resolve() in {path.resolve() for path in TaskRun.runs_in(self.workspace)}
+        return run_dir.resolve() in set(TaskRun.workspace_runs(self.workspace, include_moved=True))
 
     def _task_run(self, run_dir: Path) -> TaskRun:
-        return TaskRun(self.workspace, run_dir, env=self._env(), timeout=self.timeout)
+        return TaskRun(TaskRun.run_workspace(self.workspace, run_dir), run_dir, env=self._env(), timeout=self.timeout)
 
     def _refuse_while_working(self, run_dir: Path) -> None:
         if (background.state(self.workspace, run_dir) or {}).get("state") == "working":
@@ -656,13 +677,48 @@ class AgentStep:
             # The saved run reads as a checkpoint nothing runs until its next_command, because the background
             # process has not picked it up yet; that command would start a second controller (#4302).
             summary.update(next_command=None, explanation=WORKING_EXPLANATION, token=None, token_variable=None)
+        elif need.get("kind") == "resume" and need.get("confirmation_required") is False:
+            # A plain resume of a requested pause goes through agent-step resume / autocode_respond(action="resume"),
+            # not raw --resume-paused.
+            summary["next_command"] = None
         if not working and (view.get("needs") or {}).get("kind") == "approve_plan":
             # Displaying the brief binds the plan to its token; the person reads the plan's own terms (#4363).
             brief = _call(run.show_goal)
             summary["plan"] = person_plan(view, run) or brief
         if full:
-            summary["view"] = view
+            summary["view"] = _bounded_view(view)
         return summary
+
+
+def _bounded_view(view: dict) -> dict:
+    """Copy ``view`` without large per-API-request diagnostic arrays and redundant chat tails."""
+    bounded = dict(view)
+    usage = bounded.get("usage")
+    if isinstance(usage, dict):
+        accounting = usage.get("accounting")
+        if isinstance(accounting, dict) and isinstance(accounting.get("attempts"), list):
+            attempts = [
+                {key: value for key, value in row.items() if key != "requests"} if isinstance(row, dict) else row
+                for row in accounting["attempts"]
+            ]
+            bounded["usage"] = {**usage, "accounting": {**accounting, "attempts": attempts}}
+    request_context = bounded.get("request_context")
+    if isinstance(request_context, dict):
+        updated_rc = dict(request_context)
+        for slot in ("last", "last_completed_stage"):
+            entry = updated_rc.get(slot)
+            if (
+                isinstance(entry, dict)
+                and isinstance(entry.get("accounting"), dict)
+                and "requests" in entry["accounting"]
+            ):
+                acct = {key: value for key, value in entry["accounting"].items() if key != "requests"}
+                updated_rc[slot] = {**entry, "accounting": acct}
+        bounded["request_context"] = updated_rc
+    chat = bounded.get("chat")
+    if isinstance(chat, dict) and ("log" in chat or "activity" in chat):
+        bounded["chat"] = {key: value for key, value in chat.items() if key not in ("log", "activity")}
+    return bounded
 
 
 def person_plan(view: dict, run: TaskRun) -> str | None:
@@ -758,6 +814,10 @@ def _not_now(view: dict, action: str) -> str | None:
     if kind == ACTION_NEEDS.get(action, action) and not (
         kind == "answer" and need.get("resolver_scope") in OPERATIONAL_SCOPES
     ):
+        return None
+    if action == "answer" and view.get("status") == "RESOLVER_PENDING":
+        # #4399: a binding refresh can project RESOLVER_PENDING/continue while the caller holds the
+        # displayed question token; let core's atomic rebind_stale decide instead of dropping answers.
         return None
     if kind == "continue":
         return "The run needs nothing from anyone: continue it."
@@ -951,7 +1011,15 @@ def parser() -> argparse.ArgumentParser:
     status.add_argument("--full", action="store_true", help="add the whole status view")
     approve = step("approve", help="approve the displayed plan, then continue")
     approve.add_argument(
-        "token", help=f"needs.token from the view the person approved; '-' reads {APPROVE_TOKEN_VARIABLE}"
+        "token",
+        nargs="?",
+        help=f"needs.token from the view the person approved; '-' reads {APPROVE_TOKEN_VARIABLE}",
+    )
+    approve.add_argument(
+        "--token",
+        "--approve-goal",
+        dest="token_flag",
+        help=f"needs.token from the view the person approved; '-' reads {APPROVE_TOKEN_VARIABLE}",
     )
     answer = step("answer", help="answer a question (or several), then continue once none are left")
     answer.add_argument(
@@ -1053,7 +1121,21 @@ def main(argv: list[str] | None = None, *, step_type: Callable[..., AgentStep] =
         elif arguments.step == "status":
             result = step.status(full=arguments.full, wait=arguments.wait)
         elif arguments.step == "approve":
-            token = _token(arguments.token, APPROVE_TOKEN_VARIABLE)
+            if arguments.token is not None and arguments.token_flag is not None:
+                print(
+                    "autocode-agent-step: pass the approval token once (either positional TOKEN or --token TOKEN)",
+                    file=sys.stderr,
+                )
+                return 2
+            raw_token = arguments.token_flag if arguments.token_flag is not None else arguments.token
+            if raw_token is None:
+                print(
+                    "autocode-agent-step: approve takes TOKEN or --token TOKEN "
+                    f"(needs.token from the view; '-' reads {APPROVE_TOKEN_VARIABLE})",
+                    file=sys.stderr,
+                )
+                return 2
+            token = _token(raw_token, APPROVE_TOKEN_VARIABLE)
             result = step.respond("approve_plan", token=token, wait=arguments.wait)
         elif arguments.step == "answer":
             token = _token(arguments.token, RESOLVER_TOKEN_VARIABLE)
@@ -1106,6 +1188,7 @@ def main(argv: list[str] | None = None, *, step_type: Callable[..., AgentStep] =
                 return 0
     except StepError as error:
         print(f"autocode-agent-step: {error}", file=sys.stderr)
+        print(json.dumps({"error": str(error)}))
         return 1
     print(json.dumps(result, indent=2))
     return 0

@@ -441,6 +441,46 @@ class TaskRun:
         """The runs already saved in ``workspace``; see ``attach``'s ``exclude``."""
         return sorted(_runs(Path(workspace).resolve()))
 
+    @staticmethod
+    def workspace_runs(workspace, *, include_moved: bool = False) -> list[Path]:
+        """All saved runs belonging to ``workspace``: direct runs plus its task and issue worktrees.
+
+        When ``include_moved`` is False (default, for auto-selecting the workspace's single run),
+        a run that started in ``workspace/.autocode/runs`` and moved into a task worktree is
+        returned once under its original ``workspace/.autocode/runs/<id>`` handle (which forwards
+        via ``build_worktree.resolve``), while worktree/issue runs with no direct stub are also
+        included. Pass ``include_moved=True`` when validating an explicit ``run_dir`` so both the
+        pre-move stub and the moved worktree path from ``autocode runs`` are accepted.
+        """
+        root = Path(workspace).resolve()
+        direct = [path.resolve() for path in _runs(root)]
+        moved_targets = set() if include_moved else {target for path in direct if (target := _moved_target(path))}
+        found = list(direct)
+        for lane in ("worktrees", "issues"):
+            parent = root / ".autocode" / lane
+            if parent.is_symlink() or not parent.is_dir():
+                continue
+            try:
+                children = sorted(parent.iterdir())
+            except OSError:
+                continue
+            for child in children:
+                if child.is_symlink() or not child.is_dir():
+                    continue
+                for path in _runs(child):
+                    resolved = path.resolve()
+                    if include_moved or resolved not in moved_targets:
+                        found.append(resolved)
+        return sorted(dict.fromkeys(found))
+
+    @staticmethod
+    def run_workspace(workspace, run_dir) -> Path:
+        """The checkout directory that owns ``run_dir``: its worktree checkout when under a worktree."""
+        resolved = Path(run_dir).expanduser().resolve()
+        if resolved.parent.name == "runs" and resolved.parent.parent.name == ".autocode":
+            return resolved.parent.parent.parent
+        return Path(workspace).expanduser().resolve()
+
     def _status_process(self, inspect_evidence=False):
         """Share an identical public read only inside an explicit read-only response."""
         key = (
@@ -1247,3 +1287,17 @@ def _path(value) -> Path | None:
 def _runs(workspace: Path) -> list[Path]:
     root = workspace / ".autocode" / "runs"
     return [path.parent for path in root.glob("*/state.json")] if root.is_dir() else []
+
+
+def _moved_target(run_dir: Path) -> Path | None:
+    """The worktree run directory a moved stub points to, or None."""
+    try:
+        data = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    bw = data.get("build_worktree")
+    if not isinstance(bw, dict) or bw.get("state") != "moved":
+        return None
+    moved_to = bw.get("moved_to")
+    target = moved_to.get("run_dir") if isinstance(moved_to, dict) else None
+    return Path(target).resolve() if isinstance(target, str) and target else None

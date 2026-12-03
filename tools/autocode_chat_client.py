@@ -1715,8 +1715,14 @@ class ChatClient:
                 answers[row.key] = chosen
         fresh = self.status()
         if fresh.get("needs") != view.get("needs"):
-            self.say("The question changed while you were answering; here is the current one.")
-            return True
+            if not (
+                fresh.get("status") == "RESOLVER_PENDING"
+                and (view.get("needs") or {}).get("kind") == "answer"
+                and (view.get("needs") or {}).get("resolver_token")
+            ):
+                self.say("The question changed while you were answering; here is the current one.")
+                return True
+            fresh = view
         self.take(actions.fill(fresh, command, answers))
         return self.continue_after_input()
 

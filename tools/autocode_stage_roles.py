@@ -1,6 +1,6 @@
 """Which stages plan on a run, which role runs a stage, and which engine a role runs on.
 
-Pure functions of a run's saved settings. The planning unit (units/autoplanner) routes and prepares
+Pure functions of a run's saved settings and attempt records. The planning unit (units/autoplanner) routes and prepares
 its stages with them and re-exports them, so ``autocode_planning.role_for`` and the others are the
 same functions as before. The stage context (autocode_stage_context) reads them from here: it used to
 import the planning unit for them, and the planning unit imports the stage context, which closed an
@@ -53,3 +53,15 @@ def role_for(state: RunState, stage):
 
 def engine_for(settings, role):
     return settings.get("roles", {}).get(role, {}).get("engine", settings.get("engine", "codex"))
+
+
+def attempt_route(record) -> str:
+    """The role that actually ran a recorded attempt, including before route_role was saved."""
+    if not isinstance(record, dict):
+        return ""
+    identity = record.get("execution_identity")
+    for value in (record.get("route_role"), identity.get("role") if isinstance(identity, dict) else None):
+        if isinstance(value, str) and value:
+            return value
+    legacy = record.get("role")
+    return names.route(legacy) if isinstance(legacy, str) and legacy else ""

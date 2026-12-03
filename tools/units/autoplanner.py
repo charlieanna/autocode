@@ -85,6 +85,7 @@ try:
     from .. import autocode_scope_question as scope_question
     from .. import autocode_source_trace as source_trace
     from .. import autocode_stage_context as stage_context
+    from .. import autocode_stuck_job as stuck_job
     from .. import autocode_support as s
     from .. import autocode_task_authority as task_authority
     from .. import autocode_test_cases as test_cases
@@ -128,6 +129,7 @@ except ImportError:
     import autocode_scope_question as scope_question
     import autocode_source_trace as source_trace
     import autocode_stage_context as stage_context
+    import autocode_stuck_job as stuck_job
     import autocode_support as s
     import autocode_task_authority as task_authority
     import autocode_test_cases as test_cases
@@ -1348,6 +1350,8 @@ def context(state: RunState, stage, state_path, *, response_schema=None):
         "execution_budget": planning_time.context(state),
         "recovery_context": state.get("recovery_context"),
     }
+    if inv_guidance := stuck_job.guidance_payload(state, stage):
+        packet["investigator_guidance"] = inv_guidance
     if stage == "requirements_gather":
         previous_requirements = ((state.get("requirements_handoff") or {}).get("report") or {}).get("requirements", [])
         if previous_requirements:

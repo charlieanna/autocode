@@ -590,6 +590,28 @@ class MilestoneCheckpointTests(unittest.TestCase):
         self.assign("M2")
         self.assertEqual(0, m.progress(self.state)["seconds"])
 
+    def test_milestone_and_run_time_follow_the_route_that_ran_each_attempt(self):
+        self.start()
+        previous = m.summary(self.state)["seconds_by_role"]
+        task = self.state["current_task"]["id"]
+        attempts = [
+            {"role": "task_planner", "route_role": "plan_reviewer", "duration_seconds": 94.7},
+            {"role": "task_planner", "execution_identity": {"role": "completion"}, "duration_seconds": 166.4},
+            {"role": "task_planner", "duration_seconds": 5},
+        ]
+        for attempt in attempts:
+            attempt["task_id"] = task
+            runner.account_stage(self.state, attempt)
+            self.state["stages"].append(attempt)
+        self.state["active_stage"] = {"role": "task_planner", "route_role": "requirements"}
+        view = m.summary(self.state)
+        expected = {"plan_reviewer": 94.7, "completion": 166.4, "task_planner": 5}
+        self.assertEqual({**previous, **expected}, view["seconds_by_role"])
+        self.assertEqual(expected, view["current"]["seconds_by_role"])
+        self.assertEqual("requirements", view["active_stage_role"])
+        self.assertAlmostEqual(266.1, view["current"]["before_build_seconds"])
+        self.assertEqual(0, view["current"]["seconds"])
+
     def test_the_budget_counts_from_the_milestones_first_builder_launch(self):
         # The #3233 rerun spent 11,824 s planning, reviewing and writing the wave's tests before any Builder
         # ran, and stopped at its first writer launch for a budget meant for building.

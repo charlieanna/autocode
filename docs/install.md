@@ -61,7 +61,7 @@ checks Claude Code, Codex, Antigravity CLI, Gemini CLI, OpenCode and Kilo. When 
 installed it asks which of the two to install with npm, or neither (Enter takes
 OpenCode; `--install kilocode` installs Kilo without asking), then offers the sign-in of each installed one that is not signed in
 (Enter signs in to the hub it just installed), and says which backend your tasks will use. When
-another connected backend comes first (Claude Code, then Codex, then Kilo), it says so and how
+another connected backend comes first (Claude Code, then Codex, ahead of either hub), it says so and how
 to run on the hub you installed instead. If a saved backend is unavailable, setup keeps that
 choice and reports the install or sign-in command needed before a task can start. API keys (Z.ai, MiMo, OpenAI, Anthropic) go in OpenCode or
 Kilo. It then asks which model and reasoning level each stage runs, with advice for each, and
@@ -71,11 +71,10 @@ In a terminal, setup also lists the coding agents it finds (Claude Code, Codex, 
 before adding AutoCode's skill and MCP server to them
 ([what it adds](agent-step.md#add-autocode-to-your-agents-with-setup)).
 
-**Already have an engine signed in?** Reuse it. When OpenCode is not installed
-and nothing names an engine (no flag, no `default_provider`, no project
-`engine`), or OpenCode is installed with no account at all,
-a new run takes the first backend this machine has connected: Claude
-Code signed in to a subscription, then Codex, then Kilo. It prints the choice (`Engine for this run:
+**Already have an engine signed in?** Reuse it. When nothing names an engine (no flag, no
+`default_provider`, no project `engine`), a new run takes Claude Code signed in to a
+subscription, then Codex, even beside an installed OpenCode; without either, OpenCode when it
+is installed with an account, then Kilo. It prints the choice (`Engine for this run:
 Claude Code. …`), and `autocode doctor` checks that same backend. So with only
 Claude Code or only Codex signed in, skip step 2 and go to the project setup in
 step 3 with no flags. To choose explicitly, add `--engine codex` or `--engine

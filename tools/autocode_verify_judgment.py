@@ -48,6 +48,43 @@ UNLOADABLE = (
     "there; the change's tests that could not run there and pass with it count"
 )
 
+# verify()'s whole-suite fallback, where no targeted command runs the changed tests: the suite with them also
+# passes on the original code, so they show nothing of the change.
+PASSES_ON_BASE = "The new tests pass on the unfixed base code, so they do not reproduce the bug"
+
+# The kinds of failure a caller may itemize instead of reading their text (``found``, below): tests that fail
+# on the candidate and did not fail on base, tests that passed on base and neither pass nor fail on the
+# candidate (removed, renamed, skipped, deselected), changed tests that fail on the candidate, and a suite
+# whose runner names no test passing on base and failing on the candidate. CHANGED_RUN_FAILED is the changed
+# tests' run failing as a whole with no test named: it timed out, reported no result, or names none.
+REGRESSED, LOST, CHANGED_FAILED, SUITE_FAILED = "regressed", "lost", "changed_failed", "suite_failed"
+CHANGED_RUN_FAILED = "changed_run_failed"
+
+
+def _named(found, kind, reason, tests=()):
+    """``reason``, recorded in ``found`` with every test it is about: its text lists the first twenty.
+
+    ``found`` is a caller's list, or None. autocode_change_check itemizes its report from these records, so
+    it never derives a second answer from the receipts or reads a failure's wording.
+    """
+    if found is not None:
+        found.append({"kind": kind, "reason": reason, "tests": sorted(tests)})
+    return reason
+
+
+def _regressed(fail, found, tests):
+    said = "Tests that pass on base fail on the candidate: " + ", ".join(tests[:20])
+    fail.append(_named(found, REGRESSED, said, tests))
+
+
+def _changed_failed(fail, found, tests):
+    said = "The regression tests fail on the candidate: " + ", ".join(tests[:20])
+    fail.append(_named(found, CHANGED_FAILED, said, tests))
+
+
+def _suite_failed(fail, found):
+    fail.append(_named(found, SUITE_FAILED, "The project suite passes on base but fails on the candidate"))
+
 
 def first_suite_absent(base_suite, base, command, *, document_only=None):
     """Accept only the matching completed baseline, and a base that had no suite to run.
@@ -114,6 +151,8 @@ def judge_regression(
     reloaded=None,
     compiled_framework=None,
     absent_first_suite=False,
+    found=None,
+    unshown=None,
 ):
     """Judge the targeted runs of the changed test files.
 
@@ -131,7 +170,12 @@ def judge_regression(
     ``reloaded()`` (first_suite.reloads; owner decision 2026-11-14): the original code could not be loaded by
     the tests the project already had, and those run and pass with the change. No test can run and fail on
     such code, so a bug fix's tests that could not run there and pass now count, as they do for new behavior.
+
+    ``unshown`` receives the reasons that say only that no test shows the change (none passes with it, or
+    none fails without it); they are failures unless the caller gives another list (verify's ``note_unshown``).
+    ``found`` receives the changed tests that fail on the candidate (``_named``).
     """
+    unshown = fail if unshown is None else unshown
     source_reasons = source_binding.reasons(
         {"candidate": on_candidate, **({"base": on_base} if on_base is not None else {})}
     )
@@ -146,10 +190,10 @@ def judge_regression(
         if failed:
             unexplained = sorted(failed - (known_failures() or set()))
             if unexplained:
-                fail.append("The regression tests fail on the candidate: " + ", ".join(unexplained[:20]))
+                _changed_failed(fail, found, unexplained)
         return
     if on_candidate["timed_out"]:
-        fail.append("The regression tests timed out on the candidate")
+        fail.append(_named(found, CHANGED_RUN_FAILED, "The regression tests timed out on the candidate"))
         return
     if on_candidate.get("results_expected"):
         if candidate is None:
@@ -158,7 +202,8 @@ def judge_regression(
                     "The regression run exited 0 without reporting any test result (did the process exit early?)"
                 )
             else:
-                fail.append("The regression tests fail on the candidate (no test results were reported)")
+                said = "The regression tests fail on the candidate (no test results were reported)"
+                fail.append(_named(found, CHANGED_RUN_FAILED, said))
             return
         failed = set(candidate["failed"])
         if candidate["complete"]:
@@ -171,7 +216,7 @@ def judge_regression(
                 known = known_failures() or set()
                 unexplained = sorted(failed - known)
                 if unexplained:
-                    fail.append("The regression tests fail on the candidate: " + ", ".join(unexplained[:20]))
+                    _changed_failed(fail, found, unexplained)
                 else:
                     notes.append(
                         "Tests in the changed files that already fail on base were not counted: "
@@ -179,7 +224,7 @@ def judge_regression(
                     )
             return
         if candidate["complete"] and not passed:
-            fail.append("The regression command ran no passing tests")
+            unshown.append("The regression command ran no passing tests")
         if candidate["complete"] and not failed and on_candidate["exit_code"] not in (0, None):
             # The runner failed for a reason no test names (a coverage floor, a failing session hook): the
             # per-test results alone cannot show the regression run passed (#1113).
@@ -191,7 +236,7 @@ def judge_regression(
             known = known_failures() or set()
             unexplained = sorted(failed - known)
             if unexplained:
-                fail.append("The regression tests fail on the candidate: " + ", ".join(unexplained[:20]))
+                _changed_failed(fail, found, unexplained)
             else:
                 notes.append(
                     "Tests in the changed files that already fail on base were not counted: "
@@ -353,12 +398,12 @@ def judge_regression(
         # errors may be real product bugs, so preserve the reviewer warning for them.
         seam = seam_names(on_base) if seam_names and (base["collection_errors"] or flipped) and not new_behavior else []
         if not flipped and new_behavior and not preserve_only:
-            fail.append(
+            unshown.append(
                 "No new or changed test passes with the change and did not pass without it, "
                 "so the tests do not show the new behavior"
             )
             if base["collection_errors"]:
-                fail.append(
+                unshown.append(
                     "The base test run could not collect " + ", ".join(base["collection_errors"][:5]) + ". "
                     "Make the affected tests load on the base so their named assertions can run there. "
                     "For example, move test-only imports out of module setup when appropriate, or test the "
@@ -366,18 +411,18 @@ def judge_regression(
                 )
         elif not flipped and not preserve_only:
             if setup_errors:
-                fail.append(test_setup.proof_note(setup_errors))
+                unshown.append(test_setup.proof_note(setup_errors))
             elif seam:
-                fail.append(proof_seam.reason(base["collection_errors"], seam))
+                unshown.append(proof_seam.reason(base["collection_errors"], seam))
             elif base["collection_errors"]:
-                fail.append(
+                unshown.append(
                     "On the unfixed code the new tests only fail to import or collect ("
                     + ", ".join(base["collection_errors"][:5])
                     + "), so no test shows the bug. "
                     "Write the regression test against behavior that exists before the fix."
                 )
             else:
-                fail.append(
+                unshown.append(
                     "No test fails on the unfixed base code and passes with the fix, "
                     "so the tests do not reproduce the bug"
                 )
@@ -389,11 +434,11 @@ def judge_regression(
     # Exit codes only: honest, but weaker, so a person or the Reviewer must read the change.
     review_reasons.append("the regression proof rests on exit codes, not named tests")
     if on_candidate["exit_code"] != 0:
-        fail.append("The regression tests fail on the candidate")
+        fail.append(_named(found, CHANGED_RUN_FAILED, "The regression tests fail on the candidate"))
     if on_base is None:
         return
     if on_base["exit_code"] == 0 and not preserve_only:
-        fail.append("The regression tests also pass on the unfixed base code, so they do not reproduce the bug")
+        unshown.append("The regression tests also pass on the unfixed base code, so they do not reproduce the bug")
     elif on_base["timed_out"]:
         unverified.append("The regression tests timed out on base; no complete fail-to-pass proof exists")
 
@@ -415,8 +460,11 @@ def judge_suite(
     repaired=(),
     quarantined=(),
     replaced=None,
+    found=None,
 ):
     """Nothing that passed on base may fail, be skipped, be deselected or disappear (``kept_tests``: first_suite).
+
+    ``found`` receives the tests behind the failures that name them, in full (``_named``).
 
     ``replaced``: whether a test id is a test the approved plan replaces (autocode_superseded_tests). Such a
     test may be gone from the candidate's suite, renamed or removed; one that is there and skipped is not gone.
@@ -437,7 +485,7 @@ def judge_suite(
     base_results = base_receipt.get("results")
     outcome = check_outcome.classify(on_candidate)
     if outcome["reason"] == check_outcome.TIMEOUT:
-        _judge_timed_out(outcome, base_receipt, fail, unverified, quarantined)
+        _judge_timed_out(outcome, base_receipt, fail, unverified, quarantined, found)
         return
     candidate_owned = command_receipt.completed(on_candidate)
     base_owned = command_receipt.completed(base_receipt)
@@ -449,7 +497,7 @@ def judge_suite(
         else:
             new = sorted(failed & set((base_results or {}).get("passed") or []))
         if new:
-            fail.append("Tests that pass on base fail on the candidate: " + ", ".join(new[:20]))
+            _regressed(fail, found, new)
         return
     if candidate is not None and not candidate["failed"] and on_candidate["exit_code"] not in (0, None):
         # No test names the nonzero exit (a coverage floor, a failing session hook): complete per-test
@@ -518,7 +566,7 @@ def judge_suite(
                 "The project suite exited 0 without reporting any test result (did the process exit early?)"
             )
         elif base_receipt.get("exit_code") == 0:
-            fail.append("The project suite passes on base but fails on the candidate")
+            _suite_failed(fail, found)
         else:
             unverified.append("The project suite reported no test results on the candidate")
         return
@@ -573,7 +621,7 @@ def judge_suite(
             # never have run: only a failure that was observed passing on base is a FAIL.
             new = sorted(set(candidate["failed"]) & set(base_results["passed"]) - flaky)
         if new:
-            fail.append("Tests that pass on base fail on the candidate: " + ", ".join(new[:20]))
+            _regressed(fail, found, new)
         if candidate["complete"] and base_results["complete"]:
             lost = sorted(set(base_results["passed"]) - set(candidate["passed"]) - set(new) - flaky)
             gone = [test for test in lost if replaced and test not in candidate["skipped"] and replaced(test)]
@@ -581,10 +629,10 @@ def judge_suite(
                 lost = [test for test in lost if test not in gone]
                 notes.append("Tests the approved plan replaces are no longer in the suite: " + ", ".join(gone[:20]))
             if lost:
-                fail.append(
-                    "Tests that pass on base did not pass on the candidate (skipped, deselected, "
-                    "renamed or missing): " + ", ".join(lost[:20])
+                said = (
+                    "Tests that pass on base did not pass on the candidate (skipped, deselected, renamed or missing): "
                 )
+                fail.append(_named(found, LOST, said + ", ".join(lost[:20]), lost))
         elif candidate.get("complete") and candidate["total"] < base_results["total"]:
             fail.append(
                 f"Fewer tests ran on the candidate ({candidate['total']}) than on base ({base_results['total']})"
@@ -653,7 +701,7 @@ def judge_suite(
     if base_suite is None:
         unverified.append("The project suite fails on the candidate and there is no base run to compare with")
     elif base_receipt.get("exit_code") == 0:
-        fail.append("The project suite passes on base but fails on the candidate")
+        _suite_failed(fail, found)
     else:
         unverified.append(
             "The project suite already fails on base and per-test results are unavailable, "
@@ -661,13 +709,13 @@ def judge_suite(
         )
 
 
-def _judge_timed_out(outcome, base_receipt, fail, unverified, quarantined):
+def _judge_timed_out(outcome, base_receipt, fail, unverified, quarantined, found=None):
     """A candidate suite that timed out (#3889): it fails only on a failure it already recorded of a test the
     base shows passing; otherwise it attributes no failure and leaves preservation unproven, with both timings."""
     base_passed = set(((base_receipt.get("results") or {}).get("passed")) or [])
     new = sorted(set(outcome["failed"]) & base_passed - set(quarantined))
     if new:
-        fail.append("Tests that pass on base fail on the candidate: " + ", ".join(new[:20]))
+        _regressed(fail, found, new)
     base_outcome = check_outcome.classify(base_receipt) if base_receipt else None
     on_base = (
         " and " + base_outcome["detail"] + " on base"

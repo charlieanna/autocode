@@ -80,6 +80,17 @@ class RunInputs:
     replaced: Any
     test_side: Any = ()
     progress: Any = None
+    # For a check of a change nobody planned (`autocode verify`, owner decision 2026-11-30), where a change
+    # no test shows is a note and not a failure (#4386).
+    note_unshown: Any = False
+
+    @property
+    def unshown(self):
+        """Where a reason goes that says only that no test shows the change (no test was added or changed, none
+        passes with the change, none fails without it): the failures, or with ``note_unshown`` the notes. The
+        failures and the verdict then speak of what the change breaks, and no later check is skipped as if the
+        proof had already failed."""
+        return self.notes if self.note_unshown else self.fail
 
 
 def incomplete_receipts(checks) -> list[str]:

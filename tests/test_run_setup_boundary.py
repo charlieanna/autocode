@@ -360,6 +360,19 @@ class RunSetupBoundaryTests(unittest.TestCase):
         self.assertEqual("PAUSED_INTERVENTION", saved["status"])
         self.assertEqual("could_not_finish", stop.applied_stop(saved)["outcome"]["result"])
 
+    def test_process_error_pauses_as_process_cleanup_not_invalid_output(self):
+        # An uncaught capture-helper ProcessError (e.g. SIGTERM killing a git helper mid-build)
+        # is a process-cleanup stop (autocode, continuable), never PAUSED_INVALID_OUTPUT.
+        self.runtime.build_loop.run.side_effect = custody.ProcessError(
+            "Capture helper returned no valid cleanup result"
+        )
+        self.assertEqual(2, self.run_locked())
+        saved = util.read(self.path)
+        self.assertEqual("PAUSED_PROCESS_CLEANUP", saved["status"])
+        shown = run_view.view(saved, run_dir=str(self.run), workspace=str(self.workspace))
+        self.assertEqual("autocode", shown["pause_category"])
+        self.assertEqual("continue", (shown["needs"] or {}).get("kind"))
+
 
 if __name__ == "__main__":
     unittest.main()

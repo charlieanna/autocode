@@ -32,10 +32,13 @@ something new, also sketch in {confirmation_target}, in a few plain sentences, h
 reading would work (its parts, what each does, what it runs on or connects to), so the user can
 correct the approach before a plan exists. Whenever you set proposed_default, read the code that
 reading would change and ask, in this same round and after the reading question, the forks it leaves
-open (TIER 2 below), each worded for that reading ("If you go with fixing the rough edges: what should
-`done 99` print?"), so a person who takes your recommendation answers everything in one reply; if they
-pick another reading, that reading's forks are asked next. Leave them out only when the recommended
-reading leaves nothing open. A reported bug that cannot be reproduced from the report and the code
+open (TIER 2 below), each worded for that reading with its explicit name ("If you go with fixing the
+rough edges: what should `done 99` print?"), so a person who takes your recommendation answers
+everything in one reply; if they pick another reading, that reading's forks are asked next. Every
+question in open_questions must read cleanly on its own: never start a question with a dangling "If
+you go with that:" or refer to prose outside the question; only use "If you go with <explicit reading
+name>:" on a follow-on TIER 2 question after a TIER 1 reading question in the same array. Leave them
+out only when the recommended reading leaves nothing open. A reported bug that cannot be reproduced from the report and the code
 gets one open question instead, asking for a concrete recent example: what happened, and what they
 expected instead, with options=[] and proposed_default="". Follow the user's answer: probe what
 remains unclear, challenge contradictions respectfully, and do not repeat facts already supplied.

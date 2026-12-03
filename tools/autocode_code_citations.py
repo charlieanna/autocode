@@ -66,7 +66,7 @@ PLANNING_STAGES = (
     "plan_finalize",
 )
 REPAIR_SUFFIX = "_report_repair"
-NATIVE_READ_TOOLS = frozenset({"Read", "NotebookRead", "read", "Grep", "grep"})
+NATIVE_READ_TOOLS = frozenset({"Read", "NotebookRead", "read", "Grep", "grep", "read_file", "grep_search"})
 READ_ARGUMENTS = ("file_path", "filePath", "notebook_path", "path")
 SHELL_TOOLS = frozenset({"bash", "shell"})
 MAX_EVENTS_BYTES = 64 * 1024 * 1024

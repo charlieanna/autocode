@@ -711,49 +711,54 @@ def _listing(also: Path | None = None, *, include_archived: bool = False, visit_
     workspaces = [_workspace_listing(key, document["workspaces"][key]) for key in sorted(document["workspaces"])]
     runs = []
     project_workspaces: dict[tuple[str, str], str | None] = {}
-    for key in sorted(document["runs"]):
-        record = document["runs"][key]
-        if not isinstance(record, dict):
-            runs.append(
-                {"id": key, "availability": "malformed_record", "diagnostic": {"message": "Record is not an object"}}
+    with util.read_cache():
+        for key in sorted(document["runs"]):
+            record = document["runs"][key]
+            if not isinstance(record, dict):
+                runs.append(
+                    {
+                        "id": key,
+                        "availability": "malformed_record",
+                        "diagnostic": {"message": "Record is not an object"},
+                    }
+                )
+                continue
+            if record.get("archived") is True and not include_archived:
+                continue
+            visited = False
+
+            def visit_checkpoint(availability, payload):
+                nonlocal visited
+                visited = True
+                visit_run(record, (availability, payload))
+
+            availability, diagnostic = _availability(
+                key, record, document["workspaces"], visit_checkpoint if visit_run is not None else None
             )
-            continue
-        if record.get("archived") is True and not include_archived:
-            continue
-        visited = False
-
-        def visit_checkpoint(availability, payload):
-            nonlocal visited
-            visited = True
-            visit_run(record, (availability, payload))
-
-        availability, diagnostic = _availability(
-            key, record, document["workspaces"], visit_checkpoint if visit_run is not None else None
-        )
-        if visit_run is not None and not visited:
-            visit_run(record, None)
-        # The central pointer record may predate migration. Surface the run's
-        # authoritative task_id without writing either registry or checkpoint.
-        task_id = diagnostic.pop("task_id", record.get("task_id"))
-        workspace_key = record.get("workspace")
-        if isinstance(workspace_key, str):
-            cache_key = (workspace_key, availability)
-            if cache_key not in project_workspaces:
-                project_workspaces[cache_key] = _listed_project_workspace(record, availability)
-            project_workspace = project_workspaces[cache_key]
-        else:
-            project_workspace = _listed_project_workspace(record, availability)
-        runs.append(
-            {
-                **record,
-                **({"project_workspace": project_workspace} if project_workspace is not None else {}),
-                "task_id": task_id,
-                "availability": availability,
-                "diagnostic": diagnostic,
-                "archived": record.get("archived") is True,
-                "actions": _run_actions(record, availability, diagnostic),
-            }
-        )
+            if visit_run is not None and not visited:
+                visit_run(record, None)
+            # The central pointer record may predate migration. Surface the run's
+            # authoritative task_id without writing either registry or checkpoint.
+            task_id = diagnostic.pop("task_id", record.get("task_id"))
+            workspace_key = record.get("workspace")
+            if isinstance(workspace_key, str):
+                cache_key = (workspace_key, availability)
+                if cache_key not in project_workspaces:
+                    project_workspaces[cache_key] = _listed_project_workspace(record, availability)
+                project_workspace = project_workspaces[cache_key]
+            else:
+                project_workspace = _listed_project_workspace(record, availability)
+            runs.append(
+                {
+                    **record,
+                    **({"project_workspace": project_workspace} if project_workspace is not None else {}),
+                    "task_id": task_id,
+                    "availability": availability,
+                    "diagnostic": diagnostic,
+                    "archived": record.get("archived") is True,
+                    "actions": _run_actions(record, availability, diagnostic),
+                }
+            )
     return {
         "registry_version": REGISTRY_VERSION,
         "operation": "list",

@@ -50,8 +50,46 @@ class LiteralsTests(unittest.TestCase):
         )
 
     def test_inline_spans_in_order_without_repeats_or_fenced_blocks(self):
-        text = "Run `a  b`, then `c` and `a b`.\n```\n`not a literal`\n```\nAlso `d`.\n```unterminated `e`"
-        self.assertEqual(["a b", "c", "d"], literals.literals([text]))
+        text = (
+            "Run `a  b`, then `c`, `a  b`, `   `, and `a b`.\n```\n`not a literal`\n```\nAlso `d`.\n```unterminated `e`"
+        )
+        self.assertEqual(["a  b", "c", "a b", "d"], literals.literals([text]))
+
+    def test_double_space_literals_match_verbatim_across_missing_trace_and_source_trace(self):
+        """#4400: a double-space output literal keeps exact raw whitespace across extraction, trace and source trace."""
+        import autocode_source_trace as source_trace
+        import autocode_trace_coverage as trace_coverage
+
+        raw_literal = "2026-11-01T13:00  25.0%"
+        brief = f"Output each row as `{raw_literal}`."
+        found = literals.literals([brief])
+        self.assertEqual([raw_literal], found)
+
+        contract = body()
+        contract["acceptance_criteria"] = [
+            {
+                "id": "C1",
+                "criterion": f"Given sample input; when CLI runs; then stdout contains `{raw_literal}`",
+                "verification_method": "test: test_c1_row",
+                "human_review": False,
+                "sources": [{"source_id": "task", "quote": brief}],
+            }
+        ]
+        self.assertEqual([], literals.missing(found, contract))
+        # Hard-wrapped prose still matches via normalized whitespace (#1777).
+        wrapped = body()
+        wrapped["required_behaviors"] = ["Output each row as 2026-11-01T13:00\n25.0%"]
+        self.assertEqual([], literals.missing(found, wrapped))
+
+        # trace_coverage.proxy_gaps matches raw double-space literal verbatim against citing criterion.
+        contract["constraints"] = ["The renderer lives outside this checkout."]
+        requirements = [{"id": "R1", "text": brief, "source_quote": brief}]
+        trace = [{"requirement_id": "R1", "disposition": "covered", "evidence": "C1"}]
+        self.assertEqual([], trace_coverage.proxy_gaps(requirements, trace, contract))
+
+        # source_trace keeps the exact double-space literal without false drop errors.
+        state = {"task": brief, "answers": {}, "brief_feedback": []}
+        source_trace.verify(state, contract, [{"id": "task", "text": brief}], ready=True)
 
     def test_the_todo_brief_states_four_literals(self):
         self.assertEqual(

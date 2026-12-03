@@ -56,6 +56,8 @@ import subprocess
 import sys
 import sysconfig
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -67,6 +69,7 @@ try:
     from . import autocode_folder_adoption as folder_adoption
     from . import autocode_install_drift
     from . import autocode_scratch_projects as scratch_projects
+    from . import autocode_second_vendor as second_vendor
     from . import autocode_session_boundary as session_boundary
     from . import autocode_storage_budget as storage_budget
     from . import autocode_tool_containment as tool_containment
@@ -79,6 +82,7 @@ except ImportError:  # direct-script mode has no package parent
     import autocode_folder_adoption as folder_adoption
     import autocode_install_drift
     import autocode_scratch_projects as scratch_projects
+    import autocode_second_vendor as second_vendor
     import autocode_session_boundary as session_boundary
     import autocode_storage_budget as storage_budget
     import autocode_tool_containment as tool_containment
@@ -206,60 +210,89 @@ def conformance_check(engine: str, version: str) -> Check:
     )
 
 
-def engine_checks(which=shutil.which, runner=run, opencode_version=None) -> list[Check]:
+ALL_ENGINE_NAMES = ("opencode", "codex", "agy", "gemini")
+
+
+def _run_parallel(tasks, *, concurrent: bool) -> list:
+    if not concurrent or len(tasks) < 2:
+        return [task() for task in tasks]
+    allowance = 180 + captured.HELPER_RESERVE
+    with captured.custody.group(timeout=allowance), ThreadPoolExecutor(max_workers=min(8, len(tasks))) as pool:
+        pending = [pool.submit(copy_context().run, task) for task in tasks]
+        return [future.result() for future in pending]
+
+
+def engine_checks(
+    which=shutil.which, runner=run, opencode_version=None, *, engines=None, concurrent: bool = False
+) -> list[Check]:
     """``opencode_version`` is ``opencode --version``'s result when the caller already ran it."""
-    checks = []
-    if which("opencode"):
-        version = (opencode_version or runner(["opencode", "--version"])).stdout.strip()
-        parsed = opencode_provider.parse_opencode_version(version)
-        if parsed:
-            # Whether this version can run contained is the containment check's line (#709).
-            checks.append(Check("engine:opencode", OK, f"OpenCode {parsed}"))
-        else:
-            checks.append(
-                Check(
+    selected = set(ALL_ENGINE_NAMES) if engines is None else set(engines)
+
+    def _opencode() -> list[Check]:
+        if "opencode" not in selected:
+            return []
+        if which("opencode"):
+            version = (opencode_version or runner(["opencode", "--version"])).stdout.strip()
+            parsed = opencode_provider.parse_opencode_version(version)
+            rows = [
+                Check("engine:opencode", OK, f"OpenCode {parsed}")
+                if parsed
+                else Check(
                     "engine:opencode",
                     MISSING,
                     f"OpenCode {version or '(no version)'}; AutoCode requires OpenCode 1.x or 2.x",
                     "install OpenCode 1.x or 2.x, then log in (docs/install.md)",
                 )
-            )
-        checks.append(conformance_check("opencode", parsed or version or "unknown"))
-    else:
-        checks.append(
+            ]
+            rows.append(conformance_check("opencode", parsed or version or "unknown"))
+            return rows
+        return [
             Check(
                 "engine:opencode",
                 MISSING,
                 "opencode is not on PATH",
                 "npm install -g opencode-ai@1, then log in (docs/install.md)",
             )
-        )
-    if which("codex"):
-        login = runner(["codex", "login", "status"])
-        codex_detail = "Codex, logged in"
-        if login.returncode == 0 and tool_containment.seatbelt_available():
-            codex_detail += f" ({tool_containment.SEATBELT_CODEX_LOOPBACK_NOTE})"
-        checks.append(
-            Check("engine:codex", OK, codex_detail)
-            if login.returncode == 0
-            else Check("engine:codex", MISSING, "Codex found but not logged in", "run `codex login`")
-        )
-        checks.append(codex_billing_check())
-    else:
-        checks.append(
+        ]
+
+    def _codex() -> list[Check]:
+        if "codex" not in selected:
+            return []
+        if which("codex"):
+            login = runner(["codex", "login", "status"])
+            codex_detail = "Codex, logged in"
+            if login.returncode == 0 and tool_containment.seatbelt_available():
+                codex_detail += f" ({tool_containment.SEATBELT_CODEX_LOOPBACK_NOTE})"
+            return [
+                Check("engine:codex", OK, codex_detail)
+                if login.returncode == 0
+                else Check("engine:codex", MISSING, "Codex found but not logged in", "run `codex login`"),
+                codex_billing_check(),
+            ]
+        return [
             Check(
                 "engine:codex",
                 MISSING,
                 "codex is not on PATH",
                 "only for --engine codex: npm install -g @openai/codex, then `codex login`",
             )
-        )
-    if which("agy"):
+        ]
+
+    def _agy() -> list[Check]:
+        if "agy" not in selected or not which("agy"):
+            return []
         # Optional, so a missing Antigravity CLI adds no row; an installed one says whether it can run stages.
-        checks.append(agy_check(runner))
-    if which("gemini"):
+        return [agy_check(runner)]
+
+    def _gemini() -> list[Check]:
+        if "gemini" not in selected or not which("gemini"):
+            return []
         # Optional, so a missing Gemini CLI adds no row; an installed one says whether it can run stages.
-        checks.append(gemini_check(runner))
+        return [gemini_check(runner)]
+
+    checks: list[Check] = []
+    for batch in _run_parallel([_opencode, _codex, _agy, _gemini], concurrent=concurrent):
+        checks.extend(batch)
     return checks
 
 
@@ -577,9 +610,16 @@ def engine_verdict(
     return Check("engine", MISSING, "; ".join([f"{what} is not ready", *found]), fix)
 
 
-# What AutoCode writes into the project itself and leaves for the person to commit or ignore: its
-# generated .gitignore un-ignores the learned record on purpose, so it is not the person's change (#2350).
+# What AutoCode writes into the project itself (learned records, verify evidence, run state, UI state):
+# never the person's uncommitted work (#2350, #4410).
 OWN_RECORDS = frozenset({".autocode/project.json"})
+OWN_DIRS = frozenset({".autocode", ".autocode-ui"})
+OWN_PREFIXES = (".autocode/", ".autocode-ui/")
+
+
+def _is_own_path(porcelain_line: str) -> bool:
+    path = porcelain_line[3:].strip().strip('"').rstrip("/")
+    return path in OWN_RECORDS or path in OWN_DIRS or path.startswith(OWN_PREFIXES)
 
 
 def _workspace_location(workspace: Path, runner=run):
@@ -620,7 +660,7 @@ def workspace_check(workspace: Path, runner=run, *, location=None) -> list[Check
     dirty = [
         line
         for line in runner(["git", "status", "--porcelain", "--untracked-files=all"], cwd=workspace).stdout.splitlines()
-        if line.strip() and line[3:].strip().strip('"') not in OWN_RECORDS
+        if line.strip() and not _is_own_path(line)
     ]
     if dirty:
         count = len(dirty)
@@ -1078,6 +1118,8 @@ def all_checks(
     runner=run,
     resolve=autocode_providers.resolve,
     found: dict | None = None,
+    *,
+    check_all: bool = False,
 ) -> list[Check]:
     """``found``, when given, receives ``containment``: the containment_status() the checks show, or
     None when the run launches no built-in OpenCode stage (Codex, Claude Code, a configured provider),
@@ -1098,28 +1140,86 @@ def all_checks(
                 dependency.fix,
             ),
         ]
-    # Read once, in the workspace as run setup reads it: the engine and containment checks both use it,
-    # so an OpenCode that does not answer costs one timeout.
-    opencode_version = (
-        runner(["opencode", "--version"], cwd=workspace if workspace.is_dir() else None) if which("opencode") else None
-    )
-    checks = engine_checks(which, runner, opencode_version)
-    # --engine codex uses Codex's own transport; --engine claude runs Claude Code (the built-in claude
-    # provider); no flag and --engine opencode run the default provider. Without the flag a new run
-    # takes the engine its project's files set (#707), and so does this verdict.
+    # Resolve what a new run uses BEFORE probing spare engines so unneeded engines do not add
+    # tens of seconds of sequential timeouts (#4411).
     origin = None
     if engine is None:
         engine, origin = project_engine(workspace)
-    # Still nothing, and no OpenCode to default to: the run takes the backend this machine has
-    # connected (autocode_connected_engine, #2049), so doctor checks that one and says so.
     connected = connected_choice(workspace, engine, which, runner, resolve)
     if connected:
         engine, origin = connected["id"], connected_origin(connected)
     if found is not None:
         found["connected"] = connected
+    active: str | None = engine
+    if active in (None, "opencode"):
+        try:
+            active = default_provider()
+        except (OSError, ValueError):
+            active = None
+    if check_all or active is None:
+        needed = set(ALL_ENGINE_NAMES)
+    else:
+        needed = {active} if active in ALL_ENGINE_NAMES else set()
+        if engine != "codex" and active == "codex":
+            # AUTOCODE_PROVIDER=codex names a broken provider config, not --engine codex.
+            needed.discard("codex")
+        else:
+            needed.update(name for name, _ in second_vendor.SECOND_VENDORS.get(active, ()) if name in ALL_ENGINE_NAMES)
+
+    concurrent = runner is run
+    ws_cwd = workspace if workspace.is_dir() else None
+
+    def _run_engines():
+        oc_ver = runner(["opencode", "--version"], cwd=ws_cwd) if ("opencode" in needed and which("opencode")) else None
+        rows = engine_checks(which, runner, oc_ver, engines=needed, concurrent=concurrent)
+        return oc_ver, rows
+
+    def _run_workspace_and_storage():
+        loc = _workspace_location(workspace, runner)
+        return workspace_check(workspace, runner, location=loc), storage_check(workspace, location=loc)
+
+    def _run_provider_target():
+        # Custom/configured providers independent of built-in engine_checks can probe concurrently too.
+        if engine == "codex" or active in (None, "opencode", "claude"):
+            return None
+        local_checks: list[Check] = []
+        if engine in ("agy", "gemini") or connected:
+            v = opencode_checks(
+                local_checks, workspace, None, resolve, which=which, runner=runner, provider=engine, origin=origin
+            )
+        else:
+            v = opencode_checks(
+                local_checks, workspace, None if origin else engine, resolve, which=which, runner=runner
+            )
+        return local_checks, v
+
+    (
+        (opencode_version, checks),
+        git_row,
+        (ws_rows, storage_row),
+        compose_rows,
+        drift_row,
+        agents_row,
+        target_result,
+    ) = _run_parallel(
+        [
+            _run_engines,
+            lambda: git_check(which, runner),
+            _run_workspace_and_storage,
+            lambda: local_compose_checks(which, runner),
+            lambda: install_drift_check(workspace=workspace),
+            lambda: agents_check(which),
+            _run_provider_target,
+        ],
+        concurrent=concurrent,
+    )
+
     if engine != "codex":
         checks = [codex_only(check) for check in checks]
-    if engine == "codex":
+    if target_result is not None:
+        extra_target, verdict = target_result
+        checks.extend(extra_target)
+    elif engine == "codex":
         verdict = engine_verdict(checks, engine, origin=origin)
     elif engine == "claude":
         verdict = claude_checks(checks, workspace, engine, which, runner, resolve, origin)
@@ -1129,30 +1229,50 @@ def all_checks(
         )
     else:
         verdict = opencode_checks(checks, workspace, None if origin else engine, resolve, which=which, runner=runner)
+
+    # When the active target is not ready, also inspect spare engines so engine_verdict names ready alternatives.
+    if verdict.status != OK and not check_all:
+        remaining = set(ALL_ENGINE_NAMES) - needed
+        if remaining:
+            if "opencode" in remaining and opencode_version is None and which("opencode"):
+                opencode_version = runner(["opencode", "--version"], cwd=ws_cwd)
+            extra = engine_checks(which, runner, opencode_version, engines=remaining, concurrent=concurrent)
+            if engine != "codex":
+                extra = [codex_only(check) for check in extra]
+            checks = [*extra, *checks]
+            if engine != "codex" and active is not None and active != "claude":
+                target_provider = engine if engine and (engine in ("agy", "gemini") or connected) else active
+                verdict = engine_verdict(
+                    checks,
+                    None if (engine in ("agy", "gemini") or connected or origin) else engine,
+                    target_provider,
+                    origin=origin,
+                    claude_on_path=bool(which("claude")),
+                )
+
     containment = containment_status(opencode_version) if builtin_opencode(engine) else None
     if found is not None:
         found["containment"] = containment
-    location = _workspace_location(workspace, runner)
     return [
         python_check(),
         dependency,
-        git_check(which, runner),
+        git_row,
         *checks,
         *command_provider_persistence_checks(),
         verdict,
         *([containment_check(containment)] if containment else []),
-        *workspace_check(workspace, runner, location=location),
-        *local_compose_checks(which, runner),
+        *ws_rows,
+        *compose_rows,
         session_check(),
         shared_host_check(),
         path_check(which),
         runner_check(),
-        install_drift_check(workspace=workspace),
-        storage_check(workspace, location=location),
+        drift_row,
+        storage_row,
         project_settings(workspace)[0],
         user_settings_check(),
         project_memory_check(workspace),
-        agents_check(which),
+        agents_row,
     ]
 
 
@@ -1338,6 +1458,11 @@ def parser() -> argparse.ArgumentParser:
         help="check what a run with this --engine uses: codex is Codex; claude is Claude Code "
         "(the built-in claude provider); opencode, like no flag, is the default provider",
     )
+    result.add_argument(
+        "--all",
+        action="store_true",
+        help="also probe installed engines not needed for a new run here",
+    )
     result.add_argument("--json", action="store_true", help="print the checks as JSON")
     return result
 
@@ -1346,7 +1471,7 @@ def cli(argv: list[str] | None = None) -> int:
     arguments = parser()
     args = arguments.parse_args(argv)
     found: dict = {}
-    checks = all_checks(args.workspace.resolve(), args.engine, found=found)
+    checks = all_checks(args.workspace.resolve(), args.engine, found=found, check_all=args.all)
     ok = passed(checks)
     settings = project_settings(args.workspace.resolve(), found.get("connected"))[1]
     memory = project_memory_snapshot(args.workspace.resolve())

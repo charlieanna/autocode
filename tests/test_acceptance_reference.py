@@ -663,3 +663,34 @@ class AcceptanceReferenceCliTests(unittest.TestCase):
             # One acceptance run; its source-resolution observation keeps its own `.source-*.log` beside it.
             self.assertEqual(1, len([name for name in scratch if ".source" not in name]), scratch)
             self.assertFalse(list(Path(run.run_dir).glob("iterations/*/builder-*.jsonl")))
+
+    def test_wholly_passing_and_passing_match_vitest_titles_with_framework(self):
+        """R2-7: acceptance_reference matches Vitest/JS titles when framework is forwarded."""
+        cases = [
+            {"id": "AC1", "title": "exports json summary"},
+            {"id": "AC2", "title": "renders default summary", "kind": "preserve"},
+        ]
+        rows = [
+            {"case_id": "AC1", "file": "tests/summary.test.ts", "test_name": "exports json summary"},
+            {"case_id": "AC2", "file": "tests/summary.test.ts", "test_name": "renders default summary"},
+        ]
+        run = {
+            "results": {
+                "passed": [
+                    "tests/summary.test.ts::summary > exports json summary",
+                    "tests/summary.test.ts::summary > renders default summary",
+                ],
+                "failed": [],
+                "skipped": [],
+            }
+        }
+        wholly = reference.wholly_passing(cases, run["results"], framework="vitest")
+        self.assertEqual(
+            {
+                "AC1": ["tests/summary.test.ts::summary > exports json summary"],
+                "AC2": ["tests/summary.test.ts::summary > renders default summary"],
+            },
+            wholly,
+        )
+        selected = reference.passing(cases, rows, run, inherited=set(), framework="vitest")
+        self.assertEqual({"AC1": ["tests/summary.test.ts::summary > exports json summary"]}, selected)

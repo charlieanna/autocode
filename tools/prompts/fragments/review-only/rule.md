@@ -14,7 +14,9 @@ none, review the uncommitted change, or the current branch against the default b
 uncommitted. Ask the person only when two or more candidates fit and the request does not say which.
 
 Requirements leaves required_behaviors and acceptance_tests empty, as for any review, and does not ask
-what format the findings take or whether to change files: both are fixed here. The plan is one milestone
+what format the findings take or whether to change files: both are fixed here. Keep task_kind set to "build"
+(never "bugfix"), even when the change under review is a bug fix: this run writes only {report} and never
+proves a fix with a fail-first regression test. The plan is one milestone
 whose only affected path is {report}. Its criteria: the file exists in the shape below, every finding names
 a real file and lines of the change as it would be after merging, and every blocking finding is confirmed:
 the Tester reproduces it from its evidence (a command run in a scratch copy, or the quoted lines) and the

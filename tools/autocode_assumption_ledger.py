@@ -26,6 +26,7 @@ rules.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING
 
@@ -134,3 +135,67 @@ def verifier(state: RunState, stage: str | tuple[str, ...] | None = "requirement
 def cites_person(state: RunState):
     """``cites_person`` bound to the person's saved answers and authenticated feedback."""
     return lambda ref: saved_user_basis(state, "user_answer", ref) or saved_user_basis(state, "user_feedback", ref)
+
+
+_ID_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
+
+
+def problems(
+    rows,
+    known_requirement_ids: Iterable[str],
+    *,
+    verify: Callable[[str], str | None] | None = None,
+    cites_person: Callable[[str], bool] = lambda ref: False,
+) -> list[str]:
+    """Every validation fault of ``proposed_assumptions``, mirroring ``autocode_goals.validate_assumptions`` (#4393)."""
+    if not isinstance(rows, list):
+        return ["proposed_assumptions must be an array"]
+    found: list[str] = []
+    known = set(known_requirement_ids)
+    structured = []
+    for raw in rows:
+        try:
+            row = normalize(raw)
+        except ValueError as exc:
+            found.append(str(exc))
+            continue
+        if not row["legacy"]:
+            structured.append(row)
+    seen_ids: set[str] = set()
+    for row in structured:
+        if not row["text"].strip():
+            found.append("Each structured assumption needs text")
+        if not row["id"] or not _ID_RE.fullmatch(str(row["id"])):
+            found.append("Each structured assumption needs a stable id")
+        elif row["id"] in seen_ids:
+            found.append(f"Duplicate assumption id {row['id']}")
+        else:
+            seen_ids.add(row["id"])
+        if row["category"] not in ASSUMPTION_CATEGORIES:
+            found.append(f"Assumption {row['id']} has an invalid category")
+        if not set(row["supports"]) <= known:
+            found.append(f"Assumption {row['id']} supports an unknown requirement id")
+    for row in structured:
+        if row["category"] in NON_INFERABLE_CATEGORIES:
+            found.append(
+                f"Assumption {row['id']} in category {row['category']} cannot be inferable or assumed "
+                "under any kind; it must be an open decision question"
+            )
+            continue
+        ref = row["convention_ref"].strip()
+        if row["category"] in CONVENTION_CATEGORIES:
+            if not (ref and cites_person(ref)):
+                if verify is not None:
+                    failure = verify(ref)
+                    if failure is not None:
+                        found.append(
+                            f"Assumption {row['id']} needs a convention_ref verified against read workspace code: "
+                            + failure
+                        )
+                elif not ref:
+                    found.append(f"Assumption {row['id']} needs a convention_ref as evidence for the inference")
+        elif row["kind"] in ("inferable", "discoverable") and not ref:
+            found.append(f"Assumption {row['id']} needs a convention_ref as evidence for the inference")
+        if not row["rationale"].strip():
+            found.append(f"Assumption {row['id']} needs a rationale for the inference")
+    return found

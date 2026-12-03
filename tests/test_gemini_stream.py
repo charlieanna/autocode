@@ -134,6 +134,32 @@ class TranslatorTests(unittest.TestCase):
         events, code, report = self.stage(self.rows("partial")[:2], code=0)
         self.assertEqual(("incomplete_turn", None), (events[-1]["error"]["code"], report))
 
+    def test_read_and_grep_normalize_names_and_preserve_long_paths(self):
+        """#4388: Gemini read_file/grep_search normalize to Read/Grep and keep paths over 200 chars."""
+        deep = "/" + "/".join(["segment_" + "a" * 30 for _ in range(7)]) + "/target.py"
+        self.assertGreater(len(deep), 260)
+        rows = [
+            {"type": "init", "session_id": "s1", "model": "gemini-2.5-pro"},
+            {"type": "tool_use", "tool_id": "t1", "tool_name": "read_file", "parameters": {"file_path": deep}},
+            {"type": "tool_result", "tool_id": "t1", "status": "success", "output": "x = 1\n"},
+            {
+                "type": "tool_use",
+                "tool_id": "t2",
+                "tool_name": "grep_search",
+                "parameters": {"path": deep, "pattern": "p" * 300},
+            },
+            {"type": "tool_result", "tool_id": "t2", "status": "success", "output": ""},
+            {"type": "message", "role": "assistant", "content": '{"verdict":"pass"}', "delta": True},
+            {"type": "result", "status": "success", "stats": {"input_tokens": 5, "output_tokens": 2}},
+        ]
+        events, code, _report = self.stage(rows)
+        self.assertEqual(0, code)
+        calls = self.items(events, "tool_call")
+        self.assertEqual(["Read", "Grep"], [item["name"] for item in calls])
+        self.assertEqual(deep, calls[0]["display_input"]["file_path"])
+        self.assertEqual(deep, calls[1]["display_input"]["path"])
+        self.assertEqual(gemini_stream.DISPLAY_LIMIT, len(calls[1]["display_input"]["pattern"]))
+
 
 class SignInTests(unittest.TestCase):
     """``login_check`` with doctor's injected runner, and what Gemini CLI's own debug log says about a refresh."""

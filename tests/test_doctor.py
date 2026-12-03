@@ -1413,6 +1413,136 @@ class CheckLinesTests(unittest.TestCase):
         self.assertIn('"-o", "{report}"', warning.fix)
         self.assertTrue(doctor.passed(list(checks.values())))
 
+    def test_workspace_check_ignores_autocode_verify_evidence_and_ui_dirs(self):
+        # #4410: doctor's workspace:clean ignores all .autocode/ and .autocode-ui/ entries while still
+        # warning on genuine user uncommitted changes.
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            own_only = fake_runner(
+                {
+                    ("git", "rev-parse", "--show-toplevel"): (0, str(root)),
+                    ("git", "rev-parse", "--verify", "HEAD"): (0, "abc"),
+                    ("git", "status", "--porcelain", "--untracked-files=all"): (
+                        0,
+                        "?? .autocode/verify/20261202/report.json\n"
+                        "?? .autocode/agent-step/verify/check.json\n"
+                        "?? .autocode-ui/state.json\n"
+                        "?? .autocode/project.json\n",
+                    ),
+                }
+            )
+            self.assertNotIn("workspace:clean", {c.name for c in doctor.workspace_check(root, own_only)})
+            with_user_file = fake_runner(
+                {
+                    ("git", "rev-parse", "--show-toplevel"): (0, str(root)),
+                    ("git", "rev-parse", "--verify", "HEAD"): (0, "abc"),
+                    ("git", "status", "--porcelain", "--untracked-files=all"): (
+                        0,
+                        "?? .autocode/verify/20261202/report.json\n?? notes.txt\n",
+                    ),
+                }
+            )
+            checks = {c.name: c for c in doctor.workspace_check(root, with_user_file)}
+            self.assertIn("workspace:clean", checks)
+            self.assertIn("1 uncommitted change(s)", checks["workspace:clean"].detail)
+
+    def test_doctor_skips_unneeded_spare_engines_unless_all_is_passed(self):
+        # #4411: when a configured provider (e.g. gocode) is ready, spare engines like opencode, codex,
+        # agy and gemini are not probed unless --all is requested.
+        probed: list[tuple[str, ...]] = []
+
+        def tracking_runner(command, cwd=None, timeout=20):
+            probed.append(tuple(command))
+            if command[:2] == [sys.executable, "-E"]:
+                return subprocess.CompletedProcess(command, 0, "6.0.0\n", "")
+            if command[:2] == ["git", "--version"]:
+                return subprocess.CompletedProcess(command, 0, "git version 2.45.0\n", "")
+            if command[:2] == ["opencode", "--version"]:
+                return subprocess.CompletedProcess(command, 0, "1.18.33\n", "")
+            if command[:3] == ["codex", "login", "status"]:
+                return subprocess.CompletedProcess(command, 0, "Logged in using ChatGPT\n", "")
+            return subprocess.CompletedProcess(command, 1, "", "")
+
+        class ReadyProvider:
+            NAME = "gocode"
+            DEFAULT_MODELS = {
+                "planner": "m",
+                "plan_reviewer": "m",
+                "builder": "m",
+                "tester": "m",
+                "completion": "m",
+                "task_planner": "m",
+                "requirements": "m",
+            }
+            DEFAULT_REASONING_EFFORTS = {}
+
+            def local_settings(self, workspace=None):
+                return {"executable": "gocode", "version": "1.0.0"}
+
+            def available_models(self, workspace=None):
+                return {"m"}
+
+            def check_subscription_routes(self, roles, workspace=None):
+                return None
+
+        with (
+            tempfile.TemporaryDirectory() as config,
+            patch.dict(os.environ, {"XDG_CONFIG_HOME": config, "AUTOCODE_PROVIDER": "gocode"}),
+            patch.object(doctor, "agy_check", side_effect=AssertionError("agy should not run")) as agy_mock,
+            patch.object(doctor, "gemini_check", side_effect=AssertionError("gemini should not run")) as gem_mock,
+        ):
+            checks = doctor.all_checks(
+                Path(config),
+                None,
+                on_path("git", "opencode", "codex", "agy", "gemini"),
+                tracking_runner,
+                lambda name: ReadyProvider(),
+            )
+            self.assertTrue(doctor.passed(checks))
+            agy_mock.assert_not_called()
+            gem_mock.assert_not_called()
+            self.assertFalse(any(cmd[0] in ("opencode", "codex") for cmd in probed), probed)
+
+        probed.clear()
+        with (
+            tempfile.TemporaryDirectory() as config,
+            patch.dict(os.environ, {"XDG_CONFIG_HOME": config, "AUTOCODE_PROVIDER": "gocode"}),
+            patch.object(doctor, "agy_check", return_value=doctor.Check("engine:agy", doctor.OK, "agy ok")) as agy_mock,
+            patch.object(
+                doctor, "gemini_check", return_value=doctor.Check("engine:gemini", doctor.OK, "gemini ok")
+            ) as gem_mock,
+        ):
+            all_rows = {
+                c.name: c
+                for c in doctor.all_checks(
+                    Path(config),
+                    None,
+                    on_path("git", "opencode", "codex", "agy", "gemini"),
+                    tracking_runner,
+                    lambda name: ReadyProvider(),
+                    check_all=True,
+                )
+            }
+            self.assertIn("engine:opencode", all_rows)
+            self.assertIn("engine:codex", all_rows)
+            self.assertIn("engine:agy", all_rows)
+            self.assertIn("engine:gemini", all_rows)
+            agy_mock.assert_called_once()
+            gem_mock.assert_called_once()
+
+    def test_provider_version_timeouts_report_elapsed_limit(self):
+        # #4408 + #4411: version-check timeouts state how long they waited.
+        from providers import agy as agy_mod
+        from providers import claude as claude_mod
+        from providers import gemini as gemini_mod
+
+        def timeout_call(cmd, *a, **k):
+            raise subprocess.TimeoutExpired(cmd, 15)
+
+        for label, fn in (("gemini", gemini_mod._version), ("agy", agy_mod._version), ("claude", claude_mod._version)):
+            with self.subTest(provider=label), self.assertRaisesRegex(RuntimeError, "timed out after 15 seconds"):
+                fn(label, timeout_call)
+
 
 if __name__ == "__main__":
     unittest.main()

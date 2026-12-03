@@ -65,6 +65,44 @@ class StageBackendTests(unittest.TestCase):
         started = activity_log._stage_started({**CLAUDE, "stage": "builder", "command": ["claude", "-p"]})
         self.assertEqual(("opencode", "Claude Code"), (started["engine"], started["backend"]))
 
+    def test_legacy_opencode_records_fall_back_to_run_provider_without_overriding_explicit_or_codex(self):
+        # #4384: replayed or legacy opencode-family records with no per-record provider resolve to
+        # settings.provider instead of "OpenCode", while explicit providers and Codex keep theirs.
+        legacy_record = {"stage": "builder", "engine": "opencode", "launch_route": {"engine": "opencode"}}
+        self.assertEqual("claude", stage_backend.name(legacy_record, default_provider="claude"))
+        self.assertEqual("Claude Code", stage_backend.label(legacy_record, default_provider="claude"))
+        self.assertEqual("Antigravity CLI", stage_backend.label(legacy_record, default_provider="agy"))
+        self.assertEqual("Gemini CLI", stage_backend.label(legacy_record, default_provider="gemini"))
+        self.assertEqual("OpenCode", stage_backend.label(legacy_record, default_provider=None))
+        # Explicit launch_route provider wins over run-level default_provider (second-vendor stage).
+        second_vendor_record = {"engine": "opencode", "launch_route": {"engine": "opencode", "provider": "agy"}}
+        self.assertEqual("Antigravity CLI", stage_backend.label(second_vendor_record, default_provider="claude"))
+        # Non-opencode engines never adopt settings.provider.
+        self.assertEqual("Codex", stage_backend.label({"engine": "codex"}, default_provider="claude"))
+        self.assertEqual("runner", stage_backend.label({"engine": "runner"}, default_provider="claude"))
+
+    def test_usage_accounting_and_activity_log_resolve_legacy_opencode_from_state_provider(self):
+        import autocode_usage as usage
+
+        state = {
+            "settings": {"provider": "claude"},
+            "stages": [
+                {
+                    "stage": "builder",
+                    "role": "builder",
+                    "engine": "opencode",
+                    "iteration": 1,
+                    "launch_route": {"engine": "opencode", "model": "claude-opus-5-5"},
+                    "duration_seconds": 1.0,
+                    "exit_code": 0,
+                }
+            ],
+        }
+        accounting = usage.accounting(state)
+        self.assertEqual("Claude Code", accounting["attempts"][0]["backend"])
+        started = activity_log._stage_started(state["stages"][0], default_provider="claude")
+        self.assertEqual("Claude Code", started["backend"])
+
 
 if __name__ == "__main__":
     unittest.main()

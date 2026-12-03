@@ -42,6 +42,7 @@ try:
     from . import autocode_run_finder as run_finder
     from . import autocode_run_view as run_view
     from . import autocode_status_label as status_label
+    from . import autocode_util as util
 except ImportError:
     import autocode_attention as attention
     import autocode_attention_status as attention_status
@@ -56,6 +57,7 @@ except ImportError:
     import autocode_run_finder as run_finder
     import autocode_run_view as run_view
     import autocode_status_label as status_label
+    import autocode_util as util
 
 SCHEMA = 1
 # Buckets in display order; what a run needs decides which one it is in.
@@ -281,20 +283,29 @@ def rows(workspace: Path, *, all_workspaces: bool = False, now: float | None = N
     """Every run in scope: needing-runs first, then working, settled and unreadable, each by start time."""
     clock = time.time() if now is None else now
     changesets = changeset_store.memberships()
-    if all_workspaces:
-        entries = []
+    with util.read_cache():
+        if all_workspaces:
+            entries = []
 
-        def visit(record, checkpoint):
-            if isinstance(record.get("run_dir"), str) and isinstance(record.get("workspace"), str):
-                entries.append(
-                    _row(Path(record["workspace"]), Path(record["run_dir"]), clock, changesets, checkpoint=checkpoint)
-                )
+            def visit(record, checkpoint):
+                if isinstance(record.get("run_dir"), str) and isinstance(record.get("workspace"), str):
+                    entries.append(
+                        _row(
+                            Path(record["workspace"]),
+                            Path(record["run_dir"]),
+                            clock,
+                            changesets,
+                            checkpoint=checkpoint,
+                        )
+                    )
 
-        registry._listing(
-            also=registry.project_storage(workspace), visit_run=visit, others=registry.other_project_storage()
-        )
-    else:
-        entries = [row(one_workspace, run_dir, clock, changesets) for run_dir, one_workspace in _pairs(Path(workspace))]
+            registry._listing(
+                also=registry.project_storage(workspace), visit_run=visit, others=registry.other_project_storage()
+            )
+        else:
+            entries = [
+                row(one_workspace, run_dir, clock, changesets) for run_dir, one_workspace in _pairs(Path(workspace))
+            ]
     return sorted(
         (entry for entry in entries if not entry.get("moved")),
         key=lambda item: (BUCKETS.index(item["bucket"]), item.get("run_dir") or ""),

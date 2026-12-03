@@ -129,15 +129,35 @@ def _repairs(state: RunState, stage: str) -> int:
     return count
 
 
-def _investigation(state: RunState, stage: str) -> dict | None:
-    return next(
-        (
-            row
-            for row in reversed(_rows(state.get("stuck_investigations")))
-            if _base(row.get("stage")) == stage and row.get("diagnosis")
-        ),
+def _core_fault(raw: Any) -> str:
+    text = str(raw or "").split("\nInvestigator (", 1)[0].split("\nThis is the second look:", 1)[0].strip()
+    wrapped = WRAPPED.search(text)
+    core = wrapped.group("reason") if wrapped else text
+    return " ".join(TRAILER.sub("", NATIVE.sub("", core)).split())
+
+
+def _investigation(state: RunState, stage: str, record: dict | None = None) -> dict | None:
+    """Latest Investigator row for ``stage`` if it applies to the current rejection, else None (#4393).
+
+    Stops at the newest row so a newer ``investigation_failed`` row never falls through to an older
+    obsolete diagnosis, and drops a diagnosis from an earlier retried fault when the newest rejection
+    failed for a different reason."""
+    latest = next(
+        (row for row in reversed(_rows(state.get("stuck_investigations"))) if _base(row.get("stage")) == stage),
         None,
     )
+    if not latest or not latest.get("diagnosis"):
+        return None
+    recorded = str(latest.get("reason") or "").strip()
+    if recorded and "This is the second look:" not in recorded:
+        current = _core_fault(_dict(record).get("rejection_reason") or state.get("stop_reason"))
+        entry_core = _core_fault(recorded)
+        if current and entry_core and current != entry_core and current not in entry_core and entry_core not in current:
+            finished_at = str(latest.get("finished_at") or "")
+            rec_at = str(_dict(record).get("finished_at") or _dict(record).get("started_at") or "")
+            if latest.get("outcome") == "retried" or (finished_at and rec_at and rec_at > finished_at):
+                return None
+    return latest
 
 
 def _times(count: int) -> str:
@@ -172,7 +192,7 @@ def summary(
     repairs = _repairs(state, stage) if stage else 0
     if repairs:
         tried.append(f"AutoCode asked {who} to fix its answer {_times(repairs)}")
-    looked = _investigation(state, stage) if stage else None
+    looked = _investigation(state, stage, record) if stage else None
     diagnosis = reason(_dict(looked).get("diagnosis"), sentences=1)
     if diagnosis:
         tried.append(f"the Investigator found: {diagnosis[0].lower() + diagnosis[1:]}")

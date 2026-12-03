@@ -288,6 +288,85 @@ def receipts(state: RunState) -> dict:
     return (state.get(KEY) or {}).get("receipts") or {}
 
 
+_JVM_MANIFESTS = ("pom.xml", *project_kinds.GRADLE_FILES)
+
+
+def _language_manifests(language: project_kinds.Language) -> tuple[str, ...]:
+    if language.name == "python":
+        return ()
+    if language.manifests:
+        return language.manifests
+    if language.name in ("java", "kotlin", "scala"):
+        return _JVM_MANIFESTS
+    return ()
+
+
+def _planned_paths(state: RunState) -> list[str]:
+    body = (state.get("goal_contract") or {}).get("body") or {}
+    if not isinstance(body, dict):
+        return []
+    paths: list[str] = []
+    initial = body.get("initial_task")
+    if isinstance(initial, dict):
+        paths.extend(str(p) for p in initial.get("affected_paths") or [] if isinstance(p, str))
+    for milestone in body.get("milestones") or []:
+        if isinstance(milestone, dict):
+            paths.extend(str(p) for p in milestone.get("affected_paths") or [] if isinstance(p, str))
+    for item in body.get("deliverables") or []:
+        if isinstance(item, str):
+            for token in item.split():
+                cleaned = token.strip("`\"'(),.;:")
+                if "/" in cleaned or "." in cleaned:
+                    paths.append(cleaned)
+    return list(dict.fromkeys(p.removeprefix("./") for p in paths if p and not p.startswith("/")))
+
+
+def _has_manifest(workspace: Path, planned_files: list[str], manifests: tuple[str, ...]) -> bool:
+    if any((workspace / manifest).is_file() for manifest in manifests):
+        return True
+    for rel in planned_files:
+        current = (workspace / rel).parent
+        while True:
+            try:
+                current.relative_to(workspace)
+            except ValueError:
+                break
+            if any((current / manifest).is_file() for manifest in manifests):
+                return True
+            if current == workspace:
+                break
+            current = current.parent
+    return False
+
+
+def _missing_project_manifests(state: RunState, cases: list[dict]) -> list[dict]:
+    """Manifest-requiring non-Python languages planned without an existing workspace manifest (R2-2)."""
+    if test_cases.bugfix(state) or any(case.get("kind") == "preserve" for case in cases):
+        return []
+    workspace_raw = state.get("workspace")
+    if not workspace_raw:
+        return []
+    workspace = Path(workspace_raw)
+    if not workspace.is_dir():
+        return []
+    planned = _planned_paths(state)
+    if not planned:
+        return []
+    missing = []
+    for language in project_kinds.LANGUAGES:
+        manifests = _language_manifests(language)
+        if not manifests:
+            continue
+        lang_files = [
+            path for path in planned if Path(path).suffix.lower() in language.suffixes or Path(path).name in manifests
+        ]
+        if not lang_files:
+            continue
+        if not _has_manifest(workspace, lang_files, manifests):
+            missing.append({"language": language.name, "manifests": list(manifests)})
+    return missing
+
+
 def route(state: RunState, wave=None) -> None:
     """Send a build that has unwritten acceptance tests to the Tester first; idempotent across resumes.
 
@@ -298,6 +377,28 @@ def route(state: RunState, wave=None) -> None:
     members = wave() if wave and state["next_stage"] == "orchestrator" else None
     cases = due(state, members)
     if not cases:
+        return
+    contract_hash = (state.get("goal_contract") or {}).get("hash")
+    existing_skip = (state.get(KEY) or {}).get("skipped_prebuild")
+    if (
+        isinstance(existing_skip, dict)
+        and existing_skip.get("contract_hash") == contract_hash
+        and {case["id"] for case in cases} <= set(existing_skip.get("case_ids") or ())
+    ):
+        return
+    missing_manifests = _missing_project_manifests(state, cases)
+    if missing_manifests:
+        record = state.setdefault(KEY, {"receipts": {}})
+        summary = ", ".join(f"{row['language']} ({'/'.join(row['manifests'])})" for row in missing_manifests)
+        record["skipped_prebuild"] = {
+            "contract_hash": contract_hash,
+            "case_ids": [case["id"] for case in cases],
+            "missing_manifests": missing_manifests,
+            "reason": (
+                f"Skipped pre-build write_acceptance_tests because no runnable project manifest exists yet for "
+                f"{summary}; the Builder will create the manifest and post-build regression + Tester will verify."
+            ),
+        }
         return
     record = state.setdefault(KEY, {"receipts": {}})
     shared = test_cases.diagnosis_test_names(state)

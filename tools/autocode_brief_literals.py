@@ -51,15 +51,14 @@ TOKEN = re.compile(
 
 
 def literals(texts, *, protected_locations=()) -> list[str]:
-    """The inline code spans in ``texts``, in order, without repeats."""
+    """The inline code spans in ``texts``, in order, without repeats, preserving exact raw whitespace (#4400)."""
     found = []
     for text in texts:
         content = source_metadata.without_location_labels(
             FENCE.sub(" ", text or ""), protected_locations=protected_locations
         )
         for span in SPAN.findall(content):
-            span = " ".join(span.split())
-            if span and span not in found:
+            if span.strip() and span not in found:
                 found.append(span)
     return found
 
@@ -186,6 +185,11 @@ def _strings(value):
             yield from _strings(item)
 
 
+def in_text(literal: str, text: str) -> bool:
+    """Whether ``literal`` appears in ``text`` verbatim or with normalized whitespace (#4400)."""
+    return literal in text or " ".join(literal.split()) in " ".join(text.split())
+
+
 def missing(found: list[str], contract: dict) -> list[str]:
     """The literals in ``found`` that ``contract`` drops."""
     criteria = [
@@ -193,11 +197,18 @@ def missing(found: list[str], contract: dict) -> list[str]:
         for row in contract.get("acceptance_criteria") or []
         if isinstance(row, dict)
     ]
-    text = " ".join(" ".join(part.split()) for part in _strings(contract))
+    parts = list(_strings(contract))
+    raw_text = "\n".join(parts)
+    collapsed_text = " ".join(" ".join(part.split()) for part in parts)
     lost = []
     for literal in found:
         pattern = template(literal)
-        if literal not in text and not (pattern and any(pattern.search(criterion) for criterion in criteria)):
+        collapsed = " ".join(literal.split())
+        if (
+            literal not in raw_text
+            and collapsed not in collapsed_text
+            and not (pattern and any(pattern.search(criterion) for criterion in criteria))
+        ):
             lost.append(literal)
     return lost
 

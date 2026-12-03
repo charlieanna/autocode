@@ -9,9 +9,11 @@ machine without OpenCode it stops at "opencode is not on PATH" while a ready Cla
 Code sits beside it; the person then has to learn ``--engine claude`` and type it on
 every command.
 
-``choose`` fills that one gap and nothing more: when no explicit choice exists and
-OpenCode is not installed, or is installed with no account at all, it takes the first
-connected backend in ORDER and says why.
+``choose`` fills that one gap and nothing more: when no explicit choice exists, a signed-in
+Claude Code, else a signed-in Codex, takes the run even beside an OpenCode with accounts (owner
+decision 2026-12-02: the default stages run Opus and Sonnet, with GPT-6.2 Sol checking); without
+either, OpenCode keeps the run when it is installed with an account, and otherwise the first
+connected backend in ORDER takes it. It says why.
 It never overrides a choice (a flag, ``AUTOCODE_PROVIDER``, ``default_provider`` in the
 user's config, the project's ``engine``), never touches a saved run, launches no model
 and reads no credential: each check is the backend's own login listing, the one
@@ -25,6 +27,7 @@ controller, the CLI or the configuration module that calls it.
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -57,6 +60,12 @@ ORDER = (
     ("gemini", "opencode", "gemini", "Gemini CLI"),
 )
 EXECUTABLES = {"claude": "claude", "codex": "codex", "kilocode": "kilo", "agy": "agy", "gemini": "gemini"}
+# The subscriptions a new run takes before an installed OpenCode (owner decision 2026-12-02), in this order.
+SUBSCRIPTIONS_FIRST = ("claude", "codex")
+# ``off`` keeps an installed OpenCode ahead of them on this host. The test suites set it (tests/__init__.py, the
+# scenario driver's fake runs): their fixture OpenCode stands in for the run's tool, and a real Claude Code or
+# Codex signed in on the developer's machine must never be handed a fixture run.
+OFF_SWITCH = "AUTOCODE_SUBSCRIPTION_FIRST"
 
 
 CHECK_TIMEOUT = env_prep.CONNECTION_TIMEOUT_SECONDS
@@ -109,6 +118,9 @@ def _say(line):
 def choose(*, which=shutil.which, runner=_run, workspace=None, resolve=providers.resolve) -> dict | None:
     """The connected backend a new run takes when nothing chose one, or None to keep OpenCode.
 
+    A signed-in Claude Code, then Codex (``SUBSCRIPTIONS_FIRST``), comes before an installed OpenCode;
+    ``OFF_SWITCH`` set to ``off`` keeps OpenCode first.
+
     Returns ``{"id", "engine", "provider", "label", "reason", "skipped"}``: ``engine`` and
     ``provider`` as configuration takes them, ``reason`` one sentence for the person,
     ``skipped`` the backends looked at first and why each was passed over. None means the
@@ -117,14 +129,44 @@ def choose(*, which=shutil.which, runner=_run, workspace=None, resolve=providers
     ``runner`` (doctor, tests) are the only things consulted; no host command runs then.
     """
     skipped: list[dict] = []
+    checked: dict[str, str | None] = {}
+    # "no engine is configured" read as a failure to agents and people who had run setup, which records
+    # stage models but no default backend; this is a choice, not a fault (#4357).
+    another = (
+        "pass --engine or --provider, or set default_provider in ~/.config/autocode/config.toml, to choose another"
+    )
+    if os.environ.get(OFF_SWITCH, "").strip().lower() != "off":
+        for name, engine, provider, label in ORDER:
+            if name not in SUBSCRIPTIONS_FIRST:
+                continue
+            why = checked[name] = _not_connected(name, which, runner, workspace, resolve)
+            if why is None:
+                reason = f"{label} is connected and is used when no default_provider is set ("
+                reason += (
+                    "a Claude or ChatGPT subscription runs a new task before OpenCode"
+                    if which("opencode")
+                    else "OpenCode is not installed"
+                )
+                reason += f"); {another}"
+                return {
+                    "id": name,
+                    "engine": engine,
+                    "provider": provider,
+                    "label": label,
+                    "reason": reason,
+                    "skipped": skipped,
+                }
+            skipped.append({"id": name, "label": label, "why": why})
     if which("opencode"):
         if not _opencode_has_no_account(runner):
             return None
         skipped.append(
             {"id": "opencode", "label": "OpenCode", "why": "opencode has no connected account (opencode auth login)"}
         )
-    absent = "OpenCode has no connected account" if skipped else "OpenCode is not installed"
+    absent = "OpenCode has no connected account" if which("opencode") else "OpenCode is not installed"
     for name, engine, provider, label in ORDER:
+        if name in checked:
+            continue
         why = _not_connected(name, which, runner, workspace, resolve)
         if why is None:
             return {
@@ -132,13 +174,7 @@ def choose(*, which=shutil.which, runner=_run, workspace=None, resolve=providers
                 "engine": engine,
                 "provider": provider,
                 "label": label,
-                "reason": (
-                    # "no engine is configured" read as a failure to agents and people who had run setup,
-                    # which records stage models but no default backend; this is a choice, not a fault (#4357).
-                    f"{label} is connected and is used when no default_provider is set ({absent}); "
-                    "pass --engine or --provider, or set default_provider in ~/.config/autocode/config.toml, "
-                    "to choose another"
-                ),
+                "reason": f"{label} is connected and is used when no default_provider is set ({absent}); {another}",
                 "skipped": skipped,
             }
         skipped.append({"id": name, "label": label, "why": why})

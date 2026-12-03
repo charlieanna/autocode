@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import autocode_agent_background as background
 import autocode_agent_step as agent_step
 import autocode_mcp as mcp
 import autocode_subcommands as subcommands
@@ -74,6 +75,19 @@ class ProtocolTests(unittest.TestCase):
     def call(self, name, **arguments):
         (response,) = self.exchange(self.request("tools/call", {"name": name, "arguments": arguments}))
         return response["result"]
+
+    def test_status_of_an_earlier_unsaved_launch_explains_why_it_failed(self):
+        failed = self.workspace / background.RUNS / "01-failed"
+        newer = failed.with_name("02-starting")
+        background.launch(self.workspace, failed, {"operation": "start"}, ["fixture"], {}, lambda *_: None)
+        request = background.read_request(self.workspace / background.RECORDS / "01-failed.request.json")
+        background.finish(request, {"state": "failed", "error": "The project toolchain could not be initialized"})
+        background.launch(self.workspace, newer, {"operation": "start"}, ["fixture"], {}, lambda *_: os.getpid())
+
+        response = self.call("autocode_status", run_dir=str(failed))
+        self.assertTrue(response["isError"])
+        self.assertIn("The project toolchain could not be initialized", response["content"][0]["text"])
+        self.assertFalse(failed.exists())
 
     def test_initialize_agrees_a_protocol_version_and_offers_tools(self):
         for asked, agreed in (("2024-11-05", "2024-11-05"), ("2025-06-18", "2025-06-18"), ("1999-01-01", "2025-06-18")):
@@ -366,9 +380,29 @@ class ProtocolTests(unittest.TestCase):
             'When the person replies "default" or explicitly asks to use the recommended defaults, pass each '
             "question's non-empty proposed_default in one answers call under needs.resolver_token from the view they "
             "saw (and ask them for any question whose proposed_default is empty).",
+            "second_vendor.line",
         ):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, mcp.INSTRUCTIONS)
+
+    def test_mcp_tool_content_is_compact_json_and_accepts_moved_worktree_run_dir(self):
+        with tempfile.TemporaryDirectory() as folder:
+            ws = Path(folder).resolve()
+            moved = ws / ".autocode" / "worktrees" / "lane-1" / ".autocode" / "runs" / "run-1"
+            moved.mkdir(parents=True)
+            (moved / "state.json").write_text(
+                json.dumps({"workspace": str(moved.parent.parent.parent)}), encoding="utf-8"
+            )
+            step = agent_step.AgentStep(ws, caller="mcp", spawn=agent_step.in_process)
+            server = mcp.Server(step, "test")
+            view = {"status": "RUNNING", "done": False, "needs": {"kind": "continue"}, "second_vendor": None}
+            with mock.patch.object(agent_step.TaskRun, "status", return_value=view):
+                result = server.call("autocode_status", {"run_dir": str(moved)})
+            self.assertFalse(result["isError"])
+            raw_text = result["content"][0]["text"]
+            self.assertNotIn("\n  ", raw_text)
+            self.assertEqual(result["structuredContent"], json.loads(raw_text))
+            self.assertEqual(str(moved), result["structuredContent"]["run_dir"])
 
 
 class StdioServerTests(unittest.TestCase):

@@ -350,6 +350,26 @@ class ProbeLaunchRoleTests(unittest.TestCase):
             role=role,
         )
 
+    def test_a_probe_sends_the_strict_schema_codex_accepts(self):
+        # The model preflight's {"ok": true} schema left additionalProperties open, and Codex refused every probe
+        # with invalid_json_schema (live run 2026-12-02): a probe sends the strict form a stage launch sends.
+        with self.assertRaises(self.Stopped):
+            transport.execute(
+                adapter=self.adapter(),
+                workspace=self.root,
+                directory=self.root / "strict",
+                model="gpt-6.2-sol",
+                effort="high",
+                session=None,
+                allow_write=False,
+                prompt="probe",
+                schema={"type": "object", "properties": {"ok": {"type": "boolean"}, "why": {"type": "string"}}},
+                env={},
+                timeout=30,
+            )
+        sent = json.loads((self.root / "strict" / "schema.json").read_text())
+        self.assertEqual((False, ["ok", "why"]), (sent["additionalProperties"], sent["required"]))
+
     def test_a_probe_launch_carries_the_role_it_proves(self):
         with self.assertRaises(self.Stopped):
             self.execute(self.adapter(), role="planner")

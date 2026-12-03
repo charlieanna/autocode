@@ -277,6 +277,16 @@ Auto-selection takes it after the original four backends (ahead of Gemini CLI); 
 prefer signed-in `agy` over `gemini` on Claude Code and Codex runs, and an `agy` run takes Claude Code
 or Codex as its second vendor when signed in.
 
+**Default stage models, owner decision 2026-12-02.** The owner set, from models already measured, what every
+new run takes when the person chose nothing: Requirements on Opus 5.5 at medium, the Planner, Resolver and per-task
+Planner on Opus 5.5 at high, the Builder on Sonnet 5.5 at medium (`tools/providers/claude.py`), and the checks on
+GPT-6.2 Sol through Codex (Plan Reviewer high, Tester medium, Completion Reviewer high; `configs/codex.toml`, taken
+first by `autocode_second_vendor`). Without a ChatGPT login the checks go to Gemini 4 Neon on a signed-in
+Antigravity CLI; on Claude Code alone Fable 5.2 reviews the plan, since no model reviews its own, and Opus tests and
+completes. A signed-in Claude Code, then Codex, runs a new task ahead of an installed OpenCode
+(`autocode_connected_engine.SUBSCRIPTIONS_FIRST`). The bundled Codex config reads Codex's own model catalog
+(`codex debug models`), so no model list in AutoCode falls behind Codex's. A saved stage choice still wins.
+
 **Agent integration.** The skill calls `autocode agent-step`, and `autocode mcp`
 exposes the same task-run operations. Both use the public
 [task-run interface](docs/task-run.md). Decisions bind to the exact question or

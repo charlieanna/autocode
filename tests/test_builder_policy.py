@@ -1064,8 +1064,12 @@ class ToolProviderPolicyTests(unittest.TestCase):
         self.assertEqual(
             "claude-haiku-4-5-20251001", policy.configured("claude-haiku-4-5-20251001", CLAUDE_PROVIDER)["strong_model"]
         )
-        # The built-in claude provider (#717) keeps the example's policy.
-        self.assertEqual(policy.configured(None, CLAUDE_PROVIDER), policy.configured(None, claude))
+        # The built-in claude provider (#717) builds on Sonnet (owner decision 2026-12-02), so its stronger attempt
+        # runs Opus, checked by Fable rather than by Opus itself.
+        self.assertEqual(
+            {**policy.DEFAULTS, "strong_model": "claude-opus-5-5", "checker_model": "claude-fable-5-2"},
+            policy.configured(None, claude),
+        )
 
     def test_a_tool_config_without_a_builder_retry_table_keeps_todays_policy(self):
         older = OLDER_CLAUDE_PROVIDER

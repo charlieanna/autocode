@@ -26,21 +26,27 @@ def _dict(value) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def name(record) -> str | None:
-    """The backend a stage record says ran it (``claude``, ``kilocode``...), or None when it names none."""
+def name(record, *, default_provider: str | None = None) -> str | None:
+    """The backend a stage record says ran it (``claude``, ``kilocode``...), or None when it names none.
+
+    When a legacy or replayed ``opencode``-family record names no provider of its own, ``default_provider``
+    (the run's saved ``settings.provider``) supplies the real tool instead of falling back to ``"opencode"`` (#4384).
+    """
     record = _dict(record)
+    engine = record.get("engine")
     for value in (
         _dict(record.get("execution_identity")).get("provider"),
         record.get("provider"),
         _dict(record.get("launch_route")).get("provider"),
-        record.get("engine"),
+        default_provider if engine == "opencode" else None,
+        engine,
     ):
         if isinstance(value, str) and value:
             return value
     return None
 
 
-def label(record) -> str:
+def label(record, *, default_provider: str | None = None) -> str:
     """``name`` as a person knows it ("Claude Code"); a backend this table does not know keeps its own name."""
-    found = name(record)
+    found = name(record, default_provider=default_provider)
     return LABELS.get(found, found) if found else ""

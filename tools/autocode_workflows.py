@@ -54,6 +54,19 @@ except ImportError:
     import autocode_saved_names as saved_names
 
 WORKFLOWS = ("build", "bugfix", "review", "design", "discuss")
+NON_BUILD_WORKFLOWS = frozenset({"review", "design", "discuss"})
+
+
+def effective_task_kind(state: RunState | None, raw_kind: str | None = None) -> str:
+    """Job type for proof and display: review-only and non-building runs never use bugfix (#4416)."""
+    if isinstance(state, dict):
+        if (state.get("settings") or {}).get("review_only"):
+            return "build"
+        if (state.get("workflow") or {}).get("kind") in NON_BUILD_WORKFLOWS:
+            return "build"
+    return raw_kind or "build"
+
+
 # The stages earlier runtimes ran and this one does not: the job recognizer and the four jobs that
 # had a first stage of their own (owner decision 2026-11-10). A run saved at one of them cannot be
 # resumed (retired_stage); its status and report stay readable. Their screen names stay in
@@ -278,19 +291,25 @@ def brief_size(task: str) -> str:
 
 
 def seal_clarity(state: RunState, report: dict, *, open_questions=()) -> str | None:
-    """Seal initial per-turn clarity and brief_size from the turn's first Requirements pass (#3651)."""
+    """Record per-turn clarity and brief_size, refreshing vague -> clear once answers resolve it (#3651, #4414)."""
     workflow = state.get("workflow")
     if not isinstance(workflow, dict):
         return None
     workflow.setdefault("brief_size", brief_size(state.get("task") or ""))
     if not adaptive.enabled(state):
         return None
+    has_questions = bool(list(open_questions or ()))
     existing = workflow.get("clarity")
+    judged = "vague" if has_questions else report.get("clarity")
     if existing in adaptive.CLARITY:
+        workflow.setdefault("initial_clarity", existing)
+        if existing == "vague" and not has_questions and judged == "clear":
+            workflow["clarity"] = "clear"
+            return "clear"
         return str(existing)
-    judged = "vague" if list(open_questions or ()) else report.get("clarity")
     if judged in adaptive.CLARITY:
         workflow["clarity"] = judged
+        workflow.setdefault("initial_clarity", judged)
         return str(judged)
     return None
 
@@ -311,8 +330,13 @@ def _start(state: RunState, value: dict, record: dict) -> None:
         "then": then,
     }
     sealed_clarity = previous.get("clarity") if previous.get("clarity") in adaptive.CLARITY else value.get("clarity")
+    initial_clarity = (
+        previous.get("initial_clarity") if previous.get("initial_clarity") in adaptive.CLARITY else sealed_clarity
+    )
     if adaptive.enabled(state) and sealed_clarity in adaptive.CLARITY:
         state["workflow"]["clarity"] = sealed_clarity
+        if initial_clarity in adaptive.CLARITY:
+            state["workflow"]["initial_clarity"] = initial_clarity
     # A brief-only size signal available before planning (#1564): the plan does not exist yet, so
     # the durable plan_size finalization happens at first review admission. Reuses adaptive's
     # small/medium/large vocabulary, not a second one.
