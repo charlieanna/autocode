@@ -37,6 +37,7 @@ try:
     from . import autocode_codex_settings as codex_settings
     from . import autocode_compact_planning as compact_planning
     from . import autocode_design_manifest as design_manifest
+    from . import autocode_diff_review as diff_review
     from . import autocode_fast_lane as fast_lane
     from . import autocode_figma as figma
     from . import autocode_goals as goals
@@ -80,6 +81,7 @@ except ImportError:
     import autocode_codex_settings as codex_settings
     import autocode_compact_planning as compact_planning
     import autocode_design_manifest as design_manifest
+    import autocode_diff_review as diff_review
     import autocode_fast_lane as fast_lane
     import autocode_figma as figma
     import autocode_goals as goals
@@ -544,6 +546,7 @@ def _new_run_policy_settings(settings, args, joint: bool, v2: bool, *, task: str
         getattr(args, "requirements_triage", None), joint, v2, task=task
     )
     wrong_implementations.configure_new_run(settings, args)  # needs spec-first, decided above (#3977)
+    settings[diff_review.SETTING] = True  # the Builder's cleanup pass is observed and recorded (#4477)
 
 
 def _check_figma(args, *, manifest_input, figma_file, saved_figma, engine, started):

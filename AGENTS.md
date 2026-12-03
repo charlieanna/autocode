@@ -129,7 +129,9 @@ the tests run, never at the final gate:
   a milestone that adds a file, abstraction, flag or fallback no criterion needs.
 - **Builder** reads its own diff before handing off, strips dead branches, unused code, forwarding
   wrappers, single-use helpers and unrequested fallbacks, then reruns its checks, so the Tester
-  proves the simplified code (`tools/prompts/builder.md`).
+  proves the simplified code (`tools/prompts/builder.md`). The runner observes the pass in the
+  attempt's own events (a `git diff` after its last edit) and records it; an attempt without one goes
+  back to the Builder once per task, its work kept (`tools/autocode_diff_review.py`, #4477).
 - **Completion Reviewer** stays read-only and never edits code: an edit after the Tester would
   invalidate the proofs it audits. It sends work back for size only on three objective findings
   (`tools/prompts/fragments/autoreview/bloat-checks.md`): code the change added that nothing uses or

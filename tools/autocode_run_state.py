@@ -117,6 +117,7 @@ KEYS: frozenset[str] = frozenset(
         "automatic_timeout_recoveries",
         "base_commit",
         "brief_feedback",
+        "builder_diff_reviews",
         "builder_failure_hold",
         "builder_retries",
         "builder_retry_decisions",
@@ -470,6 +471,7 @@ class RunState(TypedDict, total=False):
     job_failure: dict  # job_failure writes the classified failure; quota_route reads it
     failure_history: dict  # failure identity -> attempts (builder_failure)
     builder_retries: dict  # retry allowances by lane
+    builder_diff_reviews: list[dict]  # autocode_diff_review: one row per Builder attempt with edits; read by its note
     no_progress_batches: int  # consecutive no-progress batches
 
     # --- human review / approvals ---

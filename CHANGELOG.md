@@ -40,6 +40,10 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Changed
 
+- **The Builder's cleanup pass runs and is recorded (#4477).** The runner reads each Builder attempt's own
+  events: an attempt that edited files and ran no `git diff` after its last edit goes back to the Builder once
+  per task, its work kept, with a note asking for the pass. Each pass is recorded under `builder_diff_reviews`.
+  New runs only; nothing is refused.
 - **Simplification moves upstream of the completion review (owner decision 2026-12-03).** The Planner,
   Plan Reviewer and Builder read one simplicity rule (fewest files, no single-use helpers, no unrequested
   shims, fallbacks, wrappers, flags or speculative error handling); the planning stages name tempting
