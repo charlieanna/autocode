@@ -426,15 +426,28 @@ class ChatViewTests(unittest.TestCase):
             self.assertIsNone(chat.project(state, public, workspace="/ws", run_dir="/run")["input"])
 
     def test_the_testers_pause_offers_plan_feedback_unless_it_is_operational(self):
-        state = {"status": "PAUSED_ACCEPTANCE_TESTS", "task": "Fix it"}
-        public = {"status": state["status"], "needs": {"kind": "resume"}}
-        result = chat.project(state, public, workspace="/ws", run_dir="/run")
-        self.assertEqual("feedback", result["input"]["kind"])
-        self.assertEqual(
-            ["autocode", "--workspace", "/ws", "--run-dir", "/run", "--feedback", "MESSAGE"],
-            shlex.split(result["input"]["next_command"]),
-        )
-        held = {**state, "status": "WAITING_FOR_USER", "user_request": {"kind": "blocker"}}
+        import autocode_run_status as run_status
+
+        for status in run_status.PLAN_FEEDBACK_PAUSES:
+            with self.subTest(status=status):
+                state = {"status": status, "task": "Fix it"}
+                need_kind = "planning_budget" if status == "PAUSED_PLANNING_BUDGET" else "resume"
+                public = {"status": status, "needs": {"kind": need_kind}}
+                result = chat.project(state, public, workspace="/ws", run_dir="/run")
+                self.assertEqual("feedback", result["input"]["kind"])
+                expected_label = "Send your decision" if status == run_status.DESIGN_CONFLICT else "Send plan feedback"
+                self.assertEqual(expected_label, result["input"]["label"])
+                self.assertEqual(
+                    ["autocode", "--workspace", "/ws", "--run-dir", "/run", "--feedback", "MESSAGE"],
+                    shlex.split(result["input"]["next_command"]),
+                )
+        unrepairable_component = {"status": "PAUSED_COMPONENT_PLAN", "task": "Fix it"}
+        public = {"status": "PAUSED_COMPONENT_PLAN", "needs": {"kind": "resume", "new_run_required": True}}
+        self.assertIsNone(chat.project(unrepairable_component, public, workspace="/ws", run_dir="/run")["input"])
+        human_review = {"status": "PAUSED_ACCEPTANCE_TESTS", "user_request": {"kind": "human_review"}}
+        public = {"status": "PAUSED_ACCEPTANCE_TESTS", "needs": {"kind": "resume"}}
+        self.assertIsNone(chat.project(human_review, public, workspace="/ws", run_dir="/run")["input"])
+        held = {"status": "WAITING_FOR_USER", "task": "Fix it", "user_request": {"kind": "blocker"}}
         public = {"status": held["status"], "needs": {"kind": "answer", "resolver_scope": "operational_exhaustion"}}
         self.assertIsNone(chat.project(held, public, workspace="/ws", run_dir="/run")["input"])
         other = {"status": "PAUSED_REPEATED_FAILURE"}

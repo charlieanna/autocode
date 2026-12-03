@@ -358,6 +358,7 @@ class SkillCommandLineTests(StepCommandLine):
         hold = hold_the_provider(self, self.env)
         hold.unlink()
         planned = self.summary("start", BRIEF, "--wait", WAIT, "--", *FIXTURE_OPTIONS)
+        self.assertIsNotNone(planned["needs"], planned)
         self.assertEqual("approve_plan", planned["needs"]["kind"], planned)
         hold.write_text("hold", encoding="utf-8")
         self.summary("approve", "-", "--wait", "0", env={"AUTOCODE_APPROVE_GOAL_TOKEN": planned["needs"]["token"]})
@@ -452,6 +453,84 @@ class SkillCommandLineTests(StepCommandLine):
         refused = self.step("status", "--", "--engine", "codex", code=2)
         self.assertIn("only on start", refused.stderr)
         self.assertIn("no AutoCode run yet", self.step("status", code=1).stderr)
+
+    def test_revise_at_paused_acceptance_tests_redrafts_for_approval_and_completes(self):
+        # #4496: PAUSED_ACCEPTANCE_TESTS names `--feedback` to revise the plan, and `agent-step revise`
+        # takes the person's plan changes there, drafts a revised plan for approval, and builds on approval.
+        provider = Path(self.env["PATH"].split(os.pathsep)[0]) / "codex"
+        feedback_text = "Keep the same scope and standard-library-only constraint."
+        amendment = textwrap.dedent(f"""
+            if stage in ("draft_plan", "revise_plan", "finalize_plan") and not any(
+                row.get("text") == {feedback_text!r} for row in (data.get("brief_feedback") or [])
+            ) and not any(
+                row.get("text") == {feedback_text!r} for row in (data.get("source_inventory") or [])
+            ):
+                _c = report.get("contract")
+                if isinstance(_c, dict) and isinstance(_c.get("acceptance_criteria"), list):
+                    for _row in _c["acceptance_criteria"]:
+                        if isinstance(_row, dict) and _row.get("id") == "C1":
+                            _row["verification_method"] = "test: test_c1_greeting"
+            if stage == "write_acceptance_tests":
+                report = {{
+                    "summary": "Cannot run live systemd check on this host.",
+                    "tests": [],
+                    "cannot_write": [{{"case_id": "C1", "reason": "Host has no systemd service manager for live check."}}],
+                    "already_passing": [],
+                    "tests_run": [],
+                }}
+            if stage == "requirements_gather" and data.get("message") and not data["message"].get("gate_kind"):
+                report = {{
+                    "message_id": data["message"]["id"],
+                    "contract_token": data["message"]["contract_token"],
+                    "intent": "change",
+                    "assistant_reply": "Revising the plan to run standard-library unit checks directly.",
+                }}
+            if stage == "investigate_stuck":
+                report.setdefault("counterexample", {{"file": "", "find": "", "replace": ""}})
+                report.setdefault("project_notes", [])
+            if stage == "draft_plan" and "requirements_rerun" in properties:
+                report.setdefault("requirements_rerun", "")
+            if "requirement_trace" in report and not (
+                stage == "finalize_plan" and "retain_contract" in (report.get("contract") or {{}})
+            ):
+                for _tr in data.get("requirement_trace_rows") or []:
+                    _rid = _tr.get("requirement_id") if isinstance(_tr, dict) else None
+                    if _rid and not any(r.get("requirement_id") == _rid for r in report["requirement_trace"]):
+                        report["requirement_trace"].append({{
+                            "requirement_id": _rid,
+                            "disposition": "covered",
+                            "evidence": "Python standard library only",
+                        }})
+                        if _rid.startswith("feedback-") and "contract_changes" in report:
+                            report["contract_changes"] = [{{
+                                "item": "C1",
+                                "change": "reworded",
+                                "basis": "user_feedback",
+                                "answer_id": _rid,
+                                "replacement": "Execute greeting and invalid-input regression checks",
+                                "example_correction": None,
+                            }}]
+        """)
+        marker = '    output = Path(sys.argv[sys.argv.index("-o") + 1])'
+        source = provider.read_text(encoding="utf-8")
+        provider.write_text(
+            source.replace(marker, textwrap.indent(amendment, "    ") + "\n" + marker), encoding="utf-8"
+        )
+        planned = self.summary("start", BRIEF, "--wait", WAIT, "--", *FIXTURE_OPTIONS)
+        self.assertIsNotNone(planned["needs"], planned)
+        self.assertEqual("approve_plan", planned["needs"]["kind"], planned)
+        paused = self.summary("approve", "-", "--wait", WAIT, env={planned["token_variable"]: planned["token"]})
+        self.assertEqual(("PAUSED_ACCEPTANCE_TESTS", False), (paused["status"], paused["working"]), paused)
+        self.assertIn("--feedback", paused["explanation"])
+
+        revised = self.summary("revise", feedback_text, "--wait", WAIT)
+        self.assertIsNotNone(revised["needs"], revised)
+        self.assertEqual(("approve_plan", False), (revised["needs"]["kind"], revised["working"]), revised)
+        self.assertNotEqual(planned["token"], revised["token"])
+        assert_person_plan(self, revised)
+
+        done = self.summary("approve", "-", "--wait", WAIT, env={revised["token_variable"]: revised["token"]})
+        self.assertEqual(("TASK_COMPLETE", True, False), (done["status"], done["done"], done["working"]), done)
 
 
 class VerifyChangeCommandLineTests(StepCommandLine):
@@ -956,6 +1035,66 @@ class AgentStepTests(unittest.TestCase):
             with self.assertRaisesRegex(agent_step.StepError, "person's to decide"):
                 self.step.respond("revise_plan", text="change it")
         feedback.assert_not_called()
+
+        # #4496: every pause whose public status view offers chat.input feedback to revise the plan
+        # accepts revise_plan; open questions, requested pauses, plain continues and non-feedback pauses refuse it.
+        import autocode_run_status as run_status
+        import autocode_run_view as run_view
+
+        repairable_component = (
+            "Implement the gateway component of a larger system: HTTP service. "
+            "Own only the directory components/gateway/; do not create or edit any file outside it."
+        )
+        admitted_states = [
+            *(
+                {
+                    "status": pause_status,
+                    "task": repairable_component if pause_status == "PAUSED_COMPONENT_PLAN" else "Fix it",
+                    "next_stage": "write_acceptance_tests"
+                    if pause_status == "PAUSED_ACCEPTANCE_TESTS"
+                    else "draft_plan",
+                    "stop_reason": "Needs plan feedback.",
+                }
+                for pause_status in run_status.PLAN_FEEDBACK_PAUSES
+            ),
+            {"status": "PAUSED_COMPLETION_GATE", "task": "Fix it", "next_stage": "review_completion"},
+            {"status": "PAUSED_INVALID_OUTPUT", "task": "Fix it", "next_stage": "draft_plan"},
+        ]
+        for state in admitted_states:
+            view = run_view.view(state, workspace=self.workspace, run_dir=self.run_dir)
+            with (
+                self.subTest(admitted=state["status"]),
+                mock.patch.object(taskrun.TaskRun, "status", side_effect=[view, waiting, waiting]),
+                mock.patch.object(taskrun.TaskRun, "feedback", return_value=waiting) as feedback,
+                mock.patch.object(taskrun.TaskRun, "advance_until_input", return_value=waiting) as advance,
+                mock.patch.object(taskrun.TaskRun, "show_goal", return_value="the revised plan"),
+            ):
+                summary = self.step.respond("revise_plan", text="Scope AC1 to standard-library unit tests")
+                feedback.assert_called_once_with("Scope AC1 to standard-library unit tests")
+                advance.assert_called_once()
+                self.assertEqual("the revised plan", summary["plan"])
+
+        refused_states = [
+            {"status": "PAUSED_INTERVENTION", "task": "Fix it", "stop_reason": "Paused."},
+            {
+                "status": "PAUSED_COMPONENT_PLAN",
+                "task": repairable_component,
+                "settings": {"regression": {"test_root": "components/other"}},
+                "stop_reason": "Immutable caller binding.",
+            },
+            {"status": "PAUSED_COST_LIMIT", "task": "Fix it", "stop_reason": "Cap reached."},
+            {"status": "RUNNING", "task": "Fix it", "next_stage": "draft_plan"},
+        ]
+        for state in refused_states:
+            view = run_view.view(state, workspace=self.workspace, run_dir=self.run_dir)
+            with (
+                self.subTest(refused=state["status"]),
+                mock.patch.object(taskrun.TaskRun, "status", return_value=view),
+                mock.patch.object(taskrun.TaskRun, "feedback") as feedback,
+            ):
+                with self.assertRaises(agent_step.StepError):
+                    self.step.respond("revise_plan", text="change it")
+                feedback.assert_not_called()
 
     def test_a_follow_up_goes_to_a_finished_run_only(self):
         # After a run finished, the person's next request to the same work could only start a new run.

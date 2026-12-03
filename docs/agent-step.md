@@ -48,8 +48,11 @@ environment variable a `-` reads it from; both are null while the run works or n
 - **Plan approval** (`needs.kind` `approve_plan`) takes `needs.token` from the view
   whose plan you approved. Approval authorizes AutoCode to change files, so the
   agent approves only when you say so; a token from an older plan is refused.
-- **Plan changes** (`revise_plan`, also at `approve_plan`) take your words for what to
-  change; AutoCode drafts a revised plan for a new approval.
+- **Plan changes** (`revise_plan`, at `approve_plan` or a pause whose chat input offers
+  `--feedback` to revise the plan, such as `PAUSED_ACCEPTANCE_TESTS`,
+  `PAUSED_DESIGN_CONFLICT`, `PAUSED_PLANNING_STALLED`, `PAUSED_PLANNING_BUDGET` or a
+  repairable `PAUSED_COMPONENT_PLAN`) take your words for what to change; AutoCode
+  drafts a revised plan for a new approval.
 - **A question** (`answer`) takes your answer and `needs.resolver_token` from the
   view you answered. Several answers to questions of the same request go in one
   call (`answer ID TEXT --and ID TEXT`, MCP `answers`), under that one token; the
