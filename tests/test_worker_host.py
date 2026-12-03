@@ -28,6 +28,7 @@ if sys.platform == "linux":
 
 import autocode_chat_client as chat
 import autocode_client_actions as actions
+import autocode_metadata_custody as custody
 import autocode_taskrun as taskrun
 import autocode_worker_service as services
 
@@ -874,6 +875,17 @@ class PersistentHost(unittest.TestCase):
     def plan_approvals(view):
         return [row.get("contract_token") for row in view.get("approvals") or [] if row.get("kind") == "plan"]
 
+    def custody(self):
+        """This user's connection-check custody store, for evidence: its files, any pending record, its status."""
+        root = custody.store_root(self.env)
+        pending = root / "pending.json"
+        return {
+            "store": str(root),
+            "files": sorted(path.name for path in root.iterdir()) if root.is_dir() else None,
+            "pending": json.loads(pending.read_text()) if pending.is_file() else None,
+            "status": custody.status(),
+        }
+
     def matrix(self, case, view, *, simulated=(), **facts):
         """One row of the qualification matrix: host, lifetime mode, identities, dispatch counts, outcome."""
         launches = self.launches()
@@ -1113,6 +1125,7 @@ class PersistentHost(unittest.TestCase):
             simulated=["the worker is lost by SIGKILL of the service's main process"],
             interrupted={key: interrupted.get(key) for key in ("status", "needs", "controller", "pause", "recovery")},
             resume="not exercised: the offered continue ends the chat (#4394)",
+            custody=self.custody(),
         )
 
     def test_s6_a_host_without_a_reachable_user_manager_explains_itself_and_keeps_owned_runs(self):
@@ -1157,9 +1170,25 @@ class PersistentHost(unittest.TestCase):
         self.assertEqual([], self.launches(run_dir=False))
         self.assertFalse(destination.exists())
         # The ordinary owned run keeps its documented lifetime: it runs within the call to its first stop.
-        self.run = taskrun.TaskRun.start(
-            self.workspace, BRIEF, options=FIXTURE_OPTIONS, command=SSH_CORE, env=unsupported, timeout=300
-        )
+        before = self.custody()
+        try:
+            self.run = taskrun.TaskRun.start(
+                self.workspace, BRIEF, options=FIXTURE_OPTIONS, command=SSH_CORE, env=unsupported, timeout=300
+            )
+        except taskrun.TaskRunError as error:
+            process = error.process
+            self.fail(
+                json.dumps(
+                    {
+                        "error": str(error),
+                        "stderr": process.stderr[-4000:] if process else None,
+                        "custody_before": before,
+                        "custody_after": self.custody(),
+                    },
+                    indent=1,
+                    default=str,
+                )
+            )
         view = self.run.status()
         self.assertEqual({"version": 1, "mode": "owned", "detach_supported": False}, view["execution"])
         self.assertFalse(actions.working(view))
