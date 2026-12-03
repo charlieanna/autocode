@@ -523,6 +523,10 @@ def context_packet(state: RunState, stage, state_path, *, response_schema=None):
             base["consultation_reports"] = state.get("consultation_reports", [])[-1:]
             if stage == "review_checkpoint":
                 instruction += workflow.FINAL_CHECKPOINT
+    if stage == "builder":
+        instruction += support.SIMPLICITY
+    elif stage in ("review_completion", "review_checkpoint"):
+        instruction += support.BLOAT_CHECKS
     try:
         from . import autocode_context
     except ImportError:
