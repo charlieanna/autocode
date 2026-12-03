@@ -1563,9 +1563,17 @@ def wait_for_user(state: RunState, request, *, origin=None, evidence=None, next_
     state.pop("permission_reuse_context", None)
     if request.get("kind") == "permission" and approved(state) and operational_settle.settle(state, request, s.now()):
         # A check's timeout is AutoCode's machinery: settled and recorded, then checked again (#4438).
-        for key in ("user_request", human.PRIVATE, human.PUBLIC):
-            state.pop(key, None)
-        state.update(status="RUNNING", phase="READY_TO_EXECUTE", pending_questions=[], next_stage="review_completion")
+        state.pop("user_request", None)
+        state.pop(human.PRIVATE, None)
+        state.pop(human.PUBLIC, None)
+        state.update(
+            {
+                "status": "RUNNING",
+                "phase": "READY_TO_EXECUTE",
+                "pending_questions": [],
+                "next_stage": "review_completion",
+            }
+        )
         return
     origin = origin or {"stage": "goal_request"}
     evidence = copy.deepcopy(evidence or {})

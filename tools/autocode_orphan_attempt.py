@@ -52,12 +52,11 @@ _PATH_KEYS = ("output", "events", "prompt", "reported_output", "response_text")
 def _referenced(state: RunState) -> set[str]:
     """Every artifact path a saved record of this run names, before or after it was archived."""
     named: set[str] = set()
-    for key in ("stages", "history"):
-        for row in state.get(key) or []:
-            if not isinstance(row, dict):
-                continue
-            named.update(str(row[name]) for name in _PATH_KEYS if row.get(name))
-            named.update(str(path) for path in (row.get("archived_paths") or {}))
+    for row in [*(state.get("stages") or []), *(state.get("history") or [])]:
+        if not isinstance(row, dict):
+            continue
+        named.update(str(row[name]) for name in _PATH_KEYS if row.get(name))
+        named.update(str(path) for path in (row.get("archived_paths") or {}))
     return named
 
 
@@ -136,8 +135,9 @@ def settle(state: RunState, run_dir, iteration: int, stage: str, attempt: int, *
             "receipt": str(receipt) if receipt.exists() else None,
         },
     }
-    if isinstance(state.get("current_task"), dict) and state["current_task"].get("id") is not None:
-        record["task_id"] = state["current_task"]["id"]
+    task = state.get("current_task")
+    if isinstance(task, dict) and task.get("id") is not None:
+        record["task_id"] = task["id"]
     records.account_stage(state, record)
     originals = records.archive_rejected_stage(state, run_dir, record, REASON)
     if receipt.exists() and record.get("archived_paths"):
