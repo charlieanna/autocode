@@ -1004,10 +1004,38 @@ class GoalTests(unittest.TestCase):
             ),
         }
 
-    def test_cli_permission_answer_changes_the_effective_suite_timeout_once(self):
+    def test_a_suite_timeout_offer_within_the_run_s_limit_is_settled_without_the_person(self):
+        # #4438: the Resolver asked the person whether to raise settings.regression.test_timeout. A check's timeout
+        # is AutoCode's machinery: it takes the offered bound within the person's run limit and checks again.
         self.approve()
         self.state["settings"]["regression"] = {"test_timeout": 1800}
-        self.state["settings"]["limits"].update(tool_timeout_seconds=1800, stage_timeout_seconds=3600)
+        self.state["settings"]["limits"].update(
+            tool_timeout_seconds=1800, stage_timeout_seconds=3600, max_seconds=43200
+        )
+        contract = copy.deepcopy(self.state["goal_contract"])
+        lifecycle.wait_for_user(self.state, self.timeout_request())
+        lifecycle.human.evaluate(self.state)
+        self.assertEqual(
+            ("RUNNING", "review_completion", []),
+            (self.state["status"], self.state["next_stage"], self.state["pending_questions"]),
+        )
+        self.assertEqual(5400, regression.suite_timeout(self.state))
+        self.assertEqual(6000, self.state["settings"]["limits"]["stage_timeout_seconds"])
+        self.assertEqual("runner", self.state["settings"]["budget_origins"]["stage_timeout_seconds"])
+        [settled] = [e for e in self.state["user_events"] if e.get("kind") == "operational_change_settled"]
+        self.assertEqual({"before": 1800, "after": 5400}, settled["changes"]["settings.regression.test_timeout"])
+        self.assertEqual(contract, self.state["goal_contract"])
+        # Twice is the bound; the next offer is the person's again.
+        lifecycle.wait_for_user(self.state, self.timeout_request())
+        lifecycle.wait_for_user(self.state, self.timeout_request())
+        lifecycle.human.evaluate(self.state)
+        self.assertEqual(1, len(self.state["pending_questions"]))
+
+    def test_cli_permission_answer_changes_the_effective_suite_timeout_once(self):
+        # An offer past the run's total time limit the person set stays their question (#4438).
+        self.approve()
+        self.state["settings"]["regression"] = {"test_timeout": 1800}
+        self.state["settings"]["limits"].update(tool_timeout_seconds=1800, stage_timeout_seconds=3600, max_seconds=5000)
         contract = copy.deepcopy(self.state["goal_contract"])
         request = self.timeout_request()
         lifecycle.wait_for_user(self.state, request)
@@ -1030,7 +1058,9 @@ class GoalTests(unittest.TestCase):
             with self.subTest(answer=answer):
                 self.approve()
                 self.state["settings"]["regression"] = {"test_timeout": 1800}
-                self.state["settings"]["limits"].update(tool_timeout_seconds=1800, stage_timeout_seconds=3600)
+                self.state["settings"]["limits"].update(
+                    tool_timeout_seconds=1800, stage_timeout_seconds=3600, max_seconds=5000
+                )
                 request = self.timeout_request()
                 lifecycle.wait_for_user(self.state, request)
                 lifecycle.human.evaluate(self.state)

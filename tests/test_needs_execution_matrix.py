@@ -351,7 +351,8 @@ class NeedsExecutionMatrixTests(unittest.TestCase):
 
     def test_structured_permission_keeps_exact_choices_and_client_timeout_overrides(self):
         self.draft(approve=True)
-        self.state["settings"]["limits"].update(tool_timeout_seconds=10, stage_timeout_seconds=20)
+        # Past the run's own time limit, so the offer stays the person's question (#4438 settles one within it).
+        self.state["settings"]["limits"].update(tool_timeout_seconds=10, stage_timeout_seconds=20, max_seconds=25)
         self.run.options = ("--max-tool-seconds", "10", "--max-stage-seconds", "20")
         rows = [
             {"option": "Raise only the tool timeout", "changes": {"settings.limits.tool_timeout_seconds": 30}},

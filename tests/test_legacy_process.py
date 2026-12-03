@@ -431,6 +431,23 @@ class LiveProcessGuardTests(unittest.TestCase):
         with unreadable, patch.object(legacy.subprocess, "run", return_value=listing):
             legacy.assert_no_legacy_process(self.run, self.workspace)
 
+    def test_an_unconfirmed_process_is_judged_by_its_own_arguments_once_it_settles(self):
+        # #4452: a start was refused over "PID 7026 ... evidence=unconfirmed": ps's text could not confirm the
+        # process, it outlived the 2 s exit watch, and a few seconds later it was gone. Its own arguments, read
+        # once it settles, decide: an agent's status poll is an observer; a runner is still refused, by run name.
+        self.autocode.write_text("import sys\nsys.stdin.read()\n")
+        unconfirmed = patch.object(legacy, "_exact_argv", return_value=None)
+        stays = patch.object(legacy, "_exits_now", return_value=False)
+        poll = self.hold(sys.executable, str(self.autocode), "agent-step", "status", "--run-dir", str(self.run))
+        with unconfirmed, stays:
+            legacy.assert_no_legacy_process(self.run, self.workspace)
+        self.assertTrue(poll)
+        runner = self.hold(sys.executable, str(self.autocode), *self.paths)
+        with unconfirmed, stays, self.assertRaises(legacy.LegacyProcessBusy) as caught:
+            legacy.assert_no_legacy_process(self.run, self.workspace)
+        self.assertIn(f"process {runner} is active", str(caught.exception))
+        self.assertIn(f"it works on run {self.run.name}", str(caught.exception))
+
     def test_an_agent_polling_the_run_it_just_started_does_not_block_its_start(self):
         # An agent starts a run, then at once polls `autocode agent-step status --run-dir RUN --wait 100`. The
         # start's own scan listed that poll as a possible runner and refused the start (#4357): 5 of 9 starts
@@ -549,6 +566,9 @@ class ProcessGuardTests(unittest.TestCase):
         identity = patch.object(legacy, "_exact_argv", return_value=None)
         identity.start()
         self.addCleanup(identity.stop)
+        settled = patch.object(legacy, "_readable_argv", return_value=None)
+        settled.start()
+        self.addCleanup(settled.stop)
         # ... and stay alive while they are watched for an exit.
         alive = patch.object(legacy, "_exits_now", return_value=False)
         alive.start()
@@ -632,7 +652,7 @@ class ProcessGuardTests(unittest.TestCase):
         self.assertEqual("", stdout.getvalue())
         self.assertEqual(
             [
-                f"autocode: Existing run process {pid} is active; leave it untouched",
+                f"autocode: Existing run process {pid} is active; leave it untouched (it works on run run-x)",
                 f"Process check for PID {pid}: evidence=unconfirmed category=unknown status-option=unknown",
             ],
             stderr.getvalue().splitlines(),

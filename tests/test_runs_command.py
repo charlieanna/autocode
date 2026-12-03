@@ -701,6 +701,58 @@ class SharedCheckpointReaderTests(unittest.TestCase):
         self.assertNotIn("state", record["diagnostic"])
         self.assertEqual("RUNNING", record["diagnostic"]["status"])
 
+    def test_a_question_a_newer_controller_reads_as_unpublished_waits_on_the_person_not_working(self):
+        # #4423: a run left waiting on the person was read by a newer controller. Its publication is bound to the
+        # controller's sources, so it read as RESOLVER_PENDING, was listed as working, and refused every new
+        # start in that checkout, although nothing was running it.
+        import subprocess
+
+        import autocode_resolver_human as resolver_human
+        import autocode_support as support
+
+        with tempfile.TemporaryDirectory() as folder:
+            ws = Path(folder).resolve()
+            subprocess.run(["git", "init", "-q"], cwd=ws, check=True)
+            question = {"id": "q1", "question": "Which?", "why": "fork", "options": ["A", "B"], "proposed_default": "A"}
+            rdir = ws / ".autocode" / "runs" / "r1"
+            rdir.mkdir(parents=True)
+            contract = {"task_id": "task-r1", "revision": 1, "body": {"open_blocking_questions": [question]}}
+            contract.update(hash=support.digest(contract), approval_status="draft", approval_event=None)
+            state = {
+                "version": 3,
+                "task_id": "task-r1",
+                "workspace": str(ws),
+                "run_dir": str(rdir),
+                "task": "task r1",
+                "status": "RUNNING",
+                "next_stage": "draft_plan",
+                "settings": {},
+                "answers": {},
+                "user_events": [],
+                "stages": [],
+                "history": [],
+                "goal_contract": contract,
+                "iteration": 1,
+            }
+            resolver_human.queue(
+                state,
+                "clarification",
+                {"stage": "draft_plan"},
+                questions=[question],
+                phase="DISCOVERING",
+                next_stage="draft_plan",
+            )
+            self.assertEqual("escalate", resolver_human.evaluate(state))
+            request = next(iter(state["resolver"]["human_escalations"]))
+            state["resolver"]["human_escalations"][request]["identity"]["binding"]["runtime_sources"] = (
+                "older-controller"
+            )
+            (rdir / "state.json").write_text(json.dumps(state), encoding="utf-8")
+            [row] = runs.rows(ws)
+            self.assertEqual(
+                ("RESOLVER_PENDING", runs.NEEDS, True), (row["status"], row["bucket"], row["ready_to_continue"]), row
+            )
+
     def test_runs_listing_deduplicates_workspace_snapshots_without_stale_cross_call_cache(self):
         import subprocess
 

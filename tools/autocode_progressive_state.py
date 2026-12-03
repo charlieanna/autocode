@@ -583,13 +583,18 @@ def prepare_seal(state: RunState, contract_token):
             ):
                 raise ValueError("initial review recovery usage does not match its admitted attempt")
             recovery.append({"id": grant["id"], "provenance": "resolver_receipt:" + grant["id"], "used_by": used_by})
+        # The first slice's allowance starts at its dispatch (#4428). Planning before approval counts toward the
+        # run's total (``run_seconds_used`` above) and the planning call cap, never toward S1's stage-seconds or
+        # review calls: a plan whose planning took longer than one slice's allowance paused before its first
+        # Builder. Only review recovery grants planning already consumed stay counted, as each one came with
+        # one more review allowance in this pool.
         prepared["budget"] = budget.allocate(
             ledger,
             "initial:" + candidate["plan_hash"],
             pool,
             approved_work=[work],
-            seed_reviews=planning.get("plan_review_calls", 0),
-            seed_seconds=used,
+            seed_reviews=sum(bool(grant.get("used_by")) for grant in recovery),
+            seed_seconds=0,
             recovery_grants=recovery,
         )
         # Initial planning was accounted before the ledger existed. Pin those

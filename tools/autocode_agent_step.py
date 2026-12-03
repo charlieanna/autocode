@@ -259,6 +259,11 @@ class AgentStep:
             return self._pause(run, now=action == "stop_now", wait=wait)
         self._refuse_while_working(run.run_dir)
         view = _call(run.status)
+        if held_elsewhere(view):
+            raise StepError(
+                f"Another AutoCode process is working on this run ({run.run_dir}); read its status "
+                "(with wait) until it stops, then act on that stop"
+            )
         refusal = _not_now(view, action)
         if refusal:
             raise StepError(refusal)
@@ -635,7 +640,9 @@ class AgentStep:
                 return summary
             raise StepError(f"The run did not start: {(launched or {}).get('error') or 'no run was saved'}")
         run = self._task_run(run_dir)
-        summary = self._summary(run, _call(run.status), full=full, working=working)
+        view = _call(run.status)
+        # A controller another process started (the person's terminal, another client) holds the run too (#4446).
+        summary = self._summary(run, view, full=full, working=working or held_elsewhere(view))
         summary["background"] = launched
         return summary
 
@@ -662,6 +669,8 @@ class AgentStep:
         summary["explanation"] = (view.get("explanation") or {}).get("explanation")
         # True while the background work goes on: the view's stop fields are not a stop to act on yet.
         summary["working"] = working
+        if held_elsewhere(view):
+            summary["needs"] = None  # nothing to take while another controller holds the run (#4446)
         # The token the current stop's step takes, under one name whatever the stop (#4317): approve takes the
         # plan's needs.token, answer takes needs.resolver_token. token_variable is where '-' reads it from.
         need = view.get("needs") or {}
@@ -891,6 +900,23 @@ def _wait(value) -> float:
 
 # The run's own refusal while another AutoCode process still holds it (autocode_legacy_process.LegacyProcessBusy).
 # It is a check before anything is written, so the same call may be made again.
+def held_elsewhere(view: dict) -> bool:
+    """Whether a live controller this step did not start holds the run: the core's own ownership answer (#4446).
+
+    The view's ``controller`` is the core's fresh inspection of the run's controller receipt and run lock
+    (autocode_controller_owner.inspect): ``running`` names a live, birth-bound controller and ``busy`` a held
+    run or checkout lock. Who launched it does not matter. An agent polling status then waits, as it does for
+    its own background work, instead of reading the saved stop and offering its resume.
+    """
+    controller = view.get("controller") if isinstance(view, dict) else None
+    if not isinstance(controller, dict) or view.get("done"):
+        return False
+    if controller.get("kind") == "busy":
+        return True
+    pid = ((controller.get("receipt") or {}).get("identity") or {}).get("pid")
+    return controller.get("kind") == "running" and controller.get("alive") is True and pid != os.getpid()
+
+
 BUSY_REFUSAL = "is active; leave it untouched"
 # How long a decision waits for a controller that is still exiting at the boundary it saved (#4330).
 BUSY_GRACE_SECONDS = 20.0

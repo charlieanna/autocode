@@ -162,8 +162,9 @@ TABLE: dict[str, tuple[str, str]] = {
         "--resume-paused re-checks the saved routes. Start a new run with --joint-planning --planning-v2 to configure the required roles.",
     ),
     "PAUSED_PROGRESSIVE_BUDGET": (
-        "A progressive run's budget is exhausted.",
-        "--resume-paused raises the bound and continues.",
+        "A progressive run's slice used its stage-time or review allowance.",
+        "--resume-paused --max-milestone-seconds N with a larger N continues the slice; a plain --resume-paused "
+        "does not change its allowance.",
     ),
     "PAUSED_RATE_LIMIT": (
         "The provider rate-limited the run; this is an operational pause, not a product failure.",

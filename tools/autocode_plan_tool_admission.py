@@ -224,6 +224,8 @@ def missing_programs(workspace, body) -> list[tuple[str, str, str]]:
         candidate = root / name
         if not (candidate.is_file() and os.access(candidate, os.X_OK)):
             rows.append((ident, command, f"`{name}` does not exist in this run's workspace {root}"))
+    if not rows:
+        return []
     elsewhere = main_checkout_programs(workspace, rows)
     return [row for row in rows if toolchain.program_words(row[1])[0] in elsewhere]
 

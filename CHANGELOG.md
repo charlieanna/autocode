@@ -85,6 +85,19 @@ PR template asks for an entry here; a change without one is incomplete.
   admitted it (the keeper did not arm, the host refused the launch) ran nothing and is tried again after 5 and 30
   seconds within its own deadline; a runner check that still cannot start is an undetermined check
   (PAUSED_VERIFICATION_UNCERTAIN), never a report rejection charged to the stage's repair allowance.
+- **Who holds a run is read from the run, not guessed (#4446, #4423, #4452).** `agent-step` and MCP report
+  `working: true` with no `needs` while any live controller holds the run, whoever started it, and refuse a
+  decision until it stops; before, a run the person's terminal was driving read as stopped with a `continue`. A
+  run saved waiting on the person whose question a newer controller reads as unpublished (`RESOLVER_PENDING`)
+  is listed as Ready to continue, not working, so it no longer refuses a new start in its checkout. A start
+  refused over another process now names the run it works on, and a process whose listing could not confirm it
+  is judged by its own arguments once it settles, so an agent's status poll no longer refuses a start.
+- **Progressive slices and check timeouts no longer stop for the person (#4428, #4438).** A progressive run's
+  first slice starts with its whole stage-time and review allowance: planning before approval counts toward the
+  run's total and the planning call cap, not toward S1, which paused before its first Builder whenever planning
+  took longer than one slice. The slice-budget pause now names `--max-milestone-seconds`, not a plain resume. A
+  Resolver offer to raise a suite, tool or stage timeout is taken by AutoCode within the run's total time limit
+  and recorded, at most twice a run, instead of being asked.
 - **A progressive run's first Builder starts after its own acceptance tests (#4434).** A spec-first plan saves
   its acceptance tests after the task is assigned, and that change refused the first Builder launch, so every
   progressive run paused `PAUSED_PROGRESSIVE_AUTHORITY` for the person. The launch now excuses exactly the

@@ -268,7 +268,10 @@ class ProgressiveRuntimeTests(unittest.TestCase):
         self.assertEqual("S1", active["definition"]["id"])
         self.assertTrue((self.run_dir / active["artifact"]["path"]).is_file())
         pool = self.state["progressive"]["budget"]["pools"][self.state["progressive"]["active_allowance"]["pool_id"]]
-        self.assertEqual((2, 400, 5400), (pool["reviews_used"], pool["seconds_used"], pool["seconds_limit"]))
+        # Planning before approval counts toward the run's total, not the first slice's allowance (#4428): S1's
+        # 5400 stage-seconds and its review calls start at its dispatch.
+        self.assertEqual((0, 0, 5400), (pool["reviews_used"], pool["seconds_used"], pool["seconds_limit"]))
+        self.assertEqual(400, self.state["progressive"]["budget"]["run_seconds"])
         self.assertEqual(43200, self.state["progressive"]["budget"]["run_limit"])
         old_planner = json.loads(json.dumps(self.state["stages"][0]))
         old_planner.pop("accounted")
@@ -623,7 +626,7 @@ class ProgressiveRuntimeTests(unittest.TestCase):
         record = {
             "stage": "builder",
             "output": str(self.run_dir / "slow-builder.json"),
-            "duration_seconds": 5000,
+            "duration_seconds": 5400,
             "exit_code": 1,
             "source_revision": snapshot["revision"],
         }
@@ -631,8 +634,9 @@ class ProgressiveRuntimeTests(unittest.TestCase):
         runner.account_stage(self.state, record)
         with self.assertRaises(runner.support.Paused):
             progressive.admit_attempt(self.state, {**record, "output": str(self.run_dir / "retry.json")}, snapshot)
-        self.assertEqual(5400, self.state["active_seconds"])
-        self.assertEqual(5400, self.state["progressive"]["budget"]["run_seconds"])
+        # The slice's own 5400 s are spent; the run's total also holds the 400 s of planning (#4428).
+        self.assertEqual(5800, self.state["active_seconds"])
+        self.assertEqual(5800, self.state["progressive"]["budget"]["run_seconds"])
 
     def test_configured_initial_limits_are_visibly_reviewed_and_frozen_at_approval(self):
         self.state["settings"]["planning_review_call_limit"] = 3

@@ -81,6 +81,7 @@ try:
     from . import autocode_native_test_names as native_test_names
     from . import autocode_open_work as open_work
     from . import autocode_operational_change as operational_change
+    from . import autocode_operational_settle as operational_settle
     from . import autocode_plan_base_guards as plan_base_guards
     from . import autocode_plan_chat as plan_chat
     from . import autocode_plan_retention as plan_retention
@@ -142,6 +143,7 @@ except ImportError:
     import autocode_native_test_names as native_test_names
     import autocode_open_work as open_work
     import autocode_operational_change as operational_change
+    import autocode_operational_settle as operational_settle
     import autocode_plan_base_guards as plan_base_guards
     import autocode_plan_chat as plan_chat
     import autocode_plan_retention as plan_retention
@@ -1559,6 +1561,12 @@ def wait_for_user(state: RunState, request, *, origin=None, evidence=None, next_
             )
             return
     state.pop("permission_reuse_context", None)
+    if request.get("kind") == "permission" and approved(state) and operational_settle.settle(state, request, s.now()):
+        # A check's timeout is AutoCode's machinery: settled and recorded, then checked again (#4438).
+        for key in ("user_request", human.PRIVATE, human.PUBLIC):
+            state.pop(key, None)
+        state.update(status="RUNNING", phase="READY_TO_EXECUTE", pending_questions=[], next_stage="review_completion")
+        return
     origin = origin or {"stage": "goal_request"}
     evidence = copy.deepcopy(evidence or {})
     output = origin.get("output")

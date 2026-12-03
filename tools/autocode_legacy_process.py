@@ -45,8 +45,10 @@ PYTHON_FLAGS = re.compile(r"-[BbdEIiOPqRSsuv]+")
 class LegacyProcessBusy(Paused):
     """A refusal with the evidence available to this very process-list scan."""
 
-    def __init__(self, pid, argv):
-        super().__init__("PAUSED_WORKSPACE_BUSY", f"Existing run process {pid} is active; leave it untouched")
+    def __init__(self, pid, argv, run_dir=None):
+        # The run it works on, so the refusal says which one (#4452); its path is this run's own, never another's.
+        owner = f" (it works on run {Path(run_dir).name})" if run_dir is not None else ""
+        super().__init__("PAUSED_WORKSPACE_BUSY", f"Existing run process {pid} is active; leave it untouched{owner}")
         if argv is None:
             evidence, category = "unconfirmed", "unknown"
         elif os.path.basename(argv[0]) in PROVIDER_VERBS:
@@ -301,7 +303,8 @@ def _process_commands(output):
 
 INSPECTION_SECONDS = 30
 # How long a listed process whose arguments could not confirm it is watched for its exit before it is refused.
-EXIT_OBSERVATION_SECONDS = 2.0
+# 2 s missed a process that was gone a few seconds later (#4452).
+EXIT_OBSERVATION_SECONDS = 5.0
 
 
 def _exits_now(pid):
@@ -329,6 +332,25 @@ def _exits_now(pid):
     return True
 
 
+def _readable_argv(pid, listed_at=None):
+    """``pid``'s arguments as they read now, after it outlived the exit watch; None when they still cannot be read.
+
+    ps lists a command line that can differ from the process's current arguments (an exec since the listing, or
+    text ps renders differently), and macOS refuses the arguments of a process part way through starting or
+    exiting. Read again once it has settled, the arguments decide as exact ones do (#4452).
+    """
+    if psutil is None:
+        return None
+    try:
+        process = psutil.Process(pid)
+        if listed_at is not None and process.create_time() > listed_at:
+            return None  # a new process took the pid after the listing: it says nothing about the listed one
+        argv = process.cmdline()
+    except (psutil.Error, OSError):
+        return None
+    return argv or None
+
+
 def _cannot_inspect(cause):
     """The refusal when the process listing fails, naming how it failed (#1059): ps could not start, did
     not finish, or exited with an error (its first stderr line, bounded and redacted). The listing
@@ -351,6 +373,7 @@ def assert_no_legacy_process(run_dir, workspace):
                 "PAUSED_WORKSPACE_BUSY",
                 "Provider commands from an earlier stage may still be alive; inspect its checkpoint",
             )
+    listed_at = time.time()
     try:
         result = subprocess.run(
             ["ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=INSPECTION_SECONDS
@@ -392,7 +415,13 @@ def assert_no_legacy_process(run_dir, workspace):
         else:
             # Text can identify a possible runner, but cannot exempt an observer.
             possible = duplicate_runner_command(command) or _runner_marker(command) or _provider_marker(command)
-        if possible and argv is None and _exits_now(pid):
-            continue
+        if possible and argv is None:
+            if _exits_now(pid):
+                continue
+            settled = _readable_argv(pid, listed_at)
+            if settled is not None and not (
+                _possible_runner_argv(settled, " ".join(settled)) and not not_a_runner(settled)
+            ):
+                continue  # its own arguments, read once it settled, show an observer or another program
         if possible:
-            raise LegacyProcessBusy(pid, argv)
+            raise LegacyProcessBusy(pid, argv, run_dir)

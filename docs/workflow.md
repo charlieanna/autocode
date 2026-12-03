@@ -511,7 +511,12 @@ approval, orchestrator, Builder, Tester and Completion Reviewer.
   ref of a run whose directory is gone, after a day's grace. Each
   suite run may take as long as the run's tool-call limit, at least 900 seconds
   and with no limit when the run turned that limit off;
-  `settings.regression.test_timeout` overrides it. The changed tests get less
+  `settings.regression.test_timeout` overrides it. When a suite outlasts that
+  limit and the Resolver offers longer suite, tool or stage timeouts, AutoCode
+  takes the largest offered bound within the run's total time limit itself,
+  records it as the runner's (`operational_change_settled`) and checks again, at
+  most twice in a run; an offer past that limit is still your question (#4438,
+  `tools/autocode_operational_settle.py`). The changed tests get less
   on the original code: thirty times as long as they took to pass with the
   change, and at least five minutes. A test that does not finish there is
   stopped, the proof is unverified and tells the Builder to give the test its

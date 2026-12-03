@@ -129,6 +129,10 @@ process, and returns at once with `working: true`. While `working` is true the
 other fields describe a run still at work: there is nothing to decide yet. Read
 the status again, with a wait (`--wait SECONDS`, MCP `wait_seconds`) shorter than
 the agent's own tool time limit, until `working` is false, then act on that stop.
+`working` is also true, with no `needs`, while a controller another process started
+holds the run (the person's terminal, another client): the status view's
+`controller` names it running or its lock held, and a decision sent meanwhile is
+refused until it stops (#4446).
 For example, Cursor moves a shell command to the background after 30 seconds, so
 `--wait 25` there; Claude Code's Bash tool allows two minutes by default, so up to
 `--wait 100`. The MCP route is free of the shell's limit, and one MCP call waits at

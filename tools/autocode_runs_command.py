@@ -105,6 +105,16 @@ def _bucket(need: str | None, status: str | None, *, new_run_required: bool = Fa
     return WORKING if status in WORKING_STATUSES else SETTLED
 
 
+PERSON_WAITS = ("WAITING_FOR_USER", "AWAITING_GOAL_APPROVAL")
+
+
+def _unpublished_wait(state, human_projection, run_dir: Path, workspace: Path) -> bool:
+    """A checkpoint saved waiting on the person that reads as RESOLVER_PENDING with no controller to publish it."""
+    if human_projection.get("status") != "RESOLVER_PENDING" or state.get("status") not in PERSON_WAITS:
+        return False
+    return controller_owner.inspect(state, run_dir, workspace).get("kind") not in ("running", "busy", "unknown")
+
+
 def unreadable(run_dir: Path, workspace: Path, reason: str) -> dict:
     return {
         "run_dir": str(run_dir),
@@ -220,6 +230,11 @@ def _row(workspace: Path, run_dir: Path, now: float, changesets, *, checkpoint) 
     reason = None
     bucket = _bucket(need.get("kind"), shown_status, new_run_required=bool(need.get("new_run_required")))
     ready = False
+    if bucket == WORKING and _unpublished_wait(state, human_projection, run_dir, workspace):
+        # Saved waiting on the person, and its question or plan only needs its writer to publish it again
+        # (RESOLVER_PENDING, e.g. read by a newer controller): nothing runs it, so it is not working and must
+        # not hold the workspace against a new start (#4423).
+        bucket, ready = NEEDS, True
     if bucket == WORKING and command and handoff:
         # Saved by an answer, approval or follow-up and left for the person to continue: nothing runs
         # it, so it needs them, not patience (#2332).

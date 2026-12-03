@@ -408,6 +408,41 @@ class SkillCommandLineTests(StepCommandLine):
         self.assertEqual("approve_plan", planned["needs"]["kind"], planned)
         self.assertEqual({"agent-step"}, callers(planned["run_dir"]))
 
+    def test_a_run_another_controller_resumed_reads_as_working_with_no_action(self):
+        # #4446: the person's terminal resumed a paused run with the CLI while the agent polled its status. The
+        # status said working: false with the old pause and its resume, so the agent saw a stopped run.
+        hold = self.hold_provider()
+        self.summary_within(30, "start", BRIEF, "--", *FIXTURE_OPTIONS)
+        self.assertTrue(self.summary("status", "--wait", "5")["working"])
+        self.summary_within(30, "pause")
+        hold.unlink()
+        stopped = self.summary("status", "--wait", WAIT)
+        self.assertEqual(("PAUSED_INTERVENTION", "resume"), (stopped["status"], stopped["needs"]["kind"]), stopped)
+        hold.write_text("hold", encoding="utf-8")
+        # The person's terminal: the CLI acknowledges the pause, then a controller drives the run.
+        env = {**os.environ, **self.env}
+        where = ["--workspace", str(self.workspace), "--run-dir", stopped["run_dir"]]
+        subprocess.run([*taskrun.AUTOCODE, *where, "--resume-paused"], cwd=self.workspace, env=env, capture_output=True)
+        cli = subprocess.Popen(
+            [*taskrun.AUTOCODE, *where, "--no-chat"],
+            cwd=self.workspace,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.STDOUT,
+        )
+        self.addCleanup(cli.wait, 120)
+        self.addCleanup(hold.unlink, missing_ok=True)
+        for _ in range(20):  # until the terminal's controller has started (its own ownership receipt)
+            held = self.summary("status")
+            if held["working"] or held["status"] not in ("RUNNING", "PAUSED_INTERVENTION"):
+                break
+            subprocess.run(["sleep", "0.2"], check=True)
+        self.assertIsNone(cli.poll(), "the terminal's controller is still driving the run")
+        self.assertTrue(held["working"], held)
+        self.assertIsNone(held["needs"], held)
+        self.assertIn("Another AutoCode process is working on this run", self.step("resume", code=1).stderr)
+        hold.unlink()
+
     def hold_provider(self) -> Path:
         return hold_the_provider(self, self.env)
 
