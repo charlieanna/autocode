@@ -552,6 +552,57 @@ def _aggregate_first_interaction(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+DELIVERY_FIELDS: tuple[str, ...] = (
+    "verified_result_seconds",
+    "elapsed_seconds",
+    "active_seconds",
+    "human_wait_seconds",
+    "first_plan_seconds",
+    "first_builder_seconds",
+)
+
+
+def _aggregate_delivery_timing(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Time per delivery across runs (#4381), from each row's ``delivery_timing`` record.
+
+    A run counts as a verified delivery only when its record has a verified-result time, so an early
+    stop never shortens the delivery figures; ``all_attempts`` keeps every recorded run's elapsed,
+    active and waiting time, so the time spent on runs that delivered nothing stays visible. A value a
+    run could not measure is left out of that field's sample and counted in ``unknown``, never as zero.
+    """
+    recorded = [row["delivery_timing"] for row in rows if isinstance(row.get("delivery_timing"), dict)]
+    delivered = [item for item in recorded if _nonneg_float(item.get("verified_result_seconds")) is not None]
+
+    def sample(items: list[dict[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {"runs": len(items)}
+        for field in DELIVERY_FIELDS:
+            values = [v for v in (_nonneg_float(item.get(field)) for item in items) if v is not None]
+            summary = _stats(values)
+            out[field] = {
+                "count": summary["count"],
+                "unknown": len(items) - summary["count"],
+                "median": summary["median"],
+                "p90": summary["p90"],
+                "total": round(sum(values), 3) if values and len(values) == len(items) else None,
+            }
+        return out
+
+    attempts = sample(recorded)
+    elapsed_total = attempts["elapsed_seconds"]["total"]
+    return {
+        "recorded_runs": len(recorded),
+        "not_recorded_runs": len(rows) - len(recorded),
+        "verified_deliveries": len(delivered),
+        "complete_runs": sum(1 for item in recorded if item.get("complete") is True),
+        "delivered": sample(delivered),
+        "all_attempts": attempts,
+        # Every recorded run's elapsed time per verified delivery: undefined with no delivery or an unknown elapsed.
+        "elapsed_seconds_per_delivery": round(elapsed_total / len(delivered), 3)
+        if delivered and elapsed_total is not None
+        else None,
+    }
+
+
 def _summarize_completed_group(rows: list[dict[str, Any]]) -> dict[str, Any]:
     calls: list[float] = []
     walls: list[float] = []
@@ -909,6 +960,7 @@ def _aggregate_cohort(rows: list[dict[str, Any]], targets_doc: dict[str, Any]) -
         outcome_jobs=stage_outcomes["jobs"],
     )
     first_interaction = _aggregate_first_interaction(rows)
+    delivery_timing = _aggregate_delivery_timing(rows)
     completed_tasks = _aggregate_completed_tasks(rows)
     stage_prompts = _aggregate_stage_prompts(rows)
     targets = _evaluate_targets(
@@ -924,6 +976,7 @@ def _aggregate_cohort(rows: list[dict[str, Any]], targets_doc: dict[str, Any]) -
             "outcomes_runs": stage_outcomes["not_recorded_runs"],
             "rejections_runs": rejections["not_recorded_runs"],
             "first_interaction_runs": first_interaction["not_recorded_runs"],
+            "delivery_timing_runs": delivery_timing["not_recorded_runs"],
             "outcome_runs": completed_tasks["not_recorded_runs"],
             "stage_prompts_runs": stage_prompts["not_recorded_runs"],
         },
@@ -931,6 +984,7 @@ def _aggregate_cohort(rows: list[dict[str, Any]], targets_doc: dict[str, Any]) -
         "rejections": rejections,
         "requirements": _aggregate_requirements(rows),
         "first_interaction": first_interaction,
+        "delivery_timing": delivery_timing,
         "completed_tasks": completed_tasks,
         "stage_prompts": stage_prompts,
         # How much of each run's model cost is known, kept apart by provenance (#4239).
@@ -1131,6 +1185,19 @@ def format_report(payload: dict[str, Any]) -> str:
                 f"    {event:<16} n={ev['count']} median={_fmt_num(ev['median_seconds'], 's')} "
                 f"p90={_fmt_num(ev['p90_seconds'], 's')} human_wait_runs={ev['human_wait_count']}"
             )
+
+        dt_ = cohort["delivery_timing"]
+        lines.append(
+            f"  Time per delivery ({dt_['verified_deliveries']} verified of {dt_['recorded_runs']} recorded runs; "
+            f"elapsed per delivery={_fmt_num(dt_['elapsed_seconds_per_delivery'], 's')}):"
+        )
+        for label, group in (("delivered", dt_["delivered"]), ("all attempts", dt_["all_attempts"])):
+            parts = [
+                f"{field.removesuffix('_seconds')} median={_fmt_num(group[field]['median'], 's')}"
+                for field in ("verified_result_seconds", "elapsed_seconds", "active_seconds", "human_wait_seconds")
+                if label == "delivered" or field != "verified_result_seconds"
+            ]
+            lines.append(f"    {label:<13} n={group['runs']} " + " ".join(parts))
 
         ct = cohort["completed_tasks"]
         lines.append(f"  Completed tasks by plan size ({ct['all_completed']['completed_runs']} completed):")

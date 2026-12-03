@@ -535,3 +535,70 @@ class DeliveryTimingRecordBoundaryTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DeliveryTimingUsageReportTests(unittest.TestCase):
+    """`autocode usage report` reads each run's delivery timing from usage.jsonl alone (#4381)."""
+
+    def test_time_per_delivery_counts_stops_and_never_lets_them_shorten_delivery(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        import autocode_usage_report as usage_report
+
+        def row(run, *, verified, elapsed, wait):
+            return {
+                "run": run,
+                "evidence_provenance": "live",
+                "delivery_timing": {
+                    "verified_result_seconds": verified,
+                    "elapsed_seconds": elapsed,
+                    "human_wait_seconds": wait,
+                    "active_seconds": None if elapsed is None or wait is None else elapsed - wait,
+                    "first_plan_seconds": 60.0,
+                    "first_builder_seconds": 70.0 + (wait or 0),
+                    "complete": verified is not None and wait is not None,
+                },
+            }
+
+        rows = [
+            row("delivered", verified=1800.0, elapsed=1800.0, wait=600.0),
+            row("stopped-early", verified=None, elapsed=120.0, wait=0.0),
+            row("legacy-wait", verified=900.0, elapsed=900.0, wait=None),
+            {"run": "unmeasured", "evidence_provenance": "live"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / ".autocode" / "usage.jsonl"
+            ledger.parent.mkdir()
+            ledger.write_text("".join(json.dumps(item) + "\n" for item in rows))
+            report = usage_report.build_report(Path(tmp))
+            timing = report["by_provenance"]["live"]["delivery_timing"]
+            rendered = usage_report.format_report(report)
+        self.assertEqual(3, timing["recorded_runs"])
+        self.assertEqual(1, timing["not_recorded_runs"])
+        self.assertEqual(2, timing["verified_deliveries"])
+        delivered = timing["delivered"]
+        self.assertEqual(2, delivered["runs"])
+        # The early stop's 120 s is not a delivery time: the delivered median is over the two deliveries only.
+        self.assertEqual(1350.0, delivered["verified_result_seconds"]["median"])
+        # The unmeasured wait is unknown, never zero: one wait sample, one unknown, and no total.
+        self.assertEqual(1, delivered["human_wait_seconds"]["count"])
+        self.assertEqual(1, delivered["human_wait_seconds"]["unknown"])
+        self.assertIsNone(delivered["human_wait_seconds"]["total"])
+        attempts = timing["all_attempts"]
+        self.assertEqual(3, attempts["runs"])
+        self.assertEqual(2820.0, attempts["elapsed_seconds"]["total"])
+        # Every attempt's elapsed time, the stop's included, divided by the verified deliveries.
+        self.assertEqual(1410.0, timing["elapsed_seconds_per_delivery"])
+        self.assertIn("Time per delivery (2 verified of 3 recorded runs; elapsed per delivery=", rendered)
+
+    def test_no_delivery_leaves_time_per_delivery_undefined(self):
+        import autocode_usage_report as usage_report
+
+        timing = usage_report._aggregate_delivery_timing(
+            [{"delivery_timing": {"verified_result_seconds": None, "elapsed_seconds": 300.0}}]
+        )
+        self.assertEqual(0, timing["verified_deliveries"])
+        self.assertIsNone(timing["elapsed_seconds_per_delivery"])
+        self.assertEqual(300.0, timing["all_attempts"]["elapsed_seconds"]["total"])
