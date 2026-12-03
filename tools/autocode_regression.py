@@ -44,6 +44,7 @@ except ImportError:
 
 import contextlib
 import functools
+import math
 
 try:
     from . import autocode_source_scope as source_scope
@@ -623,7 +624,10 @@ def _settled_key(binding) -> str:
     cannot be bound completely (an editable install), and was missed whenever a shared environment changed
     between proofs, so every proof of the run spent the whole suite's time limit again (#3158).
     """
-    return util.digest({key: binding.get(key) for key in ("base", "command", "framework", "base_patch", "timeout")})
+    payload = {key: binding.get(key) for key in ("base", "command", "framework", "base_patch", "timeout")}
+    if "suite_timeout" in binding:
+        payload["timeout"] = binding["suite_timeout"]
+    return util.digest(payload)
 
 
 def _baseline(
@@ -638,6 +642,7 @@ def _baseline(
     progress=None,
     inputs=None,
     settled_timeout=False,
+    timeout_override=None,
 ):
     """The suite's result on the original code, reused while its binding holds.
 
@@ -648,12 +653,15 @@ def _baseline(
     """
     cached = regression_state.mapping(state)
     patch = str(base_patch) if base_patch else None
+    configured_timeout = suite_timeout(state)
+    effective_timeout = configured_timeout if timeout_override is None else timeout_override
     binding = {
         "base": base,
         "command": suite,
         "framework": framework.to_dict() if framework else None,
         "base_patch": schedule.tree_identity(base_patch) if base_patch else None,
-        "timeout": suite_timeout(state),
+        "timeout": effective_timeout,
+        **({"suite_timeout": configured_timeout} if timeout_override is not None else {}),
         "runtime": verify.baseline_identity(
             workspace, command=suite, dependencies_from=dependencies, ignored_inputs=inputs, framework=framework
         ),
@@ -687,10 +695,11 @@ def _baseline(
         binding,
         progress=progress,
         persist=status.persist,
+        allow_timed_out=bool(settled_timeout),
     )
     if early_result is not None:
         return early_result
-    timeouts = dict(cached.get("settled_timeouts") or {})
+    timeouts = {**(state.get("regression_settled_timeouts") or {}), **(cached.get("settled_timeouts") or {})}
     timeout_key = _settled_key(binding)
     settled = timeouts.get(timeout_key) if settled_timeout else None
     # Older runs indexed this negative evidence by the complete runtime binding. Only the
@@ -732,7 +741,7 @@ def _baseline(
                     base=base,
                     suite=suite,
                     framework=framework,
-                    timeout=suite_timeout(state),
+                    timeout=effective_timeout,
                     baseline_identity=proj_runtime,
                 )
             )
@@ -764,7 +773,7 @@ def _baseline(
             framework=framework,
             suite_command=suite,
             dependencies_from=dependencies,
-            timeout=suite_timeout(state),
+            timeout=effective_timeout,
             base_patch=base_patch,
             ignored_inputs=inputs,
         )
@@ -781,7 +790,10 @@ def _baseline(
                     run_name=project_suite_health.run_name_from(run_dir),
                 )
     if focused_suite.timed_out(result):
-        timeouts[_settled_key(binding)] = {"path": str(path), "sha256": util.file_hash(path)}
+        entry = {"path": str(path), "sha256": util.file_hash(path)}
+        timeouts[_settled_key(binding)] = entry
+        if settled_timeout:
+            state.setdefault("regression_settled_timeouts", {})[_settled_key(binding)] = dict(entry)
     whole = cached.get("whole") or {}
     regression_state.write_record(
         state,
@@ -1676,29 +1688,38 @@ def _proving(
         elif focus and focused_suite.unusable(base_suite):
             whole, whole_record = base_suite, _kept_baseline(state, suite)
             timed_out_focus = None
-            focused = focused_suite.framework_for(framework, focus["command"])
-            focused_base = _baseline(
-                state,
-                workspace,
-                run_dir,
-                base,
-                focused,
-                focus["command"],
-                dependencies["dependencies_from"],
-                base_patch,
-                progress,
-                inputs,
-                settled_timeout=True,
-            )
-            if (
-                focused_suite.timed_out(whole)
-                and focused_suite.timed_out(focused_base)
-                and (narrower := focus.get("narrower_tiers"))
-            ):
-                narrowest = narrower[-1]
-                if narrowest["command"] != focus["command"]:
+            narrower = focus.get("narrower_tiers")
+            narrowest = narrower[-1] if narrower else None
+            if focused_suite.timed_out(whole) and narrowest is not None and narrowest["command"] != focus["command"]:
+                narrowest_fw = focused_suite.framework_for(framework, narrowest["command"])
+                narrowest_base = _baseline(
+                    state,
+                    workspace,
+                    run_dir,
+                    base,
+                    narrowest_fw,
+                    narrowest["command"],
+                    dependencies["dependencies_from"],
+                    base_patch,
+                    progress,
+                    inputs,
+                    settled_timeout=True,
+                )
+                narrowest_record = _kept_baseline(state, narrowest["command"])
+                if focused_suite.timed_out(narrowest_base):
                     timed_out_focus = focus
-                    focus = narrowest
+                    focus, focused, focused_base = narrowest, narrowest_fw, narrowest_base
+                else:
+                    focus_timeout = None
+                    if focused_suite.usable(narrowest_base):
+                        duration = float((narrowest_base.get("receipt") or {}).get("duration_seconds") or 0.0)
+                        per_unit = max(duration, 0.1) / max(len(narrowest.get("tests") or ()), 1)
+                        proportional = max(
+                            60,
+                            min(180, math.ceil(per_unit * max(len(focus.get("tests") or ()), 1) * 4)),
+                        )
+                        full_limit = suite_timeout(state)
+                        focus_timeout = min(full_limit, proportional) if full_limit is not None else proportional
                     focused = focused_suite.framework_for(framework, focus["command"])
                     focused_base = _baseline(
                         state,
@@ -1712,7 +1733,28 @@ def _proving(
                         progress,
                         inputs,
                         settled_timeout=True,
+                        timeout_override=focus_timeout,
                     )
+                    if focused_suite.timed_out(focused_base):
+                        timed_out_focus = focus
+                        focus, focused, focused_base = narrowest, narrowest_fw, narrowest_base
+                        if narrowest_record is not None:
+                            regression_state.write_record(state, narrowest_record, preserve_settled_timeouts=True)
+            else:
+                focused = focused_suite.framework_for(framework, focus["command"])
+                focused_base = _baseline(
+                    state,
+                    workspace,
+                    run_dir,
+                    base,
+                    focused,
+                    focus["command"],
+                    dependencies["dependencies_from"],
+                    base_patch,
+                    progress,
+                    inputs,
+                    settled_timeout=True,
+                )
             # A whole suite that timed out is not run again. One that ran no passing test is replaced
             # only when the nearest tests do pass on the original code; otherwise it stays the
             # baseline, and a base on which nothing runs is judged as before (autocode_first_suite).

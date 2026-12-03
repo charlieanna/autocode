@@ -63,6 +63,7 @@ try:
     from . import autocode_acceptance_verification_retry as verification_retry
     from . import autocode_check_outcome as check_outcome
     from . import autocode_go_test_prerequisites as go_prerequisites
+    from . import autocode_guard_tests as guard_tests
     from . import autocode_handoff_dedup as handoff
     from . import autocode_project_kinds as project_kinds
     from . import autocode_run_status as run_status
@@ -83,6 +84,7 @@ except ImportError:
     import autocode_acceptance_verification_retry as verification_retry
     import autocode_check_outcome as check_outcome
     import autocode_go_test_prerequisites as go_prerequisites
+    import autocode_guard_tests as guard_tests
     import autocode_handoff_dedup as handoff
     import autocode_project_kinds as project_kinds
     import autocode_run_status as run_status
@@ -820,6 +822,12 @@ def apply(
                 "The independent review found defects in the protected acceptance tests. "
                 "Modify the defective tests so they prove the exact approved criteria (or report "
                 "host-bound untestable cases in cannot_write); unchanged files do not repair them."
+            )
+        if modified := guard_tests.modified_guards(state, workspace):
+            listed = ", ".join(f"{row['file']}::{row['qualname']} ({row['case_id']})" for row in modified)
+            raise TestsNeedRewriting(
+                f"Existing approved guard: function(s) were modified or deleted: {listed}. "
+                "Leave original guard: functions untouched and add one focused new test function for the gap."
             )
         run = (run_tests or (lambda tests: {"error": "no test runner was given"}))(files)
         if check_outcome.classify(run)["reason"] != check_outcome.RUNNER_NOT_STARTED:

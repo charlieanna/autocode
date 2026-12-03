@@ -26,12 +26,14 @@ if TYPE_CHECKING:
 
 try:
     from . import autocode_names as names
+    from . import autocode_receipt_auth as receipt_auth
     from . import autocode_sandbox_rejections as sandbox_rejections
     from .autocode_evidence_events import events
     from .autocode_receipt_auth import CaptureExecutionRequired
     from .autocode_receipt_auth import authenticate as _authenticate_check_receipt
 except ImportError:
     import autocode_names as names
+    import autocode_receipt_auth as receipt_auth
     import autocode_sandbox_rejections as sandbox_rejections
     from autocode_evidence_events import events
     from autocode_receipt_auth import CaptureExecutionRequired
@@ -291,7 +293,7 @@ def verify_checks(checks, workspace, event_path, *, receipt_only=False, capture_
         else set()
     )
     normalized = copy.deepcopy(checks)
-    for check in normalized:
+    for idx, check in enumerate(normalized, 1):
         if (
             not isinstance(check, dict)
             or not isinstance(check.get("evidence_ref"), str)
@@ -389,12 +391,9 @@ def verify_checks(checks, workspace, event_path, *, receipt_only=False, capture_
         path = path if path.is_absolute() else Path(workspace) / path
         if not path.resolve().is_relative_to(Path(workspace).resolve() / ".autocode"):
             raise ValueError("Executed check receipt must be captured under project .autocode")
-        try:
-            receipt = read(path)
-        except OSError as error:
-            raise ValueError(
-                f"Cannot read check receipt {path}: {error}. Cite the exact captured receipt path."
-            ) from error
+        receipt = receipt_auth.read_check_receipt(
+            path, idx, check["evidence_ref"], read_json=read, tool_outputs=tool_outputs, receipt_only=receipt_only
+        )
         if check["command"] is None and isinstance(receipt.get("command"), list):
             check["command"] = shlex.join(str(part) for part in receipt["command"])
         captured = event_matching.capture_invocation(check["command"])

@@ -251,6 +251,50 @@ class ReportSourceTests(unittest.TestCase):
         self.assertEqual(("json", report), (source["format"], source["content"]))
         self.assertEqual(report, json.loads(Path(record["output"]).read_text()))
 
+    def test_unchanged_repair_targets_original_without_duplicating_and_format_correction_cites_offset(self):
+        import autocode_format_correction as format_correction
+
+        broken = (
+            '{"validation":{"verdict":"PASS","checks":[{"command":"pytest","exit_code":0},"decision":{"status":"OK"}}'
+        )
+        orig_txt = self.root / "orig.response.txt"
+        latest_txt = self.root / "latest.response.txt"
+        events = self.write("unchanged.jsonl", [])
+        orig_txt.write_text(broken)
+        latest_txt.write_text(broken)
+        original_rec = {
+            "engine": "opencode",
+            "stage": "review_checkpoint",
+            "events": str(events),
+            "output": str(self.root / "orig.json"),
+            "response_text": str(orig_txt),
+        }
+        latest_rec = {
+            "engine": "opencode",
+            "stage": "review_checkpoint_report_repair",
+            "original_stage": "review_checkpoint",
+            "report_only": True,
+            "events": str(events),
+            "output": str(self.root / "latest.json"),
+            "response_text": str(latest_txt),
+        }
+        pending = {"original": original_rec, "latest_rejected": latest_rec, "original_error": "not valid JSON"}
+        before, current = repair_context.sources(pending, report_source.repair_report_source)
+        self.assertEqual(before["path"], current["path"])
+        self.assertEqual(before["sha256"], current["sha256"])
+        self.assertTrue(current.get("unchanged_repair"))
+        instruction, handoff = repair_context.prompt_parts({}, pending, before, current, ("", {}))
+        self.assertIn("UNCHANGED REPAIR RESPONSE", instruction)
+        self.assertIsNone(handoff["original_report"])
+
+        corr_prompt = format_correction.prompt(
+            "OpenCode final message is not a JSON report; inspect the saved raw events",
+            original=original_rec,
+        )
+        self.assertIn("JSON syntax error at line 1", corr_prompt)
+        self.assertIn("<<<HERE>>>", corr_prompt)
+        self.assertIn("without adding or removing fields", corr_prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -280,6 +280,7 @@ KEYS: frozenset[str] = frozenset(
         "regression_baseline",
         "regression_proof",
         "regression_proofs",
+        "regression_settled_timeouts",
         "repair_plan",
         "report_repair_archive",
         "reported_check_reruns",
@@ -673,6 +674,9 @@ class RunState(TypedDict, total=False):
     recovery_grants: list[dict]  # recovery_accounting appends issued grant receipts; recovery reads
     regression_baseline: Any
     regression_proofs: Any
+    # Settled negative timeout receipts from early_baseline/regression._baseline so proof-01 does not repeat an
+    # already-timed-out whole-suite baseline (#4457). Written by autocode_early_baseline / autocode_regression; read by autocode_regression.
+    regression_settled_timeouts: dict[str, dict[str, str]]
     repair_plan: Any
     report_repair_archive: list[dict]
     report_repair_history: list[dict]

@@ -25,6 +25,38 @@ class CaptureExecutionRequired(ExecutionEvidenceRequired):
     tool-capable stage attempt can re-run it as a standalone command."""
 
 
+def read_check_receipt(path: Path, idx: int, evidence_ref: str, *, read_json, tool_outputs, receipt_only: bool) -> dict:
+    """Load and verify a JSON capture receipt object, routing zero-execution attempts to a tool retry."""
+    no_commands = not receipt_only and not tool_outputs
+    try:
+        receipt = read_json(path)
+    except OSError as error:
+        if no_commands:
+            raise CaptureExecutionRequired(
+                f"Check {idx} ({evidence_ref!r}): cannot read check receipt {path}: {error}. "
+                "No shell commands ran in this attempt; run the check and cite 'event:' or the exact captured receipt path."
+            ) from error
+        raise ValueError(
+            f"Check {idx} ({evidence_ref!r}): cannot read check receipt {path}: {error}. "
+            "Cite 'event:' or the exact captured receipt path."
+        ) from error
+    except (UnicodeDecodeError, ValueError) as error:
+        error_type = CaptureExecutionRequired if no_commands else ValueError
+        extra = " No shell commands ran in this attempt; run the check first." if no_commands else ""
+        raise error_type(
+            f"Check {idx} ({evidence_ref!r}): {evidence_ref} is not an autocode capture JSON receipt ({error}); "
+            "checks requires 'event:' or an autocode capture JSON receipt, not a .log or plain-text file." + extra
+        ) from error
+    if not isinstance(receipt, dict):
+        error_type = CaptureExecutionRequired if no_commands else ValueError
+        extra = " No shell commands ran in this attempt; run the check first." if no_commands else ""
+        raise error_type(
+            f"Check {idx} ({evidence_ref!r}): {evidence_ref} is not a JSON object capture receipt; "
+            "checks requires 'event:' or an autocode capture JSON receipt, not a .log file." + extra
+        )
+    return receipt
+
+
 def _tokens(command):
     """Shell words; an unquoted newline separates commands as ``;`` does, so it is its own ``;`` word."""
     lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|<>()\n")

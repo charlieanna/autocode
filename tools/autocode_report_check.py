@@ -40,6 +40,7 @@ try:
     from . import autocode_completion_continuity as completion_continuity
     from . import autocode_criteria_wording as criteria_wording
     from . import autocode_discussion_scope as discussion_scope
+    from . import autocode_event_matching as event_matching
     from . import autocode_expected_exit_conflicts as expected_exit
     from . import autocode_fail_first as fail_first
     from . import autocode_fast_lane as fast_lane
@@ -95,6 +96,7 @@ except ImportError:
     import autocode_completion_continuity as completion_continuity
     import autocode_criteria_wording as criteria_wording
     import autocode_discussion_scope as discussion_scope
+    import autocode_event_matching as event_matching
     import autocode_expected_exit_conflicts as expected_exit
     import autocode_fail_first as fail_first
     import autocode_fast_lane as fast_lane
@@ -128,6 +130,7 @@ _VALIDATOR_STAGES = (
 )
 _CHECK_REF_RE = re.compile(r"\bcheck:(\d+)\b")
 _EVIDENCE_JSON_RE = re.compile(r"(?<![A-Za-z0-9_./-])(?:\./)?(\.autocode/evidence/[A-Za-z0-9_./-]+\.json)\b")
+_AUTOCODE_DIR_RE = re.compile(r"(?:^|[\s'\"=:/])\.autocode(?:/|$|[\s'\"])")
 
 
 def _conversation_schema(schema: dict[str, Any]) -> bool:
@@ -504,31 +507,139 @@ def _testing_report(stage: str, data: dict[str, Any]) -> dict[str, Any] | None:
     return data
 
 
-def _check_validator(data: dict[str, Any], workspace: Path, errors: list[str]) -> None:
+def _references_autocode_dir(command: str, workspace: Path) -> bool:
+    words = event_matching._plain_words(command)
+    if (
+        words
+        and "--" in words
+        and (
+            (Path(words[0]).name == "autocode" and words[1:2] == ["capture"])
+            or (len(words) > 2 and Path(words[1]).name == "autocode.py" and words[2] == "capture")
+        )
+    ):
+        command = shlex.join(words[words.index("--") + 1 :])
+    scrubbed = command
+    if str(workspace):
+        for root in (str(workspace.resolve()), str(workspace)):
+            if root and root != ".":
+                scrubbed = scrubbed.replace(root.rstrip("/"), "<WORKSPACE>")
+    return bool(_AUTOCODE_DIR_RE.search(scrubbed))
+
+
+def _hydrate_validator_checks(checks: list[Any], workspace: Path, errors: list[str]) -> list[Any]:
+    hydrated: list[Any] = []
+    has_workspace = bool(str(workspace))
+    autocode_root = (workspace / ".autocode").resolve() if has_workspace else None
+    for pos, raw in enumerate(checks, 1):
+        if not isinstance(raw, dict):
+            hydrated.append(raw)
+            continue
+        check = dict(raw)
+        if "evidence_ref" in check:
+            ref = check.get("evidence_ref")
+            if not isinstance(ref, str) or not ref.strip():
+                errors.append(f"Check {pos}: evidence_ref must be 'event:' or an autocode capture JSON receipt")
+            elif not ref.startswith("event:") and has_workspace and autocode_root is not None:
+                path = Path(ref) if Path(ref).is_absolute() else workspace / ref
+                if not path.resolve().is_relative_to(autocode_root):
+                    errors.append(
+                        f"Check {pos} ({ref!r}): executed check receipt must be captured under project .autocode"
+                    )
+                else:
+                    try:
+                        receipt = json.loads(path.read_text(encoding="utf-8"))
+                    except OSError as exc:
+                        errors.append(
+                            f"Check {pos} ({ref!r}): cannot read check receipt {path}: {exc}. "
+                            "Cite 'event:' or an autocode capture JSON receipt."
+                        )
+                    except (UnicodeDecodeError, ValueError) as exc:
+                        errors.append(
+                            f"Check {pos} ({ref!r}): {ref} is not an autocode capture JSON receipt ({exc}); "
+                            "checks requires 'event:' or an autocode capture JSON receipt, not a .log file."
+                        )
+                    else:
+                        if not isinstance(receipt, dict):
+                            errors.append(
+                                f"Check {pos} ({ref!r}): {ref} is not a JSON object capture receipt; "
+                                "checks requires 'event:' or an autocode capture JSON receipt."
+                            )
+                        else:
+                            argv = receipt.get("command")
+                            if (
+                                check.get("command") is None
+                                and isinstance(argv, list)
+                                and argv
+                                and all(isinstance(word, str) for word in argv)
+                            ):
+                                check["command"] = shlex.join(argv)
+                            rec_exit = receipt.get("exit_code")
+                            if type(rec_exit) is int:
+                                if check.get("exit_code") is None:
+                                    check["exit_code"] = rec_exit
+                                elif check.get("exit_code") != rec_exit:
+                                    errors.append(
+                                        f"Check {pos} ({ref!r}) reports exit_code {check['exit_code']} "
+                                        f"but receipt recorded {rec_exit}"
+                                    )
+        if isinstance(check.get("command"), str):
+            captured = event_matching.capture_invocation(check["command"])
+            if captured:
+                check["command"] = shlex.join(captured[1])
+        hydrated.append(check)
+    return hydrated
+
+
+def _check_validator(data: dict[str, Any], workspace: Path, errors: list[str], *, replay_stage: bool = True) -> None:
     raw_checks = data.get("checks")
     checks: list[Any] = raw_checks if isinstance(raw_checks, list) else []
-    passing_claim = data.get("status") == "PASS"
+    hydrated = _hydrate_validator_checks(checks, workspace, errors)
+    verdict_or_status = data.get("verdict") or data.get("status")
+    passing_claim = verdict_or_status == "PASS"
     evidence_strings = _iter_evidence_strings(data)
     for text in evidence_strings:
         for match in _CHECK_REF_RE.finditer(text):
             index = int(match.group(1))
-            if index < 1 or index > len(checks):
+            if index < 1 or index > len(hydrated):
                 errors.append(f"Evidence check:{index} names no listed check; checks are numbered from 1")
             elif (
                 passing_claim
-                and isinstance(checks[index - 1], dict)
-                and checks[index - 1].get("exit_code") not in (0, None)
+                and isinstance(hydrated[index - 1], dict)
+                and hydrated[index - 1].get("exit_code") not in (0, None)
             ):
-                code = checks[index - 1].get("exit_code")
+                code = hydrated[index - 1].get("exit_code")
                 errors.append(f"Passing validation cites check:{index} with nonzero exit_code {code}")
         if str(workspace):
             for match in _EVIDENCE_JSON_RE.finditer(text):
                 rel = match.group(1)
                 if not (workspace / rel).is_file():
                     errors.append(f"Cited evidence file does not exist in workspace: {rel}")
-    if "checks" in data and passing_claim and not any(isinstance(c, dict) and c.get("exit_code") == 0 for c in checks):
-        errors.append("Technically passing validation lists no check with exit_code 0")
-    if "checks" in data and "status" in data:
+    if "checks" in data and passing_claim:
+        for pos, check in enumerate(hydrated, 1):
+            if not isinstance(check, dict):
+                continue
+            if check.get("exit_code") not in (0, None):
+                errors.append(
+                    f"Technically passing validation lists failed check {pos} (exit {check['exit_code']}): "
+                    "every listed check must exit 0 for PASS; omit uncited exploratory failures or report FAIL"
+                )
+            cmd = check.get("command")
+            if replay_stage and isinstance(cmd, str) and _references_autocode_dir(cmd, workspace):
+                errors.append(
+                    f"Check {pos} command `{cmd}` reads from .autocode/, which does not exist in the runner's "
+                    "clean source replay; run checks against repository files only"
+                )
+        if not any(
+            isinstance(c, dict)
+            and (
+                c.get("exit_code") == 0
+                or (c.get("exit_code") is None and "evidence_ref" not in c)
+                or (c.get("exit_code") is None and str(c.get("evidence_ref") or "").startswith("event:"))
+            )
+            for c in hydrated
+        ):
+            errors.append("Technically passing validation lists no check with exit_code 0")
+    if "checks" in data and ("status" in data or "verdict" in data):
         try:
             check_refs.require_passing_evidence(data)
         except ValueError as exc:
@@ -689,7 +800,12 @@ def check_report(raw_text: str, *, spec: dict[str, Any]) -> list[str]:
         _check_planning(stage, data, spec, errors)
     elif stage in _VALIDATOR_STAGES or stage == "review_plan":
         # A combined review lists its checks under ``validation``, so its check:<n> citations number those.
-        _check_validator(testing if testing is not None else data, workspace, errors)
+        _check_validator(
+            testing if testing is not None else data,
+            workspace,
+            errors,
+            replay_stage=stage in check_refs.TESTING_STAGES,
+        )
         _check_evidence_binding(stage, data, spec, errors)
         _check_claims(stage, data, spec, workspace, errors)
         if stage == "review_checkpoint":

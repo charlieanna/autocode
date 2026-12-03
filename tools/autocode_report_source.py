@@ -8,6 +8,7 @@ except ImportError:
     import autocode_prompts as prompts
 
 
+import contextlib
 import copy
 import hashlib
 import json
@@ -24,6 +25,7 @@ try:
     from . import autocode_names as names
     from . import autocode_opencode as opencode
     from . import autocode_plan_revision_reference as revision_reference
+    from . import autocode_report_edits as report_edits
     from . import autocode_report_syntax as report_syntax
     from . import autocode_requirements_report as requirements_report
     from . import autocode_requirements_triage as requirements_triage
@@ -41,6 +43,7 @@ except ImportError:
     import autocode_names as names
     import autocode_opencode as opencode
     import autocode_plan_revision_reference as revision_reference
+    import autocode_report_edits as report_edits
     import autocode_report_syntax as report_syntax
     import autocode_requirements_report as requirements_report
     import autocode_requirements_triage as requirements_triage
@@ -108,11 +111,24 @@ def syntax_report(record, error, *, persist):
     ):
         return None
     kind = corrected = None
+    inserted: list[dict] | None = None
     for name, correct in SYNTAX_CORRECTIONS:
         corrected = correct(cause.doc)
         if corrected is not None:
             kind = name
             break
+    if corrected is None:
+        schema = None
+        if record.get("schema"):
+            with contextlib.suppress(OSError, ValueError):
+                loaded = read_json(Path(record["schema"]))
+                if isinstance(loaded, dict):
+                    schema = report_edits.validation_schema(loaded)
+        unclosed = report_syntax.unclosed_delimiter(cause.doc, schema=schema)
+        if unclosed is not None:
+            kind = "unclosed_delimiter"
+            value, inserted = unclosed
+            corrected = (value, [])
     if corrected is None:
         return None
     output = Path(record["output"])
@@ -131,6 +147,7 @@ def syntax_report(record, error, *, persist):
         "kind": kind,
         "source_sha256": hashlib.sha256(raw).hexdigest(),
         "removed_offsets": offsets,
+        **({"inserted_offsets": inserted} if inserted is not None else {}),
     }
     persist(output, value)
     return value
@@ -268,7 +285,11 @@ def repair_report_source(record, *, allow_empty=False):
         "bytes": size,
         "truncated": False,
         "content": content,
-        **({"repair_response": True} if format_ == "text" and record.get("report_only") else {}),
+        **(
+            {"repair_response": True}
+            if format_ == "text" and record.get("report_only") and report_edits.starts_with_envelope(text)
+            else {}
+        ),
     }
 
 

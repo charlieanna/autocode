@@ -144,3 +144,29 @@ class RepairEnvelopeMarkerTests(unittest.TestCase):
         self.assertFalse(edits.eligible("requirements_gather", descriptor))
         offered = edits.prepare(schema, descriptor, "requirements_gather")
         self.assertEqual(schema, offered)
+
+    def test_unwrapped_malformed_report_from_format_correction_offers_text_edits(self):
+        malformed = '{"summary":"incomplete","findings":[{"id":"F1"'
+        response = self._write_report(malformed, "correction.response.txt")
+        events = self._write_report("", "correction.events.jsonl")
+        record = {
+            "engine": "opencode",
+            "stage": "review_checkpoint_report_repair",
+            "original_stage": "review_checkpoint",
+            "report_only": True,
+            "events": str(events),
+            "output": str(self.root / "correction.json"),
+            "response_text": str(response),
+        }
+        source = report_source.repair_report_source(record)
+        self.assertEqual("text", source["format"])
+        self.assertNotIn("repair_response", source)
+
+        schema = self.root / "checkpoint.schema.json"
+        schema.write_text(
+            json.dumps({"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]})
+        )
+        self.assertTrue(edits.eligible("review_checkpoint", source))
+        self.assertIn("BOUNDED JSON TEXT REPAIR", edits.instruction("review_checkpoint", source))
+        offered = edits.prepare(schema, source, "review_checkpoint")
+        self.assertNotEqual(schema, offered)

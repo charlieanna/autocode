@@ -38,6 +38,7 @@ try:
     from . import autocode_check_outcome as check_outcome
     from . import autocode_command_receipt as command_receipt
     from . import autocode_focused_suite as focused_suite
+    from . import autocode_guard_tests as guard_tests
     from . import autocode_package_scope as package_scope
     from . import autocode_plan_command_roles as plan_roles
     from . import autocode_plan_proof_command as plan_command
@@ -62,6 +63,7 @@ except ImportError:
     import autocode_check_outcome as check_outcome
     import autocode_command_receipt as command_receipt
     import autocode_focused_suite as focused_suite
+    import autocode_guard_tests as guard_tests
     import autocode_package_scope as package_scope
     import autocode_plan_command_roles as plan_roles
     import autocode_plan_proof_command as plan_command
@@ -664,6 +666,16 @@ def replay(state: RunState, workspace, out, scratch_run, *, timeout, run_check=N
             if preexisting:
                 result["verdict"] = "PASS"
                 result["preexisting_failures"] = preexisting
+        if result["verdict"] == "PASS":
+            modified = guard_tests.modified_guards(state, workspace)
+            if modified:
+                listed = ", ".join(f"{row['file']}::{row['qualname']} ({row['case_id']})" for row in modified)
+                result["verdict"] = "FAIL"
+                result["modified_guards"] = modified
+                result["error"] = (
+                    f"Existing approved guard: test(s) were modified or deleted: {listed}. "
+                    "Leave original guard: functions untouched and add one focused test for the new behavior."
+                )
     verify_binding(record)
     if source_scope.snapshot(workspace, state)["revision"] != revision:
         result.update(verdict="NOT_VERIFIED", error="Candidate changed during protected-test replay")

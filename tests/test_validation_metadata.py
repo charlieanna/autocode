@@ -701,3 +701,24 @@ class ValidationMetadataTests(unittest.TestCase):
             runner.load_stage_report(record, self.workspace)
         value = runner.load_stage_report(record, self.workspace, original)
         self.assertEqual(0, value["checks"][0]["exit_code"])
+
+    def test_non_json_log_check_receipt_routes_zero_command_attempt_to_capture_retry_and_names_check_index(self):
+        log_file = self.workspace / ".autocode" / "runs" / "r1" / "proof.log"
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        log_file.write_text("")
+        checks = [{"command": "pytest -q", "evidence_ref": ".autocode/runs/r1/proof.log", "exit_code": 0}]
+
+        # 0 shell commands executed -> CaptureExecutionRequired (tool-capable retry, not 3 doomed tools-off repairs)
+        with self.assertRaises(support.CaptureExecutionRequired) as empty_err:
+            support.verify_checks(copy.deepcopy(checks), self.workspace, self.log)
+        self.assertIn("Check 1", str(empty_err.exception))
+        self.assertIn("proof.log", str(empty_err.exception))
+
+        # Shell commands executed -> repairable ValueError naming 1-based check index and 'event:' / JSON receipt
+        self.events(self.event(command="pytest -q", exit_code=0))
+        with self.assertRaises(ValueError) as log_err:
+            support.verify_checks(copy.deepcopy(checks), self.workspace, self.log)
+        self.assertIs(ValueError, type(log_err.exception))
+        self.assertIn("Check 1", str(log_err.exception))
+        self.assertIn("proof.log", str(log_err.exception))
+        self.assertIn("'event:'", str(log_err.exception))

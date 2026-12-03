@@ -360,6 +360,81 @@ class ReportCheckUnitTests(unittest.TestCase):
             }
             self.assertEqual([], report_check.check_report(json.dumps(valid), spec=spec))
 
+    def test_validator_verdict_pass_hydrates_capture_receipts_and_flags_nonzero_log_or_autocode_commands(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            workspace = repo / ".autocode" / "worktrees" / "wt1"
+            workspace.mkdir(parents=True)
+            schema = _schema_obj(
+                ["verdict", "checks", "criterion_results"],
+                {
+                    "verdict": {"type": "string"},
+                    "checks": {"type": "array"},
+                    "criterion_results": {"type": "array"},
+                },
+            )
+            spec = report_check.build_spec(stage="tester", workspace=workspace, schema=schema)
+
+            fail_receipt = workspace / ".autocode" / "runs" / "r1" / "cap-fail.json"
+            pass_receipt = workspace / ".autocode" / "runs" / "r1" / "cap-pass.json"
+            log_file = workspace / ".autocode" / "runs" / "r1" / "proof.log"
+            fail_receipt.parent.mkdir(parents=True, exist_ok=True)
+            fail_receipt.write_text(json.dumps({"command": ["pytest", "-k", "bad"], "exit_code": 1}))
+            pass_receipt.write_text(json.dumps({"command": ["pytest", "-q"], "exit_code": 0}))
+            log_file.write_text("plain text log\n")
+
+            # Uncited nonzero hydrated capture receipt on verdict="PASS" is rejected pre-submit.
+            uncited_fail = {
+                "verdict": "PASS",
+                "checks": [
+                    {"command": None, "exit_code": None, "evidence_ref": str(fail_receipt)},
+                    {"command": None, "exit_code": None, "evidence_ref": str(pass_receipt)},
+                ],
+                "criterion_results": [{"id": "C1", "status": "PASS", "evidence_refs": ["check:2"]}],
+            }
+            errs = report_check.check_report(json.dumps(uncited_fail), spec=spec)
+            self.assertTrue(any("lists failed check 1 (exit 1)" in e for e in errs), errs)
+
+            # Non-JSON .log cited in checks[].evidence_ref is rejected pre-submit.
+            bad_log = {
+                "verdict": "PASS",
+                "checks": [{"command": "pytest -q", "exit_code": 0, "evidence_ref": ".autocode/runs/r1/proof.log"}],
+                "criterion_results": [{"id": "C1", "status": "PASS", "evidence_refs": ["check:1"]}],
+            }
+            errs_log = report_check.check_report(json.dumps(bad_log), spec=spec)
+            self.assertTrue(any("not an autocode capture JSON receipt" in e for e in errs_log), errs_log)
+
+            # Command reading .autocode/ on PASS is rejected, while worktree root path itself is allowed.
+            autocode_cmd = {
+                "verdict": "PASS",
+                "checks": [
+                    {"command": "grep ok .autocode/runs/r1/proof.log", "exit_code": 0, "evidence_ref": "event:"}
+                ],
+                "criterion_results": [{"id": "C1", "status": "PASS", "evidence_refs": ["check:1"]}],
+            }
+            errs_cmd = report_check.check_report(json.dumps(autocode_cmd), spec=spec)
+            self.assertTrue(any("reads from .autocode/" in e for e in errs_cmd), errs_cmd)
+
+            worktree_ok = {
+                "verdict": "PASS",
+                "checks": [{"command": f"cd {workspace} && pytest -q", "exit_code": 0, "evidence_ref": "event:item_1"}],
+                "criterion_results": [{"id": "C1", "status": "PASS", "evidence_refs": ["check:1"]}],
+            }
+            self.assertEqual([], report_check.check_report(json.dumps(worktree_ok), spec=spec))
+
+            compare_base_ok = {
+                "verdict": "PASS",
+                "checks": [
+                    {
+                        "command": "autocode capture --compare-base deadbeef --output .autocode/evidence/diag.json -- pytest -q",
+                        "exit_code": 0,
+                        "evidence_ref": "event:item_2",
+                    }
+                ],
+                "criterion_results": [{"id": "C1", "status": "PASS", "evidence_refs": ["check:1"]}],
+            }
+            self.assertEqual([], report_check.check_report(json.dumps(compare_base_ok), spec=spec))
+
     def test_investigate_stuck_retry_rules(self):
         schema = _schema_obj(
             ["recommendation", "diagnosis"],

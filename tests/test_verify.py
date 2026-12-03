@@ -4620,3 +4620,57 @@ class CommandBytecodeCacheTests(unittest.TestCase):
                 lines = Path(receipt["output"]).read_text().splitlines()
                 values.append(next(line for line in lines if line.startswith("value|")).split("|", 1)[1])
             self.assertEqual(["1", "2"], values)
+
+    def test_worktree_dependencies_from_editable_install_supports_reuse_while_external_editable_stays_unbound(self):
+        import venv
+
+        with tempfile.TemporaryDirectory() as temp:
+            base_dir = Path(temp).resolve()
+            main_checkout = base_dir / "main"
+            worktree = base_dir / "wt"
+            external_lib = base_dir / "external-lib"
+            main_checkout.mkdir()
+            external_lib.mkdir()
+            (main_checkout / "pkg.py").write_text("VALUE = 1\n")
+            git(main_checkout, "init", "-q")
+            git(main_checkout, "config", "maintenance.auto", "false")
+            git(main_checkout, "config", "gc.auto", "0")
+            git(main_checkout, "add", "-A")
+            git(main_checkout, "-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-qm", "seed")
+            git(main_checkout, "worktree", "add", "-q", "-b", "wt-branch", str(worktree))
+
+            venv_root = main_checkout / ".venv"
+            venv.EnvBuilder(with_pip=False).create(venv_root)
+            venv_python = venv_root / "bin" / "python"
+            site_dir = Path(
+                subprocess.check_output(
+                    [str(venv_python), "-c", "import site; print(site.getsitepackages()[0])"],
+                    text=True,
+                ).strip()
+            )
+            dist_info = site_dir / "own_pkg-0.1.0.dist-info"
+            dist_info.mkdir(parents=True, exist_ok=True)
+            (dist_info / "direct_url.json").write_text(
+                json.dumps({"url": main_checkout.as_uri(), "dir_info": {"editable": True}})
+            )
+
+            cmd = f"{shlex.quote(str(venv_python))} -m unittest"
+            ident_before = verify.baseline_identity(worktree, command=cmd, dependencies_from=main_checkout)
+            self.assertTrue(ident_before["reuse_supported"], ident_before)
+            self.assertEqual([], ident_before["unbound_editables"])
+            self.assertEqual({}, ident_before["editable_sources"])
+
+            # Working-tree edits in dependencies_from must not pollute editable_sources or invalidate baseline_identity
+            (main_checkout / "pkg.py").write_text("VALUE = 999\n")
+            ident_after = verify.baseline_identity(worktree, command=cmd, dependencies_from=main_checkout)
+            self.assertEqual(ident_before, ident_after)
+
+            # A third-party external editable package must remain unbound and force fresh execution
+            ext_info = site_dir / "thirdparty-0.1.0.dist-info"
+            ext_info.mkdir(parents=True, exist_ok=True)
+            (ext_info / "direct_url.json").write_text(
+                json.dumps({"url": external_lib.as_uri(), "dir_info": {"editable": True}})
+            )
+            ident_ext = verify.baseline_identity(worktree, command=cmd, dependencies_from=main_checkout)
+            self.assertFalse(ident_ext["reuse_supported"])
+            self.assertEqual([str(ext_info / "direct_url.json")], ident_ext["unbound_editables"])

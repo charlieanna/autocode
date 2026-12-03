@@ -328,6 +328,55 @@ class ProbeRejectionRetryTests(unittest.TestCase):
                     self.assertEqual("RUNNING", state["status"])
                     self.assertEqual("RESOLVING", state["phase"])
 
+    def test_cited_failed_check_routes_to_tester_rerun_never_builder_and_redundant_failure_uses_report_repair(self):
+        # Part A: An unestablished failed check cited by a Tester PASS report must route to Tester rerun, NEVER Builder.
+        for stage in ("tester", "review_checkpoint"):
+            with self.subTest(stage=stage):
+                state = self._state(next_stage=stage)
+                record = self._record(stage=stage)
+                events = [
+                    {"type": "thread.started", "thread_id": f"sess-{stage}"},
+                    {
+                        "type": "item.completed",
+                        "item": {"id": "item_1", "type": "command_execution", "command": "false", "exit_code": 1},
+                    },
+                    {"type": "turn.completed"},
+                ]
+                Path(record["events"]).write_text("\n".join(json.dumps(row) for row in events) + "\n")
+                sole_failed_report = {
+                    "checks": [{"command": "false", "exit_code": 1, "evidence_ref": "event:item_1"}],
+                    "criterion_results": [{"id": "C1", "status": "PASS", "evidence_refs": ["event:item_1"]}],
+                }
+                with self.assertRaises(util.ExecutionEvidenceRequired) as caught:
+                    report_repair_queue.require_executed_passes(sole_failed_report, passing_claim=True)
+                self.assertEqual("missing_execution", repair_triage.classify_rejection(state, record, caught.exception))
+                self.assertTrue(rejection_route.reroute(state, record, caught.exception, lambda _x: None))
+                self.assertEqual(stage, state["next_stage"])
+                self.assertNotEqual("builder", state["next_stage"])
+
+        # Part B: When every non-FAIL row citing a failed check ALSO cites a passing check, raise plain ValueError
+        # so bounded report-only repair drops the redundant failed check without re-running a 45-min Tester stage.
+        redundant_report = {
+            "checks": [
+                {"command": "false", "exit_code": 1, "evidence_ref": "event:item_1"},
+                {"command": "pytest -q", "exit_code": 0, "evidence_ref": "event:item_2"},
+            ],
+            "criterion_results": [
+                {"id": "C1", "status": "PASS", "evidence_refs": ["event:item_1", "event:item_2"]},
+            ],
+            "milestone_results": [
+                {"milestone_id": "M1", "status": "PASS", "evidence_refs": ["event:item_1", "event:item_2"]},
+            ],
+        }
+        with self.assertRaises(ValueError) as repairable:
+            report_repair_queue.require_executed_passes(redundant_report, passing_claim=True)
+        self.assertIs(ValueError, type(repairable.exception))
+        state = self._state(next_stage="tester")
+        record = self._record(stage="tester")
+        self.assertEqual("report_defect", repair_triage.classify_rejection(state, record, repairable.exception))
+        self.assertFalse(rejection_route.reroute(state, record, repairable.exception, lambda _x: None))
+        self.assertTrue(report_repair_queue.queue(state, record, repairable.exception, completed=lambda: True))
+
 
 if __name__ == "__main__":
     unittest.main()
