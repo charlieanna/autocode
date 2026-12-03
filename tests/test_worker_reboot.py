@@ -754,11 +754,28 @@ class CoordinatorSafetyTests(unittest.TestCase):
         machine = vm.VM(Path("/ci/private"), 22222, "guest-instance", "outer-boot")
         supplied = ["echo", "literal; reboot"]
         with mock.patch.object(vm.subprocess, "run") as run:
+            run.return_value.returncode = 0
             machine.ssh(supplied)
         argv = run.call_args.args[0]
         self.assertEqual(["autocode@127.0.0.1", shlex.join(supplied)], argv[-2:])
         self.assertIn("StrictHostKeyChecking=yes", argv)
         self.assertNotIn("shell", run.call_args.kwargs)
+
+    def test_a_failed_guest_command_keeps_its_stderr_in_the_job_log(self):
+        import io
+        from contextlib import redirect_stderr
+        from pathlib import Path
+
+        machine = vm.VM(Path("/ci/private"), 22222, "guest-instance", "outer-boot")
+        failed = vm.subprocess.CompletedProcess([], 1, stdout="", stderr="guest: the fixture could not start\n")
+        logged = io.StringIO()
+        with mock.patch.object(vm.subprocess, "run", return_value=failed), redirect_stderr(logged):
+            with self.assertRaises(vm.subprocess.CalledProcessError) as raised:
+                machine.ssh(["prepare"])
+        self.assertIn("guest: the fixture could not start", logged.getvalue())
+        self.assertEqual("guest: the fixture could not start\n", raised.exception.stderr)
+        with mock.patch.object(vm.subprocess, "run", return_value=failed):
+            self.assertIs(failed, machine.ssh(["probe"], check=False))
 
 
 if __name__ == "__main__":
