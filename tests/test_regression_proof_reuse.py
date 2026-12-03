@@ -69,9 +69,9 @@ def global_python():
     raise AssertionError("this host has no python3 outside a virtualenv")
 
 
-def contract(revision=1, criterion="greets ada with punctuation"):
-    rows = [{"id": "C1", "criterion": criterion, "verification_method": "test: test_greeting_is_punctuated"}]
-    sealed = {"task_id": "task-1", "revision": revision, "body": {"task_kind": "bugfix", "acceptance_criteria": rows}}
+def contract(revision=1, criterion="greets ada with punctuation", *, kind="bugfix", test="test_greeting_is_punctuated"):
+    rows = [{"id": "C1", "criterion": criterion, "verification_method": f"test: {test}"}]
+    sealed = {"task_id": "task-1", "revision": revision, "body": {"task_kind": kind, "acceptance_criteria": rows}}
     return {**sealed, "hash": util.digest(sealed), "approval_status": "approved"}
 
 
@@ -227,6 +227,58 @@ class ReuseTests(ProofFixture):
                 self.assert_ran_again()
                 self.project.close()
                 self.project = None
+
+
+SHOUT_TEST = (
+    "import unittest\n\nfrom greeter import shout\n\n\n"
+    "class ShoutTests(unittest.TestCase):\n"
+    "    def test_shout_uppercases_the_greeting(self):\n"
+    '        self.assertEqual("HI, ADA", shout("ada"))\n'
+)
+SHOUT = FIXED_GREETER + "\n\ndef shout(name):\n    return greet(name).upper()\n"
+FEATURE_SEED = {**SEED, **CANDIDATE}
+FEATURE = {"greeter.py": SHOUT, "tests/test_shout.py": SHOUT_TEST}
+
+
+class FeatureTestThatCannotLoadOnBase(ProofFixture):
+    """A new test that imports what the change adds cannot load on the original code (#4381).
+
+    The proof accepts it (the 2026-11-24 rule: those tests are recorded in ``not_run_on_base``), but
+    the reuse gate judged the base run again and refused it for its unloaded entry, so every repeat
+    of such a feature's proof ran in full: one of the measured repeats was
+    feature-timesheet-by-project. The gate now reads the proof's recorded answer.
+    """
+
+    def make_feature(self):
+        self.make(files=FEATURE_SEED, overlay=FEATURE)
+        self.state["goal_contract"] = contract(
+            criterion="shouts the greeting", kind="feature", test="test_shout_uppercases_the_greeting"
+        )
+
+    def test_the_unchanged_repeat_is_reused(self):
+        self.make_feature()
+        first, _ = self.prime()
+        self.assertTrue(first.get("not_run_on_base"), first)
+        self.assertEqual(1, len(self.reuse_rows()), self.state.get("efficiency_observations"))
+
+    def test_a_planted_defect_after_the_reused_pass_still_fails(self):
+        self.make_feature()
+        self.prime()
+        self.project.write({"greeter.py": SHOUT.replace(".upper()", ".lower()")})
+        proof = self.prove()
+        self.assert_ran_again()
+        self.assertEqual(verify.FAIL, proof["verdict"], (proof.get("failures") or []) + (proof.get("unverified") or []))
+
+    def test_an_incomplete_base_result_without_the_recorded_answer_is_not_reused(self):
+        self.make_feature()
+        self.prime()
+        saved = self.state["regression_proof"]
+        result = util.read(saved["path"])
+        result["not_run_on_base"] = []
+        Path(saved["path"]).write_text(json.dumps(result))
+        saved["receipt_sha256"] = util.file_hash(saved["path"])
+        self.prove()
+        self.assert_ran_again()
 
 
 class FreshExecutionGuards(ProofFixture):

@@ -72,6 +72,40 @@ saved proof.
   proof it reused, so the saved work is visible in the status view's efficiency
   summary.
 
+## A second cause: the reuse gate judged the base run again
+
+The paired run below showed that the change above alone did not stop the
+`feature-timesheet-by-project` repeat. Its new test imports what the change adds,
+so it cannot load on the original code; the proof accepts that (the 2026-11-24
+rule) and records those tests in `not_run_on_base`. The reuse gate, though,
+required complete per-test results from every check and refused the base run's
+unloaded entry, so every repeat of such a feature's proof ran in full, whatever
+the runtime. The gate now reads the proof's recorded answer
+(`autocode_regression._results_reusable`): a check on the original code
+(`regression_on_base`, `suite_on_base*`, the `stability-base-*` repeats) whose
+only gap is entries that never loaded is accepted when the saved proof recorded
+`not_run_on_base`; any other incomplete result still refuses reuse. The cause is
+narrow: it is the one place that re-judged a saved proof's receipts, and the
+other completeness readers (`autocode_check_replay`, the acceptance reference,
+suite health) judge fresh runs, not a saved verdict.
+
+## Paired run
+
+`feature-timesheet-by-project` with the fake provider, on master (f85333c6d) and
+on this change, in the same Linux container, one arm after the other. Each arm
+ran the scenario end to end, then proved its finished workspace once more in one
+process (as a retried Tester does) and then with a planted product defect
+(`totals[(week, entry.project)]` keyed on a constant). Spend is $0 on both: the
+provider is fake.
+
+| | master | this change |
+| --- | --- | --- |
+| Scenario oracle | 9/9 | 9/9 |
+| Scenario wall time | 38.1 s | 33.4 s |
+| First proof | PASS, 10.4 s | PASS, 11.0 s |
+| Repeated proof on the unchanged candidate | ran again: PASS, 9.6 s, 1 proof added | reused: PASS, 0.16 s, 0 proofs added, 1 reuse observation |
+| Planted defect | FAIL, caught (2.8 s) | FAIL, caught (2.8 s) |
+
 ## Why the cause does not reach clean replay or the other execution_identity users
 
 `autocode_check_replay` (clean replay) and the other users of
@@ -94,5 +128,9 @@ and a planted product defect, a changed test file, test command, environment
 variable, dependency-directory file, contract, timeout or report still runs a
 fresh proof; a direct Node command, a relative PYTHONPATH, an unbound editable
 install, a FAIL proof and a tampered saved proof all keep running fresh.
+`FeatureTestThatCannotLoadOnBase` covers the second cause: the unchanged repeat
+of a feature whose new test cannot load on the original code is reused, a planted
+defect still fails, and the same incomplete base result without the recorded
+`not_run_on_base` is not reused.
 `tests/test_mutation_continuation.py` gains the continuation admission test. The
 base-suite cache, Node and early-baseline guards stay green.

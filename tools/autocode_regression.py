@@ -927,6 +927,35 @@ def _record_reuse(state: RunState, saved, runtime_binding):
     )
 
 
+# The checks that run the original code (the first run and its stability repeats,
+# autocode_proof_stability). A new test that imports what the change adds cannot load there, and the
+# proof's judgment records those tests in ``not_run_on_base`` (#4381).
+_BASE_CHECK_PREFIXES = ("regression_on_base", "suite_on_base", "stability-base-")
+
+
+def _results_reusable(result) -> bool:
+    """Whether every check of a saved proof has the per-test results its verdict was judged on.
+
+    A check that expects results must have complete ones, except a check on the original code
+    whose only gap is entries that never loaded, when the saved proof's own judgment recorded the
+    tests that could not run there (``not_run_on_base``: a feature test importing what the change
+    adds, or code that could not load). The reuse gate reads that one recorded answer instead of
+    judging the base run again more strictly than the proof did, which refused every such proof
+    and ran it again in full (#4381). Every other incomplete result still refuses reuse.
+    """
+    excused = bool(result.get("not_run_on_base"))
+    for label, row in result["checks"].items():
+        if not row.get("results_expected") or schedule.complete_results(row):
+            continue
+        if not (excused and label.startswith(_BASE_CHECK_PREFIXES)):
+            return False
+        results = row.get("results") or {}
+        loaded = {key: value for key, value in results.items() if key not in ("uncollected", "collection_errors")}
+        if not schedule.complete_results({"results": {**loaded, "uncollected": []}}):
+            return False
+    return True
+
+
 def _prove_once(state: RunState, workspace, run_dir, current, *, all_due=False):
     schedule.guard(Path(run_dir) / "check-replay" / "obligations")
     saved = state.get("regression_proof") or {}
@@ -1147,10 +1176,7 @@ def _prove_once(state: RunState, workspace, run_dir, current, *, all_due=False):
                 util.file_hash(saved["path"]) == saved.get("receipt_sha256")
                 and schedule.proof_intact(result["checks"], root=Path(saved["path"]).parent)
                 and changed_code.intact(saved, result)
-                and all(
-                    (not row.get("results_expected") or schedule.complete_results(row))
-                    for row in result["checks"].values()
-                )
+                and _results_reusable(result)
             ):
                 reusable = True
         except (OSError, ValueError, TypeError, KeyError):
