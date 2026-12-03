@@ -34,9 +34,7 @@ GREET_TEST = (
     "    def test_greeting_is_punctuated(self):\n"
     '        self.assertEqual("hi, ada!", greet("ada") + punct(), NOTE)\n'
 )
-MORE_TEST = (
-    "\n    def test_greeting_starts_with_hi(self):\n        self.assertTrue(greet(\"ada\").startswith(\"hi\"))\n"
-)
+MORE_TEST = '\n    def test_greeting_starts_with_hi(self):\n        self.assertTrue(greet("ada").startswith("hi"))\n'
 FIXED_GREETER = 'def greet(name):\n    return "hi, " + name\n'
 FIXED_PUNCT = 'def punct():\n    return "!"\n'
 CANDIDATE = {"greeter.py": FIXED_GREETER, "punct.py": FIXED_PUNCT}
