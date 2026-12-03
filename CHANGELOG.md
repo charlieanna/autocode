@@ -11,6 +11,12 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Added
 
+- **A started run's stage can move to another signed-in tool (#4445).** `stages list --run-dir` offered only
+  the run's own tool's models and `--role-transport` was refused once a run started, so following the new default
+  stage models in a Kilo run meant dropping 18 hours of work. On a run on the facade engine the list now offers
+  each other installed tool's models as `TOOL:MODEL`, and `--stage-model STAGE TOOL:MODEL EFFORT` saves the binding
+  a launch's `--role-transport` would, after the same sign-in, listing, billing and independence checks. A
+  Codex-engine run keeps its own tool, and the list says so.
 - **Time per delivery (#4381).** The status view's `delivery_timing` reports seconds to the first question,
   plan, Builder and verified result, the person's waits (each plan and question shown until their answer,
   overlaps counted once) apart from active time, and stage, wait and runner time that add up to the elapsed

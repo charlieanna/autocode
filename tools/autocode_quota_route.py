@@ -1092,7 +1092,8 @@ def assign(
     """Set the role's model, drop its session and append the route_assignment record; return the record.
 
     ``tool`` (``{"provider", "identity"}``) moves the role to another connected tool as well, at a quota
-    stop only (``role_transport.rebind``); the record's ``tool`` says from which to which.
+    stop or by the person's ``--stage-model STAGE TOOL:MODEL EFFORT`` between stages (#4445), through
+    ``role_transport.rebind``; the record's ``tool`` says from which to which.
 
     The record's ``from`` is ``current`` (as for ``validate``) when given, else the role's saved route.
     ``effort`` is a level the person named with the model (``MODEL@LEVEL``, checked by ``check_effort``):

@@ -363,6 +363,24 @@ The level you name is exact, like a typed flag. It answers nothing and launches 
 stays where it was. The status view's `stage_models` says whether a change can be saved now
 ([Stage choices for clients](task-run.md#stage-choices-for-clients)).
 
+A stage can also move to another signed-in tool (#4445), for example to follow new default stage
+models in a run that started on Kilo:
+
+```sh
+autocode --run-dir RUN --stage-model builder claude:claude-sonnet-5-5 medium \
+                       --stage-model tester codex:gpt-6.2-sol high
+```
+
+On a run on the facade engine (any provider, or Claude Code), `stages list --run-dir` lists each
+other installed tool's models after the stage's own: an option's `tool` names its tool, and its
+`model` is what `MODEL` takes, bare on the tool the stage runs on now and `TOOL:MODEL` on any other.
+The view's `tools` lists those tools, each with a `stop` when it could not list its models, and
+each stage's `tool` names the one it runs on now. `TOOL:MODEL` saves the binding `--role-transport`
+would save at launch, after the same checks: the tool's sign-in, its listing and billing route for
+the model, and every independence rule. The assignment records the move as its `tool`, and every
+other stage keeps its tool. `TOOL:MODEL` naming the run's own tool moves a stage back. A run on the
+Codex engine keeps its own tool, and the list says so in `tools_stop`.
+
 ## Choosing models automatically
 
 New CLI and `TaskRun.start` runs choose models automatically from the selected tool's

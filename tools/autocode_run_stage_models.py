@@ -12,6 +12,14 @@ stages:
 - ``refusal`` and ``effort`` are what the ``--stage-model`` action (autocode_action_stage_model)
   checks before it saves the route as a recorded ``route_assignment`` (autocode_quota_route.assign).
 
+A stage may also move to another connected tool (#4445): the owner moved the default stage models from
+Kilo to Claude Code and Codex and asked that runs in flight follow, and a saved run offered only its own
+tool's models, so the only way was to drop 18 hours of work and start again. On a run on the facade
+engine, the list offers each other signed-in tool's models too, spelled ``TOOL:MODEL`` (the quota answer's
+form, ``autocode_role_transport.split_answer``), and ``--stage-model STAGE TOOL:MODEL EFFORT`` saves the
+binding a launch's ``--role-transport`` would, checked by the same launch checks
+(``autocode_route_tool.bind``). A Codex-engine run keeps its own tool and the list says why (``tools_stop``).
+
 A change is saved only between stages: never while a stage attempt or runner check is open, and
 never while the run is RUNNING (the run lock also refuses a second writer then). The next launch
 of that stage uses the new route on a fresh session. Nothing here launches a model.
@@ -21,6 +29,8 @@ Layer: domain helper over saved run state and autocode_stage_choices. It never i
 
 from __future__ import annotations
 
+import os
+import shutil
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -40,6 +50,7 @@ WORKING = "A stage is working. Pause the chat, or wait until it asks you somethi
 RETAINED = "The last stage attempt still needs recovery. Its models cannot be changed yet."
 NO_ROUTES = "This run has no saved routes yet; its models are chosen when it starts."
 CHECK_UNCERTAIN = "A previous check has not been confirmed stopped. Models cannot be changed while this run is paused."
+CODEX_KEEPS = "A run on the Codex engine keeps its own tool; its stages can change model, not tool."
 
 
 def _choices():
@@ -48,6 +59,22 @@ def _choices():
     except ImportError:
         import autocode_stage_choices as stage_choices
     return stage_choices
+
+
+def _second_vendor():
+    try:
+        from . import autocode_second_vendor as second_vendor
+    except ImportError:
+        import autocode_second_vendor as second_vendor
+    return second_vendor
+
+
+def _role_transport():
+    try:
+        from . import autocode_role_transport as role_transport
+    except ImportError:
+        import autocode_role_transport as role_transport
+    return role_transport
 
 
 def _quota_route():
@@ -104,19 +131,75 @@ def offer(state: RunState, *, run_dir=None, liveness=None) -> dict | None:
     }
 
 
-def view(state: RunState, run_dir, workspace, *, resolve=None, discover=None) -> dict:
-    """The run's stage list: autocode_stage_choices.run_view, with the run and whether it can change now."""
+def view(state: RunState, run_dir, workspace, *, resolve=None, discover=None, which=None, environ=None) -> dict:
+    """The run's stage list: autocode_stage_choices.run_view, with the run and whether it can change now.
+
+    Each stage's options include the other signed-in tools' models (``others``), spelled ``TOOL:MODEL``.
+    """
+    settings = state.get("settings") or {}
     where = ["--run-dir", str(run_dir), "--workspace", str(workspace)]
+    tools, tools_stop = others(settings, workspace, resolve=resolve, discover=discover, which=which, environ=environ)
     listed = _choices().run_view(
-        backend(state.get("settings") or {}),
+        backend(settings),
         routes(state),
         lambda role: [*where, FLAG, role, "MODEL", "EFFORT"],
         workspace,
         resolve=resolve,
         discover=discover,
+        others=tools,
+        tools={role: tool(settings, role) for role in routes(state)},
     )
     reason = busy(state)
-    return {**listed, "run_dir": str(run_dir), "changeable": reason is None, "reason": reason}
+    return {**listed, "run_dir": str(run_dir), "changeable": reason is None, "reason": reason, "tools_stop": tools_stop}
+
+
+def tool(settings: dict, role: str) -> str:
+    """The tool ``role`` runs on now: its own binding, else the run's (``codex`` on the Codex engine)."""
+    route = (settings.get("roles") or {}).get(role) or {}
+    if (route.get("engine") or settings.get("engine")) == "codex":
+        return "codex"
+    return route.get("provider") or settings.get("provider") or "opencode"
+
+
+def others(settings: dict, workspace, *, resolve=None, discover=None, which=None, environ=None):
+    """``([(tool, label, options, stop)], tools_stop)``: each other installed tool a stage of this run may move to.
+
+    Only a run on the facade engine moves a stage to another tool; ``tools_stop`` says why when it cannot.
+    A tool that cannot list its models is listed with that reason as its ``stop`` and offers none. The
+    test suites switch this off with the second vendor's switch: their fixture runs must never list a real
+    tool signed in on the developer's machine.
+    """
+    if settings.get("engine") != "opencode":
+        return [], CODEX_KEEPS
+    second_vendor = _second_vendor()
+    if (os.environ if environ is None else environ).get(second_vendor.OFF_SWITCH, "").strip().lower() == "off":
+        return [], None
+    own = settings.get("provider") or "opencode"
+    found = []
+    for name, executable in MOVABLE_TOOLS:
+        if name == own or not (which or shutil.which)(executable):
+            continue
+        label = _choices().BACKEND_LABELS.get(name, name)
+        try:
+            options = _choices().offers(name, workspace, resolve=resolve, discover=discover, facade=True)
+            stop = None
+        except (RuntimeError, ValueError, OSError) as error:
+            options, stop = [], str(error)
+        found.append((name, label, options, stop))
+    return found, None
+
+
+# The tools a person may move a started run's stage to, each (provider, executable): the built-in
+# signed-in tools a new run may bind with ``--role-transport``, in the second vendors' order.
+MOVABLE_TOOLS = (("claude", "claude"), ("codex", "codex"), ("agy", "agy"), ("gemini", "gemini"))
+
+
+def split(state: RunState, role: str, model: str) -> tuple[str | None, str]:
+    """``(tool, model)`` for ``--stage-model``'s MODEL: ``tool`` only when ``TOOL:MODEL`` names another tool."""
+    named, bare = _role_transport().split_answer(model)
+    if named is None or named == tool(state.get("settings") or {}, role):
+        return None, bare
+    return named, bare
 
 
 def refusal(state: RunState, role: str, model: str, effort: str) -> str | None:
@@ -134,8 +217,10 @@ def refusal(state: RunState, role: str, model: str, effort: str) -> str | None:
         return reason
     if not model or any(character.isspace() for character in model):
         return "Name the model without spaces"
+    moving, model = split(state, role, model)
     if (
-        current[role]["model"] == model
+        moving is None
+        and current[role]["model"] == model
         and current[role]["effort"] == effort_level(effort)
         and not _quota_route().has_stale_inherited_route(state, role)
     ):

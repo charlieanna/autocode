@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import autocode_action_stage_model as action_stage_model
+import autocode_providers as providers
 import autocode_quota_route as quota_route
 import autocode_role_route as role_route
 import autocode_role_transport as role_transport
@@ -640,6 +641,162 @@ class InheritedStageRouteSyncTests(unittest.TestCase):
         self.assertEqual("user_explicit", saved["settings"]["route_origins"]["planner"])
         self.assertEqual("user_explicit", saved["settings"]["route_origins"]["plan_reviewer"])
         self.assertEqual(before, quota_route.unassigned(saved, saved["settings"]))
+
+
+class _Tool:
+    """A signed-in tool facade with a fixed model listing: what ``route_tool.bind`` and the list read."""
+
+    CONFIGURED = True
+
+    def __init__(self, name, models, *, signed_in=True):
+        self.name, self.models, self.signed = name, list(models), signed_in
+
+    def available_models(self, _workspace):
+        return list(self.models)
+
+    def check_models(self, routes, _workspace):
+        for route in routes.values():
+            if route["model"] not in self.models:
+                raise RuntimeError(f"{self.name} does not list {route['model']}")
+
+    def check_subscription_routes(self, _routes, _workspace):
+        if not self.signed:
+            raise RuntimeError(f"{self.name} is not signed in")
+
+    def local_settings(self, _workspace):
+        return {
+            "engine": self.name,
+            "identity_version": 1,
+            "executable": f"/usr/bin/{self.name}",
+            "config_sha256": "a" * 64,
+        }
+
+
+KILO = _Tool("kilocode", ["z-ai/glm-5.3", "xiaomi/mimo-v2.6-pro"])
+TOOLS = {
+    "kilocode": KILO,
+    "claude": _Tool("claude", ["claude-sonnet-5-5", "claude-opus-5-5"]),
+    "codex": _Tool("codex", ["gpt-6.2-sol"]),
+}
+
+
+def kilo_run():
+    """A Kilo run paused between stages, as #4445's run 20261202-113659-agent-b3d23b was."""
+    roles = {
+        "builder": {"engine": "opencode", "provider": "kilocode", "model": "xiaomi/mimo-v2.6-pro"},
+        "tester": {"engine": "opencode", "provider": "kilocode", "model": "z-ai/glm-5.3", "reasoning_effort": "high"},
+    }
+    return {
+        "status": "PAUSED_REPEATED_FAILURE",
+        "settings": {"engine": "opencode", "provider": "kilocode", "roles": roles},
+        "sessions": {"tester": "t1", "builder": "b1"},
+        "user_events": [],
+    }
+
+
+class MoveToAnotherToolTests(unittest.TestCase):
+    """#4445: a saved run's remaining stages move to another connected tool, as a new run's would start there."""
+
+    def setUp(self):
+        resolve = patch.object(providers, "resolve", side_effect=TOOLS.__getitem__)
+        resolve.start()
+        self.addCleanup(resolve.stop)
+
+    def apply(self, run_state, *picks):
+        runner = _StageModelRunner(run_state)
+        runner.opencode = KILO
+        code = action_stage_model.apply(
+            runner, SimpleNamespace(stage_model=list(picks)), None, run_state, None, "/tmp/run", "/tmp/ws", None
+        )
+        return code, runner
+
+    def test_the_list_offers_every_other_signed_in_tools_models_named_for_the_set_command(self):
+        installed = lambda executable: f"/usr/bin/{executable}" if executable in ("claude", "codex") else None  # noqa: E731
+        listed = stage_models.view(kilo_run(), "/runs/r", "/ws", resolve=TOOLS.__getitem__, which=installed, environ={})
+        tester = next(stage for stage in listed["stages"] if stage["id"] == "tester")
+        offered = {option["model"]: option["tool"] for option in tester["options"]}
+        self.assertEqual("kilocode", tester["tool"])
+        self.assertEqual("kilocode", offered["z-ai/glm-5.3"], "the stage's own tool's models are named bare")
+        self.assertEqual("codex", offered["codex:gpt-6.2-sol"])
+        self.assertEqual("claude", offered["claude:claude-opus-5-5"])
+        self.assertEqual(
+            [
+                {"tool": "claude", "label": "Claude Code", "stop": None},
+                {"tool": "codex", "label": "Codex", "stop": None},
+            ],
+            listed["tools"],
+        )
+        self.assertIsNone(listed["tools_stop"])
+        codex_run = state()
+        codex_listed = stage_models.view(codex_run, "/runs/r", "/ws", which=installed, environ={})
+        self.assertEqual(([], stage_models.CODEX_KEEPS), (codex_listed["tools"], codex_listed["tools_stop"]))
+        switched_off = stage_models.view(
+            kilo_run(),
+            "/runs/r",
+            "/ws",
+            resolve=TOOLS.__getitem__,
+            which=installed,
+            environ={"AUTOCODE_SECOND_VENDOR": "off"},
+        )
+        self.assertEqual([], switched_off["tools"], "the test suites' switch keeps real tools out of fixture runs")
+
+    def test_a_stage_moves_to_another_tool_and_back_and_every_other_stage_keeps_its_own(self):
+        run_state = kilo_run()
+        before = copy.deepcopy(run_state["settings"])
+        code, runner = self.apply(run_state, ["tester", "codex:gpt-6.2-sol", "high"])
+        self.assertEqual((0, None), (code, runner.rejected))
+        saved = runner.saved_state
+        tester = saved["settings"]["roles"]["tester"]
+        self.assertEqual(
+            ("opencode", "codex", "gpt-6.2-sol", "high"),
+            tuple(tester[k] for k in ("engine", "provider", "model", "reasoning_effort")),
+        )
+        self.assertEqual("codex", saved["settings"]["transport_identities"]["role:tester"]["provider"])
+        self.assertEqual(before["roles"]["builder"], saved["settings"]["roles"]["builder"])
+        self.assertNotIn("tester", saved["sessions"], "the stage's next launch starts fresh on the new tool")
+        event = saved["user_events"][-1]
+        self.assertEqual(
+            ("stage_models", "z-ai/glm-5.3", "gpt-6.2-sol", {"from": "kilocode", "to": "codex"}),
+            (event["via"], event["from"], event["to"], event["tool"]),
+        )
+        role_transport.validate(saved["settings"])
+        self.assertEqual(before, quota_route.unassigned(saved, saved["settings"]))
+        # Listed again, the stage's own tool is now Codex: its models are bare and Kilo's are named.
+        self.assertEqual(("codex", "gpt-6.2-sol"), (stage_models.tool(saved["settings"], "tester"), "gpt-6.2-sol"))
+        self.assertIn("already runs", stage_models.refusal(saved, "tester", "gpt-6.2-sol", "high"))
+        self.assertIn("already runs", stage_models.refusal(saved, "tester", "codex:gpt-6.2-sol", "high"))
+        back_code, back = self.apply(copy.deepcopy(saved), ["tester", "kilocode:z-ai/glm-5.3", "high"])
+        self.assertEqual((0, None), (back_code, back.rejected))
+        returned = back.saved_state["settings"]
+        self.assertEqual("kilocode", returned["roles"]["tester"]["provider"])
+        self.assertNotIn("role:tester", returned.get("transport_identities") or {})
+
+    def test_the_builder_and_tester_move_together_to_the_new_defaults(self):
+        code, runner = self.apply(
+            kilo_run(), ["builder", "claude:claude-sonnet-5-5", "default"], ["tester", "codex:gpt-6.2-sol", "high"]
+        )
+        self.assertEqual((0, None), (code, runner.rejected))
+        roles = runner.saved_state["settings"]["roles"]
+        self.assertEqual(("claude", "codex"), (roles["builder"]["provider"], roles["tester"]["provider"]))
+
+    def test_a_move_a_launch_would_refuse_saves_nothing(self):
+        TOOLS["gemini"] = _Tool("gemini", ["gemini-3-pro"], signed_in=False)
+        self.addCleanup(TOOLS.pop, "gemini")
+        codex_engine = state()
+        cases = (
+            (kilo_run(), ["tester", "codex:gpt-9", "high"], "codex does not list gpt-9"),
+            (kilo_run(), ["tester", "gemini:gemini-3-pro", "high"], "cannot take the Tester here"),
+            (kilo_run(), ["tester", "nosuch:model", "high"], ""),
+            (codex_engine, ["tester", "claude:claude-opus-5-5", "high"], stage_models.CODEX_KEEPS),
+        )
+        for run_state, pick, refused in cases:
+            with self.subTest(pick=pick[1]):
+                saved = copy.deepcopy(run_state)
+                code, runner = self.apply(run_state, pick)
+                self.assertEqual(2, code)
+                self.assertIn(refused, runner.rejected)
+                self.assertIsNone(runner.saved_state)
+                self.assertEqual(saved, run_state)
 
 
 if __name__ == "__main__":

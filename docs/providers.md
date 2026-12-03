@@ -960,10 +960,12 @@ models all passed earlier in the run is not probed again. A pass on one tool
 never counts for the same model on another. Independent verification and all
 ordinary approval, evidence and completion gates still apply.
 
-The binding is immutable once the run starts, with one exception: at a quota stop, AutoCode
+`--role-transport` is refused once the run starts. A started run's binding changes in two ways,
+each saved the same way and checked as a launch is: at a quota stop, AutoCode
 moves the stopped role to the next signed-in tool itself, or the answer
-`--answer route-ROLE=TOOL:MODEL` moves it when none can, saved the same way
-([Models](models.md#when-a-roles-quota-runs-out)). Do not repeat `--role-transport`
+`--answer route-ROLE=TOOL:MODEL` moves it when none can
+([Models](models.md#when-a-roles-quota-runs-out)); and between stages, the person moves a stage
+with `--stage-model STAGE TOOL:MODEL EFFORT` ([Changing a started run's models](models.md#changing-a-started-runs-models)). Do not repeat `--role-transport`
 when advancing or reattaching with `TaskRun`; pass it in `start_options` only.
 A missing or mismatched saved identity cannot fall back to the default tool.
 Changes to a bound config fingerprint, executable path or version pause rather than move its

@@ -133,7 +133,10 @@ def guard(args, state: RunState):
     settings = state.get("settings")
     selected = getattr(args, "role_transport", None)
     if selected and (settings or state.get("sessions") or state.get("history")):
-        raise ValueError("--role-transport is only available when starting a new run; saved tools are immutable")
+        raise ValueError(
+            "--role-transport is only available when starting a new run; to move a started run's stage to "
+            "another connected tool, use --stage-model STAGE TOOL:MODEL EFFORT between stages"
+        )
     if selected and getattr(args, "replay_recording", None):
         raise ValueError("--role-transport cannot combine with recorded replay")
     if enabled(settings) and getattr(args, "accept_transport_change", False):
@@ -308,10 +311,11 @@ def split_answer(model):
 
 
 def rebind(settings, role, provider, identity):
-    """Move one saved role to ``provider`` at a quota stop the person answered (owner decision 2026-11-16).
+    """Move one saved role to ``provider`` (owner decision 2026-11-16; #4445).
 
-    The run's tools are otherwise immutable once it starts (``guard``). Here the person named a model on
-    another connected tool for a role whose quota ran out, so this writes the same binding ``configure``
+    The run's tools are otherwise fixed once it starts (``guard``). Here a quota stop moved the role, or the
+    person named a model on another connected tool for it between stages (``--stage-model STAGE
+    TOOL:MODEL EFFORT``), so this writes the same binding ``configure``
     writes at launch: the role's route on the facade engine and its tool identity, or neither when the
     role returns to the run's own tool. No other role's binding changes.
     """

@@ -7,6 +7,10 @@ it checks, and a level the model declares. An accepted change is saved as a reco
 ``route_assignment`` (via ``stage_models``) and drops the stage's session, so its next launch runs
 the new route fresh. It saves without launching anything and never changes the run's status.
 
+``MODEL`` may name another connected tool as ``TOOL:MODEL`` (#4445): the stage moves there with the binding a
+launch's ``--role-transport`` saves, checked by the same launch checks (``autocode_route_tool.bind``) and the
+tool's own sign-in check, and recorded on the assignment as its ``tool``. Every other stage keeps its tool.
+
 Like every step of autocode_run_actions.handle, it takes the invocation's arguments and ``decided``,
 returns an exit code to stop or None to go on, and calls the runner's own functions as runner.X.
 """
@@ -23,13 +27,17 @@ try:
     from . import autocode_quota_route as quota_route
     from . import autocode_role_transport as role_transport
     from . import autocode_route_fit as route_fit
+    from . import autocode_route_tool as route_tool
     from . import autocode_run_stage_models as stage_models
+    from . import autocode_second_vendor as second_vendor
     from . import autocode_verifier_independence as verifier_independence
 except ImportError:
     import autocode_quota_route as quota_route
     import autocode_role_transport as role_transport
     import autocode_route_fit as route_fit
+    import autocode_route_tool as route_tool
     import autocode_run_stage_models as stage_models
+    import autocode_second_vendor as second_vendor
     import autocode_verifier_independence as verifier_independence
 
 
@@ -55,25 +63,31 @@ def apply(runner, args, parser, state: RunState, state_path, run_dir, workspace,
         entries = _normalize_picks(picked)
         seen_roles: set[str] = set()
         validated: list[tuple[str, str, str, str | None]] = []
-        for role, model, effort in entries:
+        moves: dict[str, dict] = {}
+        for role, named, effort in entries:
             if role in seen_roles:
                 raise ValueError(f"Duplicate --stage-model for stage {role!r}; specify each stage once per command")
             seen_roles.add(role)
-            problem = stage_models.refusal(candidate, role, model, effort)
+            problem = stage_models.refusal(candidate, role, named, effort)
             if problem:
                 raise ValueError(problem)
+            tool, model = stage_models.split(candidate, role, named)
+            if tool is not None:
+                moves[role] = _move(runner, candidate, role, tool, model, workspace)
             level = stage_models.effort_level(effort)
             _check_level(candidate, role, model, effort, level)
             quota_route.validate(
                 candidate,
                 role,
                 model,
-                configured_tool=getattr(runner.opencode, "CONFIGURED", False),
+                configured_tool=moves[role]["configured"]
+                if role in moves
+                else getattr(runner.opencode, "CONFIGURED", False),
                 cross_check=None,
                 job=stage_models.label(role),
                 allow_unchanged=True,
             )
-            if quota_route.engine(candidate["settings"], role) == "opencode":
+            if role not in moves and quota_route.engine(candidate["settings"], role) == "opencode":
                 try:
                     facade = role_transport.adapter(candidate["settings"], role, runner.opencode, workspace)
                     facade.check_models({role: {"model": model}}, workspace)
@@ -97,6 +111,7 @@ def apply(runner, args, parser, state: RunState, state_path, run_dir, workspace,
                 via=stage_models.VIA,
                 attempt={"pause_status": candidate.get("status"), "role": role},
                 effort=level,
+                tool=moves[role]["binding"] if role in moves else None,
             )
             event = candidate["user_events"][-1]
             candidate["settings"].setdefault("route_origins", {})[role] = route_fit.USER_EXPLICIT
@@ -134,11 +149,34 @@ def apply(runner, args, parser, state: RunState, state_path, run_dir, workspace,
     except (ValueError, KeyError) as error:
         return runner.status_command.reject_input(runner, state, workspace, run_dir, error)
     for role, model, effort, record in applied:
+        moved = record.get("tool")
+        was = f"{record['from']} on {_label(moved['from'])}" if moved else record["from"]
         print(
-            f"The {stage_models.label(role)} now runs {model} at {effort} in this run (was {record['from']}); "
-            "its next launch uses it. Saved; no agent launched."
+            f"The {stage_models.label(role)} now runs {model}{' on ' + _label(moved['to']) if moved else ''} "
+            f"at {effort} in this run (was {was}); its next launch uses it. Saved; no agent launched."
         )
     return 0
+
+
+def _label(tool: str) -> str:
+    return stage_models._choices().BACKEND_LABELS.get(tool, tool)
+
+
+def _move(runner, state: RunState, role: str, tool: str, model: str, workspace) -> dict:
+    """``{"binding", "configured"}`` for moving ``role`` to ``tool``, checked as a launch checks it; ValueError if not.
+
+    The tool's own sign-in check runs first (no model call), as for the second vendor and a quota move, so a
+    tool that cannot sign in here is refused now rather than at the stage's next launch.
+    """
+    settings = state["settings"]
+    if settings.get("engine") != "opencode":
+        raise ValueError(stage_models.CODEX_KEEPS)
+    if tool != (settings.get("provider") or "opencode"):
+        try:
+            second_vendor.signed_in(route_tool.providers.resolve(tool), {role: model}, workspace)
+        except (ValueError, RuntimeError, OSError) as error:
+            raise ValueError(f"{_label(tool)} cannot take the {stage_models.label(role)} here: {error}") from None
+    return route_tool.bind(settings, role, settings["roles"][role], tool, model, runner.opencode, workspace)
 
 
 def _check_level(state: RunState, role: str, model: str, effort: str, level: str | None) -> None:
