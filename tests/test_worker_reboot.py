@@ -222,7 +222,7 @@ class RebootOracleTests(unittest.TestCase):
 
 class PreparationBudgetTests(unittest.TestCase):
     def test_actual_remaining_time_reserves_every_later_phase(self):
-        assigned = vm.preparation_allowance(1320, 485)
+        assigned = vm.preparation_allowance(1320, 485)  # a 22-minute cap with 485 seconds spent
         self.assertEqual(
             {"reboot_request": 45, "reboot": 300, "inspection": 135, "diagnostics": 45, "cleanup": 15},
             assigned["reserves"],
@@ -709,14 +709,18 @@ class CoordinatorSafetyTests(unittest.TestCase):
                 self.assertEqual("passed", phases["outcome"])
             if elapsed_before_prepare is not None:
                 assigned = json.loads((evidence / "preparation-budget.json").read_text())
-                self.assertEqual(0.0 if no_budget else 295.0, assigned["ssh_seconds"])
-                self.assertEqual(0.0 if no_budget else 280.0, assigned["guest_seconds"])
+                # What remains of the coordinator's cap after the 540 reserved seconds, less 15 for transport.
+                left = vm.COORDINATOR_SECONDS - elapsed_before_prepare - 540
+                self.assertEqual(0.0 if no_budget else left, assigned["ssh_seconds"])
+                self.assertEqual(0.0 if no_budget else left - 15, assigned["guest_seconds"])
 
     def test_invalid_baseline_preserves_captured_preparation_progress(self):
         self.completed_fixture_with_cleanup(fails=False, invalid_baseline=True)
 
     def test_exhausted_preparation_budget_never_starts_prepare(self):
-        self.completed_fixture_with_cleanup(fails=False, elapsed_before_prepare=900.0, no_budget=True)
+        # Less than the reserved 540 seconds plus transport remain.
+        elapsed = float(vm.COORDINATOR_SECONDS - 540)
+        self.completed_fixture_with_cleanup(fails=False, elapsed_before_prepare=elapsed, no_budget=True)
 
     def test_preparation_uses_actual_remaining_budget(self):
         self.completed_fixture_with_cleanup(fails=False, elapsed_before_prepare=485.0)

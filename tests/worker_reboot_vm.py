@@ -28,7 +28,9 @@ BOOT = Path("/proc/sys/kernel/random/boot_id")
 GUEST = "/opt/autocode"
 USER = "autocode"
 ACCELERATOR = "tcg"
-COORDINATOR_SECONDS = 22 * 60
+# 32 minutes since 2026-12-03 (#4380): the guest reached the held Tester 364 seconds into a 372-second
+# preparation allowance under 22, as the fixture task now runs more stages before its Tester.
+COORDINATOR_SECONDS = 32 * 60
 RESERVES = {"reboot_request": 45, "reboot": 300, "inspection": 135, "diagnostics": 45, "cleanup": 15}
 TRANSPORT_SECONDS = 15
 TRACE_FIELDS = {

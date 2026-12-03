@@ -48,7 +48,7 @@ gh workflow run worker-reboot.yml --ref REVIEWED_PINNED_BRANCH
 The workflow's exact advancing command is:
 
 ```sh
-timeout --signal=TERM --kill-after=15s 22m \
+timeout --signal=TERM --kill-after=15s 32m \
   .venv/bin/python -m tests.worker_reboot_vm \
   --image "$RUNNER_TEMP/autocode-c4-noble-amd64.img"
 ```
@@ -65,7 +65,7 @@ download a disk image, boot a VM or reboot any system.
 
 One QEMU process receives 2 virtual CPUs, 2 GiB RAM and a 12 GiB copy-on-write
 guest disk. The 593 MB published image is read-only backing storage. The job
-has a 30 minute limit; the coordinator has a 22 minute external timeout.
+has a 45 minute limit; the coordinator has a 32 minute external timeout.
 Individual bounds are 300 seconds for initial SSH, 600 for cloud-init, a
 preparation allowance derived from the actual remaining global time, 45 seconds
 for the guarded reboot request plus 300 for reconnect, and 45 for each of three
@@ -83,7 +83,9 @@ No model account, provider credential or repository-write token is copied.
 
 ## Preparation deadline and failure observations
 
-The 22-minute coordinator cap and 30-minute job cap remain fixed. Before starting
+The 32-minute coordinator cap and 45-minute job cap remain fixed. They were 22 and 30 until
+2026-12-03 (#4380): the guest then reached the held Tester 364 seconds into a 372-second preparation
+allowance, since the fixture task runs more stages before its Tester than it did in October. Before starting
 preparation, the coordinator reserves these later obligations:
 
 | Obligation | Reserved seconds |
