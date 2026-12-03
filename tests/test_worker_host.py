@@ -1132,6 +1132,7 @@ class PersistentHost(unittest.TestCase):
         # finished is replayed, and the task completes. A hold not yet reached is lifted so it can't block.
         for ready, _gate in self.gates.values():
             ready.touch(exist_ok=True)
+        print("S5 CLEANUP EVIDENCE " + json.dumps(self.cleanup_evidence(), default=str), file=sys.stderr)
         done = self.finish()
         self.assertTrue((done.get("delivery") or {}).get("verified_complete"), summary(done))
         finished = ("requirements_gather", "draft_plan", "review_plan", "builder")
@@ -1149,6 +1150,25 @@ class PersistentHost(unittest.TestCase):
             interrupted={key: interrupted.get(key) for key in ("status", "needs", "controller", "pause", "recovery")},
             custody=self.custody(),
         )
+
+    def cleanup_evidence(self):
+        """Diagnostic only: what the interrupted attempt's own cleanup proof reads, for the job log."""
+        import autocode_interrupted_review_proof as review_proof
+        import autocode_supervision as supervision
+
+        state = json.loads((Path(self.run.run_dir) / "state.json").read_text())
+        record = state.get("active_stage") or {}
+        try:
+            observed = supervision.observe(record.get("supervision"))
+            settled = review_proof.proof(state, self.workspace, observed)
+        except Exception as error:  # noqa: BLE001 - a diagnostic reports whatever stopped it
+            return {"error": repr(error)}
+        return {
+            "stage": record.get("stage"),
+            "observed": observed,
+            "proof": None if settled is None else settled["cleanup"],
+            "execution": state.get("execution"),
+        }
 
     def test_s6_a_host_without_a_reachable_user_manager_explains_itself_and_keeps_owned_runs(self):
         unsupported = {**self.env, "WORKER_SSH_UNSET": "XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS"}
