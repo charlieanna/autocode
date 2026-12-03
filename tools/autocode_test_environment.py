@@ -124,6 +124,67 @@ def run_python(state: RunState | None, workspace) -> str:
     return recorded_python(state.get("settings"), project) or python_for(project)
 
 
+def is_virtualenv_python(python_path: str | Path | None) -> bool:
+    """True when ``python_path`` names an interpreter inside a Python virtualenv directory."""
+    if not python_path:
+        return False
+    path = Path(python_path)
+    parent = path.parent
+    return parent.name in ("bin", "Scripts") and (
+        parent.parent.name in (".venv", "venv") or (parent.parent / "pyvenv.cfg").is_file()
+    )
+
+
+def resolved_project_python(state: RunState | None, workspace) -> str | None:
+    """The project's recorded or virtualenv Python interpreter (#4488), or None when none is configured."""
+    if not workspace:
+        return None
+    state = state or {}
+    project = state.get("project_workspace") or workspace
+    if not Path(project).is_dir():
+        return None
+    return recorded_python(state.get("settings"), project) or virtualenv_python(project)
+
+
+def resolved_command_programs(state: RunState | None, workspace) -> dict[str, str]:
+    """Map bare ``python``/``python3`` and relative ``.venv/bin/<prog>`` / ``venv/bin/<prog>`` to resolved binaries.
+
+    Built on ``resolved_project_python`` and ``dependency_roots`` so planning, admission and proofs read one answer.
+    """
+    python = resolved_project_python(state, workspace)
+    if not python:
+        return {}
+    programs = {"python": python, "python3": python}
+    if not is_virtualenv_python(python):
+        return programs
+    bin_dir = Path(python).parent
+    venv_names = (bin_dir.parent.name,) if bin_dir.parent.name in (".venv", "venv") else (".venv", "venv")
+    for venv_name in venv_names:
+        programs[f"{venv_name}/bin/python"] = python
+        programs[f"{venv_name}/bin/python3"] = python
+    with contextlib.suppress(OSError):
+        for entry in sorted(bin_dir.iterdir(), key=lambda p: p.name):
+            if entry.name in ("python", "python3"):
+                continue
+            if entry.is_file() and os.access(entry, os.X_OK):
+                for venv_name in venv_names:
+                    programs.setdefault(f"{venv_name}/bin/{entry.name}", str(entry))
+    for root in dependency_roots(workspace):
+        for venv_name in (".venv", "venv"):
+            candidate_bin = root / venv_name / "bin"
+            if not candidate_bin.is_dir():
+                continue
+            with contextlib.suppress(OSError):
+                for entry in sorted(candidate_bin.iterdir(), key=lambda p: p.name):
+                    if entry.is_file() and os.access(entry, os.X_OK):
+                        key = f"{venv_name}/bin/{entry.name}"
+                        if entry.name in ("python", "python3"):
+                            programs.setdefault(key, python)
+                        else:
+                            programs.setdefault(key, str(entry))
+    return programs
+
+
 def _owned_private_dir(path: Path) -> bool:
     """True when path is a real directory owned by the current POSIX user with mode 0700."""
     try:

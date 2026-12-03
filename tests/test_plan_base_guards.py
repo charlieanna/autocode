@@ -150,6 +150,57 @@ class InstallTests(WorkspaceCase):
         lifecycle.install_draft(current, copy.deepcopy(draft), origin="planner_draft")
         self.assertEqual([], self.corrections(current))
 
+    def test_original_test_files_uses_git_grep_and_skips_unrelated_test_files(self):
+        # #4487: looking up named guards uses git grep -I -l -z -F on base and only reads matching files.
+        for idx in range(5):
+            (self.root / "tests" / f"test_extra_{idx}.py").write_text("import unittest\n")
+        git = ["git", "-C", str(self.root), "-c", "user.email=a@example.com", "-c", "user.name=a"]
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-qm", "more tests"], check=True)
+        head = subprocess.run(
+            ["git", "-C", str(self.root), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+        ).stdout.strip()
+        real_read = base_guards.verify._read_git
+        calls = []
+
+        def spy_read(workspace, *args, **kwargs):
+            calls.append(args)
+            return real_read(workspace, *args, **kwargs)
+
+        with patch.object(base_guards.verify, "_read_git", side_effect=spy_read):
+            matched = base_guards.original_test_files(self.root, head, names=["test_add"])
+            none_matched = base_guards.original_test_files(self.root, head, names=["test_nonexistent_guard_name"])
+        self.assertEqual(["tests/test_calc.py"], list(matched))
+        self.assertEqual({}, none_matched)
+        shown = [args for args in calls if args and args[0] == "show"]
+        self.assertEqual([("show", f"{head}:tests/test_calc.py")], shown)
+
+    def test_install_draft_records_plan_checks_phase_timing_and_publishes_deferred_runner_progress(self):
+        # #4487: plan_checks records a phase_timing span and publishes live active_runner_check progress.
+        import autocode_runner_check as runner_check
+
+        current = self.state()
+        run_dir = self.root / ".autocode" / "runs" / "r1"
+        run_dir.mkdir(parents=True)
+        persisted = []
+
+        def save(path, payload):
+            persisted.append(copy.deepcopy(payload.get("active_runner_check")))
+
+        with runner_check.track(current, run_dir, "draft_plan", "Checking the completed report", save, deferred=True):
+            lifecycle.install_draft(
+                current,
+                plan("guard: test_subtraction_of_zero"),
+                origin="planner_draft",
+                record={"stage": "draft_plan"},
+            )
+        phases = [row["provenance"]["phase"] for row in current.get("efficiency_observations", [])]
+        self.assertIn("plan_checks", phases)
+        self.assertTrue(
+            any(item and item.get("phase") == "plan_base_guards" for item in persisted),
+            persisted,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

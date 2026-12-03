@@ -290,6 +290,33 @@ class AmbiguityAuditTests(unittest.TestCase):
         self.state["workspace"] = str(empty)
         self.assertEqual([], audit.correct(self.state, report), "nothing to read, nothing to relabel")
 
+    def test_context_grounded_assumption_id_is_accepted_in_audit_without_open_question(self):
+        # #4481: when outer_agent_context settles a dimension, Requirements records a proposed_assumptions
+        # entry grounded in outer_agent_context and cites its id in ambiguity_audit instead of open_questions.
+        report = copy.deepcopy(self.report)
+        report["open_questions"] = []
+        report["proposed_assumptions"] = [
+            {
+                "id": "A1",
+                "text": "Empty input prints [] and exits 0.",
+                "kind": "decision",
+                "category": "behavior",
+                "convention_ref": "outer_agent_context",
+                "rationale": "Settled in outer session.",
+                "supports": ["R1"],
+            }
+        ]
+        report[audit.FIELD]["inputs_and_edge_cases"] = entry("specified_in_source", "A1")
+        # Without outer_agent_context on the run, citing A1 is refused.
+        self.assertIn("cites A1", self.problems(report) or "")
+        # With outer_agent_context, citing A1 passes; citing bare outer_agent_context without an assumption is refused.
+        self.state["settings"] = {"agent_context": "Person: Empty input prints [] and exits 0."}
+        self.assertIsNone(self.problems(report))
+        bare = copy.deepcopy(report)
+        bare["proposed_assumptions"] = []
+        bare[audit.FIELD]["inputs_and_edge_cases"] = entry("specified_in_source", "outer_agent_context")
+        self.assertIn("proposed_assumptions", self.problems(bare) or "")
+
 
 if __name__ == "__main__":
     unittest.main()

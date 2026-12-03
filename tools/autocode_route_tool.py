@@ -54,7 +54,7 @@ def bind(settings: dict, role: str, route: dict, tool: str, model: str, fallback
     except (ValueError, RuntimeError, OSError) as error:
         raise ValueError(f"{tool} is not a connected tool: {error}") from None
     configured = bool(getattr(facade, "CONFIGURED", False))
-    if tool != own and not configured:
+    if tool != own and not configured and tool != "opencode":
         raise ValueError(
             f"{tool} is not a connected tool with its own sign-in; name a tool from `autocode connections`"
         )

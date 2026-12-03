@@ -311,7 +311,12 @@ def recorded_worker_state(record):
     return {"checked": False, "alive": None, "live_pids": []}
 
 
+MAX_RETIRED_KNOWN = 64
+
+
 class ProcessTree:
+    max_retired_known = MAX_RETIRED_KNOWN
+
     def __init__(self, pid, checkpoint, *, excluded=(), groups=(), sessions=(), session_admissions=()):
         self.pid = pid
         self.known = {}
@@ -571,22 +576,48 @@ class ProcessTree:
         self.checkpoint(list(self.known.values()))
         return self.known[self.pid]
 
+    def _protected_pids(self) -> set[int]:
+        return set()
+
+    def active_inventory(self) -> list[dict]:
+        """Known rows not yet confirmed exited, keeping signal/liveness sweeps O(live + leaders)."""
+        return [row for pid, row in self.known.items() if self._finished.get(pid) != row]
+
+    def _prune_retired(self) -> None:
+        limit = self.max_retired_known
+        if len(self._finished) <= limit:
+            return
+        protected = (
+            {self.pid} | set(self.groups) | set(self.sessions) | set(self.session_admissions) | self._protected_pids()
+        )
+        evictable = [pid for pid, row in self._finished.items() if pid not in protected and self.known.get(pid) == row]
+        excess = len(evictable) - limit
+        if excess <= 0:
+            return
+        for pid in evictable[:excess]:
+            self._finished.pop(pid, None)
+            self.known.pop(pid, None)
+
     def sample(self, *, initial=False, notify=True, retire_empty=True):
         self.known = {pid: row for pid, row in self.known.items() if self._included(row)}
+        self._finished = {pid: row for pid, row in self._finished.items() if pid in self.known and self._included(row)}
         # Bind a missing observation to the birth we actually queried, even if
         # another admission replaces that PID while the native read is pending.
         probes = {pid: dict(row) for pid, row in self.known.items() if self._finished.get(pid) != row}
         table = process_table(set(probes) | {self.pid} | set(self.groups) | set(self.sessions))
         # process_table raises on denied or uncertain reads; only an observed
         # disappearance retires a probe. Root/group/session leases stay fresh.
-        self._finished.update({pid: row for pid, row in probes.items() if pid not in table})
+        self._finished.update(
+            {pid: row for pid, row in probes.items() if pid not in table or not matches(row, table.get(pid))}
+        )
         table = {pid: row for pid, row in table.items() if self._included(row)}
         retained = self._retained_groups(table)
         sessions = self._retained_sessions(table)
         pending = {pid for pid, record in self.session_admissions.items() if matches(record["creator"], table.get(pid))}
         if self.pid in table and self.pid not in self.known:
             self.known[self.pid] = identity(table[self.pid])
-        owned = {pid for pid, saved in self.known.items() if matches(saved, table.get(pid))}
+            probes[self.pid] = dict(self.known[self.pid])
+        owned = {pid for pid, saved in probes.items() if matches(saved, table.get(pid))}
         covered = set()
         for pid in sorted(owned, key=lambda value: value != self.pid):
             if pid in covered or table[pid]["state"].startswith("Z"):
@@ -656,12 +687,15 @@ class ProcessTree:
             if not added:
                 break
             owned.update(added)
+        for pid in owned:
+            self._finished.pop(pid, None)
         updated = {**self.known, **{pid: identity(table[pid]) for pid in owned}}
         changed = updated != self.known
         self.known = updated
+        self._prune_retired()
         if notify and (initial or changed):
             self.checkpoint(list(self.known.values()))
-        return live_processes(list(self.known.values()), table)
+        return live_processes(self.active_inventory(), table)
 
     def signal(self, rows, sig):
         # Recheck birth identity immediately before a signalling batch.

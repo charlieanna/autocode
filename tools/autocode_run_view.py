@@ -1300,14 +1300,18 @@ def workflow_result(state: RunState):
     return None
 
 
-def _route(question: dict) -> dict:
+def _route(question: dict, settings: dict | None = None) -> dict:
     """``needs.route``: a role's model question after a quota stop or a content-filter refusal (#184, #463)."""
+    role = question["route_role"]
+    engine = question.get("engine")
+    if engine == "opencode" and isinstance(settings, dict):
+        engine = quota_route.role_route.provider(settings, role)
     route = {
         "question_id": question["id"],
-        "role": question["route_role"],
+        "role": role,
         "job": question.get("job"),
         "current_model": question.get("current_model"),
-        "engine": question.get("engine"),
+        "engine": engine,
         "cause": question.get("cause", "quota"),
         "stopped_model": question.get("stopped_model"),
     }
@@ -1724,7 +1728,7 @@ def needs(
                     "kind": "continue",
                     "stage": failure["stage"],
                     "job_retry_token": failure["job_retry_token"],
-                    "route": _route(route) if isinstance(route, dict) else None,
+                    "route": _route(route, state.get("settings")) if isinstance(route, dict) else None,
                     "replay_job": True,
                     "action": shell_join(flags),
                     "reason": "Continuing the recorded job action.",
@@ -1745,7 +1749,7 @@ def needs(
         # new token for the exact retry. Same shape as the answer need's ``route``.
         route = quota_route.job_question(state)
         if known_source and isinstance(route, dict):
-            need["route"] = _route(route)
+            need["route"] = _route(route, state.get("settings"))
             # Authentication and timeouts also offer an unchanged retry after the underlying problem clears.
             if need["kind"] == "retry_job" and (
                 route_required
@@ -1854,7 +1858,7 @@ def needs(
             for question in questions
         ]
         if route:
-            answer["route"] = _route(route)
+            answer["route"] = _route(route, state.get("settings"))
         elif answer.get("resolver_scope") in ("blocker", "operational_exhaustion"):
             # Not a requirements question: the CLI refuses --answer here and takes the
             # operational response (#675). The route question above is the one exception.
@@ -1881,7 +1885,7 @@ def needs(
                 "kind": "answer",
                 "reason": state.get("stop_reason") or status,
                 "questions": [_question_view(asked, route=True)],
-                "route": _route(asked),
+                "route": _route(asked, state.get("settings")),
             }
     if status == effort_question.STATUS:
         # A level a person named that the model does not declare (#2057): the question is derived

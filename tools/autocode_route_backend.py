@@ -21,6 +21,10 @@ def provider(settings, role=None):
     if engine != "opencode":
         return engine
     named = ((settings.get("roles") or {}).get(role) or {}).get("provider")
+    if named == "opencode" and role:
+        bound = ((settings.get("transport_identities") or {}).get(f"role:{role}") or {}).get("provider")
+        if bound == "opencode":
+            return "opencode"
     if named not in (None, "openai", "opencode"):
         return named
     return settings.get("provider") or "opencode"

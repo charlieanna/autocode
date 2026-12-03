@@ -43,6 +43,7 @@ try:
     from . import autocode_role_transport as role_transport
     from . import autocode_roles as roles
     from . import autocode_run_status as run_status
+    from . import autocode_runner_check as runner_check
     from . import autocode_stage_roles as stage_roles
     from . import autocode_test_environment as test_environment
     from . import autocode_tool_admission as tool_admission
@@ -55,6 +56,7 @@ except ImportError:
     import autocode_role_transport as role_transport
     import autocode_roles as roles
     import autocode_run_status as run_status
+    import autocode_runner_check as runner_check
     import autocode_stage_roles as stage_roles
     import autocode_test_environment as test_environment
     import autocode_tool_admission as tool_admission
@@ -96,6 +98,7 @@ def refusals(workspace, body, environment=None) -> list[tuple[str, str, str]]:
     rows = _criterion_commands(body)
     key = (str(workspace), tuple(rows), environment.get("PATH", ""))
     if key not in _ANSWERS:
+        runner_check.report_progress("Checking planned tool commands", phase="plan_tool_admission")
         _ANSWERS[key] = _refused(workspace, rows, environment)
     return list(_ANSWERS[key])
 

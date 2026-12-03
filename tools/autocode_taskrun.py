@@ -34,6 +34,8 @@ try:
     from .autocode_captured_process import ProcessError
     from .autocode_captured_process import run as run_captured
     from .autocode_control_tokens import private_command
+    from .autocode_source_log import CONVERSATION_HEADER as CONVERSATION_HEADER
+    from .autocode_source_log import PERSON_HEADER as PERSON_HEADER
 except ImportError:
     import autocode_capability_startup as capability_startup
     import autocode_conversation_session as conversation_session
@@ -45,6 +47,8 @@ except ImportError:
     from autocode_captured_process import ProcessError
     from autocode_captured_process import run as run_captured
     from autocode_control_tokens import private_command
+    from autocode_source_log import CONVERSATION_HEADER as CONVERSATION_HEADER
+    from autocode_source_log import PERSON_HEADER as PERSON_HEADER
 
 AUTOCODE = (sys.executable, str(Path(__file__).resolve().parent / "autocode.py"))
 # How long the pull-request step (`autocode pr --open`: a push and GitHub calls) may take.

@@ -97,7 +97,7 @@ def discussion_context(state: RunState) -> dict:
 
 def context(state: RunState) -> dict:
     """The JSON-serializable public inputs ``faults`` needs, taken from the run state."""
-    return {
+    ctx = {
         **discussion_context(state),
         "coverage_checklist": [str(item) for item in requirement_cues.coverage_checklist(state)],
         "audit_source_ids": sorted(ambiguity_audit.source_ids(state, {})),
@@ -105,6 +105,9 @@ def context(state: RunState) -> dict:
         "workspace": str(state.get("workspace") or ""),
         "has_inventory": not code_citations.greenfield(state),
     }
+    if outer := assumption_ledger.agent_context_for(state):
+        ctx["agent_context"] = outer
+    return ctx
 
 
 def discussion_faults(report: dict, ctx: dict) -> list[str]:
@@ -143,6 +146,7 @@ def faults(report: dict, ctx: dict, *, cite=None, catalog_ok=None) -> list[str]:
             return code_citations.citation_problem(root, ref, field)
 
     found: list[str] = []
+    outer_context = ctx.get("agent_context") if isinstance(ctx.get("agent_context"), str) else None
     if "audit_source_ids" in ctx:
         # The same mechanical ref-kind relabel admission applies before its gate (#3975), so
         # report-check and a rejection's fault list give one answer with admission (#3865).
@@ -151,12 +155,14 @@ def faults(report: dict, ctx: dict, *, cite=None, catalog_ok=None) -> list[str]:
             sources=set(ctx["audit_source_ids"]),
             cite=cite if readable else None,
             catalog_ok=catalog_ok or (lambda ref: True),
+            agent_context_text=outer_context,
         )
         found += ambiguity_audit.problems(
             audit_report,
             sources=set(ctx["audit_source_ids"]),
             cite=cite if readable else None,
             catalog_ok=catalog_ok or (lambda ref: True),
+            agent_context_text=outer_context,
         )
     if readable and "input_refs" in ctx:
         # source_refs are held to require's line syntax, as admission holds them; then to ``cite`` (read evidence).
@@ -187,6 +193,7 @@ def faults(report: dict, ctx: dict, *, cite=None, catalog_ok=None) -> list[str]:
             known_req_ids,
             verify=(lambda ref: cite(ref, "convention_ref")) if readable else None,
             cites_person=lambda ref: ref in person_refs,
+            agent_context_text=outer_context,
         )
     found += discussion_faults(report, ctx)
     return found

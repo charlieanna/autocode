@@ -77,6 +77,8 @@ def ground(quote, sources) -> str | None:
                 span = _find_source_span(stripped, text)
                 if span:
                     return span
+    if quote.startswith("Person:"):
+        return ground(quote.removeprefix("Person:").lstrip(), sources)
     return None
 
 

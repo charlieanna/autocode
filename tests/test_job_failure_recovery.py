@@ -863,6 +863,41 @@ class JobRecoveryRouteTests(unittest.TestCase):
                     (stage, "PAUSED_OR_BLOCKED"), records.timeout_recovery_route({}, {"stage": stage, "role": "tester"})
                 )
 
+    def test_cross_tool_reroute_matches_job_retry_configuration(self):
+        # #4491: when quota_route.assign switches a stopped workflow job across tools (codex -> agy),
+        # route_configuration_matches accepts the updated provider + transport_identities so reroute()
+        # issues a valid retry token instead of leaving the job paused at PAUSED_JOB_FAILURE.
+        import autocode_job_failure as jf
+        import autocode_quota_route as qr
+
+        codex_id = {"engine": "codex", "identity_version": 1, "executable": "/usr/bin/codex", "config_sha256": "a" * 64}
+        agy_id = {"engine": "agy", "identity_version": 1, "executable": "/usr/bin/agy", "config_sha256": "b" * 64}
+        state = {
+            "status": "PAUSED_JOB_FAILURE",
+            "settings": {
+                "engine": "opencode",
+                "provider": "claude",
+                "roles": {
+                    "builder": {"engine": "opencode", "provider": "claude", "model": "claude-sonnet-5-5"},
+                    "acceptance_tester": {"engine": "opencode", "provider": "codex", "model": "gpt-6.2-sol"},
+                },
+                "transport_identities": {"role:acceptance_tester": {"provider": "codex", "identity": codex_id}},
+            },
+            "user_events": [],
+        }
+        failure = {"attempt_id": "001/acc-01", "configuration": jf.configuration(state)}
+        assignment = qr.assign(
+            state,
+            "acceptance_tester",
+            "gemini-4-neon",
+            at="2026-12-03T15:06:01Z",
+            via="runner",
+            attempt={"stage": "write_acceptance_tests", "attempt_id": "001/acc-01", "pause_status": qr.QUOTA_STATUS},
+            actor="runner",
+            tool={"provider": "agy", "identity": agy_id},
+        )
+        self.assertTrue(jf.retry_admission.route_configuration_matches(state, failure, assignment))
+
 
 if __name__ == "__main__":
     unittest.main()

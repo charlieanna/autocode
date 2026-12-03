@@ -46,6 +46,7 @@ try:
     from . import autocode_regression as regression
     from . import autocode_resolve_repair_job as resolve_repair_job
     from . import autocode_resolver_runtime as resolver_runtime
+    from . import autocode_route_recovery as route_recovery
     from . import autocode_run_spend as run_spend
     from . import autocode_runner_readiness as runner_readiness
     from . import autocode_setup_check_retry as setup_check_retry
@@ -87,6 +88,7 @@ except ImportError:
     import autocode_regression as regression
     import autocode_resolve_repair_job as resolve_repair_job
     import autocode_resolver_runtime as resolver_runtime
+    import autocode_route_recovery as route_recovery
     import autocode_run_spend as run_spend
     import autocode_runner_readiness as runner_readiness
     import autocode_setup_check_retry as setup_check_retry
@@ -477,6 +479,7 @@ def run(runner, args, state: RunState, state_path, run_dir, workspace, *, checko
             retry_authorization=getattr(args, "_failure_retry_authorization", None),
         )
         role, route_role = request.role, request.route_role
+        route_recovery.sync_before_launch(runner, current, run_dir, workspace, route_role, stage=stage)
         runner.rotate_if_needed(current, route_role, run_dir)
         prompt, metrics = request.prompt, request.metrics
         current["pending_context_metrics"] = metrics

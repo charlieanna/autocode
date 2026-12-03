@@ -104,13 +104,16 @@ class PolicyTests(unittest.TestCase):
         writable, denied = self.policy(platform="darwin")
         profile = agent_sandbox.seatbelt_profile(writable, denied, home=self.home)
         lines = profile.splitlines()
-        self.assertEqual(["(version 1)", "(allow default)"], lines[:2])
-        self.assertTrue(lines[2].startswith("(deny file-write* (require-not (require-any"))
-        self.assertIn(json.dumps(str(self.workspace)), lines[2])
-        self.assertIn(".claude\\\\.json(\\\\..*)?$", lines[2])
-        self.assertNotIn(json.dumps(str(self.home)) + ")", lines[2])
-        self.assertTrue(lines[3].startswith("(deny file-read* file-write* "))
-        self.assertIn(json.dumps(str(self.home / ".aws")), lines[3])
+        self.assertEqual(
+            ["(version 1)", "(allow default)", '(allow process-exec (literal "/bin/ps") (with no-sandbox))'],
+            lines[:3],
+        )
+        self.assertTrue(lines[3].startswith("(deny file-write* (require-not (require-any"))
+        self.assertIn(json.dumps(str(self.workspace)), lines[3])
+        self.assertIn(".claude\\\\.json(\\\\..*)?$", lines[3])
+        self.assertNotIn(json.dumps(str(self.home)) + ")", lines[3])
+        self.assertTrue(lines[4].startswith("(deny file-read* file-write* "))
+        self.assertIn(json.dumps(str(self.home / ".aws")), lines[4])
 
     def test_hosts_without_a_sandbox_and_codex_on_macos_are_refused(self):
         self.assertIn("this machine is win32", agent_sandbox.problem(platform="win32"))

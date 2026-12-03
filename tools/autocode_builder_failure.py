@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from .autocode_run_state import RunState
 
 try:
+    from . import autocode_agent_sandbox as agent_sandbox
     from . import autocode_builder_policy as policy
     from . import autocode_failure_classification as classification
     from . import autocode_retained_work as retained_work
@@ -31,6 +32,7 @@ try:
     from . import autocode_source_scope as source_scope
     from . import autocode_util as util
 except ImportError:
+    import autocode_agent_sandbox as agent_sandbox
     import autocode_builder_policy as policy
     import autocode_failure_classification as classification
     import autocode_retained_work as retained_work
@@ -426,7 +428,7 @@ def finalize(state: RunState, record, *, enabled):
 def _sandbox_exec_unavailable() -> str | None:
     try:
         probe = subprocess.run(
-            ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny file-write*)", "/bin/sh", "-c", ":"],
+            ["/usr/bin/sandbox-exec", "-p", agent_sandbox.READONLY_PROBE_PROFILE, "/bin/sh", "-c", ":"],
             capture_output=True,
             text=True,
             timeout=10,
@@ -464,8 +466,7 @@ def readonly_probe(command):
     reason = probe_containment_error()
     if reason:
         raise ValueError(reason)
-    profile = "(version 1)(allow default)(deny file-write*)"
-    return shlex.join(["/usr/bin/sandbox-exec", "-p", profile, "/bin/sh", "-c", command])
+    return shlex.join(["/usr/bin/sandbox-exec", "-p", agent_sandbox.READONLY_PROBE_PROFILE, "/bin/sh", "-c", command])
 
 
 def check_facts(checks, record, workspace, *, read_events):

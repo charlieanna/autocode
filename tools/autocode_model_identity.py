@@ -20,6 +20,12 @@ def identity(model):
     if len(parts) > 2:
         parts = parts[-2:]
     name = "/".join(parts)
+    for gateway in ("cursor-acp/", "github-copilot/"):
+        if name.startswith(gateway):
+            rest = name.removeprefix(gateway)
+            if rest.startswith(("gpt-", "claude-", "gemini-", "gemma-")) or re.match(r"^o\d+(?:$|-)", rest):
+                name = rest
+            break
     if name.startswith("openai/gpt-"):
         # Native Codex and OpenCode spell the same exact GPT tier differently, and a gateway
         # in front of that login does not make it a different model.

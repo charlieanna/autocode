@@ -34,6 +34,7 @@ if TYPE_CHECKING:
 
 try:
     from . import autocode_run_base as run_base
+    from . import autocode_runner_check as runner_check
     from . import autocode_source_binding as source_binding
     from . import autocode_test_cases as test_cases
     from . import autocode_test_environment as test_environment
@@ -42,6 +43,7 @@ try:
     from . import autocode_verify as verify
 except ImportError:
     import autocode_run_base as run_base
+    import autocode_runner_check as runner_check
     import autocode_source_binding as source_binding
     import autocode_test_cases as test_cases
     import autocode_test_environment as test_environment
@@ -67,13 +69,28 @@ def guards(body) -> list[dict]:
     return [case for case in test_cases.plan_cases(body) if case.get("kind") == "preserve" and case.get("test_name")]
 
 
-def original_test_files(workspace, base) -> dict[str, str]:
-    """Each test file of the original commit, by path, with its text."""
-    listed = verify._read_git(workspace, "ls-tree", "-r", "-z", "--name-only", base, check=True)
+def original_test_files(workspace, base, names=None) -> dict[str, str]:
+    """Each test file of the original commit (or those mentioning ``names``), by path, with its text."""
+    if names is not None:
+        patterns = list(dict.fromkeys(str(name) for name in names if name))
+        if not patterns:
+            return {}
+        grep_args = ["grep", "-I", "-l", "-z", "-F"]
+        for pattern in patterns:
+            grep_args.extend(["-e", pattern])
+        grep_args.extend([base, "--"])
+        matched = verify._read_git(workspace, *grep_args, check=False)
+        prefix = f"{base}:"
+        paths = [
+            part.removeprefix(prefix)
+            for part in matched.split("\0")
+            if part and verify.is_test_path(part.removeprefix(prefix))
+        ]
+    else:
+        listed = verify._read_git(workspace, "ls-tree", "-r", "-z", "--name-only", base, check=True)
+        paths = [part for part in listed.split("\0") if part and verify.is_test_path(part)]
     files = {}
-    for path in (part for part in listed.split("\0") if part):
-        if not verify.is_test_path(path):
-            continue
+    for path in paths:
         size = verify._read_git(workspace, "cat-file", "-s", f"{base}:{path}", check=False).strip()
         if not size.isdigit() or int(size) > MAX_FILE_BYTES:
             continue
@@ -132,6 +149,7 @@ def observe(state: RunState, body) -> list[dict]:
     base = str(base)
     key = (str(workspace), base, tuple((case["id"], case["test_name"]) for case in cases))
     if key not in _ANSWERS:
+        runner_check.report_progress("Checking planned guard tests on base", phase="plan_base_guards")
         try:
             _ANSWERS[key] = _observe(state, workspace, base, cases)
         except ERRORS:
@@ -140,7 +158,7 @@ def observe(state: RunState, body) -> list[dict]:
 
 
 def _observe(state: RunState, workspace: Path, base: str, cases: list[dict]) -> list[dict]:
-    texts = original_test_files(workspace, base)
+    texts = original_test_files(workspace, base, names=[case["test_name"] for case in cases])
     defined = {}
     for case in cases:
         files = sorted(path for path, text in texts.items() if _defines(text, case["test_name"]))

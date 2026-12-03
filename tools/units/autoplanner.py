@@ -1563,6 +1563,14 @@ def context(state: RunState, stage, state_path, *, response_schema=None):
         packet["previous_review"] = earlier
     if state["settings"].get("figma_file"):
         packet["figma_file"] = state["settings"]["figma_file"]
+    try:
+        from .. import autocode_test_environment as test_environment
+    except ImportError:
+        import autocode_test_environment as test_environment
+    if stage in CITATION_STAGES and (
+        project_python := test_environment.resolved_project_python(state, state.get("workspace"))
+    ):
+        packet["project_test_interpreter"] = project_python
     packet["user_events"] = packet_events.reference_repeats(
         state.get("user_events", []), packet.get("brief_feedback"), packet.get("saved_answers")
     )

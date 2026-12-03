@@ -317,55 +317,27 @@ def check_delegable(questions):
 normalize_assumption = assumption_ledger.normalize
 
 
-def validate_assumptions(rows, known_requirement_ids, *, verify=None, cites_person=lambda ref: False):
-    """Check a report's proposed_assumptions; the ledger decides who confirms each (#3603).
-
-    A protected choice is never an assumption, whatever ``kind`` the model gave it: it must be an
-    open decision question. Every structured assumption needs a rationale. An engineering convention
-    (``technical``) must cite a ``convention_ref`` verified against workspace code the stage read
-    (``verify``, bound to ``autocode_code_citations.verify_citation``, which accepts an empty
-    greenfield workspace with nothing to read), unless it cites a saved person event. User-visible
-    behavior (``behavior``, ``other``) is never silently inferred from code: ``unconfirmed`` keeps
-    it for the person's confirmation unless confirmed by id or citing a saved person event."""
+def validate_assumptions(
+    rows,
+    known_requirement_ids,
+    *,
+    verify=None,
+    cites_person=lambda ref: False,
+    agent_context_text: str | None = None,
+):
+    """Check a report's proposed_assumptions; the ledger decides who confirms each (#3603, #4481)."""
     if not isinstance(rows, list):
         raise ValueError("proposed_assumptions must be an array")
     normalized = [normalize_assumption(row) for row in rows]
-    structured = [row for row in normalized if not row["legacy"]]
-    seen_ids = set()
-    for row in structured:
-        if not row["text"].strip():
-            raise ValueError("Each structured assumption needs text")
-        if not row["id"] or not _ID_RE.fullmatch(row["id"]):
-            raise ValueError("Each structured assumption needs a stable id")
-        if row["id"] in seen_ids:
-            raise ValueError(f"Duplicate assumption id {row['id']}")
-        seen_ids.add(row["id"])
-        if row["category"] not in ASSUMPTION_CATEGORIES:
-            raise ValueError(f"Assumption {row['id']} has an invalid category")
-        if not set(row["supports"]) <= known_requirement_ids:
-            raise ValueError(f"Assumption {row['id']} supports an unknown requirement id")
-    for row in structured:
-        if row["category"] in NON_INFERABLE_CATEGORIES:
-            raise ValueError(
-                f"Assumption {row['id']} in category {row['category']} cannot be inferable or assumed "
-                "under any kind; it must be an open decision question"
-            )
-        ref = row["convention_ref"].strip()
-        if row["category"] in assumption_ledger.CONVENTION_CATEGORIES:
-            if not (ref and cites_person(ref)):
-                if verify is not None:
-                    failure = verify(ref)
-                    if failure is not None:
-                        raise ValueError(
-                            f"Assumption {row['id']} needs a convention_ref verified against read workspace code: "
-                            + failure
-                        )
-                elif not ref:
-                    raise ValueError(f"Assumption {row['id']} needs a convention_ref as evidence for the inference")
-        elif row["kind"] in ("inferable", "discoverable") and not ref:
-            raise ValueError(f"Assumption {row['id']} needs a convention_ref as evidence for the inference")
-        if not row["rationale"].strip():
-            raise ValueError(f"Assumption {row['id']} needs a rationale for the inference")
+    errors = assumption_ledger.problems(
+        rows,
+        known_requirement_ids,
+        verify=verify,
+        cites_person=cites_person,
+        agent_context_text=agent_context_text,
+    )
+    if errors:
+        raise ValueError(errors[0])
     return normalized
 
 
@@ -423,6 +395,7 @@ def check_requirement_handoff(state: RunState, report):
         seen,
         verify=assumption_ledger.verifier(state, "requirements_gather"),
         cites_person=assumption_ledger.cites_person(state),
+        agent_context_text=assumption_ledger.agent_context_for(state),
     )
     check_delegable(report.get("open_questions", []))
     requirement_retention.check(

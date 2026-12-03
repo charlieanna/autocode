@@ -88,8 +88,10 @@ try:
     from . import autocode_open_work as open_work
     from . import autocode_operational_change as operational_change
     from . import autocode_operational_settle as operational_settle
+    from . import autocode_phase_timing as phase_timing
     from . import autocode_plan_base_guards as plan_base_guards
     from . import autocode_plan_chat as plan_chat
+    from . import autocode_plan_interpreter as plan_interpreter
     from . import autocode_plan_retention as plan_retention
     from . import autocode_plan_test_suite as plan_test_suite
     from . import autocode_plan_tool_admission as plan_tool_admission
@@ -102,6 +104,7 @@ try:
     from . import autocode_resolver_recommendation as recommendation
     from . import autocode_review_routing as review_routing
     from . import autocode_risk_obligations as risk_obligations
+    from . import autocode_runner_check as runner_check
     from . import autocode_scope_question as scope_question
     from . import autocode_source_log as source_log
     from . import autocode_superseded_tests as superseded_tests
@@ -150,8 +153,10 @@ except ImportError:
     import autocode_open_work as open_work
     import autocode_operational_change as operational_change
     import autocode_operational_settle as operational_settle
+    import autocode_phase_timing as phase_timing
     import autocode_plan_base_guards as plan_base_guards
     import autocode_plan_chat as plan_chat
+    import autocode_plan_interpreter as plan_interpreter
     import autocode_plan_retention as plan_retention
     import autocode_plan_test_suite as plan_test_suite
     import autocode_plan_tool_admission as plan_tool_admission
@@ -164,6 +169,7 @@ except ImportError:
     import autocode_resolver_recommendation as recommendation
     import autocode_review_routing as review_routing
     import autocode_risk_obligations as risk_obligations
+    import autocode_runner_check as runner_check
     import autocode_scope_question as scope_question
     import autocode_source_log as source_log
     import autocode_superseded_tests as superseded_tests
@@ -509,6 +515,8 @@ def install_draft(state: RunState, body, *, origin, allow_legacy=False, changes=
     if not allow_legacy or any(key in body for key in BRIEF_FIELDS):  # a legacy body has no such box
         body = current_behavior.prepare_body(state, body, origin)
     merges = []
+    if origin not in UNAUTHORED_DRAFTS:
+        body = plan_interpreter.apply(state, body, origin=origin)
     if origin in PLANNER_DRAFT_ORIGINS and not body.get("open_blocking_questions"):
         # A milestone whose checkpoint the regression proof can never accept joins the next one that can (#3962);
         # an unsafe merge refuses the draft with the correction, which goes back to the Planner as a report repair.
@@ -542,10 +550,12 @@ def install_draft(state: RunState, body, *, origin, allow_legacy=False, changes=
     if queue_human and origin not in UNAUTHORED_DRAFTS:
         # A command the contained code stages would refuse (#4015), and a guard the original code contradicts,
         # are the Planner's to correct before approval.
-        for found in (plan_tool_admission.defect(state, body), plan_base_guards.defect(state, body)):
-            if found:
-                held = [q for q in body.get("open_blocking_questions") or [] if q.get("id") != found["id"]]
-                body = {**body, "open_blocking_questions": [*held, found]}
+        measured_stage = (record or {}).get("stage") if isinstance(record, dict) else None
+        with phase_timing.measure(state, "plan_checks", stage=measured_stage or origin):
+            for found in (plan_tool_admission.defect(state, body), plan_base_guards.defect(state, body)):
+                if found:
+                    held = [q for q in body.get("open_blocking_questions") or [] if q.get("id") != found["id"]]
+                    body = {**body, "open_blocking_questions": [*held, found]}
     previous = state.get("goal_contract")
     if previous:
         state.setdefault("contract_history", []).append(copy.deepcopy(previous))
@@ -1264,7 +1274,24 @@ def present(state: RunState, run_dir=None, *, details=True):
     if state.get("goal_contract"):
         # Advisory base-revision check (#676): runs the planned commands on the base revision once for each
         # distinct set of planned examples; render() only reads what this recorded.
-        base_examples.check(state)
+        if base_examples.needs_check(state):
+            with phase_timing.measure(state, "plan_base_examples", stage="goal_approval"):
+                if runner_check.PROGRESS.get() is not None:
+                    runner_check.report_progress("Checking planned base-revision examples", phase="plan_base_examples")
+                    base_examples.check(state)
+                elif run_dir is not None and Path(run_dir).is_dir():
+                    with runner_check.track(
+                        state,
+                        run_dir,
+                        "goal_approval",
+                        "Checking planned base-revision examples",
+                        s.atomic_json,
+                    ):
+                        base_examples.check(state)
+                else:
+                    base_examples.check(state)
+        else:
+            base_examples.check(state)
     rendered = render(state, run_dir, details=details)
     interaction_timing.presented(state, public, at=s.now())
     return rendered

@@ -1373,6 +1373,47 @@ class SourceCitationRuleTests(unittest.TestCase):
         self.assertNotIn(records[0]["text"], text)
         self.assertIn("source_inventory", text)
 
+    def test_framing_header_citations_are_stripped_when_redundant_and_refused_alone_on_unsealed_drafts(self):
+        # #4486: unsealed drafts and report-check refuse quoting PERSON_HEADER / CONVERSATION_HEADER as the
+        # person's words, while Rule 8 cleanup strips an extra framing citation beside a valid human quote.
+        import autocode_report_check as report_check
+
+        legacy_text = f"Build `cli run`.\n\n{source_log.PERSON_HEADER}\n\nPerson: keep JSON output\n"
+        records = [{"id": "task:0", "kind": "task", "text": legacy_text}]
+        header_sentence = "The person's earlier messages about this task, in order, as they wrote them."
+
+        redundant = body(
+            [criterion("C1", "Build `cli run` and keep JSON output.", ["Build `cli run`.", header_sentence])]
+        )
+        trace.resolve_sentence_ids(redundant, records)
+        self.assertEqual(
+            [{"source_id": "task:0", "quote": "Build `cli run`."}], redundant["acceptance_criteria"][0]["sources"]
+        )
+        trace.check_citations(redundant, records)
+
+        only_header = body([criterion("C1", "Build `cli run`.", [header_sentence])])
+        trace.resolve_sentence_ids(only_header, records)
+        with self.assertRaisesRegex(ValueError, "conversation framing header"):
+            trace.check_citations(only_header, records)
+
+        sealed_historical = {**only_header, trace.KEY: wrapper()}
+        trace.check_citations(sealed_historical, records)
+
+        spec = {"version": 1, "stage": "draft_plan", "workspace": "", "schema": {}, "sources": records}
+        report_err = report_check.check_report(json.dumps({"contract": only_header}), spec=spec)
+        self.assertTrue(any("conversation framing header" in err for err in report_err), report_err)
+        report_ok = report_check.check_report(
+            json.dumps(
+                {
+                    "contract": body(
+                        [criterion("C1", "Build `cli run`.", ["Build `cli run`.", source_log.CONVERSATION_HEADER])]
+                    )
+                }
+            ),
+            spec=spec,
+        )
+        self.assertEqual([], report_ok)
+
 
 if __name__ == "__main__":
     unittest.main()

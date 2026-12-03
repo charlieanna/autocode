@@ -113,6 +113,33 @@ class SourcesTest(unittest.TestCase):
         self.assertNotIn("source_log", state)
         self.assertEqual(["task:0", "feedback:feedback-legacy"], [row["id"] for row in obligations.sources(state)])
 
+    def test_framed_agent_step_task_splits_into_brief_and_stripped_person_messages(self):
+        # #4486: agent-step frames earlier conversation messages under PERSON_HEADER; source_log
+        # must emit task:0 for the brief and task:1..k for each Person: message without PERSON_HEADER.
+        import autocode_agent_step as agent_step
+
+        talk = "Person: one JSON object with `files`\nAgent: Also bump the version?\nPerson: no,\nnot now"
+        framed, _ = agent_step.with_conversation("Fix tally output.", talk)
+        state = {"task": framed}
+        source_log.seed(state)
+        self.assertEqual(
+            [
+                {"id": "task:0", "kind": "task", "text": "Fix tally output."},
+                {"id": "task:1", "kind": "conversation_user", "text": "one JSON object with `files`"},
+                {"id": "task:2", "kind": "conversation_user", "text": "no,\nnot now"},
+            ],
+            source_log.sources(state),
+        )
+        self.assertEqual(source_log.sources(state), obligations.sources({"task": framed}))
+        for row in source_log.sources(state):
+            self.assertNotIn(source_log.PERSON_HEADER, row["text"])
+
+    def test_persisted_historical_source_log_stays_untouched(self):
+        legacy_text = f"Fix it.\n\n{source_log.PERSON_HEADER}\n\nPerson: earlier note\n"
+        state = {"task": legacy_text, "source_log": [source_log._record("task:0", "task", legacy_text)]}
+        source_log.seed(state)
+        self.assertEqual([{"id": "task:0", "kind": "task", "text": legacy_text}], source_log.sources(state))
+
 
 if __name__ == "__main__":
     unittest.main()

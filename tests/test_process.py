@@ -1686,3 +1686,105 @@ class HostRestartedTests(unittest.TestCase):
         self.assertTrue(
             processes.host_restarted(self.launch(boot_id=self.BOOT if current != self.BOOT else self.LATER))
         )
+
+
+class KeeperTreePruningTests(unittest.TestCase):
+    """#4422: retired dead non-leader PIDs are pruned so active scanning stays O(live + leaders)."""
+
+    def test_keeper_tree_prunes_retired_non_leader_pids_and_keeps_active_probes_bounded(self):
+        import autocode_supervision_keeper as keeper_mod
+
+        root_row = {
+            "pid": 1000,
+            "parent": 1,
+            "group": 1000,
+            "session": 1000,
+            "state": "S",
+            "started": "root",
+            "birth_time": 100.0,
+            "birth_identity": 100.0,
+        }
+        nested_keeper = {"pid": 2000, "birth_identity": 200.0, "started": "nk", "group": 2000, "session": 2000}
+        nested_provider = {"pid": 2001, "birth_identity": 201.0, "started": "np", "group": 2001, "session": 2001}
+
+        tree = keeper_mod.KeeperTree(1000, lambda _rows: None, groups=(root_row,), sessions=(root_row,))
+        tree.known = {
+            1000: processes.identity(root_row),
+            2000: dict(nested_keeper),
+            2001: dict(nested_provider),
+        }
+        tree.declarations = {"d" * 32: {"keeper": nested_keeper, "provider": nested_provider}}
+
+        probed_sets: list[set[int]] = []
+        current_children: dict[int, dict] = {}
+
+        def fake_table(pids=None):
+            queried = set(pids or ())
+            probed_sets.append(queried)
+            result = {}
+            if 1000 in queried:
+                result[1000] = dict(root_row)
+            for cpid, crow in current_children.items():
+                if cpid in queried:
+                    result[cpid] = dict(crow)
+            return result
+
+        fake_proc = MagicMock()
+        fake_proc.pid = 1000
+
+        def fake_descendants(_parent):
+            out = []
+            for cpid, crow in current_children.items():
+                m = MagicMock()
+                m.pid = cpid
+                m._birth = crow["birth_identity"]
+                out.append(m)
+            return out
+
+        with (
+            patch.object(processes, "process_table", side_effect=fake_table),
+            patch.object(processes, "process_ids", return_value=[1000]),
+            patch.object(processes.psutil, "Process", return_value=fake_proc),
+            patch.object(
+                processes,
+                "_birth_identity",
+                side_effect=lambda p: 100.0 if p.pid == 1000 else p._birth,
+            ),
+            patch.object(processes.process_children, "descendants", side_effect=fake_descendants),
+            patch.object(processes.os, "getsid", return_value=1000),
+            patch.object(processes.os, "getpgid", return_value=1000),
+        ):
+            # Simulate 200 sequential short-lived tool spawns across 20 waves of 10 processes.
+            for wave in range(20):
+                current_children = {
+                    3000 + wave * 10 + i: {
+                        "pid": 3000 + wave * 10 + i,
+                        "parent": 1000,
+                        "group": 1000,
+                        "session": 1000,
+                        "state": "S",
+                        "started": f"w{wave}-{i}",
+                        "birth_time": 300.0 + wave * 10 + i,
+                        "birth_identity": 300.0 + wave * 10 + i,
+                    }
+                    for i in range(10)
+                }
+                live = tree.sample(notify=False)
+                self.assertEqual(11, len(live))
+                # Children exit before next sample
+                current_children = {}
+                probed_sets.clear()
+                live_after = tree.sample(notify=False)
+                self.assertEqual([1000], [r["pid"] for r in live_after])
+
+            # One final idle sample: probes ONLY root (1000) — zero retired dead child PIDs probed!
+            probed_sets.clear()
+            tree.sample(notify=False)
+            self.assertEqual({1000}, probed_sets[0])
+            # Active inventory contains ONLY live root (1000)
+            self.assertEqual([1000], [r["pid"] for r in tree.active_inventory()])
+            # Protected root + nested declarations remain in known, while retired non-leaders are capped at MAX_RETIRED_KNOWN!
+            self.assertIn(1000, tree.known)
+            self.assertIn(2000, tree.known)
+            self.assertIn(2001, tree.known)
+            self.assertLessEqual(len(tree.known), 3 + processes.MAX_RETIRED_KNOWN)

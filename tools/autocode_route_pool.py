@@ -116,26 +116,75 @@ def _seen_signatures(state: RunState) -> list[list[list[str]]]:
     return seen
 
 
-def _quota_dead_accounts(state: RunState, settings: dict, role: str, dead: str, pause_status: str) -> set[str]:
-    exhausted: set[str] = set()
-    # A later explicit recovery may have rebound a role to another tool. Walk
-    # backward from the current routes to attribute earlier failures to the tool
+def active_quota_exhausted_accounts(
+    state: RunState,
+    settings: dict | None = None,
+    *,
+    now=None,
+) -> set[str]:
+    """Subscription account buckets that hit quota in this run and have not yet reset."""
+    settings = settings if settings is not None else (state.get("settings") or {})
+    now_dt = quota_fallback._parse_iso(now) if isinstance(now, str) else now
+    events = state.get("user_events") or []
+    cleared_index: dict[str, int] = {}
+    for idx, event in enumerate(events):
+        if (
+            isinstance(event, dict)
+            and event.get("kind") == "quota_reset_wait"
+            and event.get("quota_reset_cleared_at")
+            and isinstance(event.get("account_key"), str)
+        ):
+            cleared_index[event["account_key"]] = idx
+    # Walk backward from the current routes to attribute earlier failures to the tool
     # that actually ran them, not to the role's current tool.
     backends = {name: route_backend.provider(settings, name) for name in settings.get("roles", {})}
-    for event in reversed(state.get("user_events") or []):
+    entries: list[tuple[int, str, object]] = []
+    for idx in range(len(events) - 1, -1, -1):
+        event = events[idx]
         if not isinstance(event, dict) or event.get("kind") != quota_route.KIND:
             continue
-        old_role = event.get("role") or role
+        old_role = event.get("role")
         tool = event.get("tool") or {}
-        if isinstance(tool, dict) and tool.get("from"):
+        if isinstance(old_role, str) and isinstance(tool, dict) and tool.get("from"):
             backends[old_role] = tool["from"]
-        if event.get("pause_status") == quota_route.QUOTA_STATUS and not event.get("paired_partner"):
+        if (
+            event.get("pause_status") == quota_route.QUOTA_STATUS
+            and not event.get("paired_partner")
+            and not event.get("proactive_sibling_of")
+        ):
             old_model = event.get("from")
-            old_engine = event.get("engine") or quota_route.engine(settings, old_role)
+            old_role_name = old_role if isinstance(old_role, str) else ""
+            old_engine = event.get("engine") or quota_route.engine(settings, old_role_name)
             if isinstance(old_model, str) and old_model:
-                exhausted.add(
-                    account_key(old_model, old_engine, settings, role=old_role, backend=backends.get(old_role))
+                bucket = account_key(
+                    old_model,
+                    old_engine,
+                    settings,
+                    role=old_role_name or None,
+                    backend=backends.get(old_role_name),
                 )
+                entries.append((idx, bucket, event.get("reset_at")))
+    exhausted: set[str] = set()
+    for idx, bucket, reset_at in entries:
+        if idx < cleared_index.get(bucket, -1):
+            continue
+        reset_dt = quota_fallback._parse_iso(reset_at)
+        if now_dt is not None and reset_dt is not None and reset_dt <= now_dt:
+            continue
+        exhausted.add(bucket)
+    return exhausted
+
+
+def _quota_dead_accounts(
+    state: RunState,
+    settings: dict,
+    role: str,
+    dead: str,
+    pause_status: str,
+    *,
+    now=None,
+) -> set[str]:
+    exhausted = active_quota_exhausted_accounts(state, settings, now=now)
     if pause_status == quota_route.QUOTA_STATUS:
         exhausted.add(account_key(dead, quota_route.engine(settings, role), settings, role=role))
     return exhausted
@@ -349,7 +398,7 @@ def _configured_pool(settings: dict, role: str, selection: dict, *, worker: dict
 
 def _qualified_rank(role: str, model: str) -> tuple[int, int, str]:
     wanted = model_identity.identity(model)
-    lookup_role = "task_planner" if role in ("resolver", "stuck_investigator") else role
+    lookup_role = quota_fallback.lookup_role(role)
     for index, entry in enumerate(route_selector.qualified(lookup_role)):
         routes = entry.get("routes") or [entry["model"]]
         if wanted in {model_identity.identity(item) for item in routes}:
@@ -737,6 +786,35 @@ def _search_paired_swap(
     return None
 
 
+def person_pinned(state: RunState, role: str) -> bool:
+    """Whether ``role`` was explicitly chosen by the person rather than auto-assigned by runner/second_vendor."""
+    settings = state.get("settings") or {}
+    if not isinstance(settings, dict) or not role:
+        return False
+    if any(
+        isinstance(event, dict)
+        and event.get("kind") == quota_route.KIND
+        and event.get("role") == role
+        and event.get("actor") == "user_cli"
+        for event in state.get("user_events") or ()
+    ):
+        return True
+    if role in quota_route.INHERITED_ROLES and not quota_route.derived_overridden(state, role):
+        parent = quota_route.derived_parent(settings, role)
+        if parent:
+            return person_pinned(state, parent)
+    sv = settings.get("second_vendor")
+    if isinstance(sv, dict) and role in (sv.get("roles") or {}):
+        return role in (sv.get("kept") or ())
+    origins = settings.get("route_origins")
+    if isinstance(origins, dict) and origins.get(role) == "user_explicit":
+        return True
+    if role == "plan_reviewer":
+        return False  # configure pins plan_reviewer against effort ladder climbs on every run
+    role_cfg = (settings.get("roles") or {}).get(role)
+    return isinstance(role_cfg, dict) and role_cfg.get("model_pinned") is True
+
+
 def choose(
     runtime,
     state: RunState,
@@ -752,11 +830,14 @@ def choose(
     stages_file=None,
     which=None,
     resolve=None,
+    discover=None,
+    now=None,
 ) -> dict | None:
     """Choose the next valid route (and any required paired checker swap) for a stopped model.
 
     Tiers 1 to 3 stay on the stopped role's own tool. Tier 4 (a quota stop only, never a parallel
-    Builder worker) moves the role to another signed-in tool (``autocode_quota_fallback``, #4465).
+    Builder worker) moves the role to another signed-in tool or connected subscription route
+    (``autocode_quota_fallback``, #4465, #4478).
     """
     plan = _choose_on_own_tool(
         runtime,
@@ -770,20 +851,52 @@ def choose(
         failed_for_role=failed_for_role,
         offers_fn=offers_fn,
         stages_file=stages_file,
+        now=now,
     )
     if plan is not None or worker is not None or pause_status != quota_route.QUOTA_STATUS:
         return plan
     settings = state.get("settings") or {}
     seen_signatures = _seen_signatures(state)
+    dead_accounts = _quota_dead_accounts(state, settings, role, dead, pause_status, now=now)
 
-    def valid(model: str) -> bool:
-        return _valid_assignment(state, workspace, settings, {role: model}, seen_signatures)
+    def valid(model: str, tool_name: str | None = None) -> bool:
+        sim = copy.deepcopy(settings)
+        if tool_name and isinstance((sim.get("roles") or {}).get(role), dict):
+            sim["roles"][role]["provider"] = tool_name
+            sim["roles"][role]["engine"] = "opencode"
+        return _valid_assignment(state, workspace, sim, {role: model}, seen_signatures)
 
-    options = {key: value for key, value in (("which", which), ("resolve", resolve)) if value is not None}
-    moved = quota_fallback.choose(runtime, state, workspace, role, pause_status, valid=valid, **options)
+    options = {
+        key: value
+        for key, value in (
+            ("which", which),
+            ("resolve", resolve),
+            ("discover", discover),
+            ("stages_file", stages_file),
+            ("now", now),
+        )
+        if value is not None
+    }
+    moved = quota_fallback.choose(
+        runtime,
+        state,
+        workspace,
+        role,
+        pause_status,
+        valid=valid,
+        dead_accounts=dead_accounts,
+        **options,
+    )
     if moved is None:
         return None
-    item = {"model": moved["model"], "account": moved["tool"], "billing": "subscription", "levels": None}
+    levels = moved.get("levels")
+    item = {
+        "model": moved["model"],
+        "account": moved.get("account") or moved["tool"],
+        "billing": "subscription",
+        "levels": levels,
+        "levels_listed": isinstance(levels, list),
+    }
     plan = _build_plan(role, item, [], settings.get("route_selection") or {}, quota_fallback.TIER)
     plan["primary"]["tool"] = {"provider": moved["tool"], "identity": moved["binding"]["identity"]}
     return plan
@@ -802,6 +915,7 @@ def _choose_on_own_tool(
     failed_for_role: list[str] | tuple[str, ...] = (),
     offers_fn=None,
     stages_file=None,
+    now=None,
 ) -> dict | None:
     settings = state.get("settings") or {}
     if settings.get("single_model_mode") or settings.get("auto_select_disabled"):
@@ -818,7 +932,7 @@ def _choose_on_own_tool(
         *(model_identity.identity(model) for model in failed_for_role if isinstance(model, str) and model),
         *(model for model in failed_for_role if isinstance(model, str) and model),
     }
-    dead_accounts = _quota_dead_accounts(state, settings, role, dead, pause_status)
+    dead_accounts = _quota_dead_accounts(state, settings, role, dead, pause_status, now=now)
     seen_signatures = _seen_signatures(state)
 
     # Tier 1: the run's saved --auto-select permitted set, when present for this role.

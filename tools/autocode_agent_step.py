@@ -128,14 +128,8 @@ LIST_TIMEOUT_SECONDS = 60
 # who said what. The person's messages join the brief, as theirs; the whole conversation, the agent's replies
 # with them, goes to the advisory context (autocode_agent_context), so no agent suggestion is recorded as a
 # requirement the person stated, and Requirements still sees what the person agreed to.
-PERSON_HEADER = (
-    "The person's earlier messages about this task, in order, as they wrote them. Where they agree to something "
-    "the agent said, the whole conversation is in outer_agent_context."
-)
-CONVERSATION_HEADER = (
-    "The conversation that led to this request, as it happened. The person's messages are theirs; what the agent "
-    "said is a suggestion, not a decision, unless the person agreed to it."
-)
+PERSON_HEADER = taskrun.PERSON_HEADER
+CONVERSATION_HEADER = taskrun.CONVERSATION_HEADER
 SPEAKERS = ("Person:", "Agent:")
 # The longest wait one call takes; an agent asks for less than its own tool time limit.
 MAX_WAIT_SECONDS = 3600

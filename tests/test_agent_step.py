@@ -610,6 +610,15 @@ class AgentStepTests(unittest.TestCase):
         )
         self.assertNotIn("bump the version", brief)
         self.assertEqual("repro: tally a.txt\n\n" + agent_step.CONVERSATION_HEADER + "\n\n" + talk, context)
+        import autocode_requirement_cues as requirement_cues
+        import autocode_source_log as source_log
+
+        self.assertIs(source_log.PERSON_HEADER, agent_step.PERSON_HEADER)
+        self.assertIs(source_log.CONVERSATION_HEADER, agent_step.CONVERSATION_HEADER)
+        self.assertEqual(
+            ["Start AutoCode and finish it.", "one JSON object with `files` and `total`", "no,\nnot now"],
+            requirement_cues.source_texts({"task": brief}),
+        )
         self.assertEqual(("Fix it", None), agent_step.with_conversation("Fix it", None))
         self.assertEqual(("Fix it", "notes"), agent_step.with_conversation("Fix it", "  ", "notes"))
         with self.assertRaisesRegex(agent_step.StepError, "start needs the request"):

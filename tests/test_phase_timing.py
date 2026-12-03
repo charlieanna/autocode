@@ -155,6 +155,27 @@ class PhaseTimingTests(unittest.TestCase):
         self.assertEqual(5, timing["exclusive_wall_seconds_by_category"]["deterministic_setup"])
         self.assertEqual(0, timing["exclusive_wall_seconds_by_category"]["parallel_overlap"])
 
+    def test_plan_checks_and_base_examples_record_non_overlapping_setup_spans(self):
+        # #4487: post-stage plan_checks and pre-approval plan_base_examples record deterministic_setup spans.
+        state = {"stages": [attempt(identity="one", start=0, end=10), attempt(identity="two", start=25, end=40)]}
+        with (
+            patch.object(phase_timing.util, "now", side_effect=[10, 18, 18, 25]),
+            patch.object(phase_timing.time, "monotonic", side_effect=[10, 18, 18, 25]),
+        ):
+            with phase_timing.measure(state, "plan_checks", stage="draft_plan"):
+                pass
+            with phase_timing.measure(state, "plan_base_examples", stage="goal_approval"):
+                pass
+        result = efficiency.summary(state)
+        self.assertEqual(
+            ["plan_checks", "plan_base_examples"],
+            [row["provenance"]["phase"] for row in state["efficiency_observations"]],
+        )
+        self.assertEqual(40, result["time"]["observed_wall_union_seconds"])
+        self.assertEqual(40, result["time"]["known_summed_execution_seconds"])
+        self.assertEqual(15, result["time"]["exclusive_wall_seconds_by_category"]["deterministic_setup"])
+        self.assertEqual(0, result["time"]["exclusive_wall_seconds_by_category"]["parallel_overlap"])
+
 
 class RegressionStartTests(unittest.TestCase):
     def test_fresh_unverified_proof_records_its_actual_start_without_backfilling_history(self):

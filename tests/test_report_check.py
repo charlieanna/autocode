@@ -96,6 +96,39 @@ class ReportCheckUnitTests(unittest.TestCase):
         }
         self.assertEqual([], report_check.check_report(json.dumps(valid), spec=spec))
 
+        # #4481: report-check accepts proposed_assumptions and ambiguity_audit grounded in outer_agent_context.
+        ctx_state = {
+            **state,
+            "settings": {"agent_context": "Person: Use NDJSON lines and exit 2 on bad flags."},
+        }
+        ctx_spec = report_check.build_spec(
+            stage="requirements_gather", workspace=Path("/tmp"), schema={}, state=ctx_state
+        )
+        ctx_report = {
+            **valid,
+            "open_questions": [],
+            "proposed_assumptions": [
+                {
+                    "id": "A1",
+                    "text": "Use NDJSON lines and exit 2 on bad flags.",
+                    "kind": "decision",
+                    "category": "requested_outcome",
+                    "convention_ref": "outer_agent_context",
+                    "rationale": "Explicitly settled in outer_agent_context.",
+                    "supports": ["R1"],
+                }
+            ],
+            "ambiguity_audit": {
+                "outcome_scope": {"status": "specified_in_source", "refs": ["R1", "A1"]},
+                "inputs_and_edge_cases": {"status": "not_applicable", "refs": []},
+                "error_and_failure_behavior": {"status": "specified_in_source", "refs": ["A1"]},
+                "compatibility_and_callers": {"status": "specified_in_source", "refs": ["R2"]},
+                "ux_and_output_contract": {"status": "specified_in_source", "refs": ["A1"]},
+                "state_and_side_effects": {"status": "not_applicable", "refs": []},
+            },
+        }
+        self.assertEqual([], report_check.check_report(json.dumps(ctx_report), spec=ctx_spec))
+
     def test_planning_checks_source_citations_dag_and_revise_concerns(self):
         schema = _schema_obj(
             ["contract", "responses"],

@@ -49,6 +49,10 @@ OPENCODE_ROUTES = {
     "Zhipu AI Coding Plan": ("zhipuai-coding-plan/", "subscription"),
     "Xiaomi Token Plan (Singapore)": ("xiaomi-token-plan-sgp/ mimo-token-plan/", "subscription"),
     "Alibaba Token Plan": ("alibaba-token-plan/", "subscription"),
+    "Cursor": ("cursor-acp/", "subscription"),
+    "Cursor ACP": ("cursor-acp/", "subscription"),
+    "cursor-acp": ("cursor-acp/", "subscription"),
+    "GitHub Copilot": ("github-copilot/", "subscription"),
     "Anthropic": ("anthropic/", "pay per token"),
 }
 # OpenCode's free tier serves these with no login at all; they bill nothing until used

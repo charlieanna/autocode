@@ -58,6 +58,9 @@ EVENT = "agent_sandbox_enabled"
 BWRAP = "/usr/bin/bwrap"
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 SEATBELT, BUBBLEWRAP = "seatbelt", "bubblewrap"
+# macOS /bin/ps is setuid-root; XNU denies execve() of setuid binaries inside sandbox-exec without no-sandbox (#4484).
+SEATBELT_ALLOW_PS = '(allow process-exec (literal "/bin/ps") (with no-sandbox))'
+READONLY_PROBE_PROFILE = f"(version 1)(allow default){SEATBELT_ALLOW_PS}(deny file-write*)"
 
 # Home-relative credential stores: cloud and cluster logins, SSH and GPG keys, package-registry and
 # Git tokens, password managers, browser profiles (cookies) and shell histories (pasted secrets).
@@ -290,6 +293,7 @@ def seatbelt_profile(writable, denied, *, home):
         [
             "(version 1)",
             "(allow default)",
+            SEATBELT_ALLOW_PS,
             f'(deny file-write* (require-not (require-any {allowed} {siblings} (literal "/dev/null"))))',
             "(deny file-read* file-write* " + " ".join("(subpath " + quoted(path) + ")" for path in denied) + ")",
             "",

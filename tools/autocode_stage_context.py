@@ -217,6 +217,12 @@ def context_packet(state: RunState, stage, state_path, *, response_schema=None):
     )
     if protected:
         base["protected_tests"] = protected
+    try:
+        from . import autocode_test_environment as test_environment
+    except ImportError:
+        import autocode_test_environment as test_environment
+    if project_python := test_environment.resolved_project_python(state, state.get("workspace")):
+        base["project_test_interpreter"] = project_python
     manifest_context = design_manifest.context(state["settings"], stage=stage, current_task=state.get("current_task"))
     if manifest_context:
         base["design_manifest"] = manifest_context

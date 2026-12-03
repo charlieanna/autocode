@@ -65,6 +65,7 @@ class PlanTests(unittest.TestCase):
     def test_seatbelt_denies_contents_in_rule_order_so_the_deeper_rule_wins(self):
         rules = [(read_boundary.HIDE, Path("/w")), (read_boundary.SHOW, Path("/w/.venv"))]
         profile = read_boundary.seatbelt_profile(rules)
+        self.assertIn('(allow process-exec (literal "/bin/ps") (with no-sandbox))', profile)
         self.assertLess(
             profile.index('(deny file-read-data (subpath "/w"))'),
             profile.index('(allow file-read-data (subpath "/w/.venv"))'),
@@ -132,6 +133,45 @@ class BoundaryTests(unittest.TestCase):
         # The live workspace itself is untouched and still readable outside the boundary.
         self.assertEqual("VALUE = 2\n", (live / "app.py").read_text())
         self.assertTrue(os.access(live / "app.py", os.R_OK))
+
+    def test_bin_ps_runs_inside_boundary_while_hidden_reads_and_denied_writes_hold(self):
+        # #4484: macOS /bin/ps is setuid-root; Seatbelt must allow executing /bin/ps without
+        # weakening hidden-checkout read hiding or deny_writes enforcement.
+        if not Path("/bin/ps").is_file():
+            self.skipTest("/bin/ps not present on this host")
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        base = Path(temporary.name).resolve()
+        live = base / "live"
+        tree = base / "scratch"
+        live.mkdir()
+        tree.mkdir()
+        secret = live / "secret.txt"
+        secret.write_text("hidden\n")
+        probe_write = tree / "write.txt"
+        code = "\n".join(
+            [
+                "import os, pathlib, subprocess",
+                "ps = subprocess.run(['/bin/ps', '-p', str(os.getpid())], capture_output=True, text=True)",
+                "print('ps_exit', ps.returncode)",
+                f"try:\n    pathlib.Path({str(secret)!r}).read_text()\n    print('read_allowed')\nexcept OSError:\n    print('read_denied')",
+                f"try:\n    pathlib.Path({str(probe_write)!r}).write_text('x')\n    print('write_allowed')\nexcept OSError:\n    print('write_denied')",
+            ]
+        )
+        argv, record = read_boundary.wrap(
+            [sys.executable, "-c", code],
+            tree,
+            hidden=[live],
+            deny_writes=True,
+        )
+        self.assertIsNotNone(record["backend"])
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        self.assertIn("ps_exit 0", proc.stdout)
+        self.assertIn("read_denied", proc.stdout)
+        if record["backend"] == "seatbelt":
+            self.assertIn("write_denied", proc.stdout)
+            self.assertFalse(probe_write.exists())
 
 
 if __name__ == "__main__":

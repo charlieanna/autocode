@@ -79,7 +79,7 @@ def shell():
 _READONLY_PROBE_PREFIX = (
     "/usr/bin/sandbox-exec",
     "-p",
-    "(version 1)(allow default)(deny file-write*)",
+    read_boundary.agent_sandbox.READONLY_PROBE_PROFILE,
     "/bin/sh",
     "-c",
 )
