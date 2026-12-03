@@ -17,9 +17,11 @@ not a security sandbox.
 
 from __future__ import annotations
 
+import copy
 import math
 import re
 import shlex
+from typing import Any
 
 try:
     from . import autocode_util as util
@@ -207,6 +209,16 @@ def _path(value, where):
     return value
 
 
+EMPTY_PROPOSAL = {
+    "version": 0,
+    "needed_because": "",
+    "shared_decisions": [],
+    "outstanding_criteria": [],
+    "done_slices": [],
+    "slices": [],
+}
+
+
 def declares(proposal):
     """Whether a report actually proposes progressive planning.
 
@@ -228,6 +240,40 @@ def declares(proposal):
     )
     version = proposal.get("version", 0)
     return content or type(version) is not int or version != 0
+
+
+def normalize_ordinary_plan(proposal) -> tuple[Any, str | None]:
+    """Normalize an empty or single-slice non-progressive placeholder to ``EMPTY_PROPOSAL`` (#4449).
+
+    Generation schemas require ``progressive_proposal`` on every draft. Models sometimes fill
+    ``needed_because`` with 'Not applicable' while leaving ``slices == []``, or put the whole
+    ordinary task into a single concrete slice with no future work or outstanding criteria.
+    Neither delegates future slices, so normalizing deterministically avoids spending repair launches.
+    """
+    if (
+        type(proposal) is not dict
+        or type(proposal.get("needed_because", "")) is not str
+        or type(proposal.get("version", 0)) is not int
+        or proposal.get("version", 0) not in (0, VERSION)
+        or proposal.get("done_slices", []) != []
+        or proposal.get("outstanding_criteria", []) != []
+    ):
+        return proposal, None
+    slices = proposal.get("slices", [])
+    if slices == [] and proposal.get("shared_decisions", []) == []:
+        if declares(proposal):
+            return copy.deepcopy(EMPTY_PROPOSAL), "empty_slices"
+        return proposal, None
+    if (
+        type(slices) is list
+        and len(slices) == 1
+        and type(slices[0]) is dict
+        and slices[0].get("tentative") is False
+        and not slices[0].get("depends_on")
+        and type(proposal.get("shared_decisions", [])) is list
+    ):
+        return copy.deepcopy(EMPTY_PROPOSAL), "single_slice"
+    return proposal, None
 
 
 def validate_proposal(proposal, criteria, *, initial=False, verified_done=(), verified_criteria=()):

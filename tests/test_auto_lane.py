@@ -237,6 +237,53 @@ class ChooseTests(unittest.TestCase):
         state["settings"]["auto_lane"]["lane"] = "slow"
         self.assertIsNone(fast_lane.after_draft(state, "draft_plan", {}, queue=lambda *a, **k: queued.append(a)))
 
+    def test_auto_lane_synchronizes_skip_plan_review_and_text_when_strict_source_trace_requires_plan_reviewer(self):
+        import autocode_report_check as report_check
+
+        body = draft()
+        body["acceptance_criteria"] = [
+            {"id": "C1", "criterion": "renamed", "sources": [{"id": "task:0", "quote": "Rename page_count"}]},
+            {"id": "C2", "criterion": "uncited"},
+        ]
+        state = {
+            **self.state,
+            "next_stage": "review_plan",
+            "planning": {},
+            "settings": {
+                **self.state["settings"],
+                "joint_planning": True,
+                "adaptive_planning": True,
+            },
+        }
+        auto_lane.commit(state, auto_lane.choose(state, body, "planner_draft"))
+        self.assertEqual(auto_lane.SKIP_TEXT, state["settings"]["auto_lane"]["text"])
+        state["goal_contract"] = {"task_id": "t", "revision": 1, "body": body}
+        decision = fast_lane.after_draft(state, "draft_plan", {}, queue=lambda *a, **k: None)
+        self.assertFalse(decision["skip_plan_review"])
+        self.assertFalse(state["settings"]["auto_lane"]["skip_plan_review"])
+        self.assertEqual(decision["text"], state["settings"]["auto_lane"]["text"])
+        self.assertIn("auto lane: fast lane chosen (combined review), Plan Reviewer still required", decision["text"])
+        self.assertIn("source_trace requires Plan Reviewer check", decision["text"])
+        self.assertNotIn("went to you without a Plan Reviewer call", state["settings"]["auto_lane"]["text"])
+
+        spec = report_check.build_spec(
+            stage="draft_plan", workspace=Path(state["workspace"]), schema={"type": "object"}, state=state
+        )
+        self.assertTrue(spec["check_strict_source_trace"])
+        src_id = spec["sources"][0]["id"]
+        strict_body = draft()
+        strict_body["acceptance_criteria"] = [
+            {
+                "id": "C1",
+                "criterion": "renamed",
+                "verification_method": "pytest",
+                "sources": [{"source_id": src_id, "quote": "Rename page_count"}],
+            },
+            {"id": "C2", "criterion": "uncited", "verification_method": "pytest"},
+        ]
+        errs = report_check.check_report(json.dumps({"contract": strict_body}), spec=spec)
+        self.assertTrue(any("Every criterion must cite its source; uncited: C2" in err for err in errs), errs)
+
 
 class ConfiguredTests(unittest.TestCase):
     def test_the_flag_saves_an_undecided_lane_and_refuses_the_person_s_own_lane_or_review_choice(self):

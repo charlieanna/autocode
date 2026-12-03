@@ -12,6 +12,7 @@ try:
     from .. import autocode_packet_events as packet_events
     from .. import autocode_plan_chat as plan_chat
     from .. import autocode_plan_retention as retention
+    from .. import autocode_plan_revision_scope as revision_scope
     from .. import autocode_planning_recovery_observations as recovery_observations
     from .. import autocode_planning_recovery_policy as planning_recovery_policy
     from .. import autocode_planning_time as planning_time
@@ -30,6 +31,7 @@ except ImportError:
     import autocode_packet_events as packet_events
     import autocode_plan_chat as plan_chat
     import autocode_plan_retention as retention
+    import autocode_plan_revision_scope as revision_scope
     import autocode_planning_recovery_observations as recovery_observations
     import autocode_planning_recovery_policy as planning_recovery_policy
     import autocode_planning_time as planning_time
@@ -1073,6 +1075,21 @@ def _coverage(rows, concerns):
     return answers
 
 
+def stamp_final_token(state: RunState, unresolved) -> None:
+    queued = state.get(goals.RESOLVER_PROPOSAL_KEY) or {}
+    awaiting_approval = state.get("status") == "AWAITING_GOAL_APPROVAL" or (
+        state.get("status") == "RESOLVER_PENDING" and queued.get("scope") == "goal_approval"
+    )
+    contract = state.get("goal_contract")
+    if (
+        isinstance(contract, dict)
+        and not unresolved
+        and not (contract.get("body") or {}).get("open_blocking_questions")
+        and awaiting_approval
+    ):
+        state["planning"]["final_token"] = goals.token(contract)
+
+
 PROMPTS = {
     "requirements_gather": prompts.get("requirements-gather.md"),
     "draft_plan": prompts.get("discovery.md"),
@@ -1411,6 +1428,8 @@ def context(state: RunState, stage, state_path, *, response_schema=None):
     if stage in ("review_plan", "finalize_plan", "plan_review", "plan_finalize"):
         packet["brief_declaration_inventory"] = brief_obligations.inventory(state)
         packet["risk_declaration_inventory"] = risk_obligations.inventory(state)
+        if isinstance(rev_scope := exchange.get("revision_scope"), dict):
+            packet["revision_scope"] = copy.deepcopy(rev_scope)
     uncited = exchange.pop("uncited_sentences", None)  # carried once, as uncited_source_sentences
     if uncited and stage in ("review_plan", "revise_plan", "finalize_plan"):
         packet["uncited_source_sentences"] = uncited
@@ -1755,7 +1774,18 @@ def context(state: RunState, stage, state_path, *, response_schema=None):
             retain_rule = retention.revision_reference.rule(response_schema) + retention.delta_rule()
             packet["retained_requirement_trace_available"] = retention.validated_trace(state) is not None
         else:
-            retain_rule = retention.RULE + retention.delta_rule()
+            effective_schema = (
+                response_schema
+                if response_schema is not None
+                else retention.model_schema(schema_for(state, stage), state, stage)
+            )
+            if retention.revision_reference.offered(effective_schema):
+                retain_rule = retention.revision_reference.rule(effective_schema) + retention.delta_rule(
+                    effective_schema
+                )
+                packet["retained_requirement_trace_available"] = retention.validated_trace(state) is not None
+            else:
+                retain_rule = retention.RULE + retention.delta_rule()
     progress_rule = (
         prompts.get("fragments/autoplanner/review-progress.md")
         if stage in ("review_plan", "finalize_plan", "plan_review", "plan_finalize")
@@ -2054,9 +2084,12 @@ def after_challenge(state: RunState, value, record):
     if "adaptive" not in planning:
         planning["adaptive"] = {**adaptive.plan_size(contract["body"]), "approved_at": None, "challenges": 0}
         if planning.get("review_call_limit_origin") != "user_explicit":
-            planning["review_call_limit"] = adaptive.review_limit(
-                planning["adaptive"]["size"], review_call_limit(state)
-            )
+            cur = review_call_limit(state)
+            if (planning.get("revision_scope") or {}).get("mode") == "targeted":
+                if cur > 0 and not planning.get("review_depth_reduced"):
+                    planning["review_call_limit"] = min(cur, 2)
+            else:
+                planning["review_call_limit"] = adaptive.review_limit(planning["adaptive"]["size"], cur)
         planning["adaptive"]["review_limit"] = review_call_limit(state)
     planning["adaptive"]["challenges"] += 1
     if (
@@ -2226,6 +2259,7 @@ def rerun_requirements(state: RunState, value):
     runs next; the pipeline then continues in full, as it would without adaptive planning."""
     reason = adaptive.requirements_rerun(state, value)
     if reason:
+        revision_scope.mark_requirements_rerun(state)
         state.update(
             {
                 "status": "RUNNING",

@@ -48,11 +48,24 @@ def project(state: RunState):
     final = stage in FINAL_STAGES
     if final:
         challenge = next((records[name] for name in CHALLENGE_STAGES if name in records), None)
-        concerns = _concerns(challenge["report"] if challenge else {})
         decisions = [row for row in report.get("decisions") or () if isinstance(row, dict)]
+        resolved_by_id = {
+            row["concern_id"]: bool(row.get("resolved")) for row in decisions if row.get("concern_id") is not None
+        }
+        concerns = [
+            {
+                **row,
+                "blocking": (not resolved_by_id[row["id"]]) if row["id"] in resolved_by_id else row["blocking"],
+            }
+            for row in _concerns(challenge["report"] if challenge else {})
+        ]
         contract = report.get("contract") if isinstance(report.get("contract"), dict) else {}
         questions = contract.get("open_blocking_questions")
-        blocking = [row.get("concern_id") for row in decisions if not row.get("resolved")]
+        blocking = [row["id"] for row in concerns if row["blocking"]]
+        for row in decisions:
+            cid = row.get("concern_id")
+            if not row.get("resolved") and cid not in blocking:
+                blocking.append(cid)
         verdict = "unresolved" if blocking or questions else "approved"
     else:
         concerns = _concerns(report)

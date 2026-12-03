@@ -18,12 +18,14 @@ if TYPE_CHECKING:
     from .autocode_run_state import RunState
 
 try:
+    from . import autocode_adaptive_planning as adaptive
     from . import autocode_contract_identity as identity
     from . import autocode_draft_failure_correction as failure_correction
     from . import autocode_plan_revision_reference as revision_reference
     from . import autocode_python_test_roles as test_roles
     from . import autocode_util as util
 except ImportError:
+    import autocode_adaptive_planning as adaptive
     import autocode_contract_identity as identity
     import autocode_draft_failure_correction as failure_correction
     import autocode_plan_revision_reference as revision_reference
@@ -197,6 +199,8 @@ def model_schema(schema, state: RunState, stage):
         result["properties"]["contract"] = reference
     if stage == "revise_plan":
         result["properties"]["contract"] = revision_reference.model_schema(body, token(state))
+    elif stage == "draft_plan" and bool(adaptive.feedback_requirements(state)):
+        result["properties"]["contract"] = revision_reference.model_schema(body, token(state), feedback_revision=True)
     return result
 
 
@@ -405,14 +409,19 @@ def prior_review_examples(state: RunState, route: str, snapshot_revision: Callab
     return None
 
 
-def expand(state: RunState, stage, value):
+def expand(state: RunState, stage, value, *, feedback_revision: bool = False):
     """Resolve only explicit, current references; leave real changes to the guards."""
     body = value.get("contract")
     if not isinstance(body, dict):
         return value
     if "revise_contract" in body:
         value = revision_reference.expand(
-            value, stage, token(state), (state.get("goal_contract") or {}).get("body"), validated_trace(state)
+            value,
+            stage,
+            token(state),
+            (state.get("goal_contract") or {}).get("body"),
+            validated_trace(state),
+            feedback_revision=feedback_revision or bool(adaptive.feedback_requirements(state)),
         )
     result = copy.deepcopy(value)
     body = result["contract"]

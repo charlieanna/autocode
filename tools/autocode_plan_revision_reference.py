@@ -5,6 +5,17 @@ from __future__ import annotations
 import copy
 
 FIELDS = frozenset({"technical_approach", "milestones", "initial_task", "deliverables", "end_to_end_flow"})
+FEEDBACK_EXTRA_FIELDS = frozenset(
+    {
+        "required_behaviors",
+        "constraints",
+        "permission_boundaries",
+        "important_failure_cases",
+        "scope_exclusions",
+        "accepted_assumptions",
+    }
+)
+FEEDBACK_FIELDS = FIELDS | FEEDBACK_EXTRA_FIELDS
 RULE = """
 REVISE ONLY CHANGED FIELDS. Prefer contract={"revise_contract":retained_contract,
 "changes":{},"retain_requirement_trace":true} for this Planner revision. Copy the
@@ -39,6 +50,23 @@ neither change authority nor plan approval.
 """
 
 
+FEEDBACK_NULLABLE_RULE = """
+REVISE ONLY CHANGED FIELDS. Prefer contract.revise_contract=retained_contract for
+this feedback revision instead of rewriting the whole plan. Copy the current token
+exactly. Use null in changes for every unchanged contract field, and supply a
+complete replacement value only for fields the user's feedback actually changes
+(technical_approach, milestones, initial_task, deliverables, end_to_end_flow,
+required_behaviors, constraints, permission_boundaries, important_failure_cases,
+scope_exclusions, accepted_assumptions). Do not use [] or {} as an unchanged
+placeholder: every non-null value replaces its saved value in full. Null retains
+that exact saved field byte-for-byte. Use acceptance_criteria=null to retain every
+criterion, or supply the criteria delta for criterion edits. Protected field edits
+still require their contract_changes receipts citing the saved feedback event ID,
+and requirement_trace must trace every requirement including the new feedback ID.
+This syntax grants neither change authority nor plan approval.
+"""
+
+
 def _nullable(schema):
     branches = schema.get("anyOf", [])
     return isinstance(branches, list) and {"type": "null"} in branches
@@ -59,6 +87,8 @@ def rule(schema=None):
         return NULLABLE_RULE
     properties = _reference_properties(schema)
     changes = properties.get("changes", {}).get("properties", {})
+    if FEEDBACK_EXTRA_FIELDS & set(changes):
+        return FEEDBACK_NULLABLE_RULE
     return NULLABLE_RULE if any(_nullable(value) for value in changes.values()) else RULE
 
 
@@ -79,7 +109,7 @@ def normalize_nullable_reference(value, schema):
     changes = body.get("changes")
     offered = properties.get("changes", {}).get("properties", {})
     if isinstance(changes, dict):
-        for field in FIELDS & changes.keys():
+        for field in FEEDBACK_FIELDS & changes.keys():
             if changes[field] is None and _nullable(offered.get(field, {})):
                 del changes[field]
     for field in ("acceptance_criteria", "retain_requirement_trace"):
@@ -88,8 +118,9 @@ def normalize_nullable_reference(value, schema):
     return result
 
 
-def model_schema(body, token):
+def model_schema(body, token, *, feedback_revision: bool = False):
     """Offer sparse revisions alongside the compatible full contract form."""
+    allowed = FEEDBACK_FIELDS if feedback_revision else FIELDS
     criteria = body["properties"]["acceptance_criteria"]
     delta = next(branch for branch in criteria["anyOf"] if branch.get("type") == "object")
     reference = {
@@ -101,7 +132,7 @@ def model_schema(body, token):
                 "properties": {
                     key: {"anyOf": [copy.deepcopy(value), {"type": "null"}]}
                     for key, value in body["properties"].items()
-                    if key in FIELDS
+                    if key in allowed
                 },
                 "additionalProperties": False,
             },
@@ -119,13 +150,14 @@ def offered(schema):
     return any("revise_contract" in branch.get("properties", {}) for branch in body.get("anyOf", []))
 
 
-def expand(value, stage, current_token, saved_body, trace):
+def expand(value, stage, current_token, saved_body, trace, *, feedback_revision: bool = False):
     """Copy only from the exact current contract; never infer missing model intent."""
     body = value["contract"]
     changes = body.get("changes")
+    allowed = FEEDBACK_FIELDS if (stage == "draft_plan" and feedback_revision) else FIELDS
     # Keep the admission order and short-circuiting: diagnostics identify the
     # first refusal, never a reported token, field name, value or saved body.
-    if stage != "revise_plan":
+    if stage != "revise_plan" and not (stage == "draft_plan" and feedback_revision):
         reason = "wrong_stage"
     elif not current_token:
         reason = "current_reference_unavailable"
@@ -137,7 +169,7 @@ def expand(value, stage, current_token, saved_body, trace):
         reason = "unexpected_reference_fields"
     elif not isinstance(changes, dict):
         reason = "changes_not_object"
-    elif set(changes) - FIELDS:
+    elif set(changes) - allowed:
         reason = "unexpected_change_fields"
     else:
         reason = None

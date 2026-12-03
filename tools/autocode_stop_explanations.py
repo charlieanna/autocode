@@ -392,6 +392,10 @@ TABLE: dict[str, tuple[str, str]] = {
         "A milestone made no progress across several reviews and used its replan allowance.",
         "--resume-paused --max-milestone-replans N raises the allowance (0 means unbounded).",
     ),
+    "PAUSED_PLANNING_STALLED": (
+        "Planning could not resolve its own technical plan defect within the bounded correction passes.",
+        "--resume-paused lets the Investigator or Resolver inspect the stalled draft, or --feedback revises the plan.",
+    ),
     "PAUSED_MILESTONE_TASK": (
         "A milestone's task is missing or invalid.",
         "--edit-goal corrects it, then --resume-paused.",

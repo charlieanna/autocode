@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 FLAG = "--review-routing"
 SETTING = "review_routing"
 MODE = "glm_first_v1"
+POLICY_PREFIX = "Combined review: the configured Completion Reviewer independently tests "
 POLICY = (
     "Combined review: the configured Completion Reviewer independently tests the Builder's work and "
     "judges completion in one call. The separate Tester runs only for a concrete escalation. "
@@ -48,9 +49,16 @@ def contract_body(state: RunState, body: dict, *, combined: bool = False) -> dic
     if not combined and (state.get("settings") or {}).get(SETTING) != "combined":
         return body
     result = copy.deepcopy(body)
-    constraints = result.setdefault("constraints", [])
-    if POLICY not in constraints:
-        constraints.append(POLICY)
+    deduped: list[str] = []
+    for item in result.get("constraints") or []:
+        if isinstance(item, str) and item.startswith(POLICY_PREFIX):
+            if POLICY not in deduped:
+                deduped.append(POLICY)
+            continue
+        deduped.append(item)
+    if POLICY not in deduped:
+        deduped.append(POLICY)
+    result["constraints"] = deduped
     return result
 
 

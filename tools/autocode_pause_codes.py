@@ -89,6 +89,7 @@ _GROUPS = {
         "PAUSED_ORCHESTRATOR_WORKERS",
         PAUSE_PHASE,  # the generic phase, its cause named elsewhere
         "PAUSED_PERMISSION_LOOP",
+        "PAUSED_PLANNING_STALLED",
         "PAUSED_PROCESS_CLEANUP",
         "PAUSED_PROGRESSIVE_AUTHORITY",
         "PAUSED_PROGRESSIVE_TRANSITION",

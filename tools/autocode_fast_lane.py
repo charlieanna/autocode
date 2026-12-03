@@ -118,24 +118,30 @@ def new_run_settings(settings: dict, requested, *, review_requested=None, checkp
     return {SETTING: True, review_routing.SETTING: review_routing.configured(settings, "combined", started=False)}
 
 
-def _reviewer_needed(state: RunState, body: dict) -> bool:
-    """Whether the draft holds anything only the independent Plan Reviewer may judge.
-
-    An exact-output declaration in the brief (autocode_brief_obligations) or a declared API risk
-    (autocode_risk_obligations) needs the reviewer's own observations. Criteria that cite the request need its
-    source trace: the fast lane checks the strictest one instead (nothing out of scope, no negation dropped,
-    autocode_source_trace.strict_ready), which only a reviewer may loosen, and a draft that fails it is reviewed.
-    """
-    if any(body.get(key) is not None for key in (brief_obligations.KEY, risk_obligations.KEY, source_trace.KEY)):
-        return True
+def _reviewer_reason_detail(state: RunState, body: dict) -> str | None:
+    """Return why ``body`` needs an independent Plan Reviewer pass, or None when none is needed (#4455)."""
+    if body.get(source_trace.KEY) is not None:
+        return "the draft carries a source_trace record only the Plan Reviewer may seal"
+    if body.get(brief_obligations.KEY) is not None or body.get(risk_obligations.KEY) is not None:
+        return REASONS["needs_reviewer_observations"]
     try:
         if brief_obligations.inventory(state) or risk_obligations.inventory(state):
-            return True
+            return REASONS["needs_reviewer_observations"]
+    except (ValueError, OSError):
+        return REASONS["needs_reviewer_observations"]
+    try:
         if source_trace.any_citations(body):
             source_trace.strict_ready(state, body, brief_obligations.sources(state))
-    except (ValueError, OSError):
-        return True
-    return False
+    except ValueError as exc:
+        return f"source_trace requires Plan Reviewer check: {exc}"
+    except OSError:
+        return "source_trace requires Plan Reviewer check"
+    return None
+
+
+def _reviewer_needed(state: RunState, body: dict) -> bool:
+    """Whether the draft holds anything only the independent Plan Reviewer may judge."""
+    return _reviewer_reason_detail(state, body) is not None
 
 
 def decide(state: RunState, body: dict) -> dict:
@@ -188,17 +194,26 @@ def after_draft(state: RunState, stage, record, *, queue) -> dict | None:
         return None  # only the first draft of a planning cycle; a revision is reviewed as usual
     decision = decide(state, contract["body"])
     if not chosen:
-        # The auto lane chose the fast lane for the run; this cycle's draft must still qualify (a follow-up's may not).
+        # The auto lane chose the fast lane for the run; keep settings["auto_lane"] and planning["fast_lane"] synchronized (#4455).
         found = auto_lane.reasons(state, contract["body"])
         decision = {**decision, "auto_lane": True}
-        if found:
-            reasons = [*found, *decision["reasons"]]
-            text = "; ".join(
-                [*(auto_lane.REASONS[reason] for reason in found), *(REASONS[r] for r in decision["reasons"])]
-            )
+        saved_auto = settings.get(auto_lane.SETTING)
+        if found or not decision["skip_plan_review"]:
+            reasons = [*found, *(r for r in decision["reasons"] if r not in found)]
+            details = [*(auto_lane.REASONS[reason] for reason in found)]
+            for r in decision["reasons"]:
+                if r == "needs_reviewer_observations":
+                    details.append(_reviewer_reason_detail(state, contract["body"]) or REASONS[r])
+                else:
+                    details.append(REASONS[r])
+            text = f"auto lane: fast lane chosen (combined review), Plan Reviewer still required ({'; '.join(details)})"
             decision = {**decision, "skip_plan_review": False, "reasons": reasons, "text": text}
-        elif decision["skip_plan_review"]:
-            decision = {**decision, "text": auto_lane.SKIP_TEXT}
+            if isinstance(saved_auto, dict):
+                saved_auto.update(skip_plan_review=False, plan_review_reasons=reasons, text=text)
+        else:
+            decision = {**decision, "skip_plan_review": True, "text": auto_lane.SKIP_TEXT}
+            if isinstance(saved_auto, dict):
+                saved_auto.update(skip_plan_review=True, text=auto_lane.SKIP_TEXT)
     planning["fast_lane"] = decision
     if not decision["skip_plan_review"]:
         return decision

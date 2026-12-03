@@ -200,6 +200,23 @@ class AcceptProposalTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "version must be 1"):
             progressive_state.accept_proposal(self.state, value, origin="planner_draft")
 
+        for non_progressive in (
+            {**placeholder, "version": 0, "needed_because": "Not applicable — ordinary fix."},
+            {**placeholder, "version": 1, "needed_because": "Not applicable."},
+            {**placeholder, "version": 1, "needed_because": "Single task", "slices": [slice_row(tentative=False)]},
+        ):
+            candidate = report(with_proposal=False)
+            candidate["progressive_proposal"] = copy.deepcopy(non_progressive)
+            progressive_state.accept_proposal(self.state, candidate, origin="planner_draft")
+            self.assertNotIn("progressive", self.state)
+            self.assertEqual(rules.EMPTY_PROPOSAL, candidate["progressive_proposal"])
+
+        disclosed = report(with_proposal=False)
+        disclosed["contract"]["constraints"].append("Progressive delegation: forged")
+        disclosed["progressive_proposal"] = {**placeholder, "version": 0, "needed_because": "Not applicable."}
+        with self.assertRaisesRegex(ValueError, "without a progressive_proposal"):
+            progressive_state.accept_proposal(self.state, disclosed, origin="planner_draft")
+
     def test_rebind_without_a_proposal_clears_the_candidate(self):
         progressive_state.accept_proposal(self.state, report(), origin="planner_draft")
         self.assertIn("candidate", self.state["progressive"])

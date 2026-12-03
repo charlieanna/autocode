@@ -20,9 +20,11 @@ if TYPE_CHECKING:
 
 try:
     from . import autocode_plan_defects as plan_defects
+    from . import autocode_plan_revision_scope as revision_scope
     from . import autocode_roles as role_names
 except ImportError:
     import autocode_plan_defects as plan_defects
+    import autocode_plan_revision_scope as revision_scope
     import autocode_roles as role_names
 
 
@@ -307,6 +309,7 @@ def start(state: RunState):
     except ImportError:
         import autocode_resolver_human as human
     planning = new_cycle(state)
+    revision_scope.record(state)
     state.pop(human.PRIVATE, None)
     state.pop(human.PUBLIC, None)
     state.pop("user_request", None)

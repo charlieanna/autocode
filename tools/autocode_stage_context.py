@@ -508,8 +508,8 @@ def context_packet(state: RunState, stage, state_path, *, response_schema=None):
                 replan.GENERAL_VALIDATE_RULE, replan.validate_rule(checkpoint["current"], checkpoint["limits"])
             )
             milestone_policy += pending_replan
-    if workflow.enabled(state):
-        workflow.guard(state)
+    workflow.stage_guard(state, stage)
+    if workflow.enabled(state) and workflow.requires_approved_plan(state, stage):
         base["workflow"] = state["settings"]["workflow"]
         base["targeted_consultation"] = state.get("targeted_consultation")
         milestone_policy = workflow.POLICY

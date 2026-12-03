@@ -1,5 +1,6 @@
 """Adaptive planning decisions (autocode_adaptive_planning): pure functions over state and plans."""
 
+import copy
 import json
 import unittest
 from pathlib import Path
@@ -968,6 +969,206 @@ class ReReviewAfterAnswers(unittest.TestCase):
     def test_a_cycle_that_ended_without_questions_gives_nothing(self):
         self.assertIsNone(autoplanner.previous_review({**awaiting(), "planning_history": [self.cycle(questions=())]}))
         self.assertIsNone(autoplanner.previous_review(awaiting()))
+
+
+class RevisionScopeAndTargetedBudgetTests(unittest.TestCase):
+    def _large_body(self, criteria_count=13, outcome="Build CLI"):
+        body = contract_body()
+        body["intended_outcome"] = outcome
+        body["acceptance_criteria"] = [
+            {
+                "id": f"AC{i}",
+                "criterion": f"Behavior {i} works",
+                "verification_method": f"test: test_behavior_{i}",
+                "human_review": False,
+            }
+            for i in range(1, criteria_count + 1)
+        ]
+        body["milestones"] = [
+            {
+                "id": "M1",
+                "objective": "Part 1",
+                "depends_on": [],
+                "acceptance_criteria": [f"AC{i}" for i in range(1, 5)],
+                "affected_paths": ["a.py", "b.py", "c.py", "d.py"],
+            },
+            {
+                "id": "M2",
+                "objective": "Part 2",
+                "depends_on": ["M1"],
+                "acceptance_criteria": [f"AC{i}" for i in range(5, 9)],
+                "affected_paths": ["e.py", "f.py", "g.py", "h.py"],
+            },
+            {
+                "id": "M3",
+                "objective": "Part 3",
+                "depends_on": ["M2"],
+                "acceptance_criteria": [f"AC{i}" for i in range(9, criteria_count + 1)],
+                "affected_paths": ["i.py", "j.py", "k.py"],
+            },
+        ]
+        body["initial_task"] = {
+            "kind": "implement",
+            "milestone_id": "M1",
+            "objective": "Part 1",
+            "requirements": ["Part 1"],
+            "acceptance_criteria": ["AC1", "AC2", "AC3", "AC4"],
+            "validation_plan": ["test: test_behavior_1"],
+            "affected_paths": ["a.py", "b.py", "c.py", "d.py"],
+        }
+        return body
+
+    def _awaiting_large(self):
+        state = awaiting(handoff=HANDOFF)
+        base_body = self._large_body()
+        contract = {"task_id": state["task_id"], "revision": 4, "body": copy.deepcopy(base_body)}
+        contract.update(
+            hash=util.digest(contract),
+            approval_status="draft",
+            approval_event=None,
+            origin="finalize_plan",
+        )
+        state["goal_contract"] = contract
+        base_token = goals.token(contract)
+        state["displayed_goal"] = base_token
+        state["planning"] = {"plan_review_calls": 1, "reports": {}, "final_token": base_token}
+        return state, base_body
+
+    def test_targeted_feedback_revision_records_scope_caps_review_limit_at_two_and_exposes_packet(self):
+        import autocode_goal_lifecycle as lifecycle
+
+        state, base_body = self._awaiting_large()
+        self.assertEqual("AWAITING_GOAL_APPROVAL", state["status"])
+
+        goals.feedback(state, "Tighten AC1..AC4 error wording.")
+        fb_id = state["brief_feedback"][-1]["id"]
+        revised = copy.deepcopy(base_body)
+        changes = []
+        for idx in range(4):
+            revised["acceptance_criteria"][idx]["criterion"] += " with exact wording"
+            changes.append(
+                {
+                    "item": revised["acceptance_criteria"][idx]["id"],
+                    "change": "reworded",
+                    "basis": "user_feedback",
+                    "answer_id": fb_id,
+                }
+            )
+        lifecycle.install_draft(state, revised, origin="planner_draft", changes=changes)
+
+        scope = state["planning"]["revision_scope"]
+        self.assertEqual("targeted", scope["mode"])
+        self.assertEqual(["AC1", "AC2", "AC3", "AC4"], scope["changed_criteria"])
+        self.assertEqual([f"AC{i}" for i in range(5, 14)], scope["unchanged_criteria"])
+        self.assertEqual([], scope["added_criteria"])
+        self.assertEqual([], scope["removed_criteria"])
+        self.assertIn("acceptance_criteria", scope["changed_fields"])
+
+        # Review context packet carries revision_scope on review_plan and finalize_plan.
+        path = Path(state["workspace"]) / "state.json"
+        for rev_stage in ("review_plan", "finalize_plan"):
+            prompt, _ = autoplanner.context(state, rev_stage, path)
+            packet = json.loads(prompt.split("CURRENT HANDOFF DATA\n", 1)[1])
+            self.assertEqual(scope, packet["revision_scope"])
+
+        # after_challenge keeps review_call_limit capped at 2 (never bumped to LARGE_PLAN_REVIEW_LIMIT=3),
+        # unless review_call_limit_origin == "user_explicit".
+        explicit_state = copy.deepcopy(state)
+        explicit_state["planning"].update(review_call_limit=3, review_call_limit_origin="user_explicit")
+
+        blocking_challenge = {
+            "summary": "Check AC1",
+            "concerns": [
+                {
+                    "id": "C1",
+                    "concern": "Check AC1",
+                    "blocking": True,
+                    "requested_change": "Adjust AC1",
+                    "acceptance_test": "test_behavior_1",
+                    "evidence_refs": ["plan"],
+                }
+            ],
+        }
+        autoplanner.after_challenge(state, blocking_challenge, {"output": "r.json"})
+        self.assertEqual("large", state["planning"]["adaptive"]["size"])
+        self.assertEqual(2, state["planning"]["review_call_limit"])
+
+        autoplanner.after_challenge(explicit_state, blocking_challenge, {"output": "r.json"})
+        self.assertEqual(3, explicit_state["planning"]["review_call_limit"])
+
+    def test_full_redraft_reasons_are_recorded_and_keep_large_plan_allowance(self):
+        import autocode_goal_lifecycle as lifecycle
+        import autocode_plan_revision_scope as revision_scope
+
+        # 1. no_prior_reviewed_plan
+        no_prior = awaiting(handoff=HANDOFF)
+        no_prior["planning"] = {"plan_review_calls": 0, "reports": {}, "final_token": None}
+        goals.feedback(no_prior, "Add --verbose.")
+        no_prior.pop("goal_contract", None)
+        lifecycle.install_draft(no_prior, self._large_body(), origin="planner_draft")
+        self.assertEqual(
+            {"mode": "full_redraft", "reason": "no_prior_reviewed_plan"}, no_prior["planning"]["revision_scope"]
+        )
+
+        # 2. intended_outcome_changed
+        base_state, _ = self._awaiting_large()
+
+        outcome_changed = copy.deepcopy(base_state)
+        goals.feedback(outcome_changed, "Build a web app instead.")
+        fb_outcome = outcome_changed["brief_feedback"][-1]["id"]
+        lifecycle.install_draft(
+            outcome_changed,
+            self._large_body(outcome="Build Web App"),
+            origin="planner_draft",
+            changes=[
+                {"item": "Build Web App", "change": "reworded", "basis": "user_feedback", "answer_id": fb_outcome}
+            ],
+        )
+        self.assertEqual("full_redraft", outcome_changed["planning"]["revision_scope"]["mode"])
+        self.assertEqual("intended_outcome_changed", outcome_changed["planning"]["revision_scope"]["reason"])
+        autoplanner.after_challenge(
+            outcome_changed,
+            {
+                "summary": "Check",
+                "concerns": [
+                    {
+                        "id": "C1",
+                        "concern": "Check",
+                        "blocking": True,
+                        "requested_change": "Fix",
+                        "acceptance_test": "t",
+                        "evidence_refs": ["plan"],
+                    }
+                ],
+            },
+            {"output": "r.json"},
+        )
+        self.assertEqual(adaptive.LARGE_PLAN_REVIEW_LIMIT, outcome_changed["planning"]["review_call_limit"])
+
+        # 3. all_criteria_replaced
+        replaced_all = copy.deepcopy(base_state)
+        goals.feedback(replaced_all, "Rewrite all criteria.")
+        fb_all = replaced_all["brief_feedback"][-1]["id"]
+        all_new = self._large_body()
+        all_changes = []
+        for row in all_new["acceptance_criteria"]:
+            row["criterion"] = "Completely rewritten " + row["id"]
+            all_changes.append({"item": row["id"], "change": "reworded", "basis": "user_feedback", "answer_id": fb_all})
+        lifecycle.install_draft(replaced_all, all_new, origin="planner_draft", changes=all_changes)
+        self.assertEqual("full_redraft", replaced_all["planning"]["revision_scope"]["mode"])
+        self.assertEqual("all_criteria_replaced", replaced_all["planning"]["revision_scope"]["reason"])
+
+        # 4. requirements_rerun
+        rerun_state = copy.deepcopy(base_state)
+        goals.feedback(rerun_state, "Switch product scope.")
+        self.assertTrue(
+            autoplanner.rerun_requirements(rerun_state, {"requirements_rerun": "New product", "summary": ""})
+        )
+        self.assertEqual(
+            {"mode": "full_redraft", "reason": "requirements_rerun"}, rerun_state["planning"]["revision_scope"]
+        )
+        rerun_state["requirements_handoff"] = {**HANDOFF, "output": "iterations/002/requirements_gather-01.json"}
+        self.assertEqual({"mode": "full_redraft", "reason": "requirements_rerun"}, revision_scope.compute(rerun_state))
 
 
 if __name__ == "__main__":

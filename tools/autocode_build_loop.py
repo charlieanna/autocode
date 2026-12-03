@@ -293,7 +293,8 @@ def run(runner, args, state: RunState, state_path, run_dir, workspace, *, checko
             print(
                 "Milestone checkpoints enabled at a safe boundary; continuing with independent validation.", flush=True
             )
-        workflow.guard(current)
+        original = (current.get("pending_report_repair") or {}).get("original") or {}
+        workflow.stage_guard(current, original.get("stage") or current.get("next_stage"))
         # spec-first: the Tester writes the tests before the Builder, for a parallel batch's whole wave (#1200)
         acceptance_tests.route(current, wave=lambda: dispatch.select(current))
         if current.get("next_stage") in ("builder", "tester", "orchestrator", "completion"):

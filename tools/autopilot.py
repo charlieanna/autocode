@@ -619,7 +619,7 @@ def apply_planning(state: RunState, stage, value, record, *, run_dir=None):
         if not value["contract"]["open_blocking_questions"] and "initial_task" not in value["contract"]:
             raise ValueError("Final plan needs an initial_task so approval does not spend another Plan Reviewer call")
         _bind_plan(state, value, stage, record)
-        planning["final_token"] = goals.token(state["goal_contract"])
+        planning_unit.stamp_final_token(state, unresolved)
     # Adaptive approval can replace the planning record with its validated candidate.
     state["planning"]["reports"][stage] = {"report": copy.deepcopy(value), "output": record["output"]}
     state["discovery_summary"] = value["summary"]

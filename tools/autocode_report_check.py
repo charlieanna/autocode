@@ -21,6 +21,8 @@ try:
     from . import (
         autocode_acceptance_tests as acceptance_tests,
     )
+    from . import autocode_adaptive_planning as adaptive
+    from . import autocode_auto_lane as auto_lane
     from . import (
         autocode_brief_obligations as brief_obligations,
     )
@@ -40,6 +42,7 @@ try:
     from . import autocode_discussion_scope as discussion_scope
     from . import autocode_expected_exit_conflicts as expected_exit
     from . import autocode_fail_first as fail_first
+    from . import autocode_fast_lane as fast_lane
     from . import autocode_plan_retention as retention
     from . import autocode_plan_revision_reference as revision_reference
     from . import (
@@ -48,6 +51,7 @@ try:
     from . import (
         autocode_planning_graph as planning_graph,
     )
+    from . import autocode_progressive_plan as progressive_plan
     from . import autocode_progressive_state as progressive_state
     from . import (
         autocode_requirement_coverage as requirement_coverage,
@@ -80,6 +84,8 @@ try:
 except ImportError:
     import autocode_acceptance_test_repair as acceptance_test_repair
     import autocode_acceptance_tests as acceptance_tests
+    import autocode_adaptive_planning as adaptive
+    import autocode_auto_lane as auto_lane
     import autocode_brief_obligations as brief_obligations
     import autocode_changed_code_review as changed_code_review
     import autocode_check_refs as check_refs
@@ -91,10 +97,12 @@ except ImportError:
     import autocode_discussion_scope as discussion_scope
     import autocode_expected_exit_conflicts as expected_exit
     import autocode_fail_first as fail_first
+    import autocode_fast_lane as fast_lane
     import autocode_plan_retention as retention
     import autocode_plan_revision_reference as revision_reference
     import autocode_planning_faults as planning_faults
     import autocode_planning_graph as planning_graph
+    import autocode_progressive_plan as progressive_plan
     import autocode_progressive_state as progressive_state
     import autocode_requirement_coverage as requirement_coverage
     import autocode_requirement_cues as requirement_cues
@@ -192,13 +200,23 @@ def build_spec(
         # Shared decidable planning admission checks projected before submit (#4308).
         spec[planning_faults.SPEC_KEY] = planning_faults.context(state, stage)
         spec["active_source_ids"] = [row["id"] for row in source_trace._turn_scoped(state, spec["sources"])]
+        if stage == "draft_plan" and (fast_lane.enabled(state) or auto_lane.enabled(state)):
+            spec["check_strict_source_trace"] = True
+        if stage == "draft_plan" and adaptive.feedback_requirements(state):
+            spec["feedback_revision"] = True
+        spec["progressive_enabled"] = progressive_state.enabled(state)
+        if candidate := progressive_state.view(state).get("candidate"):
+            with_disc = progressive_plan.disclosure(
+                candidate["proposal"], candidate["criteria"], limits=candidate["limits"]
+            )
+            spec["progressive_candidate_disclosure"] = with_disc
         contract = state.get("goal_contract")
         if isinstance(contract, dict):
             spec["retained_contract"] = copy.deepcopy(
                 {key: contract[key] for key in ("task_id", "revision", "hash", "body") if key in contract}
             )
             spec["retained_requirement_trace"] = retention.validated_trace(state)
-        if stage == "revise_plan":
+        if stage in ("revise_plan", "finalize_plan"):
             planning_state = state.get("planning") or {}
             review_report = ((planning_state.get("reports") or {}).get("review_plan") or {}).get("report") or {}
             concerns = review_report.get("concerns") or []
@@ -272,6 +290,32 @@ def _check_revise_responses(data: dict[str, Any], concern_ids: list[str], errors
         errors.append("Plan revision responses must answer each review concern once (" + "; ".join(parts) + ")")
 
 
+def _check_finalize_decisions(
+    data: dict[str, Any], contract: dict[str, Any] | None, concern_ids: list[str], errors: list[str]
+) -> None:
+    rows = data.get("decisions")
+    if not isinstance(rows, list):
+        return
+    expected = set(concern_ids)
+    matched = [
+        row for row in rows if isinstance(row, dict) and (not expected or str(row.get("concern_id") or "") in expected)
+    ]
+    seen: list[str] = []
+    for row in matched:
+        cid = str(row.get("concern_id") or "")
+        for key, val in row.items():
+            if isinstance(val, str) and not val.strip():
+                errors.append(f"Decision field {key!r} for concern {cid or '?'} cannot be blank")
+        if cid in expected:
+            seen.append(cid)
+    if expected and (len(seen) != len(set(seen)) or set(seen) != expected):
+        errors.append("Every plan-review concern needs exactly one response/decision using its ID")
+    unresolved = [row for row in matched if not row.get("resolved")]
+    questions = contract.get("open_blocking_questions") if isinstance(contract, dict) else None
+    if unresolved and not questions:
+        errors.append("Unresolved planning decisions must return to the user as blocking questions")
+
+
 def _active_sources(spec: dict[str, Any], records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Reconstruct the runner's recorded scope, retaining all sources for citation authentication."""
     if "active_source_ids" not in spec:
@@ -306,7 +350,7 @@ def _check_planning(stage: str, data: dict[str, Any], spec: dict[str, Any], erro
     try:
         active_sources = _active_sources(spec, records)
         data = revision_reference.normalize_nullable_reference(data, spec.get("schema") or {})
-        data = retention.expand(context, stage, data)
+        data = retention.expand(context, stage, data, feedback_revision=bool(spec.get("feedback_revision")))
     except ValueError as exc:
         errors.append(str(exc))
         return
@@ -328,7 +372,7 @@ def _check_planning(stage: str, data: dict[str, Any], spec: dict[str, Any], erro
                 source_trace.check_citations(contract, records)
             except ValueError as exc:
                 errors.append(str(exc))
-            if stage == "finalize_plan" and any(
+            if (stage == "finalize_plan" or (stage == "draft_plan" and spec.get("check_strict_source_trace"))) and any(
                 row.get("sources") for row in (contract.get("acceptance_criteria") or []) if isinstance(row, dict)
             ):
                 try:
@@ -373,6 +417,51 @@ def _check_planning(stage: str, data: dict[str, Any], spec: dict[str, Any], erro
             errors.append(
                 criteria_wording.refusal("initial_task.acceptance_criteria", entries, contract["acceptance_criteria"])
             )
+        if "progressive_proposal" in data:
+            proposal = data.get("progressive_proposal")
+            prior_disc = spec.get("progressive_candidate_disclosure") or {}
+            check_body = copy.deepcopy(contract)
+            if isinstance(prior_disc, dict):
+                for field in ("constraints", "technical_approach"):
+                    check_body[field] = [
+                        line for line in (check_body.get(field) or []) if line not in (prior_disc.get(field) or [])
+                    ]
+            prefixes = (
+                progressive_plan.DISCLOSURE_DELEGATION,
+                progressive_plan.DISCLOSURE_SLICE,
+                progressive_plan.DISCLOSURE_OUTSTANDING,
+            )
+            shown = [
+                line
+                for field in ("constraints", "technical_approach")
+                for line in (check_body.get(field) or [])
+                if isinstance(line, str) and line.startswith(prefixes)
+            ]
+            if not spec.get("progressive_enabled"):
+                proposal, _ = progressive_plan.normalize_ordinary_plan(proposal)
+            if not progressive_plan.declares(proposal):
+                if shown:
+                    errors.append(
+                        "the plan card carries progressive disclosure without a progressive_proposal; "
+                        "only the runner's generated disclosure may delegate"
+                    )
+            elif not spec.get("progressive_enabled"):
+                cids = [
+                    str(row.get("id") or "")
+                    for row in (check_body.get("acceptance_criteria") or [])
+                    if isinstance(row, dict)
+                ]
+                try:
+                    progressive_plan.validate_proposal(proposal, cids, initial=True)
+                    verification_plan.refuse_new_plan(progressive_plan.check_rows(proposal))
+                    if isinstance(proposal, dict):
+                        progressive_state.validate_product_paths(check_body, proposal)
+                        progressive_state.product_checklist(
+                            check_body, [chk for srow in proposal["slices"] for chk in srow["checks"]]
+                        )
+                except ValueError as exc:
+                    if str(exc) not in errors:
+                        errors.append(str(exc))
     workspace = str(spec.get("workspace") or "")
     if workspace and stage in ("draft_plan", "revise_plan") and isinstance(data.get("code_refs"), list):
         for ref in data["code_refs"]:
@@ -385,6 +474,9 @@ def _check_planning(stage: str, data: dict[str, Any], spec: dict[str, Any], erro
     if stage == "revise_plan":
         concern_ids = [str(cid) for cid in (spec.get("concern_ids") or []) if str(cid).strip()]
         _check_revise_responses(data, concern_ids, errors)
+    elif stage == "finalize_plan":
+        concern_ids = [str(cid) for cid in (spec.get("concern_ids") or []) if str(cid).strip()]
+        _check_finalize_decisions(data, contract if isinstance(contract, dict) else None, concern_ids, errors)
 
 
 def _iter_evidence_strings(data: Any) -> list[str]:

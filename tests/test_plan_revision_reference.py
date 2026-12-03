@@ -472,3 +472,100 @@ class RevisionReferenceTests(unittest.TestCase):
             set(reference["properties"]["changes"]["properties"]),
         )
         self.assertEqual(old, planner.SCHEMAS["revise_plan"])
+
+    def test_feedback_draft_plan_offers_and_expands_nullable_top_level_fields_only_when_feedback_active(self):
+        import autocode_goals as goals
+        import autocode_report_check as report_check
+        from autocode_util import model_output_schema
+
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        feedback_state = copy.deepcopy(self.state)
+        feedback_state.update(
+            {
+                "version": 3,
+                "task_id": "t-4451",
+                "task": "Greet user",
+                "workspace": str(root),
+                "status": "AWAITING_GOAL_APPROVAL",
+                "settings": {"joint_planning": True, "adaptive_planning": True, "roles": {"planner": {}}},
+                "user_events": [],
+                "brief_feedback": [],
+            }
+        )
+        feedback_state["goal_contract"]["task_id"] = "t-4451"
+        base_schema = planner.schema_for(feedback_state, "draft_plan")
+        # Without feedback, draft_plan does NOT offer revise_contract.
+        plain_offered = retention.model_schema(base_schema, feedback_state, "draft_plan")
+        self.assertFalse(references.offered(plain_offered))
+
+        # With user feedback on the shown plan, draft_plan offers revise_contract with FEEDBACK_FIELDS.
+        goals.feedback(feedback_state, "Also support --shout.")
+        fb_offered = retention.model_schema(
+            planner.schema_for(feedback_state, "draft_plan"), feedback_state, "draft_plan"
+        )
+        self.assertTrue(references.offered(fb_offered))
+        strict_fb = model_output_schema(fb_offered)
+        change_props = strict_fb["properties"]["contract"]["anyOf"][0]["properties"]["changes"]["properties"]
+        for expected_field in references.FEEDBACK_FIELDS:
+            self.assertIn(expected_field, change_props)
+
+        prompt, _ = planner.context(feedback_state, "draft_plan", root / "state.json", response_schema=strict_fb)
+        self.assertIn("REVISE ONLY CHANGED FIELDS", prompt)
+
+        fb_id = feedback_state["brief_feedback"][-1]["id"]
+        sparse = {
+            "summary": "Add --shout",
+            "code_refs": [],
+            "machine_resolutions": [],
+            "access_blockers": [],
+            "conflict_resolutions": [],
+            "progressive_proposal": {
+                "version": 0,
+                "needed_because": "",
+                "shared_decisions": [],
+                "outstanding_criteria": [],
+                "done_slices": [],
+                "slices": [],
+            },
+            "contract": {
+                "revise_contract": retention.token(feedback_state),
+                "changes": {
+                    **{field: None for field in references.FEEDBACK_FIELDS},
+                    "required_behaviors": [
+                        *feedback_state["goal_contract"]["body"]["required_behaviors"],
+                        "Support --shout flag",
+                    ],
+                },
+                "acceptance_criteria": None,
+                "retain_requirement_trace": None,
+            },
+            "contract_changes": [
+                {"item": "Support --shout flag", "change": "added", "basis": "user_feedback", "answer_id": fb_id}
+            ],
+            "requirement_trace": [
+                {"requirement_id": fb_id, "disposition": "covered", "evidence": "Support --shout flag"}
+            ],
+        }
+        normalized = references.normalize_nullable_reference(sparse, strict_fb)
+        self.assertEqual(
+            {
+                "required_behaviors": [
+                    *feedback_state["goal_contract"]["body"]["required_behaviors"],
+                    "Support --shout flag",
+                ]
+            },
+            normalized["contract"]["changes"],
+        )
+        expanded = retention.expand(feedback_state, "draft_plan", normalized)
+        self.assertIn("Support --shout flag", expanded["contract"]["required_behaviors"])
+        self.assertEqual(
+            feedback_state["goal_contract"]["body"]["permission_boundaries"],
+            expanded["contract"]["permission_boundaries"],
+        )
+
+        spec = report_check.build_spec(stage="draft_plan", workspace=root, schema=strict_fb, state=feedback_state)
+        self.assertTrue(spec["feedback_revision"])
+        errs = report_check.check_report(json.dumps(sparse), spec=spec)
+        self.assertEqual([], [e for e in errs if "plan_revision_reference" in e], errs)

@@ -93,6 +93,80 @@ class ProposalValidationTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertTrue(progressive.declares(value))
 
+    def test_ordinary_plan_placeholders_and_single_slice_normalize_without_weakening_real_refusals(self):
+        for raw, expected_reason in (
+            (
+                {
+                    "version": 0,
+                    "needed_because": "Not applicable — two-line fix.",
+                    "shared_decisions": [],
+                    "outstanding_criteria": [],
+                    "done_slices": [],
+                    "slices": [],
+                },
+                "empty_slices",
+            ),
+            (
+                {
+                    "version": 1,
+                    "needed_because": "Not applicable",
+                    "shared_decisions": [],
+                    "outstanding_criteria": [],
+                    "done_slices": [],
+                    "slices": [],
+                },
+                "empty_slices",
+            ),
+            (
+                {
+                    "version": 1,
+                    "needed_because": "Single bounded task",
+                    "shared_decisions": [],
+                    "outstanding_criteria": [],
+                    "done_slices": [],
+                    "slices": [slice_row(tentative=False, depends_on=())],
+                },
+                "single_slice",
+            ),
+        ):
+            with self.subTest(expected_reason=expected_reason, version=raw["version"]):
+                normalized, reason = progressive.normalize_ordinary_plan(raw)
+                self.assertEqual((progressive.EMPTY_PROPOSAL, expected_reason), (normalized, reason))
+                self.assertFalse(progressive.declares(normalized))
+
+        for rejected in (
+            {"version": 1, "needed_because": "Has shared decision", "shared_decisions": ["D1"], "slices": []},
+            {
+                "version": 1,
+                "needed_because": "Leaves criteria outstanding",
+                "shared_decisions": [],
+                "outstanding_criteria": ["C2"],
+                "done_slices": [],
+                "slices": [slice_row(tentative=False)],
+            },
+            {
+                "version": 1,
+                "needed_because": "Claims done slice",
+                "shared_decisions": [],
+                "outstanding_criteria": [],
+                "done_slices": ["S0"],
+                "slices": [slice_row(tentative=False)],
+            },
+            {
+                "version": 1,
+                "needed_because": "Tentative head slice",
+                "shared_decisions": [],
+                "outstanding_criteria": [],
+                "done_slices": [],
+                "slices": [slice_row(tentative=True)],
+            },
+            proposal(),
+        ):
+            with self.subTest(needed_because=rejected["needed_because"]):
+                same, reason = progressive.normalize_ordinary_plan(rejected)
+                self.assertIsNone(reason)
+                self.assertEqual(rejected, same)
+
     def test_valid_initial_proposal_is_accepted(self):
         parsed = progressive.validate_proposal(proposal(), ["C1", "C2"], initial=True)
         self.assertEqual(["S1", "S2"], parsed["slices"] and [row["id"] for row in parsed["slices"]])

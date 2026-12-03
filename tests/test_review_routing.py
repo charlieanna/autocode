@@ -4,6 +4,7 @@ import argparse
 import copy
 import sys
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import autocode_goal_lifecycle as lifecycle
@@ -118,6 +119,102 @@ class PlanApprovalTests(unittest.TestCase):
         with mock.patch.object(workflow, "APPROVAL_TEXT", "different policy"):
             with self.assertRaises(support.Paused):
                 workflow.guard(self.state)
+
+    def test_reopened_or_replanned_combined_review_allows_planning_stages_and_blocks_execution_until_reapproved(self):
+        import autocode_resolve_repair_job as resolve_repair_job
+        import autocode_stage_context as stage_context
+
+        workspace = Path(self.state["workspace"])
+        self.state["settings"]["review_routing"] = "combined"
+        first = self.draft()
+        lifecycle.approve(self.state, first)
+        first_event = self.state["settings"]["workflow"]["approval_event"]
+
+        resolve_repair_job._apply_replan(
+            self.state,
+            {"stage": "builder"},
+            {"guidance": "Redraft plan around observed API"},
+            {"output": "rr.json"},
+        )
+        self.assertFalse(goals.approved(self.state))
+        self.assertEqual("draft_plan", self.state["next_stage"])
+
+        for stage in (
+            "requirements_gather",
+            "draft_plan",
+            "review_plan",
+            "revise_plan",
+            "finalize_plan",
+            "draft_plan_report_repair",
+            "collect_design",
+            "check_design",
+        ):
+            with self.subTest(planning_stage=stage):
+                self.assertFalse(workflow.requires_approved_plan(self.state, stage))
+                workflow.stage_guard(self.state, stage)
+                workflow.dispatch_guard(self.state, stage, workspace)
+
+        self.state["stuck_investigation"] = {"stage": "draft_plan"}
+        self.assertFalse(workflow.requires_approved_plan(self.state, "investigate_stuck"))
+        workflow.stage_guard(self.state, "investigate_stuck")
+        self.state["resolve_repair_request"] = {"stage": "draft_plan"}
+        self.assertFalse(workflow.requires_approved_plan(self.state, "resolve_repair"))
+        workflow.stage_guard(self.state, "resolve_repair")
+        stage_context.context_packet(self.state, "check_design", workspace / ".autocode" / "state.json")
+
+        for stage in (
+            "plan_task",
+            "orchestrator",
+            "write_acceptance_tests",
+            "builder",
+            "tester",
+            "review_checkpoint",
+            "review_completion",
+            "resolve",
+            "",
+        ):
+            with self.subTest(execution_stage=stage):
+                self.assertTrue(workflow.requires_approved_plan(self.state, stage))
+                with self.assertRaises(support.Paused) as paused:
+                    workflow.dispatch_guard(self.state, stage, workspace)
+                self.assertEqual("PAUSED_WORKFLOW_APPROVAL", paused.exception.status)
+
+        self.state["phase"] = "EXECUTING"
+        self.state["stuck_investigation"] = {"stage": "builder"}
+        with self.assertRaises(support.Paused) as paused:
+            workflow.stage_guard(self.state, "investigate_stuck")
+        self.assertEqual("PAUSED_WORKFLOW_APPROVAL", paused.exception.status)
+        self.state["resolve_repair_request"] = {"stage": "builder"}
+        with self.assertRaises(support.Paused) as paused:
+            workflow.stage_guard(self.state, "resolve_repair")
+        self.assertEqual("PAUSED_WORKFLOW_APPROVAL", paused.exception.status)
+
+        self.state["settings"]["milestone_checkpoints"] = {"enabled": True}
+        with self.assertRaises(support.Paused) as conflict:
+            workflow.dispatch_guard(self.state, "draft_plan", workspace)
+        self.assertEqual("PAUSED_WORKFLOW_CONFLICT", conflict.exception.status)
+        self.state["settings"]["milestone_checkpoints"] = {"enabled": False}
+
+        second = self.draft()
+        lifecycle.approve(self.state, second)
+        self.assertNotEqual(first_event, self.state["settings"]["workflow"]["approval_event"])
+        self.assertEqual(
+            self.state["goal_contract"]["approval_event"], self.state["settings"]["workflow"]["approval_event"]
+        )
+        workflow.stage_guard(self.state, "builder")
+        workflow.guard(self.state)
+
+    def test_contract_body_deduplicates_existing_combined_review_disclosure(self):
+        self.state["settings"]["review_routing"] = "combined"
+        draft = body()
+        draft["constraints"] = [
+            "Keep Python stdlib only",
+            "Combined review: the configured Completion Reviewer independently tests Builder work in one call.",
+            routing.POLICY,
+        ]
+        normalized = routing.contract_body(self.state, draft)
+        disclosures = [c for c in normalized["constraints"] if c.startswith(routing.POLICY_PREFIX)]
+        self.assertEqual([routing.POLICY], disclosures)
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "supervised fake-provider flow requires supported Linux")

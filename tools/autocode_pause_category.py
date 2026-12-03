@@ -96,6 +96,7 @@ STATUS_GROUPS = MappingProxyType(
                 "PAUSED_MILESTONE_STALLED",
                 "PAUSED_NO_PROGRESS",
                 "PAUSED_OUTPUT_CAP",
+                "PAUSED_PLANNING_STALLED",
                 "PAUSED_PROVIDER_CAPACITY",
                 "PAUSED_PROVIDER_TIMEOUT",
                 "PAUSED_PROVIDER_UNCERTAIN",

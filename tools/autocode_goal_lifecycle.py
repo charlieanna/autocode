@@ -21,6 +21,7 @@ try:
     from . import autocode_discussion_scope as discussion_scope
     from . import autocode_expected_exit_conflicts as expected_exit
     from . import autocode_fail_first as fail_first
+    from . import autocode_plan_consistency as plan_consistency
     from . import autocode_plan_defects as plan_defects
     from . import autocode_planning_faults as planning_faults
     from . import autocode_roles as roles
@@ -36,6 +37,7 @@ except ImportError:
     import autocode_discussion_scope as discussion_scope
     import autocode_expected_exit_conflicts as expected_exit
     import autocode_fail_first as fail_first
+    import autocode_plan_consistency as plan_consistency
     import autocode_plan_defects as plan_defects
     import autocode_planning_faults as planning_faults
     import autocode_roles as roles
@@ -212,6 +214,23 @@ def validate_body(state: RunState, body, *, ready=False, allow_legacy=False, ori
         verification_plan.require_scaffolding(state.get("workspace"), first["affected_paths"], first["validation_plan"])
     questions = body["open_blocking_questions"]
     check_delegable(questions)
+    if not allow_legacy and origin not in (*UNAUTHORED_DRAFTS, "user_cli_edit", "fixture"):
+        exempt = (
+            set((state.get("clarification_episode") or {}).get("converted_to_decision") or ())
+            | set(plan_defects.SINGLE_ROUND_IDS)
+            | {
+                str(row["id"])
+                for row in (((state.get("requirements_handoff") or {}).get("report") or {}).get("open_questions") or [])
+                if isinstance(row, dict) and row.get("id")
+            }
+            | {
+                str(row["id"])
+                for row in (state.get("deferred_obligations") or [])
+                if isinstance(row, dict) and row.get("id") and row.get("status") != "resolved"
+            }
+        )
+        if refused := plan_defects.question_refusal(body, exempt=exempt):
+            raise ValueError(refused)
     criteria = body["acceptance_criteria"]
     milestones = body.get("milestones", [])
     if not questions and not criteria:
@@ -313,6 +332,15 @@ def validate_body(state: RunState, body, *, ready=False, allow_legacy=False, ori
         fail_first.refuse(state, body)
     design_plan.validate((state.get("settings") or {}).get("design_manifest"), body, ready=ready)
     if refused := source_scope.path_refusal(body):
+        raise ValueError(refused)
+    if origin != native_test_names.USER_EDIT and (
+        refused := plan_consistency.refusal(
+            body,
+            workspace=state.get("workspace"),
+            authorized_texts=plan_consistency.authorized_texts(state),
+            check_script_binaries=origin in plan_consistency.MODEL_PLAN_ORIGINS,
+        )
+    ):
         raise ValueError(refused)
 
 
@@ -559,6 +587,11 @@ def install_draft(state: RunState, body, *, origin, allow_legacy=False, changes=
     # A question about the plan's own contradiction or unexecutable criterion is the Planner's to
     # correct (#3818); a technical default with read evidence is AutoCode's own (#3603).
     remaining = plan_defects.settle(state, questions, body, token(contract))
+    if state.get("status") == plan_defects.STALLED_STATUS:
+        contract["body"]["open_blocking_questions"] = copy.deepcopy(remaining)
+        contract["hash"] = s.digest({k: contract[k] for k in ("task_id", "revision", "body")})
+        state.pop(human.PRIVATE, None)
+        return
     remaining = technical_questions.settle(state, remaining, token(contract))
     if remaining != questions:
         contract["body"]["open_blocking_questions"] = copy.deepcopy(remaining)
