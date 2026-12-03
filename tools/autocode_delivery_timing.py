@@ -139,8 +139,11 @@ def _resolve_wait(
         if reference is None:
             return None, entry, "the record's reference time is unreadable, so an open wait cannot be measured"
         return (display, reference), entry, None
-    readable = [(_moment(row.get("at")), row) for row in candidates]
-    readable = [(at, row) for at, row in readable if at is not None]
+    readable: list[tuple[float, dict]] = []
+    for row in candidates:
+        moment = _moment(row.get("at"))
+        if moment is not None:
+            readable.append((moment, row))
     if not readable:
         return None, None, f"{kind} {request_id} has a matching event without a readable time"
     end, row = min(readable, key=lambda pair: pair[0])

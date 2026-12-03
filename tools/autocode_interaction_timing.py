@@ -220,11 +220,12 @@ def _plan_token(state: RunState) -> str | None:
 
 
 def _question_ids(public: Mapping[str, Any]) -> tuple[str, ...]:
-    return tuple(
-        row.get("id")
-        for row in public.get("questions") or []
-        if isinstance(row, Mapping) and isinstance(row.get("id"), str) and row.get("id")
-    )
+    ids: list[str] = []
+    for row in public.get("questions") or []:
+        request_id = row.get("id") if isinstance(row, Mapping) else None
+        if isinstance(request_id, str) and request_id:
+            ids.append(request_id)
+    return tuple(ids)
 
 
 def presented(state: RunState, public: dict | None, *, at: str) -> None:
