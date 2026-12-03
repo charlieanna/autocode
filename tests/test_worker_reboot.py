@@ -314,7 +314,7 @@ class PreparationBudgetTests(unittest.TestCase):
 class GuestPreparationTests(unittest.TestCase):
     def test_one_guest_deadline_covers_every_command_without_resetting(self):
         clock = {"now": 100.0}
-        budget = guest.Budget(20, clock=lambda: clock["now"])
+        budget = guest.Budget(guest.CALL_SECONDS + 5, clock=lambda: clock["now"])
 
         def command(args, **kwargs):
             clock["now"] += 8
@@ -323,10 +323,12 @@ class GuestPreparationTests(unittest.TestCase):
         with mock.patch.object(guest.subprocess, "run", side_effect=command) as run:
             guest.run_bounded(["fixture", "one"], budget, env={}, operation="one")
             guest.run_bounded(["fixture", "two"], budget, env={}, operation="two")
-            clock["now"] = 120
+            clock["now"] = 100 + guest.CALL_SECONDS + 5
             with self.assertRaises(guest.PublicFailure):
                 guest.run_bounded(["fixture", "three"], budget, env={}, operation="three")
-        self.assertEqual([15, 12], [row.kwargs["timeout"] for row in run.call_args_list])
+        # The first call gets the per-call ceiling; the second only what the one deadline has left.
+        expected = [guest.CALL_SECONDS, guest.CALL_SECONDS + 5 - 8]
+        self.assertEqual(expected, [row.kwargs["timeout"] for row in run.call_args_list])
         self.assertEqual(2, run.call_count)
 
     def test_invalid_guest_budgets_cannot_authorize_commands(self):

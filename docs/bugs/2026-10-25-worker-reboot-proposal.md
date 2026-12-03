@@ -107,7 +107,8 @@ budgets, reservations and elapsed/remaining coordinator time.
 
 The guest creates its one deadline before heavy fixture imports. Setup commands,
 public reads, launch receipt inspection, planning decisions, gate observation
-and final baseline reads all share it; every subprocess gets at most 15 seconds
+and final baseline reads all share it; every subprocess gets at most 60 seconds
+(15 until 2026-12-03, #4380: a `worker launch` passed 15 seconds in the unaccelerated guest)
 or the remaining guest time. The preparation driver uses the same core-named
 worker envelope, actions and receipt checks through public CLI calls, with no
 independent 30/120/180-second helper allowances. A lost advancing reply ends the
