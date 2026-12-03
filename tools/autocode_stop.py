@@ -160,9 +160,11 @@ def end(state: RunState, reason: str, evidence: dict[str, Any], *, at: str) -> N
         "actor": RUNNER_ACTOR,
         "outcome": ended,
         "applied_at": at,
-        # The AutoCode code that ended the run: a later version may resume it (reopen_cause, #4328).
-        "runner": util.runner_identity().get("commit"),
     }
+    saved = state.get("runner")
+    if isinstance(saved, dict) and saved.get("commit"):
+        # The AutoCode code that ended the run, as its last save stamped it: a later one may resume it (#4328).
+        receipt["runner"] = saved["commit"]
     state.setdefault("applied_interventions", []).append(receipt)
     state["stop_intent"] = {"request_ids": [receipt["id"]], "applied_at": at, "actor": RUNNER_ACTOR}
     assert_stopped(state)
