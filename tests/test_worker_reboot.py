@@ -461,7 +461,7 @@ class GuestAdmissionTests(unittest.TestCase):
 
 
 class CoordinatorSafetyTests(unittest.TestCase):
-    def test_explicit_tcg_admission_does_not_require_kvm(self):
+    def test_admission_requires_a_usable_kvm_device(self):
         expected = {
             "GITHUB_ACTIONS": "true",
             "RUNNER_OS": "Linux",
@@ -474,9 +474,18 @@ class CoordinatorSafetyTests(unittest.TestCase):
             mock.patch.object(vm.sys, "platform", "linux"),
             mock.patch.object(vm.platform, "machine", return_value="x86_64"),
             mock.patch.object(vm.os, "getuid", return_value=1000),
-            mock.patch.object(vm.os, "access", return_value=False),
+            mock.patch.object(vm.os, "access", return_value=True),
         ):
             vm.require_ci()
+        with (
+            mock.patch.dict(vm.os.environ, expected, clear=True),
+            mock.patch.object(vm.sys, "platform", "linux"),
+            mock.patch.object(vm.platform, "machine", return_value="x86_64"),
+            mock.patch.object(vm.os, "getuid", return_value=1000),
+            mock.patch.object(vm.os, "access", return_value=False),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "/dev/kvm must be readable and writable"):
+                vm.require_ci()
 
     def test_admission_names_every_failed_predicate_and_does_not_dump_secrets(self):
         with (
@@ -484,14 +493,15 @@ class CoordinatorSafetyTests(unittest.TestCase):
             mock.patch.object(vm.sys, "platform", "darwin"),
             mock.patch.object(vm.platform, "machine", return_value="arm64"),
             mock.patch.object(vm.os, "getuid", return_value=0),
+            mock.patch.object(vm.os, "access", return_value=False),
         ):
             report = vm.admission_metadata()
-        self.assertEqual(8, len(report["errors"]))
+        self.assertEqual(9, len(report["errors"]))
         self.assertIn("RUNNER_ENVIRONMENT must be github-hosted", report["errors"])
         self.assertIn("machine must be x86_64", report["errors"])
         self.assertIn("uid must be a nonroot Linux user", report["errors"])
         self.assertNotIn("do-not-log-this", json.dumps(report))
-        self.assertEqual("tcg", report["accelerator"])
+        self.assertEqual("kvm", report["accelerator"])
         self.assertIn("readable", report["kvm"])
         with self.assertRaisesRegex(RuntimeError, "RUNNER_ENVIRONMENT must be github-hosted"):
             vm.require_ci(report)
@@ -526,10 +536,10 @@ class CoordinatorSafetyTests(unittest.TestCase):
         self.assertIn("GITHUB_ACTIONS must be true", json.loads(reply.stdout)["errors"])
         self.assertNotIn("ModuleNotFoundError", reply.stderr)
 
-    def test_tcg_command_keeps_the_same_owned_guest_and_resource_bounds(self):
+    def test_kvm_command_keeps_the_same_owned_guest_and_resource_bounds(self):
         argv = vm.qemu_command("qemu", "disk", "seed", "serial", 22222, "guest-instance")
-        self.assertEqual("tcg,thread=multi", argv[argv.index("-accel") + 1])
-        self.assertEqual("max", argv[argv.index("-cpu") + 1])
+        self.assertEqual("kvm", argv[argv.index("-accel") + 1])
+        self.assertEqual("host", argv[argv.index("-cpu") + 1])
         self.assertEqual("2", argv[argv.index("-smp") + 1])
         self.assertEqual("2048", argv[argv.index("-m") + 1])
         self.assertIn("type=1,uuid=guest-instance", argv)
@@ -554,7 +564,7 @@ class CoordinatorSafetyTests(unittest.TestCase):
             with (
                 mock.patch.dict(vm.os.environ, env, clear=True),
                 mock.patch.object(vm.sys, "argv", ["coordinator", "--image", str(image)]),
-                mock.patch.object(vm, "admission_metadata", return_value={"accelerator": "tcg", "errors": []}),
+                mock.patch.object(vm, "admission_metadata", return_value={"accelerator": "kvm", "errors": []}),
                 mock.patch.object(vm, "IMAGE_SHA256", hashlib.sha256(image.read_bytes()).hexdigest()),
                 mock.patch.object(vm.signal, "signal"),
                 mock.patch.object(vm, "BOOT", mock.Mock(read_text=lambda: "outer-boot")),
@@ -564,15 +574,17 @@ class CoordinatorSafetyTests(unittest.TestCase):
                 mock.patch.object(vm.subprocess, "Popen") as start,
             ):
                 socket.return_value.__enter__.return_value.getsockname.return_value = ("127.0.0.1", 22222)
-                with mock.patch.object(vm.time, "monotonic", side_effect=lambda: clock["now"]):
+                log = io.StringIO()
+                with mock.patch.object(vm.time, "monotonic", side_effect=lambda: clock["now"]), redirect_stderr(log):
                     with self.assertRaisesRegex(OSError, "stop before guest setup"):
                         vm.main()
                 evidence = root / ".scenario-runs/worker-reboot"
                 recorded = (evidence / "failure.json").read_bytes()
                 phases = json.loads((evidence / "phase-durations.json").read_text())
+                self.assertEqual(phases, json.loads(log.getvalue()))
                 self.assertEqual({"coordinator_setup": 1.0, "cleanup": 1.0}, phases["phase_seconds"])
                 self.assertEqual("failed", phases["outcome"])
-                self.assertEqual("tcg", phases["accelerator"])
+                self.assertEqual("kvm", phases["accelerator"])
                 self.assertEqual(2.0, phases["total_seconds"])
                 with self.assertRaises(FileExistsError):
                     vm.main()
@@ -646,7 +658,7 @@ class CoordinatorSafetyTests(unittest.TestCase):
             with (
                 mock.patch.dict(vm.os.environ, {"GITHUB_WORKSPACE": str(root), "RUNNER_TEMP": str(root)}, clear=True),
                 mock.patch.object(vm.sys, "argv", ["coordinator", "--image", str(image)]),
-                mock.patch.object(vm, "admission_metadata", return_value={"accelerator": "tcg", "errors": []}),
+                mock.patch.object(vm, "admission_metadata", return_value={"accelerator": "kvm", "errors": []}),
                 mock.patch.object(vm, "IMAGE_SHA256", hashlib.sha256(image.read_bytes()).hexdigest()),
                 mock.patch.object(vm.signal, "signal"),
                 mock.patch.object(vm, "BOOT", mock.Mock(read_text=lambda: "outer-boot")),

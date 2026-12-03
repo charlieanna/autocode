@@ -9,12 +9,16 @@ tests remain simulated evidence.
 
 The manual-only `worker-reboot-c4` workflow creates one new QEMU guest inside a
 GitHub-hosted `ubuntu-24.04` x86_64 runner. It refuses self-hosted, non-Linux,
-non-x86_64 or root callers. The guest accelerator is explicitly TCG, using
-`-machine q35 -accel tcg,thread=multi -cpu max`; there is no automatic accelerator
-fallback. KVM availability is recorded as diagnostic metadata, not an admission
-requirement. KVM was a qualification speed preference, absent from the product
-lifecycle contract. [QEMU system emulation](https://www.qemu.org/docs/master/system/introduction.html)
-boots a real guest OS with TCG; this does not substitute user-mode emulation or
+non-x86_64 or root callers. The guest accelerator is explicitly KVM, using
+`-machine q35 -accel kvm -cpu host`; there is no automatic accelerator fallback, and
+admission refuses a runner whose user cannot read and write `/dev/kvm`. The workflow
+opens `/dev/kvm` to the runner user with GitHub's documented udev rule before admission.
+(TCG until 2026-12-03, #4380: every guest step ran about ten times slower, and three
+dispatches in a row ran out of time, the last waiting 300 seconds for the guest to come
+back from its reboot. The first KVM attempt, below, failed an unrecorded admission predicate;
+the runner user then had no access to `/dev/kvm` (mode 0660, root:kvm), which the udev rule settles.) The accelerator is
+absent from the product lifecycle contract. [QEMU system emulation](https://www.qemu.org/docs/master/system/introduction.html)
+boots a real guest OS; this does not substitute user-mode emulation or
 a container for the guest. The unchanged runtime still admits only its supported
 Linux ABI, process namespace and seccomp-continuation boundary.
 It does not change the existing `worker_host_setup.sh` or its CI-only guard.

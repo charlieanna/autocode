@@ -27,7 +27,10 @@ from pathlib import Path
 BOOT = Path("/proc/sys/kernel/random/boot_id")
 GUEST = "/opt/autocode"
 USER = "autocode"
-ACCELERATOR = "tcg"
+# KVM since 2026-12-03 (#4380): under TCG every guest step ran about ten times slower, and three runs in a
+# row ran out of time (a 15-second CLI call, the preparation allowance, a 300-second reboot). The workflow
+# opens /dev/kvm to the runner user; admission refuses a runner without it rather than falling back.
+ACCELERATOR = "kvm"
 # 32 minutes since 2026-12-03 (#4380): the guest reached the held Tester 364 seconds into a 372-second
 # preparation allowance under 22, as the fixture task now runs more stages before its Tester.
 COORDINATOR_SECONDS = 32 * 60
@@ -175,7 +178,7 @@ def public_diagnostics(machine, deadline: float, evidence: Path) -> None:
 
 
 def admission_metadata() -> dict:
-    """Read only named host facts; KVM is diagnostic because TCG is explicit."""
+    """Read only named host facts, including whether this user can open /dev/kvm."""
     kvm = {"exists": False, "readable": os.access("/dev/kvm", os.R_OK), "writable": os.access("/dev/kvm", os.W_OK)}
     try:
         device = Path("/dev/kvm").stat()
@@ -210,6 +213,7 @@ def admission_metadata() -> dict:
         (data["has_runner_temp"], "RUNNER_TEMP is missing"),
         (data["has_workspace"], "GITHUB_WORKSPACE is missing"),
         (type(data["uid"]) is int and data["uid"] > 0, "uid must be a nonroot Linux user"),
+        (kvm["readable"] and kvm["writable"], "/dev/kvm must be readable and writable by this user"),
     )
     data["errors"] = [error for accepted, error in checks if not accepted]
     return data
@@ -230,9 +234,9 @@ def qemu_command(qemu, disk, seed, serial, port, instance) -> list[str]:
         "-machine",
         "q35",
         "-accel",
-        "tcg,thread=multi",
+        "kvm",
         "-cpu",
-        "max",
+        "host",
         "-smp",
         "2",
         "-m",
@@ -626,18 +630,19 @@ def main() -> None:
             (evidence / "commands.json").write_text(json.dumps(commands, indent=2))
             now = time.monotonic()
             phase_seconds[phase_name] = round(now - phase_started, 6)
-            (evidence / "phase-durations.json").write_text(
-                json.dumps(
-                    {
-                        "accelerator": ACCELERATOR,
-                        "outcome": outcome,
-                        "last_phase": phase_name,
-                        "phase_seconds": phase_seconds,
-                        "total_seconds": round(now - total_started, 6),
-                    },
-                    indent=2,
-                )
+            durations = json.dumps(
+                {
+                    "accelerator": ACCELERATOR,
+                    "outcome": outcome,
+                    "last_phase": phase_name,
+                    "phase_seconds": phase_seconds,
+                    "total_seconds": round(now - total_started, 6),
+                },
+                indent=2,
             )
+            (evidence / "phase-durations.json").write_text(durations)
+            # The job log keeps the timings too: the uploaded evidence can't always be fetched where it's read.
+            print(durations, file=sys.stderr)
         # Private seed/SSH material and disk remain under RUNNER_TEMP for runner disposal, never uploaded.
 
 
