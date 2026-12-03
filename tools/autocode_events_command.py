@@ -34,12 +34,14 @@ import sys
 from pathlib import Path
 
 try:
+    from . import autocode_controller_owner as controller_owner
     from . import autocode_registry as registry
     from . import autocode_resolver_human as resolver_human
     from . import autocode_run_identity as run_identity
     from . import autocode_run_view as run_view
     from . import autocode_util as util
 except ImportError:
+    import autocode_controller_owner as controller_owner
     import autocode_registry as registry
     import autocode_resolver_human as resolver_human
     import autocode_run_identity as run_identity
@@ -114,6 +116,9 @@ def settled(state: RunState, run_dir: Path, workspace: Path) -> tuple[int, str] 
     if kind and kind != "continue":
         label = shown.get("pause_category_label") or shown.get("pause_category") or status
         note = f"run needs you ({label})"
+        return 2, f"{note}; next: {shown['next_command']}" if shown.get("next_command") else note
+    if kind == "continue" and controller_owner.unpublished_wait(state, human_projection, run_dir, workspace):
+        note = "run needs you (saved waiting on you with no controller to show it again)"
         return 2, f"{note}; next: {shown['next_command']}" if shown.get("next_command") else note
     if status not in run_view.CONTINUE and not (status == "RESOLVER_PENDING" and kind == "continue"):
         return 2, f"run stopped at {status}"

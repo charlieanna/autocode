@@ -256,6 +256,23 @@ def _completed_stage(state: RunState, run_dir):
     )
 
 
+# The saved statuses in which a run waits on the person's answer or plan approval.
+PERSON_WAITS = ("WAITING_FOR_USER", "AWAITING_GOAL_APPROVAL")
+
+
+def unpublished_wait(state: RunState, human_projection, run_dir, workspace) -> bool:
+    """A run saved waiting on the person whose question or plan reads as RESOLVER_PENDING with nothing to publish it.
+
+    A newer controller reads a question its older writer bound to its own sources as RESOLVER_PENDING
+    (``resolver_human.projection``). With no live controller, nothing republishes it, so the run waits on the
+    person to continue it, not on itself (#4423). The run inventory, ``autocode wait`` and ``autocode events``
+    read this one answer, so none of them calls it working while the others call it waiting.
+    """
+    if (human_projection or {}).get("status") != "RESOLVER_PENDING" or state.get("status") not in PERSON_WAITS:
+        return False
+    return inspect(state, run_dir, workspace).get("kind") not in ("running", "busy", "unknown")
+
+
 def inspect(state: RunState, run_dir, workspace, *, run_locked=False, checkout_locked=False):
     """Fresh read-only controller inspection; no saved status substitutes for it."""
     result = {

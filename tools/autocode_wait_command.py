@@ -57,6 +57,12 @@ def _load(run_dir: Path, workspace: Path) -> tuple[RunState | None, str]:
     return cast("RunState", payload["state"]), ""
 
 
+UNPUBLISHED = (
+    "The run was saved waiting on you, and no controller is running to show its question or plan again; "
+    "continue it to see them (#4423)"
+)
+
+
 def outcome(state: RunState, run_dir: Path, workspace: Path) -> dict | None:
     """The wait-ending outcome, or None while the run still works on its own.
 
@@ -87,6 +93,16 @@ def outcome(state: RunState, run_dir: Path, workspace: Path) -> dict | None:
             "pause_category_label": shown.get("pause_category_label"),
             "next_command": shown.get("next_command"),
             "reason": need.get("reason"),
+        }
+    if kind == "continue" and controller_owner.unpublished_wait(state, human_projection, run_dir, workspace):
+        return {
+            "outcome": "needs_you",
+            "status": status,
+            "needs": kind,
+            "pause_category": shown.get("pause_category"),
+            "pause_category_label": shown.get("pause_category_label"),
+            "next_command": shown.get("next_command"),
+            "reason": UNPUBLISHED,
         }
     owner = controller_owner.inspect(state, run_dir, workspace)
     if owner.get("kind") == "ended":

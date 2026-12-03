@@ -28,6 +28,10 @@ from __future__ import annotations
 import os
 import shutil
 from collections.abc import Callable
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .autocode_run_state import RunState
 
 try:
     from . import autocode_providers as providers
@@ -62,7 +66,7 @@ def _executable(name: str) -> str:
     return name
 
 
-def spent_tools(state, role_tool: str) -> set[str]:
+def spent_tools(state: RunState, role_tool: str) -> set[str]:
     """Tools a quota stop already moved a stage away from in this run, and the stopped role's own tool."""
     spent = {role_tool}
     for event in state.get("user_events") or []:
@@ -115,7 +119,7 @@ def candidates(
 
 def choose(
     runtime,
-    state,
+    state: RunState,
     workspace,
     role: str,
     pause_status: str,

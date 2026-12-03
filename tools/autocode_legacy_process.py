@@ -419,9 +419,13 @@ def assert_no_legacy_process(run_dir, workspace):
             if _exits_now(pid):
                 continue
             settled = _readable_argv(pid, listed_at)
-            if settled is not None and not (
-                _possible_runner_argv(settled, " ".join(settled)) and not not_a_runner(settled)
+            if (
+                settled is not None
+                and references_run(" ".join(settled), marker, relative)
+                and not (_possible_runner_argv(settled, " ".join(settled)) and not not_a_runner(settled))
             ):
-                continue  # its own arguments, read once it settled, show an observer or another program
+                # Its own arguments, read once it settled, still name this run and show an observer. Arguments
+                # that no longer name the run say nothing the listing did not, so ps's verdict stands.
+                continue
         if possible:
             raise LegacyProcessBusy(pid, argv, run_dir)

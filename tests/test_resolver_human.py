@@ -564,11 +564,25 @@ class ResolverHumanTests(unittest.TestCase):
         directory.mkdir(parents=True)
         (directory / "state.json").write_text(json.dumps(self.state))
         with patch.object(human, "_binding", return_value={**binding, "runtime_sources": "new"}):
+            # Saved waiting on the person, with no controller to publish its question again: the inventory,
+            # the wait and the event stream all read one answer, that the run waits on the person (#4423).
             row = runs.row(self.root, directory, now=0)
             self.assertEqual("RESOLVER_PENDING", row["status"])
             self.assertEqual("continue", row["needs"])
-            self.assertEqual("working", row["bucket"])
+            self.assertEqual("needs you", row["bucket"])
             self.assertIsNone(row["attention"]["item"])
+            waited = wait.outcome(self.state, directory, self.root)
+            self.assertEqual(("needs_you", "continue"), (waited["outcome"], waited["needs"]))
+            self.assertEqual(row["next_command"], waited["next_command"])
+            code, note = events.settled(self.state, directory, self.root)
+            self.assertEqual(2, code)
+            self.assertIn("run needs you", note)
+        # While a controller runs it, the same stale question is that controller's to publish: still working.
+        with (
+            patch.object(human, "_binding", return_value={**binding, "runtime_sources": "new"}),
+            patch.object(runs.controller_owner, "inspect", return_value={"kind": "running"}),
+        ):
+            self.assertEqual("working", runs.row(self.root, directory, now=0)["bucket"])
             self.assertIsNone(wait.outcome(self.state, directory, self.root))
             self.assertIsNone(events.settled(self.state, directory, self.root))
 
