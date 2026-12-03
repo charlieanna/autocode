@@ -354,7 +354,7 @@ class ChoiceTests(unittest.TestCase):
         self.assertTrue(chosen["independent"])
         self.assertNotIn("same_vendor", chosen)
         # Each failing built-in CLI is probed once, never repeated in _first_signed_in.
-        self.assertEqual(["Gemini CLI", "Codex", "Claude Code", "GoCode"], probed)
+        self.assertEqual(["Codex", "Gemini CLI", "Claude Code", "GoCode"], probed)
 
     def test_unavailable_lists_every_candidate_and_distinguishes_timeout_from_billing(self):
         # #4408: when every candidate fails, report every tool's reason and mark timeouts as retryable.
