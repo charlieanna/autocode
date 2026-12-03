@@ -855,3 +855,99 @@ class NodeTests(unittest.TestCase):
                 receipt = json.loads(Path(public["path"]).read_text())
                 for check in ("regression_on_base", "regression_on_candidate", "suite_on_candidate"):
                     self.assertTrue(receipt["checks"][check]["results"]["complete"], check)
+
+    @unittest.skipUnless(shutil.which("node"), "Node is not installed")
+    def test_node_test_files_and_scripts_are_not_misrouted_to_vitest(self):
+        """#4417: node:test scripts and node:test-importing files route to node --test even beside vitest deps."""
+        import autocode_companion_suites as companion_suites
+        import autocode_scratch_suites as scratch_suites
+        import autocode_toolchain_suite as toolchain_suite
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            (root / "tests").mkdir()
+            (root / "tests" / "feature.test.mjs").write_text("import test from 'node:test';\ntest('ok', () => {});\n")
+
+            # 1) scripts.test = "node --test" wins over vitest in devDependencies.
+            (root / "package.json").write_text(
+                json.dumps({"scripts": {"test": "node --test"}, "devDependencies": {"vitest": "^4.0.0"}})
+            )
+            detected = toolchain_suite.detect(root, ["package.json", "tests/feature.test.mjs"], verify.is_test_path)
+            self.assertEqual("node", detected.name)
+            self.assertEqual("node --test tests/feature.test.mjs", detected.targeted(["tests/feature.test.mjs"]))
+
+            # 2) Without scripts.test, all-node:test files (or uninstalled vitest) prefer node over vitest.
+            (root / "package.json").write_text(json.dumps({"devDependencies": {"vitest": "^4.0.0"}}))
+            detected_no_script = toolchain_suite.detect(
+                root, ["package.json", "tests/feature.test.mjs"], verify.is_test_path
+            )
+            self.assertEqual("node", detected_no_script.name)
+            # With empty node_files, vitest in deps still keeps Framework("vitest", ...).
+            empty_detected = toolchain_suite.detect(root, ["package.json"], verify.is_test_path)
+            self.assertEqual("vitest", empty_detected.name)
+
+            # 3) scratch_suites and companion_suites route node:test subsets to node even when framework is vitest.
+            (root / "tests" / "ui.test.mjs").write_text("import { it } from 'vitest';\nit('ui', () => {});\n")
+            vitest_fw = verify.Framework("vitest", "npm test --silent")
+            selected = scratch_suites.suites(
+                root, vitest_fw, ["tests/ui.test.mjs", "tests/feature.test.mjs"], lambda d: vitest_fw
+            )
+            self.assertEqual(
+                [
+                    ("vitest", "npx --no-install vitest run tests/ui.test.mjs"),
+                    ("node", "node --test tests/feature.test.mjs"),
+                ],
+                [(fw.name, cmd) for fw, cmd, _ in selected],
+            )
+            chosen_fw, chosen_suites, _ = companion_suites.test_suites(
+                root, vitest_fw, ["tests/feature.test.mjs"], lambda d: vitest_fw
+            )
+            self.assertEqual(("node", "npm test --silent", []), (chosen_fw.name, chosen_fw.suite, chosen_suites))
+            self.assertEqual("node --test tests/feature.test.mjs", chosen_fw.targeted(["tests/feature.test.mjs"]))
+
+            # 4) End-to-end regression.prove on a repo with vitest in package.json and approved node --test plan.
+            project = Project(
+                {
+                    "package.json": json.dumps({"devDependencies": {"vitest": "^4.0.0"}}),
+                    "calc.cjs": "exports.existing = () => 1;\nexports.add = (a, b) => a - b;\n",
+                    "tests/seed.test.cjs": (
+                        "const test = require('node:test');\nconst assert = require('node:assert/strict');\n"
+                        "const { existing } = require('../calc.cjs');\n"
+                        "test('test_preserve', () => assert.equal(existing(), 1));\n"
+                    ),
+                }
+            )
+            self.addCleanup(project.close)
+            project.write(
+                {
+                    "calc.cjs": "exports.existing = () => 1;\nexports.add = (a, b) => a + b;\n",
+                    "tests/calc.test.cjs": (
+                        "const test = require('node:test');\nconst assert = require('node:assert/strict');\n"
+                        "const { add, existing } = require('../calc.cjs');\n"
+                        "test('test_preserve_calc', () => assert.equal(existing(), 1));\n"
+                        "test('test_ac1_adds', () => assert.equal(add(2, 3), 5));\n"
+                    ),
+                }
+            )
+            state = {
+                "workspace": str(project.root),
+                "base_commit": project.base,
+                "settings": {"regression": {"test_timeout": 20}},
+                "goal_contract": {
+                    "hash": "h1",
+                    "approval_status": "approved",
+                    "body": {
+                        "task_kind": "bugfix",
+                        "acceptance_criteria": [
+                            {"id": "AC1", "criterion": "Adds", "verification_method": "test: test_ac1_adds"}
+                        ],
+                        "initial_task": {
+                            "acceptance_criteria": ["AC1"],
+                            "validation_plan": ["node --test tests/calc.test.cjs"],
+                        },
+                    },
+                },
+            }
+            proved = regression.prove(state, project.root, project.evidence / "planned-node-proof")
+            self.assertEqual(verify.PASS, proved["verdict"], proved)
+            self.assertEqual(["tests/calc.test.cjs::test_ac1_adds"], proved["fail_to_pass"])

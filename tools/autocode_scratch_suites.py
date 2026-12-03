@@ -20,26 +20,33 @@ again from where they load.
 
 from __future__ import annotations
 
+import copy
 import re
 import shlex
 from pathlib import Path
 
 try:
+    from . import autocode_capture_batch_plan as batch_plan
     from . import autocode_companion_suites as companions
+    from . import autocode_node_tests as node_tests
     from . import autocode_package_scope as package_scope
     from . import autocode_shell_syntax as shell_syntax
     from . import autocode_source_binding as source_binding
     from . import autocode_test_homes as test_homes
     from . import autocode_verification_commands as verification_commands
     from . import autocode_wrapped_runner as wrapped_runner
+    from .autocode_test_framework import Framework
 except ImportError:
+    import autocode_capture_batch_plan as batch_plan
     import autocode_companion_suites as companions
+    import autocode_node_tests as node_tests
     import autocode_package_scope as package_scope
     import autocode_shell_syntax as shell_syntax
     import autocode_source_binding as source_binding
     import autocode_test_homes as test_homes
     import autocode_verification_commands as verification_commands
     import autocode_wrapped_runner as wrapped_runner
+    from autocode_test_framework import Framework
 
 LABEL = "scratch-tests"
 _RESULT_LISTS = ("passed", "failed", "skipped", "collection_errors", "uncollected")
@@ -50,6 +57,30 @@ def suites(root, framework, tests, detect_in):
 
     ``framework`` is the suite detected at ``root``; ``detect_in(directory)`` detects one in a project."""
     tests = list(tests)
+    node_imported = set(node_tests.test_files(root, tests)) if root is not None and tests else set()
+    if node_imported and framework is not None and framework.name in ("vitest", "jest", "mocha", "node"):
+        if framework.name == "node":
+            if (
+                not framework.invocation
+                and not getattr(framework, "directory", None)
+                and not (node_imported <= framework.node_files)
+            ):
+                framework = copy.copy(framework)
+                framework.node_files = frozenset((*framework.node_files, *node_imported))
+        else:
+            node_subset = [test for test in tests if test in node_imported]
+            rest = [test for test in tests if test not in node_imported]
+            node_fw = Framework(
+                "node",
+                "node --test " + " ".join(map(shlex.quote, node_subset)),
+                node_files=node_subset,
+            )
+            if not rest:
+                return [(node_fw, node_fw.targeted(node_subset), LABEL)]
+            rest_suites = suites(root, framework, rest, detect_in)
+            if isinstance(rest_suites, str):
+                return rest_suites
+            return [*rest_suites, (node_fw, node_fw.targeted(node_subset), f"{LABEL}-node")]
     command = framework.targeted(tests) if framework else None
     if not command and (nested := package_scope.for_tests(root, framework, tests, detect_in)):
         return [(nested, nested.targeted(tests), LABEL)]
@@ -180,6 +211,8 @@ def command_check(
     native=False,
 ):
     """Run an explicit check according to its approved purpose, not the runner's name alone."""
+    if not native:
+        command = batch_plan.rebind_for_tree(command, root)
     if check_kind == "compile":
         return {**exact(command), "results": None, "results_expected": False, "check_kind": check_kind}
     if framework or (not native and expects_results(None, command, root)):

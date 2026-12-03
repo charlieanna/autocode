@@ -24,6 +24,7 @@ from pathlib import Path
 try:
     from . import autocode_capped_output as capped
     from . import autocode_command_receipt as receipts
+    from . import autocode_npm_scripts as npm_scripts
     from . import autocode_process as processes
     from . import autocode_read_boundary as read_boundary
     from . import autocode_supervision as supervision
@@ -31,6 +32,7 @@ try:
 except ImportError:
     import autocode_capped_output as capped
     import autocode_command_receipt as receipts
+    import autocode_npm_scripts as npm_scripts
     import autocode_process as processes
     import autocode_read_boundary as read_boundary
     import autocode_supervision as supervision
@@ -347,6 +349,10 @@ def _run(
         if inner_readonly is not None and boundary is not None and boundary[1].get("backend") == "seatbelt"
         else command
     )
+    if held_launch is None:
+        executed_command = npm_scripts.resolve_no_install(
+            executed_command, cwd, (env or {}).get("PATH") if isinstance(env, dict) else None
+        )
     started = time.monotonic()
     deadline = started + timeout if timeout is not None else None
     if deadline_monotonic is not None:

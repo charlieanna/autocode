@@ -6,22 +6,26 @@ from pathlib import PurePosixPath
 try:
     from . import autocode_cargo_tests as cargo_tests
     from . import autocode_go_tests as go_tests
+    from . import autocode_jest_tests as jest_tests
     from . import autocode_junit_tests as junit_tests
     from . import autocode_minitest_tests as minitest_tests
     from . import autocode_mocha_tests as mocha_tests
     from . import autocode_node_tests as node_tests
     from . import autocode_project_kinds as project_kinds
     from . import autocode_python_tests as python_tests
+    from . import autocode_vitest_tests as vitest_tests
     from .autocode_test_framework import Framework
 except ImportError:
     import autocode_cargo_tests as cargo_tests
     import autocode_go_tests as go_tests
+    import autocode_jest_tests as jest_tests
     import autocode_junit_tests as junit_tests
     import autocode_minitest_tests as minitest_tests
     import autocode_mocha_tests as mocha_tests
     import autocode_node_tests as node_tests
     import autocode_project_kinds as project_kinds
     import autocode_python_tests as python_tests
+    import autocode_vitest_tests as vitest_tests
     from autocode_test_framework import Framework
 
 
@@ -118,6 +122,10 @@ def command_framework(command, *, test_report=None):
         return Framework("go", command, invocation=invocation)
     if cargo_tests.command_words(command):
         return Framework("cargo", command)
+    if vitest_tests.command_words(command):
+        return Framework("vitest", command)
+    if jest_tests.command_words(command):
+        return Framework("jest", command)
     if mocha_tests.command_words(command):
         return Framework("mocha", command)
     if minitest_tests.command_words(command):

@@ -4,6 +4,8 @@ Execution and judgment remain with the caller. These helpers neither run checks
 nor change their verdict, receipts or source binding.
 """
 
+from __future__ import annotations
+
 SOURCE_UNESTABLISHED = "Runner source resolution is not established"
 
 
@@ -19,11 +21,22 @@ def classified(fail, unverified):
     return ("FAIL" if fail else "UNVERIFIED" if unverified else "PASS"), fail
 
 
-def assemble(run, *, verdict, source_revision, test_files, source_files, stats, ignored_test_files) -> dict:
+def assemble(
+    run,
+    *,
+    verdict,
+    source_revision,
+    test_files,
+    source_files,
+    stats,
+    ignored_test_files,
+    failures: list[str] | None = None,
+) -> dict:
     proof, baseline = run.proof, run.base_suite
+    surviving = list(run.fail if failures is None else failures)
     return {
         "verdict": verdict,
-        "failures": run.fail,
+        "failures": surviving,
         "unverified": run.unverified,
         "notes": run.notes,
         "review_reasons": run.review_reasons,
@@ -62,7 +75,7 @@ def assemble(run, *, verdict, source_revision, test_files, source_files, stats, 
         "test_support": proof.get("test_support"),
         **({"deleted_test_ids": proof["deleted_test_ids"]} if proof.get("deleted_test_ids") else {}),
         # The tests behind the failures that name them, in full; only the ones still in ``failures`` count.
-        "named_failures": proof.get("named_failures") or [],
+        "named_failures": [row for row in (proof.get("named_failures") or []) if row.get("reason") in surviving],
         "checks": run.checks,
     }
 

@@ -44,6 +44,7 @@ try:
     from . import autocode_expected_exit_conflicts as expected_exit
     from . import autocode_fail_first as fail_first
     from . import autocode_fast_lane as fast_lane
+    from . import autocode_git_delivery_policy as git_delivery_policy
     from . import autocode_plan_retention as retention
     from . import autocode_plan_revision_reference as revision_reference
     from . import (
@@ -69,6 +70,7 @@ try:
     from . import (
         autocode_requirements_report as requirements_report,
     )
+    from . import autocode_review_only as review_only
     from . import (
         autocode_source_scope as source_scope,
     )
@@ -100,6 +102,7 @@ except ImportError:
     import autocode_expected_exit_conflicts as expected_exit
     import autocode_fail_first as fail_first
     import autocode_fast_lane as fast_lane
+    import autocode_git_delivery_policy as git_delivery_policy
     import autocode_plan_retention as retention
     import autocode_plan_revision_reference as revision_reference
     import autocode_planning_faults as planning_faults
@@ -111,6 +114,7 @@ except ImportError:
     import autocode_requirement_quotes as requirement_quotes
     import autocode_requirements_faults as requirements_faults
     import autocode_requirements_report as requirements_report
+    import autocode_review_only as review_only
     import autocode_source_scope as source_scope
     import autocode_source_trace as source_trace
     import autocode_superseded_tests as superseded_tests
@@ -177,6 +181,15 @@ def build_spec(
         # Design or visual evidence verifies citations besides checks and receipts (autocode_design_coverage).
         settings = state.get("settings") or {}
         spec["design_evidence"] = bool(settings.get("design_manifest") or settings.get("figma_file"))
+        try:
+            source_revision = source_scope.snapshot(workspace, state)["revision"]
+        except (OSError, ValueError, RuntimeError, util.Paused):
+            source_revision = (state.get("implementation") or {}).get("source_revision") or (
+                state.get("source_snapshot") or {}
+            ).get("revision")
+        spec["current_proof_available"] = bool(
+            changed_code_review.proof_path(state.get("regression_proof"), source_revision)
+        )
         # The approved required commands, so a PASS criterion citing only them is refused here as the runner
         # refuses it (autocode_tester_probes), on either Tester route.
         try:
@@ -200,6 +213,9 @@ def build_spec(
         # The run's coordination, which decides whether a bug fix's guard-only checkpoint is coverage (#3962).
         spec[fail_first.SPEC_KEY] = {"coordinated": fail_first.coordinated(state)}
         spec["read_only_discussion"] = discussion_scope.is_read_only_discussion(state)
+        spec["workflow_kind"] = (state.get("workflow") or {}).get("kind")
+        spec["review_only"] = review_only.enabled(state)
+        spec["workflow_mode"] = ((state.get("settings") or {}).get("workflow") or {}).get("mode")
         # Shared decidable planning admission checks projected before submit (#4308).
         spec[planning_faults.SPEC_KEY] = planning_faults.context(state, stage)
         spec["active_source_ids"] = [row["id"] for row in source_trace._turn_scoped(state, spec["sources"])]
@@ -404,6 +420,14 @@ def _check_planning(stage: str, data: dict[str, Any], spec: dict[str, Any], erro
             errors.append(refused)
         if refused := discussion_scope.empty_change_set_refusal(
             contract, read_only=bool(spec.get("read_only_discussion"))
+        ):
+            errors.append(refused)
+        if refused := git_delivery_policy.delivery_refusal(
+            contract,
+            workflow_kind=spec.get("workflow_kind"),
+            review_only=bool(spec.get("review_only")),
+            read_only_discussion=bool(spec.get("read_only_discussion")),
+            workflow_mode=spec.get("workflow_mode"),
         ):
             errors.append(refused)
         if refused := superseded_tests.superseded_twice(contract.get("acceptance_criteria")):
@@ -693,8 +717,43 @@ def _check_evidence_binding(stage: str, data: dict[str, Any], spec: dict[str, An
         errors.extend(check_refs.unbound_message(*row) for row in check_refs.public_unbound_events(target))
         if spec.get("design_evidence") is False and spec.get("workspace"):
             # A named file the gate refuses, as it does in a run without design or visual evidence.
-            files = check_refs.public_unbound_files(target, Path(spec["workspace"]))
-            errors.extend(check_refs.unbound_message(*row) for row in files)
+            has_proof = spec.get("current_proof_available") is not False
+            files = check_refs.public_unbound_files(target, Path(spec["workspace"]), current_proof=has_proof)
+            errors.extend(
+                check_refs.unbound_message(cid, ref)
+                for cid, ref in files
+                if has_proof or ref.strip() != check_refs.CURRENT_PROOF
+            )
+
+
+def _check_current_proof(testing: dict[str, Any], spec: dict[str, Any], errors: list[str]) -> None:
+    """Refuse ``proof:current`` when the run has no current regression proof for this source (#4461)."""
+    if spec.get("current_proof_available") is not False:
+        return
+    decisions = testing.get(changed_code_review.FIELD)
+    if isinstance(decisions, list) and any(
+        isinstance(row, dict)
+        and isinstance(row.get("evidence_refs"), list)
+        and any(isinstance(ref, str) and ref == check_refs.CURRENT_PROOF for ref in row["evidence_refs"])
+        for row in decisions
+    ):
+        errors.append(f"Changed-code reasons cite unauthenticated evidence: {json.dumps([check_refs.CURRENT_PROOF])}.")
+    rows = [*(testing.get("criterion_results") or []), *(testing.get("milestone_results") or [])]
+    flow = testing.get("end_to_end_result")
+    if isinstance(flow, dict):
+        rows.append(flow)
+        if isinstance(flow.get("technical_result"), dict):
+            rows.append(flow["technical_result"])
+    if (
+        any(
+            isinstance(row, dict)
+            and isinstance(row.get("evidence_refs"), list)
+            and any(isinstance(ref, str) and ref.strip() == check_refs.CURRENT_PROOF for ref in row["evidence_refs"])
+            for row in rows
+        )
+        and check_refs.NO_CURRENT_PROOF not in errors
+    ):
+        errors.append(check_refs.NO_CURRENT_PROOF)
 
 
 def _check_claims(stage: str, data: dict[str, Any], spec: dict[str, Any], workspace: Path, errors: list[str]):
@@ -821,6 +880,7 @@ def check_report(raw_text: str, *, spec: dict[str, Any]) -> list[str]:
                 )
         if stage in ("tester", "review_checkpoint") and testing is not None:
             _check_tester_probes(testing, spec, workspace, errors)
+            _check_current_proof(testing, spec, errors)
             # The runner's shape rule for each changed-line decision (autocode_changed_code_review.bind, #4318).
             errors.extend(changed_code_review.decision_problems(testing.get(changed_code_review.FIELD)))
     elif stage == "investigate_stuck":

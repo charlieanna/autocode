@@ -661,7 +661,12 @@ def test_environment(tree, env=None):
     whose regular ``tests`` package would capture this tree's ``tests/``
     directory is left off the path. Credentials and launcher call markers are withheld.
     """
-    environment = dict(agent_env.scrubbed(os.environ if env is None else env), PYTHONDONTWRITEBYTECODE="1", CI="1")
+    environment = dict(
+        agent_env.scrubbed(os.environ if env is None else env),
+        PYTHONDONTWRITEBYTECODE="1",
+        CI="1",
+        npm_config_offline="true",
+    )
     environment = without_call_markers(environment)
     roots = [str(Path(tree) / "src")] if (Path(tree) / "src").is_dir() else []
     roots.append(str(tree))
@@ -2513,7 +2518,7 @@ def verify(
     unverified += _incomplete_receipts(checks)
     stats = diff_stats(workspace, base, changes, roles=roles, allow_ambiguous=bool(ambiguous))
     review_reasons += _file_kind_reasons(stats)
-    verdict, fail = verify_result.classified(fail, unverified)
+    verdict, run.fail = verify_result.classified(fail, unverified)
     return verify_result.assemble(
         run,
         verdict=verdict,

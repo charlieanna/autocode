@@ -184,16 +184,31 @@ def judge_regression(
         return
     candidate = on_candidate.get("results")
     base = (on_base or {}).get("results")
-    if not command_receipt.completed(on_candidate) or on_base is not None and not command_receipt.completed(on_base):
-        unverified.append("Command ownership was interrupted; no complete regression proof exists")
-        failed = set((candidate or {}).get("failed") or [])
+    outcome = check_outcome.classify(on_candidate)
+    base_interrupted = on_base is not None and not command_receipt.completed(on_base)
+    if outcome["outcome"] == check_outcome.UNDETERMINED or base_interrupted:
+        if outcome["reason"] in (
+            check_outcome.TIMEOUT,
+            check_outcome.RUNNER_NOT_STARTED,
+            check_outcome.SESSION_ABORTED,
+        ) and not (base_interrupted and not on_base.get("timed_out")):
+            unverified.append(
+                f"{check_outcome.describe('The regression run', outcome)} on the candidate; "
+                "no complete fail-to-pass proof exists"
+            )
+        else:
+            unverified.append("Command ownership was interrupted; no complete regression proof exists")
+        failed = set(outcome["failed"])
         if failed:
-            unexplained = sorted(failed - (known_failures() or set()))
+            known = known_failures() or set()
+            unexplained = sorted(failed - known)
             if unexplained:
                 _changed_failed(fail, found, unexplained)
-        return
-    if on_candidate["timed_out"]:
-        fail.append(_named(found, CHANGED_RUN_FAILED, "The regression tests timed out on the candidate"))
+            else:
+                notes.append(
+                    "Tests in the changed files that already fail on base were not counted: "
+                    + ", ".join(sorted(failed)[:20])
+                )
         return
     if on_candidate.get("results_expected"):
         if candidate is None:
@@ -487,6 +502,11 @@ def judge_suite(
     if outcome["reason"] == check_outcome.TIMEOUT:
         _judge_timed_out(outcome, base_receipt, fail, unverified, quarantined, found)
         return
+    if outcome["reason"] == check_outcome.RUNNER_NOT_STARTED:
+        unverified.append(
+            f"{check_outcome.describe('The project suite', outcome)} on the candidate; preservation is unproven"
+        )
+        return
     candidate_owned = command_receipt.completed(on_candidate)
     base_owned = command_receipt.completed(base_receipt)
     if not candidate_owned or not base_owned:
@@ -499,7 +519,11 @@ def judge_suite(
         if new:
             _regressed(fail, found, new)
         return
-    if candidate is not None and not candidate["failed"] and on_candidate["exit_code"] not in (0, None):
+    if outcome["reason"] == check_outcome.SESSION_ABORTED:
+        unverified.append(
+            f"{check_outcome.describe('The project suite', outcome)} on the candidate; preservation is unproven"
+        )
+    elif candidate is not None and not candidate["failed"] and on_candidate["exit_code"] not in (0, None):
         # No test names the nonzero exit (a coverage floor, a failing session hook): complete per-test
         # results do not show the suite passed (#1113).
         problem = f"The project suite exited {on_candidate['exit_code']} on the candidate with no failing test reported"

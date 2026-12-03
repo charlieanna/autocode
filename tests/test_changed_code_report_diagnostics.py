@@ -154,3 +154,93 @@ class ChangedCodeReportDiagnosticsTests(unittest.TestCase):
         value = self.report()
         application.accept(self.state, value, self.record, pin=lambda refs: {ref: "a" * 64 for ref in refs})
         self.assertEqual([[str(later)]] * 3, [row["evidence"] for row in value["changed_code_decisions"]])
+
+    def test_proof_current_is_accepted_across_all_report_evidence_fields_and_hashed_to_real_proof(self):
+        """#4461: proof:current works identically in changed_code_exceptions and criterion/milestone/e2e evidence."""
+        from unittest import mock
+
+        import autocode_check_refs as check_refs
+        import autopilot
+
+        self.assertIsNone(review.proof_path(None, "source-one"))
+        self.assertIsNone(application.proof_path(self.state, {**self.record, "source_revision": "stale-source"}))
+        self.assertEqual(str(self.proof), application.proof_path(self.state, self.record))
+
+        events = self.root / ".autocode/runs/run/iterations/001/tester-01.jsonl"
+        events.parent.mkdir(parents=True)
+        events.write_text(
+            json.dumps(
+                {
+                    "type": "item.completed",
+                    "item": {"id": "e1", "type": "command_execution", "command": "python3 -V", "exit_code": 0},
+                }
+            )
+            + "\n"
+        )
+        output = events.with_suffix(".json")
+        output.write_text("{}")
+        (self.root / "calc.py").write_text("def f():\n    return value_2\n    return value_3\n    return value_4\n")
+        run_dir = self.root / ".autocode/runs/run"
+        state = {
+            **self.state,
+            "version": 3,
+            "criteria_revision": 1,
+            "acceptance_criteria": [{"id": "AC1", "criterion": "Calc works", "human_review": False}],
+            "goal_contract": {
+                "hash": "h1",
+                "revision": 1,
+                "body": {
+                    "acceptance_criteria": [{"id": "AC1", "criterion": "Calc works", "human_review": False}],
+                },
+            },
+            "current_task": {"id": "t1", "milestone_ids": ["M1"], "validation_plan": []},
+        }
+        record = {**self.record, "events": str(events), "output": str(output)}
+
+        class Runtime:
+            native_calls = None
+
+            @staticmethod
+            def check_evidence_options(_record):
+                return {}
+
+        def candidate():
+            base = self.report(["proof:current"])
+            base.update(
+                verdict="FAIL",
+                findings=[],
+                checks=[{"command": "python3 -V", "exit_code": 0, "evidence_ref": "event:e1"}],
+                criterion_results=[
+                    {
+                        "id": "AC1",
+                        "status": "PASS",
+                        "evidence_refs": ["proof:current", "check:1"],
+                        "probe_reason": None,
+                    }
+                ],
+                milestone_results=[
+                    {"milestone_id": "M1", "status": "PASS", "summary": "ok", "evidence_refs": ["proof:current"]}
+                ],
+                end_to_end_result={
+                    "status": "PASS",
+                    "summary": "flow ok",
+                    "evidence_refs": ["proof:current"],
+                    "technical_result": {"status": "PASS", "summary": "tech ok", "evidence_refs": ["proof:current"]},
+                },
+            )
+            return base
+
+        accepted = candidate()
+        with mock.patch.object(autopilot.source_scope, "snapshot", return_value={"revision": "source-one"}):
+            autopilot.apply_review_result(Runtime, state, "tester", accepted, record, self.root, run_dir)
+        saved = state["validation"]
+        self.assertEqual([str(self.proof), "event:e1"], saved["criterion_results"][0]["evidence_refs"])
+        self.assertEqual([str(self.proof)], saved["milestone_results"][0]["evidence_refs"])
+        self.assertEqual([str(self.proof)], saved["end_to_end_result"]["evidence_refs"])
+        self.assertEqual([str(self.proof)], saved["end_to_end_result"]["technical_result"]["evidence_refs"])
+        self.assertIn(str(self.proof.resolve()), saved["evidence_hashes"])
+        self.assertNotIn("proof:current", saved["evidence_hashes"])
+
+        stale_state = {**state, "regression_proof": {**self.state["regression_proof"], "source_revision": "stale"}}
+        with self.assertRaisesRegex(ValueError, check_refs.NO_CURRENT_PROOF):
+            autopilot.apply_review_result(Runtime, stale_state, "tester", candidate(), record, self.root, run_dir)

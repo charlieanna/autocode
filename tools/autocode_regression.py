@@ -1002,6 +1002,21 @@ def _prove_once(state: RunState, workspace, run_dir, current, *, all_due=False):
         adopted = _plan_command(state, workspace, run_dir, base, all_due=all_due)
         options = _with_plan_command(options, adopted)
         command = options.get("test_command")
+    if base and not command and not options.get("regression_command"):
+        changes_for_plan = verify.changed_files(workspace, base, source_paths=source_scope.paths(state))
+        roles_for_plan = role_inventory.from_git(workspace, base, verify.is_test_path, changes=changes_for_plan)
+        runnable_for_plan = [
+            path
+            for path, status_kind in changes_for_plan.items()
+            if status_kind != "deleted" and roles_for_plan.test_member(path) and verify.is_code_path(path)
+        ]
+        if (
+            runnable_for_plan
+            and (planned_fw := plan_environment.planned_framework(state, runnable_for_plan))
+            and (framework is None or planned_fw.name != framework.name)
+            and (planned_reg := plan_environment.planned_targeted(state, runnable_for_plan))
+        ):
+            options = {**options, "regression_command": planned_reg}
     unscoped = "package" not in detection and "test_root" not in detection
     try:
         from . import autocode_replay_checks as recorded_checks
@@ -1814,7 +1829,7 @@ def _proving(
         # cases are then judged like guards, so a test that does not pass on the
         # original code still blocks the proof as mis-tagged.
         test_only = goals.task_kind(state) != "bugfix" and bool(due)
-        regression_command = options.get("regression_command")
+        regression_command = options.get("regression_command") or execution_context.get("regression_command")
         if test_only and len(((state.get("goal_contract") or {}).get("body") or {}).get("milestones") or []) > 1:
             regression_command = selection.widen(
                 regression_command,

@@ -21,19 +21,25 @@ if TYPE_CHECKING:
 try:
     from . import autocode_code_checkpoints as trees
     from . import autocode_contract_identity as contracts
+    from . import autocode_discussion_scope as discussion_scope
     from . import autocode_git_reconcile as reconcile
     from . import autocode_grader_process as processes
+    from . import autocode_review_only as review_only
     from . import autocode_source_scope as scope
     from . import autocode_util as util
+    from .autocode_git_delivery_policy import delivery_refusal
     from .autocode_git_delivery_policy import requirement as requirement
     from .autocode_runner_files import runner_files
 except ImportError:
     import autocode_code_checkpoints as trees
     import autocode_contract_identity as contracts
+    import autocode_discussion_scope as discussion_scope
     import autocode_git_reconcile as reconcile
     import autocode_grader_process as processes
+    import autocode_review_only as review_only
     import autocode_source_scope as scope
     import autocode_util as util
+    from autocode_git_delivery_policy import delivery_refusal
     from autocode_git_delivery_policy import requirement as requirement
     from autocode_runner_files import runner_files
 
@@ -259,17 +265,20 @@ def _recorded_follow_up(state: RunState, workspace, receipt, current):
 
 def prepare(state: RunState, workspace, current):
     """Deliver once after passing evidence; True requests fresh independent validation."""
-    spec = requirement((state.get("goal_contract") or {}).get("body") or {})
+    body = (state.get("goal_contract") or {}).get("body") or {}
+    spec = requirement(body)
     if spec is None:
         return False
     if not contracts.approved(state):
         raise ValueError("Git delivery needs the exact approved plan")
-    if (state.get("workflow") or {}).get("kind") not in (None, "build", "bugfix") or state.get("settings", {}).get(
-        "workflow", {}
-    ).get("mode") == "glm_final_audit_v2":
-        raise ValueError(
-            "Atomic Git delivery currently requires the ordinary build review workflow or the bugfix workflow"
-        )
+    if refused := delivery_refusal(
+        body,
+        workflow_kind=(state.get("workflow") or {}).get("kind"),
+        review_only=review_only.enabled(state),
+        read_only_discussion=discussion_scope.is_read_only_discussion(state),
+        workflow_mode=((state.get("settings") or {}).get("workflow") or {}).get("mode"),
+    ):
+        raise ValueError(refused)
     if scope.snapshot(workspace, state) != current:
         raise ValueError("Source changed before Git delivery")
     path = Path(state["run_dir"]) / "git-delivery.json"

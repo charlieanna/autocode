@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from .autocode_run_state import RunState
 
 try:
+    from . import autocode_changed_code_review as changed_code_review
     from . import autocode_cmd_only_report as cmd_only
     from . import autocode_first_reply_budget as first_reply_budget
     from . import autocode_leaked_markup_report as leaked_markup
@@ -37,6 +38,7 @@ try:
     from .providers import claude as claude_provider
     from .providers import gemini as gemini_provider
 except ImportError:
+    import autocode_changed_code_review as changed_code_review
     import autocode_cmd_only_report as cmd_only
     import autocode_first_reply_budget as first_reply_budget
     import autocode_leaked_markup_report as leaked_markup
@@ -458,7 +460,14 @@ def load_stage_report(runtime, record, workspace=None, evidence_record=None, sta
             **runtime.check_evidence_options(evidence_record),
         )
     # A Tester's extra citation beside a verified check costs a repair; the raw report stays as .reported.json.
-    runtime.check_refs.tidy_tester_citations(record, validation, workspace, (state or {}).get("settings"))
+    source_rev = record.get("source_revision") or evidence_record.get("source_revision")
+    runtime.check_refs.tidy_tester_citations(
+        record,
+        validation,
+        workspace,
+        (state or {}).get("settings"),
+        current_proof=bool(changed_code_review.proof_path((state or {}).get("regression_proof"), source_rev)),
+    )
     value = runtime.report_identity.adopt(
         value, record, state
     )  # a mistyped echo on a bound launch is no repair (#2135)

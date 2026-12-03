@@ -247,6 +247,29 @@ class PlanFileTests(unittest.TestCase):
         self.assertIn("Job type: design", shown)
         self.assertNotIn("Job type: build", shown)
 
+        import autocode_goal_lifecycle as lifecycle
+        import goal_fixtures
+
+        fixture_contract = {"task_id": "t", "revision": 1, "approval_status": "draft", "body": goal_fixtures.body()}
+        fixture_contract["hash"] = util.digest(fixture_contract)
+        for kind in ("review", "discuss"):
+            rendered_brief = lifecycle.render(
+                {
+                    "status": "AWAITING_GOAL_APPROVAL",
+                    "workflow": {"kind": kind},
+                    "goal_contract": fixture_contract,
+                }
+            )
+            self.assertIn(f"Job type: {kind} (not a bug fix).", rendered_brief)
+        self.assertIn(
+            "Job type: design",
+            plan_file.review_markdown({"intended_outcome": "Write design doc"}, workflow="design"),
+        )
+        self.assertNotIn(
+            "Job type:",
+            plan_file.review_markdown({"intended_outcome": "Write design doc"}, workflow="design", _legacy_escape=True),
+        )
+
     def test_file_format_one_export_bytes_stay_unchanged_by_ui_review_rendering(self):
         exported = legacy_export(body(), revision=3, approved=True)
         self.assertEqual(1, plan_file.read(exported).format)

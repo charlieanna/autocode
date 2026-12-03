@@ -432,12 +432,160 @@ class AtomicDeliveryTests(unittest.TestCase):
         self.assertEqual(b"cache two", (caches / "util.cpython-314.pyc").read_bytes())
 
     def test_the_other_workflows_stay_refused(self):
-        for kind in ("review", "design", "discuss"):
-            with self.subTest(kind=kind):
+        for kind in ("design", "review", "discuss"):
+            with self.subTest(allowed=kind):
+                saved = copy.deepcopy(self.state)
                 self.state["workflow"] = {"kind": kind}
-                with self.assertRaisesRegex(ValueError, "Atomic Git delivery currently requires"):
+                if kind == "discuss":
+                    self.state["task"] = "Write the findings to app.py"
+                self.assertTrue(delivery.prepare(self.state, self.root, self.current))
+                after = scope.snapshot(self.root, self.state)
+                self.assertTrue(delivery.ready(self.state, after))
+                self.assertEqual("1", self.git("rev-list", "--count", self.parent + "..HEAD"))
+                self.git("reset", "--hard", self.parent)
+                (self.run / "git-delivery.json").unlink()
+                (self.root / "app.py").write_text("new\n")
+                (self.root / "test_app.py").write_text("tests\n")
+                self.state = saved
+
+        refused_cases = (
+            ("review_only", {"workflow": {"kind": "review"}, "settings": {"review_only": True}}, "Review only"),
+            (
+                "read_only_discuss",
+                {"workflow": {"kind": "discuss"}, "task": "Explain why app.py exists without changing any files"},
+                "read-only discussion",
+            ),
+            (
+                "glm_final_audit_v2",
+                {"workflow": {"kind": "build"}, "settings": {"workflow": {"mode": "glm_final_audit_v2"}}},
+                "Atomic Git delivery requires",
+            ),
+            ("unknown_workflow", {"workflow": {"kind": "unknown_kind"}}, "Atomic Git delivery requires"),
+        )
+        for label, overrides, expected in refused_cases:
+            with self.subTest(refused=label):
+                saved = copy.deepcopy(self.state)
+                self.state.update(copy.deepcopy(overrides))
+                with self.assertRaisesRegex(ValueError, expected):
                     delivery.prepare(self.state, self.root, self.current)
                 self.assertEqual(self.parent, self.git("rev-parse", "HEAD"))
+                self.state = saved
+
+    def test_design_atomic_delivery_completes_without_pausing_and_policy_parity_holds(self):
+        """#4432: design atomic delivery completes cleanly; validate_body, report-check, and normalize agree."""
+        import json as _json
+
+        import autocode_report_check as report_check
+        import autocode_requirements_report as requirements_report
+
+        # 1) Full design workflow completion through completion_result.apply: first pass commits and refreshes
+        # validation, second pass completes TASK_COMPLETE without pausing at PAUSED_COMPLETION_GATE.
+        self.state["workflow"] = {"kind": "design", "source": "user", "reason": "Named by user"}
+        callbacks = {
+            name: Mock(return_value=False)
+            for name in (
+                "logical_completion_ready",
+                "regression_required",
+                "require_visual_completion",
+                "prepare_progressive_completion",
+                "blocking_entries",
+                "ledger_rejection",
+                "missing_human_reviews",
+                "regression_rejection",
+                "completion_rejection",
+                "milestones_enabled",
+                "accept_milestone",
+                "record_decision",
+                "save_record",
+            )
+        }
+        callbacks.update(
+            native_calls=lambda: None,
+            completion_ready=lambda *_: True,
+            regression_complete=lambda *a, **k: True,
+            commit_fields=self.state.update,
+            now=lambda: "2026-12-03T00:00:00Z",
+            paused=util.Paused,
+        )
+        self.assertTrue(
+            result.apply(self.state, self.current, {}, {"status": "COMPLETE"}, self.root, modern=True, **callbacks)
+        )
+        self.assertEqual("tester", self.state["next_stage"])
+        committed = scope.snapshot(self.root, self.state)
+        self.state["validation"] = {"source_revision": committed["revision"]}
+        self.assertFalse(
+            result.apply(self.state, committed, {}, {"status": "COMPLETE"}, self.root, modern=True, **callbacks)
+        )
+        self.assertEqual("TASK_COMPLETE", self.state["status"])
+        self.assertEqual("1", self.git("rev-list", "--count", self.parent + "..HEAD"))
+
+        # 2) validate_body and report-check both refuse --review-only / read-only discuss / unbacked prose,
+        # while allowing design atomic delivery.
+        design_plan = copy.deepcopy(self.state["goal_contract"]["body"])
+        design_plan.pop("source_trace", None)
+        lifecycle.validate_body(
+            {"workflow": {"kind": "design"}, "settings": {}, "workspace": str(self.root)},
+            design_plan,
+            origin="draft_plan",
+        )
+        ro_state = {"workflow": {"kind": "review"}, "settings": {"review_only": True}, "workspace": str(self.root)}
+        with self.assertRaisesRegex(ValueError, "Review only"):
+            lifecycle.validate_body(ro_state, design_plan, origin="draft_plan")
+        spec = report_check.build_spec(stage="draft_plan", workspace=self.root, schema={}, state=ro_state)
+        errors = report_check.check_report(_json.dumps({"contract": design_plan}), spec=spec)
+        self.assertTrue(any("Review only" in err for err in errors), errors)
+
+        unbacked = copy.deepcopy(design_plan)
+        unbacked["git_delivery"] = None
+        unbacked["technical_approach"] = ["Land the design doc in one atomic commit."]
+        with self.assertRaisesRegex(ValueError, "structured git_delivery authority"):
+            lifecycle.validate_body(
+                {"workflow": {"kind": "design"}, "settings": {}, "workspace": str(self.root)},
+                unbacked,
+                origin="draft_plan",
+            )
+        prose_spec = report_check.build_spec(
+            stage="draft_plan",
+            workspace=self.root,
+            schema={},
+            state={"workflow": {"kind": "design"}, "settings": {}, "workspace": str(self.root)},
+        )
+        prose_errors = report_check.check_report(_json.dumps({"contract": unbacked}), spec=prose_spec)
+        self.assertTrue(any("structured git_delivery authority" in err for err in prose_errors), prose_errors)
+
+        # 3) Rule 8 zero-call normalizations in requirements_report.normalize.
+        ro_record = {"stage": "draft_plan"}
+        ro_norm = requirements_report.normalize({"contract": copy.deepcopy(design_plan)}, ro_state, {}, ro_record)
+        self.assertIsNone(ro_norm["contract"]["git_delivery"])
+        self.assertIn("contract.git_delivery", ro_record["defaulted_fields"])
+
+        disc_state = {
+            "workflow": {"kind": "discuss", "source": "user"},
+            "task": "Explain how app.py works without changing files",
+            "settings": {},
+        }
+        disc_record = {"stage": "draft_plan"}
+        disc_norm = requirements_report.normalize({"contract": copy.deepcopy(design_plan)}, disc_state, {}, disc_record)
+        self.assertIsNone(disc_norm["contract"]["git_delivery"])
+        self.assertIn("contract.git_delivery", disc_record["defaulted_fields"])
+
+        req_record = {"stage": "requirements_gather"}
+        req_norm = requirements_report.normalize(
+            {"job": "build", "task_kind": "build"},
+            {"workflow": {"kind": "bugfix", "source": "user"}, "settings": {}},
+            {},
+            req_record,
+        )
+        self.assertEqual("bugfix", req_norm["job"])
+        self.assertEqual("bugfix", req_norm["task_kind"])
+        # "publish" follow-ups are never overwritten by user-pinned workflow normalization.
+        pub_norm = requirements_report.normalize(
+            {"job": "publish"},
+            {"workflow": {"kind": "design", "source": "user"}, "settings": {}},
+            {},
+            {"stage": "requirements_gather"},
+        )
+        self.assertEqual("publish", pub_norm["job"])
 
     def test_preexisting_or_staged_or_out_of_scope_work_is_preserved_and_refused(self):
         for kind in ("initial_dirty", "staged", "outside", "unapproved"):

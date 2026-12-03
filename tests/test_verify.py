@@ -3332,6 +3332,43 @@ class VerifyCase(unittest.TestCase):
         self.assertIn("resolved into the live workspace", base["reason"])
         self.assertEqual([], result["failures"], result)
 
+    def test_unestablished_source_clears_earlier_failures_and_named_failures(self):
+        """#4439: verify() must not return failures or named_failures it refuses to attribute."""
+        project = self.project(
+            {
+                "app.py": "VALUE = 1\n",
+                "tests/__init__.py": "",
+                "tests/test_leak.py": (
+                    "import unittest\nfrom app import VALUE\n\nclass Leak(unittest.TestCase):\n"
+                    "    def test_kept(self):\n        self.assertEqual(1, VALUE)\n"
+                    "    def test_removed(self):\n        self.assertEqual(1, VALUE)\n"
+                ),
+            }
+        )
+        project.write(
+            {
+                "app.py": "VALUE = 2\n",
+                "leaked/__init__.py": "VALUE = 2\n",
+                "tests/test_leak.py": (
+                    "import unittest\n\nclass Leak(unittest.TestCase):\n"
+                    "    def test_candidate_value(self):\n"
+                    "        from leaked import VALUE\n        self.assertEqual(99, VALUE)\n"
+                ),
+            }
+        )
+        site = Path(project.temp.name) / "site"
+        site.mkdir()
+        pth = Path(project.temp.name) / "pth"
+        pth.mkdir()
+        (pth / "editable.pth").write_text(str(project.root) + "\n")
+        (site / "sitecustomize.py").write_text(f"import site\nsite.addsitedir({str(pth)!r})\n")
+        with mock.patch.dict(os.environ, {"PYTHONPATH": str(site)}):
+            result = project.verify()
+        self.assertEqual(verify.UNVERIFIED, result["verdict"], result)
+        self.assertTrue(any("Runner source resolution is not established" in reason for reason in result["unverified"]))
+        self.assertEqual([], result["failures"], result)
+        self.assertEqual([], result["named_failures"], result)
+
     def test_a_parent_tests_package_cannot_shadow_the_fixture_tests(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

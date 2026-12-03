@@ -31,6 +31,7 @@ try:
     from . import autocode_access_identity as access_identity
     from . import autocode_builder_failure as builder_failure
     from . import autocode_builder_policy as builder_policy
+    from . import autocode_changed_code_review as changed_code_review
     from . import autocode_changed_code_rework as changed_code_rework
     from . import autocode_check_refs as check_refs
     from . import autocode_cost as cost
@@ -61,6 +62,7 @@ except ImportError:
     import autocode_access_identity as access_identity
     import autocode_builder_failure as builder_failure
     import autocode_builder_policy as builder_policy
+    import autocode_changed_code_review as changed_code_review
     import autocode_changed_code_rework as changed_code_rework
     import autocode_check_refs as check_refs
     import autocode_cost as cost
@@ -1223,7 +1225,10 @@ def _verify_reports(state: RunState, decision, record, accepted, run_dir):
     if util.digest(_read(record["output"])) != util.digest(decision):
         _stale("Completion body differs from its original sealed decision")
     validation = cast(dict, state["validation"])
-    report = check_refs.resolve(_read(accepted["output"]))
+    report = check_refs.resolve(
+        _read(accepted["output"]),
+        current_proof=changed_code_review.proof_path(state.get("regression_proof"), accepted.get("source_revision")),
+    )
     if any(validation.get(key) != value for key, value in report.items()) or any(
         validation.get(key) != accepted.get(key)
         for key in ("task_id", "contract_hash", "contract_revision", "source_revision")

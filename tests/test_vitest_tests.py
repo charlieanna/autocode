@@ -208,3 +208,51 @@ class EvidenceTests(unittest.TestCase):
         self.assertIn("vitest run", wrapped)
         self.assertIn("--reporter=", wrapped)
         self.assertIsNotNone(reporters.reader(self.path, root=self.root))
+
+    def test_npx_no_install_resolves_locally_without_invoking_npx_or_network(self):
+        """#4417: npx --no-install resolves to local node_modules/.bin or exits 127 locally without invoking npx."""
+        import autocode_npm_scripts as npm_scripts
+        import autocode_verification_commands as command_policy
+
+        self.assertEqual("vitest", command_policy.command_framework("npx --no-install vitest run").name)
+        self.assertEqual("jest", command_policy.command_framework("npx --no-install jest").name)
+        self.assertEqual("true", verify.test_environment(self.root)["npm_config_offline"])
+
+        fake_bin_dir = self.root / "fake-path"
+        fake_bin_dir.mkdir()
+        canary = self.root / "npx-invoked"
+        fake_npx = fake_bin_dir / "npx"
+        fake_npx.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(canary))}\nexit 99\n")
+        fake_npx.chmod(0o755)
+        env = verify.test_environment(self.root, {"PATH": f"{fake_bin_dir}:/usr/bin:/bin"})
+
+        missing = verify.run_command(
+            "npx --no-install missing-js-runner run",
+            self.root,
+            self.root / "missing.log",
+            timeout=15,
+            env=env,
+        )
+        self.assertEqual("npx --no-install missing-js-runner run", missing["command"])
+        self.assertEqual(127, missing["exit_code"], missing)
+        self.assertIn("local binary not found: missing-js-runner", missing["tail"])
+        self.assertFalse(canary.exists(), "npx must never be spawned for --no-install")
+
+        local_bin = self.root / "node_modules" / ".bin" / "vitest"
+        local_bin.parent.mkdir(parents=True, exist_ok=True)
+        local_bin.write_text("#!/bin/sh\nprintf 'local-vitest:%s\\n' \"$*\"\n")
+        local_bin.chmod(0o755)
+        (self.root / "frontend").mkdir(exist_ok=True)
+        self.assertEqual(str(local_bin.resolve()), npm_scripts.find_local_bin(self.root / "frontend", "vitest"))
+
+        found = verify.run_command(
+            "cd frontend && npx --no-install vitest run src/a.test.js",
+            self.root,
+            self.root / "found.log",
+            timeout=15,
+            env=env,
+        )
+        self.assertEqual("cd frontend && npx --no-install vitest run src/a.test.js", found["command"])
+        self.assertEqual(0, found["exit_code"], found)
+        self.assertIn("local-vitest:run src/a.test.js", found["tail"])
+        self.assertFalse(canary.exists())

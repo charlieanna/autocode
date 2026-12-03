@@ -65,6 +65,7 @@ try:
     from . import autocode_go_test_prerequisites as go_prerequisites
     from . import autocode_guard_tests as guard_tests
     from . import autocode_handoff_dedup as handoff
+    from . import autocode_plan_environment as plan_environment
     from . import autocode_project_kinds as project_kinds
     from . import autocode_run_status as run_status
     from . import autocode_source_binding as source_binding
@@ -86,6 +87,7 @@ except ImportError:
     import autocode_go_test_prerequisites as go_prerequisites
     import autocode_guard_tests as guard_tests
     import autocode_handoff_dedup as handoff
+    import autocode_plan_environment as plan_environment
     import autocode_project_kinds as project_kinds
     import autocode_run_status as run_status
     import autocode_source_binding as source_binding
@@ -186,28 +188,30 @@ def _package_framework(ws_path: Path) -> str | None:
         *(data.get("dependencies") or {}),
         *(data.get("devDependencies") or {}),
     }
-    for name in ("vitest", "jest", "mocha"):
-        if name in deps:
-            return name
     script = (data.get("scripts") or {}).get("test")
     if isinstance(script, str):
+        if "node --test" in script or "node -test" in script:
+            return "node"
         for name in ("vitest", "jest", "mocha"):
             if name in script:
                 return name
-        if "node --test" in script or "node -test" in script:
-            return "node"
+    for name in ("vitest", "jest", "mocha"):
+        if name in deps:
+            return name
     return None
 
 
 def _workspace_framework(state: RunState) -> str | None:
     settings = state.get("settings") or {}
-    explicit = settings.get("test_command")
+    explicit = settings.get("test_command") or (settings.get("regression") or {}).get("test_command")
     ws = state.get("workspace")
     ws_path = Path(ws) if ws and Path(ws).is_dir() else None
     if isinstance(explicit, str) and explicit.strip():
         found = _run_framework({"command": explicit}, ws_path)
         if found:
             return found
+    if planned := plan_environment.planned_framework(state):
+        return planned.name
     if ws_path is not None:
         detected = detect_framework(ws_path)
         if detected is not None:

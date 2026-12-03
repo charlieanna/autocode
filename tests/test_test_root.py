@@ -1028,9 +1028,9 @@ class StoreTests(unittest.TestCase):
         self.assertFalse(verify._python_can_import(python, "pytest"))
         self.project.write({**component_files(), "components/gateway/conftest.py": ""})
         proof = self.prove(python=python)
-        self.assertNotEqual(verify.PASS, proof["verdict"], proof)
+        self.assertEqual(verify.UNVERIFIED, proof["verdict"], proof)
         self.assertEqual("detected:pytest", proof["commands"]["suite_source"])
-        self.assertIn("reported no test results", self.reasons(proof))
+        self.assertIn("could not start its test runner", self.reasons(proof))
 
     def test_pinned_symlink_policy_is_resolved_from_git_blobs(self):
         python = self.pytest_python()

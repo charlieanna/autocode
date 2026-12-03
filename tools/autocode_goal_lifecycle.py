@@ -21,9 +21,11 @@ try:
     from . import autocode_discussion_scope as discussion_scope
     from . import autocode_expected_exit_conflicts as expected_exit
     from . import autocode_fail_first as fail_first
+    from . import autocode_git_delivery_policy as git_delivery_policy
     from . import autocode_plan_consistency as plan_consistency
     from . import autocode_plan_defects as plan_defects
     from . import autocode_planning_faults as planning_faults
+    from . import autocode_review_only as review_only
     from . import autocode_roles as roles
     from . import autocode_source_scope as source_scope
     from . import autocode_stop_kinds as stop_kinds
@@ -37,9 +39,11 @@ except ImportError:
     import autocode_discussion_scope as discussion_scope
     import autocode_expected_exit_conflicts as expected_exit
     import autocode_fail_first as fail_first
+    import autocode_git_delivery_policy as git_delivery_policy
     import autocode_plan_consistency as plan_consistency
     import autocode_plan_defects as plan_defects
     import autocode_planning_faults as planning_faults
+    import autocode_review_only as review_only
     import autocode_roles as roles
     import autocode_source_scope as source_scope
     import autocode_stop_kinds as stop_kinds
@@ -205,6 +209,20 @@ def validate_body(state: RunState, body, *, ready=False, allow_legacy=False, ori
     )
     if refused := discussion_scope.empty_change_set_refusal(
         body, read_only=discussion_scope.is_read_only_discussion(state)
+    ):
+        raise ValueError(refused)
+    if (
+        not legacy
+        and (origin in PLANNER_DRAFT_ORIGINS or ready)
+        and (
+            refused := git_delivery_policy.delivery_refusal(
+                body,
+                workflow_kind=(state.get("workflow") or {}).get("kind"),
+                review_only=review_only.enabled(state),
+                read_only_discussion=discussion_scope.is_read_only_discussion(state),
+                workflow_mode=((state.get("settings") or {}).get("workflow") or {}).get("mode"),
+            )
+        )
     ):
         raise ValueError(refused)
     brief_obligations.validate_body(state, body, ready=ready)
@@ -961,9 +979,11 @@ def render(state: RunState, run_dir=None, *, details=True):
     elif "task_kind" in body and test_cases.design_only(state):
         lines += ["", f"Job type: design (not a bug fix): {approval_view.DESIGN}."]
     elif "task_kind" in body:
+        workflow_kind = "review" if review_only.enabled(state) else (state.get("workflow") or {}).get("kind")
+        job_label = workflow_kind if workflow_kind in ("review", "discuss") else "build"
         lines += [
             "",
-            'Job type: build (not a bug fix). Criteria verified by "test: ..." are proven by the runner at their milestone and at completion: each named test '
+            f'Job type: {job_label} (not a bug fix). Criteria verified by "test: ..." are proven by the runner at their milestone and at completion: each named test '
             + approval_view.RESTORE["build"]
             + ".",
         ]

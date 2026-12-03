@@ -3,8 +3,9 @@
 A check that could not establish a result (it timed out, its runner never started, its test session
 aborted, or its supervision receipt does not show a completed run) was treated as if it had run and found
 a product or test defect, so AutoCode gave a wrong verdict or sent paid work to the wrong stage (#3874,
-#3889, #3895, #3877). The regression proof's preservation judgment, the protected-test replay and the
-acceptance-test recovery read this one classification instead of each keeping a predicate of its own.
+#3889, #3895, #3877, #4436). The regression proof's fail-to-pass and preservation judgments, the
+protected-test replay and the acceptance-test recovery read this one classification instead of each
+keeping a predicate of its own.
 
 It decides only from what the receipt shows: the ``timed_out`` flag, ``exit_code``, ``error``, supervision
 completeness (autocode_command_receipt.completed), ``results_expected``, whether the results file the

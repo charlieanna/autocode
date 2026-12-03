@@ -18,6 +18,7 @@ from pathlib import Path
 
 try:
     from . import autocode_builder_failure as builder_failure
+    from . import autocode_changed_code_review as changed_code_review
     from . import autocode_check_refs as check_refs
     from . import autocode_failure_classification as classification
     from . import autocode_proof_findings as proof_findings
@@ -26,6 +27,7 @@ try:
     from . import autocode_visual_evidence as visual
 except ImportError:
     import autocode_builder_failure as builder_failure
+    import autocode_changed_code_review as changed_code_review
     import autocode_check_refs as check_refs
     import autocode_failure_classification as classification
     import autocode_proof_findings as proof_findings
@@ -397,7 +399,12 @@ def route(runtime, state: RunState, decision, record, queue, retry_policy, *, ru
     if report is not None:
         # apply_review_result resolves runner-owned check:<n> aliases after loading.
         # Compare that accepted representation while retaining the original sealed file.
-        report = check_refs.resolve(copy.deepcopy(report))
+        report = check_refs.resolve(
+            copy.deepcopy(report),
+            current_proof=changed_code_review.proof_path(
+                state.get("regression_proof"), (accepted or {}).get("source_revision")
+            ),
+        )
         _require(
             all(validation.get(key) == value for key, value in report.items()),
             "Accepted Validator body no longer matches its sealed report",

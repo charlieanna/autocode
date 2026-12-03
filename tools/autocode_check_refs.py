@@ -16,6 +16,11 @@ import re
 from pathlib import Path
 
 REFERENCE = re.compile(r"check:(\d+)")
+CURRENT_PROOF = "proof:current"
+NO_CURRENT_PROOF = (
+    "Evidence proof:current requires a current runner regression proof for this source; "
+    "cite check:<n> naming a listed check or an executed check receipt"
+)
 # The stages whose report (a combined review's ``validation`` half) the evidence-binding gate reads.
 TESTING_STAGES = ("tester", "review_checkpoint")
 # Under .autocode/ only these areas are written by models; everything else there is the runner's.
@@ -39,16 +44,18 @@ def runner_receipt(workspace, ref: str) -> bool:
     )
 
 
-def drop_unverified_extras(report: dict, workspace) -> list[dict]:
+def drop_unverified_extras(report: dict, workspace, *, current_proof: bool = False) -> list[dict]:
     """Drop each criterion's unverified citations while it still cites verified evidence, in place.
 
     A Tester that cites a listed check and also names the file it read (``["check:1", "hello.txt"]``,
     live Kilo run 2026-10-20) has its proof in the check; the file name proves nothing the runner
     replayed, and refusing the whole report for it cost a report repair. Verified here means a
-    listed check (``check:<n>`` or its evidence reference) or a runner receipt. A criterion whose
+    listed check (``check:<n>`` or its evidence reference), ``proof:current`` when ``current_proof``
+    is true, or a runner receipt. A criterion whose
     citations are all unverified keeps them, so ``unbound_refs`` still refuses it. A ``check:<n>``
-    naming no listed check and an ``event:`` ID the runner did not attach are never dropped: one is
-    refused by ``resolve``, the other is a claim of an execution that did not happen, and both keep
+    naming no listed check, ``proof:current`` without a current proof, and an ``event:`` ID the runner
+    did not attach are never dropped: ``resolve`` refuses the first two, the third is a claim of an
+    execution that did not happen, and all keep
     the refusal. For reports without design or visual evidence, whose verified set is exactly this.
     Returns what was dropped, as ``{"criterion", "ref"}`` rows in report order.
     """
@@ -56,6 +63,8 @@ def drop_unverified_extras(report: dict, workspace) -> list[dict]:
     listed = {check.get("evidence_ref") for check in checks}
 
     def verified(ref) -> bool:
+        if ref.strip() == CURRENT_PROOF:
+            return bool(current_proof)
         match = REFERENCE.fullmatch(ref.strip())
         if match:
             return 1 <= int(match.group(1)) <= len(checks)
@@ -71,7 +80,10 @@ def drop_unverified_extras(report: dict, workspace) -> list[dict]:
         extra = [
             ref
             for ref in refs
-            if not verified(ref) and not REFERENCE.fullmatch(ref.strip()) and not ref.startswith("event:")
+            if not verified(ref)
+            and ref.strip() != CURRENT_PROOF
+            and not REFERENCE.fullmatch(ref.strip())
+            and not ref.startswith("event:")
         ]
         if extra:
             row["evidence_refs"] = [ref for ref in refs if ref not in extra]
@@ -79,7 +91,7 @@ def drop_unverified_extras(report: dict, workspace) -> list[dict]:
     return dropped
 
 
-def tidy_tester_citations(record: dict, report, workspace, settings) -> None:
+def tidy_tester_citations(record: dict, report, workspace, settings, *, current_proof: bool = False) -> None:
     """Apply ``drop_unverified_extras`` to a Tester report before it is sealed, noting the drops on ``record``.
 
     Only for the Tester's report (``tester``, and the combined review's ``validation`` half, whose citations the
@@ -96,7 +108,7 @@ def tidy_tester_citations(record: dict, report, workspace, settings) -> None:
         or settings.get("figma_file")
     ):
         return
-    if dropped := drop_unverified_extras(report, workspace):
+    if dropped := drop_unverified_extras(report, workspace, current_proof=current_proof):
         record["dropped_evidence_refs"] = dropped
 
 
@@ -176,7 +188,7 @@ def public_unbound_events(report: dict) -> list[tuple[str, str]]:
     ]
 
 
-def public_unbound_files(report: dict, workspace) -> list[tuple[str, str]]:
+def public_unbound_files(report: dict, workspace, *, current_proof: bool = False) -> list[tuple[str, str]]:
     """Criterion citations ``unbound_refs`` refuses in a run without design or visual evidence: (criterion, ref).
 
     Decided from the report and the workspace alone, as ``drop_unverified_extras`` decides what is verified: a
@@ -189,6 +201,8 @@ def public_unbound_files(report: dict, workspace) -> list[tuple[str, str]]:
     listed = {check.get("evidence_ref") for check in checks}
 
     def verified(ref) -> bool:
+        if ref.strip() == CURRENT_PROOF:
+            return bool(current_proof)
         match = REFERENCE.fullmatch(ref.strip())
         if match:
             return 1 <= int(match.group(1)) <= len(checks)
@@ -209,11 +223,15 @@ def public_unbound_files(report: dict, workspace) -> list[tuple[str, str]]:
     return found
 
 
-def resolve(report: dict) -> dict:
-    """Swap check:<n> evidence references for the n-th check's evidence_ref, in place; returns the report."""
+def resolve(report: dict, *, current_proof: str | None = None) -> dict:
+    """Swap check:<n> and proof:current references for their concrete evidence_ref, in place; returns the report."""
     checks = report.get("checks") or []
 
     def swap(ref):
+        if isinstance(ref, str) and ref.strip() == CURRENT_PROOF:
+            if not current_proof:
+                raise ValueError(NO_CURRENT_PROOF)
+            return current_proof
         match = REFERENCE.fullmatch(ref.strip()) if isinstance(ref, str) else None
         if not match:
             return ref

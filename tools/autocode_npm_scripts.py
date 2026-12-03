@@ -9,6 +9,7 @@ Lower layer: imports nothing from AutoCode.
 from __future__ import annotations
 
 import json
+import os
 import re
 
 try:
@@ -16,6 +17,8 @@ try:
 except ImportError:
     import autocode_shell_syntax as shell_syntax
 import shlex
+import shutil
+import tempfile
 from pathlib import Path
 
 SPELLINGS = (["test"], ["t"], ["run", "test"], ["run-script", "test"])
@@ -91,6 +94,88 @@ def local_runner_command(step: str) -> str | None:
         runner = first.removesuffix(".cmd").removesuffix(".js")
         return shlex.join([*prefix, "npx", "--no-install", runner, *items[1:]])
     return shlex.join([*prefix, *items])
+
+
+def find_local_bin(cwd, binary) -> str | None:
+    """Resolve ``binary`` from ``node_modules/.bin`` in ``cwd`` or its enclosing project directories."""
+    if not cwd or not isinstance(binary, str) or not binary or "/" in binary or "\\" in binary or binary in (".", ".."):
+        return None
+    try:
+        start = Path(cwd).resolve()
+        temp_root = Path(tempfile.gettempdir()).resolve()
+    except OSError:
+        return None
+    for directory in (start, *start.parents):
+        if directory == temp_root or directory.parent == directory:
+            break
+        candidate = directory / "node_modules" / ".bin" / binary
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+        if os.path.lexists(directory / ".git"):
+            break
+    return None
+
+
+def _resolve_no_install_step(step: str, cwd, path_env: str | None) -> str:
+    items = words(step)
+    if not items:
+        return step
+    prefix: list[str] = []
+    rest = list(items)
+    if rest[0] in ENV_WORDS:
+        prefix.append(rest.pop(0))
+        while rest and ASSIGNMENT.match(rest[0]):
+            prefix.append(rest.pop(0))
+    else:
+        while rest and ASSIGNMENT.match(rest[0]):
+            prefix.append(rest.pop(0))
+    if not rest or Path(rest[0]).name not in ("npx", "npx.cmd"):
+        return step
+    tail = rest[1:]
+    no_install = False
+    while tail and tail[0] in ("--no-install", "--no", "--silent", "-s", "-q", "--quiet"):
+        no_install = no_install or tail[0] in ("--no-install", "--no")
+        tail = tail[1:]
+    if tail and tail[0] == "--":
+        tail = tail[1:]
+    if not no_install or not tail or tail[0].startswith("-"):
+        return step
+    binary, *args = tail
+    resolved = find_local_bin(cwd, binary)
+    if resolved is None and "/" not in binary and "\\" not in binary:
+        raw_path = os.environ.get("PATH", os.defpath) if path_env is None else path_env
+        if cwd is not None:
+            base = Path(cwd).resolve()
+            search_path = os.pathsep.join(
+                entry if os.path.isabs(entry) else str(base / entry) for entry in raw_path.split(os.pathsep) if entry
+            )
+        else:
+            search_path = raw_path
+        resolved = shutil.which(binary, path=search_path)
+    if resolved is not None:
+        return shlex.join([*prefix, resolved, *args])
+    msg = f"npx --no-install: local binary not found: {binary}"
+    return f"(printf '%s\\n' {shlex.quote(msg)} >&2; exit 127)"
+
+
+def resolve_no_install(command, cwd, path_env: str | None = None) -> str:
+    """Execute ``npx --no-install <binary>`` strictly from local ``node_modules/.bin`` or ``PATH``, never npm/network."""
+    if not isinstance(command, str) or "npx" not in command:
+        return command
+    steps = split_and(command)
+    if steps is None:
+        return _resolve_no_install_step(command, cwd, path_env)
+    step_cwd = Path(cwd).resolve() if cwd is not None else None
+    rewritten: list[str] = []
+    for step in steps:
+        parsed = words(step)
+        if parsed and parsed[0] == "cd" and len(parsed) == 2 and step_cwd is not None:
+            target = Path(parsed[1])
+            step_cwd = target.resolve() if target.is_absolute() else (step_cwd / target).resolve()
+            rewritten.append(step)
+        else:
+            rewritten.append(_resolve_no_install_step(step, step_cwd, path_env))
+    return " && ".join(rewritten)
 
 
 def words(command) -> list[str] | None:

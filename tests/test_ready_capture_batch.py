@@ -519,6 +519,55 @@ class ReadyCaptureBatchTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 support.verify_checks(checks, root, events, receipt_only=True, capture_context=identity)
 
+    def test_clean_scratch_replay_rebinds_batch_to_copy_evidence_and_keeps_native_exact(self):
+        """#4454: verify.scratch_run rebinds a .autocode batch plan to the scratch tree's .autocode/evidence."""
+        import autocode_capture_batch_plan as batch_plan
+        import autocode_scratch_suites as scratch_suites
+        import autocode_verify as verify
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            root = base / "workspace"
+            root.mkdir()
+            (root / "app.py").write_text("VALUE = 1\n")
+            (root / "test_app.py").write_text(
+                "import unittest\nfrom app import VALUE\n\nclass AppCase(unittest.TestCase):\n"
+                "    def test_value(self):\n        self.assertEqual(1, VALUE)\n"
+            )
+            git = ["git", "-C", str(root), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test"]
+            for args in (["init", "-q"], ["add", "app.py", "test_app.py"], ["commit", "-qm", "seed"]):
+                subprocess.run([*git, *args], check=True)
+            capture_cmd = shlex.join([sys.executable, str(Path(support.__file__).with_name("autocode.py")), "capture"])
+            commands = [f"{shlex.quote(sys.executable)} -m unittest test_app -v", f"{shlex.quote(sys.executable)} -V"]
+            run_evidence = root / ".autocode/runs/20261203-0000-fix-11111111111111/evidence"
+            batch = ready.context(capture_cmd, commands, str(run_evidence))
+            self.assertIsNotNone(batch)
+            outside = ready.context(capture_cmd, commands, str(base / "outside-evidence"))
+            self.assertEqual(outside["command"], batch_plan.rebind_for_tree(outside["command"], base / "copy"))
+            self.assertEqual("python3 -m unittest", batch_plan.rebind_for_tree("python3 -m unittest", base / "copy"))
+
+            seen_native = []
+            scratch_suites.command_check(
+                base / "copy",
+                (),
+                None,
+                batch["command"],
+                lambda *_args: None,
+                lambda selected: seen_native.append(selected) or {"exit_code": 0, "timed_out": False},
+                lambda *_args: False,
+                lambda *_args: True,
+                native=True,
+            )
+            self.assertEqual([batch["command"]], seen_native)
+
+            receipt = verify.scratch_run(root, base / "replay-pass", command=batch["command"], timeout=60)
+            self.assertEqual(0, receipt["exit_code"], receipt)
+            self.assertFalse(run_evidence.exists())
+
+            (root / "app.py").write_text("VALUE = 2\n")
+            failed = verify.scratch_run(root, base / "replay-fail", command=batch["command"], timeout=60)
+            self.assertEqual(1, failed["exit_code"], failed)
+
 
 class ReadyCaptureBatchTimeoutTests(unittest.TestCase):
     def test_baseline_replay_and_stalled_batch_timeouts_withhold_batch_until_revision_changes(self):

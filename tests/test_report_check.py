@@ -312,6 +312,81 @@ class ReportCheckUnitTests(unittest.TestCase):
             [], report_check.check_report(json.dumps({"status": "PASS", "changed_code_exceptions": None}), spec=spec)
         )
 
+    def test_proof_current_parity_in_report_check_when_state_is_present_vs_absent(self):
+        """#4461: report-check accepts proof:current across report fields iff current_proof_available is not False."""
+        import autocode_changed_code_review as changed_code_review
+        import autocode_check_refs as check_refs
+
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            proof_file = workspace / ".autocode/runs/run/regression/proof-01/verification.json"
+            proof_file.parent.mkdir(parents=True)
+            proof_file.write_text("{}")
+            tester_props = {
+                "status": {"type": "string"},
+                "checks": {"type": "array"},
+                "criterion_results": {"type": "array"},
+                "milestone_results": {"type": "array"},
+                "end_to_end_result": {"type": "object"},
+                changed_code_review.FIELD: changed_code_review.SCHEMA,
+            }
+            tester_schema = _schema_obj(["status"], tester_props)
+            checkpoint_schema = _schema_obj(["validation"], {"validation": tester_schema})
+            row = {
+                "gap_id": "L12",
+                "source_line": "return fallback",
+                "decision": "accept",
+                "reason_kind": "defensive_unreachable",
+                "reason": "Unreachable branch.",
+                "evidence_refs": ["proof:current"],
+            }
+            body = {
+                "status": "FAIL",
+                "checks": [{"command": "python3 -V", "exit_code": 0, "evidence_ref": "event:e1"}],
+                "criterion_results": [{"id": "AC1", "status": "PASS", "evidence_refs": ["proof:current"]}],
+                "milestone_results": [
+                    {"milestone_id": "M1", "status": "PASS", "summary": "ok", "evidence_refs": ["proof:current"]}
+                ],
+                "end_to_end_result": {
+                    "status": "PASS",
+                    "summary": "ok",
+                    "evidence_refs": ["proof:current"],
+                    "technical_result": {"status": "PASS", "summary": "ok", "evidence_refs": ["proof:current"]},
+                },
+                "changed_code_exceptions": [row],
+            }
+            # Standalone --schema (state is None) stays permissive.
+            standalone = report_check.build_spec(stage="tester", workspace=workspace, schema=tester_schema)
+            self.assertNotIn("current_proof_available", standalone)
+            self.assertEqual([], report_check.check_report(json.dumps(body), spec=standalone))
+
+            current_state = {
+                "implementation": {"source_revision": "rev-1"},
+                "regression_proof": {"path": str(proof_file), "source_revision": "rev-1"},
+            }
+            stale_state = {
+                "implementation": {"source_revision": "rev-2"},
+                "regression_proof": {"path": str(proof_file), "source_revision": "rev-1"},
+            }
+            for stage, schema, candidate in (
+                ("tester", tester_schema, body),
+                ("review_checkpoint", checkpoint_schema, {"validation": body}),
+            ):
+                with self.subTest(stage=stage):
+                    ok_spec = report_check.build_spec(
+                        stage=stage, workspace=workspace, schema=schema, state=current_state
+                    )
+                    self.assertIs(True, ok_spec["current_proof_available"])
+                    self.assertEqual([], report_check.check_report(json.dumps(candidate), spec=ok_spec))
+
+                    bad_spec = report_check.build_spec(
+                        stage=stage, workspace=workspace, schema=schema, state=stale_state
+                    )
+                    self.assertIs(False, bad_spec["current_proof_available"])
+                    errors = report_check.check_report(json.dumps(candidate), spec=bad_spec)
+                    self.assertIn(check_refs.NO_CURRENT_PROOF, errors)
+                    self.assertIn('Changed-code reasons cite unauthenticated evidence: ["proof:current"].', errors)
+
     def test_validator_checks_check_refs_and_missing_evidence_files(self):
         with tempfile.TemporaryDirectory() as directory:
             workspace = Path(directory)
