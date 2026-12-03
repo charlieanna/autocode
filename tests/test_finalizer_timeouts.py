@@ -17,10 +17,12 @@ from unittest.mock import patch
 
 import autocode as runner
 import autocode_goals as goals
+import autocode_run_view as run_view
+import autocode_stop as stop
 import autocode_support as support
 
 from . import test_subprocess
-from .operational_fixtures import assert_operational_block
+from .operational_fixtures import assert_view_ended
 from .supervision_fixture import launcher
 
 
@@ -179,7 +181,12 @@ class FinalizerTimeoutTests(unittest.TestCase):
         _, state = self.saved()
         self.assertEqual(3, len(self.finals))
         self.assertEqual(3, sum(bool(row.get("timed_out")) for row in self.finalizer_attempts(state)))
-        assert_operational_block(self, state, "PAUSED_TIMEOUT_RECOVERY")
+        # With #4401 fixed, investigate_stuck no longer resets the recovery streak, so #3798
+        # closes the spent allowance with a recorded could_not_finish outcome after Investigator looks.
+        outcome = stop.outcome(state)
+        self.assertEqual("could_not_finish", (outcome or {}).get("result"))
+        self.assertEqual("PAUSED_TIMEOUT_RECOVERY", (outcome or {}).get("evidence", {}).get("pause_status"))
+        assert_view_ended(self, run_view.view(state), "No new provider activity within the inactivity limit")
         self.assertLessEqual(state["planning"]["plan_review_calls"], runner.planning.review_call_limit(state))
         self.assert_no_planning_recovery_grant(state)
         self.assertFalse(goals.approved(state))

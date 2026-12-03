@@ -174,7 +174,7 @@ def grant(
     persist(run_dir / "state.json", state)
     print(
         f"Recovery grant recorded: {amount} more automatic timeout recoveries authorized "
-        f"({count} -> {remaining} counted, {remaining_allowed} allowed remaining); history retained.",
+        f"({count} -> {remaining} counted); history retained ({remaining_allowed} allowed remaining).",
         flush=True,
     )
     return remaining
