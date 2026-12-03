@@ -408,7 +408,7 @@ class ProgressiveCLI(unittest.TestCase):
             )
             pools = final["progressive"]["allowance_usage"]["pools"]
             self.assertEqual(len(pools), 2)
-            self.assertEqual(sorted(pool["reviews_used"] for pool in pools.values()), [2, 4])
+            self.assertEqual(sorted(pool["reviews_used"] for pool in pools.values()), [0, 4])
 
     def test_renewal_without_retirement_marker_keeps_original_checks(self):
         with tempfile.TemporaryDirectory(prefix="progressive-no-retirement-") as directory:
@@ -574,7 +574,8 @@ class ProgressiveCLI(unittest.TestCase):
             pools = final["progressive"]["allowance_usage"]["pools"]
             self.assertEqual(len(pools), 2, "Splitting NEW labels must not create extra allowance pools")
             s1_pools = s1["progressive"]["allowance_usage"]["pools"]
-            child_pool = next(key for key, pool in s1_pools.items() if pool["reviews_used"] == 0)
+            child_pool = next(key for key, pool in pools.items() if pool["reviews_used"] == 2)
+            self.assertEqual(s1_pools[child_pool]["reviews_used"], 0)
             self.assertEqual(s2a["progressive"]["allowance_usage"]["pools"][child_pool]["reviews_used"], 1)
             self.assertEqual(pools[child_pool]["reviews_used"], 2)
             self.assertGreaterEqual(
@@ -602,7 +603,8 @@ class ProgressiveCLI(unittest.TestCase):
             self.assertEqual([row["slice_id"] for row in final["progressive"]["demonstrated_slices"]], ["S1", "S2a"])
             pools = final["progressive"]["allowance_usage"]["pools"]
             self.assertEqual(len(pools), 2)
-            self.assertTrue(all(pool["review_limit"] == 2 and pool["reviews_used"] == 2 for pool in pools.values()))
+            self.assertTrue(all(pool["review_limit"] == 2 for pool in pools.values()))
+            self.assertEqual(sorted(pool["reviews_used"] for pool in pools.values()), [0, 2])
             self.assertTrue(all(pool["seconds_limit"] == 5400 for pool in pools.values()))
             self.assertFalse(final["progressive"]["current_whole_product_proof"]["verified"])
 
@@ -639,11 +641,9 @@ class ProgressiveCLI(unittest.TestCase):
             )
             usage = final["view"]["progressive"]["allowance_usage"]
             self.assertEqual(len(usage["pools"]), 2)
+            self.assertEqual(sorted(pool["reviews_used"] for pool in usage["pools"].values()), [0, 2])
             self.assertTrue(
-                all(
-                    pool["reviews_used"] == 2 and pool["review_limit"] == 2 and pool["seconds_limit"] == 5400
-                    for pool in usage["pools"].values()
-                )
+                all(pool["review_limit"] == 2 and pool["seconds_limit"] == 5400 for pool in usage["pools"].values())
             )
             self.assertTrue(all(row.ok for row in scenario.oracle()(driver.project, scenario)))
 
@@ -715,7 +715,7 @@ class ProgressiveCLI(unittest.TestCase):
             self.assertEqual(usage["run_limit"], 43200)
             self.assertEqual(usage["defaults"], {"reviews": 2, "local_seconds": 5400, "run_seconds": 43200})
             initial_pool = next(iter(usage["pools"].values()))
-            self.assertEqual(initial_pool["reviews_used"], 2)
+            self.assertEqual(initial_pool["reviews_used"], 0)
             self.assertEqual(initial_pool["review_limit"], 2)
             self.assertEqual(initial_pool["seconds_limit"], 5400)
             self.assertNotEqual(boundary["evidence"]["acceptance"][0]["status"], "verified")

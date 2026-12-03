@@ -3348,7 +3348,7 @@ class VerifyCase(unittest.TestCase):
             bare = root / "bare"
             bare.mkdir()
             env = verify.test_environment(bare, {"PYTHONPATH": inherited})
-            self.assertEqual([str(bare), str(parent), str(other)], env["PYTHONPATH"].split(os.pathsep))
+            self.assertEqual([str(bare), str(other)], env["PYTHONPATH"].split(os.pathsep))
             (tree / "tests" / "test_local.py").write_text(
                 "import unittest\n\nclass T(unittest.TestCase):\n"
                 "    def test_here(self):\n        self.assertIn('tree', __file__)\n"

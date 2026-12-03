@@ -105,7 +105,10 @@ def record(note=None, files=(), *, collected=False, unavailable=None) -> dict:
         "note": note,
         "limit_per_file": mutants.PER_FILE_LIMIT,
         "budget_seconds": BUDGET_SECONDS,
-        "files": list(files),
+        "files": [
+            {key: value for key, value in row.items() if collected or key != "sha256"} if isinstance(row, dict) else row
+            for row in files
+        ],
     }
     if unavailable is not None:
         result["unavailable"] = unavailable

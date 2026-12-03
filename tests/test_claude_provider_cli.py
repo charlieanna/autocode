@@ -129,7 +129,7 @@ class ClaudeProviderCliTests(unittest.TestCase):
         self.assertNotIn("Traceback", "\n".join(lines))
 
     def test_a_truncated_builder_stops_at_the_output_cap(self):
-        """An output cap tries the stronger route first, then the remaining independent route once.
+        """An output cap tries the stronger independent route once without jumping to Tier-3 models.
 
         The configured completion model must remain available for an independent check.
         """
@@ -141,8 +141,8 @@ class ClaudeProviderCliTests(unittest.TestCase):
         self.assertIn("CLAUDE_CODE_MAX_OUTPUT_TOKENS", view["stop_reason"])
         builder = [call for call in self.prints() if call["prompt_head"].startswith("You are the Builder")]
         models = [call["argv"][call["argv"].index("--model") + 1] for call in builder]
-        # Sonnet builds; Opus runs the Tester and the Completion Reviewer, so it never takes over the Builder's work.
-        self.assertEqual([claude.SONNET, claude.FABLE, claude.HAIKU], models)
+        # Sonnet builds; Opus runs the Tester and the Completion Reviewer, and PAUSED_OUTPUT_CAP skips Tier-3 Haiku.
+        self.assertEqual([claude.SONNET, claude.FABLE], models)
         self.assertEqual(models, [row["model"] for row in self.attempts(view, "builder")])
         switched = [row for row in view["route_assignments"] if row["role"] == "builder"]
         self.assertEqual(

@@ -140,6 +140,7 @@ def collect(
     baseline = source_snapshot.copied_files(tree, expected)
     original_workspace = source_snapshot.snapshot(workspace, paths=source_paths)
     retention = retention_identity(original_workspace.get("files") or {}, files)
+    package, suite, selected = selected_tests(framework, result, tree=tree)
     # True when the prior proof measured another candidate: only then is a prior kill observed again.
     changed_candidate = False
     if previous is not None:
@@ -158,20 +159,27 @@ def collect(
                 raise ValueError("Retained changed-code evidence is not intact in this execution context")
             if not self_custody(previous):
                 raise ValueError("Retained changed-code evidence is not intact in this execution context")
-            # A kill depends on every changed file, not only the one it mutates: an edit elsewhere can
-            # leave the same tests passing with the line broken. Each prior kill is observed again.
-            changed_candidate = True
-            if (previous.get("changed_code_inputs") or {}).get("retention_identity") != retention:
-                # A test, fixture or other delivered input changed, or the candidate changes a
-                # different set of product files. No prior outcome transfers: the whole study is
-                # measured again, exactly as a first proof, and nothing unauthenticated is retained.
+            prior_study = previous.get("mutation_check") or {}
+            if (
+                (previous.get("changed_code_inputs") or {}).get("retention_identity") != retention
+                or prior_study.get("selected_tests") != sorted(set(selected))
+                or prior_study.get("execution_policy") != mutation.mutation_results.STOP_POLICY
+            ):
+                # A test, fixture or other delivered input changed, the candidate changes a different
+                # set of product files, or its selected proving tests changed (as when a later
+                # progressive slice makes another test in an unchanged file pass). No prior outcome
+                # transfers: the whole study is measured again, exactly as a first proof, and nothing
+                # unauthenticated is retained.
                 previous = None
+            else:
+                # A kill depends on every changed file, not only the one it mutates: an edit elsewhere
+                # can leave the same tests passing with the line broken. Each prior kill is observed again.
+                changed_candidate = True
     coverage_outputs = {row["output"] for row in coverage_receipts}
     receipts = [
         row for row in (previous or {}).get("changed_code_receipts", []) if row["output"] not in coverage_outputs
     ]
     evidence = Path(evidence_dir) if evidence_dir is not None else Path(out) / "mutation-check"
-    package, suite, selected = selected_tests(framework, result, tree=tree)
 
     def run(command, label, limit):
         if package:

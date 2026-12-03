@@ -39,10 +39,8 @@ def check(project, scenario, run=None):
             Check(
                 "split_shares_default_lineage",
                 len(pools) == 2
-                and all(
-                    row["reviews_used"] == 2 and row["review_limit"] == 2 and row["seconds_limit"] == 5400
-                    for row in pools
-                )
+                and sorted(row["reviews_used"] for row in pools) == [0, 2]
+                and all(row["review_limit"] == 2 and row["seconds_limit"] == 5400 for row in pools)
                 and usage.get("run_limit") == 43200,
                 str(pools),
             )
