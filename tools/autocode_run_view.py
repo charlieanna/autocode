@@ -58,6 +58,7 @@ try:
     from . import autocode_acceptance_tests as acceptance_tests
     from . import autocode_accepted_source as accepted_source
     from . import autocode_adaptive_planning as adaptive_planning
+    from . import autocode_agent_background as agent_background
     from . import autocode_answer_options as answer_options
     from . import autocode_approval_provenance as approval_provenance
     from . import autocode_chat_view as chat_view
@@ -141,6 +142,7 @@ except ImportError:
     import autocode_acceptance_tests as acceptance_tests
     import autocode_accepted_source as accepted_source
     import autocode_adaptive_planning as adaptive_planning
+    import autocode_agent_background as agent_background
     import autocode_answer_options as answer_options
     import autocode_approval_provenance as approval_provenance
     import autocode_chat_view as chat_view
@@ -2154,6 +2156,11 @@ def needs(
                 need["parallel_retry_unavailable"] = (
                     "The selected Builder retry is no longer admissible. Review the available member actions."
                 )
-        # A plain resume of a run whose own process was stopped is AutoCode's to take (#4358).
-        return interrupted_run.settle(state, need, [phrase for phrase, _ in stop_explanations.HOST_CAUSES])
+        # A plain resume of a run whose own process was stopped is AutoCode's to take (#4358, #4426).
+        return interrupted_run.settle(
+            state,
+            need,
+            [phrase for phrase, _ in stop_explanations.HOST_CAUSES],
+            background_lost=agent_background.lost(workspace or state.get("workspace"), run_dir or state.get("run_dir")),
+        )
     return {"kind": "continue"}

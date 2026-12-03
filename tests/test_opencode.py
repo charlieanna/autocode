@@ -821,10 +821,24 @@ class OpenCodeTests(unittest.TestCase):
             patch.object(oc.shutil, "which", return_value="/bin/opencode"),
             patch.object(oc.env_prep.captured, "run_metadata", side_effect=subprocess.TimeoutExpired("opencode", 15)),
         ):
-            with self.assertRaisesRegex(RuntimeError, "no agent was launched"):
+            with self.assertRaisesRegex(RuntimeError, "15 seconds and again after 30 seconds; no agent was launched"):
                 oc.local_settings(Path("/tmp"))
-            with self.assertRaisesRegex(RuntimeError, "no agent was launched"):
+            with self.assertRaisesRegex(RuntimeError, "180 seconds and again after 360 seconds; no agent was launched"):
                 oc.check_models({"task_planner": {"model": "openai/gpt-6-astra"}})
+        # A transient first timeout succeeds on the doubled retry (#4430).
+        with (
+            patch.object(oc.shutil, "which", return_value="/bin/opencode"),
+            patch.object(
+                oc.env_prep.captured,
+                "run_metadata",
+                side_effect=[
+                    subprocess.TimeoutExpired("opencode", 15),
+                    SimpleNamespace(returncode=0, stdout="1.18.33\n", stderr=""),
+                ],
+            ) as retried,
+        ):
+            self.assertEqual("1.18.33", oc.local_settings(Path("/tmp"))["version"])
+        self.assertEqual([15, 30], [c.kwargs["timeout"] for c in retried.call_args_list])
 
     def test_opencode_orphan_is_detected_without_matching_wrapper_shells(self):
         self.assertTrue(support.duplicate_runner_command("/bin/opencode run --title /repo/.autocode/runs/x"))

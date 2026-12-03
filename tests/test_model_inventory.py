@@ -30,13 +30,13 @@ class ModelInventoryTests(unittest.TestCase):
             )
             inventory.check_models(settings["roles"])
             self.assertEqual(1, roster.call_count)
-            # Consumed observations cannot exempt a later route validation.
+            # Consumed observations cannot exempt a later route validation; a missing model re-reads fresh once (#4469).
             with self.assertRaisesRegex(RuntimeError, "Models unavailable in OpenCode"):
                 inventory.check_models({"investigator": {"model": "not/offered"}})
-            self.assertEqual(2, roster.call_count)
+            self.assertEqual(3, roster.call_count)
             fresh = InvocationInventory(opencode, workspace)
             fresh.check_models(settings["roles"])
-            self.assertEqual(3, roster.call_count)
+            self.assertEqual(4, roster.call_count)
 
     def test_discovery_roster_is_shared_until_admission_consumes_it(self):
         workspace = Path(tempfile.gettempdir())
@@ -178,8 +178,8 @@ class NativeStartupInventoryTests(unittest.TestCase):
         self.assertEqual(["models"], observations.read_text().splitlines(), "Status reads do not probe the catalogue")
         removed.touch()
         resumed = run.resume_paused()
-        self.assertEqual(["models", "models"], observations.read_text().splitlines())
-        self.assertEqual("PAUSED_INVALID_OUTPUT", resumed["status"])
+        self.assertEqual(["models", "models", "models"], observations.read_text().splitlines())
+        self.assertEqual("PAUSED_TRANSPORT_UNVERIFIED", resumed["status"])
         self.assertIn("Models unavailable in OpenCode: openai/gpt-6-sol", resumed["stop_reason"])
         self.assertEqual(
             attempts, resumed["usage"]["accounting"]["attempts"], "Unavailable routes launch no further models"

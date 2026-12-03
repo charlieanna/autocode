@@ -1174,13 +1174,23 @@ def run_locked(
             blocked = operational_block.record(state, error, run_dir=run_dir, workspace=workspace)
             if not blocked:
                 link_policy = error.policy if isinstance(error, util.PinnedSourceLinkRefusal) else None
-                default_status = (
-                    "PAUSED_PROCESS_CLEANUP" if isinstance(error, processes.ProcessError) else "PAUSED_INVALID_OUTPUT"
+                external_sig = (
+                    processes.external_interrupt()
+                    if not isinstance(error, (runner.support.Paused, processes.ProcessError))
+                    else None
                 )
+                default_status = (
+                    "PAUSED_PROCESS_CLEANUP"
+                    if isinstance(error, processes.ProcessError)
+                    else "PAUSED_INTERRUPTED"
+                    if external_sig
+                    else "PAUSED_INVALID_OUTPUT"
+                )
+                reason = f"{error} ({external_sig})" if external_sig and external_sig not in str(error) else str(error)
                 run_status.pause(
                     state,
                     getattr(error, "status", default_status),
-                    str(error),
+                    reason,
                     paused_at=runner.now(),
                     **({"source_link_recovery": link_policy} if link_policy else {}),
                 )

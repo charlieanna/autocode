@@ -548,6 +548,87 @@ class LoginTests(FakeClaude, unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "not logged in"):
             claude.check_subscription_routes(roles, self.workspace, env=self.env(FAKE_AUTH='{"loggedIn": false}'))
 
+    def test_transient_metadata_timeout_retries_once_across_builtin_providers(self):
+        import subprocess
+        from types import SimpleNamespace
+
+        from providers import agy, gemini
+
+        bin_dir = self.root / "builtin-bin"
+        bin_dir.mkdir(exist_ok=True)
+        for name in ("claude", "agy", "gemini"):
+            exe = bin_dir / name
+            exe.write_text("#!/bin/sh\nexit 0\n")
+            exe.chmod(0o755)
+        gemini_home = self.root / "gemini-home"
+        (gemini_home / ".gemini").mkdir(parents=True, exist_ok=True)
+        (gemini_home / ".gemini" / "settings.json").write_text(
+            json.dumps({"security": {"auth": {"selectedType": "oauth-personal"}}})
+        )
+        (gemini_home / ".gemini" / "oauth_creds.json").write_text("{}")
+        env = {"PATH": str(bin_dir), "HOME": str(self.root / "clean-home"), "GEMINI_CLI_HOME": str(gemini_home)}
+
+        # One timed-out metadata read recovers on the doubled retry (#4430).
+        claude_calls = [
+            subprocess.TimeoutExpired(["claude", "--version"], 15),
+            SimpleNamespace(returncode=0, stdout="2.1.300 (Claude Code)\n", stderr=""),
+            subprocess.TimeoutExpired(["claude", "auth", "status", "--json"], 15),
+            SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty"}),
+                stderr="",
+            ),
+        ]
+        with mock.patch.object(claude.env_prep.captured, "run_metadata", side_effect=claude_calls) as run_meta:
+            checked = claude.login_check(self.workspace, env=env)
+        self.assertEqual("2.1.300", checked["version"])
+        self.assertEqual([15, 30, 15, 30], [c.kwargs["timeout"] for c in run_meta.call_args_list])
+
+        agy_calls = [
+            subprocess.TimeoutExpired(["agy", "--version"], 15),
+            SimpleNamespace(returncode=0, stdout="1.2.3\n", stderr=""),
+            subprocess.TimeoutExpired(["agy", "models"], 30),
+            SimpleNamespace(returncode=0, stdout="gemini-4-neon-high\ngemini-4-hydrogen-medium\n", stderr=""),
+        ]
+        with mock.patch.object(agy.env_prep.captured, "run_metadata", side_effect=agy_calls) as run_meta:
+            checked_agy = agy.login_check(self.workspace, env=env)
+        self.assertEqual("1.2.3", checked_agy["version"])
+        self.assertEqual([15, 30, 30, 60], [c.kwargs["timeout"] for c in run_meta.call_args_list])
+
+        gemini_calls = [
+            subprocess.TimeoutExpired(["gemini", "--version"], 15),
+            SimpleNamespace(returncode=0, stdout="0.71.0\n", stderr=""),
+            subprocess.TimeoutExpired(["gemini", "models", "list"], 30),
+            SimpleNamespace(returncode=0, stdout=json.dumps([{"modelId": "gemini-3.5-pro"}]), stderr=""),
+        ]
+        with mock.patch.object(gemini.env_prep.captured, "run_metadata", side_effect=gemini_calls) as run_meta:
+            checked_gemini = gemini.login_check(self.workspace, env=env)
+        self.assertEqual("0.71.0", checked_gemini["version"])
+        self.assertEqual([15, 30, 30, 60], [c.kwargs["timeout"] for c in run_meta.call_args_list])
+
+        # Persistent timeouts name both bounds.
+        with (
+            mock.patch.object(
+                claude.env_prep.captured, "run_metadata", side_effect=subprocess.TimeoutExpired(["c"], 15)
+            ),
+            self.assertRaisesRegex(RuntimeError, "15 seconds and again after 30 seconds"),
+        ):
+            claude.local_settings(self.workspace, env=env)
+        with (
+            mock.patch.object(
+                agy.env_prep.captured, "run_metadata", side_effect=subprocess.TimeoutExpired(["agy"], 15)
+            ),
+            self.assertRaisesRegex(RuntimeError, "15 seconds and again after 30 seconds"),
+        ):
+            agy.local_settings(self.workspace, env=env)
+        with (
+            mock.patch.object(
+                gemini.env_prep.captured, "run_metadata", side_effect=subprocess.TimeoutExpired(["gemini"], 15)
+            ),
+            self.assertRaisesRegex(RuntimeError, "15 seconds and again after 30 seconds"),
+        ):
+            gemini.local_settings(self.workspace, env=env)
+
 
 class ModelTests(unittest.TestCase):
     def test_unlisted_models_and_unknown_efforts_are_refused(self):

@@ -765,7 +765,7 @@ def interrupts_held(*, until_exit=False):
     if _held:
         yield
         return
-    held = {"replaced": {}, "absorbed": []}
+    held = {"replaced": {}, "absorbed": [], "raised": []}
     _held.append(held)
     try:
         yield
@@ -776,6 +776,18 @@ def interrupts_held(*, until_exit=False):
         for sig in dict.fromkeys(held["absorbed"]):
             if _callers_own(held["replaced"].get(sig)):
                 signal.raise_signal(sig)
+
+
+def external_interrupt() -> str | None:
+    """The external termination signal (SIGTERM/SIGHUP) observed in the open ``interrupts_held`` scope, or None."""
+    if not _held:
+        return None
+    held = _held[-1]
+    external = {getattr(signal, name) for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name)}
+    for sig in (*held.get("raised", ()), *held.get("absorbed", ())):
+        if sig in external:
+            return signal.Signals(sig).name
+    return None
 
 
 @contextmanager
@@ -820,6 +832,8 @@ def interruption_handler():
                 held["absorbed"].append(signum)
             return  # the first interrupt's cleanup is under way
         raised.append(signum)
+        if held is not None:
+            held["raised"].append(signum)
         raise KeyboardInterrupt(signal.Signals(signum).name)
 
     previous = {sig: signal.signal(sig, interrupt) for sig in signals}

@@ -64,7 +64,24 @@ RUNNER_DEFAULT = "runner_default"
 CATALOGUE_REPLACEMENT = "catalogue_replacement"
 # The automatic selector's own choice (#1426 step 7, autocode_route_selector)
 AUTO_SELECTED = "auto_selected"
-CONFIGURED_ORIGINS = (USER_EXPLICIT, SINGLE_MODEL, RUNNER_DEFAULT, CATALOGUE_REPLACEMENT, AUTO_SELECTED)
+# A checking stage moved to another signed-in vendor at launch (autocode_second_vendor, #4472).
+SECOND_VENDOR = "second_vendor"
+CONFIGURED_ORIGINS = (
+    USER_EXPLICIT,
+    SINGLE_MODEL,
+    RUNNER_DEFAULT,
+    CATALOGUE_REPLACEMENT,
+    AUTO_SELECTED,
+    SECOND_VENDOR,
+)
+_LABELS = {
+    USER_EXPLICIT: "set explicitly",
+    SINGLE_MODEL: "single model",
+    RUNNER_DEFAULT: "runner default",
+    CATALOGUE_REPLACEMENT: "catalogue replacement",
+    AUTO_SELECTED: "automatically selected",
+    SECOND_VENDOR: "second-vendor check",
+}
 # An effort taken from the person's saved stage choices (autocode_stage_choices): their level, which the
 # review stages treat as a ceiling (autocode_review_effort, owner decision 2026-11-05). Only an effort
 # origin; the route's own origin stays ``user_explicit``.
@@ -209,13 +226,18 @@ def origins(args, roles, models, single_model) -> dict:
     """The origin of every role of a new run: the person named it, or the runner did.
 
     ``models`` carries a model an earlier command of this conversation named, which is the
-    person's choice too. A saved run is not re-recorded wholesale: only the routes it
-    actually re-chooses are (``moved``), so the rest keep the reason they were chosen for.
+    person's choice too. A checking role moved by ``autocode_second_vendor.apply`` carries
+    ``SECOND_VENDOR`` rather than ``USER_EXPLICIT`` (#4472). A saved run is not re-recorded
+    wholesale: only the routes it actually re-chooses are (``moved``), so the rest keep the
+    reason they were chosen for.
     """
+    second = (getattr(args, "_second_vendor", None) or {}).get("roles") or {}
     result = {}
     for role in roles:
         if single_model:
             result[role] = SINGLE_MODEL
+        elif role in second and getattr(args, f"{role}_model", None) == second[role] and not models.get(role):
+            result[role] = SECOND_VENDOR
         else:
             result[role] = USER_EXPLICIT if _named(args, role, models) else RUNNER_DEFAULT
     return result

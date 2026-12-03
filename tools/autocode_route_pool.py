@@ -603,8 +603,11 @@ def role_pinned(settings: dict, role: str) -> bool:
     if not isinstance(settings, dict) or not role:
         return False
     origins = settings.get("route_origins")
-    if isinstance(origins, dict) and origins.get(role) == "user_explicit":
-        return True
+    if isinstance(origins, dict):
+        if origins.get(role) == "user_explicit":
+            return True
+        if origins.get(role) == "second_vendor":
+            return False
     role_cfg = (settings.get("roles") or {}).get(role)
     return isinstance(role_cfg, dict) and role_cfg.get("model_pinned") is True
 

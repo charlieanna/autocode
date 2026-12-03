@@ -199,8 +199,8 @@ class AgentStep:
         # A review the agent asks for (its own change, judged) is the Review only mode, which changes nothing
         # but its findings; the core keeps such a run in the folder, where an uncommitted change under review is.
         mode_args = self._mode_args(mode, reviews=workflow == "review" and mode is None)
-        place_flags = ("--in-place", "--build-in-worktree", "--worktree-branch")
-        has_place = any(opt.split("=", 1)[0] in place_flags for opt in self.options)
+        place_flags = ("--in-place", "--build-in-worktree")
+        has_place = any(opt in place_flags for opt in (*mode_args, *self.options))
         start_args = [*mode_args, *([] if has_place else self._place_args())]
         _call(
             lambda: taskrun.validate_start_options(

@@ -212,6 +212,40 @@ class SignInTests(unittest.TestCase):
         )
         self.assertIn('export GOOGLE_CLOUD_PROJECT="your-project-id"', said)
 
+    def test_gemini_metadata_retries_transient_timeout_and_rereads_stale_catalog(self):
+        import subprocess
+        import unittest.mock
+
+        bin_dir = self.home / "bin"
+        bin_dir.mkdir()
+        exe = bin_dir / "gemini"
+        exe.write_text("#!/bin/sh\nexit 0\n")
+        exe.chmod(0o755)
+        env = {"GEMINI_CLI_HOME": str(self.home), "HOME": str(self.home), "PATH": str(bin_dir)}
+        with unittest.mock.patch.object(
+            gemini.env_prep.captured,
+            "run_metadata",
+            side_effect=[
+                subprocess.TimeoutExpired([str(exe), "--version"], 15),
+                types.SimpleNamespace(returncode=0, stdout="0.71.1\n", stderr=""),
+            ],
+        ) as meta:
+            self.assertEqual("0.71.1", gemini.local_settings(self.home, env=env)["version"])
+        self.assertEqual([15, 30], [c.kwargs["timeout"] for c in meta.call_args_list])
+
+        run_dir = self.home / ".autocode" / "runs" / "r1"
+        run_dir.mkdir(parents=True)
+        shrunken = types.SimpleNamespace(returncode=0, stdout=json.dumps([{"modelId": "gemini-2.5-flash"}]), stderr="")
+        restored = types.SimpleNamespace(
+            returncode=0, stdout=json.dumps([{"modelId": "gemini-3.5-pro"}, {"modelId": "gemini-2.5-flash"}]), stderr=""
+        )
+        with gemini.env_prep.reuse_checks(run_dir):
+            with unittest.mock.patch.object(
+                gemini.env_prep.captured, "run_metadata", side_effect=[shrunken, restored]
+            ) as meta:
+                gemini.check_models({"tester": {"model": "gemini-3.5-pro"}}, self.home, env=env)
+                self.assertEqual(2, meta.call_count)
+
 
 if __name__ == "__main__":
     unittest.main()

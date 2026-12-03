@@ -121,23 +121,15 @@ def parser():
 
 
 def _default_backend(*, choose=None) -> str:
-    default, origin = providers.default_choice()
-    if origin != "built-in default":
-        return default
-    chosen = (choose or connected_engine.choose)()
-    return chosen["id"] if chosen else "opencode"
+    chosen = connected_engine.new_runs(None, choose=choose, raise_config_error=True)
+    return chosen["id"] if chosen and chosen.get("id") else "opencode"
 
 
 def current_backend(workspace=".", *, choose=None) -> str:
     """The backend a new run in ``workspace`` takes, as the runner resolves it: the project's engine,
     else ``AUTOCODE_PROVIDER`` or ``default_provider``, else the connected backend, else OpenCode."""
-    try:
-        engine = project_config.read(workspace).get("engine", (None, None))[0]
-    except (OSError, ValueError):
-        engine = None
-    if engine in ("codex", "claude", "agy", "gemini"):
-        return engine
-    return _default_backend(choose=choose)
+    chosen = connected_engine.new_runs(workspace, choose=choose, raise_config_error=True)
+    return chosen["id"] if chosen and chosen.get("id") else "opencode"
 
 
 def text(current) -> str:

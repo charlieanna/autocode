@@ -451,6 +451,40 @@ class ModelsAndSignInTests(unittest.TestCase):
                 {"tester": {"model": "gemini-4-neon-high"}}, inventory={"gemini-4-neon", "gemini-4-hydrogen"}
             )
 
+    def test_agy_metadata_retries_transient_timeout_and_rereads_stale_catalog(self):
+        import subprocess
+        import unittest.mock
+
+        bin_dir = self.home / "bin"
+        bin_dir.mkdir()
+        exe = bin_dir / "agy"
+        exe.write_text("#!/bin/sh\nexit 0\n")
+        exe.chmod(0o755)
+        env = {"HOME": str(self.home), "PATH": str(bin_dir)}
+        with unittest.mock.patch.object(
+            agy.env_prep.captured,
+            "run_metadata",
+            side_effect=[
+                subprocess.TimeoutExpired([str(exe), "--version"], 15),
+                types.SimpleNamespace(returncode=0, stdout="1.5.20\n", stderr=""),
+            ],
+        ) as meta:
+            self.assertEqual("1.5.20", agy.local_settings(self.home, env=env)["version"])
+        self.assertEqual([15, 30], [c.kwargs["timeout"] for c in meta.call_args_list])
+
+        run_dir = self.home / ".autocode" / "runs" / "r1"
+        run_dir.mkdir(parents=True)
+        shrunken = types.SimpleNamespace(returncode=0, stdout="gemini-4-hydrogen-medium\tH\n", stderr="")
+        restored = types.SimpleNamespace(
+            returncode=0, stdout="gemini-4-neon-high\tN\ngemini-4-hydrogen-medium\tH\n", stderr=""
+        )
+        with agy.env_prep.reuse_checks(run_dir):
+            with unittest.mock.patch.object(
+                agy.env_prep.captured, "run_metadata", side_effect=[shrunken, restored]
+            ) as meta:
+                agy.check_models({"tester": {"model": "gemini-4-neon", "reasoning_effort": "high"}}, self.home, env=env)
+                self.assertEqual(2, meta.call_count)
+
     def test_report_recovery_policy_denies_writes_commands_mcp_and_urls(self):
         deny = set(agy.policy_settings(True, report_recovery=True)["permissions"]["deny"])
         self.assertEqual(

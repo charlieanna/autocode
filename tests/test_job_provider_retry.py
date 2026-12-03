@@ -234,6 +234,104 @@ class ClassificationTests(unittest.TestCase):
     def test_a_mention_alone_is_an_ordinary_exit(self):
         self.assertEqual("exit", self.reason(json.dumps(MENTION) + "\n")[0])
 
+    def test_an_investigator_killed_before_starting_a_session_retries_once_without_startup_limit(self):
+        import subprocess
+
+        import autocode_idle_policy as idle_policy
+        import autocode_job_source as job_source
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            workspace = root / "workspace"
+            run_dir = root / "run"
+            workspace.mkdir()
+            run_dir.mkdir()
+            (workspace / "app.py").write_text("x = 1\n")
+            subprocess.run(["git", "init", "-q", str(workspace)], check=True)
+            subprocess.run(
+                ["git", "-C", str(workspace), "-c", "user.name=T", "-c", "user.email=t@example.test", "add", "app.py"],
+                check=True,
+            )
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(workspace),
+                    "-c",
+                    "user.name=T",
+                    "-c",
+                    "user.email=t@example.test",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "base",
+                ],
+                check=True,
+            )
+            events = run_dir / "investigator-01.jsonl"
+            events.write_text(
+                json.dumps(
+                    {
+                        "type": "turn.failed",
+                        "error": {
+                            "code": "provider_start_failed",
+                            "message": "Claude Code exited 143 before starting a session: no output",
+                        },
+                    }
+                )
+                + "\n"
+            )
+            state = {
+                "status": "RUNNING",
+                "phase": "EXECUTING",
+                "next_stage": "investigate_stuck",
+                "settings": {
+                    "limits": {"idle_timeout_seconds": 300},
+                    "budget_origins": {"idle_timeout_seconds": "runner_default"},
+                },
+                "sessions": {},
+            }
+            record = {
+                "stage": "investigate_stuck",
+                "role": "stuck_investigator",
+                "route_role": "planner",
+                "iteration": 1,
+                "pid": 999999,
+                "finished_at": "2026-12-02T13:16:00Z",
+                "timed_out": True,
+                "timeout_kind": "idle",
+                "timeout_reason": "Provider emitted no initial stream event before startup stream-liveness limit (90 seconds)",
+                "events": str(events),
+                "output": str(run_dir / "investigator-01.json"),
+                "launch_route": {"model": "claude-opus-5-5"},
+            }
+            before = job_source.source_snapshot.snapshot(workspace)
+            job_source.capture(workspace, run_dir / "investigator-01", record, before)
+            state["active_stage"] = record
+            runtime = SimpleNamespace(
+                support=support,
+                stage_completed=lambda _s, _r: False,
+                assert_stage_stopped=lambda _r: None,
+                attempt_id=lambda _r: "001/investigator-01",
+                account_stage=lambda _s, _r: None,
+                archive_rejected_stage=lambda s, _rd, r, _reason: s.setdefault("stages", []).append(dict(r)) or [],
+                write_json=lambda _p, _d: None,
+                now=lambda: "2026-12-02T13:16:01Z",
+            )
+            self.assertTrue(job_failure.recover(runtime, state, run_dir, workspace))
+            self.assertEqual("RUNNING", state["status"])
+            self.assertEqual("startup_timeout", state["job_failure"]["kind"])
+            self.assertEqual("startup_timeout", state["user_events"][-1]["cause"])
+            self.assertTrue(idle_policy.retrying(state, "investigate_stuck", original_stage="investigate_stuck"))
+            self.assertEqual(
+                (None, None),
+                idle_policy.first_event_limit(
+                    300,
+                    "runner_default",
+                    retry=idle_policy.retrying(state, "investigate_stuck", original_stage="investigate_stuck"),
+                ),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

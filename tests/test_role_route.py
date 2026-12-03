@@ -189,6 +189,31 @@ class RouteRecordTests(unittest.TestCase):
         self.assertEqual(
             {"requirements": "runner_default"}, role_route.origins(SimpleNamespace(), {"requirements": {}}, {}, None)
         )
+        # Second-vendor checker routes carry their own origin rather than user_explicit (#4472).
+        second_args = SimpleNamespace(
+            plan_reviewer_model="gpt-6.2-sol",
+            tester_model="claude-sonnet-5-5",
+            completion_model="gpt-6.2-sol",
+            _second_vendor={
+                "provider": "codex",
+                "roles": {"plan_reviewer": "gpt-6.2-sol", "completion": "gpt-6.2-sol"},
+            },
+        )
+        self.assertEqual(
+            {
+                "plan_reviewer": "second_vendor",
+                "tester": "user_explicit",
+                "completion": "second_vendor",
+                "builder": "runner_default",
+            },
+            role_route.origins(
+                second_args,
+                {"plan_reviewer": {}, "tester": {}, "completion": {}, "builder": {}},
+                {},
+                None,
+            ),
+        )
+        self.assertEqual("second-vendor check", role_route._LABELS[role_route.SECOND_VENDOR])
         self.assertEqual({}, role_route.origins(SimpleNamespace(), {}, {}, None))
 
     def test_a_saved_run_re_records_only_the_routes_a_flag_moved(self):

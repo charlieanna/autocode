@@ -204,6 +204,8 @@ def category(status: object, needs: Mapping[str, object] | None = None) -> str |
         and str(needs.get("reason") or "").startswith(run_status.APPLIED_FEEDBACK_PREFIX)
     ):
         return "autocode"  # Applying feedback creates this checkpoint; the person did not request a stop.
+    if status.startswith("PAUSED_") and needs.get("kind") == "continue" and needs.get("action") == "--resume-paused":
+        return "autocode"  # an interrupted run AutoCode continues itself (#4358, #4426)
 
     if cause == "model_or_provider" and run_status.ORIGINAL_GATE_FAILED in str(needs.get("reason") or ""):
         return "autocode"  # the change conflicts with the original-test gate; no model or provider failed (#2748)

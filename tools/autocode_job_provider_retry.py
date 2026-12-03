@@ -28,10 +28,12 @@ if TYPE_CHECKING:
 MAX_RETRIES = 1
 EVENT = "automatic_job_provider_error_retry"
 KIND = "provider_error"
-# Stops about the provider's run of the job, not its work, its model or a person (#3801 follow-up):
+STARTUP_TIMEOUT = "startup_timeout"
+# Stops about the provider's run of the job, not its work, its model or a person (#3801 follow-up, #4430):
 # a provider error, an exit without a report, a rate limit, a capacity failure, a locked provider
-# database. Each is retried the same way, once per job in a run; the event records which it was.
-KINDS = frozenset({KIND, "exit", "rate_limit", "capacity", "startup_lock"})
+# database, or a startup kill before the provider emitted any event. Each is retried the same way,
+# once per job in a run; the event records which it was.
+KINDS = frozenset({KIND, "exit", "rate_limit", "capacity", "startup_lock", STARTUP_TIMEOUT})
 MAX_MESSAGE = 300
 
 

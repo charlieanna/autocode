@@ -293,7 +293,7 @@ def _probe(workspace, env) -> tuple[str, Callable[[list[str]], Any], dict[str, s
         raise RuntimeError(NOT_ON_PATH)
 
     def call(command: list[str]) -> Any:
-        return env_prep.preflight_run(
+        return env_prep.preflight_listing(
             command,
             effective,
             require_executable=env is not None,
@@ -310,7 +310,9 @@ def _version(executable: str, call: Callable[[list[str]], Any]) -> str:
     try:
         result = call([executable, "--version"])
     except subprocess.TimeoutExpired as error:
-        raise RuntimeError("claude version check timed out after 15 seconds; no agent was launched") from error
+        raise RuntimeError(
+            f"claude version check timed out after {env_prep.listing_bounds(15)}; no agent was launched"
+        ) from error
     except OSError as error:
         raise RuntimeError(f"claude version check cannot start: {error}; no agent was launched") from error
     if result.returncode:
@@ -356,7 +358,12 @@ def login_check(workspace=None, *, env: Mapping[str, str] | None = None, run=Non
     version = _version(executable, call)
     try:
         result = call([executable, "auth", "status", "--json"])
-    except (OSError, subprocess.TimeoutExpired) as error:
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(
+            f"cannot verify Claude Code login; auth check timed out after {env_prep.listing_bounds(15)}; "
+            "no provider request was launched"
+        ) from error
+    except OSError as error:
         raise RuntimeError(f"cannot verify Claude Code login: {error}; no provider request was launched") from error
     try:
         status = json.loads(result.stdout or "")

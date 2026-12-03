@@ -72,7 +72,11 @@ def listed_levels(provider, workspace, models, *, engine=None) -> dict[str, list
     if not wanted:
         return {}
     if engine == "codex":
-        return {model: list(CODEX_EFFORTS) for model in wanted if model in CODEX_MODELS}
+        return {
+            model: list(CODEX_EFFORTS)
+            for model in wanted
+            if model in CODEX_MODELS or re.fullmatch(r"gpt-[a-zA-Z0-9.-]+", model)
+        }
     if (
         provider is not None
         and not callable(getattr(provider, "auth_table", None))

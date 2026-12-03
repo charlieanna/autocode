@@ -232,18 +232,20 @@ def _list_review_ceilings(settings, provider_mod, workspace, *, discover_explici
     origins = settings.get("effort_origins") or {}
     route_origins = settings.get("route_origins") or {}
     explicit_routes = {role for role, origin in route_origins.items() if origin == role_route.USER_EXPLICIT}
-    roles = {role for role, origin in origins.items() if origin == role_route.STAGE_CHOICE}
+    second_routes = {role for role, origin in route_origins.items() if origin == role_route.SECOND_VENDOR}
+    overridden_routes = explicit_routes | second_routes
+    roles = {role for role, origin in origins.items() if origin == role_route.STAGE_CHOICE} | second_routes
     if discover_explicit or settings.get("engine") == "codex" or hasattr(provider_mod, "EFFORTS"):
         roles |= explicit_routes
     selected = {role for role, origin in origins.items() if origin == role_route.AUTO_SELECTED}
-    if selected_levels := _selection_levels(settings, _models(settings, selected | explicit_routes)):
+    if selected_levels := _selection_levels(settings, _models(settings, selected | overridden_routes)):
         settings.setdefault(route_fit.DECLARED, {}).update(selected_levels)
     models = _models(settings, roles) - set(settings.get(route_fit.DECLARED) or {})
     if models:
         listed = _listed_for_settings(settings, provider_mod, workspace, models)
         if listed:
             settings.setdefault(route_fit.DECLARED, {}).update(listed)
-    _fit_explicit_route_efforts(settings, explicit_routes)
+    _fit_explicit_route_efforts(settings, overridden_routes)
 
 
 def _listed_for_settings(settings, provider_mod, workspace, models) -> dict:

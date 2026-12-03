@@ -257,14 +257,15 @@ def _probe(workspace, env) -> tuple[str, Callable[..., Any], dict[str, str], str
     if not executable:
         raise RuntimeError(NOT_ON_PATH)
 
-    def call(command: list[str], timeout: int = 30) -> Any:
-        return env_prep.preflight_run(
+    def call(command: list[str], timeout: int = 30, *, fresh: bool = False) -> Any:
+        return env_prep.preflight_listing(
             command,
             effective,
             require_executable=env is not None,
             cwd=cwd,
             capture_output=True,
             text=True,
+            fresh=fresh,
             timeout=timeout,
         )
 
@@ -276,7 +277,9 @@ def _version(executable: str, call: Callable[..., Any]) -> str:
     try:
         result = call([executable, "--version"], timeout=timeout)
     except subprocess.TimeoutExpired as error:
-        raise RuntimeError(f"agy version check timed out after {timeout} seconds; no agent was launched") from error
+        raise RuntimeError(
+            f"agy version check timed out after {env_prep.listing_bounds(timeout)}; no agent was launched"
+        ) from error
     except OSError as error:
         raise RuntimeError(f"agy version check cannot start: {error}; no agent was launched") from error
     if result.returncode:
@@ -285,13 +288,19 @@ def _version(executable: str, call: Callable[..., Any]) -> str:
     return parse_version(text) or text
 
 
-def _listing(executable: str, call: Callable[..., Any]) -> dict[str, list[str]]:
+def _listing(executable: str, call: Callable[..., Any], *, fresh: bool = False) -> dict[str, list[str]]:
     """The account's available models and per-model effort levels from ``agy models``."""
     timeout = 30
     try:
-        result = call([executable, "models"], timeout=timeout)
+        result = (
+            call([executable, "models"], timeout=timeout, fresh=fresh)
+            if fresh
+            else call([executable, "models"], timeout=timeout)
+        )
     except subprocess.TimeoutExpired as error:
-        raise RuntimeError(f"agy model listing timed out after {timeout} seconds; no agent was launched") from error
+        raise RuntimeError(
+            f"agy model listing timed out after {env_prep.listing_bounds(timeout)}; no agent was launched"
+        ) from error
     except OSError as error:
         raise RuntimeError(f"agy model listing cannot start: {error}; no agent was launched") from error
     combined = ((result.stderr or "") + "\n" + (result.stdout or "")).strip()
@@ -363,11 +372,11 @@ def transport_drift(current, checkpoint) -> bool:
     return current != checkpoint
 
 
-def model_levels(workspace=None, *, env=None) -> dict[str, list[str]]:
+def model_levels(workspace=None, *, env=None, fresh: bool = False) -> dict[str, list[str]]:
     """``{model: [efforts]}`` offered by this Antigravity account, falling back to the catalogue defaults."""
     try:
         executable, call, _, _ = _probe(workspace, env)
-        return _listing(executable, call)
+        return _listing(executable, call, fresh=fresh)
     except RuntimeError:
         return {model: list(levels) for model, levels in DEFAULT_LEVELS.items()}
 
@@ -424,15 +433,11 @@ def older_than_builder(model) -> bool:
     return mine is not None and builder is not None and mine < builder
 
 
-def check_models(roles, workspace=None, *, env=None, inventory=None) -> None:
-    levels_map = None if inventory is not None else model_levels(workspace, env=env)
-    available = inventory if inventory is not None else set(levels_map or ())
-    missing = []
-    bad_efforts = []
+def _validate_entries(roles, available, levels_map) -> tuple[list[str], list[str]]:
+    missing: list[str] = []
+    bad_efforts: list[str] = []
     for entry in roles.values():
-        model = entry.get("model")
-        if not isinstance(model, str) or not model.strip() or any(char.isspace() for char in model):
-            raise RuntimeError("agy model names must be non-empty and contain no whitespace")
+        model = entry["model"]
         if model not in available:
             hint = _EFFORT_SUFFIX.match(model)
             if hint and hint.group(1) in available:
@@ -447,6 +452,27 @@ def check_models(roles, workspace=None, *, env=None, inventory=None) -> None:
                 bad_efforts.append(f"{model} takes {', '.join(allowed)}, not {effort}")
             elif effort not in EFFORTS:
                 bad_efforts.append(f"{model} effort must be one of {', '.join(EFFORTS)}, not {effort}")
+    return missing, bad_efforts
+
+
+def check_models(roles, workspace=None, *, env=None, inventory=None) -> None:
+    levels_map = None if inventory is not None else model_levels(workspace, env=env)
+    available = inventory if inventory is not None else set(levels_map or ())
+    for entry in roles.values():
+        model = entry.get("model")
+        if not isinstance(model, str) or not model.strip() or any(char.isspace() for char in model):
+            raise RuntimeError("agy model names must be non-empty and contain no whitespace")
+    missing, bad_efforts = _validate_entries(roles, available, levels_map)
+    if missing and inventory is None:
+        levels_map = model_levels(workspace, env=env, fresh=True)
+        available = set(levels_map or ())
+        missing, bad_efforts = _validate_entries(roles, available, levels_map)
+        if missing:
+            cwd = str(workspace) if workspace is not None and Path(workspace).is_dir() else None
+            effective = child_environment(env)
+            executable = env_prep.resolve_executable("agy", effective, cwd=cwd, allow_default_path=env is None)
+            if executable:
+                env_prep.forget([executable, "models"], effective, cwd=cwd, capture_output=True, text=True)
     if missing:
         raise RuntimeError(
             "Models unavailable in agy: "

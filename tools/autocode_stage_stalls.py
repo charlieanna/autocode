@@ -49,10 +49,21 @@ def _saved_since(state: RunState, stage: str):
     return max(saved, default=None)
 
 
+def is_pre_session_startup_kill(row: object) -> bool:
+    """True when a timeout recovery stopped before any provider event with no file changed (#4430)."""
+    return (
+        isinstance(row, dict)
+        and row.get("timeout_kind") == "idle"
+        and row.get("stall_phase") == "before_first_event"
+        and not (row.get("changed_files") or [])
+    )
+
+
 def repeated(state: RunState, stage: str, revision) -> list[dict]:
     """The recoveries of ``stage`` on ``revision`` since ``stage`` last saved a valid report."""
     since = _saved_since(state, stage)
     rows = []
+    startup_forgiven = False
     for row in state.get("automatic_timeout_recoveries") or []:
         at = streak.timestamp(row.get("at")) if isinstance(row, dict) else None
         if _stage(row) != stage or row.get("source_revision") != revision or at is None:
@@ -60,6 +71,9 @@ def repeated(state: RunState, stage: str, revision) -> list[dict]:
         if row.get("timeout_kind") == "person":
             continue  # a person's stop (#3263, #3259) is not the stage stalling
         if since is None or at > since:
+            if not startup_forgiven and is_pre_session_startup_kill(row):
+                startup_forgiven = True
+                continue
             rows.append(row)
     return rows
 

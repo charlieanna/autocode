@@ -352,7 +352,6 @@ class SkillCommandLineTests(StepCommandLine):
         self.assertEqual(("TASK_COMPLETE", True, False), (done["status"], done["done"], done["working"]), done)
         self.assertEqual({"agent-step"}, callers(done["run_dir"]))
 
-    @unittest.skipUnless(Path("/proc").is_dir(), "reads the process table from /proc")
     def test_a_run_whose_process_was_stopped_is_continued_without_the_person(self):
         # #4358: the run's own process was stopped mid-build (a closed terminal, a host kill). The stop it
         # left is AutoCode's: the agent continues it, and nobody is shown a flag to type.
@@ -1341,12 +1340,7 @@ class WhereOptionsTests(unittest.TestCase):
                 self.assertTrue(err.getvalue())
 
     def test_start_omits_default_place_args_when_explicit_place_flag_is_passed(self):
-        for flag in (
-            ("--in-place",),
-            ("--build-in-worktree",),
-            ("--worktree-branch", "feat"),
-            ("--worktree-branch=feat",),
-        ):
+        for flag in (("--in-place",), ("--build-in-worktree",)):
             with tempfile.TemporaryDirectory() as folder:
                 ws = Path(folder).resolve()
                 step = agent_step.AgentStep(ws, options=flag, spawn=agent_step.in_process)
@@ -1356,14 +1350,45 @@ class WhereOptionsTests(unittest.TestCase):
                     mock.patch.object(
                         step, "_place_args", side_effect=AssertionError("must omit default place")
                     ) as place,
-                    mock.patch.object(taskrun, "validate_start_options") as validate,
                     mock.patch.object(step, "_launch") as launch,
                     mock.patch.object(step, "_settled", return_value={"working": True}),
                 ):
                     step.start("Fix calc.py")
                 place.assert_not_called()
                 self.assertEqual(["--auto-lane"], launch.call_args.args[1]["start_args"])
-                self.assertIn(flag[0], validate.call_args.kwargs["start_options"])
+
+        for branch_flag in (("--worktree-branch", "feat"), ("--worktree-branch=feat",)):
+            with tempfile.TemporaryDirectory() as folder:
+                ws = Path(folder).resolve()
+                step = agent_step.AgentStep(ws, options=branch_flag, spawn=agent_step.in_process)
+                with (
+                    self.subTest(branch_flag=branch_flag),
+                    mock.patch.object(step, "_mode_args", return_value=["--auto-lane"]),
+                    mock.patch.object(step, "_place_args", return_value=["--build-in-worktree"]) as place,
+                    mock.patch.object(step, "_launch") as launch,
+                    mock.patch.object(step, "_settled", return_value={"working": True}),
+                ):
+                    step.start("Fix calc.py")
+                place.assert_called_once_with()
+                self.assertEqual(["--auto-lane", "--build-in-worktree"], launch.call_args.args[1]["start_args"])
+
+        for bad_flags in (
+            ("--build-in-worktree", "--in-place"),
+            ("--in-place", "--build-in-worktree"),
+            ("--in-place", "--worktree-branch", "feat"),
+        ):
+            with tempfile.TemporaryDirectory() as folder:
+                ws = Path(folder).resolve()
+                step = agent_step.AgentStep(ws, options=bad_flags, spawn=agent_step.in_process)
+                with (
+                    self.subTest(bad_flags=bad_flags),
+                    mock.patch.object(step, "_mode_args", return_value=["--auto-lane"]),
+                    mock.patch.object(step, "_place_args", return_value=["--build-in-worktree"]),
+                    mock.patch.object(step, "_launch") as launch,
+                ):
+                    with self.assertRaisesRegex(agent_step.StepError, "cannot be combined"):
+                        step.start("Fix calc.py")
+                launch.assert_not_called()
 
     def test_moved_worktree_and_issue_run_dirs_are_accepted_and_share_launch_records(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -1716,7 +1741,13 @@ class SkillFileTests(unittest.TestCase):
 
 
 def _descendants(pid: int) -> list[int]:
-    """Every process below ``pid``, read from /proc."""
+    """Every process below ``pid``, read from /proc or psutil."""
+    if not Path("/proc").is_dir():
+        import psutil
+
+        with contextlib.suppress(psutil.Error):
+            return [child.pid for child in psutil.Process(pid).children(recursive=True)]
+        return []
     parents = {}
     for entry in Path("/proc").iterdir():
         if entry.name.isdigit():

@@ -64,6 +64,15 @@ def run_process(argv, *, env=None, cwd=None, timeout=None, advancing=False) -> s
     return subprocess.run(argv, capture_output=True, text=True, env=env, cwd=cwd, timeout=timeout)
 
 
+_PLACE_FLAGS = frozenset({"--in-place", "--build-in-worktree", "--worktree-branch"})
+
+
+def _default_place(options=(), start_options=()) -> tuple[str, ...]:
+    if any(str(opt).split("=", 1)[0] in _PLACE_FLAGS for opt in (*options, *start_options)):
+        return ()
+    return ("--in-place",)
+
+
 def validate_start_options(
     workspace,
     brief: str,
@@ -93,7 +102,7 @@ def validate_start_options(
         str(Path(workspace).resolve()),
         "--brief",
         safe_brief,
-        "--in-place",
+        *_default_place(options, start_options),
         "--no-chat",
         *options,
         *start_options,
@@ -175,7 +184,7 @@ class TaskRun:
             receipt = worker_driver.dispatch(
                 workspace,
                 run_dir,
-                ["--brief", brief, "--in-place", *options],
+                ["--brief", brief, *_default_place(options), *options],
                 execution=execution,
                 fresh=True,
                 command=command,
@@ -264,7 +273,7 @@ class TaskRun:
             proc = run._invoke(
                 "start",
                 brief,
-                "--in-place",
+                *_default_place(run.options, start_options),
                 "--no-chat",
                 *run.options,
                 *start_options,
