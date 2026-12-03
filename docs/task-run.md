@@ -1377,6 +1377,31 @@ reports bind these facts and show them in JSON and Markdown. The generated
 [reliability table](reliability-table.md) lists dated samples and medians of
 recorded values, keeping fake and live profiles separate.
 
+## Delivery timing
+
+`status()["delivery_timing"]` (`tools/autocode_delivery_timing.py`, #4381) measures one run's time per
+delivery and keeps the person's waits apart from execution:
+
+| Field | Meaning |
+| --- | --- |
+| `launched_at` | The same launch time as `interaction_timing`. |
+| `first_question_seconds`, `first_plan_seconds`, `first_builder_seconds` | Seconds from launch to the first question, approval-ready plan and Builder dispatch. |
+| `verified_result_seconds` | Seconds from launch to the saved completion of a run whose view says `done`; `null` otherwise. |
+| `elapsed_seconds` | Seconds from launch to completion, or to now for a run that is not done. Includes every wait. |
+| `human_wait_seconds` | Every plan shown for approval (by its exact token) and every question shown (by its id) until the person's matching saved event (the approval, the answer, brief feedback), and every answered AutoResolver request; overlapping waits count once. |
+| `active_seconds` | `elapsed_seconds` minus `human_wait_seconds`. |
+| `stage_wall_union_seconds` | The stage attempts' wall union, the `efficiency` measurement's number. |
+| `stage_wait_overlap_seconds`, `other_runner_seconds` | Stage time that falls inside a wait, and runner time inside neither, so that stage + wait - overlap + other = elapsed exactly. |
+| `open_waits` | Requests still waiting for the person, each with `kind`, `id` and `shown_at`; an open wait counts up to now. |
+| `complete`, `unknown_reasons` | `complete` is true only for a done run with every part measured and no open wait; anything that cannot be measured is `null` and named here, never zero. |
+
+The first display time of each request is latched in `interaction_timing` (`plan_displays`,
+`question_displays`) when it is shown. A run started before those maps existed reports its wait as
+unknown. The usage ledger takes the same record into a run's `usage.jsonl` row whenever the run is not
+running, and `autocode usage report` groups it per cohort as `delivery_timing`: the delivered runs' times,
+every recorded attempt's elapsed, active and waiting time, and elapsed time per verified delivery (all
+attempts' elapsed over the deliveries). An early stop therefore never counts as a faster delivery.
+
 ## Canonical completion evidence
 
 Every newly completed task publishes `evidence.json` and `evidence.md` beside

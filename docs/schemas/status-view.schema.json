@@ -23,7 +23,7 @@
         "workflow", "workflow_source", "workflow_reason", "turn", "evidence", "approvals", "evidence_report",
         "acceptance_tests", "acceptance_verification_retry", "usage", "cost", "planning_calls", "progress", "summary", "delivery", "liveness", "controller", "recovery", "recoveries",
         "verification", "review_result", "verification_obligation", "code_checkpoints", "runner", "runner_check", "dependency",
-        "prompts_hash", "interaction_timing", "replay_source", "replay_progress", "replay_result",
+        "prompts_hash", "interaction_timing", "delivery_timing", "replay_source", "replay_progress", "replay_result",
         "escalation_outcomes", "escalations", "request_context", "output_transport", "direct_rework_assignments", "routes",
         "provider", "second_vendor", "source_catalog_receipt", "route_assignments", "stage_models", "project_notes", "implementation_discrepancy", "information_review", "tool_containment", "job_report_recovery", "report_repair",
         "efficiency", "conversation", "chat", "workspace", "run_dir", "planning_depth", "plan_review", "stage_policy", "stage_decisions", "pause", "package",
@@ -535,6 +535,27 @@
         "dependency": {"type": ["object", "null"]},
         "prompts_hash": {"type": ["string", "null"]},
         "interaction_timing": {"type": ["object", "null"]},
+        "delivery_timing": {
+          "type": "object",
+          "description": "Time per delivery (tools/autocode_delivery_timing.py, #4381): seconds from launch to the first question, plan, Builder and verified result; elapsed time including the person's waits; human wait (each shown plan and question until the person's matching answer, and answered AutoResolver requests, overlaps counted once); active time = elapsed minus human wait; and the stage wall union and other runner time, which reconcile with elapsed (stage + wait - their overlap + other = elapsed). A part that cannot be measured is null and named in unknown_reasons, never zero.",
+          "required": ["launched_at", "first_question_seconds", "first_plan_seconds", "first_builder_seconds", "verified_result_seconds", "elapsed_seconds", "human_wait_seconds", "active_seconds", "stage_wall_union_seconds", "other_runner_seconds", "stage_wait_overlap_seconds", "complete", "unknown_reasons", "open_waits"],
+          "properties": {
+            "launched_at": {"type": ["string", "null"]},
+            "first_question_seconds": {"type": ["number", "null"]},
+            "first_plan_seconds": {"type": ["number", "null"]},
+            "first_builder_seconds": {"type": ["number", "null"]},
+            "verified_result_seconds": {"type": ["number", "null"]},
+            "elapsed_seconds": {"type": ["number", "null"]},
+            "human_wait_seconds": {"type": ["number", "null"]},
+            "active_seconds": {"type": ["number", "null"]},
+            "stage_wall_union_seconds": {"type": ["number", "null"]},
+            "other_runner_seconds": {"type": ["number", "null"]},
+            "stage_wait_overlap_seconds": {"type": ["number", "null"]},
+            "complete": {"type": "boolean"},
+            "unknown_reasons": {"type": "array", "items": {"type": "string"}},
+            "open_waits": {"type": "array", "items": {"type": "object", "required": ["kind", "id", "shown_at"], "properties": {"kind": {"type": "string", "enum": ["plan", "question"]}, "id": {"type": "string"}, "shown_at": {}}}}
+          }
+        },
         "replay_source": {
           "type": ["object", "null"],
           "properties": {

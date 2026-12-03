@@ -26,6 +26,7 @@ try:
     from . import autocode_brief_obligations as brief_obligations
     from . import autocode_completion_continuity as completion_continuity
     from . import autocode_current_behavior as current_behavior
+    from . import autocode_delivery_timing as delivery_timing
     from . import autocode_interaction_timing as interaction_timing
     from . import autocode_internal_failure_view as operational_block
     from . import autocode_open_work as open_work
@@ -34,11 +35,13 @@ try:
     from . import autocode_runner_check as runner_check
     from . import autocode_scope_pause as scope_pause
     from . import autocode_stop as stop
+    from . import autocode_util as util
 except ImportError:
     import autocode_acceptance_recovery as acceptance_recovery
     import autocode_brief_obligations as brief_obligations
     import autocode_completion_continuity as completion_continuity
     import autocode_current_behavior as current_behavior
+    import autocode_delivery_timing as delivery_timing
     import autocode_interaction_timing as interaction_timing
     import autocode_internal_failure_view as operational_block
     import autocode_open_work as open_work
@@ -47,6 +50,7 @@ except ImportError:
     import autocode_runner_check as runner_check
     import autocode_scope_pause as scope_pause
     import autocode_stop as stop
+    import autocode_util as util
 
 try:
     from . import autocode_acceptance_retry_exhaustion as acceptance_exhaustion
@@ -747,11 +751,18 @@ def view(
     )
     if simulated or invalid_replay:
         result["completion_current"] = False
+    measured_at = util.now()
     result["efficiency"] = autocode_efficiency.summary(
         state,
+        measured_at,
         accounting=result["usage"]["accounting"],
         completion_current=completion_current,
         visual_acceptance=visual_acceptance,
+    )
+    # Time to the first question, plan, Builder and verified result, with the person's waits and the
+    # execution between them reconciled to the elapsed total (#4381), from the same stage wall union.
+    result["delivery_timing"] = delivery_timing.project(
+        state, measured_at, result["done"], efficiency_timing=result["efficiency"].get("time")
     )
     # Where the spend went, what was spent again, and what the checking stages produced,
     # read from the cost, usage, efficiency, recoveries and evidence above (display only).

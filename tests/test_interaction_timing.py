@@ -86,6 +86,38 @@ class InteractionTimingTests(unittest.TestCase):
                 self.assertIsNone(timing.elapsed(launched_at, at))
         self.assertEqual(60, timing.elapsed(LAUNCH, "2026-10-10T09:01:00+01:00"))
 
+    def test_ac1_presented_latches_first_display_per_request(self):
+        state = {"status": "AWAITING_GOAL_APPROVAL", "displayed_goal": "p1"}
+        timing.begin(state, "2026-12-01T09:00:00+00:00")
+        top_level = set(state)
+        timing.presented(state, {"scope": "goal_approval"}, at="2026-12-01T09:01:00+00:00")
+        timing.presented(state, {"scope": "goal_approval"}, at="2026-12-01T09:02:00+00:00")
+        state["displayed_goal"] = "p2"
+        timing.presented(state, {"scope": "goal_approval"}, at="2026-12-01T09:05:00+00:00")
+        self.assertEqual(
+            {"p1": "2026-12-01T09:01:00+00:00", "p2": "2026-12-01T09:05:00+00:00"},
+            state["interaction_timing"]["plan_displays"],
+        )
+        self.assertEqual(top_level, set(state))
+        questions = {"status": "WAITING_FOR_USER"}
+        timing.begin(questions, "2026-12-01T11:00:00+00:00")
+        question_top_level = set(questions)
+        shown = {"scope": "clarification", "questions": [{"id": "q1"}, {"id": "q2"}]}
+        timing.presented(questions, shown, at="2026-12-01T11:00:30+00:00")
+        timing.presented(questions, shown, at="2026-12-01T11:01:00+00:00")
+        timing.presented(
+            questions, {"scope": "clarification", "questions": [{"id": "q3"}]}, at="2026-12-01T11:02:00+00:00"
+        )
+        self.assertEqual(
+            {
+                "q1": "2026-12-01T11:00:30+00:00",
+                "q2": "2026-12-01T11:00:30+00:00",
+                "q3": "2026-12-01T11:02:00+00:00",
+            },
+            questions["interaction_timing"]["question_displays"],
+        )
+        self.assertEqual(question_top_level, set(questions))
+
 
 def fake_lifeline(directory, workspace=None):
     """A worker lifeline record with a real pipe: the fixture fakes the process table the real one samples (#454)."""

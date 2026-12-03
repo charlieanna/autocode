@@ -11,6 +11,11 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Added
 
+- **Time per delivery (#4381).** The status view's `delivery_timing` reports seconds to the first question,
+  plan, Builder and verified result, the person's waits (each plan and question shown until their answer,
+  overlaps counted once) apart from active time, and stage, wait and runner time that add up to the elapsed
+  total. `autocode usage report` groups it per cohort, with elapsed time per verified delivery counting every
+  attempt, so a run that stops early never looks like a faster delivery ([delivery timing](docs/task-run.md#delivery-timing)).
 - **GLM-5.4 routes and `glm54-agy` scenario profile.** Added `glm-5.4` declared reasoning variants (`low`, `high`, `max` in `autocode_route_fit.KNOWN_DECLARED`), `worker` tier in `model_catalogue.TIERS`, API-equivalent pricing for `zai-coding-plan/glm-5.4`, `zhipuai-coding-plan/glm-5.4`, and `kilo/z-ai/glm-5.4` in `autocode_prices.json`, and the `glm54-agy` cross-vendor scenario profile (`zai-coding-plan/glm-5.4` planning/building checked by Antigravity CLI `gemini-4-neon`).
 - **Agent conformance check.** `tools/agent_conformance.py` runs Claude Code, Codex or Cursor headless
   against a scripted AutoCode (the real agent-step command line and MCP server, answering at once) and
