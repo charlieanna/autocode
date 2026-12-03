@@ -152,6 +152,36 @@ takes is unknown. A client that resets its tool timeout on progress can then wai
 longer than that timeout in one call; any client can show the line to the person.
 A call without a token gets no notifications.
 
+## Set up AutoCode from an agent
+
+A person driving AutoCode through a coding agent should not be asked which tool or model a
+stage runs: the agent sets AutoCode up and reports the result. The skill tells it to read
+one command, which asks nothing, launches no model and changes nothing:
+
+```sh
+autocode setup --json
+```
+
+`backends` says which tools are installed and signed in (Claude Code, Codex, Antigravity CLI,
+Gemini CLI, OpenCode, Kilo), with each signed-out tool's sign-in command, which the person
+runs in their own terminal. `new_runs_use` names the tool a new run takes, by the rule the
+runner itself uses (#4440), and `routes` gives each stage's `tool`, `model`, `effort` and
+`source`: `default` (AutoCode's default stage models), `second_vendor` (a checking stage that
+another vendor's signed-in tool takes) or `chosen` (a choice saved with `autocode stages`). On
+a machine with Claude Code and Codex signed in that is Opus 5.5 for Requirements and the
+Planner, Sonnet 5.5 for the Builder, and GPT-6.2 Sol on Codex for the Plan Reviewer, Tester
+and Completion Reviewer; without Codex the checks go to Gemini 4 Neon on a signed-in
+Antigravity CLI, and with Claude Code alone Fable 5.2 reviews the plan and Opus tests and
+completes ([Default models](models.md#default-models)). The agent keeps these defaults, which
+need no flag, and changes a stage only when the person names a model for it.
+
+A stage whose model runs out of quota during a run is moved by AutoCode itself to the next
+signed-in tool in that order ([When a role's quota runs out](models.md#when-a-roles-quota-runs-out)).
+When none can take it, the run asks a `route-ROLE` question. The skill has the agent answer it
+itself, through `autocode agent-step answer`, with the first model `autocode stages list
+--run-dir RUN --json` offers on a signed-in subscription in the same order, never a model billed
+per token through an API key; when none is left, the stage waits for its quota to reset.
+
 ## Add AutoCode to your agents with setup
 
 `autocode setup` does this once for every coding agent it finds. In a terminal it lists

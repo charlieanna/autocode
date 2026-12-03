@@ -1503,6 +1503,26 @@ class SkillFileTests(unittest.TestCase):
         self.assertIn("The plan is theirs to approve or change", text)
         self.assertIn("do not revise it yourself", text)
 
+    def test_the_skill_has_the_agent_set_up_models_and_answer_route_questions_itself(self):
+        # Runs stalled overnight on a route question an agent passed to the person (#4465, #4466), and the skill
+        # said nothing about setting AutoCode up, so agents asked the person which models to use.
+        import autocode_setup as setup
+
+        text = " ".join(SKILL.read_text(encoding="utf-8").split())
+        self.assertIn("## Set up AutoCode and its models", SKILL.read_text(encoding="utf-8"))
+        self.assertIn("autocode setup --json", text)
+        for field in ("`new_runs_use`", "`routes.stages`", "`routes.second_vendor`", "`credentials_present`"):
+            self.assertIn(field, text)
+        self.assertIn("Keep the defaults", text)
+        self.assertIn("A question whose `id` starts with `route-`", text)
+        self.assertIn("answer it yourself", text)
+        self.assertIn("never a model billed per token through an API key", text)
+        self.assertIn("autocode agent-step answer route-tester", text)
+        # The JSON fields the skill names are the ones setup prints.
+        planned = setup.routes([], {"id": "claude", "label": "Claude Code"}, load=lambda: {})
+        self.assertLessEqual({"stages", "second_vendor", "stop"}, set(planned))
+        self.assertLessEqual({"tool", "model", "effort", "source"}, set(planned["stages"][0]))
+
     def test_the_skill_says_a_plain_yes_is_passed_as_the_proposed_default(self):
         # An agent passed the person's "Yes, that matches. Go ahead." to the requirements confirmation;
         # only `plan` confirms it, so Requirements ran again and asked the same question word for word.

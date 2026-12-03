@@ -11,6 +11,13 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Added
 
+- **An agent sets AutoCode up and chooses its models (#4440, #4465, #4466).** `autocode setup --json` now
+  returns `routes`: each stage's tool, model, level and why (`default`, `second_vendor` or `chosen`), read
+  without a model call, and the text output lists each stage's model. The agent skill has a "Set up AutoCode
+  and its models" section: read `setup --json`, keep the default stage models, give the person only the
+  sign-in they need, and answer a stopped stage's `route-` question itself on a signed-in subscription. Setup
+  also names the backend the runner takes (a signed-in Claude Code, then Codex, before OpenCode) instead of
+  OpenCode first (#4440).
 - **A repeated regression proof is reused (#4381).** A retried Tester on an unchanged candidate reuses the
   saved PASS proof on any runtime the base-suite cache trusts (a global interpreter, Go, npm), not only an
   isolated virtualenv, and on a feature whose new test cannot load on the original code; one rule,

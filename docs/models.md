@@ -213,7 +213,8 @@ are three ways to get that:
 
 - **OpenCode or Kilo with two vendors' accounts**, for example a ChatGPT login and a Z.ai
   or Anthropic key. Each checker then runs on another family than what it checks, as in
-  the defaults above. A signed-in OpenCode comes first when a run names no backend.
+  the defaults above. A run that names no backend takes OpenCode when neither Claude Code
+  nor Codex is signed in (`autocode connections list --new-runs` and `autocode setup` say which).
 - **Claude Code with chosen stages on Antigravity CLI, Gemini CLI or Codex**:
   `autocode "…" --engine claude --role-transport tester=agy --tester-model gemini-4-neon`
   ([Antigravity CLI provider](providers.md#antigravity-cli-provider)),

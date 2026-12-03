@@ -75,9 +75,13 @@ class SetupTests(unittest.TestCase):
         self.assertIsNone(install["claude"])
         self.assertIsNone(install["codex"])
 
-    def test_new_runs_use_signed_in_opencode_first_then_the_connected_engine(self):
+    def test_new_runs_use_the_backend_the_runner_takes_and_opencode_only_when_it_keeps_it(self):
+        """#4440: setup put a signed-in OpenCode first while the runner and `connections list --new-runs` take a
+        signed-in Claude Code, then Codex, before it (connected_engine.choose), so setup named the wrong backend."""
         opencode_in = row("opencode", "OpenCode", "credentials_present")
-        self.assertEqual("opencode", setup.new_runs_use([CLAUDE_IN, opencode_in], choose=lambda: CLAUDE_CHOSEN)["id"])
+        self.assertEqual("claude", setup.new_runs_use([CLAUDE_IN, opencode_in], choose=lambda: CLAUDE_CHOSEN)["id"])
+        # choose() keeps the built-in OpenCode (no subscription is connected): a signed-in OpenCode is what runs.
+        self.assertEqual("opencode", setup.new_runs_use([CODEX_OUT, opencode_in], choose=lambda: None)["id"])
         use = setup.new_runs_use([CLAUDE_IN, OPENCODE_MISSING], choose=lambda: CLAUDE_CHOSEN)
         self.assertEqual(("claude", "Claude Code"), (use["id"], use["label"]))
         self.assertIsNone(setup.new_runs_use([OPENCODE_MISSING], choose=lambda: None))
@@ -174,6 +178,83 @@ class SetupTests(unittest.TestCase):
             setup.say_routes({"id": "claude", "label": "Claude Code"}, stream=shown)
         self.assertEqual(["kilocode"], listed)
         self.assertIn("Claude Code's default model", shown.getvalue())
+        claude = setup.providers.resolve("claude")
+        self.assertIn(
+            f"  Builder: {claude.DEFAULT_MODELS['builder']} at {claude.DEFAULT_REASONING_EFFORTS['builder']}\n",
+            shown.getvalue(),
+        )
+
+    def test_json_names_each_stages_route_so_an_agent_sets_up_without_asking(self):
+        """An agent setting AutoCode up for a person read `setup --json` and learned which backend new runs use,
+        but not which model each stage runs or whether a second vendor checks the Builder's work, so it asked."""
+        os.environ.pop(setup.second_vendors.OFF_SWITCH, None)
+        self.addCleanup(os.environ.__setitem__, setup.second_vendors.OFF_SWITCH, "off")
+        codex_in = row("codex", "Codex", "credentials_present")
+        found = [CLAUDE_IN, codex_in, OPENCODE_MISSING, KILO_MISSING]
+        output = io.StringIO()
+        with (
+            mock.patch.object(setup, "rows", return_value=found),
+            mock.patch.object(setup.connected_engine, "choose", return_value=CLAUDE_CHOSEN),
+            mock.patch.object(setup, "account_models", return_value=None),
+            contextlib.redirect_stdout(output),
+        ):
+            self.assertEqual(0, setup.cli(["--json"]))
+        planned = json.loads(output.getvalue())["routes"]
+        stages = {stage["id"]: stage for stage in planned["stages"]}
+        claude = setup.providers.resolve("claude")
+        codex = setup.providers.resolve("codex")
+        self.assertEqual("claude", planned["backend"])
+        self.assertEqual(list(setup.stage_choices.ORDER), [stage["id"] for stage in planned["stages"]])
+        # The owner's default stage models (2026-12-02): Claude Code plans and builds, Codex checks.
+        for role in ("requirements", "planner", "builder", "task_planner"):
+            self.assertEqual(
+                ("claude", claude.DEFAULT_MODELS[role], claude.DEFAULT_REASONING_EFFORTS[role], "default"),
+                (stages[role]["tool"], stages[role]["model"], stages[role]["effort"], stages[role]["source"]),
+            )
+        for role in ("plan_reviewer", "tester", "completion"):
+            self.assertEqual(
+                ("codex", codex.DEFAULT_MODELS[role], codex.DEFAULT_REASONING_EFFORTS[role], "second_vendor"),
+                (stages[role]["tool"], stages[role]["model"], stages[role]["effort"], stages[role]["source"]),
+            )
+        self.assertEqual("codex", planned["second_vendor"]["provider"])
+        self.assertFalse(planned["selected_at_launch"])
+        self.assertIsNone(planned["stop"])
+
+    def test_routes_keep_a_chosen_stage_and_fall_back_when_the_second_vendor_is_out(self):
+        os.environ.pop(setup.second_vendors.OFF_SWITCH, None)
+        self.addCleanup(os.environ.__setitem__, setup.second_vendors.OFF_SWITCH, "off")
+        use = {"id": "claude", "label": "Claude Code"}
+        agy_in = row("agy", "Antigravity CLI", "credentials_present")
+        codex_in = row("codex", "Codex", "credentials_present")
+        # Codex signed out: the checks go to the next signed-in vendor, Antigravity's Gemini 4 Neon.
+        planned = setup.routes([CLAUDE_IN, CODEX_OUT, agy_in], use, load=lambda: {})
+        tester = next(stage for stage in planned["stages"] if stage["id"] == "tester")
+        self.assertEqual(
+            ("agy", setup.providers.resolve("agy").DEFAULT_MODELS["tester"]), (tester["tool"], tester["model"])
+        )
+        # Claude Code alone: every stage on its own defaults, and no second vendor.
+        alone = setup.routes([CLAUDE_IN, CODEX_OUT], use, load=lambda: {})
+        self.assertIsNone(alone["second_vendor"])
+        self.assertEqual({"claude"}, {stage["tool"] for stage in alone["stages"]})
+        self.assertEqual({"default"}, {stage["source"] for stage in alone["stages"]})
+        # A stage the person chose keeps it, and a second vendor takes only the others.
+        chosen = {"claude": {"tester": {"model": "claude-sonnet-5-5", "effort": "high"}}}
+        kept = setup.routes([CLAUDE_IN, codex_in], use, load=lambda: chosen)
+        by_id = {stage["id"]: stage for stage in kept["stages"]}
+        self.assertEqual(
+            ("claude", "claude-sonnet-5-5", "high", "chosen"),
+            tuple(by_id["tester"][k] for k in ("tool", "model", "effort", "source")),
+        )
+        self.assertEqual("codex", by_id["completion"]["tool"])
+        self.assertNotIn("tester", kept["second_vendor"]["roles"])
+        # The suites' switch keeps every stage on its own tool, as at launch.
+        os.environ[setup.second_vendors.OFF_SWITCH] = "off"
+        self.assertIsNone(setup.routes([CLAUDE_IN, codex_in], use, load=lambda: {})["second_vendor"])
+        # Nothing ready, or unreadable choices.
+        self.assertIsNone(setup.routes([CLAUDE_IN], None))
+        broken = setup.routes([CLAUDE_IN], use, load=mock.Mock(side_effect=ValueError("bad TOML")))
+        self.assertEqual(([], "Your stage choices cannot be read: bad TOML"), (broken["stages"], broken["stop"]))
+        self.assertTrue(setup.routes([], {"id": "kilocode", "label": "Kilo"}, load=lambda: {})["selected_at_launch"])
 
     def test_setup_offers_the_stage_picker_once_defaulting_to_yes_until_choices_are_saved(self):
         claude = {"id": "claude", "label": "Claude Code"}
@@ -207,7 +288,7 @@ class SetupTests(unittest.TestCase):
                 mock.patch.object(setup, "_sign_in", return_value=False),
                 mock.patch.object(setup.connected_engine, "choose", return_value=CLAUDE_CHOSEN),
                 mock.patch.object(setup, "offer_stages", side_effect=[offered]) as offer,
-                mock.patch.object(setup, "say_routes", side_effect=lambda use: listed.append(use["id"])),
+                mock.patch.object(setup, "say_routes", side_effect=lambda use, **_: listed.append(use["id"])),
                 contextlib.redirect_stdout(io.StringIO()),
             ):
                 self.assertEqual(code, setup.cli([]))
@@ -380,6 +461,9 @@ class SetupTests(unittest.TestCase):
     def test_new_runs_on_one_vendor_say_who_checks_and_where_a_second_vendor_is_explained(self):
         """Setup said only "New runs use Claude Code", so a person could not tell that its checks stay with
         one vendor's models or how to have a second vendor check the work."""
+        # The suites keep a fixture run's checks on its own tool (tests/__init__.py); this test is of the second vendor.
+        os.environ.pop(setup.second_vendors.OFF_SWITCH, None)
+        self.addCleanup(os.environ.__setitem__, setup.second_vendors.OFF_SWITCH, "off")
         codex_in = row("codex", "Codex", "credentials_present")
         for engine, label, found in (("claude", "Claude Code", CLAUDE_IN), ("codex", "Codex", codex_in)):
             with self.subTest(engine=engine):
