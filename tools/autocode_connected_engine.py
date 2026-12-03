@@ -78,10 +78,7 @@ CHECK_TIMEOUT = env_prep.CONNECTION_TIMEOUT_SECONDS
 
 
 def _run(command, cwd=None):
-    try:
-        return captured.run_metadata(command, cwd=cwd, timeout=CHECK_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        return captured.run_metadata(command, cwd=cwd, timeout=CHECK_TIMEOUT * env_prep.LISTING_RETRY_FACTOR)
+    return captured.run_metadata(command, cwd=cwd, timeout=CHECK_TIMEOUT)
 
 
 def explicit_choice(args) -> bool:

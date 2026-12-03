@@ -183,13 +183,6 @@ class OwnedConnectionCheckTests(unittest.TestCase):
             self.assertIs(expected, connected._run(command, cwd="owned workspace"))
         owned.assert_called_once_with(command, cwd="owned workspace", timeout=45)
         raw.assert_not_called()
-        with patch.object(
-            captured,
-            "run_metadata",
-            side_effect=[subprocess.TimeoutExpired(command, 45), expected],
-        ) as retried:
-            self.assertIs(expected, connected._run(command, cwd="owned workspace"))
-        self.assertEqual([45, 90], [call.kwargs["timeout"] for call in retried.call_args_list])
 
     def test_unconfirmed_opencode_cleanup_does_not_select_a_different_backend(self):
         with patch.object(captured, "run_metadata", side_effect=captured.ProcessError("cleanup unknown")) as owned:
