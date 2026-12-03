@@ -94,5 +94,6 @@
   "tests.test_gemini_provider_cli": "Five real CLI runs through the built-in gemini provider and its offline fixture, two of them whole tasks (98 s locally, Linux cloud container, one module at a time), 2026-11-25",
   "tests.test_agy_provider_cli": "Four real CLI runs through the built-in agy provider and its offline fixture, plus doctor and setup checks, 2026-11-29",
   "tests.test_codex_transport_cli": "Five real CLI runs of a Claude Code or Codex run whose checks go to the other tool, through the offline fixtures (about 260 s locally, Linux cloud container, one module at a time), 2026-11-25",
-  "tests.test_board_cli": "One real CLI run to its plan approval with the offline fixture provider, then `autocode board` in a tmux terminal and through its reader; 16 s locally in a Linux cloud container, 2026-11-25"
+  "tests.test_board_cli": "One real CLI run to its plan approval with the offline fixture provider, then `autocode board` in a tmux terminal and through its reader; 16 s locally in a Linux cloud container, 2026-11-25",
+  "tests.test_regression_proof_reuse": "Each case proves twice through regression.prove on a committed fixture (base and candidate suites); 93 s locally in a Linux cloud container, 2026-12-03"
 }

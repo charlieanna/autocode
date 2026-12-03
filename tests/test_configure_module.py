@@ -234,6 +234,17 @@ class WrapperWiringTests(unittest.TestCase):
                 self.assertEqual(milestones.DEFAULTS["max_replans"], fresh["milestone_checkpoints"]["max_replans"])
         self.assertEqual(3, milestones.DEFAULTS["stalled_reviews"], "Explicit requests must not mutate defaults")
 
+    def test_reusing_arguments_after_model_default_honors_the_next_effort_choice(self):
+        args = self.configure_args(builder_reasoning_effort="default")
+        state = {"workspace": "/tmp/fixture", "iteration": 0}
+        with patch.object(oc, "local_settings", return_value={"engine": "opencode"}):
+            first = runner.configure(args, state)
+            self.assertIsNone(first["roles"]["builder"]["reasoning_effort"])
+            self.assertEqual("default", args.builder_reasoning_effort)
+            args.builder_reasoning_effort = "high"
+            second = runner.configure(args, state)
+        self.assertEqual("high", second["roles"]["builder"]["reasoning_effort"])
+
     def test_a_new_run_saves_the_project_serve_command_only_when_set(self):
         saved = {"command": "npm run dev -- --port {port}", "ready_path": "/", "ready_seconds": 60}
         for value, expected in ((saved, saved), (None, None)):

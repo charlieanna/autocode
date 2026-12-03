@@ -212,6 +212,54 @@ class InheritedStageRouteSyncTests(unittest.TestCase):
         restored = quota_route.unassigned(run_state, run_state["settings"])
         self.assertEqual(before_settings, restored)
 
+    def test_stage_model_action_checks_provider_specific_variants_for_the_selected_model(self):
+        run_state = {
+            "status": "PAUSED_BUDGET",
+            "settings": {
+                "engine": "opencode",
+                "provider": "kilocode",
+                "roles": {
+                    "builder": {"model": "openai/gpt-6-sol", "reasoning_effort": "high"},
+                    "tester": {"model": "kilo/xiaomi/mimo-v2", "reasoning_effort": "high"},
+                },
+            },
+            "user_events": [],
+        }
+        fake = SimpleNamespace(CONFIGURED=True, check_models=lambda *_: None)
+        for selected, expected in (("thinking", 0), ("not-listed", 2)):
+            with self.subTest(selected=selected):
+                runner = _StageModelRunner(run_state)
+                runner.opencode = fake
+                with patch(
+                    "autocode_route_discovery.listed_levels", return_value={"kilo/z-ai/glm-5": ["instant", "thinking"]}
+                ):
+                    result = action_stage_model.apply(
+                        runner,
+                        SimpleNamespace(
+                            stage_model=[
+                                ("builder", "openai/gpt-6-sol", "medium"),
+                                ("tester", "kilo/z-ai/glm-5", selected),
+                            ]
+                        ),
+                        None,
+                        run_state,
+                        None,
+                        "/tmp/run",
+                        "/tmp/ws",
+                        None,
+                    )
+                self.assertEqual(expected, result, runner.rejected)
+                self.assertEqual("high", run_state["settings"]["roles"]["builder"]["reasoning_effort"])
+                if expected == 0:
+                    self.assertEqual("medium", runner.saved_state["settings"]["roles"]["builder"]["reasoning_effort"])
+                    route = runner.saved_state["settings"]["roles"]["tester"]
+                    self.assertEqual(("kilo/z-ai/glm-5", "thinking"), (route["model"], route["reasoning_effort"]))
+                    self.assertEqual(
+                        ["instant", "thinking"], runner.saved_state["settings"]["declared_variants"][route["model"]]
+                    )
+                else:
+                    self.assertIsNone(runner.saved_state)
+
     def test_stage_model_action_default_effort_and_stale_child_refusal(self):
         run_state = {
             "status": "PAUSED_BUDGET",

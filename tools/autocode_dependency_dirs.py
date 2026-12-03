@@ -150,6 +150,8 @@ def _custody_link(source: str, destination: Path, pairs, record, *, within=None,
         destination.symlink_to(link)
         return
     mapped = _mapped(full, pairs, source_only=source_only)
+    if mapped is None:
+        mapped = _mapped(os.path.realpath(full), pairs, source_only=source_only)
     if mapped is not None:
         record["relinked"].append({"path": source, "from": full, "to": mapped})
     destination.symlink_to(mapped if mapped is not None else (full if not os.path.isabs(link) else link))
@@ -165,33 +167,58 @@ def _copy_rewritten(source: str, destination: Path, pairs, record) -> None:
 
 
 def _venv_view(original: Path, view: Path, pairs, record) -> None:
-    """A virtualenv of the copy's own: its directories down to each ``site-packages`` and ``bin`` are real,
-    every other entry a link to the person's; the files that name paths (`.pth`, editable finders and
-    egg-links, top-level modules, scripts' `#!` lines, ``pyvenv.cfg``) are copies re-pointed at the copy.
-    Python finds ``pyvenv.cfg`` beside the path it was started by, not the resolved one, so the copy's
-    interpreter is this environment and reads this ``site-packages``."""
+    """A virtualenv whose startup files and package bytecode belong to the copy.
+
+    Package directories are real, their installed files are links, and caches are
+    local. Imports can therefore compile bytecode without writing through a linked
+    package to the person's environment, even in a child that clears its environment.
+    Path-bearing startup files are copied and re-pointed at the copy.
+    """
     descend = {PurePosixPath("."), PurePosixPath("bin")}
+    sites = set()
     for site in original.glob("lib*/python*/site-packages"):
         relative = PurePosixPath(site.relative_to(original).as_posix())
-        if any((original / parent).is_symlink() for parent in (relative, *relative.parents)):
-            continue
+        sites.add(relative)
         descend.update((relative, *relative.parents))
     root = os.path.normpath(original.absolute())
+    real_root = os.path.realpath(root)
+    active: dict[str, Path] = {}
 
     def mirror(relative: PurePosixPath) -> None:
         directory, destination = original / relative, view / relative
+        real = os.path.realpath(directory)
+        if real in active:
+            destination.symlink_to(os.path.relpath(active[real], destination.parent), target_is_directory=True)
+            return
+        active[real] = destination
         destination.mkdir(parents=True, exist_ok=True)
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                inner, target = relative / entry.name, destination / entry.name
-                if entry.is_symlink():
-                    _custody_link(entry.path, target, pairs, record, within=root)
-                elif entry.is_dir() and inner in descend:
-                    mirror(inner)
-                elif entry.is_file() and _venv_text(relative, entry):
-                    _copy_rewritten(entry.path, target, pairs, record)
-                else:
-                    target.symlink_to(entry.path, target_is_directory=entry.is_dir())
+        in_site = any(site == relative or site in relative.parents for site in sites)
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    inner, target = relative / entry.name, destination / entry.name
+                    if in_site and entry.name == "__pycache__" and (entry.is_dir() or entry.is_symlink()):
+                        target.mkdir()
+                    elif entry.is_symlink():
+                        # A link into workspace source is re-pointed as before. An
+                        # external installed package instead gets its own cache tree.
+                        resolved = os.path.realpath(entry.path)
+                        mapped = _mapped(resolved, pairs)
+                        in_venv = resolved == real_root or resolved.startswith(real_root + os.sep)
+                        if entry.is_dir() and (
+                            (inner in descend and (mapped is None or in_venv)) or (in_site and mapped is None)
+                        ):
+                            mirror(inner)
+                        else:
+                            _custody_link(entry.path, target, pairs, record, within=root)
+                    elif entry.is_dir() and (inner in descend or in_site):
+                        mirror(inner)
+                    elif entry.is_file() and _venv_text(relative, entry):
+                        _copy_rewritten(entry.path, target, pairs, record)
+                    else:
+                        target.symlink_to(entry.path, target_is_directory=entry.is_dir())
+        finally:
+            active.pop(real)
 
     mirror(PurePosixPath("."))
 

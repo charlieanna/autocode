@@ -25,6 +25,7 @@ Pure functions over saved settings. Imports ``autocode_util`` and nothing higher
 
 from __future__ import annotations
 
+import re
 from collections import namedtuple
 
 try:
@@ -33,6 +34,25 @@ except ImportError:
     import autocode_util as util
 
 SCALE = ("low", "medium", "high", "xhigh", "max")
+_VARIANT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+
+
+def valid_variant(level) -> bool:
+    """A single provider variant, never a shell fragment or the reserved default sentinel."""
+    return isinstance(level, str) and level != "default" and bool(_VARIANT.fullmatch(level))
+
+
+class VariantChoices:
+    """Argparse choices: standard tiers, model-declared names, or its own default."""
+
+    def __contains__(self, value):
+        return value == "default" or valid_variant(value)
+
+    def __iter__(self):
+        return iter((*SCALE, "default", "PROVIDER_VARIANT"))
+
+
+VARIANT_CHOICES = VariantChoices()
 # Roles with a --ROLE-reasoning-effort flag of their own (autocode_args); the others take --reasoning-effort.
 FLAGGED_ROLES = frozenset(
     {"task_planner", "builder", "tester", "completion", "planner", "requirements", "resolver", "plan_reviewer"}
@@ -87,11 +107,11 @@ def known_declared(model: str) -> tuple | None:
 def nearest(effort: str, declared) -> str | None:
     """The variant among ``declared`` nearest to ``effort``: itself, else the next stronger one, else the
     strongest weaker one. None when nothing is declared (unknown: the launch check decides)."""
+    if effort in (declared or ()):
+        return effort
     declared = [level for level in declared or () if level in SCALE]
     if not declared:
         return None
-    if effort in declared:
-        return effort
     if effort not in SCALE:
         return declared[0]
     rank = SCALE.index(effort)
@@ -112,21 +132,24 @@ def declared_for(settings: dict, model: str) -> list | None:
     for it. A level a probe passed is ``certified_for``, not a listing."""
     settings = settings or {}
     recorded = (settings.get(DECLARED) or {}).get(model)
-    levels = [level for level in recorded if level in SCALE] if isinstance(recorded, list) else []
+    listed = isinstance(recorded, list)
+    levels = [level for level in recorded if valid_variant(level)] if isinstance(recorded, list) else []
     candidates = (settings.get("route_selection") or {}).get("candidates") or {}
     for rows in candidates.values():
         for row in rows or ():
             if isinstance(row, dict) and row.get("model") == model and isinstance(row.get("levels"), list):
-                levels.extend(level for level in row["levels"] if level in SCALE)
-    if not levels:
-        return list(recorded) if isinstance(recorded, list) else None
-    return [level for level in SCALE if level in set(levels)]
+                listed = True
+                levels.extend(level for level in row["levels"] if valid_variant(level))
+    if not listed:
+        return None
+    standard = [level for level in SCALE if level in levels]
+    return standard + list(dict.fromkeys(level for level in levels if level not in SCALE))
 
 
 def certified_for(settings: dict, model: str) -> list:
     """The levels a preflight probe passed for ``model`` (#2057): each one proven, the rest unknown."""
     recorded = ((settings or {}).get(CERTIFIED) or {}).get(model)
-    return [level for level in recorded if level in SCALE] if isinstance(recorded, list) else []
+    return [level for level in recorded if valid_variant(level)] if isinstance(recorded, list) else []
 
 
 def offered(settings: dict, model) -> list[str] | None:
@@ -174,6 +197,10 @@ def fit(settings: dict, role: str, *, effort=None, model=None, declared=None, re
     explicit = not rerouted and person_named(settings, role) and requested == saved
     if requested is not None and declared is None and requested in certified_for(settings, model):
         return Fit(model, requested, requested, "declared", explicit)  # a probe proved this level
+    if requested is not None and listing and requested in listing:
+        return Fit(model, requested, requested, "declared", explicit)
+    if explicit and requested is not None and listing and requested not in listing:
+        raise EffortUnsupported(model, requested, listing, role)
     if not levels:
         # A listing the tool returned with no usable variant is evidence the model offers none, not an
         # unknown listing: a runner-chosen or rerouted level cannot run there, so it drops to the model's
@@ -299,7 +326,7 @@ def reconcile(roles: dict, model: str, declared, *, explicit=()) -> dict:
     A role in ``explicit`` (a person named its effort, per role or for every role) that the model
     cannot serve raises instead of being moved. Nothing declared: nothing moves.
     """
-    declared = [level for level in declared or () if level in SCALE]
+    declared = [level for level in declared or () if valid_variant(level)]
     if not declared:
         return {}
     moved: dict[str, dict] = {}

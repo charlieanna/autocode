@@ -271,7 +271,7 @@ class StageChoiceTests(unittest.TestCase):
             ("[claude\n", "cannot be read as TOML"),
             ('[claude]\nreviewer = { model = "x" }\n', "reviewer is not a stage"),
             ('[claude]\nterra = { effort = "low" }\n', "needs a model name"),
-            ('[claude]\nterra = { model = "x", effort = "huge" }\n', "effort must be one of"),
+            ('[claude]\nterra = { model = "x", effort = "bad level" }\n', "effort must be a valid reasoning variant"),
             ("terra = 1\n", "must be a table of stages"),
         ):
             self.file.write_text(text)
@@ -346,11 +346,11 @@ class ApplyTests(unittest.TestCase):
         )
         self.assertEqual((SONNET, "high"), (args.builder_model, args.builder_reasoning_effort))
         self.assertEqual((OPUS, "xhigh"), (args.tester_model, args.tester_reasoning_effort))
-        self.assertEqual((OPUS, None), (args.task_planner_model, args.task_planner_reasoning_effort))
+        self.assertEqual((OPUS, "default"), (args.task_planner_model, args.task_planner_reasoning_effort))
         self.assertIsNone(args.planner_model, "a stage nobody chose keeps the backend's default")
         self.assertEqual([f"Stage choices from {self.file}: Builder, Tester, Resolver and per-task Planner"], said)
         # The levels it supplied, which the run records as the person's ceiling (owner decision 2026-11-05).
-        self.assertEqual(("builder", "tester"), args.stage_choice_efforts)
+        self.assertEqual(("builder", "tester", "task_planner"), args.stage_choice_efforts)
 
     def test_a_flag_or_project_setting_wins_and_whole_run_choices_take_nothing(self):
         args = self.args(builder_model=HAIKU, tester_reasoning_effort="low")
@@ -359,7 +359,7 @@ class ApplyTests(unittest.TestCase):
             (HAIKU, None), (args.builder_model, args.builder_reasoning_effort), "a typed model keeps its level"
         )
         self.assertEqual((OPUS, "low"), (args.tester_model, args.tester_reasoning_effort))
-        self.assertEqual((), args.stage_choice_efforts, "a typed level is not a stage choice")
+        self.assertEqual(("task_planner",), args.stage_choice_efforts, "a typed level is not a stage choice")
         shared = self.args(reasoning_effort="max")
         choices.apply(shared, "claude", file=self.file)
         self.assertEqual((SONNET, None), (shared.builder_model, shared.builder_reasoning_effort))
@@ -379,7 +379,7 @@ class ApplyTests(unittest.TestCase):
             ["builder", "tester", "task_planner"], choices.apply(args, "claude", file=self.file, say=said.append)
         )
         self.assertEqual((SONNET, "high"), (args.builder_model, args.builder_reasoning_effort))
-        self.assertEqual(("builder", "tester"), args.stage_choice_efforts)
+        self.assertEqual(("builder", "tester", "task_planner"), args.stage_choice_efforts)
 
     def test_a_broken_file_stops_a_new_run_by_name(self):
         self.file.write_text("[claude\n")
@@ -437,6 +437,21 @@ class StagesCommandTests(unittest.TestCase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = stages_cli.cli(list(argv))
         return code, out.getvalue(), err.getvalue()
+
+    def test_cli_provider_variants_round_trip_without_rewriting_them(self):
+        listing = {"candidates": [candidate("z-ai/glm-5", ["instant", "thinking"])]}
+        with mock.patch.object(choices.route_discovery, "discover", return_value=listing):
+            code, out, err = self.run_cli("list", "--backend", "opencode", "--json")
+            self.assertEqual(0, code, err)
+            self.assertEqual(["instant", "thinking"], json.loads(out)["stages"][0]["options"][0]["effort_choices"])
+            code, _, err = self.run_cli(
+                "set", "builder", "--backend", "opencode", "--model", "z-ai/glm-5", "--effort", "thinking"
+            )
+            self.assertEqual(0, code, err)
+            code, out, err = self.run_cli("list", "--backend", "opencode", "--json")
+            self.assertEqual(0, code, err)
+            builder = next(stage for stage in json.loads(out)["stages"] if stage["id"] == "builder")
+            self.assertEqual({"model": "z-ai/glm-5", "effort": "thinking"}, builder["chosen"])
 
     def test_set_takes_a_job_name_and_the_json_view_names_the_dropdowns_commands(self):
         self.assertEqual(
@@ -641,11 +656,14 @@ class StagesCommandTests(unittest.TestCase):
         self.assertEqual((SONNET, "xhigh"), (args.builder_model, args.builder_reasoning_effort))
         self.assertEqual((OPUS, "high"), (args.tester_model, args.tester_reasoning_effort), "the saved choice stays")
         self.assertEqual({"model": HAIKU, "effort": "low"}, choices.load()["claude"]["builder"])
-        # A model that lists no levels runs at its own: no level flag, so no saved level is taken either.
+        # The choice of model default must survive saved choices and the CLI parser.
         out = self.run_cli(
             "list", "--backend", "opencode", "--json", "--chat-stage", "builder", "opencode/plain", "default"
         )[1]
-        self.assertEqual(["--builder-model", "opencode/plain"], json.loads(out)["chat"]["start_args"])
+        start = json.loads(out)["chat"]["start_args"]
+        self.assertEqual(["--builder-model", "opencode/plain", "--builder-reasoning-effort", "default"], start)
+        args = autocode_args.build_parser(None, autocode_args.DEFAULT_ROLE_MODELS).parse_args(["fix it", *start])
+        self.assertEqual("default", args.builder_reasoning_effort)
 
     def file_text(self):
         return choices.path().read_text() if choices.path().exists() else ""
@@ -1058,7 +1076,10 @@ class StagesCommandTests(unittest.TestCase):
                 "cannot run --provider kilocode",
             ),
             (("list", "--workspace", str(workspace), "--", "--builder-model", "bad model"), "not a valid model name"),
-            (("list", "--workspace", str(workspace), "--", "--builder-reasoning-effort", "turbo"), "must be one of"),
+            (
+                ("list", "--workspace", str(workspace), "--", "--builder-reasoning-effort", "bad level"),
+                "must be one of",
+            ),
             (
                 (
                     "list",

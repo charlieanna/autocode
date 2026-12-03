@@ -42,9 +42,9 @@ def warnings(previous, selected):
         return []  # A new run has no operator route change to report.
     before = previous.get("roles") or {}
     after = (selected or {}).get("roles") or {}
-    vendor_engine = independence.same_vendor_engine(selected)
     messages = []
     for producer, producer_stage, consumer, consumer_stage in _chains(selected or {}):
+        vendor_engine = independence.same_vendor_engine(selected, producer, consumer)
         old_p = (before.get(producer) or {}).get("model")
         old_c = (before.get(consumer) or {}).get("model")
         new_p = (after.get(producer) or {}).get("model")

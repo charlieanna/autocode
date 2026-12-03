@@ -38,9 +38,11 @@ if TYPE_CHECKING:
 
 try:
     from . import autocode_attempt_ledger as attempt_ledger
+    from . import autocode_route_backend as route_backend
     from . import autocode_stage_activity as stage_activity
 except ImportError:
     import autocode_attempt_ledger as attempt_ledger
+    import autocode_route_backend as route_backend
     import autocode_stage_activity as stage_activity
 
 FLAG = "--stage-model"
@@ -87,9 +89,7 @@ def _quota_route():
 
 def backend(settings: dict) -> str:
     """The stage-choice backend a started run runs on, as a new run's choices are keyed (native_invocation)."""
-    if settings.get("engine") == "codex":
-        return "codex"
-    return settings.get("provider") or "opencode"
+    return route_backend.provider(settings)
 
 
 def routes(state: RunState) -> dict:
@@ -146,8 +146,9 @@ def view(state: RunState, run_dir, workspace, *, resolve=None, discover=None, wh
         workspace,
         resolve=resolve,
         discover=discover,
+        backends={role: route_backend.provider(state.get("settings"), role) for role in routes(state)},
         others=tools,
-        tools={role: tool(settings, role) for role in routes(state)},
+        facade_engine=tools_stop is None,
     )
     reason = busy(state)
     return {**listed, "run_dir": str(run_dir), "changeable": reason is None, "reason": reason, "tools_stop": tools_stop}
@@ -155,10 +156,7 @@ def view(state: RunState, run_dir, workspace, *, resolve=None, discover=None, wh
 
 def tool(settings: dict, role: str) -> str:
     """The tool ``role`` runs on now: its own binding, else the run's (``codex`` on the Codex engine)."""
-    route = (settings.get("roles") or {}).get(role) or {}
-    if (route.get("engine") or settings.get("engine")) == "codex":
-        return "codex"
-    return route.get("provider") or settings.get("provider") or "opencode"
+    return route_backend.provider(settings, role)
 
 
 def others(settings: dict, workspace, *, resolve=None, discover=None, which=None, environ=None):

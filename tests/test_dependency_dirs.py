@@ -209,7 +209,8 @@ class CustodyTests(unittest.TestCase):
         self.assertEqual(str(self.tree / "src") + "\n", (copied / "__editable__.pkg.pth").read_text())
         self.assertIn(repr(str(self.tree / "src/other")), (copied / "__editable___other_finder.py").read_text())
         self.assertEqual(f"#!{target}/bin/python\n", (target / "bin/tool").read_text().splitlines(True)[0])
-        self.assertEqual((site / "installed").resolve(), (copied / "installed").resolve())  # third-party: linked
+        self.assertFalse((copied / "installed").is_symlink())  # package cache stays in the copy
+        self.assertEqual((site / "installed/__init__.py").resolve(), (copied / "installed/__init__.py").resolve())
         rewritten = {Path(path).name for path in record["rewritten"]}
         self.assertLessEqual({"__editable__.pkg.pth", "__editable___other_finder.py", "tool"}, rewritten, record)
 

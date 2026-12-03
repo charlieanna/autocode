@@ -52,6 +52,17 @@ class Decide(unittest.TestCase):
             served["route_ladders"]["planner"],
         )
 
+    def test_aliases_do_not_duplicate_a_rung_but_distinct_efforts_stay(self):
+        rungs = [
+            ["claude-opus-5-5", "high", "first"],
+            ["anthropic/claude-opus-5.5", "high", "alias"],
+            ["claude-opus-5-5", "max", "deeper"],
+        ]
+        self.assertEqual(
+            [["kilo/anthropic/claude-opus-5.5", "high", "first"], ["kilo/anthropic/claude-opus-5.5", "max", "deeper"]],
+            escalation._offered(rungs, ["kilo/anthropic/claude-opus-5.5"]),
+        )
+
     def test_saved_accounts_decide_what_is_permitted(self):
         selection = {"candidates": {"plan_reviewer": [{"model": "openai/gpt-6-sol"}]}}
         self.assertEqual({"stay": "no_target"}, escalation.decide(settings(route_selection=selection)))

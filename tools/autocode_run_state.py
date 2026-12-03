@@ -394,6 +394,8 @@ class RunState(TypedDict, total=False):
     # the bounded facts and qualify_routes records them without legacy backfill.
     stages: list  # runner's saved dict records; optional data metadata: StageObservationMetadata
     active_stage: dict | None  # the in-flight stage record
+    # configure writes settings.allowed_models_by_backend: dict[str, list[str] | None],
+    # the external backends' start-time allowed-model choices; route_pool reads them during recovery.
     settings: dict  # roles, budgets, engine, workflow mode; configure owns effort_origins (reviewer effort policy)
     prompts_hash: str  # written once by run_setup; read by run_view/evidence_export; launch prompt set
     acceptance_criteria: list  # the approved criteria; written by goals

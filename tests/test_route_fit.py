@@ -196,6 +196,12 @@ class LaunchTests(unittest.TestCase):
             "the earlier decision stays as recorded",
         )
 
+    def test_a_named_model_default_never_becomes_an_unsupported_variant(self):
+        for levels in (["low", "high"], ["instant", "thinking"], []):
+            with self.subTest(levels=levels):
+                settings = settings_for(effort=None, origin=route_fit.USER_EXPLICIT, declared=levels)
+                self.assertIsNone(route_fit.launch(settings, "builder", None))
+
     def test_a_declared_level_records_nothing(self):
         settings = settings_for(effort="high")
         self.assertEqual("high", route_fit.launch(settings, "builder", "high"))
@@ -262,6 +268,16 @@ class ReconcileTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "--completion-reasoning-effort.*declares low, high, max"):
             route_fit.reconcile(roles, "zai-coding-plan/glm-5.3", GLM, explicit={"completion"})
         self.assertEqual("medium", roles["completion"]["reasoning_effort"], "nothing moved before the refusal")
+
+    def test_a_declared_provider_variant_keeps_the_persons_exact_choice(self):
+        roles = {"builder": {"reasoning_effort": "thinking"}, "tester": {"reasoning_effort": "medium"}}
+        self.assertEqual(
+            {"tester": {"from": "medium", "to": "high"}},
+            route_fit.reconcile(roles, "m", ["thinking", "high"], explicit={"builder"}),
+        )
+        self.assertEqual("thinking", roles["builder"]["reasoning_effort"])
+        with self.assertRaises(route_fit.EffortUnsupported):
+            route_fit.reconcile({"builder": {"reasoning_effort": "other"}}, "m", ["thinking"], explicit={"builder"})
 
     def test_nothing_declared_moves_nothing(self):
         roles = self.roles()
