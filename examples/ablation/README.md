@@ -14,7 +14,7 @@ run on the same catalog tasks and are judged by the same oracle:
 The first results, from 2026-12-01, are in [docs/bugs/stage-ablation-paired-runs.md](../../docs/bugs/stage-ablation-paired-runs.md).
 Arms D and E were added on 2026-12-02, after AutoCode's own clients were retired and a coding agent became
 the way a person reaches it: that agent can build, so the arms ask what AutoCode adds when it plans and
-checks but does not build.
+checks but does not build. Their results are at the end of the same note.
 
 `tasks.txt` holds the 28 tasks of the lane and triage comparisons; `oss.txt` holds the 8 real-repository bug
 fixes from #4296.
