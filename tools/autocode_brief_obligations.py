@@ -66,7 +66,9 @@ def sources(state: RunState):
     if logged is not None:
         return logged
     task = state.get("task") or ""
-    records = [{"id": row["id"], "kind": row["kind"], "text": row["text"]} for row in source_log.task_records(task)]
+    records = [
+        {"id": f"task:{i}", "kind": kind, "text": text} for i, (kind, text) in enumerate(source_log.task_pairs(task))
+    ]
     # Preserve the actual human-event order. A replacement cannot point back to
     # an older answer or revive an earlier declaration through a cycle.
     feedback = state.get("brief_feedback") or []

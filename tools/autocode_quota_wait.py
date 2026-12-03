@@ -370,6 +370,8 @@ def choose_wait_target(
     settings = state.get("settings") or {}
     if settings.get("single_model_mode") or settings.get("auto_select_disabled") or settings.get("replay_recording"):
         return None
+    if which is None and resolve is None and os.environ.get(second_vendor.OFF_SWITCH, "").strip().lower() == "off":
+        return None
     which_fn = which or shutil.which
     resolve_fn = resolve or providers.resolve
     ref_now = _as_reference_dt(now)

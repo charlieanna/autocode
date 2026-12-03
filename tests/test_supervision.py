@@ -2931,7 +2931,12 @@ class KeeperCleanupBoundAndFastPathTests(unittest.TestCase):
                     return fake_keeper
                 return fake_child
 
-            armed_receipt = {"phase": "armed", "cause": None, "cleanup_error": None}
+            armed_receipt = {
+                "phase": "armed",
+                "cause": None,
+                "cleanup_error": None,
+                "session_boundary": "linux-setsid-notify-v1",
+            }
             stopped_direct = []
 
             with (

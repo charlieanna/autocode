@@ -515,7 +515,7 @@ def install_draft(state: RunState, body, *, origin, allow_legacy=False, changes=
     if not allow_legacy or any(key in body for key in BRIEF_FIELDS):  # a legacy body has no such box
         body = current_behavior.prepare_body(state, body, origin)
     merges = []
-    if origin not in UNAUTHORED_DRAFTS:
+    if origin in plan_consistency.MODEL_PLAN_ORIGINS:
         body = plan_interpreter.apply(state, body, origin=origin)
     if origin in PLANNER_DRAFT_ORIGINS and not body.get("open_blocking_questions"):
         # A milestone whose checkpoint the regression proof can never accept joins the next one that can (#3962);
@@ -551,7 +551,16 @@ def install_draft(state: RunState, body, *, origin, allow_legacy=False, changes=
         # A command the contained code stages would refuse (#4015), and a guard the original code contradicts,
         # are the Planner's to correct before approval.
         measured_stage = (record or {}).get("stage") if isinstance(record, dict) else None
-        with phase_timing.measure(state, "plan_checks", stage=measured_stage or origin):
+        raw_attempt = (record or {}).get("attempt") if isinstance(record, dict) else None
+        out_match = (
+            re.search(r"-(\d+)\.json$", str((record or {}).get("output") or ""))
+            if isinstance(record, dict) and raw_attempt is None
+            else None
+        )
+        measured_attempt = (
+            raw_attempt if isinstance(raw_attempt, int) else (int(out_match.group(1)) if out_match else None)
+        )
+        with phase_timing.measure(state, "plan_checks", stage=measured_stage or origin, attempt=measured_attempt):
             for found in (plan_tool_admission.defect(state, body), plan_base_guards.defect(state, body)):
                 if found:
                     held = [q for q in body.get("open_blocking_questions") or [] if q.get("id") != found["id"]]

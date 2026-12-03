@@ -99,16 +99,19 @@ def _append_linked_issues(state: RunState, parent_id: str, text: str) -> None:
     state[KEY].extend(linked_designs.fetch_linked_records(workspace, parent_id, text, existing_ids=seen))
 
 
-def task_records(task):
-    """The records a run's initial task seeds, in the same projection sources() used."""
+def task_pairs(task) -> list[tuple[str, str]]:
+    """``(kind, text)`` pairs for a run's initial task without UTF-8 digest encoding."""
     texts = conversation.task_user_texts(task) if task else None
     if texts is not None:
-        pairs = [("conversation_user", text) for text in texts if text]
-    elif (framed := split_framed_task(task)) is not None:
-        pairs = framed
-    else:
-        pairs = [("task", task)] if task else []
-    return [_record(f"task:{i}", kind, text) for i, (kind, text) in enumerate(pairs)]
+        return [("conversation_user", text) for text in texts if text]
+    if (framed := split_framed_task(task)) is not None:
+        return framed
+    return [("task", task)] if task else []
+
+
+def task_records(task):
+    """The records a run's initial task seeds, in the same projection sources() used."""
+    return [_record(f"task:{i}", kind, text) for i, (kind, text) in enumerate(task_pairs(task))]
 
 
 def seed(state: RunState):

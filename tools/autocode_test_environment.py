@@ -35,6 +35,23 @@ def dependency_roots(project):
     """The task checkout, then its main Git checkout when Git identifies one."""
     project = Path(project).absolute()
     roots = [project]
+    dot_git = project / ".git"
+    if not dot_git.exists() or (dot_git.is_dir() and not (dot_git / "commondir").exists()):
+        return roots
+    with contextlib.suppress(OSError):
+        if dot_git.is_file():
+            lines = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()
+            if lines and lines[0].startswith("gitdir:"):
+                gitdir = Path(os.path.abspath(project / lines[0].split(":", 1)[1].strip()))
+                commondir_file = gitdir / "commondir"
+                if commondir_file.is_file():
+                    rel = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+                    common = Path(os.path.abspath(gitdir / rel))
+                    if common.name == ".git" and common.is_dir():
+                        main = common.parent
+                        if main.resolve() != project.resolve():
+                            roots.append(main)
+                    return roots
     try:
         result = subprocess.run(
             ["git", "-C", str(project), "rev-parse", "--path-format=absolute", "--git-common-dir"],
