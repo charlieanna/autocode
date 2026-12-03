@@ -175,9 +175,9 @@ Antigravity CLI, and with Claude Code alone Fable 5.2 reviews the plan and Opus 
 completes ([Default models](models.md#default-models)). The agent keeps these defaults, which
 need no flag, and changes a stage only when the person names a model for it.
 
-A stage whose model runs out of quota during a run is moved by AutoCode itself to the next
-signed-in tool in that order ([When a role's quota runs out](models.md#when-a-roles-quota-runs-out)).
-When none can take it, the run asks a `route-ROLE` question. The skill has the agent answer it
+A stage whose model runs out of quota during a run first moves by itself to another
+subscription model it can take ([When a role's quota runs out](models.md#when-a-roles-quota-runs-out)).
+When AutoCode cannot move it, the run asks a `route-ROLE` question. The skill has the agent answer it
 itself, through `autocode agent-step answer`, with the first model `autocode stages list
 --run-dir RUN --json` offers on a signed-in subscription in the same order, never a model billed
 per token through an API key; when none is left, the stage waits for its quota to reset.
