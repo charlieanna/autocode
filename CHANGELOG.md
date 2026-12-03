@@ -57,6 +57,11 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **A progressive run's first Builder starts after its own acceptance tests (#4434).** A spec-first plan saves
+  its acceptance tests after the task is assigned, and that change refused the first Builder launch, so every
+  progressive run paused `PAUSED_PROGRESSIVE_AUTHORITY` for the person. The launch now excuses exactly the
+  runner's own saved test files, checked by their recorded digests; any other change since the assignment,
+  a person's edit to one of those files included, is still refused.
 - **`autocode verify` counts every reason its tests fail a change (#4386).** A change that removed, renamed or
   skipped the test it broke, stopped a test module from loading (a syntax error among them), deleted a test
   file, made the suite exit nonzero with every test passing, or narrowed a test script read 0 defects and exit
@@ -67,11 +72,6 @@ PR template asks for an entry here; a change without one is incomplete.
   The scratch copies the tests run in now get the checkout's installed dependencies (`node_modules`, a
   virtualenv): before, a project whose test runner needs them, such as Vitest, was never replayed and read as
   untested. A run of the changed tests that could not start, or timed out, is reported as not established.
-- **A progressive run's first Builder starts after its own acceptance tests (#4434).** A spec-first plan saves
-  its acceptance tests after the task is assigned, and that change refused the first Builder launch, so every
-  progressive run paused `PAUSED_PROGRESSIVE_AUTHORITY` for the person. The launch now excuses exactly the
-  runner's own saved test files, checked by their recorded digests; any other change since the assignment,
-  a person's edit to one of those files included, is still refused.
 - **The agent conformance check reads a phrase as words.** An agent that wrote "lines-only" or bolded the
   phrase no longer fails a check for "lines only"; a phrase with symbols, such as `--json`, must still appear as
   written ([Agent conformance](docs/agent-conformance.md)).
