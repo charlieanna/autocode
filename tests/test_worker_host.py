@@ -875,15 +875,25 @@ class PersistentHost(unittest.TestCase):
     def plan_approvals(view):
         return [row.get("contract_token") for row in view.get("approvals") or [] if row.get("kind") == "plan"]
 
-    def custody(self):
-        """This user's connection-check custody store, for evidence: its files, any pending record, its status."""
+    def custody(self, since=None):
+        """This user's connection-check custody store, for evidence: its pending record, its status and,
+        with ``since``, every record written after that time."""
         root = custody.store_root(self.env)
         pending = root / "pending.json"
+        recent = {}
+        if since is not None and root.is_dir():
+            for path in sorted(root.iterdir()):
+                if path.is_file() and path.stat().st_mtime >= since:
+                    try:
+                        recent[path.name] = json.loads(path.read_text() or "null")
+                    except ValueError:
+                        recent[path.name] = path.read_text()[:400]
         return {
             "store": str(root),
-            "files": sorted(path.name for path in root.iterdir()) if root.is_dir() else None,
+            "files": len(list(root.iterdir())) if root.is_dir() else None,
             "pending": json.loads(pending.read_text()) if pending.is_file() else None,
             "status": custody.status(),
+            "recent": recent,
         }
 
     def matrix(self, case, view, *, simulated=(), **facts):
@@ -1170,7 +1180,19 @@ class PersistentHost(unittest.TestCase):
         self.assertEqual([], self.launches(run_dir=False))
         self.assertFalse(destination.exists())
         # The ordinary owned run keeps its documented lifetime: it runs within the call to its first stop.
+        # The same owned start over SSH with the user manager reachable, for comparison.
+        since = time.time()
+        elsewhere, fixture = fixture_workspace(self)
+        try:
+            taskrun.TaskRun.start(
+                elsewhere, BRIEF, options=FIXTURE_OPTIONS, command=SSH_CORE, env={**self.env, **fixture}, timeout=300
+            )
+            compared = {"started": True}
+        except taskrun.TaskRunError as error:
+            compared = {"started": False, "stderr": error.process.stderr[-1500:] if error.process else str(error)}
+        compared["custody"] = self.custody(since)
         before = self.custody()
+        since = time.time()
         try:
             self.run = taskrun.TaskRun.start(
                 self.workspace, BRIEF, options=FIXTURE_OPTIONS, command=SSH_CORE, env=unsupported, timeout=300
@@ -1183,7 +1205,8 @@ class PersistentHost(unittest.TestCase):
                         "error": str(error),
                         "stderr": process.stderr[-4000:] if process else None,
                         "custody_before": before,
-                        "custody_after": self.custody(),
+                        "custody_after": self.custody(since),
+                        "reachable_owned_start": compared,
                     },
                     indent=1,
                     default=str,
