@@ -17,6 +17,13 @@ PR template asks for an entry here; a change without one is incomplete.
   each other installed tool's models as `TOOL:MODEL`, and `--stage-model STAGE TOOL:MODEL EFFORT` saves the binding
   a launch's `--role-transport` would, after the same sign-in, listing, billing and independence checks. A
   Codex-engine run keeps its own tool, and the list says so.
+- **An agent sets AutoCode up and chooses its models (#4440, #4465, #4466).** `autocode setup --json` now
+  returns `routes`: each stage's tool, model, level and why (`default`, `second_vendor` or `chosen`), read
+  without a model call, and the text output lists each stage's model. The agent skill has a "Set up AutoCode
+  and its models" section: read `setup --json`, keep the default stage models, give the person only the
+  sign-in they need, and answer a stopped stage's `route-` question itself on a signed-in subscription. Setup
+  also names the backend the runner takes (a signed-in Claude Code, then Codex, before OpenCode) instead of
+  OpenCode first (#4440).
 - **A repeated regression proof is reused (#4381).** A retried Tester on an unchanged candidate reuses the
   saved PASS proof on any runtime the base-suite cache trusts (a global interpreter, Go, npm), not only an
   isolated virtualenv, and on a feature whose new test cannot load on the original code; one rule,
@@ -46,6 +53,13 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Changed
 
+- **Simplification moves upstream of the completion review (owner decision 2026-12-03).** The Planner,
+  Plan Reviewer and Builder read one simplicity rule (fewest files, no single-use helpers, no unrequested
+  shims, fallbacks, wrappers, flags or speculative error handling); the planning stages name tempting
+  abstractions in `scope_exclusions`, and the Builder strips its own diff and reruns its checks before the
+  Tester. The Completion Reviewer stays read-only and sends work back for size only on unused or
+  unreachable added code, a new file, flag or abstraction outside the plan, or a helper that duplicates an
+  existing utility; a view that code could be simpler is never blocking.
 - **New default models for each stage (owner decision 2026-12-02).** With nothing chosen, Requirements runs Opus 5.5
   at medium, the Planner, Resolver and per-task Planner Opus 5.5 at high, and the Builder Sonnet 5.5 at medium. The
   Plan Reviewer (high), Tester (medium) and Completion Reviewer (high) run GPT-6.2 Sol on a signed-in Codex, else

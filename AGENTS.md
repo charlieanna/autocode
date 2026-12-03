@@ -107,6 +107,39 @@ per small issue".
 This does not widen verification: task-focused checks (Testing, below) still apply
 to the fix that results.
 
+## Keep changes small
+
+**Owner decision, 2026-12-03.** Coding agents over-engineer to hedge against strict gates: single-use
+helpers, defensive wrappers, speculative fallbacks, extra configuration. These rules hold for every
+change to this repository, and AutoCode's stages read them as project instructions:
+
+- Touch the fewest files the change needs.
+- Write code inline rather than adding a helper used once.
+- Add no backwards-compatibility shim nobody asked for.
+- Add no speculative error handling, fallback, wrapper or configuration flag for a case nothing
+  requires or the code cannot reach.
+- Reuse an existing repository utility rather than writing another.
+
+The same rules decide where AutoCode simplifies the code it writes. Simplification happens before
+the tests run, never at the final gate:
+
+- **Planner and Plan Reviewer** plan the smallest change and name in `scope_exclusions` the
+  abstractions it must not add (`tools/prompts/fragments/support/simplicity.md`,
+  `tools/prompts/fragments/autoplanner/simple-plan-rule.md`). The Plan Reviewer raises a concern for
+  a milestone that adds a file, abstraction, flag or fallback no criterion needs.
+- **Builder** reads its own diff before handing off, strips dead branches, unused code, forwarding
+  wrappers, single-use helpers and unrequested fallbacks, then reruns its checks, so the Tester
+  proves the simplified code (`tools/prompts/builder.md`).
+- **Completion Reviewer** stays read-only and never edits code: an edit after the Tester would
+  invalidate the proofs it audits. It sends work back for size only on three objective findings
+  (`tools/prompts/fragments/autoreview/bloat-checks.md`): code the change added that nothing uses or
+  can reach; a new file, flag or abstraction outside the approved plan or ruled out by its
+  exclusions; a new helper that duplicates an existing repository utility. A view that code "could
+  be simpler" is never a reason for REWORK: a fresh-context reviewer cannot see why a guard was
+  added, and such rework loops until the run hits its rework limit.
+
+Do not give the Completion Reviewer an open-ended simplification trigger or write access.
+
 ## What a person is asked
 
 **Owner decision, 2026-10-29:** a person using AutoCode is involved only in

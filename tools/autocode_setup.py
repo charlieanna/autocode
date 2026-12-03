@@ -17,7 +17,9 @@ every new task then takes. Finally it lists each stage's route, so the first tas
 
 It reads no credential and launches no model. ``--json`` and a non-terminal run ask nothing, install
 only what ``--install`` names and add AutoCode to no agent; ``--json`` returns the same rows clients
-read from ``autocode connections``, each with its named actions, and each agent change as ``agents``.
+read from ``autocode connections``, each with its named actions, each stage's route a new run takes as
+``routes`` (so an agent can set AutoCode up and report its models without asking), and each agent change as
+``agents``.
 
 Layer: interface. It composes autocode_connections (the connection view and its login action),
 autocode_connected_engine (which backend a run that names none takes), autocode_agent_clients (AutoCode
@@ -28,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -103,8 +106,10 @@ def rows(view=None):
 def new_runs_use(found, *, choose=None) -> dict | None:
     """The backend a new run that names none takes, as the runner chooses it, or None when none is ready.
 
-    An explicit choice (``AUTOCODE_PROVIDER``, ``default_provider``) is reported as such; otherwise
-    OpenCode when it is signed in, else the first connected backend ``connected_engine`` takes.
+    An explicit choice (``AUTOCODE_PROVIDER``, ``default_provider``) is reported as such; otherwise the
+    backend ``connected_engine.choose`` takes, the one rule the runner and ``autocode connections list
+    --new-runs`` read: a signed-in Claude Code, then Codex, before OpenCode (#4440). When it keeps the
+    built-in OpenCode, that is what new runs use if OpenCode is signed in.
     """
     try:
         default, origin = providers.default_choice()
@@ -134,11 +139,11 @@ def new_runs_use(found, *, choose=None) -> dict | None:
                 "configured_backend": default,
             }
         return {"id": default, "label": selected["label"], "reason": f"named by {origin}"}
-    status = {row["id"]: row.get("connection_status") for row in found}
-    if status.get("opencode") in CONNECTED:
-        return {"id": "opencode", "label": "OpenCode", "reason": "OpenCode is installed and signed in"}
     chosen = (choose or connected_engine.choose)()
     if chosen is None:
+        status = {row["id"]: row.get("connection_status") for row in found}
+        if status.get("opencode") in CONNECTED:
+            return {"id": "opencode", "label": "OpenCode", "reason": "OpenCode is installed and signed in"}
         return None
     return {"id": chosen["id"], "label": chosen["label"], "reason": f"{chosen['label']} is connected"}
 
@@ -188,34 +193,112 @@ def text(found, use, listed=None) -> str:
 SAY_WHY = frozenset({"gemini", "agy"})
 
 
+def vendor_checks(found, engine, listed=None, kept=()) -> dict | None:
+    """The second vendor that checks new runs on ``engine``, as a launch moves the checks there, or None.
+
+    The first signed-in tool in ``autocode_second_vendor.SECOND_VENDORS`` order that takes a checking stage
+    (``second_vendors.taken``): ``{"provider", "label", "roles": {role: model}, "own": {role: model}}``, ``own``
+    being the final reviews left on the run's tool. A stage in ``kept`` (the person chose its model) keeps it, a
+    Codex run plans jointly only when asked so it has no Plan Reviewer to move, and ``AUTOCODE_SECOND_VENDOR=off``
+    moves none, as at launch. ``listed`` gives a tool's account listing by name; without it the tool's own
+    catalogue is read."""
+    if os.environ.get(second_vendors.OFF_SWITCH, "").strip().lower() == "off":
+        return None
+    connected = {row["id"]: row for row in found if row.get("connection_status") in CONNECTED}
+    moving = [
+        role for role in second_vendors.CHECKERS if (engine != "codex" or role != "plan_reviewer") and role not in kept
+    ]
+    if not moving:
+        return None
+    for name, _executable in second_vendors.SECOND_VENDORS.get(engine, ()):
+        if name not in connected:
+            continue
+        roles, left = second_vendors.taken(providers.resolve(name), moving, listed(name) if listed else None)
+        if roles:
+            return {"provider": name, "label": connected[name]["label"], "roles": roles, "own": left}
+    return None
+
+
 # A signed-in one-vendor backend that can check another's work, with the stage flags that move the Tester there.
 def second_vendor(found, engine, own=None, listed=None) -> str | None:
     """What a signed-in second vendor does for new runs on ``engine`` (shown as ``own``), or None
-    (autocode_second_vendor). A Codex run plans jointly only when asked, so by default it has no Plan Reviewer
-    to move. The stages are the ones a launch would move (``second_vendors.taken``): ``listed`` gives a tool's
-    account listing by name, and without it the tool's own catalogue is read."""
-    connected = {row["id"]: row for row in found if row.get("connection_status") in CONNECTED}
-    for name, _executable in second_vendors.SECOND_VENDORS.get(engine, ()):
-        if name in connected:
-            own = own or next((row["label"] for row in found if row["id"] == engine), engine)
-            label = connected[name]["label"]
-            moving = [role for role in second_vendors.CHECKERS if engine != "codex" or role != "plan_reviewer"]
-            roles, left = second_vendors.taken(providers.resolve(name), moving, listed(name) if listed else None)
-            if not roles:
-                continue
-            stages = ", ".join(second_vendors.LABELS[role] for role in roles)
-            stay = ""
-            if left:
-                names = " and ".join(second_vendors.LABELS[role] for role in left)
-                stay = (
-                    f"; the {names} {'stay' if len(left) > 1 else 'stays'} on {own} until your account lists a "
-                    f"{label} model for it as new as the one {label} builds with"
-                )
-            return (
-                f"{label} is signed in too, so it checks the work of new runs on {own} ({stages}){stay}; "
-                "a stage you choose a model for keeps it"
+    (``vendor_checks``, the stages a launch would move)."""
+    checks = vendor_checks(found, engine, listed)
+    if checks is None:
+        return None
+    own = own or next((row["label"] for row in found if row["id"] == engine), engine)
+    label = checks["label"]
+    stages = ", ".join(second_vendors.LABELS[role] for role in checks["roles"])
+    stay = ""
+    if checks["own"]:
+        names = " and ".join(second_vendors.LABELS[role] for role in checks["own"])
+        stay = (
+            f"; the {names} {'stay' if len(checks['own']) > 1 else 'stays'} on {own} until your account lists a "
+            f"{label} model for it as new as the one {label} builds with"
+        )
+    return (
+        f"{label} is signed in too, so it checks the work of new runs on {own} ({stages}){stay}; "
+        "a stage you choose a model for keeps it"
+    )
+
+
+def routes(found, use, listed=None, *, load=None) -> dict | None:
+    """Each stage's tool, model and level for a new run on the backend new runs use, or None when none is ready.
+
+    One answer for an agent or a person setting AutoCode up, read without a model call: a stage the person chose
+    (``autocode stages``) keeps it (``source`` ``chosen``); a checking stage a signed-in second vendor takes runs
+    that tool's model for it (``second_vendor``, ``vendor_checks``); every other stage runs the backend's default
+    (``default``, the owner's default stage models). On OpenCode or Kilo automatic selection may replace a default
+    at launch (``selected_at_launch``; ``autocode models --selection`` lists it). ``stop`` says why the saved
+    choices could not be read. Returns ``{"backend", "label", "stages": [...], "second_vendor", "selected_at_launch",
+    "stop"}``.
+    """
+    if not use or not use.get("id"):
+        return None
+    backend = use["id"]
+    result = {
+        "backend": backend,
+        "label": use.get("label") or backend,
+        "stages": [],
+        "second_vendor": None,
+        "selected_at_launch": backend in LISTED,
+        "stop": None,
+    }
+    try:
+        saved = (load or stage_choices.load)().get(backend) or {}
+    except ValueError as error:
+        result["stop"] = f"Your stage choices cannot be read: {error}"
+        return result
+    checks = vendor_checks(found, backend, listed, kept=tuple(saved)) if backend in ENGINES else None
+    if checks is not None:
+        result["second_vendor"] = {key: checks[key] for key in ("provider", "label", "roles")}
+    fallback = stage_choices.defaults(backend)
+    for role in stage_choices.ORDER:
+        stage = {"id": role, "label": stage_choices.LABELS[role], "tool": backend}
+        if role in saved:
+            stage.update(model=saved[role].get("model"), effort=saved[role].get("effort"), source="chosen")
+        elif checks is not None and role in checks["roles"]:
+            efforts = getattr(providers.resolve(checks["provider"]), "DEFAULT_REASONING_EFFORTS", None) or {}
+            stage.update(
+                tool=checks["provider"],
+                model=checks["roles"][role],
+                effort=efforts.get(role) or None,
+                source="second_vendor",
             )
-    return None
+        else:
+            stage.update(model=fallback[role]["model"], effort=fallback[role]["effort"] or None, source="default")
+        result["stages"].append(stage)
+    return result
+
+
+def routes_text(planned) -> str:
+    """The per-stage lines of ``routes``: one stage a line, its model, level and tool."""
+    lines = []
+    for stage in planned["stages"]:
+        level = f" at {stage['effort']}" if stage.get("effort") else ""
+        where = "" if stage["tool"] == planned["backend"] else f" on {planned['second_vendor']['label']}"
+        lines.append(f"  {stage['label']}: {stage['model']}{level}{where}")
+    return "\n".join(lines)
 
 
 def account_models(name):
@@ -424,9 +507,9 @@ def offer_stages(use, *, ask=input, choose=None, load=None, out=print) -> bool:
     return wanted and (choose or stages_cli.choose)(use["id"])
 
 
-def say_routes(use, *, stream=None, load=None, view=None):
+def say_routes(use, *, stream=None, load=None, view=None, found=None, listed=None):
     """Each stage's saved choice on the backend new runs use; without one, the route each role takes,
-    or where that backend's defaults are."""
+    or where that backend's defaults are, with each stage's model (``routes``)."""
     stream = stream or sys.stdout
     try:
         saved = (load or stage_choices.load)().get(use["id"])
@@ -440,7 +523,10 @@ def say_routes(use, *, stream=None, load=None, view=None):
     if use["id"] in LISTED:
         connections.say_routes(stream, provider=use["id"])
         return
-    print(f"Each role runs {use['label']}'s default model for it (docs/models.md#default-models).", file=stream)
+    print(f"Each role runs {use['label']}'s default model for it (docs/models.md#default-models):", file=stream)
+    planned = routes(found or [], use, listed, load=lambda: {})
+    if planned and planned["stages"]:
+        print(routes_text(planned), file=stream)
 
 
 def hub_note(installed, found, use) -> str | None:
@@ -502,7 +588,10 @@ def cli(argv=None) -> int:
         use = new_runs_use(found)
         if args.json:
             agents = [change.to_dict() for change in _agents()]
-            print(json.dumps({"version": 1, "backends": found, "new_runs_use": use, "agents": agents}))
+            planned = routes(found, use, account_models)
+            print(
+                json.dumps({"version": 1, "backends": found, "new_runs_use": use, "routes": planned, "agents": agents})
+            )
         else:
             print(text(found, use, account_models))
             changes = _agents()
@@ -540,5 +629,5 @@ def cli(argv=None) -> int:
             # The picker ends by listing every stage; nothing more to say.
             return 0
     if use is not None and use.get("id") is not None and not args.json:
-        say_routes(use)
+        say_routes(use, found=found, listed=account_models)
     return 0 if use is not None and use.get("id") is not None else 1

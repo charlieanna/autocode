@@ -1,1 +1,1 @@
-Work that is explicitly out of scope. May be empty; do not invent entries.
+Work that is explicitly out of scope, including an abstraction the change must not add. May be empty; do not invent entries.

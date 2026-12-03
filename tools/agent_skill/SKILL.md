@@ -40,6 +40,43 @@ add `--workspace PATH`. After a start, add `--run-dir RUN` with the `run_dir` it
 printed to every later step (for example `autocode agent-step status --run-dir RUN --wait 25`): once
 the workspace has an earlier run, a step without it is refused.
 
+## Set up AutoCode and its models
+
+Setting AutoCode up and choosing each stage's model is yours, not the person's: they
+should not have to answer a question about tools or models, and AutoCode asks none. Do it
+when the person asks you to set AutoCode up, before their first run, or when a start is
+refused because nothing is connected. One command reads everything; it asks nothing,
+launches no model and changes nothing:
+
+```sh
+autocode setup --json
+```
+
+- `backends`: each tool (Claude Code, Codex, Antigravity CLI `agy`, Gemini CLI, OpenCode,
+  Kilo). `connection_status` `credentials_present` means signed in. A tool that is not
+  installed has an `install_command`; a signed-out one has a `login` action whose
+  `next_command` follows `autocode`. Signing in to an account is the person's to do: give
+  them that command to run in their own terminal (it opens a browser or the tool's own
+  sign-in), and install a missing tool only when they ask you to.
+- `new_runs_use`: the tool a new run takes (a signed-in Claude Code first, then Codex,
+  then the others). `null`, or an `id` of `null` with a `reason`, means no run can start
+  yet (the command then exits 1): tell the person which one sign-in fixes it.
+- `routes.stages`: each stage's `tool`, `model`, `effort` and `source`: `default` (the
+  default stage models), `second_vendor` (a checking stage another vendor's
+  signed-in tool takes) or `chosen` (a choice the person saved). `routes.second_vendor`
+  names that tool, and `routes.stop` says why saved choices could not be read.
+
+Keep the defaults; they are AutoCode's own choice and need no flag: Opus 5.5 runs
+Requirements and the Planner, Sonnet 5.5 the Builder, and GPT-6.2 Sol on Codex the
+Plan Reviewer, Tester and Completion Reviewer, so another vendor checks the Builder's
+work. Without a Codex (ChatGPT) sign-in the checks go to Gemini 4 Neon on a signed-in
+`agy`, then Gemini CLI; with Claude Code alone, Fable 5.2 reviews the plan and Opus
+tests and completes. When `routes.second_vendor` is `null` and Codex or `agy` is
+installed but signed out, say that signing in to one of them has another vendor check
+the work. Change a stage only when the person names a model for it, with the
+`set.next_command` that `autocode stages list --json` shows for that stage. Then tell the
+person in one or two lines which tool runs which stages, and that they can start.
+
 ## Start
 
 Start only when the person asked for AutoCode: a run takes minutes and uses their
@@ -47,8 +84,8 @@ model account, so whether to use it is theirs to decide. A bug report, a request
 a change or *"check this before I merge"* that does not name AutoCode is yours to
 handle as you would without it: start no run and no check for it, and do not
 suggest one.
-Add no flags: AutoCode uses the account and models the person chose in
-`autocode setup`. Add engine or model flags after `--` only when the person
+Add no flags: AutoCode uses the routes `autocode setup --json` reports (AutoCode's
+defaults, or the person's saved choices). Add engine or model flags after `--` only when the person
 names them (for example `-- --engine codex`, `-- --engine agy`, or `-- --provider kilocode`).
 
 When the person asks to delegate a task to AutoCode, dispatch straight to
@@ -96,8 +133,10 @@ findings. When Requirements finds no open questions, unconfirmed assumptions or
 approach forks, the run advances straight into planning and stops at `approve_plan`
 while keeping spec-first protected acceptance tests.
 
-If the start is refused, show the person the reason and suggest `autocode doctor`,
-which names the fix for each problem.
+If the start is refused because no tool is signed in, read `autocode setup --json`
+([above](#set-up-autocode-and-its-models)) and tell the person the one sign-in that fixes it.
+For any other refusal, show the person the reason and suggest `autocode doctor`, which
+names the fix for each problem.
 
 The step returns at once: the run works in the background, and `working` is
 true until it stops. Tell the person in one line that AutoCode has started and
@@ -187,6 +226,30 @@ Then, by `needs.kind`:
   the person which answers you took. A question with an empty `proposed_default`
   is still theirs to answer. The plan is theirs to approve or change (`approve_plan`
   below): show it, say what it seems to leave out, and do not revise it yourself.
+
+  A question whose `id` starts with `route-` asks which model a stopped stage continues
+  on (its quota ran out or its provider refused). That is AutoCode's machinery, not the
+  person's decision: answer it yourself. AutoCode has already moved the stage to every
+  other signed-in tool it could, so read the stage's options with
+  `autocode stages list --run-dir RUN --json` (the stage whose `id` is `needs.route.role`;
+  an option on another tool is written `TOOL:MODEL`, its `tool` says which, and
+  `needs.route.candidates` names models that pass the launch rules) and take the first
+  one, in the order below, that is on a tool `autocode setup --json` shows
+  signed in and that the question or `explanation` does not name as spent: for a checking
+  stage (Plan Reviewer, Tester, Completion Reviewer) another vendor's tool than the
+  Builder's first (on a Claude Code run Codex, then `agy`, then Gemini CLI, then Claude
+  Code); for any other stage the run's own tool first. Take only a subscription
+  sign-in, never a model billed per token through an API key, which spends the person's
+  money. Pass it under `needs.resolver_token` and tell the person in one line which model
+  the stage moved to:
+
+  ```sh
+  autocode agent-step answer route-tester "codex:gpt-6.2-sol" --token TOKEN
+  ```
+
+  When no option fits (every signed-in tool is out of quota), or the answer is refused,
+  tell the person in one line that the stage waits for its quota to reset, with the reset
+  time the `explanation` names, and show `next_command` as the command that continues it.
 
   When the person takes the recommended answer, or only confirms ("yes", "that's
   right") a question that asks them to confirm what AutoCode understood, pass the
@@ -316,7 +379,8 @@ needs the person's approval like any other.
 ## Never
 
 - approve, revise, answer, continue, pause, resume, follow up or open a pull request
-  on your own judgment, or pick an option or a run mode for the person;
+  on your own judgment, or pick an option or a run mode for the person (a `route-`
+  question about a stopped stage's model, and setting up the models, are yours, above);
 - show raw approval or resolver tokens to the person;
 - edit files in the workspace before starting a run or while a run is working
   in it;

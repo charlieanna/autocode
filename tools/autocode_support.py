@@ -526,6 +526,10 @@ STABLE = {
 REVIEW_DECISIONS = prompts.get("fragments/support/astra-decisions.md")
 MILESTONE_POLICY = prompts.get("fragments/support/milestone-policy.md")
 COMMON = prompts.get("fragments/support/common.md")
+# Where simplification happens (owner decision 2026-12-03): the planning stages and the Builder
+# make the change small; the completion review only checks three objective kinds of bloat.
+SIMPLICITY = prompts.get("fragments/support/simplicity.md")
+BLOAT_CHECKS = prompts.get("fragments/autoreview/bloat-checks.md")
 
 
 def migrate_v1(state: Mapping[str, Any], run_dir, workspace, settings, schemas) -> RunState:

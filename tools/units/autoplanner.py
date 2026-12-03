@@ -198,6 +198,18 @@ OUT_OF_CHECKOUT_PROXY_RULE = prompts.get("fragments/autoplanner/out-of-checkout-
 # Builder asserted elapsed time, the test took 10.39 s on a loaded machine, and the run stopped after two retries
 # with correct billing code: no code change could make the criterion hold.
 NO_TIMING_RULE = prompts.get("fragments/autoplanner/no-timing-rule.md")
+# The stages that write or review the plan keep it small (owner decision 2026-12-03).
+SIMPLE_PLAN_RULE = prompts.get("fragments/autoplanner/simple-plan-rule.md")
+SIMPLE_PLAN_STAGES = (
+    "draft_plan",
+    "revise_plan",
+    "review_plan",
+    "finalize_plan",
+    "plan",
+    "plan_review",
+    "plan_revise",
+    "plan_finalize",
+)
 # A design job delivers documents only (autocode_test_cases.design_only), so it gets this instead of the
 # example-criteria rule, which made a live design run plan every criterion as a test and add tests/.
 DESIGN_DELIVERABLES_RULE = prompts.get("fragments/autoplanner/design-deliverables-rule.md")
@@ -1620,6 +1632,8 @@ def context(state: RunState, stage, state_path, *, response_schema=None):
         planning_policy += _draft_failure_correction_rule(stage, legacy=legacy)
     if stage != "requirements_gather":
         planning_policy += prompts.get("fragments/autoplanner/proof-reference-rule.md")
+    if stage in SIMPLE_PLAN_STAGES:
+        planning_policy += s.SIMPLICITY + SIMPLE_PLAN_RULE
     progressive_rule = (
         progressive_policy(stage, state)
         if stage
