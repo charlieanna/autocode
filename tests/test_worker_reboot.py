@@ -141,7 +141,8 @@ class RebootOracleTests(unittest.TestCase):
             with self.subTest(status=status, need=need):
                 before, after = snapshots()
                 after["view"].update(status=status, needs={"kind": need})
-                with self.assertRaisesRegex(AssertionError, "recovery boundary"):
+                # The refusal names what the view showed, so a failed guest run is diagnosable from its log.
+                with self.assertRaisesRegex(AssertionError, f'recovery boundary.*"status": "{status}"'):
                     guest.check_reboot(before, after)
 
     def test_a_paused_label_without_a_recovery_offer_is_not_a_pass(self):

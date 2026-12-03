@@ -114,7 +114,11 @@ def check_reboot(before: dict, after: dict) -> None:
         and bool(new["next_command"].strip())
     )
     retained = after["status"]["stale"] is True and new.get("next_command") is None
-    assert stopped or retained, "No honest recovery boundary or retained-attempt handoff was exposed"
+    observed = {key: new.get(key) for key in ("status", "needs", "next_command", "controller", "recovery")}
+    observed["stale"] = after["status"]["stale"]
+    assert stopped or retained, "No honest recovery boundary or retained-attempt handoff was exposed: " + json.dumps(
+        observed, default=str
+    )
 
 
 def handle() -> dict:

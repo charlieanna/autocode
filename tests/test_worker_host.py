@@ -1126,15 +1126,27 @@ class PersistentHost(unittest.TestCase):
         self.assertEqual(launched, [row["launch_id"] for row in self.launches()])
         self.assertEqual(files, {name: (self.workspace / name).read_bytes() for name in files})
         interrupted = reads[-1]
-        # The view offers the next step itself; nothing waits on the person. Taking that offer is #4394: it
-        # currently ends the chat in "cannot continue", so this case stops at the inspected interruption.
+        # The view offers the next step itself; nothing waits on the person.
         self.assertEqual("continue", (interrupted.get("needs") or {}).get("kind"), summary(interrupted))
+        # Taking that offer resumes the run (#4394): the lost Tester attempt runs again, nothing already
+        # finished is replayed, and the task completes. A hold not yet reached is lifted so it can't block.
+        for ready, _gate in self.gates.values():
+            ready.touch(exist_ok=True)
+        done = self.finish()
+        self.assertTrue((done.get("delivery") or {}).get("verified_complete"), summary(done))
+        finished = ("requirements_gather", "draft_plan", "review_plan", "builder")
+        self.assertEqual(
+            [self.stages(before).get(stage) for stage in finished],
+            [self.stages(done).get(stage) for stage in finished],
+            summary(done),
+        )
+        self.assertEqual(7, done["cost"]["cap_usd"])
+        self.assertEqual(19, done["planning_calls"]["cap"])
         self.matrix(
             "S5 worker loss during a provider attempt",
-            interrupted,
+            done,
             simulated=["the worker is lost by SIGKILL of the service's main process"],
             interrupted={key: interrupted.get(key) for key in ("status", "needs", "controller", "pause", "recovery")},
-            resume="not exercised: the offered continue ends the chat (#4394)",
             custody=self.custody(),
         )
 
