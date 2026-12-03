@@ -57,6 +57,14 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **A refused durable launch says why and leaves no receipt (#4380).** On a host whose user service manager
+  can't be reached, `autocode worker launch` and the client now name the reason and say the ordinary owned mode
+  still works, instead of only "Durable execution is unavailable". A refused request (no service manager, a stale
+  checkpoint, a destination that isn't fresh, a legacy run) no longer leaves a receipt that `worker launches`
+  listed as "do not replay", and a receipt that was received but never dispatched now says the current offer may
+  be submitted again. Repeating a request that was already dispatched still returns that launch, even while the
+  capability is refused. SSH disconnect, lost reply, two-session, worker-loss and unsupported-host cases now run
+  on the real-host CI job ([qualification](docs/bugs/2026-12-02-remote-cli-ssh-qualification.md)).
 - **The agent conformance check reads a phrase as words.** An agent that wrote "lines-only" or bolded the
   phrase no longer fails a check for "lines only"; a phrase with symbols, such as `--json`, must still appear as
   written ([Agent conformance](docs/agent-conformance.md)).

@@ -1049,6 +1049,10 @@ class PersistentHost(unittest.TestCase):
         self.assertEqual(revised["needs"], refreshed["needs"])
         self.assertNotIn("builder", self.stages(refreshed))
         self.assertEqual([], self.plan_approvals(refreshed))
+        # The refused request left no receipt behind for `worker launches` to list.
+        listed = self.launches()
+        self.assertTrue(listed)
+        self.assertEqual([1] * len(listed), [launch["dispatch_count"] for launch in listed])
         # Both sessions then approve the current plan at once: one transition, one build.
         command = actions.named(refreshed, self.run.workspace, self.run.run_dir)
         with ThreadPoolExecutor(2) as pool:
