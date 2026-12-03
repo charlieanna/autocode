@@ -30,6 +30,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CORE = [sys.executable, str(ROOT / "tools" / "autocode.py")]
+sys.path.insert(0, str(ROOT / "tools"))
+from autocode_agent_env import RUNNER_ONLY_ENV_VARS  # noqa: E402
+
 FORWARD = (
     "PATH",
     "XDG_CONFIG_HOME",
@@ -40,8 +43,10 @@ FORWARD = (
     "DBUS_SESSION_BUS_ADDRESS",
 )
 PREFIXES = ("AUTOCODE_", "LIVE_FIXTURE_")
-# Fixture controls stay on the client side of the connection.
-LOCAL = ("AUTOCODE_WORKER_SSH_CONFIG",)
+# Fixture controls stay on the client side of the connection, and so does what describes this local
+# process tree: a capture ancestry (AUTOCODE_CAPTURE_FAMILY) names a supervisor the remote command is
+# not a child of, which made its connection checks unprovable and refused every owned start.
+LOCAL = ("AUTOCODE_WORKER_SSH_CONFIG", *sorted(RUNNER_ONLY_ENV_VARS))
 LOST = 255
 
 
