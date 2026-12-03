@@ -25,6 +25,7 @@ try:
     from . import autocode_output_cap_recovery as output_cap_recovery
     from . import autocode_provider_recovery as provider_recovery
     from . import autocode_rate_limit_recovery as rate_limit_recovery
+    from . import autocode_read_only_drift as read_only_drift
     from . import autocode_resolver_recovery as resolver_recovery
     from . import autocode_resumed_context_recovery as resumed_context_recovery
     from . import autocode_route_recovery as route_recovery
@@ -37,6 +38,7 @@ except ImportError:
     import autocode_output_cap_recovery as output_cap_recovery
     import autocode_provider_recovery as provider_recovery
     import autocode_rate_limit_recovery as rate_limit_recovery
+    import autocode_read_only_drift as read_only_drift
     import autocode_resolver_recovery as resolver_recovery
     import autocode_resumed_context_recovery as resumed_context_recovery
     import autocode_route_recovery as route_recovery
@@ -85,6 +87,9 @@ RECOVERY_CHAIN = (
     ("capacity", _on_runtime("automatically_recover_capacity_stage")),
     ("timeout", _on_runtime("automatically_recover_timed_out_stage")),
     ("external_directory_denial", _on_runtime("automatically_recover_external_directory_denial")),
+    # A planning stage whose folder changed while it read it (a coding agent's edit) runs again on the
+    # current source, a bounded number of times, instead of asking the person to set it aside (#4300).
+    ("read_only_drift", _runtime_first(read_only_drift, "recover")),
     # A repeated incident's no-progress hold takes AutoCode's own one scoped retry, then ends the
     # run with its outcome recorded (#2485).
     ("no_progress", _runtime_first(resolver_recovery, "recover_no_progress")),

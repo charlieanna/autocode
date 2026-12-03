@@ -325,11 +325,11 @@ def approach_asks(state: RunState) -> bool:
 # A plain approval in the person's own words (#4301): every word is one of these, and one of the first set
 # says yes. Any other word ("but", "add", "no", a name) makes the answer a correction, as before.
 _APPROVING = frozenset(
-    "plan approve approved approves yes yep yeah y ok okay lgtm confirm confirmed correct proceed go good fine "
+    "plan approve approved approves yes yep yeah y ok okay lgtm confirm confirmed correct proceed go good fine "  # noqa: SIM905
     "great right sure matches perfect".split()
 )
 _ALSO = frozenset(
-    "use the proposed understanding and this that it looks look sounds please ahead with as is to on thanks thank "
+    "use the proposed understanding and this that it looks look sounds please ahead with as is to on thanks thank "  # noqa: SIM905
     "you all exactly s what i want start planning do so".split()
 )
 

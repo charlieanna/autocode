@@ -803,6 +803,8 @@ def requirements() -> list[dict]:
 def source_refs() -> list[str]:
     """AutoCode requires planning to cite real files once the workspace has any."""
     tracked = subprocess.run(["git", "ls-files"], capture_output=True, text=True).stdout.split()
+    if CONFIG.get("fault") == "host_edit_during_requirements" and Path("host_probe.txt").is_file():
+        tracked.append("host_probe.txt")  # the host agent's file is in the folder now
     return tracked[:8] or ["task"]
 
 
@@ -1954,6 +1956,12 @@ def report_for(stage: str, data: dict) -> dict:
             "conflicts": [],
             "proposed_reframes": [],
         }
+        if CONFIG.get("fault") == "host_edit_during_requirements":
+            # A coding agent beside AutoCode adds a file to the folder while Requirements reads it, once (#4300).
+            marker = Path.cwd() / ".autocode" / "fake-host-edited"
+            if not marker.exists():
+                marker.write_text("1")
+                (Path.cwd() / "host_probe.txt").write_text("written by the host agent\n")
         if CONFIG.get("fault") == "project_memory":
             return scripted_fault("project_memory_provider.py")["requirements"](report, data)
         if CONFIG.get("fault") == "clarifying_requirements":

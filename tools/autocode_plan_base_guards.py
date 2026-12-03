@@ -9,6 +9,10 @@ not work yet, so the criterion is a ``test:``, not a guard. The tests are looked
 test files and run on an original tree, by the runner the proof uses, and read through the proof's own name
 matching (``autocode_test_cases.match_cases``).
 
+A guard whose existing test only skips here is found the same way (#4459): a test that needs a host this
+one is not (a Linux systemd and SSH host, on a Mac) skips, a skipped test is no evidence, and the proof could
+never pass for it. The Planner is told before approval, instead of the run finding out at the proof.
+
 A guard naming a test the original code does not define is left alone: the Builder may write that test, and
 it passes on the original code when the behavior already works.
 
@@ -120,7 +124,8 @@ def _run(state: RunState, workspace: Path, base: str, files: list[str]) -> dict 
 
 
 def observe(state: RunState, body) -> list[dict]:
-    """Each guard whose existing test fails on the original code: id, test name, failing test ids and detail."""
+    """Each guard whose existing test fails, or only skips, on the original code here: id, test name, the
+    failing (or ``skipped``) test ids and detail."""
     cases = guards(body)
     where = state.get("workspace")
     if not cases or not where or not Path(where).is_dir() or test_cases.design_only(state):
@@ -156,9 +161,20 @@ def _observe(state: RunState, workspace: Path, base: str, cases: list[dict]) -> 
     named = [case for case in cases if case["id"] in defined]
     passed = test_cases.match_cases(named, list(results.get("passed") or []), framework=run["framework"])
     failed = test_cases.match_cases(named, list(results.get("failed") or []), framework=run["framework"])
+    skipped = test_cases.match_cases(named, list(results.get("skipped") or []), framework=run["framework"])
     found = []
     for case in named:
         cid = case["id"]
+        if skipped[cid] and not passed[cid] and not failed[cid]:
+            # #4459: a test this host skips (no systemd, no SSH server, another OS) can never pass here.
+            found.append(
+                {
+                    "id": cid,
+                    "test": case["test_name"],
+                    "skipped": skipped[cid],
+                    "detail": f"`{run['command']}` on this host skips {', '.join(skipped[cid])} (output {run['output']})",
+                }
+            )
         if failed[cid] and not passed[cid] and not any(test in setup for test in failed[cid]):
             found.append(
                 {
@@ -175,6 +191,32 @@ def _observe(state: RunState, workspace: Path, base: str, cases: list[dict]) -> 
 
 
 def question(found) -> dict:
+    ids = list(dict.fromkeys(row["id"] for row in found))
+    named = ", ".join(f"{row['id']} (guard: {row['test']})" for row in found)
+    if all(row.get("skipped") for row in found):
+        return {
+            "id": QUESTION_ID,
+            "kind": "plan_defect",
+            "category": "technical",
+            "delegable": True,
+            "convention_ref": "",
+            "question": (
+                f"{named} {'names a test that this host skips' if len(found) == 1 else 'name tests that this host skips'}, "
+                f"so the proof cannot show it here. Should {', '.join(ids)} guard a test that runs on this host, or "
+                "should the plan say the behavior cannot be proven on this host?"
+            ),
+            "why": (
+                "AutoCode ran each guard's existing test on the original code before approval: "
+                + "; ".join(row["detail"] for row in found)
+                + ". A skipped test is no evidence, so the regression proof cannot pass for it on this host."
+            ),
+            "options": [
+                "Guard a test that runs on this host",
+                "Say in the plan that this host cannot prove it",
+            ],
+            "proposed_default": "Guard a test that runs on this host",
+        }
+    found = [row for row in found if not row.get("skipped")]
     ids = list(dict.fromkeys(row["id"] for row in found))
     named = ", ".join(f"{row['id']} (guard: {row['test']})" for row in found)
     return {

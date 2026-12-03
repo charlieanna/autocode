@@ -160,10 +160,53 @@ def end(state: RunState, reason: str, evidence: dict[str, Any], *, at: str) -> N
         "actor": RUNNER_ACTOR,
         "outcome": ended,
         "applied_at": at,
+        # The AutoCode code that ended the run: a later version may resume it (reopen_cause, #4328).
+        "runner": util.runner_identity().get("commit"),
     }
     state.setdefault("applied_interventions", []).append(receipt)
     state["stop_intent"] = {"request_ids": [receipt["id"]], "applied_at": at, "actor": RUNNER_ACTOR}
     assert_stopped(state)
+
+
+def reopen_cause(state: RunState, *, runner: str | None, source_revision: str | None) -> str | None:
+    """Why a person's resume may reopen the run AutoCode ended itself (#4328), or None.
+
+    AutoCode ends a run (``end``) when it cannot get past a stop on its own. When the stop came from
+    AutoCode's own gate, or from the project or host, the person fixes that and resumes; before, the run
+    stayed ended and the work (3.7 h and $12.76 in #4328) had to start over. A resume reopens the run when
+    something it can observe has changed since the end: the AutoCode code (``runner``, its commit), or the
+    project's files (``source_revision`` against the source the last stage saw). With neither changed, the
+    same stop would only repeat, so the run stays ended. A person's own stop is never reopened.
+    """
+    receipt = applied_stop(state)
+    if not receipt or receipt.get("actor") != RUNNER_ACTOR:
+        return None
+    saved = state.get("runner")
+    ended = receipt.get("runner", saved.get("commit") if isinstance(saved, dict) else None)
+    if runner and ended and runner != ended:
+        return f"AutoCode changed since it ended this run ({ended[:12]} -> {runner[:12]})"
+    seen = next(
+        (row.get("source_revision") for row in reversed(state.get("stages") or []) if row.get("source_revision")), None
+    )
+    if source_revision and seen and source_revision != seen:
+        return "The project's files changed since AutoCode ended this run"
+    return None
+
+
+def reopen(state: RunState, cause: str, *, at: str) -> None:
+    """Set aside the stop AutoCode recorded, keeping it in the run's events, so the resume continues."""
+    receipt = applied_stop(state)
+    state["applied_interventions"] = [row for row in state.get("applied_interventions") or [] if row is not receipt]
+    if (state.get("stop_intent") or {}).get("request_ids") == [(receipt or {}).get("id")]:
+        state.pop("stop_intent", None)
+    state.setdefault("user_events", []).append(
+        {"kind": "run_reopened", "actor": "user_cli", "at": at, "reason": cause, "ended": receipt}
+    )
+    # The stage that could not finish runs again from here, with the approved plan and its evidence kept.
+    evidence = ((receipt or {}).get("outcome") or {}).get("evidence") or {}
+    stage = evidence.get("stage") if isinstance(evidence.get("stage"), str) else state.get("next_stage")
+    approved = (state.get("goal_contract") or {}).get("approval_status") == "approved"
+    run_status.running(state, "EXECUTING" if approved else "PLANNING", next_stage=stage)
 
 
 def assert_stopped(state: RunState) -> bool:

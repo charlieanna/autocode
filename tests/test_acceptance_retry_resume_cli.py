@@ -245,6 +245,50 @@ class RetainedRetryResumeCliTests(unittest.TestCase):
         util.atomic_json(self.run_dir / "state.json", self.state)
         self.assertEqual("resume to re-check the saved tests", self.run.status()["progress"]["needs_you"])
 
+    # #4328: a run AutoCode ended resumes once the code or the project changed since.
+    def ended_at_tester(self, runner):
+        state = util.read(self.run_dir / "state.json")
+        state[acceptance.KEY].pop("verification_retry")
+        state.update(status="RUNNING", phase="EXECUTING", next_stage="write_acceptance_tests")
+        state["stages"] = [
+            {
+                "stage": "write_acceptance_tests",
+                "source_revision": source_scope.snapshot(self.workspace, state)["revision"],
+            }
+        ]
+        core.stop_policy.end(
+            state, "A gate refused the change", {"stage": acceptance.STAGE}, at="2026-12-01T00:00:00+00:00"
+        )
+        state["applied_interventions"][-1]["runner"] = runner
+        util.atomic_json(self.run_dir / "state.json", state)
+
+    def test_resume_after_an_autocode_upgrade_runs_the_stage_that_ended(self):
+        self.ended_at_tester("0ldc0mm1t")
+        self.assertIn("--resume-paused", self.run.status()["next_command"])
+        with self.assertRaises(ReachedTesterLaunch):
+            self.run.resume_paused()
+        self.assertEqual(["write_acceptance_tests"], [row["stage"] for row in self.launches])
+        saved = util.read(self.run_dir / "state.json")
+        self.assertIsNone(core.stop_policy.applied_stop(saved))
+        reopened = [row for row in saved["user_events"] if row["kind"] == "run_reopened"]
+        self.assertIn("AutoCode changed since it ended this run", reopened[0]["reason"])
+        self.assertEqual("A gate refused the change", reopened[0]["ended"]["outcome"]["reason"])
+
+    def test_resume_after_the_project_changed_runs_the_stage_that_ended(self):
+        self.ended_at_tester(util.runner_identity().get("commit"))
+        (self.workspace / "greet.py").write_text("def greet(name):\n    return f'Hi, {name}'\n")
+        with self.assertRaises(ReachedTesterLaunch):
+            self.run.resume_paused()
+        self.assertEqual(["write_acceptance_tests"], [row["stage"] for row in self.launches])
+
+    def test_with_nothing_changed_the_run_stays_ended(self):
+        self.ended_at_tester(util.runner_identity().get("commit"))
+        self.assertIsNone(self.run.status()["next_command"])
+        self.run.resume_paused()
+        self.assertEqual([], self.launches)
+        saved = util.read(self.run_dir / "state.json")
+        self.assertEqual("could_not_finish", core.stop_policy.outcome(saved)["result"])
+
 
 if __name__ == "__main__":
     unittest.main()

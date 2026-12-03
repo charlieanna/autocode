@@ -811,6 +811,19 @@ class RequirementsReviewCliTests(unittest.TestCase):
         self.assertEqual("approve_plan", (view.get("needs") or {}).get("kind"), view.get("needs"))
         self.assertEqual(1, self.stages(run).count("requirements_gather"), self.stages(run))
 
+    def test_a_folder_edit_while_requirements_reads_it_runs_requirements_again(self):
+        # #4300: a host agent's edit during Requirements paused PAUSED_STALE_VALIDATION and asked the person
+        # to type --abandon-stage and --resume-paused.
+        self.scenario = dataclasses.replace(self.scenario, fake_fault="host_edit_during_requirements")
+        run, view = self.start(*JOINT)
+        self.assertEqual("approve_plan", (view.get("needs") or {}).get("kind"), view.get("stop_reason"))
+        state = json.loads((Path(run.run_dir) / "state.json").read_text())
+        gathered = [row for row in state["stages"] if row["stage"] == "requirements_gather"]
+        self.assertEqual([True, False], [bool(row.get("rejected")) for row in gathered])
+        reruns = [row for row in state["user_events"] if row.get("kind") == "read_only_drift_rerun"]
+        self.assertEqual(["requirements_gather"], [row["stage"] for row in reruns])
+        self.assertEqual(["host_probe.txt"], reruns[0]["changed_files"])
+
     def test_a_correction_runs_requirements_again_and_asks_again(self):
         run, view = self.start(*JOINT, "--spec-first")
         need, question = self.review_need(view)

@@ -1100,6 +1100,20 @@ def run_locked(
             and runner.autopilot.changed_code_rework.reconcile_false_changed_code_stop(state, workspace)
         ):
             runner.write_json(state_path, state)
+        if (
+            getattr(args, "resume_paused", False)
+            and runner.stop_policy.applied_stop(state)
+            and (
+                cause := runner.stop_policy.reopen_cause(
+                    state,
+                    runner=runner.util.runner_identity().get("commit"),
+                    source_revision=runner.source_scope.snapshot(workspace, state)["revision"],
+                )
+            )
+        ):
+            runner.stop_policy.reopen(state, cause, at=runner.util.now())
+            runner.write_json(state_path, state)
+            print(f"Resuming the run AutoCode ended: {cause}")
         if runner.stop_policy.applied_stop(state):
             return runner.stop_policy.refuse_before_configure(runner.write_json, state, state_path) or 0
         preload_denial = None

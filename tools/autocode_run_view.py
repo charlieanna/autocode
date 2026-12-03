@@ -1345,6 +1345,20 @@ def action(
     human_projection = resolver_human.projection(state) if human_projection is None else human_projection
     display_state = resolver_human.decision_state(state, human_projection)
     terminal = stop.applied_stop(state) is not None
+    if terminal and stop.reopen_cause(state, runner=util.runner_identity().get("commit"), source_revision=None):
+        # A newer AutoCode than the one that ended this run can run its stage again (#4328).
+        reopen_need = {"kind": "continue", "action": "--resume-paused"}
+        return {
+            "needs": reopen_need,
+            "pause_category": "autocode",
+            "pause_category_label": "AutoCode",
+            "next_command": pause_command.command(
+                reopen_need,
+                for_client=True,
+                run_dir=run_dir or state.get("run_dir"),
+                workspace=workspace or state.get("workspace"),
+            ),
+        }
     if terminal:
         category = pause_category.category(state.get("status"), {"reason": stop.stop_reason(state)})
         return {

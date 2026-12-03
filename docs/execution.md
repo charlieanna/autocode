@@ -1674,6 +1674,13 @@ stays the person's, made before the run starts. `PAUSED_BUILDER_RETRY_LIMIT`
 occurs only in saved runs from before this change; they keep the Investigator's
 diagnosis and the explicit `--resume-paused --retry-builder` operator flag.
 
+A run AutoCode ended this way is not ended for good (#4328). `--resume-paused` reopens it when something
+AutoCode can observe has changed since the end: the AutoCode code that ended it (its commit), or the
+project's files. The recorded outcome moves to the run's events (`run_reopened`, with the reason), and the
+stage that could not finish runs again with the approved plan and its evidence kept. With neither changed the
+resume is refused as before, since the same stop would only repeat. After an upgrade the status view names
+that resume as `next_command`. A person's own Stop is never reopened (`autocode_stop.reopen_cause`).
+
 ### Budget ownership and human escalation
 
 Budget limits are not all provider quota. New runs record whether each configured

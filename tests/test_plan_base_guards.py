@@ -95,6 +95,26 @@ class ObserveTests(WorkspaceCase):
         self.addCleanup(shutil.rmtree, output.parent, True)
         self.assertTrue(list((output.parent / "command-supervision").glob("*/supervision.json")))
 
+    def test_a_guard_whose_existing_test_this_host_skips_is_found(self):
+        # #4459: a test that needs a Linux systemd and SSH host skips on a Mac, so no proof can pass there.
+        (self.root / "tests" / "test_host.py").write_text(
+            "import unittest\n\n\nclass HostTest(unittest.TestCase):\n"
+            "    @unittest.skip('needs a systemd user manager')\n"
+            "    def test_worker_survives_restart(self):\n        pass\n"
+        )
+        git = ["git", "-C", str(self.root), "-c", "user.email=a@example.com", "-c", "user.name=a"]
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-qm", "host test"], check=True)
+        state = {**self.state(), "base_commit": "HEAD"}
+        draft = plan("guard: test_add", "guard: test_worker_survives_restart")
+        [skipped] = base_guards.observe(state, draft)
+        self.assertEqual(("C2", "test_worker_survives_restart"), (skipped["id"], skipped["test"]))
+        self.assertTrue(skipped["skipped"])
+        question = base_guards.defect(state, draft)
+        self.assertEqual(["C2"], plan_defects.named_parts(question, draft))
+        self.assertIn("this host skips", question["question"])
+        self.assertIn("Guard a test that runs on this host", question["options"])
+
     def test_nothing_is_observed_without_an_original_commit_or_guards(self):
         no_base = {**self.state(), "base_commit": None}
         self.assertEqual([], base_guards.observe(no_base, plan("guard: test_sub")))
