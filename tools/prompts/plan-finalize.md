@@ -9,4 +9,9 @@ Make it a substantial, coherent,
 executable milestone including related changes, tests, local fixes and evidence.
 If blocked with no safe first task, use kind=none and empty task strings/lists.
 Unresolved decisions MUST appear in open_blocking_questions, never silently become assumptions.
+Use kind="decision" only when the brief, saved user events and repository leave the choice open;
+when a finding's fix follows from the brief or existing tests (dropping an unrequested addition
+that breaks an existing test, or listing only a requested assertion update in supersedes with
+matching affected_paths, deliverables and permission_boundaries), apply it in contract when safe
+or emit kind="plan_defect" naming the affected criterion or milestone IDs for the Planner.
 There is no further debate round. The user must approve this exact plan before implementation.

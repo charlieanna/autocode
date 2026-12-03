@@ -363,6 +363,68 @@ class SettleTests(unittest.TestCase):
         plan["open_blocking_questions"][0]["kind"] = "plan_problem"
         self.assertFalse(resolver._validate_body(plan))
 
+    def test_contract_and_existing_test_reconciliation_questions_route_to_planner_not_person(self):
+        # #4498: PD6 (unrequested runner-option forwarding breaking an existing test) and PD7 (listing only
+        # a requested assertion update in supersedes/affected_paths/permission_boundaries) must never reach
+        # the person as plan-decision questions, and plan_defects.correction preserves why + brief/test guidance.
+        pd6_decision = {
+            "id": "PD6",
+            "question": (
+                "How will M1 and C1 handle tests/test_arena.py::test_worker_option_refusals_precede_child_launch, "
+                "which asserts that --max-stage-seconds=900 is refused?"
+            ),
+            "why": "tests/test_arena.py:428 asserts --max-stage-seconds=900 is refused as an unsupported option.",
+            "options": [
+                "Drop --max-stage-seconds forwarding so tests/test_arena.py::test_worker_option_refusals_precede_child_launch stays passing",
+                "Keep forwarding and list tests/test_arena.py::test_worker_option_refusals_precede_child_launch in supersedes",
+            ],
+            "proposed_default": "Drop --max-stage-seconds forwarding so tests/test_arena.py::test_worker_option_refusals_precede_child_launch stays passing",
+            "kind": "decision",
+            "category": "behavior",
+            "delegable": False,
+            "convention_ref": "",
+        }
+        current = state()
+        with self.assertRaisesRegex(ValueError, "Question PD6 asks the person how to reconcile"):
+            lifecycle.install_draft(current, draft(pd6_decision), origin="finalize_plan")
+
+        pd7_decision = {
+            "id": "PD7",
+            "question": "Should the sweep test be added to supersedes and permission_boundaries?",
+            "why": "The note format changed per Q3.",
+            "options": [
+                "Add the test to supersedes, deliverables and affected_paths",
+                "Leave the sweep note unchanged",
+            ],
+            "proposed_default": "Add the test to supersedes, deliverables and affected_paths",
+            "kind": "decision",
+            "category": "behavior",
+            "delegable": False,
+            "convention_ref": "",
+        }
+        with self.assertRaisesRegex(ValueError, "Question PD7 asks the person how to reconcile"):
+            lifecycle.install_draft(current, draft(pd7_decision), origin="finalize_plan")
+
+        # As plan_defect (even with category="behavior" and >=2 options), it settles to the Planner with `why`
+        # and brief/test guidance intact, and stalls to PAUSED_PLANNING_STALLED after MAX_DEFECT_ROUNDS rather
+        # than converting to a human decision.
+        pd6_defect = {**pd6_decision, "kind": "plan_defect"}
+        pd7_defect = {**pd7_decision, "kind": "plan_defect"}
+        lifecycle.install_draft(current, draft(pd6_defect, pd7_defect), origin="finalize_plan")
+        self.assertEqual(("RUNNING", "draft_plan"), (current["status"], current["next_stage"]))
+        settled = corrections(current)
+        self.assertEqual(["PD6", "PD7"], [row["question_id"] for row in settled])
+        self.assertIn("tests/test_arena.py:428 asserts --max-stage-seconds=900 is refused", settled[0]["text"])
+        self.assertIn("Drop any unrequested addition that breaks an existing test", settled[0]["text"])
+        self.assertIn("list only that test in supersedes", settled[0]["text"])
+        self.assertEqual(["goal_contract"], settled[1]["plan_parts"])
+
+        lifecycle.install_draft(current, draft({**pd6_defect, "id": "PD8"}), origin="finalize_plan")
+        self.assertEqual(("RUNNING", 2), (current["status"], plan_defects.settled_rounds(current)))
+        lifecycle.install_draft(current, draft({**pd6_defect, "id": "PD9"}), origin="finalize_plan")
+        self.assertEqual("PAUSED_PLANNING_STALLED", current["status"])
+        self.assertEqual([], current["pending_questions"])
+
 
 class FinalReviewTests(EpisodeCase):
     def test_the_final_plan_review_returns_a_plan_defect_to_the_planner(self):

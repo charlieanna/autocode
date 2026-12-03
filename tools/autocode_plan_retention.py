@@ -100,7 +100,10 @@ contract has no initial_task yet, include only the newly proposed contract.initi
 inside the reference object; it receives the ordinary task/permission checks. Return
 contract_changes=[] and conflict_resolutions=[] in that case. This reference
 satisfies instructions to return the final contract without rewriting it.
-If a concern remains unresolved, put it in contract.open_blocking_questions; the
+If a concern remains unresolved, put it in contract.open_blocking_questions (use
+kind="plan_defect" naming the affected criterion or milestone IDs when the fix follows from the
+brief, saved user events or existing tests so the Planner revises those fields; use
+kind="decision" only when the brief and repository leave the choice open); the
 runner retains existing obligations and makes the task non-executable. Never mark
 an unresolved concern resolved to use retention. The final reviewer does not
 rewrite permissions, milestones or the technical approach, and changes nothing the

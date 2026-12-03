@@ -79,6 +79,7 @@ try:
     from . import autocode_criterion_changes as criterion_changes
     from . import autocode_current_behavior as current_behavior
     from . import autocode_design_plan as design_plan
+    from . import autocode_efficiency as efficiency
     from . import autocode_finding_rescope as finding_rescope
     from . import autocode_findings as findings
     from . import autocode_goal_file as goal_file
@@ -144,6 +145,7 @@ except ImportError:
     import autocode_criterion_changes as criterion_changes
     import autocode_current_behavior as current_behavior
     import autocode_design_plan as design_plan
+    import autocode_efficiency as efficiency
     import autocode_finding_rescope as finding_rescope
     import autocode_findings as findings
     import autocode_goal_file as goal_file
@@ -590,6 +592,7 @@ def install_draft(state: RunState, body, *, origin, allow_legacy=False, changes=
             {"contract_revision": revision, "origin": origin, "merged": merges, "at": contract["created_at"]}
         )
     state["goal_contract"] = contract
+    efficiency.observe_plan_revision(state, previous, contract, record=record)
     if not body.get("open_blocking_questions"):
         auto_lane.commit(state, lane)
     if origin == "user_cli_edit" and (pending := state.pop("pending_report_repair", None)):

@@ -48,6 +48,18 @@ REASONS = (
     "duplicate_no_new_information",
     "unknown",
 )
+OBSERVATION_KINDS = ("activity", "repeat", "reuse", "suppressed", "scope_growth")
+_UNAUTHORED_PLAN_ORIGINS = frozenset(
+    {
+        "adaptive_review_approval",
+        "acceptance_tests_correction",
+        "bugfix_compact_draft",
+        "superseded_tests_correction",
+        "fail_first_milestone_merge",
+        "user_cli_edit",
+        "resolver_recommendation",
+    }
+)
 VISUAL_PREREQUISITE = (
     "UNKNOWN: no trusted current-bound visual acceptance projection from #250/#251 was supplied. "
     "Reported PASS, file hashes and captures are not acceptance."
@@ -84,7 +96,7 @@ def record_observation(
     try:
         if not isinstance(event_id, str) or not event_id:
             raise ValueError("An observation needs an exact event ID")
-        if kind not in ("activity", "repeat", "reuse", "suppressed") or category not in CATEGORIES:
+        if kind not in OBSERVATION_KINDS or category not in CATEGORIES:
             raise ValueError("Unknown observation kind/category")
         if reason is not None and reason not in REASONS:
             raise ValueError("Unknown repeat reason")
@@ -189,6 +201,131 @@ def observe_replay(state: RunState, replay, *, attempt_id):
                 started_at=schedule.get("started_at"),
                 finished_at=schedule.get("finished_at"),
             )
+
+
+def _cited_user_ids(body: dict) -> set[str]:
+    rows = [*(body.get("accepted_assumptions") or ()), *(body.get("delegated_decisions") or ())]
+    return {
+        str(row["answer_id"]).strip()
+        for row in rows
+        if isinstance(row, dict)
+        and row.get("basis") in ("user_answer", "delegated", "user_feedback")
+        and str(row.get("answer_id") or "").strip()
+    }
+
+
+def _user_event_times(state: RunState) -> dict[str, float]:
+    times: dict[str, float] = {}
+    for key in ("user_events", "brief_feedback"):
+        for row in _rows(state.get(key)):
+            if row.get("actor") not in (None, "user_cli"):
+                continue
+            stamp = _time(row.get("at"))
+            if stamp is None:
+                continue
+            for id_key in ("question_id", "id"):
+                ident = str(row.get(id_key) or "").strip()
+                if ident:
+                    times[ident] = max(times.get(ident, stamp), stamp)
+    return times
+
+
+def _had_user_scope_input(state: RunState, previous: dict, current: dict) -> bool:
+    prev_rev = previous.get("revision")
+    prefix = f"r{prev_rev}:" if prev_rev is not None else None
+    t0, t1 = _time(previous.get("created_at")), _time(current.get("created_at"))
+    for key in ("user_events", "brief_feedback"):
+        for row in _rows(state.get(key)):
+            if row.get("actor") not in (None, "user_cli"):
+                continue
+            if row.get("kind") not in (None, "answer", "brief_feedback", "goal_edit", "follow_up"):
+                continue
+            if prefix and str(row.get("contract_token") or "").startswith(prefix):
+                return True
+            event_at = _time(row.get("at"))
+            if t0 is not None and t1 is not None and event_at is not None and t0 < event_at <= t1:
+                return True
+    prev_body = _dict(previous.get("body"))
+    curr_body = _dict(current.get("body"))
+    added_refs = _cited_user_ids(curr_body) - _cited_user_ids(prev_body)
+    if added_refs:
+        event_times = _user_event_times(state)
+        if any(t0 is None or ref not in event_times or event_times[ref] > t0 for ref in added_refs):
+            return True
+    return False
+
+
+def _plan_scope_delta(state: RunState, previous: dict | None, current: dict | None) -> dict | None:
+    """Return scope-growth details when ``current`` only adds scope over ``previous`` without new person input (#4498)."""
+    prev, curr = _dict(previous), _dict(current)
+    if not prev or not curr or curr.get("origin") in _UNAUTHORED_PLAN_ORIGINS:
+        return None
+    prev_body, curr_body = _dict(prev.get("body")), _dict(curr.get("body"))
+    prev_cids = [str(row["id"]) for row in _rows(prev_body.get("acceptance_criteria")) if row.get("id")]
+    curr_cids = [str(row["id"]) for row in _rows(curr_body.get("acceptance_criteria")) if row.get("id")]
+    if not prev_cids or _had_user_scope_input(state, prev, curr):
+        return None
+    prev_mids = [str(row["id"]) for row in _rows(prev_body.get("milestones")) if row.get("id")]
+    curr_mids = [str(row["id"]) for row in _rows(curr_body.get("milestones")) if row.get("id")]
+    added_criteria = [cid for cid in curr_cids if cid not in set(prev_cids)]
+    removed_criteria = [cid for cid in prev_cids if cid not in set(curr_cids)]
+    added_milestones = [mid for mid in curr_mids if mid not in set(prev_mids)] if prev_mids else []
+    removed_milestones = [mid for mid in prev_mids if mid not in set(curr_mids)] if curr_mids else []
+    if not (added_criteria or added_milestones) or removed_criteria or removed_milestones:
+        return None
+    return {
+        "from_revision": prev.get("revision"),
+        "to_revision": curr.get("revision"),
+        "origin": curr.get("origin"),
+        "criteria_before": len(prev_cids),
+        "criteria_after": len(curr_cids),
+        "added_criteria": added_criteria,
+        "added_milestones": added_milestones,
+    }
+
+
+def observe_plan_revision(
+    state: RunState, previous: dict | None, current: dict | None, *, record: dict | None = None
+) -> bool:
+    """Record an efficiency observation when a planning revision only adds scope without new person input (#4498)."""
+    delta = _plan_scope_delta(state, previous, current)
+    if delta is None:
+        return False
+    info = _dict(record)
+    return record_observation(
+        state,
+        event_id=f"plan-scope:r{delta['from_revision']}->r{delta['to_revision']}",
+        kind="scope_growth",
+        category="planning",
+        reason="duplicate_no_new_information",
+        provenance=delta,
+        attempt_id=info.get("events") or info.get("output"),
+    )
+
+
+def _planning_revisions(state: RunState) -> dict:
+    """Project contract revision history and scope-only planning rounds (#4498)."""
+    contracts = [*_rows(state.get("contract_history"))]
+    current = state.get("goal_contract")
+    if isinstance(current, dict) and current not in contracts:
+        contracts.append(current)
+    counts = [
+        len([row for row in _rows(_dict(item.get("body")).get("acceptance_criteria")) if row.get("id")])
+        for item in contracts
+    ]
+    nonempty = [count for count in counts if count > 0]
+    rows = [
+        delta
+        for prev, curr in zip(contracts, contracts[1:], strict=False)
+        if (delta := _plan_scope_delta(state, prev, curr)) is not None
+    ]
+    return {
+        "revisions": len(contracts),
+        "initial_criteria": nonempty[0] if nonempty else None,
+        "final_criteria": counts[-1] if counts else None,
+        "scope_only_rounds": len(rows),
+        "rows": rows,
+    }
 
 
 def observe_prompt_budget(state: RunState, *, stage: str, metrics: dict | None) -> bool:
@@ -377,9 +514,7 @@ def _observations(state: RunState):
             observations.append(candidates[0])
             continue
         incomplete |= any(
-            row.get("kind") not in ("activity", "repeat", "reuse", "suppressed")
-            or row.get("category") not in CATEGORIES
-            for row in candidates
+            row.get("kind") not in OBSERVATION_KINDS or row.get("category") not in CATEGORIES for row in candidates
         )
         activities = [row for row in candidates if row.get("kind") in ("activity", "repeat")]
         observations.append(
@@ -394,8 +529,34 @@ def _observations(state: RunState):
             }
         )
         issues.append(f"Conflicting observation: {event_id}")
-    observations.extend(_waiting(state, {row.get("event_id") for row in observations}))
+    seen = {row.get("event_id") for row in observations}
+    observations.extend(_waiting(state, seen))
+    seen.update(row.get("event_id") for row in observations)
+    observations.extend(_planning_scope_observations(state, seen))
     return observations, issues
+
+
+def _planning_scope_observations(state: RunState, seen):
+    """Scope-only planning revision rounds derived from saved contracts so older runs are measured too (#4498)."""
+    rows = []
+    for delta in _planning_revisions(state)["rows"]:
+        event_id = f"plan-scope:r{delta['from_revision']}->r{delta['to_revision']}"
+        if event_id in seen:
+            continue
+        rows.append(
+            {
+                "event_id": event_id,
+                "kind": "scope_growth",
+                "category": "planning",
+                "reason": "duplicate_no_new_information",
+                "provenance": deepcopy(delta),
+                "attempt_id": None,
+                "finding_ids": [],
+                "started_at": None,
+                "finished_at": None,
+            }
+        )
+    return rows
 
 
 def _waiting(state: RunState, seen):
@@ -1084,6 +1245,7 @@ def summary(state: RunState, now=None, *, accounting=None, completion_current=No
             "suppressed_observed": sum(row.get("kind") == "suppressed" for row in observations),
             "scope": "Instrumented runner observations only; absence is not proof of zero uninstrumented repeats",
         },
+        "planning_revisions": _planning_revisions(state),
         "observations": deepcopy(observations),
         "issues": [*measured["issues"], *issues],
     }

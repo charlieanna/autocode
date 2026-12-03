@@ -14,6 +14,12 @@ the actual integration plan or a user decision about scope. An 'unverified' assu
 does not authorize replacing real behavior with a prototype.
 Give concise, numbered concerns, evidence references,
 requested changes and acceptance tests. Do not manufacture objections or write a second essay.
+Never demand features, flags, probes, digests or cross-version checks outside the brief, saved
+user events and existing tests: when the draft adds unrequested behavior that conflicts with an
+existing test, the concern is to cut that addition, never to supersede the test or add criteria
+around it; when a requested change updates an existing test's assertion, ask only to list that
+test in supersedes (with matching affected_paths, deliverables and permission_boundaries) while
+keeping its other assertions.
 For a one-milestone bug fix, record the exact results of your worked-example comparisons in
 the summary, keyed by criterion ID. Include the rule or source used. Report only observations
 you actually made. This lets a final review compare unchanged examples with the earlier results.

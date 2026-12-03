@@ -508,6 +508,35 @@ class DraftPlanPromptTrimmingAndCompactionTests(unittest.TestCase):
             )
             self.assertTrue(any("Question Q-read-forms cannot reach the person" in err for err in beh_errs), beh_errs)
 
+            # Decision questions asking how to reconcile existing tests or contract bookkeeping are refused (#4498).
+            reconcile_body = copy.deepcopy(bad_q_body)
+            reconcile_body["open_blocking_questions"] = [
+                {
+                    "id": "PD6",
+                    "kind": "decision",
+                    "category": "behavior",
+                    "question": "How should the plan handle tests/test_parser.py::test_refuses_unknown_flag?",
+                    "why": "Adding an unrequested flag breaks the existing refusal test",
+                    "options": [
+                        "Drop the unrequested flag so tests/test_parser.py::test_refuses_unknown_flag stays passing",
+                        "Keep the flag and list tests/test_parser.py::test_refuses_unknown_flag in supersedes",
+                    ],
+                    "proposed_default": "Drop the unrequested flag so tests/test_parser.py::test_refuses_unknown_flag stays passing",
+                }
+            ]
+            with self.assertRaisesRegex(ValueError, "Question PD6 asks the person how to reconcile"):
+                lifecycle.validate_body(state, reconcile_body)
+            rec_errs = report_check.check_report(
+                json.dumps(
+                    {
+                        "contract": reconcile_body,
+                        "decisions": [{"concern_id": "C1", "resolved": False, "rationale": "r"}],
+                    }
+                ),
+                spec=spec,
+            )
+            self.assertTrue(any("Question PD6 asks the person how to reconcile" in err for err in rec_errs), rec_errs)
+
     def test_draft_plan_report_check_normalizes_not_applicable_progressive_and_catches_invalid_two_slice_proposal(self):
         with tempfile.TemporaryDirectory() as directory:
             workspace = Path(directory)

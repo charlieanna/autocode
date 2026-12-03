@@ -456,6 +456,16 @@ class RenderedPromptTests(unittest.TestCase):
                     self.assertNotIn(support.SIMPLICITY, prompt)
         self.assertEqual((7, 14, 40), (builder, review, planning))
         self.assertIn("scope_exclusions", planner.SIMPLE_PLAN_RULE)
+        self.assertIn("never demands new features, flags, probes, digests or criteria", planner.SIMPLE_PLAN_RULE)
+        for stage, needle in (
+            ("review_plan", "the concern is to cut that addition, never to supersede the test"),
+            ("revise_plan", "cut unrequested additions\nthat conflict with existing tests"),
+            (
+                "finalize_plan",
+                'Use kind="decision" only when the brief, saved user events and repository leave the choice open',
+            ),
+        ):
+            self.assertIn(needle, rendered_cases()[f"planning/{stage}/ordinary"])
         bloat = support.BLOAT_CHECKS
         for trigger in ("nothing uses or can reach", "outside the approved plan", "duplicates an existing"):
             self.assertIn(trigger, bloat)
