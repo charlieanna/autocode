@@ -40,6 +40,13 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Changed
 
+- **Simplification moves upstream of the completion review (owner decision 2026-12-03).** The Planner,
+  Plan Reviewer and Builder read one simplicity rule (fewest files, no single-use helpers, no unrequested
+  shims, fallbacks, wrappers, flags or speculative error handling); the planning stages name tempting
+  abstractions in `scope_exclusions`, and the Builder strips its own diff and reruns its checks before the
+  Tester. The Completion Reviewer stays read-only and sends work back for size only on unused or
+  unreachable added code, a new file, flag or abstraction outside the plan, or a helper that duplicates an
+  existing utility; a view that code could be simpler is never blocking.
 - **New default models for each stage (owner decision 2026-12-02).** With nothing chosen, Requirements runs Opus 5.5
   at medium, the Planner, Resolver and per-task Planner Opus 5.5 at high, and the Builder Sonnet 5.5 at medium. The
   Plan Reviewer (high), Tester (medium) and Completion Reviewer (high) run GPT-6.2 Sol on a signed-in Codex, else
