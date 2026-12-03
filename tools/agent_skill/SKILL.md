@@ -65,6 +65,11 @@ autocode setup --json
   default stage models), `second_vendor` (a checking stage another vendor's
   signed-in tool takes) or `chosen` (a choice the person saved). `routes.second_vendor`
   names that tool, and `routes.stop` says why saved choices could not be read.
+- `agents`: whether Claude Code, Codex and Cursor already have AutoCode's skill and MCP
+  server. You are already running from this skill, so nothing there is needed for the
+  person's task. When an entry is `missing` or `outdated`, say in one line that running
+  `autocode setup` in their own terminal adds it after asking them once. Do not run the
+  `command` it lists or edit an agent's configuration yourself.
 
 Keep the defaults; they are AutoCode's own choice and need no flag: Opus 5.5 runs
 Requirements and the Planner, Sonnet 5.5 the Builder, and GPT-6.2 Sol on Codex the
@@ -386,5 +391,8 @@ needs the person's approval like any other.
   in it;
 - change or commit in a run's worktree or on its branch, even after it completes:
   report what you find, and a fix is a follow-up or a new task the person asks for;
+- import AutoCode's Python modules, run its source files or read its private run state to
+  do what no step offers: use only the `autocode` commands this skill names, and tell the
+  person what is missing;
 - run `autocode` commands that make the person's decisions (`--approve-goal`,
   `--answer`, `--resume-paused`, ...) unless the person asked you to run that exact command.

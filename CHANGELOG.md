@@ -18,6 +18,9 @@ PR template asks for an entry here; a change without one is incomplete.
   sign-in they need, and answer a stopped stage's `route-` question itself on a signed-in subscription. Setup
   also names the backend the runner takes (a signed-in Claude Code, then Codex, before OpenCode) instead of
   OpenCode first (#4440).
+- **The skill says what an agent does with setup's `agents` list.** It reports a coding agent without
+  AutoCode in one line and leaves adding it to `autocode setup` in the person's terminal; it never runs the
+  listed command, edits an agent's config or imports AutoCode's modules to do what no step offers.
 - **A repeated regression proof is reused (#4381).** A retried Tester on an unchanged candidate reuses the
   saved PASS proof on any runtime the base-suite cache trusts (a global interpreter, Go, npm), not only an
   isolated virtualenv, and on a feature whose new test cannot load on the original code; one rule,
