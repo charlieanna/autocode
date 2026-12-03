@@ -105,7 +105,11 @@ PR template asks for an entry here; a change without one is incomplete.
 - **A durable run whose worker was lost can now be reconciled (#4380).** After the worker stopped
   mid-stage, the status view offered `--reconcile-only`, but taken through `worker launch` the action was
   refused ("--reconcile-only requires a saved run and cannot combine with other actions or settings")
-  because the durable envelope adds its own `--worker-receipt`, so the run could not continue.
+  because the durable envelope adds its own `--worker-receipt`, so the run could not continue. Once
+  reconciled, the interrupted read-only attempt (a Tester or review) was still not accepted as stopped,
+  because the service manager ends the keeper with the rest of the unit before it can record the stop, and
+  the chat ended in "AutoCode cannot continue this chat" (#4394). The unit's absence is now that proof,
+  as a host restart already was, and the run continues with a fresh attempt.
 
 - **`agent-step revise` and MCP `revise_plan` work at pauses that offer `--feedback` to revise the plan (#4496).** `autocode_chat_view` now offers `chat.input` (`--feedback`) uniformly across all admitted `PLAN_FEEDBACK_PAUSES` (`PAUSED_ACCEPTANCE_TESTS`, `PAUSED_DESIGN_CONFLICT`, `PAUSED_PLANNING_STALLED`, `PAUSED_PLANNING_BUDGET`, and repairable `PAUSED_COMPONENT_PLAN`), and `autocode_agent_step` reads that one view offer alongside `approve_plan` so `agent-step revise` and `autocode_respond(action="revise_plan")` revise the plan and advance to a new approval instead of forcing raw CLI fallback, while continuing to refuse open-question (`answer`), plain `continue`, and non-feedback operational stops.
 - **Report syntax normalization, Tester rejection triage, `guard:` preservation, and regression baseline bounds (#4462, #4448, #4458, #4457).**

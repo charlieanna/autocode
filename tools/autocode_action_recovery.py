@@ -135,6 +135,10 @@ def reconcile_checkpoint(runner, args, parser, state: RunState, state_path, run_
         )
     except ValueError as error:
         parser.error(str(error))  # Refusal must not overwrite a still-running checkpoint.
+    if reconciliation.durable_service_gone(execution_inspection):
+        # The durable service that ran the attempt is gone. Its manager removes a unit only once its control
+        # group is empty, so every process the attempt started has ended, though none lived to record it.
+        fresh = {**fresh, "service_ended": True}
     if interrupted_review.settle(runner, state, run_dir, workspace, fresh):
         print("Stopped read-only attempt archived; the run can continue under its saved limits and model choices.")
         return 0

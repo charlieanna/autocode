@@ -156,6 +156,20 @@ class InterruptedReviewTests(unittest.TestCase):
         self.assertEqual("host_restart", self.state["recovery_context"]["cleanup_evidence"]["kind"])
         self.assertIn("machine restarted", history.project(self.state)[-1]["detail"])
 
+    def test_an_ended_durable_service_settles_an_armed_read_only_attempt(self):
+        # The service manager stopped the lost worker's unit and every process in it, the keeper included, so
+        # nothing recorded the stop: the unit's absence is the cleanup (#4394, #4380 S5 on the real host).
+        self.fresh["receipt"].update(phase="armed", cause=None)
+        self.assertIsNone(recovery.proof(self.state, self.workspace, self.fresh))
+        self.state["execution"] = {"mode": "durable_local", "launch_id": "lost", "boot_id": "boot"}
+        gone = {"checked": True, "present": False, "boot_matches": True}
+        with patch("autocode_worker_binding.observation", return_value=gone):
+            self.assertEqual(0, self.reconcile())
+        self.assertEqual("RUNNING", self.state["status"])
+        self.assertNotIn("active_stage", self.state)
+        self.assertEqual("durable_service", self.state["recovery_context"]["cleanup_evidence"]["kind"])
+        self.assertIn("background service that ran the attempt has ended", history.project(self.state)[-1]["detail"])
+
     def test_a_host_restart_does_not_override_other_recovery_boundaries(self):
         self.fresh["receipt"].update(phase="armed", cause=None)
         self.fresh["boot_ended"] = True

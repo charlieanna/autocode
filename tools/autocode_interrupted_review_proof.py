@@ -75,7 +75,9 @@ def proof(state: RunState, workspace, inspection):
     )
     # A host restart ends the attempt with every process it started, whatever its receipt last said.
     host_restarted = isinstance(inspection, dict) and inspection.get("boot_ended") is True
-    if not (keeper_clean or family_clean or host_restarted) or not all(
+    # The durable service that owned the attempt is gone, and its control group with it.
+    service_ended = isinstance(inspection, dict) and inspection.get("service_ended") is True
+    if not (keeper_clean or family_clean or host_restarted or service_ended) or not all(
         fresh[role]["checked"] and fresh[role]["alive"] is False for role in liveness.ROLES
     ):
         return None
@@ -97,6 +99,8 @@ def proof(state: RunState, workspace, inspection):
             else {"kind": "supervisor", "receipt": supervision["receipt"]}
             if keeper_clean
             else {"kind": "host_restart", "receipt": supervision["receipt"]}
+            if host_restarted
+            else {"kind": "durable_service", "receipt": supervision["receipt"]}
         )
         return {"source": current, "launch_binding": binding, "receipt": receipt, "cleanup": cleanup}
     except (KeyError, OSError, ValueError, TypeError, util.Paused):
