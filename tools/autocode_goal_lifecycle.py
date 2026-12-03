@@ -229,7 +229,9 @@ def validate_body(state: RunState, body, *, ready=False, allow_legacy=False, ori
                 if isinstance(row, dict) and row.get("id") and row.get("status") != "resolved"
             }
         )
-        if refused := plan_defects.question_refusal(body, exempt=exempt):
+        if refused := plan_defects.question_refusal(
+            body, exempt=exempt, greenfield=assumption_ledger.verifier(state, None)("") is None
+        ):
             raise ValueError(refused)
     criteria = body["acceptance_criteria"]
     milestones = body.get("milestones", [])

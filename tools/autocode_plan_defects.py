@@ -114,7 +114,7 @@ def is_human_decision_capable(question: dict) -> bool:
     return len(options) >= 2 and bool(str(question.get("proposed_default") or "").strip())
 
 
-def question_refusal(body, *, exempt: set[str] | frozenset[str] = frozenset()) -> str | None:
+def question_refusal(body, *, exempt: set[str] | frozenset[str] = frozenset(), greenfield: bool = False) -> str | None:
     """Refuse non-plan_defect questions that lack options/defaults or expose internal milestones when ``milestones=[]`` (#4468, #4476, #4482)."""
     if not isinstance(body, dict):
         return None
@@ -138,7 +138,9 @@ def question_refusal(body, *, exempt: set[str] | frozenset[str] = frozenset()) -
             options = [str(opt).strip() for opt in (question.get("options") or []) if str(opt).strip()]
             default = str(question.get("proposed_default") or "").strip()
             convention_ref = str(question.get("convention_ref") or "").strip()
-            tech_settleable = question.get("category") == "technical" and bool(default) and bool(convention_ref)
+            tech_settleable = (
+                question.get("category") == "technical" and bool(default) and (bool(convention_ref) or greenfield)
+            )
             if not (tech_settleable or len(options) >= 2):
                 if question.get("category") == "technical":
                     return (
@@ -157,7 +159,7 @@ def question_refusal(body, *, exempt: set[str] | frozenset[str] = frozenset()) -
 
 
 def already_settled_id(state: RunState, question_id: str) -> bool:
-    """Whether ``question_id`` was already settled as a plan defect since the person's last input."""
+    """Whether ``question_id`` (or an unkeyed legacy plan defect) was already settled since the person's last input."""
     for event in reversed(state.get("user_events") or []):
         if not isinstance(event, dict):
             continue
@@ -166,7 +168,7 @@ def already_settled_id(state: RunState, question_id: str) -> bool:
         if (
             event.get("kind") == "technical_decision"
             and event.get("settled_as") == KIND
-            and event.get("question_id") == question_id
+            and event.get("question_id") in (question_id, None, "")
         ):
             return True
     return False

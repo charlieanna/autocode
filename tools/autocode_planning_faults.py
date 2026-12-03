@@ -184,7 +184,9 @@ def _check_body_structure(contract: dict[str, Any], ctx: dict[str, Any], errors:
         | set(ctx.get("deferred_obligation_ids") or ())
         | set(plan_defects.SINGLE_ROUND_IDS)
     )
-    if refused := plan_defects.question_refusal(contract, exempt=exempt_qids):
+    if refused := plan_defects.question_refusal(
+        contract, exempt=exempt_qids, greenfield=not ctx.get("has_inventory", True)
+    ):
         errors.append(refused)
     if not questions and not criteria and "acceptance_criteria" in contract:
         errors.append("Each required criterion needs a stable ID, behavior and verification method")
