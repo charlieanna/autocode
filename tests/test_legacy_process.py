@@ -294,6 +294,41 @@ class ExactArgvTests(unittest.TestCase):
             with self.subTest(argv=argv):
                 self.assertTrue(legacy.not_a_runner(argv))
 
+    def test_subcommands_that_run_no_stage_cannot_reach_the_controller(self):
+        # RUNS_NO_STAGE is read as a viewer by the duplicate-runner scan. Each listed module's whole import
+        # graph must stay clear of the controller and the main runner, so none can run a stage in-process.
+        import ast
+
+        import autocode_subcommands as subcommands
+
+        tools = Path(legacy.__file__).resolve().parent
+
+        def imported(module):
+            path = tools / (module + ".py")
+            names = set()
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Import):
+                    names.update(alias.name.split(".")[-1] for alias in node.names)
+                elif isinstance(node, ast.ImportFrom):
+                    names.update([node.module.split(".")[-1]] if node.module else [])
+                    names.update(alias.name for alias in node.names)
+            return {name for name in names if (tools / (name + ".py")).exists()}
+
+        for command in sorted(subcommands.RUNS_NO_STAGE):
+            with self.subTest(command=command):
+                seen, pending = set(), [subcommands.SUBCOMMANDS[command]]
+                while pending:
+                    module = pending.pop()
+                    if module not in seen:
+                        seen.add(module)
+                        pending.extend(imported(module))
+                self.assertFalse({"autocode", "autopilot"} & seen, sorted(seen))
+        entry = ["/usr/bin/python3", "-Bu", "/ws/autocode.py"]
+        self.assertTrue(legacy.not_a_runner([*entry, "worker", "launches", "--workspace", "/ws", "--run-dir", "/r"]))
+        self.assertTrue(legacy.not_a_runner([*entry, "worker", "launch", "--run-dir", "/r", "--", "--run-dir", "/r"]))
+        self.assertFalse(legacy.not_a_runner([*entry, "worker", "execute", "--receipt", "/r.json"]))
+        self.assertFalse(legacy.not_a_runner([*entry, "--run-dir", "/r", "--approve-goal", "-"]))
+
     def test_runners_and_ambiguous_interpreter_calls_keep_the_ps_verdict(self):
         for argv in (
             [],
@@ -442,6 +477,34 @@ class LiveProcessGuardTests(unittest.TestCase):
         legacy.assert_no_legacy_process(self.run, self.workspace)
         writer = self.hold(sys.executable, str(self.autocode), *self.paths)
         self.assert_busy(writer)
+
+    def test_reconnecting_worker_commands_do_not_block_the_controller_they_wait_for(self):
+        # A person reconnecting over SSH lists the run's launches, or repeats a launch whose reply was lost,
+        # while the dispatched controller starts. The controller's scan read those commands as runners,
+        # refused with "Existing run process ... is active", and the launch never bound (#4380).
+        workspace, run = str(self.workspace), str(self.run)
+        self.hold(sys.executable, str(self.autocode), "worker", "launches", "--workspace", workspace, "--run-dir", run)
+        self.hold(
+            sys.executable,
+            str(self.autocode),
+            "worker",
+            "launch",
+            "--workspace",
+            workspace,
+            "--run-dir",
+            run,
+            "--checkpoint",
+            "-",
+            "--",
+            "--run-dir",
+            run,
+            "--approve-goal",
+            "-",
+        )
+        self.hold(sys.executable, str(self.autocode), "runs", "--json")
+        legacy.assert_no_legacy_process(self.run, self.workspace)
+        executing = self.hold(sys.executable, str(self.autocode), "worker", "execute", "--receipt", run + "/r.json")
+        self.assert_busy(executing)
 
     def test_path_first_status_observer_does_not_block_a_writer(self):
         self.hold(sys.executable, str(self.autocode), *self.paths, "--status", "--json")

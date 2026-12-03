@@ -77,6 +77,15 @@ SUBCOMMANDS = {
     "mcp": "autocode_mcp",
     "agent-step": "autocode_agent_step",
 }
+# Subcommands that read, list or dispatch runs and never run a stage in their own process: a run's
+# duplicate-runner scan reads a process running one as a viewer, as it reads the client commands
+# (autocode_legacy_process.not_a_runner). A person reconnecting runs them against a run whose controller
+# may be starting; read as runners, `worker launches --run-dir RUN` and a repeated `worker launch` refused
+# that controller, and the launch never bound (#4380). STAGE_ACTIONS names the one action that becomes a
+# runner: `worker execute` replaces itself with the task's controller. tests.test_legacy_process checks
+# that none of these modules can import the controller or the main runner.
+RUNS_NO_STAGE = frozenset({"worker", "runs", "modes", "stages", "events", "wait", "board", "worktrees"})
+STAGE_ACTIONS = {"worker": frozenset({"execute"})}
 # A few existing entry points consume sys.argv rather than an argv parameter.
 ENTRY_FUNCTIONS = {"issue": "main", "arena": "main"}
 SYS_ARGV_COMMANDS = frozenset({"unattended"})

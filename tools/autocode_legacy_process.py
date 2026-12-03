@@ -14,8 +14,10 @@ import time
 from pathlib import Path
 
 try:
+    from .autocode_subcommands import RUNS_NO_STAGE, STAGE_ACTIONS
     from .autocode_util import Paused, read, redact
 except ImportError:
+    from autocode_subcommands import RUNS_NO_STAGE, STAGE_ACTIONS
     from autocode_util import Paused, read, redact
 
 try:
@@ -214,14 +216,15 @@ def not_a_runner(argv):
     a Python program other than AutoCode whose arguments merely carry a runner
     command line (a launcher, a terminal holder, a test harness), and a client
     command (CLIENT_COMMANDS: `autocode chat`, `agent-step`, `mcp`), which starts
-    its own `autocode` child for every action and so is a viewer of the run. Anything else, including `python -c`,
-    `python -m` and an unknown interpreter switch, is left to the ps verdict.
+    its own `autocode` child for every action and so is a viewer of the run, or a subcommand that only
+    reads, lists or dispatches runs (autocode_subcommands.RUNS_NO_STAGE, such as `worker launches`).
+    Anything else, including `python -c`, `python -m` and an unknown interpreter switch, is left to the ps verdict.
     """
     if not argv:
         return False
     args = _entry_arguments(argv)
     if args is not None:
-        return (bool(args) and args[0] in CLIENT_COMMANDS) or _readonly_runner_argv(argv)
+        return _runs_no_stage(args) or _readonly_runner_argv(argv)
     name = os.path.basename(argv[0])
     index = 1
     if _python_interpreter(name):
@@ -235,6 +238,15 @@ def not_a_runner(argv):
         if script not in RUNNER_SCRIPTS:
             return not any(runner in script for runner in RUNNER_SCRIPTS)
     return False
+
+
+def _runs_no_stage(args):
+    """A client command, or a subcommand that only reads, lists or dispatches runs (RUNS_NO_STAGE)."""
+    if not args:
+        return False
+    if args[0] in CLIENT_COMMANDS:
+        return True
+    return args[0] in RUNS_NO_STAGE and not (args[1:2] and args[1] in STAGE_ACTIONS.get(args[0], ()))
 
 
 def _exact_argv(pid, command):

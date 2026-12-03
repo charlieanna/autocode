@@ -65,6 +65,11 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **Reconnecting to a durable run no longer stops its controller from starting (#4467).** A person who listed
+  a run's launches (`worker launches`) or repeated a launch whose reply was lost, while the dispatched controller
+  started, had that command read as a second runner: the controller refused with "Existing run process ... is
+  active" and the launch never bound. Subcommands that only read, list or dispatch runs are now read as viewers,
+  as the chat and agent clients already were; `worker execute`, which becomes the controller, is still a runner.
 - **A refused durable launch says why and leaves no receipt (#4380).** On a host whose user service manager
   can't be reached, `autocode worker launch` and the client now name the reason and say the ordinary owned mode
   still works, instead of only "Durable execution is unavailable". A refused request (no service manager, a stale
