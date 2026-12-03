@@ -46,7 +46,10 @@ produced instead.
   said only "Durable execution is unavailable; no launch was attempted", and every refused request
   (unavailable capability, stale checkpoint, non-fresh destination, legacy runtime) left a
   `prepared` receipt that `worker launches` listed with "do not replay this request" (S4's stale
-  approval left one too). Fixed on this branch through AutoCode (see the pull request).
+  approval left one too). Fixed through AutoCode (run `20261202-113805-agent-3ee390`): `worker
+  launch` reconciles an identical dispatched request first, then checks the destination, checkpoint,
+  runtime and capability before it writes anything, and a refusal names the host's reason and says
+  the owned mode still works. S4 and S6 now assert that a refusal leaves no receipt.
 - **A received request that was never dispatched said "do not replay".** Fixed in the same change:
   such a receipt now says it was not dispatched and the current offer may be submitted again.
 - **A lost durable worker ends the chat (#4394).** Inspection is right, but the offered continue
