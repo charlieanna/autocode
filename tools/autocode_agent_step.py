@@ -1352,7 +1352,7 @@ def main(argv: list[str] | None = None, *, step_type: Callable[..., AgentStep] =
                 context=context,
                 wait=arguments.wait,
                 conversation=conversation,
-                issue=arguments.issue,
+                **({"issue": arguments.issue} if arguments.issue is not None else {}),
             )
         elif arguments.step == "status":
             result = step.status(full=arguments.full, wait=arguments.wait)

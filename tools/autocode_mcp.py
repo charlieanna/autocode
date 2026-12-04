@@ -381,7 +381,7 @@ def _start(step: agent_step.AgentStep, arguments: dict) -> dict:
         context=_text(arguments, "context"),
         wait=_seconds(arguments),
         conversation=_text(arguments, "conversation"),
-        issue=_text(arguments, "issue"),
+        **({"issue": _text(arguments, "issue")} if "issue" in arguments else {}),
     )
 
 
