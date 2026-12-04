@@ -624,20 +624,40 @@ def replay(state: RunState, workspace, out, scratch_run, *, timeout, run_check=N
             result["undetermined"] = undetermined
         if support:
             result["test_support"] = support
-        if (
-            replaced
-            and outcomes["candidate"]["outcome"] == check_outcome.PASSED
-            and command_receipt.completed(result["original"])
-        ):
-            # The approved plan replaces these original tests (#2748): only their failures are accepted.
-            excused = superseded_tests.excused(result["original"], replaced, changed)
-            if not excused and (retry := result.get("original_recheck")):
-                excused = collateral.recovered(
-                    command, result["original"], retry, replaced, changed, directory, workspace
-                )
-            if excused:
+        partition = _partition_excused(
+            result["original"],
+            result["candidate"],
+            replaced,
+            changed,
+            retry=result.get("original_recheck"),
+            command=command,
+            receipt_dir=directory,
+            workspace=workspace,
+        )
+        if partition is not None:
+            if not partition["needs_base"]:
                 result["verdict"] = "PASS"
-                result["superseded"] = {"tests": _listed(replaced, changed), "excused_failures": excused}
+                result["superseded"] = {
+                    "tests": _listed(replaced, changed),
+                    "excused_failures": partition["superseded"],
+                }
+            elif (
+                base_run is not None
+                and len(parts) == 1
+                and outcomes["original"]["outcome"] == check_outcome.FAILED
+                and outcomes["candidate"]["outcome"] == check_outcome.FAILED
+            ):
+                preexisting = _preexisting(
+                    result, base_run, workspace, directory, command, timeout, partition=partition, replaced=replaced
+                )
+                if preexisting:
+                    result["verdict"] = "PASS"
+                    result["preexisting_failures"] = preexisting
+                    if partition["superseded"]:
+                        result["superseded"] = {
+                            "tests": _listed(replaced, changed),
+                            "excused_failures": partition["superseded"],
+                        }
         if superseded_deleted and result["verdict"] == "PASS":
             result.setdefault("superseded", {"tests": _listed(replaced, changed), "excused_failures": []})[
                 "deleted_files"
@@ -651,21 +671,6 @@ def replay(state: RunState, workspace, out, scratch_run, *, timeout, run_check=N
             # Only tests the change adds failed with the original test files restored: no original test did.
             result["verdict"] = "PASS"
             result["new_test_failures"] = added
-        if (
-            base_run is not None
-            and len(parts) == 1
-            and result["verdict"] == "FAIL"
-            and outcomes["original"]["outcome"] == check_outcome.FAILED
-            and outcomes["candidate"]["outcome"] == check_outcome.FAILED
-        ):
-            # An original test that fails on the unchanged base too is the base's failure, not the change's
-            # (#3944). Grounded in a fresh authenticated execution of the base, never matching text.
-            # The candidate half must STILL fail on those same tests: a candidate that passes them has
-            # weakened, removed or skipped the assertion, which is the change's failure, never excused.
-            preexisting = _preexisting(result, base_run, workspace, directory, command, timeout)
-            if preexisting:
-                result["verdict"] = "PASS"
-                result["preexisting_failures"] = preexisting
         if result["verdict"] == "PASS":
             modified = guard_tests.modified_guards(state, workspace)
             if modified:
@@ -776,20 +781,66 @@ def _strip_passing_noise(data: bytes) -> bytes:
     return _PYTEST_PASS_PHRASE.sub(b"", data)
 
 
-def _per_test(original, candidate, base):
-    """The pre-existing judgment by named test outcome, or None when the base cannot explain the failures.
-
-    All three runs named every test they ran (schedule.complete_results). Every test the original half
-    fails, the base fails too; every test the base passes, the original half passes too (none newly fails,
-    is skipped or goes missing); and the base exits as the original half does. A failure message is not
-    compared: a test that already failed on the unchanged base asserted nothing that held before the
-    change, and its message carries run-specific detail (timestamps, panic addresses, durations) that no
-    rule can list for every runner. The candidate's failing tests were already held equal to these."""
-    failed, base_failed = _failed_names(original), _failed_names(base)
-    if not failed <= base_failed or base.get("exit_code") != original.get("exit_code"):
+def _partition_excused(
+    original, candidate, replaced, changed, *, retry=None, command=None, receipt_dir=None, workspace=None
+):
+    """One partition of the original half's failures into edited superseded tests and candidate-matching base candidates (#4509)."""
+    if not isinstance(original, dict) or not isinstance(candidate, dict) or not command_receipt.completed(original):
         return None
-    missing = set(base["results"]["passed"]) - set(original["results"]["passed"])
+    cand_outcome = check_outcome.classify(candidate)["outcome"]
+    if cand_outcome == check_outcome.PASSED:
+        if not replaced:
+            return None
+        excused = superseded_tests.excused(original, replaced, changed)
+        if not excused and retry is not None and receipt_dir is not None:
+            excused = collateral.recovered(command, original, retry, replaced, changed, receipt_dir, workspace)
+        return {"superseded": excused, "preexisting": [], "needs_base": False, "named": True} if excused else None
+    if cand_outcome != check_outcome.FAILED or not command_receipt.completed(candidate):
+        return None
+    if _named_results(original) and _named_results(candidate):
+        edited_entries = [entry for entry in replaced or [] if superseded_tests.edited(entry, changed)]
+        uncollected = set(original["results"].get("uncollected", original["results"].get("collection_errors")) or [])
+        orig_failed = _failed_names(original)
+        cand_failed = _failed_names(candidate)
+        superseded_failed = {
+            test
+            for test in orig_failed - uncollected
+            if any(superseded_tests.matches(entry, test) for entry in edited_entries)
+        }
+        preexisting_failed = orig_failed - superseded_failed
+        if not preexisting_failed or cand_failed != preexisting_failed:
+            return None
+        newly_skipped = set(candidate["results"].get("skipped") or []) - set(original["results"].get("skipped") or [])
+        if any(superseded_tests.matches(entry, test) for entry in edited_entries for test in newly_skipped):
+            return None
+        return {
+            "superseded": sorted(superseded_failed),
+            "preexisting": sorted(preexisting_failed),
+            "needs_base": True,
+            "named": True,
+        }
+    orig_failed = _failed_names(original)
+    if _failed_names(candidate) != orig_failed:
+        return None
+    return {"superseded": [], "preexisting": sorted(orig_failed), "needs_base": True, "named": False}
+
+
+def _per_test(original, candidate, base, *, superseded_failed=(), edited_entries=()):
+    """The pre-existing judgment by named test outcome, or None when the base cannot explain the failures."""
+    superseded_set = set(superseded_failed)
+    failed = _failed_names(original) - superseded_set
+    base_failed = _failed_names(base)
+    if not failed or not failed <= base_failed or base.get("exit_code") != original.get("exit_code"):
+        return None
+    missing = (set(base["results"]["passed"]) - superseded_set) - set(original["results"]["passed"])
     if missing:
+        return None
+    unsuperseded_base_passed = {
+        test
+        for test in base["results"]["passed"]
+        if not any(superseded_tests.matches(entry, test) for entry in edited_entries)
+    }
+    if not unsuperseded_base_passed <= set(candidate["results"]["passed"]):
         return None
     return {
         "comparison": "per_test",
@@ -805,15 +856,7 @@ def _per_test(original, candidate, base):
 
 
 def _named_results(row) -> bool:
-    """Whether ``row`` names every outcome the per-test comparison reads (#4326).
-
-    That is ``schedule.complete_results``, except that a file or package that did not import, collect or
-    build may be among them when the runner names it as a failure (Go's ``package::[build failed]``, a
-    Python module's ``[collection]``). Its tests are hidden from every run alike; it counts as one failing
-    entry, so it is excused only when the base fails it too, and a package the change stops building is a
-    new failure. Before, one package that never built on the base made all three runs "incomplete", the
-    halves were compared with the base by whole output, which never matches, and the run ended blaming the
-    change for a failure the base already had."""
+    """Whether ``row`` names every outcome the per-test comparison reads (#4326)."""
     results = (row or {}).get("results")
     if not isinstance(results, dict):
         return False
@@ -828,21 +871,15 @@ def _named_results(row) -> bool:
     return schedule.complete_results({**row, "results": named})
 
 
-def _base_explains(original, candidate, base):
-    """How the authenticated base run explains the halves' identical failures, or None.
-
-    Where the three runs name their tests, they are compared test by test (``_per_test``): the base copy
-    runs the command as the halves do (autocode_verify.check_in_tree), so this holds for every runner the
-    replay instruments, Go, node:test, Jest, Vitest, JUnit reports and Python alike. A runner that names no
-    test is compared by whole output (base_attribution.judge), as before: the original half's with its
-    timing erased, and the candidate's with only passing tests' status lines and counts erased."""
+def _base_explains(original, candidate, base, *, superseded_failed=(), edited_entries=()):
+    """How the authenticated base run explains the non-superseded failures, or None."""
     if all(_named_results(row) for row in (original, candidate, base)):
-        return _per_test(original, candidate, base)
+        return _per_test(original, candidate, base, superseded_failed=superseded_failed, edited_entries=edited_entries)
+    if superseded_failed:
+        return None
     attribution = base_attribution.judge(original, base, normalize=_strip_runner_timing)
     if attribution.get("kind") != base_attribution.BASE:
         return None
-    # The candidate half's failure must itself be the authenticated base failure, not a different failure
-    # of the same-named test (another value or exception).
     if base_attribution.judge(candidate, base, normalize=_strip_passing_noise).get("kind") != base_attribution.BASE:
         return None
     return {
@@ -854,24 +891,17 @@ def _base_explains(original, candidate, base):
     }
 
 
-def _preexisting(result, base_run, workspace, directory, command, timeout):
-    """The original half's failures when an authenticated execution of the UNCHANGED base has them too
-    (#3944), else None.
-
-    The base runner executes the same command in a clean copy of the run's base revision; its receipt
-    must be runner-owned and its capture intact, and ``_base_explains`` compares it with both halves.
-    Matching text alone never excuses: the exemption rests on the independent base execution, not on the
-    message. The candidate half must STILL fail on exactly those tests: a candidate that passes, removes or
-    skips them has weakened the oracle, and a newly failing test is the change's failure — neither is
-    excused. The base receipt is retained so completion re-verifies the same evidence.
-    """
+def _preexisting(result, base_run, workspace, directory, command, timeout, *, partition=None, replaced=()):
+    """The original half's non-superseded failures when an authenticated execution of the UNCHANGED base has them too."""
     original, candidate = result["original"], result["candidate"]
-    if not (command_receipt.completed(original) and command_receipt.completed(candidate)):
+    changed = result.get("changed_tests") or []
+    if partition is None:
+        partition = _partition_excused(original, candidate, replaced, changed)
+    if partition is None or not partition["needs_base"]:
         return None
-    original_failed = _failed_names(original)
-    # The candidate must fail on EXACTLY the original's failing tests: a passing, removed or skipped case
-    # (fewer names) or a newly-failing test (more names) is the change's failure, never a pre-existing one.
-    if not original_failed or _failed_names(candidate) != original_failed:
+    if partition["named"] and not partition["preexisting"]:
+        return None
+    if not partition["named"] and not _failed_names(original):
         return None
     try:
         base = base_run(workspace, directory / "base", command=command, timeout=timeout)
@@ -883,17 +913,47 @@ def _preexisting(result, base_run, workspace, directory, command, timeout):
         return None
     if not schedule.intact(base, root=directory / "base"):
         return None
-    explained = _base_explains(original, candidate, base)
+    edited_entries = [entry for entry in replaced or [] if superseded_tests.edited(entry, changed)]
+    explained = _base_explains(
+        original, candidate, base, superseded_failed=partition["superseded"], edited_entries=edited_entries
+    )
     if explained is None:
         return None
-    return {"tests": sorted(original_failed), **explained, "base": base}
+    return {"tests": list(partition["preexisting"]), **explained, "base": base}
+
+
+def _result_partition(state: RunState, result):
+    record = (state.get("settings") or {}).get("protected_tests") or {}
+    command = result.get("replayed_command") or result.get("plan_command") or record.get("command")
+    receipt_dir = Path(result["receipt"]).parent if result.get("receipt") else None
+    replaced = superseded_tests.approved(state)
+    changed = result.get("changed_tests") or []
+    return (
+        _partition_excused(
+            result.get("original"),
+            result.get("candidate"),
+            replaced,
+            changed,
+            retry=result.get("original_recheck"),
+            command=command,
+            receipt_dir=receipt_dir,
+            workspace=state.get("workspace"),
+        ),
+        replaced,
+        changed,
+    )
 
 
 def _preexisting_ready(state: RunState, result):
-    """Re-verify a PASS receipt's excused pre-existing failures from the retained base evidence."""
+    """Re-verify a PASS receipt's excused pre-existing failures from the retained base evidence and partition."""
     accepted = result.get("preexisting_failures")
     original, candidate = result.get("original"), result.get("candidate")
     if not isinstance(accepted, dict) or not isinstance(original, dict) or not isinstance(candidate, dict):
+        return False
+    partition, replaced, changed = _result_partition(state, result)
+    if partition is None or not partition["needs_base"]:
+        return False
+    if partition["superseded"] and not _superseded_ready(state, result):
         return False
     base = accepted.get("base")
     if not (
@@ -904,19 +964,19 @@ def _preexisting_ready(state: RunState, result):
         and command_receipt.completed(base)
     ):
         return False
-    original_failed = _failed_names(original)
-    if not original_failed or _failed_names(candidate) != original_failed:
-        return False
     if check_outcome.classify(candidate)["outcome"] != check_outcome.FAILED:
         return False
-    if sorted(original_failed) != accepted.get("tests"):
+    if list(partition["preexisting"]) != accepted.get("tests"):
         return False
     try:
         if not schedule.intact(base, root=Path(base["output"]).parent):
             return False
     except (OSError, KeyError, TypeError, ValueError):
         return False
-    explained = _base_explains(original, candidate, base)
+    edited_entries = [entry for entry in replaced or [] if superseded_tests.edited(entry, changed)]
+    explained = _base_explains(
+        original, candidate, base, superseded_failed=partition["superseded"], edited_entries=edited_entries
+    )
     return explained is not None and explained["comparison"] == accepted.get("comparison", "output")
 
 
@@ -941,13 +1001,23 @@ def ready(state: RunState, current_revision):
                 return False
         if result.get("changed_tests") or any(result.get(name) is not None for name in ("candidate", "original")):
             preexisting_ok = _preexisting_ready(state, result)
+            superseded_ok = _superseded_ready(state, result)
+            if result.get("preexisting_failures") and not preexisting_ok:
+                return False
+            accepted_superseded = result.get("superseded")
+            if (
+                isinstance(accepted_superseded, dict)
+                and accepted_superseded.get("excused_failures")
+                and not superseded_ok
+            ):
+                return False
             for name in ("candidate", "original"):
                 row = result.get(name)
                 if not isinstance(row, dict) or type(row.get("exit_code")) is not int:
                     return False
                 if check_outcome.classify(row)["outcome"] == check_outcome.PASSED:
                     continue
-                if name == "original" and _superseded_ready(state, result):
+                if name == "original" and superseded_ok and not result.get("preexisting_failures"):
                     continue
                 if preexisting_ok:
                     continue
@@ -964,17 +1034,12 @@ def ready(state: RunState, current_revision):
 
 
 def _superseded_ready(state: RunState, result):
-    """The receipt's accepted original failures are, today, exactly the approved plan's superseded tests."""
+    """The receipt's accepted superseded failures match the unified partition under the approved plan."""
     row, accepted = result.get("original"), result.get("superseded")
     if not isinstance(accepted, dict) or not isinstance(row, dict) or not command_receipt.completed(row):
         return False
-    replaced = superseded_tests.approved(state)
-    changed = result.get("changed_tests") or []
-    excused = superseded_tests.excused(row, replaced, changed)
-    if not excused and (retry := result.get("original_recheck")) and result.get("receipt"):
-        record = (state.get("settings") or {}).get("protected_tests") or {}
-        command = result.get("replayed_command") or result.get("plan_command") or record.get("command")
-        excused = collateral.recovered(
-            command, row, retry, replaced, changed, Path(result["receipt"]).parent, state.get("workspace")
-        )
-    return bool(excused) and accepted == {"tests": _listed(replaced, changed), "excused_failures": excused}
+    partition, replaced, changed = _result_partition(state, result)
+    if partition is None or not partition["superseded"]:
+        return False
+    expected = {"tests": _listed(replaced, changed), "excused_failures": partition["superseded"]}
+    return {key: value for key, value in accepted.items() if key != "deleted_files"} == expected

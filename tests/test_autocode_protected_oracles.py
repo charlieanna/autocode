@@ -1656,6 +1656,101 @@ class AuthenticatedBaseFailureTests(unittest.TestCase):
         receipt = json.loads(max((self.run / "replays").glob("protected-tests/*/receipt.json")).read_text())
         self.assertNotIn("preexisting_failures", receipt)
 
+    def _approve_supersedes(self, test_name="test_old_behavior"):
+        body = {
+            "open_blocking_questions": [],
+            "acceptance_criteria": [
+                {
+                    "id": "C1",
+                    "criterion": "height is 40",
+                    "verification_method": "test: test_new_behavior",
+                    "supersedes": [{"file": "test_layout.py", "test": test_name}],
+                }
+            ],
+        }
+        contract = {"task_id": "goal-1", "revision": 1, "body": body}
+        contract["hash"] = guard.util.digest(contract)
+        approval = {
+            "kind": "goal_approval",
+            "token": f"r1:{contract['hash']}",
+            "actor": "user_cli",
+            "at": "2026-12-03T00:00:00Z",
+        }
+        contract.update(approval_status="approved", approval_event=approval)
+        self.state["task_id"] = "goal-1"
+        self.state["goal_contract"] = contract
+        self.state["user_events"] = [approval]
+
+    def test_superseded_and_base_failing_original_tests_are_excused_in_one_partition(self):
+        # #4509: original fails on an approved superseded test AND an authenticated pre-existing base failure,
+        # while candidate passes/replaces the superseded test and fails only on the pre-existing base failure.
+        original_tests = (
+            self.MISSING
+            + "\n    def test_old_behavior(self):\n        self.assertEqual(height(), 20)\n"
+            + "\n    def test_kept_pass(self):\n        self.assertGreater(height(), 0)\n"
+        )
+        self.bind(original_tests, "def height():\n    return 20\n")
+        self._approve_supersedes("test_old_behavior")
+        candidate_tests = (
+            self.MISSING
+            + "\n    def test_old_behavior(self):\n        self.assertEqual(height(), 40)\n"
+            + "\n    def test_kept_pass(self):\n        self.assertGreater(height(), 0)\n"
+        )
+        self.change(candidate_tests, "def height():\n    return 40\n")
+        result = self.replay(base_run=self.base_run())
+        self.assertEqual("PASS", result["verdict"], result)
+        self.assertEqual(["test_layout.LayoutTests.test_old_behavior"], result["superseded"]["excused_failures"])
+        self.assertEqual(["test_layout.LayoutTests.test_height"], result["preexisting_failures"]["tests"])
+        self.state["validation"] = {
+            "check_replay": {"protected_tests": result, "verdict": "PASS", "source_revision": result["source_revision"]}
+        }
+        self.assertTrue(guard.ready(self.state, result["source_revision"]))
+
+        # Removing either half's evidence from the saved receipt invalidates ready().
+        for dropped in ("superseded", "preexisting_failures"):
+            tampered = copy.deepcopy(result)
+            tampered.pop(dropped, None)
+            tampered_without_meta = {k: v for k, v in tampered.items() if k not in ("receipt", "receipt_sha256")}
+            Path(tampered["receipt"]).write_text(json.dumps(tampered_without_meta))
+            tampered["receipt_sha256"] = guard.util.file_hash(tampered["receipt"])
+            self.state["validation"]["check_replay"]["protected_tests"] = tampered
+            self.assertFalse(guard.ready(self.state, tampered["source_revision"]), dropped)
+
+    def test_mixed_partition_refuses_superseded_failure_or_skip_or_lost_pass_in_candidate(self):
+        original_tests = (
+            self.MISSING
+            + "\n    def test_old_behavior(self):\n        self.assertEqual(height(), 20)\n"
+            + "\n    def test_kept_pass(self):\n        self.assertGreater(height(), 0)\n"
+        )
+        self.bind(original_tests, "def height():\n    return 20\n")
+        self._approve_supersedes("test_old_behavior")
+
+        # 1. Superseded test still fails in candidate: refused.
+        still_failing = (
+            self.MISSING
+            + "\n    def test_old_behavior(self):\n        self.assertEqual(height(), 99)\n"
+            + "\n    def test_kept_pass(self):\n        self.assertGreater(height(), 0)\n"
+        )
+        self.change(still_failing, "def height():\n    return 40\n")
+        with self.assertRaises(guard.commands.OriginalGateFailure):
+            self.replay(base_run=self.base_run())
+
+        # 2. Superseded test newly skipped in candidate: refused.
+        skipped_superseded = (
+            self.MISSING
+            + "\n    def test_old_behavior(self):\n        self.skipTest('skip instead of proving')\n"
+            + "\n    def test_kept_pass(self):\n        self.assertGreater(height(), 0)\n"
+        )
+        self.change(skipped_superseded, "def height():\n    return 40\n")
+        with self.assertRaises(guard.commands.OriginalGateFailure):
+            self.replay(base_run=self.base_run())
+
+        # 3. Unsuperseded test that passed on base removed in candidate: refused.
+        dropped_kept = self.MISSING + "\n    def test_old_behavior(self):\n        self.assertEqual(height(), 40)\n"
+        self.change(dropped_kept, "def height():\n    return 40\n")
+        with self.assertRaises(guard.commands.OriginalGateFailure):
+            self.replay(base_run=self.base_run())
+
 
 class PerTestBaseFailureTests(unittest.TestCase):
     """A pre-existing failure is recognized by per-test outcome on every runner the replay instruments
