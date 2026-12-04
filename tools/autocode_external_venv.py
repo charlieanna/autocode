@@ -24,6 +24,7 @@ import os
 import re
 import shlex
 import shutil
+import subprocess
 import tomllib
 from pathlib import Path
 from urllib.parse import unquote, urlparse
@@ -31,11 +32,74 @@ from urllib.parse import unquote, urlparse
 try:
     from . import autocode_dependency_dirs as dependency_dirs
     from . import autocode_python_tests as python_tests
-    from . import autocode_test_environment as test_env
 except ImportError:
     import autocode_dependency_dirs as dependency_dirs
     import autocode_python_tests as python_tests
-    import autocode_test_environment as test_env
+
+
+def dependency_roots(project):
+    """The task checkout, then its main Git checkout when Git identifies one."""
+    project = Path(project).absolute()
+    roots = [project]
+    dot_git = project / ".git"
+    if not dot_git.exists() or (dot_git.is_dir() and not (dot_git / "commondir").exists()):
+        return roots
+    with contextlib.suppress(OSError):
+        if dot_git.is_file():
+            lines = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()
+            if lines and lines[0].startswith("gitdir:"):
+                gitdir = Path(os.path.abspath(project / lines[0].split(":", 1)[1].strip()))
+                commondir_file = gitdir / "commondir"
+                if commondir_file.is_file():
+                    rel = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+                    common = Path(os.path.abspath(gitdir / rel))
+                    if common.name == ".git" and common.is_dir():
+                        main = common.parent
+                        if main.resolve() != project.resolve():
+                            roots.append(main)
+                    return roots
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(project), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return roots
+    common = Path(result.stdout.strip())
+    if result.returncode == 0 and common.name == ".git" and common.is_dir():
+        main = common.parent
+        if main.resolve() != project.resolve():
+            roots.append(main)
+    return roots
+
+
+def package_dirs(tree) -> dict[str, str]:
+    """The setuptools ``package-dir`` mapping ``tree`` declares, as {package: directory}."""
+    tree = Path(tree)
+    try:
+        project = tomllib.loads((tree / "pyproject.toml").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        project = {}
+    tool = project.get("tool")
+    setuptools = tool.get("setuptools") if isinstance(tool, dict) else None
+    mapping = setuptools.get("package-dir") if isinstance(setuptools, dict) else None
+    if isinstance(mapping, dict):
+        return {str(k): v for k, v in mapping.items() if isinstance(v, str)}
+    config = configparser.ConfigParser()
+    try:
+        config.read_string((tree / "setup.cfg").read_text(encoding="utf-8"))
+        declared = config.get("options", "package_dir", fallback="")
+    except (OSError, UnicodeDecodeError, configparser.Error):
+        declared = ""
+    entries = {}
+    for line in declared.splitlines():
+        if "=" in line:
+            name, _, directory = line.partition("=")
+            entries[name.strip()] = directory.strip()
+    return entries
+
 
 _NON_PACKAGE_DIRS = frozenset(
     {
@@ -106,12 +170,17 @@ def _owned_packages(tree: Path) -> tuple[set[str], set[str]]:
                 continue
             if entry.is_dir() and (entry / "__init__.py").is_file():
                 root_pkgs.add(entry.name)
-    for name, rel in test_env.package_dirs(tree).items():
+    for name, rel in package_dirs(tree).items():
+        if not _is_autocode_tree(tree) and name == "autocode_cli":
+            continue
         if name and "." not in name:
             if rel.startswith("src/") or rel == "src":
                 src_pkgs.add(name)
             else:
                 root_pkgs.add(name)
+                parts = Path(rel).parts
+                if len(parts) == 1 and parts[0] not in (".", "..", "src"):
+                    root_pkgs.add(parts[0])
     if not _is_autocode_tree(tree):
         src_pkgs.discard("autocode_cli")
         root_pkgs.discard("autocode_cli")
@@ -167,7 +236,7 @@ def _foreign_checkout_for_path(
     return None
 
 
-def _editable_live_roots(venv_root: Path, tree: Path, workspace: Path | None) -> list[Path]:
+def _editable_live_roots(venv_root: Path, tree: Path, workspace: Path | None, *, extra_roots=()) -> list[Path]:
     roots: list[Path] = []
     seen: set[Path] = set()
 
@@ -181,9 +250,10 @@ def _editable_live_roots(venv_root: Path, tree: Path, workspace: Path | None) ->
         seen.add(resolved)
         roots.append(resolved)
 
-    if workspace is not None:
-        for dep_root in test_env.dependency_roots(workspace):
-            add(Path(dep_root))
+    for seed in (*([workspace] if workspace is not None else []), *extra_roots):
+        if seed:
+            for dep_root in dependency_roots(seed):
+                add(Path(dep_root))
 
     autocode_root = None if _is_autocode_tree(tree) else Path(__file__).resolve().parent.parent
     dist_name = _project_dist_name(tree)
@@ -289,6 +359,48 @@ def _resolve_command_python(
     return Path(os.path.abspath(found)) if found else None
 
 
+def python_in_tree(
+    python_path: str | Path | None,
+    tree: str | Path,
+    *,
+    workspace: str | Path | None = None,
+    extra_roots=(),
+) -> str | None:
+    """Return ``python_path`` bound to ``tree``'s own virtualenv view when its external venv links into live source."""
+    if not python_path:
+        return None
+    raw = str(python_path)
+    exe = Path(os.path.abspath(raw))
+    if not (exe.is_file() and os.access(exe, os.X_OK)):
+        return raw
+    try:
+        bin_dir = exe.parent.resolve()
+        tree_path = Path(tree).resolve()
+    except (OSError, RuntimeError):
+        return raw
+    if bin_dir.name not in ("bin", "Scripts"):
+        return raw
+    venv_root = bin_dir.parent
+    if venv_root.is_relative_to(tree_path) or not (venv_root / "pyvenv.cfg").is_file():
+        return raw
+    ws_path = Path(workspace).resolve() if workspace is not None else tree_path
+    live_roots = _editable_live_roots(venv_root, tree_path, ws_path, extra_roots=extra_roots)
+    if not _site_touches_live(venv_root, live_roots, tree_path):
+        return raw
+    tree_lexical = Path(os.path.abspath(tree))
+    key_input = json.dumps([str(venv_root), [str(p) for p in live_roots]], sort_keys=True).encode("utf-8")
+    view = dependency_dirs.view_in(tree_lexical, "_external_venv", hashlib.sha256(key_input).hexdigest()[:12])
+    if not (view / "pyvenv.cfg").is_file() or dependency_dirs.built_from(view) != os.path.realpath(venv_root):
+        shutil.rmtree(view, ignore_errors=True)
+        dependency_dirs.expose_venv(venv_root, view, live=live_roots, tree=tree_lexical)
+    view_python = view / bin_dir.name / exe.name
+    if not (view_python.is_file() or view_python.is_symlink()):
+        view_python = view / bin_dir.name / "python"
+    if not (view_python.is_file() or view_python.is_symlink()):
+        return raw
+    return str(view_python)
+
+
 def command_in_tree(
     command: str | None,
     tree: str | Path,
@@ -315,27 +427,8 @@ def command_in_tree(
     exe = _resolve_command_python(invocation.python, invocation.prefix, root_path, search_path)
     if exe is None:
         return command
-    try:
-        bin_dir = exe.parent.resolve()
-    except (OSError, RuntimeError):
+    bound = python_in_tree(exe, tree, workspace=workspace)
+    if not bound or bound == str(exe):
         return command
-    if bin_dir.name not in ("bin", "Scripts"):
-        return command
-    venv_root = bin_dir.parent
-    if venv_root.is_relative_to(tree_path) or not (venv_root / "pyvenv.cfg").is_file():
-        return command
-    ws_path = Path(workspace).resolve() if workspace is not None else None
-    live_roots = _editable_live_roots(venv_root, tree_path, ws_path)
-    if not _site_touches_live(venv_root, live_roots, tree_path):
-        return command
-    key_input = json.dumps([str(venv_root), [str(p) for p in live_roots]], sort_keys=True).encode("utf-8")
-    view = dependency_dirs.view_in(tree_path, "_external_venv", hashlib.sha256(key_input).hexdigest()[:12])
-    if not (view / "pyvenv.cfg").is_file():
-        dependency_dirs.expose_venv(venv_root, view, live=live_roots, tree=tree_path)
-    view_python = view / bin_dir.name / exe.name
-    if not (view_python.is_file() or view_python.is_symlink()):
-        view_python = view / bin_dir.name / "python"
-    if not (view_python.is_file() or view_python.is_symlink()):
-        return command
-    words[py_index] = str(view_python)
+    words[py_index] = bound
     return shlex.join(words)

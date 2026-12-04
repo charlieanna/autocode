@@ -15,11 +15,13 @@ import sys
 from pathlib import Path
 
 try:
+    from . import autocode_dependency_dirs as dependency_dirs
     from . import autocode_elf_dependencies as elf
     from . import autocode_macho_dependencies as macho
     from . import autocode_python_entrypoints as python_entrypoints
     from . import autocode_tool_shell as tool_shell
 except ImportError:
+    import autocode_dependency_dirs as dependency_dirs
     import autocode_elf_dependencies as elf
     import autocode_macho_dependencies as macho
     import autocode_python_entrypoints as python_entrypoints
@@ -365,6 +367,13 @@ def discover(workspace, commands, environment):
                 install = original.parent.parent
                 if (install / "pyvenv.cfg").is_file():
                     paths.add(install)
+                    seen_venv = install
+                    while built := dependency_dirs.built_from(seen_venv):
+                        source_venv = Path(built).resolve()
+                        if not source_venv.is_dir() or source_venv in paths:
+                            break
+                        paths.add(source_venv)
+                        seen_venv = source_venv
                 else:
                     paths.update(_site_directories(tool, root))
                 stdlibs = []

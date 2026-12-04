@@ -185,6 +185,7 @@ PR template asks for an entry here; a change without one is incomplete.
   is listed as Ready to continue, not working, so it no longer refuses a new start in its checkout. A start
   refused over another process now names the run it works on, and a process whose listing could not confirm it
   is judged by its own arguments once it settles, so an agent's status poll no longer refuses a start.
+- **Plan check commands and `run_python` in linked worktrees bind editable main-checkout virtualenvs to the worktree (#4529).** `autocode_test_environment.resolved_project_python`, `run_python`, and `resolved_command_programs` now search the run's own `workspace` before `project_workspace`, materialize a worktree-owned virtualenv view (`autocode_external_venv.python_in_tree`) whenever an inherited or recorded virtualenv links into another checkout's source, rewrite foreign-checkout `.venv/bin/<prog>` commands in `autocode_plan_interpreter`, and include `dependency_dirs.built_from` virtualenv backing roots in `autocode_toolchain.discover`.
 - **Progressive slices and check timeouts no longer stop for the person (#4428, #4438).** A progressive run's
   first slice starts with its whole stage-time and review allowance: planning before approval counts toward the
   run's total and the planning call cap, not toward S1, which paused before its first Builder whenever planning

@@ -8,17 +8,14 @@ Python uses it to find that environment's site-packages.
 
 from __future__ import annotations
 
-import configparser
 import contextlib
 import hashlib
 import json
 import os
 import shutil
 import stat
-import subprocess
 import sys
 import tempfile
-import tomllib
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -26,59 +23,43 @@ if TYPE_CHECKING:
     from .autocode_run_state import RunState
 
 try:
+    from . import autocode_external_venv as external_venv
     from . import autocode_python_tests as python_tests
 except ImportError:
+    import autocode_external_venv as external_venv
     import autocode_python_tests as python_tests
 
+dependency_roots = external_venv.dependency_roots
+package_dirs = external_venv.package_dirs
 
-def dependency_roots(project):
-    """The task checkout, then its main Git checkout when Git identifies one."""
-    project = Path(project).absolute()
-    roots = [project]
-    dot_git = project / ".git"
-    if not dot_git.exists() or (dot_git.is_dir() and not (dot_git / "commondir").exists()):
-        return roots
-    with contextlib.suppress(OSError):
-        if dot_git.is_file():
-            lines = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()
-            if lines and lines[0].startswith("gitdir:"):
-                gitdir = Path(os.path.abspath(project / lines[0].split(":", 1)[1].strip()))
-                commondir_file = gitdir / "commondir"
-                if commondir_file.is_file():
-                    rel = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
-                    common = Path(os.path.abspath(gitdir / rel))
-                    if common.name == ".git" and common.is_dir():
-                        main = common.parent
-                        if main.resolve() != project.resolve():
-                            roots.append(main)
-                    return roots
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(project), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return roots
-    common = Path(result.stdout.strip())
-    # A normal repository's .git is authoritative. Bare repositories and
-    # separately configured Git directories do not imply a checkout parent.
-    if result.returncode == 0 and common.name == ".git" and common.is_dir():
-        main = common.parent
-        if main.resolve() != project.resolve():
-            roots.append(main)
+
+def _virtualenv_from_roots(roots) -> str | None:
+    for root in roots:
+        for relative in (".venv/bin/python", "venv/bin/python"):
+            candidate = Path(root) / relative
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate)
+    return None
+
+
+def _search_roots(state: RunState | None, workspace) -> list[Path]:
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    project = (state or {}).get("project_workspace")
+    for seed in (workspace, project):
+        if not seed or not Path(seed).is_dir():
+            continue
+        for root in dependency_roots(seed):
+            key = root.resolve()
+            if key not in seen:
+                seen.add(key)
+                roots.append(root)
     return roots
 
 
 def virtualenv_python(project):
     """Prefer a task's own virtualenv, otherwise inherit its main checkout's."""
-    for root in dependency_roots(project):
-        for relative in (".venv/bin/python", "venv/bin/python"):
-            candidate = root / relative
-            if candidate.is_file() and os.access(candidate, os.X_OK):
-                return str(candidate)
-    return None
+    return _virtualenv_from_roots(dependency_roots(project))
 
 
 def python_for(project):
@@ -134,11 +115,23 @@ def run_python(state: RunState | None, workspace) -> str:
     one Python and that later gained a ``.venv`` (a Builder's ``uv sync`` without network leaves an empty
     one) ran its regression proof with that venv's Python, which had no pytest: no test ran and the
     Resolver asked the person for a test environment (#4020). Every check of the run reads the one
-    answer the run recorded (``recorded_python``, #3790).
+    answer the run recorded (``recorded_python``, #3790), bound to ``workspace``'s own view when an
+    inherited or recorded virtualenv links into another checkout's source (#4529).
     """
     state = state or {}
-    project = state.get("project_workspace") or workspace
-    return recorded_python(state.get("settings"), project) or python_for(project)
+    project = state.get("project_workspace")
+    base = workspace or project
+    settings = state.get("settings")
+    chosen = (
+        (recorded_python(settings, base) if base else None)
+        or (recorded_python(settings, project) if project and project != base else None)
+        or _virtualenv_from_roots(_search_roots(state, base))
+        or (python_for(base) if base else shutil.which("python3") or sys.executable)
+    )
+    if workspace and Path(workspace).is_dir():
+        extra = (project,) if project else ()
+        return external_venv.python_in_tree(chosen, workspace, workspace=workspace, extra_roots=extra) or chosen
+    return chosen
 
 
 def is_virtualenv_python(python_path: str | Path | None) -> bool:
@@ -153,18 +146,28 @@ def is_virtualenv_python(python_path: str | Path | None) -> bool:
 
 
 def resolved_project_python(state: RunState | None, workspace) -> str | None:
-    """The project's recorded or virtualenv Python interpreter (#4488), or None when none is configured."""
+    """The project's recorded or virtualenv Python interpreter (#4488, #4529), or None when none is configured."""
     if not workspace:
         return None
     state = state or {}
-    project = state.get("project_workspace") or workspace
-    if not Path(project).is_dir():
+    project = state.get("project_workspace")
+    roots = _search_roots(state, workspace)
+    if not roots:
         return None
-    return recorded_python(state.get("settings"), project) or virtualenv_python(project)
+    settings = state.get("settings")
+    chosen = (
+        (recorded_python(settings, workspace) if Path(workspace).is_dir() else None)
+        or (recorded_python(settings, project) if project and project != workspace else None)
+        or _virtualenv_from_roots(roots)
+    )
+    if chosen and Path(workspace).is_dir():
+        extra = (project,) if project else ()
+        return external_venv.python_in_tree(chosen, workspace, workspace=workspace, extra_roots=extra)
+    return chosen
 
 
 def resolved_command_programs(state: RunState | None, workspace) -> dict[str, str]:
-    """Map bare ``python``/``python3`` and relative ``.venv/bin/<prog>`` / ``venv/bin/<prog>`` to resolved binaries.
+    """Map bare ``python``/``python3`` and relative/foreign ``.venv/bin/<prog>`` to resolved binaries.
 
     Built on ``resolved_project_python`` and ``dependency_roots`` so planning, admission and proofs read one answer.
     """
@@ -186,7 +189,9 @@ def resolved_command_programs(state: RunState | None, workspace) -> dict[str, st
             if entry.is_file() and os.access(entry, os.X_OK):
                 for venv_name in venv_names:
                     programs.setdefault(f"{venv_name}/bin/{entry.name}", str(entry))
-    for root in dependency_roots(workspace):
+    ws_resolved = Path(workspace).resolve() if workspace and Path(workspace).exists() else None
+    for root in _search_roots(state, workspace):
+        foreign = ws_resolved is not None and root.resolve() != ws_resolved
         for venv_name in (".venv", "venv"):
             candidate_bin = root / venv_name / "bin"
             if not candidate_bin.is_dir():
@@ -197,8 +202,13 @@ def resolved_command_programs(state: RunState | None, workspace) -> dict[str, st
                         key = f"{venv_name}/bin/{entry.name}"
                         if entry.name in ("python", "python3"):
                             programs.setdefault(key, python)
+                            if foreign and str(entry) != python:
+                                programs.setdefault(str(entry), python)
                         else:
                             programs.setdefault(key, str(entry))
+                            mapped = programs.get(key)
+                            if foreign and mapped and mapped != str(entry):
+                                programs.setdefault(str(entry), mapped)
     return programs
 
 
@@ -252,37 +262,6 @@ def ensure_python_shim(python_path: str, *, root: str | Path | None = None) -> s
         return None
     except OSError:
         return None
-
-
-def package_dirs(tree) -> dict[str, str]:
-    """The setuptools ``package-dir`` mapping ``tree`` declares, as {package: directory}.
-
-    Read from ``pyproject.toml`` (``[tool.setuptools] package-dir``) or, failing
-    that, ``setup.cfg`` (``[options] package_dir``). The key ``""`` is the root
-    directory of every unmapped package. An unreadable file declares nothing.
-    """
-    tree = Path(tree)
-    try:
-        project = tomllib.loads((tree / "pyproject.toml").read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
-        project = {}
-    tool = project.get("tool")
-    setuptools = tool.get("setuptools") if isinstance(tool, dict) else None
-    mapping = setuptools.get("package-dir") if isinstance(setuptools, dict) else None
-    if isinstance(mapping, dict):
-        return {str(k): v for k, v in mapping.items() if isinstance(v, str)}
-    config = configparser.ConfigParser()
-    try:
-        config.read_string((tree / "setup.cfg").read_text(encoding="utf-8"))
-        declared = config.get("options", "package_dir", fallback="")
-    except (OSError, UnicodeDecodeError, configparser.Error):
-        declared = ""
-    entries = {}
-    for line in declared.splitlines():
-        if "=" in line:
-            name, _, directory = line.partition("=")
-            entries[name.strip()] = directory.strip()
-    return entries
 
 
 def _inside(tree: Path, relative: str) -> Path | None:

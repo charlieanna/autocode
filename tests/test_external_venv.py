@@ -155,6 +155,123 @@ class ExternalVenvCustodyTests(unittest.TestCase):
             binding = result["checks"][check_name]["source_binding"]
             self.assertEqual("established", binding["status"], binding)
 
+    def test_worktree_plan_checks_and_run_python_bind_main_checkout_editable_venv_to_worktree(self):
+        # #4529: when a run executes in a linked Git worktree (including a second-level `.autocode/worktrees/<slug>`
+        # checkout) and the main checkout's `.venv` has an editable install pointing into the main checkout,
+        # `resolved_project_python`, `run_python`, `plan_interpreter`, and `toolchain.discover` must bind a
+        # worktree-owned venv view whose imports resolve to the worktree's Builder code, never the main checkout's.
+        import autocode_plan_interpreter as plan_interpreter
+        import autocode_test_environment as test_environment
+        import autocode_toolchain as toolchain
+
+        main_checkout = self.home / "main-checkout"
+        _init_package_repo(main_checkout, fixed=False)
+        main_venv = main_checkout / ".venv"
+        subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(main_venv)], check=True)
+        main_site = next((main_venv / "lib").glob("python*/site-packages"))
+        dist_info = main_site / "legacy_name-0.9.0.dist-info"
+        dist_info.mkdir(exist_ok=True)
+        (dist_info / "METADATA").write_text("Metadata-Version: 2.1\nName: legacy-name\nVersion: 0.9.0\n")
+        (dist_info / "direct_url.json").write_text(
+            json.dumps({"dir_info": {"editable": True}, "url": main_checkout.resolve().as_uri()})
+        )
+        finder = "__editable___legacy_name_0_9_0_finder"
+        (main_site / "__editable__.legacy_name-0.9.0.pth").write_text(f"import {finder}; {finder}.install()\n")
+        pkg_dir = str((main_checkout / "src" / "humanize_demo").resolve())
+        (main_site / f"{finder}.py").write_text(
+            "import sys\n"
+            "from importlib.machinery import PathFinder\n"
+            f"MAPPING = {{'humanize_demo': {pkg_dir!r}}}\n"
+            "class _Finder:\n"
+            "    @classmethod\n"
+            "    def find_spec(cls, fullname, path=None, target=None):\n"
+            "        if fullname == 'humanize_demo':\n"
+            "            return PathFinder.find_spec(fullname, [str(__import__('pathlib').Path(MAPPING['humanize_demo']).parent)])\n"
+            "        return None\n"
+            "def install():\n"
+            "    if _Finder not in sys.meta_path:\n"
+            "        sys.meta_path.insert(0, _Finder)\n"
+        )
+
+        git = ["git", "-C", str(main_checkout)]
+        parent_wt = self.home / "parent-worktree"
+        subprocess.run([*git, "worktree", "add", "-q", "-b", "parent-branch", str(parent_wt)], check=True)
+        self.addCleanup(subprocess.run, [*git, "worktree", "remove", "--force", str(parent_wt)], check=False)
+        task_wt = parent_wt / ".autocode" / "worktrees" / "task-4529"
+        subprocess.run(
+            ["git", "-C", str(parent_wt), "worktree", "add", "-q", "-b", "autocode/task-4529", str(task_wt)],
+            check=True,
+        )
+        self.addCleanup(subprocess.run, [*git, "worktree", "remove", "--force", str(task_wt)], check=False)
+
+        # Builder modifies code only inside `task_wt`, leaving `main_checkout` unfixed.
+        (task_wt / "src" / "humanize_demo" / "number.py").write_text(
+            "def intcomma(value: int) -> str:\n    return f'{value:,}'\n",
+            encoding="utf-8",
+        )
+        (task_wt / "tests" / "test_number.py").write_text(
+            "import unittest\nfrom humanize_demo import intcomma\n\n"
+            "class NumberTests(unittest.TestCase):\n"
+            "    def test_large(self):\n"
+            "        self.assertEqual('1,000,000', intcomma(1000000))\n",
+            encoding="utf-8",
+        )
+
+        main_py = str(main_venv / "bin" / "python")
+        state = {
+            "workspace": str(task_wt),
+            "project_workspace": str(parent_wt),
+            "task": "Format large numbers with commas.",
+            "user_events": [],
+            "settings": {
+                "protected_tests": {"command": f"{main_py} -m unittest discover -s tests -v"},
+            },
+        }
+        resolved = test_environment.resolved_project_python(state, task_wt)
+        self.assertIsNotNone(resolved)
+        assert resolved is not None
+        self.assertEqual(resolved, test_environment.run_python(state, task_wt))
+        self.assertTrue(Path(resolved).parent.resolve().is_relative_to(task_wt.resolve()), resolved)
+        self.assertNotEqual(main_py, resolved)
+
+        body = {
+            "acceptance_criteria": [
+                {"id": "AC1", "verification_method": "Run `.venv/bin/python -m unittest tests.test_number`."},
+                {"id": "AC2", "verification_method": f"Run `{main_py} -m unittest tests.test_number`."},
+            ],
+            "initial_task": {
+                "validation_plan": ["Run `python3 -m unittest tests.test_number`."],
+                "requirements": [],
+            },
+            "milestones": [],
+        }
+        rewritten = plan_interpreter.apply(state, body, origin="planner_draft")
+        check_cmd = rewritten["initial_task"]["validation_plan"][0].strip("Run `").rstrip("`.")
+        self.assertTrue(check_cmd.startswith(resolved), check_cmd)
+        self.assertIn(
+            f"`{resolved} -m unittest tests.test_number`", rewritten["acceptance_criteria"][0]["verification_method"]
+        )
+        self.assertIn(
+            f"`{resolved} -m unittest tests.test_number`", rewritten["acceptance_criteria"][1]["verification_method"]
+        )
+
+        # Running the planned check command without PYTHONPATH imports task_wt's code, whereas main_py fails!
+        bad_run = subprocess.run(
+            [main_py, "-m", "unittest", "tests.test_number"], cwd=task_wt, capture_output=True, text=True
+        )
+        self.assertNotEqual(0, bad_run.returncode, "main checkout venv imports unfixed main_checkout code")
+        good_run = subprocess.run(
+            [resolved, "-m", "unittest", "tests.test_number"], cwd=task_wt, capture_output=True, text=True
+        )
+        self.assertEqual(0, good_run.returncode, good_run.stderr)
+
+        # Contained toolchain discovery admits the worktree-owned venv view and mounts main_venv read-only, not main_checkout.
+        discovered = toolchain.discover(
+            task_wt, [f"{resolved} -m unittest tests.test_number"], {"PATH": "/usr/bin:/bin"}
+        )
+        self.assertIn(str(main_venv.resolve()), discovered["read_roots"])
+        self.assertNotIn(str(main_checkout.resolve()), discovered["read_roots"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -93,6 +93,8 @@ def _rewrite_command(
         on_disk = workspace / prog
         if candidate and not (on_disk.is_file() and os.access(on_disk, os.X_OK)):
             target = candidate
+    elif prog in programs and command not in source_literals:
+        target = programs[prog]
     if not target:
         return command
     lead = _CMD_LEAD.match(command)
