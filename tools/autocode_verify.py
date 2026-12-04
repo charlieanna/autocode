@@ -15,11 +15,9 @@ checked by executing the project's own tests in scratch worktrees:
   Without per-test results the exit code decides when base was green, and the
   outcome stays UNVERIFIED when it was not.
 
-The builder's workspace is never executed in: runs happen in detached worktrees
-assembled from the recorded diff, and the candidate snapshot is checked before
-and after, so a verdict belongs to exactly one candidate. Commands that come
-from the Builder's own report can inform its repair but never produce PASS.
-Missing evidence is UNVERIFIED, never PASS.
+The builder's workspace is never executed in: runs happen in detached worktrees assembled from the
+recorded diff, and the candidate snapshot is checked before and after, so a verdict belongs to exactly one
+candidate. Commands from the Builder's own report never produce PASS; missing evidence is UNVERIFIED.
 """
 
 from __future__ import annotations
@@ -193,50 +191,25 @@ _git, _read_git, _scratch_env = proof_git.command, proof_git.read, proof_git.scr
 
 
 def _document_only_base(workspace, base, *, dependencies_from=None, independent=None, ignored_inputs=None):
-    """True when the base the proof runs holds no behavior: every entry of the
-    pinned tree is a regular non-executable blob that is the root README.md or,
-    when the candidate cannot have hidden ignored code (below), a Markdown
-    document (``.md``), a .gitignore, an empty file, or, if no nonempty file in
-    the base is code or a test path, a project, dependency or license manifest
-    (``first_suite.manifest``: a first project, #1783) or a plain text or data
-    file the deliverable reads (``data_file``, #2036; ``plain_note``, #2259; ``test_harness``); and
-    make_tree copies no git-ignored code into the proof trees (``generated_sources`` of
-    ``dependencies_from`` is empty, and so is the launch inventory of an
-    in-place run, ``ignored_inputs``: autocode_launch_inputs.Supply).
+    """True when the base the proof runs holds no behavior: every entry of the pinned tree is a regular
+    non-executable blob that is the root README.md or, when the candidate cannot have hidden ignored code
+    (below), a Markdown document, a .gitignore, an empty file, or, if no nonempty file in the base is code or a
+    test path, a project, dependency or license manifest (``first_suite.manifest``, #1783) or a plain text or
+    data file the deliverable reads (``data_file``, #2036; ``plain_note``, #2259; ``test_harness``); and
+    make_tree copies no git-ignored code into the proof trees (``generated_sources`` of ``dependencies_from``
+    is empty, and so is the launch inventory of an in-place run, ``ignored_inputs``).
 
-    Source/test filename conventions cannot establish absence of existing
-    behavior. Keep this positive inventory deliberately narrow: other non-empty
-    files, executable files (even empty ones), links and submodules need
-    preservation. A .gitignore and an empty file cannot hold behavior to
-    preserve. A manifest names tools and versions, not behavior, and only
-    counts when no nonempty file is code or a test path, so a base that holds
-    source still needs passing-test evidence. An ignore rule (.gitignore, .git/info/exclude) keeps code out of
-    the pinned tree but not out of the proof: copy_generated_sources puts
-    ignored code that sits next to tracked files into the base and candidate
-    trees, so any such file counts as existing behavior, whatever made it.
-    Ignored files are not versioned, so that check is only as good as the
-    checkout it reads. The original checkout of a task worktree is one the
-    candidate does not edit. The workspace itself (an --in-place run, compared
-    with both paths resolved, so a symlink to it is the workspace too) is not:
-    the candidate can delete ignored code, or stop ignoring it, before the proof
-    reads it. Nor is a checkout an earlier Builder of the run worked in, which
-    the caller states with ``independent=False``: a continuation restored from a
-    checkpoint of an --in-place run works in a new worktree whose original
-    checkout is that run's workspace (autocode_regression.proof_dependencies).
-    There (or with no ``dependencies_from``) only the root README.md is
-    accepted, the rule this function had before .gitignore and empty files,
-    unless the in-place run's launch record binds its ignored inputs
-    (``ignored_inputs.recorded``, nothing ``unverified``): it was taken before
-    any provider ran, and supply refuses a recorded file that changed or went
-    missing, so the candidate cannot have hidden ignored code that existed then.
-    ``independent=None`` (or True) leaves the decision to the path comparison
-    or that record: no caller can make the workspace independent of itself. A
-    Markdown document is read, not run: it holds no more behavior than the root
-    README.md, but it can sit in any directory, beside ignored code. Third-party
-    dependencies make_tree links or copies separately (node_modules, venvs, an
-    ignored vendor/) count only where ``generated_sources`` lists a file, which
-    it never does under node_modules or a venv
-    (docs/bugs/2026-10-06-regression-proof-scaffold-base.md).
+    Filename conventions cannot establish absence of existing behavior, so this inventory is deliberately
+    narrow: other non-empty files, executable files, links and submodules need preservation. Ignored files
+    are not versioned: copy_generated_sources puts ignored code beside tracked files into the base and
+    candidate trees, so any such file counts as existing behavior. A checkout the candidate does not edit
+    (a task worktree's original) is trusted for them; the workspace itself (an --in-place run, paths
+    resolved) and a checkout an earlier Builder worked in (``independent=False``) are not, since the
+    candidate can delete or un-ignore code before the proof reads it. There, or with no ``dependencies_from``,
+    only the root README.md is accepted, unless the in-place run's launch record binds its ignored inputs
+    (``ignored_inputs.recorded``, nothing ``unverified``): supply refuses a recorded file that changed or went
+    missing. Third-party dependencies (node_modules, venvs, an ignored vendor/) count only where
+    ``generated_sources`` lists a file (docs/bugs/2026-10-06-regression-proof-scaffold-base.md).
     """
     # An in-place run's launch record (autocode_launch_inputs.record, taken before any provider ran)
     # lists the ignored code the checkout held at launch, and supply refuses (unverified) once any of
@@ -289,15 +262,15 @@ def _reachable(workspace, path) -> bool:
 
 
 @contextlib.contextmanager
-def _staged(workspace, base=None, *, keep=False):
+def _staged(workspace, base=None, *, keep=False, tracked=None):
     """(Git's environment with a scratch index holding the working tree as `git add -A` stages it,
     the untracked Git repositories it cannot stage, as ``dir/``).
 
     The index starts as a copy of the real one, so tracked files keep their stat cache; the real
     index, HEAD and the files are untouched. Untracked files count, ignored ones do not, except a
-    file ``base`` holds that is still there: ignoring it changes nothing in its content. Run state
-    and bytecode (_ignored) keep the real index's entries. Objects go to a scratch store that is
-    dropped afterwards unless ``keep`` (a commit that must last).
+    file ``base`` holds that is still there. Run state and bytecode (_ignored) keep the real index's
+    entries. Objects go to a scratch store that is dropped afterwards unless ``keep`` (a commit that
+    must last). A ``tracked`` list is filled with the paths the copied index holds, before any update-index.
 
     Plumbing only, never `git add`: it refuses a pathspec that names an ignored path (a gitignored
     .autocode, AutoCode's own info/exclude rule) and `add -u -- .` an index with no files."""
@@ -306,6 +279,8 @@ def _staged(workspace, base=None, *, keep=False):
         real = Path(workspace, _read_git(workspace, "rev-parse", "--git-path", "index").strip())
         if real.is_file():
             shutil.copy2(real, env["GIT_INDEX_FILE"])  # with its timestamp: a racily clean entry stays racy
+        if tracked is not None:
+            tracked.extend(filter(None, _read_git(workspace, "ls-files", "-z", "--cached", env=env).split("\0")))
         dirty = [
             path
             for path in _read_git(
@@ -351,35 +326,85 @@ def _staged(workspace, base=None, *, keep=False):
         yield env, repositories
 
 
-def changed_files(workspace, base, *, source_paths=()) -> dict[str, str]:
-    """Every path whose content differs from ``base``: committed, staged, dirty or untracked.
-
-    Compared through a staged copy of the working tree, so a base that already holds untracked
-    files (an in-place run's launch state, commit_worktree) counts only what changed since. An
-    untracked Git repository is listed as ``dir/``, added."""
-    with _staged(workspace, base) as (env, repositories):
-        tokens = _read_git(
-            workspace, "diff-index", "--cached", "--name-status", "-z", "--no-renames", base, "--", env=env
-        ).split("\0")
-        changes = {
-            path: {"A": "added", "D": "deleted"}.get(status[:1], "modified")
-            for status, path in zip(tokens[0::2], tokens[1::2], strict=False)
-            if path
-        }
-        changes.update(dict.fromkeys(repositories, "added"))
-        for path in _read_git(workspace, "diff-files", "--name-only", "-z", "--diff-filter=M", env=env).split("\0"):
-            if path and Path(workspace, path).is_dir():  # a submodule with uncommitted work, as `git diff` shows it
-                changes.setdefault(path, "modified")
-        if source_paths:
-            tracked = set(filter(None, _read_git(workspace, "ls-files", "-z", "--cached", env=env).split("\0")))
-            selected = source_snapshot.snapshot(workspace, paths=source_paths)
-            for path, identity in selected["files"].items():
-                if identity.startswith(("submodule:", "uninitialized-submodule")):
-                    changes.pop(path, None)
-            for path, identity in source_snapshot.inventory(workspace, paths=source_paths).items():
-                if path not in tracked and identity != "deleted":
-                    changes[path] = "added"
+def _changes(workspace, base, env, repositories, source_paths=()) -> dict[str, str]:
+    tokens = _read_git(workspace, "diff-index", "--cached", "--name-status", "-z", "--no-renames", base, "--", env=env)
+    tokens = tokens.split("\0")
+    changes = {
+        path: {"A": "added", "D": "deleted"}.get(status[:1], "modified")
+        for status, path in zip(tokens[0::2], tokens[1::2], strict=False)
+        if path
+    }
+    changes.update(dict.fromkeys(repositories, "added"))
+    for path in _read_git(workspace, "diff-files", "--name-only", "-z", "--diff-filter=M", env=env).split("\0"):
+        if path and Path(workspace, path).is_dir():  # a submodule with uncommitted work, as `git diff` shows it
+            changes.setdefault(path, "modified")
+    if source_paths:
+        tracked = set(filter(None, _read_git(workspace, "ls-files", "-z", "--cached", env=env).split("\0")))
+        selected = source_snapshot.snapshot(workspace, paths=source_paths)
+        for path, identity in selected["files"].items():
+            if identity.startswith(("submodule:", "uninitialized-submodule")):
+                changes.pop(path, None)
+        for path, identity in source_snapshot.inventory(workspace, paths=source_paths).items():
+            if path not in tracked and identity != "deleted":
+                changes[path] = "added"
     return {path: status for path, status in sorted(changes.items()) if not _ignored(path)}
+
+
+def changed_files(workspace, base, *, source_paths=()) -> dict[str, str]:
+    """Every path whose content differs from ``base``: committed, staged, dirty or untracked, compared
+    through a staged copy of the working tree. An untracked Git repository is listed as ``dir/``, added."""
+    with _staged(workspace, base) as (env, repositories):
+        return _changes(workspace, base, env, repositories, source_paths)
+
+
+def observe(workspace, base, *, diff=False, files=None) -> dict:
+    """One look at the working tree through one scratch index: ``changes`` (as changed_files), the changed
+    paths Git does not track (``untracked``, by the index copy as first read), the ``tree`` id and, with
+    ``diff``, the unified ``diff`` against ``base``. Nothing is written to the checkout or its object store."""
+    held: list[str] = []
+    with _staged(workspace, base, tracked=held) as (env, repositories):
+        changes = _changes(workspace, base, env, repositories)
+        tree = _git(workspace, "write-tree", env=env).strip()
+        text = None
+        if diff:
+            text = _read_git(
+                workspace,
+                "--literal-pathspecs",
+                "diff",
+                "--cached",
+                "--no-color",
+                "--no-ext-diff",
+                base,
+                "--",
+                *(files or ["."]),
+                env=env,
+            )
+    known = set(held)
+    untracked = sorted(path for path, status in changes.items() if status != "deleted" and path not in known)
+    return {"changes": changes, "untracked": untracked, "tree": tree, "diff": text}
+
+
+def worktree_tree(workspace, base=None) -> str:
+    """The Git tree id of the working tree as `git add -A` would stage it, through a scratch index."""
+    with _staged(workspace, base) as (env, _):
+        return _git(workspace, "write-tree", env=env).strip()
+
+
+def stamps(workspace, paths) -> dict:
+    """Per path its lstat identity, or when absent that of its nearest existing parent: a write to the path,
+    even one undone, changes it."""
+
+    def identity(path):
+        info = os.lstat(path)
+        return [info.st_mode, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+    found = {}
+    for path in paths:
+        place = Path(workspace, path)
+        while not os.path.lexists(place) and place != Path(workspace):
+            place = place.parent
+        found[path] = [str(place.relative_to(workspace)), identity(place)]
+    return found
 
 
 def commit_worktree(workspace):
@@ -1082,18 +1107,10 @@ def _effective_base(workspace, base, patch=None):
 
 
 def _base_suite_definition(workspace, base, suite_command, *, base_patch=None, changes=None, junit=False, roles=None):
-    """Retained inputs, boundary status and candidate manifest overlays for the suite.
-
-    Pinned by rule: manifests, lockfiles, pnpm-workspace.yaml, .npmrc and runner-config
-    basenames (mocha, jest, vitest) at any depth; every path is_test_path classifies as a
-    test; and the transitive closure of path literals reachable from the manifests' script
-    tokens selected by the suite (including hooks and nested script calls), from suite-command tokens, from shell scripts those commands run, from literal
-    commands passed to exec/spawn/fork, and from literal fs reads (a quoted path or
-    ``path.join(__dirname, ...)``). Files base tests import through literals are product
-    code and never pinned, so the candidate's version enters the definition tree; a
-    non-test reach is pinned only when its literals flow into the executed test command;
-    any other import, or a computed import path, leaves the boundary unestablished.
-    """
+    """Retained inputs, boundary status and candidate manifest overlays for the suite: manifests, lockfiles,
+    runner configs, every test path, and path literals reachable from suite scripts, tokens, shell scripts,
+    exec/spawn/fork and fs reads. Product code imported by base tests is never pinned; any other or computed
+    import leaves the boundary unestablished."""
     with _effective_base(workspace, base, base_patch) as (entries, read, patched):
         roles = roles or role_inventory.from_entries(workspace, entries, read, is_test_path)
         is_test = lambda path: roles.test_path(path) and roles.protected(path)

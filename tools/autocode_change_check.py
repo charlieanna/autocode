@@ -1,7 +1,8 @@
 """`autocode verify`: check a change you already made, with no plan.
 
     autocode verify [--workspace PATH] [--base REF] [--test-command CMD] [--timeout S]
-                    [--producer TOOL] [--no-review] [--json]
+                    [--producer TOOL] [--files PATH ...] [--goal TEXT] [--no-review] [--json]
+    autocode verify [--workspace PATH] --show CHECK_ID [--json]
 
 Owner decision 2026-11-30: ``verify`` is a check, not a task. Like `autocode pr` (2026-11-28) it runs
 no Planner, Builder or review stage and asks the person nothing; it writes nothing in the workspace
@@ -39,6 +40,13 @@ results by another vendor's model (autocode_change_review); its blocking finding
 too, and a review that could not run or answered out of format is reported as not established. The
 exit code is 1 when there is a defect, 0 otherwise, and 2 when the check could not run at all.
 
+The report says what was checked (#4379): ``change`` (the ``base``, the Git tree id ``snapshot`` of the working
+tree as the first observation saw it, its ``files`` and the evidence directory's name ``check_id``), the
+separate ``test_outcome`` and ``review_outcome``, the ``gaps`` the check could not close, and ``next`` (#4522),
+what the calling agent does next. The snapshot is taken before the tests and again after the review; a different
+tree, a write to a changed path or a different change set in the proof engine adds "The checkout changed while
+it was checked" to ``unverified``. ``--show CHECK_ID`` prints a saved report again without running anything.
+
 Layer: runtime, over the proof engine and the project settings; imports nothing above them.
 """
 
@@ -48,11 +56,14 @@ import argparse
 import contextlib
 import datetime as dt
 import json
+import posixpath
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 try:
+    from . import autocode_change_report as report_text
     from . import autocode_change_review as change_review
     from . import autocode_check_outcome as check_outcome
     from . import autocode_git_staging as git_staging
@@ -61,6 +72,7 @@ try:
     from . import autocode_verify as proof
     from . import autocode_verify_judgment as judgment
 except ImportError:
+    import autocode_change_report as report_text
     import autocode_change_review as change_review
     import autocode_check_outcome as check_outcome
     import autocode_git_staging as git_staging
@@ -75,6 +87,7 @@ REPORT = "report.json"
 SUITE_ON_CANDIDATE = "suite_on_candidate"
 CHANGED_ON_CANDIDATE = "regression_on_candidate"
 SHOWN = 20
+TRACEBACK_LINE = re.compile(r'File "([^"]+)", line (\d+)|([\w./-]+):(\d+):')
 
 
 class CheckError(Exception):
@@ -90,7 +103,9 @@ def parser() -> argparse.ArgumentParser:
     top.add_argument("--workspace", help="the Git checkout to check (default: the one this folder is in)")
     top.add_argument("--base", default="HEAD", help="what the change is compared with (default: HEAD)")
     top.add_argument(
-        "--test-command", help="the command that runs the project's tests (default: the project's, or detected)"
+        "--test-command",
+        "--test-cmd",
+        help="the command that runs the project's tests (default: the project's, or detected)",
     )
     top.add_argument(
         "--timeout", type=int, default=proof.DEFAULT_TIMEOUT, help="seconds each test run may take (default: 900)"
@@ -101,7 +116,16 @@ def parser() -> argparse.ArgumentParser:
         help="the tool that wrote the change, so another vendor reviews it, or person when you wrote it "
         "(default: the calling agent or the project's)",
     )
+    top.add_argument(
+        "--files",
+        nargs="+",
+        metavar="PATH",
+        help="the paths you changed: the review reads only their diff (the tests still run whole); a path "
+        "the change does not touch is refused",
+    )
+    top.add_argument("--goal", help="one line saying what the change is for, shown to the reviewer as the requirement")
     top.add_argument("--no-review", action="store_true", help="run the tests only, with no model review")
+    top.add_argument("--show", metavar="CHECK_ID", help="print the saved check this id names again, running nothing")
     top.add_argument("--json", action="store_true", help="print the report as JSON")
     return top
 
@@ -264,6 +288,98 @@ def _replay(workspace, base_commit, evidence, proving: dict, supplied: dict):
     return base_suite, result
 
 
+def _first_line(error) -> str:
+    return (str(error).strip().splitlines() or [type(error).__name__])[0]
+
+
+SNAPSHOT_ERRORS = (RuntimeError, util.Paused, OSError, subprocess.CalledProcessError)
+
+
+def _scope_key(files) -> tuple[str, ...] | None:
+    return tuple(sorted({posixpath.normpath(entry) for entry in files})) if files else None
+
+
+def _prior_failures(workspace: Path, base_commit: str, files) -> int:
+    """Count consecutive prior failed checks in ``.autocode/verify/`` for the same base and ``--files`` scope."""
+    root = workspace / EVIDENCE
+    if not root.is_dir():
+        return 0
+    target = _scope_key(files)
+    count = 0
+    for entry in sorted(root.iterdir()):
+        path = entry / REPORT
+        if entry.is_symlink() or path.is_symlink() or not path.is_file():
+            continue
+        try:
+            saved = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(saved, dict) or saved.get("base") != base_commit:
+            continue
+        raw_scope = saved.get("files_scope")
+        if raw_scope is None and isinstance(saved.get("review"), dict):
+            raw_scope = saved["review"].get("files")
+        saved_scope = _scope_key(raw_scope) if isinstance(raw_scope, list) and raw_scope else None
+        if saved_scope != target:
+            continue
+        saved_outcome = saved.get("outcome")
+        if saved_outcome == "defects":
+            count = min(report_text.MAX_FIX_ATTEMPTS, count + 1)
+        elif saved_outcome in ("no_defects", "no_defects_tests_only"):
+            count = 0
+    return count
+
+
+def _defect_locations(workspace: Path, changes: dict, scoped: list[str] | None, report: dict, result: dict | None):
+    """Files and ``{file, lines}`` ranges implicated by regressions and blocking review findings (#4522)."""
+    files_found: set[str] = set()
+    ranges_found: list[tuple[str, int, int]] = []
+    for row in (report.get("review") or {}).get("findings") or []:
+        if row.get("severity") == "blocking" and row.get("file"):
+            files_found.add(row["file"])
+            span = row.get("lines")
+            if isinstance(span, list) and len(span) == 2 and span[0] > 0:
+                ranges_found.append((row["file"], int(span[0]), int(span[1])))
+    if report.get("test_outcome") == report_text.DEFECTS:
+        checks = (result or {}).get("checks") or {}
+        for key in (SUITE_ON_CANDIDATE, CHANGED_ON_CANDIDATE):
+            receipt = checks.get(key) or {}
+            log_path = receipt.get("output") or receipt.get("log_path") or receipt.get("log")
+            tree_root = receipt.get("execution_root")
+            if not log_path or not Path(log_path).is_file():
+                continue
+            text = Path(log_path).read_text(encoding="utf-8", errors="replace")
+            for match in TRACEBACK_LINE.finditer(text):
+                raw_file = match.group(1) or match.group(3)
+                line_no = int(match.group(2) or match.group(4))
+                rel = raw_file
+                if tree_root and raw_file.startswith(str(tree_root).rstrip("/") + "/"):
+                    rel = raw_file[len(str(tree_root).rstrip("/")) + 1 :]
+                elif Path(raw_file).is_absolute():
+                    with contextlib.suppress(ValueError):
+                        rel = Path(raw_file).resolve().relative_to(workspace.resolve()).as_posix()
+                rel = posixpath.normpath(rel)
+                if not rel.startswith((".", "/")) and (rel in changes or (workspace / rel).is_file()):
+                    files_found.add(rel)
+                    if line_no > 0:
+                        ranges_found.append((rel, line_no, line_no))
+        for test_id in [*(report["regressions"]), *(report["failing_changed_tests"]), *(report["lost_tests"])]:
+            head = test_id.split("::", 1)[0]
+            if head in changes or (workspace / head).is_file():
+                files_found.add(head)
+                continue
+            parts = head.split(".")
+            for idx in range(len(parts), 0, -1):
+                candidate = "/".join(parts[:idx]) + ".py"
+                if candidate in changes or (workspace / candidate).is_file():
+                    files_found.add(candidate)
+                    break
+        active = scoped if scoped is not None else [path for path, st in changes.items() if st != "deleted"]
+        files_found.update(active)
+    ranges = [{"file": f, "lines": [start, end]} for f, start, end in dict.fromkeys(ranges_found)]
+    return sorted(files_found), ranges
+
+
 def check(
     workspace,
     *,
@@ -273,18 +389,47 @@ def check(
     now=None,
     review=True,
     producer=None,
+    files=None,
+    goal=None,
     reviewer=change_review.review,
 ) -> dict:
     """Run the clean test replay of ``workspace``'s change against ``base``, then the review by another
     vendor's model unless ``review`` is False; save and return the report."""
+    if goal is not None and len(goal.splitlines()) > 1:
+        raise CheckError("--goal must be one line")
     workspace = _toplevel(Path(workspace))
     base_commit = _commit(workspace, base)
     with contextlib.suppress(OSError, subprocess.CalledProcessError):
         git_staging.ensure_git_excludes(workspace, ("/.autocode/",))
-    stamp = (now or dt.datetime.now(dt.UTC)).strftime("%Y%m%dT%H%M%S%fZ")
-    evidence = workspace / EVIDENCE / stamp
+    try:
+        first = proof.observe(workspace, base_commit, diff=True, files=files)
+    except SNAPSHOT_ERRORS as error:
+        raise CheckError(f"could not take a snapshot of the working tree: {_first_line(error)}") from error
+    changes = first["changes"]
+    reviewed: list[str] = []
+    for entry in files or ():
+        path = posixpath.normpath(entry)
+        matched = [name for name in changes if path == "." or name == path or name.startswith(path + "/")]
+        if not matched:
+            raise CheckError(f"--files {entry}: the change does not touch it")
+        reviewed += matched
+    scoped = sorted(set(reviewed)) if files else None
+    prior_failures = _prior_failures(workspace, base_commit, files)
+    moment = now or dt.datetime.now(dt.UTC)
+    while True:
+        stamp = moment.strftime("%Y%m%dT%H%M%S%fZ")
+        evidence = workspace / EVIDENCE / stamp
+        if now is not None or not evidence.exists():
+            break
+        moment += dt.timedelta(microseconds=1)
     evidence.mkdir(parents=True, exist_ok=False)
-    changes = proof.changed_files(workspace, base_commit)
+    change = {
+        "base": base_commit,
+        "snapshot": first["tree"],
+        "files": report_text.files(changes, first["untracked"]),
+        "check_id": evidence.name,
+    }
+    result = None
     if not changes:
         report: dict = {
             "base": base_commit,
@@ -303,6 +448,8 @@ def check(
             "nothing_to_check": True,
         }
     else:
+        (evidence / change_review.DIFF_FILE).write_text(first["diff"], encoding="utf-8")
+        written = proof.stamps(workspace, changes)
         framework = proof.detect_framework(workspace, python=proof.python_for(workspace))
         command, source = test_command(workspace, test_command_given, framework)
         proving = {"framework": framework, "suite_command": command, "timeout": timeout}
@@ -324,13 +471,71 @@ def check(
             report["test_command"] = command
         report["test_command_source"] = source if command else None
         if review:
-            report["review"] = reviewer(workspace, base_commit, report, evidence, producer_given=producer)
+            report["review"] = reviewer(
+                workspace,
+                base_commit,
+                report,
+                evidence,
+                producer_given=producer,
+                **({"files": scoped} if scoped is not None else {}),
+                **({"goal": goal} if goal else {}),
+            ) | {"requested": True}
             report["defects"] += report["review"]["blocking"]
+        else:
+            report["review"] = {
+                "requested": False,
+                "reason": report_text.SKIPPED_REASON,
+                "reviewer": None,
+                "findings": [],
+                "blocking": 0,
+                "unverified": [],
+                **({"files": scoped} if scoped is not None else {}),
+            }
+        report["unverified"] += _changed_since(workspace, base_commit, first, written, result.get("changes"))
+    if files:
+        report["files_scope"] = list(_scope_key(files) or ())
+    report["change"] = change
+    report["test_outcome"] = report_text.test_outcome(report)
+    report["review_outcome"] = report_text.review_outcome(report.get("review"))
+    report["gaps"] = report_text.gaps(report)
     report["review_ran"] = bool((report.get("review") or {}).get("verdict"))
     report["outcome"] = outcome(report)
+    defect_files, defect_ranges = (
+        _defect_locations(workspace, changes, scoped, report, result) if report["outcome"] == "defects" else ([], [])
+    )
+    report["next"] = report_text.verify_next(
+        report,
+        workspace=str(workspace),
+        base=str(base),
+        test_command_given=test_command_given,
+        producer=producer,
+        files=list(files) if files else None,
+        goal=goal,
+        review=review,
+        prior_failures=prior_failures,
+        defect_files=defect_files,
+        defect_ranges=defect_ranges,
+    )
     report["evidence"] = str(evidence)
     util.atomic_json(evidence / REPORT, report)
     return report
+
+
+def _changed_since(workspace, base_commit, first: dict, written: dict, engine_changes) -> list[str]:
+    """The unverified items for the checkout's second look: it could not be read again, or it is not what the
+    first look saw (a different tree, a changed path written to even if its bytes were put back, or another
+    change set than the observed one in the proof engine)."""
+    found: list[str] = []
+    different = (isinstance(engine_changes, dict) and engine_changes != first["changes"]) or (
+        proof.stamps(workspace, first["changes"]) != written
+    )
+    try:
+        different = different or proof.worktree_tree(workspace, base_commit) != first["tree"]
+    except SNAPSHOT_ERRORS as error:
+        found.append(f"{report_text.SNAPSHOT_AGAIN}: {_first_line(error)}")
+    if different:
+        found.append(report_text.CHANGED_DURING)
+    return found
 
 
 def outcome(report: dict) -> str:
@@ -339,6 +544,8 @@ def outcome(report: dict) -> str:
         return "nothing_to_check"
     if report["defects"]:
         return "defects"
+    if report_text.unchecked(report):
+        return "not_checked"
     review_ran = bool((report.get("review") or {}).get("verdict"))
     tests_show = report["test_command"] and not report["untested"] and not report["unverified"]
     if review_ran:
@@ -353,7 +560,8 @@ def _names(names, limit=SHOWN) -> str:
     return shown + (f" and {len(names) - limit} more" if len(names) > limit else "")
 
 
-def render(report: dict) -> str:
+def render_legacy(report: dict) -> str:
+    """A report saved before it named its change: its original text, its original meaning."""
     if report.get("nothing_to_check"):
         return f"Nothing to check: the checkout matches {report['base'][:12]}."
     lines = [f"Checked {len(report['changed_files'])} changed file(s) against {report['base'][:12]}."]
@@ -378,7 +586,8 @@ def render(report: dict) -> str:
         same = "" if reviewed.get("independent") else ", the vendor that wrote the change is not known"
         if reviewed.get("same_vendor"):
             same = f", the same vendor that wrote the change: {reviewed['same_vendor']}"
-        lines.append(f"Reviewed by {reviewed['reviewer']} ({reviewed['model']}{same}).")
+        on = f" on {', '.join(reviewed['files'])}" if reviewed.get("files") else ""
+        lines.append(f"Reviewed by {reviewed['reviewer']} ({reviewed['model']}{same}){on}.")
         for row in reviewed.get("findings") or []:
             where = f"{row['file']}:{row['lines'][0]}" if row["lines"][0] else row["file"]
             lines.append(f"  [{row['severity']}] {where}: {row['summary']}")
@@ -398,9 +607,118 @@ def render(report: dict) -> str:
     return "\n".join(lines)
 
 
+def render(report: dict) -> str:
+    if "change" not in report:
+        return render_legacy(report)
+    if report.get("nothing_to_check"):
+        return f"Nothing to check: the checkout matches {report['base'][:12]}."
+    lines = [report_text.first_line(report), f"Evidence: {report['evidence']}"]
+    if report["test_command"]:
+        lines.append(f"Tests: {report['test_command']} ({report['test_command_source']})")
+    if report["regressions"]:
+        lines.append(f"Broken by the change: {_names(report['regressions'])}")
+    if report["failing_changed_tests"]:
+        lines.append(f"Changed tests that fail: {_names(report['failing_changed_tests'])}")
+    if report["lost_tests"]:
+        lines.append(f"No longer passing (removed, renamed, skipped or not run): {_names(report['lost_tests'])}")
+    lines.extend(f"Fails the test check: {reason}" for reason in report["other_failures"])
+    if report["proven_by"]:
+        lines.append(f"Tests that show the change: {_names(report['proven_by'])}")
+    elif report["untested"]:
+        lines.append("No test shows what the change does: no added or edited test fails without it.")
+    if report["already_failing"]:
+        lines.append(f"Already failing before the change: {_names(report['already_failing'])}")
+    lines.extend(f"Not established: {reason}" for reason in report["unverified"])
+    lines.extend(report_text.review_lines(report.get("review")))
+    lines.append(report_text.last_line(report))
+    return "\n".join(lines)
+
+
+CHECK_ID = re.compile(r"\A\d{8}T\d{12}Z\Z")
+_TEXT, _LIST, _FLAG = (str,), (list,), (bool,)
+# What a saved check holds with its type, as check() writes it; ``None`` is allowed where a type has it.
+SAVED_FIELDS = {
+    "base": _TEXT,
+    "outcome": _TEXT,
+    "evidence": _TEXT,
+    "changed_files": _LIST,
+    "regressions": _LIST,
+    "failing_changed_tests": _LIST,
+    "lost_tests": _LIST,
+    "other_failures": _LIST,
+    "proven_by": _LIST,
+    "already_failing": _LIST,
+    "unverified": _LIST,
+    "untested": _FLAG,
+    "nothing_to_check": _FLAG,
+    "review_ran": _FLAG,
+    "test_command": (str, type(None)),
+    "test_command_source": (str, type(None)),
+}
+
+
+def _saved_problem(saved, check_id: str) -> str | None:
+    """Why ``saved`` is not a saved check (naming the first missing or mistyped field), or None."""
+    if not isinstance(saved, dict):
+        return "it is not a JSON object"
+    for name, kinds in SAVED_FIELDS.items():
+        if name not in saved:
+            return f"{name} is missing"
+        if not isinstance(saved[name], kinds):
+            return f"{name} has the wrong type"
+    if not isinstance(saved.get("defects"), int) or isinstance(saved.get("defects"), bool):
+        return "defects is missing or not a number"
+    if "change" not in saved:
+        return None  # saved before the change was named
+    change = saved["change"]
+    if not isinstance(change, dict):
+        return "change has the wrong type"
+    for name, kind in (("base", str), ("snapshot", str), ("files", list), ("check_id", str)):
+        if not isinstance(change.get(name), kind):
+            return f"change.{name} is missing or has the wrong type"
+    if change["check_id"] != check_id:
+        return "change.check_id is not this check"
+    for name, kinds in (("test_outcome", (str, type(None))), ("review_outcome", (str, type(None))), ("gaps", _LIST)):
+        if name not in saved or not isinstance(saved[name], kinds):
+            return f"{name} is missing or has the wrong type"
+    if "next" in saved and (not isinstance(saved["next"], dict) or not isinstance(saved["next"].get("action"), str)):
+        return "next has the wrong type"
+    return None
+
+
+def show(workspace: Path, check_id: str) -> tuple[str, dict]:
+    """The saved check ``check_id`` in ``workspace`` as ``(its file text, its report)``; nothing is run.
+
+    Refused (CheckError) unless it is a check this workspace holds: an id of the evidence stamp form, a real
+    directory and report file under ``.autocode/verify`` that stay inside it, and a report of the shape
+    check() saves."""
+    top = _toplevel(workspace)
+    missing = CheckError(f"{check_id} is not a check in {top}")
+    if not isinstance(check_id, str) or not CHECK_ID.match(check_id):
+        raise missing
+    folder = top / EVIDENCE / check_id
+    path = folder / REPORT
+    if folder.is_symlink() or path.is_symlink() or not path.is_file():
+        raise missing
+    if path.resolve() != top.resolve() / EVIDENCE / check_id / REPORT:
+        raise missing
+    try:
+        text = path.read_text(encoding="utf-8")
+        saved = json.loads(text)
+    except (OSError, ValueError) as error:
+        raise CheckError(f"{check_id} is not a readable check in {top}: {_first_line(error)}") from error
+    if (problem := _saved_problem(saved, check_id)) is not None:
+        raise CheckError(f"{check_id} is not a readable check in {top}: {problem}")
+    return text, saved
+
+
 def cli(argv=None) -> int:
     args = parser().parse_args(argv)
     try:
+        if args.show is not None:
+            text, report = show(Path(args.workspace) if args.workspace else Path.cwd(), args.show)
+            print(text.rstrip("\n") if args.json else render(report))
+            return 1 if report["defects"] else 0
         report = check(
             Path(args.workspace) if args.workspace else Path.cwd(),
             base=args.base,
@@ -408,6 +726,8 @@ def cli(argv=None) -> int:
             timeout=args.timeout,
             review=not args.no_review,
             producer=args.producer,
+            files=args.files,
+            goal=args.goal,
         )
     except CheckError as error:
         if args.json:

@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -141,6 +142,82 @@ class ReviewTests(Project):
         self.assertTrue(whole.startswith(part) and "other.py" not in part.split("\n")[-1])
         self.assertNotIn("X = 2", part)
 
+    def test_ac8_files_limits_the_reviewed_diff(self):
+        record = self.run_review({"report": answer(), "exit_code": 0, "timed_out": False}, files=["calc.py"])
+        [launch] = self.launches
+        self.assertIn("-    return a - b\n+    return b - a", launch["prompt"])
+        self.assertNotIn("+VALUE = 1", launch["prompt"])
+        self.assertEqual(["calc.py"], record["files"])
+
+    def test_ac12_goal_is_the_requirement_and_nothing_else_reaches_the_prompt(self):
+        tests = {"changed_files": ["calc.py"]}
+        with_goal = change_review.prompt(tests, "abc", "d", False, goal="Make sub return a - b")
+        without_goal = change_review.prompt(tests, "abc", "d", False, goal=None)
+        self.assertRegex(with_goal, r"(?m)^## The requirement\n+Make sub return a - b$")
+        removed = re.sub(r"## The requirement\n+Make sub return a - b\n*", "", with_goal, count=1)
+        if removed != without_goal:
+            removed = re.sub(r"\n+## The requirement\n+Make sub return a - b\n*", "", with_goal, count=1)
+        self.assertEqual(without_goal, removed)
+        record = self.run_review({"report": answer(), "exit_code": 0, "timed_out": False}, goal="Make sub return a - b")
+        [launch] = self.launches
+        self.assertIn("Make sub return a - b", launch["prompt"])
+        self.assertEqual("Make sub return a - b", record["goal"])
+
+    def test_ac25_a_scoped_prompt_names_only_the_selected_files(self):
+        tests = {"changed_files": ["a.py", "b.py", "c.py"]}
+        scoped = change_review.prompt(tests, "abc", "d", True, files=["a.py", "b.py"])
+        self.assertIn("Changed files: a.py, b.py", scoped)
+        self.assertIn("read the remaining files under review in the repository: a.py, b.py", scoped)
+        self.assertNotIn("c.py", scoped)
+        whole = change_review.prompt(tests, "abc", "d", True)
+        self.assertIn("Changed files: a.py, b.py, c.py", whole)
+        self.assertIn("read the remaining changed files in the repository", whole)
+
+    def test_ac26_the_detected_caller_reaches_the_second_vendor_table(self):
+        tests = {"changed_files": ["calc.py", "new.py"]}
+        result = {"report": answer(), "exit_code": 0, "timed_out": False}
+
+        def run_with_env(env):
+            seen = []
+
+            def stub(args, tool, **checks):
+                seen.append(tool)
+                provider = change_review.second_vendor.SECOND_VENDORS[tool][0][0]
+                return {"provider": provider, "label": provider.title(), "roles": {"completion": "m"}}
+
+            with mock.patch.dict(os.environ, {"AUTOCODE_SECOND_VENDOR": "on"}):
+                record = change_review.review(
+                    self.root,
+                    self.base,
+                    tests,
+                    self.evidence,
+                    environ=env,
+                    choose_reviewer=lambda tool, workspace: change_review.choose(tool, workspace, decide=stub),
+                    execute=self.scripted(result),
+                )
+            return seen, record
+
+        seen, record = run_with_env({"CLAUDECODE": "1", "GEMINI_CLI": "1"})
+        self.assertEqual(["gemini"], seen)
+        self.assertEqual("gemini", record["producer"])
+        self.assertEqual("started from Gemini CLI", record["producer_known_by"])
+        self.assertEqual("claude", record["provider"])
+
+        seen, record = run_with_env({"CLAUDECODE": "1", "CODEX_THREAD_ID": "u"})
+        self.assertEqual(["codex"], seen)
+        self.assertEqual("claude", record["provider"])
+
+        seen, record = run_with_env({"CLAUDECODE": "1", "ANTIGRAVITY_AGENT": "1"})
+        self.assertEqual(["agy"], seen)
+        self.assertEqual("claude", record["provider"])
+
+        (self.root / ".autocode").mkdir(exist_ok=True)
+        (self.root / ".autocode" / "config.toml").write_text('engine = "codex"\n', encoding="utf-8")
+        seen, record = run_with_env({"CODEX_THREAD_ID": "u", "ANTIGRAVITY_AGENT": "1", "CLAUDECODE": "1"})
+        self.assertEqual(["codex"], seen)
+        self.assertIn("Codex and Antigravity CLI markers are both set", record["producer_known_by"])
+        self.assertEqual("claude", record["provider"])
+
 
 class StagingTests(unittest.TestCase):
     """diff_text through the shared scratch-index plumbing: never `git add`, whose
@@ -225,6 +302,59 @@ class ChoiceTests(unittest.TestCase):
         (root / ".autocode").mkdir()
         (root / ".autocode" / "config.toml").write_text('engine = "codex"\n', encoding="utf-8")
         self.assertEqual("codex", change_review.producer(None, root, {})[0])
+
+    def test_ac1_codex_markers_name_codex(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for env in ({"CODEX_THREAD_ID": "u"}, {"CODEX_SESSION_ID": "u"}, {"CODEX_CI": "1"}):
+            with self.subTest(env=env):
+                self.assertEqual(("codex", "started from Codex"), change_review.producer(None, root, env))
+
+    def test_ac2_agy_and_gemini_markers_name_their_tools(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.assertEqual(
+            ("agy", "started from Antigravity CLI"),
+            change_review.producer(None, root, {"ANTIGRAVITY_AGENT": "1"}),
+        )
+        self.assertEqual(
+            ("gemini", "started from Gemini CLI"),
+            change_review.producer(None, root, {"GEMINI_CLI": "1"}),
+        )
+
+    def test_ac3_tool_markers_win_over_claudecode(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.assertEqual(
+            ("codex", "started from Codex"),
+            change_review.producer(
+                None, root, {"CLAUDECODE": "1", "AI_AGENT": "claude-code_x", "CODEX_THREAD_ID": "u"}
+            ),
+        )
+        self.assertEqual(
+            ("agy", "started from Antigravity CLI"),
+            change_review.producer(None, root, {"CLAUDECODE": "1", "ANTIGRAVITY_AGENT": "1"}),
+        )
+        self.assertEqual(
+            ("gemini", "started from Gemini CLI"),
+            change_review.producer(None, root, {"CLAUDECODE": "1", "GEMINI_CLI": "1"}),
+        )
+
+    def test_ac4_codex_and_agy_together_fall_through_and_say_why(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = {"CODEX_THREAD_ID": "u", "ANTIGRAVITY_AGENT": "1", "CLAUDECODE": "1"}
+        tool, known_by = change_review.producer(None, root, env)
+        self.assertIsNone(tool)
+        self.assertIn("Codex and Antigravity CLI markers are both set", known_by)
+        (root / ".autocode").mkdir()
+        (root / ".autocode" / "config.toml").write_text('engine = "codex"\n', encoding="utf-8")
+        tool, known_by = change_review.producer(None, root, env)
+        self.assertEqual("codex", tool)
+        self.assertIn("Codex and Antigravity CLI markers are both set", known_by)
+        self.assertIn("the project's engine", known_by)
+
+    def test_ac5_producer_flag_wins_over_every_marker(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.assertEqual(("person", "--producer"), change_review.producer("person", root, {"CODEX_THREAD_ID": "u"}))
+        self.assertEqual(("claude", "--producer"), change_review.producer("claude", root, {"GEMINI_CLI": "1"}))
+        self.assertEqual(("codex", "--producer"), change_review.producer("codex", root, {"ANTIGRAVITY_AGENT": "1"}))
 
     def test_a_known_producer_is_reviewed_by_the_second_vendor_table_with_its_completion_model(self):
         calls = []
@@ -417,7 +547,7 @@ class VerifyWithReviewTests(Project):
         self.assertEqual(report, json.loads(Path(report["evidence"], change_check.REPORT).read_text()))
         shown = change_check.render(report)
         self.assertEqual("defects", report["outcome"])
-        self.assertIn("Reviewed by Claude Code (opus).", shown)
+        self.assertIn("Reviewed by Claude Code (opus): request_changes", shown.splitlines())
         self.assertIn("[blocking] calc.py:2: sub is reversed", shown)
         self.assertIn("1 defect(s) found.", shown)
 
@@ -428,7 +558,12 @@ class VerifyWithReviewTests(Project):
         self.assertEqual("no_defects", report["outcome"])
         self.assertTrue(report["review_ran"])
         shown = change_check.render(report)
-        self.assertIn("Reviewed by Claude Code (opus, the same vendor that wrote the change: none signed in).", shown)
+        self.assertIn("Reviewed by Claude Code (opus): approve", shown.splitlines())
+        self.assertIn(
+            "No independent reviewer was available; the review is by the same vendor "
+            "that wrote the change: none signed in.",
+            shown.splitlines(),
+        )
 
     def test_custom_provider_effort_is_forwarded_to_execute(self):
         report = answer()
@@ -441,7 +576,8 @@ class VerifyWithReviewTests(Project):
 
     def test_no_review_runs_the_tests_only(self):
         report = change_check.check(self.root, review=False, reviewer=lambda *a, **k: self.fail("reviewed"))
-        self.assertNotIn("review", report)
+        self.assertIs(report["review"]["requested"], False)
+        self.assertFalse(report["review_ran"])
 
 
 if __name__ == "__main__":

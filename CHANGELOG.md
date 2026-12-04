@@ -31,6 +31,16 @@ PR template asks for an entry here; a change without one is incomplete.
 - **The skill says what an agent does with setup's `agents` list.** It reports a coding agent without
   AutoCode in one line and leaves adding it to `autocode setup` in the person's terminal; it never runs the
   listed command, edits an agent's config or imports AutoCode's modules to do what no step offers.
+- **Unified `verify` and `simplify` suite: other-vendor routing, facts-only handoff, snapshot identity, test-ratcheted cleanup and structured continuation directives (#4505, #4504, #4522, #4379).**
+  `autocode verify` now recognises Codex, Antigravity CLI and Gemini CLI environment markers beside Claude Code
+  so another vendor reviews the change, takes `--files`, one-line `--goal` and `--test-cmd` (forwarded by
+  `agent-step verify` and MCP `autocode_verify`), reports the working-tree `change` (`base`, `snapshot`,
+  `files` with untracked status, `check_id`), separate `test_outcome` and `review_outcome` and `gaps` across
+  every entry point, and reprints saved checks via `autocode verify --show CHECK_ID`. Added `autocode simplify`
+  for one write-enabled cleanup pass by another vendor's model in a scratch copy under a test, scope, line and
+  complexity ratchet (`--apply` writes verified simplifications with a temporary-index `undo` tree). Both
+  commands emit `next` (`fix_and_reverify`, `reload_files`, `escalate_to_run` after two failed re-checks on the
+  same base and `--files` scope, or `none`).
 - **A repeated regression proof is reused (#4381).** A retried Tester on an unchanged candidate reuses the
   saved PASS proof on any runtime the base-suite cache trusts (a global interpreter, Go, npm), not only an
   isolated virtualenv, and on a feature whose new test cannot load on the original code; one rule,

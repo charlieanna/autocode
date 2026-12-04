@@ -17,7 +17,7 @@ integrations do this, with the same operations:
 | What the run has changed so far, as a diff (reads only) | `changes [--working]` | `autocode_changes` |
 | Open or update a finished run's pull request | `pr` | `autocode_respond` (`open_pr`) |
 | The completed run's evidence report | `evidence [--markdown]` | `autocode_evidence` |
-| Check a change already made: its tests and another vendor's review, with no plan | `verify [--base REF] [--producer TOOL] [--no-review] [--check ID] [--wait SECONDS]` | `autocode_verify` |
+| Check a change already made: its tests and another vendor's review, with no plan | `verify [--base REF] [--producer TOOL] [--files PATH ...] [--goal TEXT] [--no-review] [--check ID] [--wait SECONDS]` | `autocode_verify` |
 
 Both reach a run only through the [task-run interface](task-run.md) (`TaskRun`
 and its status view), and a check only through `autocode verify --json`, like any other integration, and use only the Python
@@ -370,24 +370,50 @@ runs the project's tests on the base and on the change in scratch copies, then h
 vendor review the diff and those results. It writes nothing in your folder but its evidence under
 `.autocode/verify/`.
 
-- skill: `autocode agent-step verify --producer claude --wait 50`, then, while `working` is true,
+- skill: `autocode agent-step verify --producer claude --files calc.py --goal "Make sub return a - b" --wait 50`, then, while `working` is true,
   `autocode agent-step verify --check CHECK --wait 50`;
-- MCP: `autocode_verify` with `{"producer": "codex", "wait_seconds": 50}`, then with `{"check": CHECK}`.
+- MCP: `autocode_verify` with `{"producer": "codex", "files": ["calc.py"], "goal": "Make sub return a - b", "wait_seconds": 50}`, then with `{"check": CHECK}`.
 
 `producer` is the tool that wrote the change: the agent passes its own when it made it, so the review
-is by another vendor (Claude Code is also recognized without it), and `person` when you made it. When no
+is by another vendor (Codex, agy, Gemini CLI and Claude Code are also recognized without it, by the environment markers each sets), and `person` when you made it. When no
 tool of another vendor is signed in, the first signed-in tool reviews it anyway and the report says it is
-the same vendor (`review.same_vendor`), so a machine with only Claude Code still gets a review (#4362). The check works in a process of its
+the same vendor (`review.same_vendor`), so a machine with only Claude Code still gets a review (#4362).
+`files` are the paths you changed (a directory takes the changed files under it): the review reads only their diff, the tests still run whole, and a path the change does not touch fails the check. `goal` is one line of what the change is for, shown to the reviewer as the requirement; a goal of several lines fails the check. Never paste your reasoning: nothing else reaches the reviewer. The check works in a process of its
 own, like a run, so no call waits longer than `wait`. It ends `done` with `report` (the tests the change
 breaks as `regressions`, changed tests that fail, tests that passed before and are now removed, renamed or
 skipped as `lost_tests`, whatever else the tests fail the change for as `other_failures`, the review's
 `findings`, and what it could not establish as `unverified`) and `defects`, its count of the tests it breaks,
 failing changed tests, lost tests, other failures and blocking findings, and `outcome`: `defects`, `no_defects`
 when a model reviewed the change, `no_defects_tests_only` (`review_ran: false`) when tests show the change
-without a model review, or `not_checked` when no test shows the
-change and no model reviewed it, with `defects` then null rather than 0; or `failed` with `error` when it could not check (not a Git checkout, an unknown
-base). The agent tells you the defects and fixes them only when you ask: fixing is a task, planned and
-approved like any other.
+without a model review, or `not_checked`, with `defects` then null rather than 0. `not_checked` has two
+reasons: no test or review established the change (no test shows it and no model reviewed it), or the
+checkout changed, or could not be snapshotted again, while it was checked. A check ends `failed` with `error`
+when it could not check (not a Git checkout, an unknown base, a bad `--files` or `--goal`, a snapshot Git refused).
+
+The result also says exactly what was checked, the same through the CLI, the agent step and MCP:
+
+- `change`: `base` (the commit compared with), `snapshot` (the Git tree id of the working tree as the check
+  saw it: committed, staged, unstaged and untracked files that are not ignored, taken without touching your
+  index, `HEAD` or files), `files` (each changed path with its `status`, `added`, `modified` or `deleted`,
+  and whether it is `untracked`) and `check_id`;
+- `test_outcome`: `defects` (a test regressed, a changed test fails, a test was lost or the suite failed),
+  `shown` (a test shows the change), `not_shown` (tests ran and none shows it) or `not_run` (no test
+  command);
+- `review_outcome`: `blocking`, `approved`, `skipped` (`--no-review`), `unavailable` (no reviewer could be
+  chosen) or `failed` (a reviewer ran but gave no usable answer). A favorable review never hides a failing
+  test, and green tests never hide a blocking finding;
+- `gaps`: what the check could not show even when it found no defect (no test shows the change, no or a
+  same-vendor review, a reviewer of unknown independence, each unverified item). With no defect and gaps,
+  the text says "No defects found, but this does not show the change is right: ...", and the agent reports
+  the gaps to you;
+- `check_id`: the name of the saved report under `.autocode/verify/`; `autocode verify --show CHECK_ID`
+  prints it again without running anything, with its original snapshot;
+- `next`: structured continuation directive (`action` is `fix_and_reverify` with `files`, `ranges` and
+  `command`, `escalate_to_run` after two failed re-checks on the same base and `--files` scope with the
+  `autocode agent-step start` `command`, or `none`).
+
+The agent tells you the defects and the gaps and fixes the defects only when you ask, following `next.action`
+and stopping after `escalate_to_run`.
 
 A longer, planned review of a change is still a review run: `start "Review the uncommitted change ..."
 --workflow review` (MCP: `autocode_start` with `"workflow": "review"`). It takes the same path as every

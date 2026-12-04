@@ -125,9 +125,13 @@ INSTRUCTIONS = (
     "background like a run: while working is true, call autocode_verify with its check and wait_seconds. Then "
     "tell the person the defects (report.regressions, report.failing_changed_tests, report.lost_tests, "
     "report.other_failures, the review's findings) and "
-    "what report says was not established; when outcome is not_checked, say the change was not checked, never "
+    "what report says was not established; report the gaps (gaps lists what the check could not show even "
+    "when it found no defect: no test shows the change, no or a same-vendor review), test_outcome and "
+    "review_outcome apart, and name the change checked (change: base, snapshot, files; check_id reads the saved "
+    "report); when outcome is not_checked, say the change was not checked, never "
     "that it has no defects; when outcome is no_defects_tests_only (review_ran is false), say tests pass and "
-    "no model reviewed the change rather than claiming a full 0-defect review; fix them only if the person asks."
+    "no model reviewed the change rather than claiming a full 0-defect review; fix them only if the person asks, "
+    "following next.action (fix_and_reverify with next.command, stopping on escalate_to_run)."
 )
 # The longest one call waits, whatever it asks for: below the 60-second tool limit of Claude Code and Codex, so a
 # decision call that waits is never ended by the client (#4360). The step's own limit is MAX_WAIT_SECONDS.
@@ -309,7 +313,9 @@ TOOLS: tuple[dict[str, Any], ...] = (
         "change breaks (regressions), changed tests that fail, tests that passed before and are now removed, "
         "renamed or skipped (lost_tests), whatever else the tests fail the change for (other_failures), the "
         "review's findings and what was not established; "
-        "defects counts them. state failed or lost means the check did not finish: error says why.",
+        "defects counts them, gaps lists what the check could not show even with no defect (test_outcome, "
+        "review_outcome and change say what was checked), and next names the continuation directive "
+        "(fix_and_reverify, escalate_to_run or none). state failed or lost means the check did not finish: error says why.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -330,6 +336,17 @@ TOOLS: tuple[dict[str, Any], ...] = (
                 "review": {
                     "type": "boolean",
                     "description": "false runs the tests only, with no model review (default true).",
+                },
+                "files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "The paths you changed: the review reads only their diff (the tests still run "
+                    "whole). A path the change does not touch is refused.",
+                },
+                "goal": {
+                    "type": "string",
+                    "description": "One line saying what the change is for, shown to the reviewer as the "
+                    "requirement. Never your reasoning.",
                 },
                 "wait_seconds": _WAIT,
                 "workspace": _WORKSPACE,
@@ -386,12 +403,22 @@ def _verify(step: agent_step.AgentStep, arguments: dict) -> dict:
     review = arguments.get("review", True)
     if not isinstance(review, bool):
         raise agent_step.StepError("review must be true or false")
+    files = arguments.get("files")
+    if files is not None and (not isinstance(files, list) or not files or not all(isinstance(f, str) for f in files)):
+        raise agent_step.StepError("files must be a list of paths")
+    goal = _text(arguments, "goal")
+    extra: dict[str, Any] = {}
+    if files:
+        extra["files"] = files
+    if goal:
+        extra["goal"] = goal
     return step.verify(
         _text(arguments, "check"),
         base=_text(arguments, "base"),
         producer=_text(arguments, "producer"),
         review=review,
         wait=_seconds(arguments),
+        **extra,
     )
 
 

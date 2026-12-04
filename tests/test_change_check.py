@@ -12,8 +12,13 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import autocode_agent_step as agent_step
 import autocode_change_check as change_check
+import autocode_change_review as change_review
+import autocode_mcp as mcp
 import autocode_subcommands as subcommands
+
+from tests import verify_discount as discount
 
 CALC = "def add(a, b):\n    return a + b\n\n\ndef sub(a, b):\n    return a - b\n"
 TESTS = (
@@ -102,7 +107,7 @@ class ChangeCheckCliTests(CalcProject):
     def test_a_tested_feature_passes_and_names_the_test_that_shows_it(self):
         self.edit("calc.py", CALC, CALC + "\n\ndef mul(a, b):\n    return a * b\n")
         self.edit("tests/test_calc.py", TESTS, TESTS + MUL_TEST)
-        code, out, _ = self.run_cli("--json")
+        code, out, _ = self.run_cli("--no-review", "--json")
         report = json.loads(out)
         self.assertEqual(0, code)
         self.assertEqual(["tests.test_calc.M.test_mul"], report["proven_by"])
@@ -112,7 +117,7 @@ class ChangeCheckCliTests(CalcProject):
         )
         self.assertEqual("no_defects_tests_only", report["outcome"])  # tests show it, but no model reviewed it (#4409)
         self.assertFalse(report["review_ran"])
-        self.assertIn("No defects found by the tests; no model reviewed the change.", change_check.render(report))
+        self.assertEqual(discount.gap_verdict(discount.SKIPPED_GAP), discount.last_line(report))
 
     def test_verify_excludes_autocode_in_main_repo_and_linked_worktree(self):
         # #4410: verify must add /.autocode/ to local info/exclude (including linked worktrees) so
@@ -217,10 +222,14 @@ class ChangeCheckCliTests(CalcProject):
             git(self.root, "rm", "-q", path)
         git(self.root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "no tests")
         self.edit("calc.py", "return a - b", "return b - a")
-        code, out, _ = self.run_cli()
+        code, out, _ = self.run_cli("--no-review")
         self.assertEqual(0, code)
         self.assertIn("Not established: No project test command was found", out)
-        self.assertIn("Not checked: no tests ran, and no model reviewed the change.", out)
+        self.assertTrue(
+            out.splitlines()[-1].startswith(
+                f"Not checked: {discount.NO_TEST_GAP}; {discount.SKIPPED_GAP}; No project test command was found"
+            )
+        )
         self.assertNotIn("No defects found", out)
 
     def test_a_folder_outside_git_and_an_unknown_base_are_refused(self):
@@ -235,6 +244,191 @@ class ChangeCheckCliTests(CalcProject):
 
     def test_it_is_the_verify_subcommand(self):
         self.assertEqual("autocode_change_check", subcommands.SUBCOMMANDS["verify"])
+
+    def _scripted_reviewer(self):
+        launches = []
+        chosen = {"provider": "codex", "label": "Codex", "model": "gpt-test", "independent": True}
+        approve = {
+            "report": {"verdict": "approve", "summary": "ok", "findings": []},
+            "exit_code": 0,
+            "timed_out": False,
+        }
+
+        def execute(**launch):
+            launches.append(launch)
+            return approve
+
+        def reviewer(workspace, base, tests, evidence, **kwargs):
+            return change_review.review(
+                workspace, base, tests, evidence, choose_reviewer=lambda *_: chosen, execute=execute, **kwargs
+            )
+
+        return launches, reviewer
+
+    def test_ac9_a_directory_reviews_the_changed_files_under_it(self):
+        self.edit("calc.py", "return a - b", "return b - a")
+        (self.root / "new.py").write_text("VALUE = 1\n", encoding="utf-8")
+        (self.root / "tools").mkdir()
+        (self.root / "tools" / "a.py").write_text("A = 1\n", encoding="utf-8")
+        (self.root / "tools" / "b.py").write_text("B = 2\n", encoding="utf-8")
+        launches, reviewer = self._scripted_reviewer()
+        report = change_check.check(self.root, files=["tools/"], goal="Add A", reviewer=reviewer)
+        [launch] = launches
+        self.assertIn("+A = 1", launch["prompt"])
+        self.assertIn("+B = 2", launch["prompt"])
+        self.assertNotIn("+VALUE = 1", launch["prompt"])
+        self.assertNotIn("+    return b - a", launch["prompt"])
+        self.assertEqual(["tools/a.py", "tools/b.py"], report["review"]["files"])
+        self.assertEqual("Add A", report["review"]["goal"])
+
+    def test_ac10_an_untouched_files_path_is_refused_before_any_test_runs(self):
+        self.edit("calc.py", "return a - b", "return b - a")
+        with mock.patch.object(change_check, "_replay", side_effect=AssertionError("replay called")) as replay:
+            code, _, err = self.run_cli("--no-review", "--files", "docs/x.md")
+            self.assertEqual(2, code)
+            self.assertEqual("autocode verify: --files docs/x.md: the change does not touch it\n", err)
+
+            code, _, err = self.run_cli("--files", "docs/x.md")
+            self.assertEqual(2, code)
+            self.assertEqual("autocode verify: --files docs/x.md: the change does not touch it\n", err)
+
+            code, _, err = self.run_cli("--no-review", "--files", "calc.py", "docs/x.md")
+            self.assertEqual(2, code)
+            self.assertEqual("autocode verify: --files docs/x.md: the change does not touch it\n", err)
+
+            code, _, err = self.run_cli("--no-review", "--files", "calc")
+            self.assertEqual(2, code)
+            self.assertEqual("autocode verify: --files calc: the change does not touch it\n", err)
+
+            code, _, err = self.run_cli("--no-review", "--files", "tests/")
+            self.assertEqual(2, code)
+            self.assertEqual("autocode verify: --files tests/: the change does not touch it\n", err)
+
+            code, out, _ = self.run_cli("--json", "--no-review", "--files", "docs/x.md")
+            self.assertEqual(2, code)
+            self.assertEqual({"error": "--files docs/x.md: the change does not touch it"}, json.loads(out))
+            replay.assert_not_called()
+
+    def test_ac11_files_leaves_the_whole_suite_running(self):
+        self.edit("calc.py", "return a - b", "return b - a")
+        (self.root / "notes.py").write_text("NOTE = 1\n", encoding="utf-8")
+        code, out, _ = self.run_cli("--no-review", "--json", "--files", "notes.py")
+        self.assertEqual(1, code)
+        self.assertEqual(["tests.test_calc.T.test_sub"], json.loads(out)["regressions"])
+
+    def test_ac14_reviewer_line_names_the_reviewed_files(self):
+        report = {
+            "base": "0123456789abcdef",
+            "changed_files": ["a.py", "b.py", "c.py"],
+            "test_command": None,
+            "test_command_source": None,
+            "regressions": [],
+            "failing_changed_tests": [],
+            "lost_tests": [],
+            "other_failures": [],
+            "proven_by": [],
+            "untested": False,
+            "already_failing": [],
+            "unverified": [],
+            "defects": 0,
+            "evidence": "/tmp/e",
+            "review": {
+                "reviewer": "Codex",
+                "model": "gpt-6.2-sol",
+                "independent": True,
+                "files": ["a.py", "b.py"],
+                "goal": "g",
+                "verdict": "approve",
+                "summary": "",
+                "blocking": 0,
+                "unverified": [],
+                "findings": [],
+            },
+        }
+        self.assertIn("Reviewed by Codex (gpt-6.2-sol) on a.py, b.py.", change_check.render(report).splitlines())
+
+    def test_ac15_test_cmd_sets_the_test_command(self):
+        self.edit("calc.py", "return a - b", "return b - a")
+        cmd = "python3 -m unittest discover -s tests -t ."
+        code, out, _ = self.run_cli("--no-review", "--json", "--test-cmd", cmd)
+        report = json.loads(out)
+        self.assertEqual(1, code)
+        self.assertEqual((cmd, "--test-command"), (report["test_command"], report["test_command_source"]))
+
+    def test_ac23_the_verify_command_line_hands_files_and_goal_to_the_review(self):
+        self.edit("calc.py", "return a - b", "return b - a")
+        (self.root / "a.py").write_text("A = 1\n", encoding="utf-8")
+        (self.root / "b.py").write_text("B = 2\n", encoding="utf-8")
+        launches, reviewer = self._scripted_reviewer()
+        real_check = change_check.check
+
+        def wrapped_check(*args, **kwargs):
+            return real_check(*args, reviewer=reviewer, **kwargs)
+
+        with mock.patch.object(change_check, "check", wrapped_check):
+            code, out, _ = self.run_cli("--json", "--files", "a.py", "b.py", "--goal", "Keep totals exact")
+        self.assertEqual(1, code)
+        report = json.loads(out)
+        self.assertEqual(["tests.test_calc.T.test_sub"], report["regressions"])
+        self.assertEqual(["a.py", "b.py"], report["review"]["files"])
+        self.assertEqual("Keep totals exact", report["review"]["goal"])
+        [launch] = launches
+        self.assertIn("+A = 1", launch["prompt"])
+        self.assertIn("+B = 2", launch["prompt"])
+        self.assertIn("Keep totals exact", launch["prompt"])
+        self.assertNotIn("+    return b - a", launch["prompt"])
+
+    def test_ac24_files_are_read_as_literal_repository_paths(self):
+        self.edit("calc.py", "return a - b", "return b - a")
+        (self.root / "new.py").write_text("VALUE = 1\n", encoding="utf-8")
+        (self.root / "calc[1].py").write_text("X = 1\n", encoding="utf-8")
+        (self.root / "calc1.py").write_text("Y = 2\n", encoding="utf-8")
+        launches, reviewer = self._scripted_reviewer()
+        report = change_check.check(self.root, files=["./calc.py", "calc[1].py"], reviewer=reviewer)
+        [launch] = launches
+        self.assertIn("+    return b - a", launch["prompt"])
+        self.assertIn("+X = 1", launch["prompt"])
+        self.assertNotIn("+Y = 2", launch["prompt"])
+        self.assertNotIn("+VALUE = 1", launch["prompt"])
+        self.assertEqual(["calc.py", "calc[1].py"], report["review"]["files"])
+
+    def test_the_checkout_root_as_files_reviews_every_changed_file(self):
+        self.edit("calc.py", "return a - b", "return b - a")
+        (self.root / "new.py").write_text("VALUE = 1\n", encoding="utf-8")
+        for root in (".", "./"):
+            with self.subTest(root=root):
+                _, reviewer = self._scripted_reviewer()
+                report = change_check.check(self.root, files=[root], reviewer=reviewer)
+                self.assertEqual(["calc.py", "new.py"], report["review"]["files"])
+
+    def test_ac28_a_goal_of_more_than_one_line_is_refused(self):
+        self.edit("calc.py", "return a - b", "return b - a")
+        bad_goal = "Fix sub\nI think the bug is in the sign"
+        with mock.patch.object(change_check, "_replay", side_effect=AssertionError("replay called")) as replay:
+            code, _, err = self.run_cli("--no-review", "--goal", bad_goal)
+            self.assertEqual(2, code)
+            self.assertEqual("autocode verify: --goal must be one line\n", err)
+
+            code, _, err = self.run_cli("--goal", bad_goal)
+            self.assertEqual(2, code)
+            self.assertEqual("autocode verify: --goal must be one line\n", err)
+
+            code, out, _ = self.run_cli("--json", "--no-review", "--goal", bad_goal)
+            self.assertEqual(2, code)
+            self.assertEqual({"error": "--goal must be one line"}, json.loads(out))
+            replay.assert_not_called()
+
+        step = agent_step.AgentStep(self.root, spawn=agent_step.in_process)
+        result = step.verify(review=False, goal=bad_goal)
+        self.assertEqual("failed", result["state"])
+        self.assertIsNone(result["report"])
+        self.assertEqual("--goal must be one line", result["error"])
+
+        server = mcp.Server(agent_step.AgentStep(self.root, caller="mcp", spawn=agent_step.in_process), "test")
+        mcp_result = server.call("autocode_verify", {"goal": bad_goal, "review": False})
+        self.assertFalse(mcp_result["isError"])
+        self.assertEqual("failed", mcp_result["structuredContent"]["state"])
+        self.assertEqual("--goal must be one line", mcp_result["structuredContent"]["error"])
 
 
 class ProofFailureCliTests(CalcProject):
@@ -675,6 +869,806 @@ class SummarizeTests(unittest.TestCase):
         self.assertEqual(
             ([], [said], 1), (report["failing_changed_tests"], report["other_failures"], report["defects"])
         )
+
+
+class DiscountCheckTests(discount.DiscountProject):
+    def assert_outcomes(self, report, tests, review, overall):
+        self.assertEqual(tests, report["test_outcome"])
+        self.assertEqual(review, report["review_outcome"])
+        self.assertEqual(overall, report["outcome"])
+
+    def test_ac1_cap_fix_names_change_snapshot_untracked_test_and_reviewer(self):
+        self.cap()
+        self.cap_test()
+        base = self.git("rev-parse", "HEAD")
+        tree, _ = self.snapshot()
+        report = self.check()
+        self.assertEqual([discount.CAP], report["proven_by"])
+        self.assertEqual([], report["regressions"])
+        self.assertEqual(0, report["defects"])
+        change = report["change"]
+        self.assertEqual(base, change["base"])
+        self.assertEqual(tree, change["snapshot"])
+        self.assertNotEqual(self.git("rev-parse", "HEAD^{tree}"), change["snapshot"])
+        self.assertEqual(discount.CAP_FILES, change["files"])
+        self.assertEqual(Path(report["evidence"]).name, change["check_id"])
+        self.assertRegex(change["check_id"], r"^\d{8}T\d{12}Z$")
+        self.assert_outcomes(report, "shown", "approved", "no_defects")
+        self.assertIs(report["review"]["requested"], True)
+        self.assertEqual([], report["gaps"])
+        self.assertEqual({"action": "none"}, report["next"])
+        lines = change_check.render(report).splitlines()
+        self.assertEqual(
+            f"Checked the working change {tree[:12]} against {base[:12]}: "
+            "cart.py (modified), tests/test_cap.py (added, untracked).",
+            lines[0],
+        )
+        self.assertEqual(f"Evidence: {report['evidence']}", lines[1])
+        self.assertIn("Reviewed by Codex (gpt-6.2-sol): approve", lines)
+        self.assertEqual(discount.CLEAR_VERDICT, lines[-1])
+
+    def test_ac2_regression_is_named_although_the_reviewer_approves(self):
+        self.write("cart.py", discount.CART.replace("/ 100", "/ 10"))
+        report = self.check()
+        self.assertEqual([discount.TEN], report["regressions"])
+        self.assertEqual(1, report["defects"])
+        self.assert_outcomes(report, "defects", "approved", "defects")
+        self.assertEqual("1 defect(s) found.", discount.last_line(report))
+
+    def test_ac3_a_base_failure_is_already_failing_not_a_defect(self):
+        self.write(
+            "tests/test_broken.py",
+            "import unittest\n\n\nclass BrokenTest(unittest.TestCase):\n"
+            "    def test_broken(self):\n        self.assertEqual(1, 2)\n",
+        )
+        self.commit("unrelated failing test")
+        self.cap()
+        self.cap_test()
+        report = self.check()
+        self.assertEqual(["tests.test_broken.BrokenTest.test_broken"], report["already_failing"])
+        self.assertEqual([], report["regressions"])
+        self.assertEqual(0, report["defects"])
+        self.assert_outcomes(report, "shown", "approved", "no_defects")
+
+    def test_ac4_same_vendor_review_without_a_new_test_states_both_gaps(self):
+        self.cap()
+        report = self.check(reviewer=discount.scripted_review(discount.SAME_VENDOR))
+        self.assertEqual(([], 0, []), (report["regressions"], report["defects"], report["unverified"]))
+        self.assert_outcomes(report, "not_shown", "approved", "no_defects")
+        gaps = [discount.NO_TEST_GAP, discount.SAME_VENDOR_GAP]
+        self.assertEqual(gaps, report["gaps"])
+        lines = change_check.render(report).splitlines()
+        self.assertIn("Reviewed by Claude Code (opus): approve", lines)
+        self.assertIn(
+            "No independent reviewer was available; the review is by the same vendor "
+            "that wrote the change: none signed in.",
+            lines,
+        )
+        self.assertEqual(discount.gap_verdict(*gaps), lines[-1])
+
+    def test_ac5_no_review_records_requested_false_and_states_the_gap(self):
+        self.cap()
+        report = self.json_check("--no-review", reviewer=mock.Mock(side_effect=AssertionError("review was skipped")))
+        self.assertEqual(
+            {
+                "requested": False,
+                "reason": "Tests only was asked for (--no-review)",
+                "reviewer": None,
+                "findings": [],
+                "blocking": 0,
+                "unverified": [],
+            },
+            report["review"],
+        )
+        self.assertIs(report["review_ran"], False)
+        self.assert_outcomes(report, "not_shown", "skipped", "not_checked")
+        gaps = [discount.NO_TEST_GAP, discount.SKIPPED_GAP]
+        self.assertEqual(gaps, report["gaps"])
+        lines = change_check.render(report).splitlines()
+        self.assertIn("Review: not run, tests only was asked for.", lines)
+        self.assertEqual("Not checked: " + "; ".join(gaps) + ".", lines[-1])
+
+    def test_ac6_tests_only_check_states_the_skipped_review_as_a_gap(self):
+        self.cap()
+        self.cap_test()
+        report = self.json_check("--no-review")
+        self.assert_outcomes(report, "shown", "skipped", "no_defects_tests_only")
+        self.assertEqual([discount.SKIPPED_GAP], report["gaps"])
+        self.assertEqual(discount.gap_verdict(discount.SKIPPED_GAP), discount.last_line(report))
+
+    def test_ac7_unavailable_and_failed_reviews_are_told_apart(self):
+        self.cap()
+        self.cap_test()
+        failed = "Review: Codex (gpt-6.2-sol) ran but gave no usable answer: "
+        trials = (
+            ("unavailable", {"unavailable": "none signed in"}, None, "Review: no reviewer could run: none signed in"),
+            (
+                "timeout",
+                discount.CODEX,
+                {"report": None, "timed_out": True},
+                failed + "the review took longer than 900 seconds",
+            ),
+            (
+                "exception",
+                discount.CODEX,
+                RuntimeError("connection reset"),
+                failed + "the review could not run: connection reset",
+            ),
+            (
+                "invalid answer",
+                discount.CODEX,
+                {"report": {"verdict": "looks fine", "summary": "x", "findings": []}},
+                failed + "the review's answer does not fit its format",
+            ),
+        )
+        for name, choice, response, expected_line in trials:
+            with self.subTest(name=name):
+                if isinstance(response, RuntimeError):
+                    execute = mock.Mock(side_effect=response)
+                else:
+                    execute = mock.Mock(return_value=response)
+                report = self.check(reviewer=discount.scripted_review(choice, execute=execute))
+                unavailable = name == "unavailable"
+                self.assertEqual(0 if unavailable else 1, execute.call_count)
+                self.assertIs(report["review"]["requested"], True)
+                self.assertEqual("unavailable" if unavailable else "failed", report["review_outcome"])
+                gap = "no reviewer could run" if unavailable else "the review gave no usable answer"
+                self.assertEqual([gap], report["gaps"])
+                self.assertEqual(0, report["defects"])
+                self.assertEqual("no_defects_tests_only", report["outcome"])
+                lines = change_check.render(report).splitlines()
+                if name == "invalid answer":
+                    self.assertTrue(any(line.startswith(expected_line) for line in lines), lines)
+                else:
+                    self.assertIn(expected_line, lines)
+                self.assertEqual(discount.gap_verdict(gap), lines[-1])
+
+    def test_ac8_a_reviewer_of_unknown_independence_is_a_gap(self):
+        self.cap()
+        self.cap_test()
+        with mock.patch.dict(
+            os.environ,
+            {
+                "CLAUDECODE": "",
+                "CODEX_THREAD_ID": "",
+                "CODEX_SESSION_ID": "",
+                "CODEX_CI": "",
+                "ANTIGRAVITY_AGENT": "",
+                "GEMINI_CLI": "",
+            },
+        ):
+            report = self.check(
+                producer=None, reviewer=discount.scripted_review(discount.CODEX | {"independent": False})
+            )
+        self.assertEqual("approved", report["review_outcome"])
+        self.assertEqual("no_defects", report["outcome"])
+        gap = "the independence of the reviewer is unknown"
+        self.assertEqual([gap], report["gaps"])
+        lines = change_check.render(report).splitlines()
+        self.assertIn(
+            "The independence of the reviewer is unknown: the vendor that wrote the change is not known.", lines
+        )
+        self.assertEqual(discount.gap_verdict(gap), lines[-1])
+
+    def test_ac9_no_test_command_is_not_run(self):
+        self.git("rm", "-q", "tests/test_cart.py", "tests/__init__.py")
+        self.commit("project without tests")
+        self.cap()
+        report = self.json_check("--no-review")
+        self.assertIsNone(report["test_command"])
+        self.assert_outcomes(report, "not_run", "skipped", "not_checked")
+        self.assertTrue(any(item.startswith("No project test command was found") for item in report["unverified"]))
+        gaps = [discount.NO_TEST_GAP, discount.SKIPPED_GAP, *report["unverified"]]
+        self.assertEqual(gaps, report["gaps"])
+        line = discount.last_line(report)
+        self.assertEqual("Not checked: " + "; ".join(gaps) + ".", line)
+        self.assertTrue(
+            line.startswith(
+                f"Not checked: {discount.NO_TEST_GAP}; {discount.SKIPPED_GAP}; No project test command was found"
+            )
+        )
+
+    def test_ac11_a_checkout_changed_during_the_check_is_not_checked(self):
+        self.cap_test()
+        for blocking in (False, True):
+            with self.subTest(blocking=blocking):
+                self.cap()
+                tree, _ = self.snapshot()
+
+                def reviewer(workspace, *_args, **_kwargs):
+                    with (workspace / "cart.py").open("a", encoding="utf-8") as file:
+                        file.write("# edited during the review\n")
+                    return discount.review_record(blocking)
+
+                report = self.check(reviewer=reviewer)
+                self.assertIn(discount.CHANGED, report["unverified"])
+                self.assertEqual(discount.CHANGED, report["gaps"][-1])
+                self.assertEqual(tree, report["change"]["snapshot"])
+                after, _ = self.snapshot()
+                self.assertNotEqual(after, report["change"]["snapshot"])
+                self.assertEqual("defects" if blocking else "not_checked", report["outcome"])
+                self.assertEqual(
+                    "1 defect(s) found." if blocking else discount.CHANGED_VERDICT, discount.last_line(report)
+                )
+
+    def test_ac12_show_reprints_a_saved_check_by_id_with_its_own_exit_status(self):
+        self.cap()
+        self.cap_test()
+        saved = self.json_check("--no-review")
+        check_id = saved["change"]["check_id"]
+        snapshot = saved["change"]["snapshot"]
+        self.cap(40)
+        with (
+            mock.patch.object(change_check.proof, "verify", side_effect=AssertionError("replayed tests")),
+            mock.patch.object(change_check.proof, "baseline", side_effect=AssertionError("reran baseline")),
+        ):
+            self.assertEqual(saved, self.json_check("--show", check_id))
+            code, out, err = self.run_cli("--show", check_id)
+            self.assertEqual(0, code, err)
+            self.assertTrue(out.startswith(f"Checked the working change {snapshot[:12]} against"))
+        evidence_root = self.root / ".autocode" / "verify"
+        self.assertEqual([check_id], [path.name for path in evidence_root.iterdir() if path.is_dir()])
+        edited = self.json_check("--no-review", status=1)
+        self.assertEqual([discount.CAP], edited["failing_changed_tests"])
+        self.assertNotEqual(check_id, edited["change"]["check_id"])
+        self.assertNotEqual(snapshot, edited["change"]["snapshot"])
+        self.assertEqual(edited, self.json_check("--show", edited["change"]["check_id"], status=1))
+        code, _, err = self.run_cli("--show", "20991231T235959000000Z")
+        self.assertEqual(2, code)
+        self.assertIn("is not a check in", err)
+        refused = self.json_check("--show", "../x", status=2)
+        self.assertEqual({"error"}, refused.keys())
+        self.assertIn("../x", refused["error"])
+
+    def test_ac14_a_clean_checkout_has_nothing_to_check_and_null_outcomes(self):
+        base = self.git("rev-parse", "HEAD")
+        report = self.json_check()
+        code, out, err = self.run_cli()
+        self.assertEqual(0, code, err)
+        self.assertEqual(f"Nothing to check: the checkout matches {base[:12]}.\n", out)
+        self.assert_outcomes(report, None, None, "nothing_to_check")
+        self.assertEqual([], report["gaps"])
+        self.assertEqual({"action": "none"}, report["next"])
+        self.assertEqual(
+            {
+                "base": base,
+                "snapshot": self.git("rev-parse", "HEAD^{tree}"),
+                "files": [],
+                "check_id": Path(report["evidence"]).name,
+            },
+            report["change"],
+        )
+        self.assertNotIn("review", report)
+
+    def test_ac15_a_check_leaves_branch_head_index_and_files_byte_for_byte(self):
+        self.cap()
+        self.git("add", "cart.py")
+        self.write("tests/test_cart.py", discount.TEST_TEN + "# note\n")
+        self.cap_test()
+        paths = ("cart.py", "tests/test_cart.py", "tests/test_cap.py")
+        before = self.checkout_bytes(*paths)
+        self.check()
+        self.assertEqual(before, self.checkout_bytes(*paths))
+
+    def test_ac16_existing_report_fields_are_kept(self):
+        self.cap()
+        self.cap_test()
+        report = self.check()
+        fields = {
+            "base",
+            "changed_files",
+            "test_command",
+            "test_command_source",
+            "regressions",
+            "failing_changed_tests",
+            "lost_tests",
+            "other_failures",
+            "proven_by",
+            "untested",
+            "already_failing",
+            "unverified",
+            "defects",
+            "nothing_to_check",
+            "review_ran",
+            "outcome",
+            "evidence",
+        }
+        review_fields = {
+            "producer",
+            "producer_known_by",
+            "reviewer",
+            "provider",
+            "model",
+            "independent",
+            "verdict",
+            "summary",
+            "findings",
+            "blocking",
+            "unverified",
+            "evidence",
+        }
+        self.assertEqual(set(), fields - report.keys())
+        self.assertEqual(["cart.py", "tests/test_cap.py"], report["changed_files"])
+        self.assertIs(report["nothing_to_check"], False)
+        self.assertIs(report["review_ran"], True)
+        self.assertEqual(set(), review_fields - report["review"].keys())
+
+    def test_ac24_one_observation_names_files_and_snapshot_across_commit_stage_edit_delete_untracked_and_ignored(self):
+        self.write(".gitignore", "*.log\n")
+        self.write("docs.txt", "documentation\n")
+        base = self.commit("base with documentation and ignore rules")
+        self.write("notes.txt", "notes\n")
+        self.commit("add notes")
+        self.cap()
+        self.git("add", "cart.py")
+        self.write("tests/test_cart.py", discount.TEST_TEN + "# note\n")
+        (self.root / "docs.txt").unlink()
+        self.cap_test()
+        self.write("build.log", "ignored\n")
+        live = (
+            ".gitignore",
+            "build.log",
+            "cart.py",
+            "notes.txt",
+            "tests/__init__.py",
+            "tests/test_cap.py",
+            "tests/test_cart.py",
+        )
+        before = self.checkout_bytes(*live)
+        tree, env = self.snapshot()
+        report = self.json_check("--base", base, "--no-review")
+        self.assertEqual(before, self.checkout_bytes(*live))
+        self.assertFalse((self.root / "docs.txt").exists())
+        self.assertEqual(
+            sorted(set(live) - {"build.log"}), self.git("ls-tree", "-r", "--name-only", tree, env=env).splitlines()
+        )
+        change = report["change"]
+        self.assertEqual(base, change["base"])
+        self.assertEqual(tree, change["snapshot"])
+        self.assertEqual(
+            [
+                discount.change_file("cart.py", "modified"),
+                discount.change_file("docs.txt", "deleted"),
+                discount.change_file("notes.txt", "added"),
+                discount.change_file("tests/test_cap.py", "added", untracked=True),
+                discount.change_file("tests/test_cart.py", "modified"),
+            ],
+            change["files"],
+        )
+        self.assertEqual(
+            f"Checked the working change {tree[:12]} against {base[:12]}: "
+            "cart.py (modified), docs.txt (deleted), notes.txt (added), "
+            "tests/test_cap.py (added, untracked), tests/test_cart.py (modified).",
+            change_check.render(report).splitlines()[0],
+        )
+
+    def legacy_report(self, check_id):
+        return {
+            "base": self.git("rev-parse", "HEAD"),
+            "changed_files": ["cart.py"],
+            "test_command": "python3 -m unittest discover",
+            "test_command_source": "detected:unittest",
+            "regressions": [discount.TEN],
+            "failing_changed_tests": [],
+            "lost_tests": [],
+            "other_failures": [],
+            "proven_by": [],
+            "untested": True,
+            "already_failing": [],
+            "unverified": [],
+            "defects": 1,
+            "nothing_to_check": False,
+            "review_ran": False,
+            "outcome": "defects",
+            "evidence": str(self.root / ".autocode" / "verify" / check_id),
+        }
+
+    def test_ac25_the_first_line_matches_the_issue_example(self):
+        check_id = "20261203T052459000000Z"
+        base = "7c6e2ec4614a0000000000000000000000000000"
+        report = self.legacy_report(check_id) | {
+            "base": base,
+            "changed_files": ["cart.py", "tests/test_cap.py"],
+            "defects": 0,
+            "regressions": [],
+            "proven_by": [discount.CAP],
+            "untested": False,
+            "outcome": "no_defects",
+            "test_outcome": "shown",
+            "review_outcome": "approved",
+            "gaps": [],
+            "review_ran": True,
+            "review": discount.review_record(False) | {"requested": True},
+            "change": {
+                "base": base,
+                "snapshot": "3f2a91c0d4e50000000000000000000000000000",
+                "files": discount.CAP_FILES,
+                "check_id": check_id,
+            },
+        }
+        lines = change_check.render(report).splitlines()
+        self.assertEqual(
+            "Checked the working change 3f2a91c0d4e5 against 7c6e2ec4614a: "
+            "cart.py (modified), tests/test_cap.py (added, untracked).",
+            lines[0],
+        )
+        self.assertEqual(f"Evidence: {report['evidence']}", lines[1])
+        self.assertEqual(discount.CLEAR_VERDICT, lines[-1])
+
+    def test_ac26_an_edit_after_the_first_snapshot_is_reported_and_files_match_the_snapshot(self):
+        self.cap()
+        self.cap_test()
+        tree, before_env = self.snapshot()
+        detect = change_check.proof.detect_framework
+
+        def detect_after_edit(*args, **kwargs):
+            self.write("extra.py", "X = 1")
+            return detect(*args, **kwargs)
+
+        with mock.patch.object(change_check.proof, "detect_framework", detect_after_edit):
+            report = self.check(review=False)
+        after, after_env = self.snapshot()
+        self.assertEqual("", self.git("ls-tree", tree, "extra.py", env=before_env))
+        self.assertEqual("extra.py", self.git("ls-tree", "--name-only", after, "extra.py", env=after_env))
+        self.assertEqual(tree, report["change"]["snapshot"])
+        self.assertNotEqual(after, report["change"]["snapshot"])
+        self.assertEqual(discount.CAP_FILES, report["change"]["files"])
+        self.assertIn(discount.CHANGED, report["unverified"])
+        self.assertEqual("not_checked", report["outcome"])
+        self.assertEqual(discount.CHANGED_VERDICT, discount.last_line(report))
+
+    def test_ac27_a_first_snapshot_that_git_refuses_stops_the_check_with_exit_2(self):
+        self.cap()
+        self.cap_test()
+        paths = ("cart.py", "tests/test_cap.py")
+        before = self.checkout_bytes(*paths)
+        self.refusing_git()
+        error = self.json_check("--no-review", status=2)
+        self.assertEqual({"error"}, error.keys())
+        self.assertIn("could not take a snapshot of the working tree", error["error"])
+        self.assertIn("write-tree refused by the test", error["error"])
+        self.assertEqual([], list(self.root.glob(".autocode/verify/*/report.json")))
+        self.assertEqual(before, self.checkout_bytes(*paths))
+
+    def test_ac28_a_second_snapshot_that_fails_is_never_reported_as_checked(self):
+        self.cap()
+        self.cap_test()
+        paths = ("cart.py", "tests/__init__.py", "tests/test_cart.py", "tests/test_cap.py")
+        before = self.checkout_bytes(*paths)
+        tree, _ = self.snapshot()
+        marker = self.scratch / "refuse-write-tree"
+        self.refusing_git(marker)
+        for blocking in (False, True):
+            with self.subTest(blocking=blocking):
+                marker.unlink(missing_ok=True)
+
+                def reviewer(*_args, **_kwargs):
+                    marker.touch()
+                    return discount.review_record(blocking)
+
+                report = self.check(reviewer=reviewer)
+                self.assertEqual(before, self.checkout_bytes(*paths))
+                self.assertEqual(tree, report["change"]["snapshot"])
+                (issue,) = report["unverified"]
+                self.assertTrue(issue.startswith("The checkout could not be snapshotted again after the check"), issue)
+                self.assertIn("write-tree refused by the test", issue)
+                self.assertEqual(int(blocking), report["defects"])
+                if blocking:
+                    self.assertEqual("defects", report["outcome"])
+                    self.assertEqual("1 defect(s) found.", discount.last_line(report))
+                else:
+                    self.assert_outcomes(report, "shown", "approved", "not_checked")
+                    self.assertEqual([issue], report["gaps"])
+                    self.assertEqual(f"Not checked: {issue}.", discount.last_line(report))
+
+    def write_saved_report(self, check_id, contents):
+        folder = self.root / ".autocode" / "verify" / check_id
+        folder.mkdir(parents=True)
+        (folder / "report.json").write_text(contents, encoding="utf-8")
+
+    def assert_show_refused(self, check_id, message):
+        error = self.json_check("--show", check_id, status=2)
+        self.assertEqual({"error"}, error.keys())
+        self.assertIn(check_id, error["error"])
+        self.assertIn(message, error["error"])
+        code, out, err = self.run_cli("--show", check_id)
+        self.assertEqual(2, code)
+        self.assertEqual("", out)
+        self.assertIn(error["error"], err)
+
+    def test_ac29_show_refuses_a_check_outside_the_workspace_and_an_unreadable_report(self):
+        self.cap()
+        self.cap_test()
+        saved = self.json_check("--no-review")
+        check_id = saved["change"]["check_id"]
+        linked_id = "20991231T235959000000Z"
+        outside = self.scratch / "outside"
+        outside.mkdir()
+        (outside / "report.json").write_text(json.dumps(saved), encoding="utf-8")
+        (self.root / ".autocode" / "verify" / linked_id).symlink_to(outside, target_is_directory=True)
+        invalid_json = "20990101T000000000000Z"
+        not_object = "20990102T000000000000Z"
+        self.write_saved_report(invalid_json, "{not json")
+        self.write_saved_report(not_object, "[1, 2]")
+        with (
+            mock.patch.object(change_check.proof, "verify", side_effect=AssertionError("replayed tests")),
+            mock.patch.object(change_check.proof, "baseline", side_effect=AssertionError("reran baseline")),
+            mock.patch.object(change_review, "review", side_effect=AssertionError("reviewed again")),
+        ):
+            for invalid, message in (
+                (linked_id, "is not a check in"),
+                (invalid_json, "is not a readable check in"),
+                (not_object, "is not a readable check in"),
+            ):
+                with self.subTest(check_id=invalid):
+                    self.assert_show_refused(invalid, message)
+            never_review = mock.Mock(side_effect=AssertionError("reviewed again"))
+            self.assertEqual(saved, self.json_check("--show", check_id, reviewer=never_review))
+            never_review.assert_not_called()
+
+    def test_ac30_show_prints_a_report_saved_before_the_change_with_its_original_meaning(self):
+        check_id = "20261130T120000000000Z"
+        saved = self.legacy_report(check_id)
+        self.write_saved_report(check_id, json.dumps(saved))
+        self.assertEqual(saved, self.json_check("--show", check_id, status=1))
+        code, out, err = self.run_cli("--show", check_id)
+        self.assertEqual(1, code, err)
+        lines = out.splitlines()
+        self.assertEqual(f"Checked 1 changed file(s) against {saved['base'][:12]}.", lines[0])
+        self.assertIn(f"Broken by the change: {discount.TEN}", lines)
+        self.assertIn("1 defect(s) found.", lines)
+        self.assertEqual(f"Evidence: {saved['evidence']}", lines[-1])
+
+    def test_ac31_a_new_test_that_fails_is_a_test_defect_despite_an_approval(self):
+        self.cap()
+        self.cap_test(expected=40)
+        report = self.check()
+        self.assertEqual([discount.CAP], report["failing_changed_tests"])
+        self.assertEqual([], report["regressions"])
+        self.assertEqual(1, report["defects"])
+        self.assert_outcomes(report, "defects", "approved", "defects")
+        self.assertEqual("1 defect(s) found.", discount.last_line(report))
+
+    def test_ac32_a_lost_test_is_a_test_defect(self):
+        self.cap()
+        self.cap_test()
+        self.write("tests/test_cart.py", discount.TEST_TEN.replace("def test_ten", "def check_ten"))
+        report = self.check()
+        self.assertEqual([discount.TEN], report["lost_tests"])
+        self.assertEqual([], report["regressions"])
+        self.assertEqual(1 + len(report["other_failures"]), report["defects"])
+        self.assert_outcomes(report, "defects", "approved", "defects")
+
+    def test_ac33_another_test_failure_is_a_test_defect(self):
+        self.write("flag", "x")
+        report = self.check(test_command_given="python3 -m unittest discover -v && test ! -e flag")
+        self.assertEqual(
+            ["The project suite exited 1 on the candidate with no failing test reported, and it passes on base"],
+            report["other_failures"],
+        )
+        self.assertEqual([], report["regressions"])
+        self.assertEqual([], report["lost_tests"])
+        self.assertEqual(1, report["defects"])
+        self.assert_outcomes(report, "defects", "approved", "defects")
+
+    def test_ac34_an_unavailable_review_keeps_its_candidates_and_reason(self):
+        self.cap()
+        self.cap_test()
+        candidates = [{"provider": "codex", "reason": "not signed in"}]
+        report = self.check(
+            reviewer=discount.scripted_review({"unavailable": "none signed in", "candidates": candidates})
+        )
+        review = report["review"]
+        self.assertIsNone(review["reviewer"])
+        self.assertEqual(candidates, review["candidates"])
+        self.assertEqual(["none signed in"], review["unverified"])
+        self.assertIs(review["requested"], True)
+        self.assertEqual("unavailable", report["review_outcome"])
+        self.assertIn("Review: no reviewer could run: none signed in", change_check.render(report).splitlines())
+
+    def test_ac35_an_advisory_finding_is_shown_and_is_not_a_defect(self):
+        self.cap()
+        self.cap_test()
+        answer = discount.APPROVE | {"findings": [discount.BLOCKING | {"severity": "advisory"}]}
+        report = self.check(reviewer=discount.scripted_review(answer=answer))
+        self.assertEqual(0, report["defects"])
+        self.assertEqual(0, report["review"]["blocking"])
+        self.assertEqual("approved", report["review_outcome"])
+        self.assertEqual("no_defects", report["outcome"])
+        self.assertEqual([], report["gaps"])
+        lines = change_check.render(report).splitlines()
+        self.assertIn("Reviewed by Codex (gpt-6.2-sol): approve", lines)
+        self.assertIn("  [advisory] cart.py:2: a negative percent is not refused", lines)
+        self.assertEqual(discount.CLEAR_VERDICT, lines[-1])
+
+    def test_ac36_show_refuses_a_json_object_that_is_not_a_saved_check(self):
+        self.cap()
+        self.cap_test()
+        saved = self.json_check("--no-review")
+        empty = "20990103T000000000000Z"
+        incomplete = "20990104T000000000000Z"
+        broken = self.legacy_report(incomplete)
+        del broken["outcome"]
+        self.write_saved_report(empty, "{}")
+        self.write_saved_report(incomplete, json.dumps(broken))
+        for invalid in (empty, incomplete):
+            with self.subTest(check_id=invalid):
+                self.assert_show_refused(invalid, "is not a readable check in")
+        self.assertEqual(saved, self.json_check("--show", saved["change"]["check_id"]))
+
+    def test_ac38_an_older_base_path_now_ignored_is_observed_reviewed_and_replayed_as_the_snapshot(self):
+        self.write("settings.py", "RATE = 1\n")
+        base = self.commit("tracked settings")
+        self.git("rm", "--cached", "settings.py")
+        self.write(".gitignore", "settings.py\n")
+        self.commit("ignore workspace settings")
+        self.write("settings.py", "RATE = 2\n")
+        self.cap()
+        self.cap_test()
+        paths = (".gitignore", "cart.py", "settings.py", "tests/__init__.py", "tests/test_cart.py", "tests/test_cap.py")
+        before = self.checkout_bytes(*paths)
+        tree, env = self.snapshot("settings.py")
+        blob = self.git("hash-object", "settings.py")
+        self.assertEqual(f"100644 blob {blob}\tsettings.py", self.git("ls-tree", tree, "settings.py", env=env))
+        prompts = []
+
+        def execute(**launch):
+            prompts.append(launch["prompt"])
+            return {"report": discount.APPROVE}
+
+        report = self.check(base=base, reviewer=discount.scripted_review(execute=execute))
+        self.assertEqual(before, self.checkout_bytes(*paths))
+        self.assertEqual(tree, report["change"]["snapshot"])
+        self.assertEqual(
+            [
+                discount.change_file(".gitignore", "added"),
+                discount.CAP_FILES[0],
+                discount.change_file("settings.py", "modified", untracked=True),
+                discount.CAP_FILES[1],
+            ],
+            report["change"]["files"],
+        )
+        self.assertIn("settings.py", report["changed_files"])
+        self.assertEqual(1, len(prompts))
+        diff = (Path(report["evidence"]) / "change.diff").read_text(encoding="utf-8")
+        for label, text in (("review prompt", prompts[0]), ("saved diff", diff)):
+            with self.subTest(label=label):
+                self.assertIn("-RATE = 1", text)
+                self.assertIn("+RATE = 2", text)
+                self.assertNotIn("deleted file mode", text)
+        self.assertNotIn(discount.CHANGED, report["unverified"])
+        self.assertEqual(
+            f"Checked the working change {tree[:12]} against {base[:12]}: "
+            ".gitignore (added), cart.py (modified), settings.py (modified, untracked), "
+            "tests/test_cap.py (added, untracked).",
+            change_check.render(report).splitlines()[0],
+        )
+
+    def test_ac39_an_edit_undone_during_the_replay_or_before_the_review_is_reported(self):
+        self.cap()
+        self.cap_test()
+        cart = self.root / "cart.py"
+        extra = self.root / "extra.py"
+        original = cart.read_bytes()
+        replay = change_check.proof.verify
+
+        def transient_write():
+            with cart.open("ab") as file:
+                file.write(b"# transient\n")
+
+        def edit_during_replay(*args, **kwargs):
+            transient_write()
+            try:
+                return replay(*args, **kwargs)
+            finally:
+                cart.write_bytes(original)
+
+        def edit_after_replay(*args, **kwargs):
+            result = replay(*args, **kwargs)
+            transient_write()
+            return result
+
+        def add_during_replay(*args, **kwargs):
+            self.write("extra.py", "X = 1")
+            try:
+                return replay(*args, **kwargs)
+            finally:
+                extra.unlink()
+
+        prompts = []
+
+        def undo_in_review(**launch):
+            prompts.append(launch["prompt"])
+            cart.write_bytes(original)
+            return {"report": discount.APPROVE}
+
+        for wrap, review in ((edit_during_replay, False), (edit_after_replay, True), (add_during_replay, False)):
+            with self.subTest(replay=wrap.__name__):
+                tree, _ = self.snapshot()
+                with mock.patch.object(change_check.proof, "verify", wrap):
+                    report = self.check(review=review, reviewer=discount.scripted_review(execute=undo_in_review))
+                self.assertEqual(original, cart.read_bytes())
+                self.assertFalse(extra.exists())
+                after, _ = self.snapshot()
+                self.assertEqual(tree, after)
+                self.assertEqual(tree, report["change"]["snapshot"])
+                self.assertEqual(discount.CAP_FILES, report["change"]["files"])
+                self.assertEqual(1, report["unverified"].count(discount.CHANGED))
+                self.assertEqual(0, report["defects"])
+                self.assertEqual("not_checked", report["outcome"])
+                self.assertEqual(discount.CHANGED_VERDICT, discount.last_line(report))
+                if review:
+                    self.assertEqual(1, len(prompts))
+                    self.assertTrue(
+                        any(
+                            line.startswith("+") and "percent = min(percent, 50)" in line
+                            for line in prompts[0].splitlines()
+                        ),
+                        prompts[0],
+                    )
+                    self.assertNotIn("# transient", prompts[0])
+
+    def test_4522_fix_and_reverify_carries_files_ranges_and_recheck_command(self):
+        self.write("cart.py", discount.CART.replace("/ 100", "/ 10"))
+        answer = discount.APPROVE | {"verdict": "request_changes", "findings": [discount.BLOCKING]}
+        reviewer = discount.scripted_review(answer=answer)
+        test_cmd = "python3 -m unittest discover -s tests -t ."
+        report = self.check(
+            base="HEAD",
+            test_command_given=test_cmd,
+            producer="claude",
+            files=["cart.py"],
+            goal="Cap discount at 50%",
+            reviewer=reviewer,
+        )
+        directive = report["next"]
+        self.assertEqual("fix_and_reverify", directive["action"])
+        self.assertEqual(0, directive["attempts"])
+        self.assertEqual(["cart.py", "tests/test_cart.py"], directive["files"])
+        self.assertIn({"file": "cart.py", "lines": [2, 2]}, directive["ranges"])
+        self.assertTrue(any(row["file"] == "tests/test_cart.py" for row in directive["ranges"]), directive["ranges"])
+        parsed = change_check.parser().parse_args(directive["command"][2:])
+        self.assertEqual(str(self.root), parsed.workspace)
+        self.assertEqual("HEAD", parsed.base)
+        self.assertEqual(test_cmd, parsed.test_command)
+        self.assertEqual("claude", parsed.producer)
+        self.assertEqual(["cart.py"], parsed.files)
+        self.assertEqual("Cap discount at 50%", parsed.goal)
+        self.assertTrue(parsed.json)
+
+    def test_4522_two_failed_rechecks_escalate_to_run_scoped_by_base_and_files(self):
+        self.write("cart.py", discount.CART.replace("/ 100", "/ 10"))
+        self.write("other.py", "OTHER = 1\n")
+
+        first = self.check(files=["cart.py"], goal="Cap discount at 50%", review=False)
+        self.assertEqual(("fix_and_reverify", 0), (first["next"]["action"], first["next"]["attempts"]))
+
+        second = self.check(files=["./cart.py"], goal="Cap discount at 50%", review=False)
+        self.assertEqual(("fix_and_reverify", 1), (second["next"]["action"], second["next"]["attempts"]))
+
+        third = self.check(files=["cart.py"], goal="Cap discount at 50%", review=False)
+        self.assertEqual(("escalate_to_run", 2), (third["next"]["action"], third["next"]["attempts"]))
+        self.assertEqual(
+            ["autocode", "agent-step", "--workspace", str(self.root), "start", "Cap discount at 50%"],
+            third["next"]["command"],
+        )
+
+        # Capped at 2 on further failed checks on the same base and scope.
+        fourth = self.check(files=["cart.py"], goal="Cap discount at 50%", review=False)
+        self.assertEqual(("escalate_to_run", 2), (fourth["next"]["action"], fourth["next"]["attempts"]))
+
+        # Different --files scope starts fresh at 0 prior failures.
+        other_scope = self.check(files=["other.py"], goal="Add OTHER", review=False)
+        self.assertEqual(("fix_and_reverify", 0), (other_scope["next"]["action"], other_scope["next"]["attempts"]))
+
+        # Fixing the change resets the streak on that scope.
+        self.cap()
+        self.cap_test()
+        clean = self.check(files=["cart.py"], goal="Cap discount at 50%", review=False)
+        self.assertEqual({"action": "none"}, clean["next"])
+        self.write("cart.py", discount.CART.replace("/ 100", "/ 10"))
+        after_clean = self.check(files=["cart.py"], goal="Cap discount at 50%", review=False)
+        self.assertEqual(("fix_and_reverify", 0), (after_clean["next"]["action"], after_clean["next"]["attempts"]))
 
 
 if __name__ == "__main__":

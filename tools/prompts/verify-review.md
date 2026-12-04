@@ -22,7 +22,7 @@ sentence on what the change does and how it fared.
 AutoCode already ran the project's tests on the original code and on the change, in scratch copies. Use their
 results as evidence, but do not repeat them as findings: a test the change breaks is already reported.
 
-## The test replay
+{goal}## The test replay
 
 {tests}
 

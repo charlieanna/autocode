@@ -355,7 +355,17 @@ class ScriptedStep(agent_step.AgentStep):
 
         return self._logged("runs", {"show": show}, call)
 
-    def verify(self, check=None, *, base=None, producer=None, review=True, wait: float = 0) -> dict:
+    def verify(
+        self,
+        check: str | None = None,
+        *,
+        base: str | None = None,
+        producer: str | None = None,
+        review: bool = True,
+        files: list[str] | None = None,
+        goal: str | None = None,
+        wait: float = 0,
+    ) -> dict:
         def call(place: dict) -> dict:
             report = self._script().get("check")
             if not report:

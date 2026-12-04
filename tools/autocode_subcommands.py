@@ -67,6 +67,7 @@ SUBCOMMANDS = {
     "merge": "autocode_merge",
     "pr": "autocode_pull_request_cli",
     "verify": "autocode_change_check",
+    "simplify": "autocode_simplify",
     "models": "model_catalogue",
     "probe": "autocode_probe_cli",
     "review": "autocode_review_cli",

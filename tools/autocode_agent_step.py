@@ -407,6 +407,8 @@ class AgentStep:
         base: str | None = None,
         producer: str | None = None,
         review: bool = True,
+        files: list[str] | None = None,
+        goal: str | None = None,
         wait: float = 0,
     ) -> dict:
         """Check the change in the workspace with `autocode verify`, or read the check ``check`` names.
@@ -417,13 +419,20 @@ class AgentStep:
         change, so the reviewer is of another vendor; ``review`` False runs the tests only. It works in a
         process of its own (autocode_agent_check) and the call returns at once, or after up to ``wait``
         seconds, with ``working`` true until it ends; then ``report`` is the check's report, ``outcome`` what it
-        could say and ``defects`` its count, None when it could check nothing (``not_checked``). ``producer``
-        ``person`` says the person wrote the change. Reading a check takes only its id and ``wait``.
+        could say and ``defects`` its count, None when it could check nothing (``not_checked``). The report's
+        ``change`` (base, snapshot, files), ``test_outcome``, ``review_outcome``, ``gaps`` and ``next`` come
+        beside them, and ``check_id`` is the name of its saved report, which `autocode verify --show` prints.
+        ``producer`` ``person`` says the person wrote the change. ``files`` are the paths you changed, which the
+        review reads alone, and ``goal`` is one line of what the change is for. Reading a check takes only its
+        id and ``wait``.
         """
         wait = _wait(wait)
         if check is not None:
-            if base is not None or producer is not None or not review:
-                raise StepError("check reads a check already started; base, producer and review are for a new one")
+            if base is not None or producer is not None or not review or files or goal:
+                raise StepError(
+                    "check reads a check already started; base, producer and review are for a new one, "
+                    "and so are files and goal"
+                )
         else:
             if base is not None and (not isinstance(base, str) or not base.strip() or base.startswith("-")):
                 raise StepError("base must be a Git revision")
@@ -432,6 +441,8 @@ class AgentStep:
             command = [*taskrun.AUTOCODE, "verify", "--workspace", str(self.workspace), "--json"]
             command += [*(("--base", base) if base else ()), *(("--producer", producer) if producer else ())]
             command += [] if review else ["--no-review"]
+            command += [*(("--files", *(f"./{f}" if f.startswith("-") else f for f in files)) if files else ())]
+            command += [*(("--goal=" + goal,) if goal and goal.startswith("-") else ("--goal", goal) if goal else ())]
             try:
                 check = agent_check.start(self.workspace, command, {**os.environ, **self._env()}, self.spawn)
             except OSError as error:
@@ -457,6 +468,12 @@ class AgentStep:
                 if report
                 else None
             ),
+            "test_outcome": report.get("test_outcome") if report else None,
+            "review_outcome": report.get("review_outcome") if report else None,
+            "gaps": report.get("gaps") if report else None,
+            "change": report.get("change") if report else None,
+            "check_id": (report.get("change") or {}).get("check_id") if report else None,
+            "next": report.get("next") if report else None,
             "report": report,
             "error": found["error"],
         }
@@ -1094,6 +1111,8 @@ def parser() -> argparse.ArgumentParser:
     verify.add_argument("--base", help="what the change is compared with (default: HEAD)")
     verify.add_argument("--producer", choices=PRODUCERS, help="the tool that wrote the change")
     verify.add_argument("--no-review", action="store_true", help="run the tests only, with no model review")
+    verify.add_argument("--files", nargs="+", metavar="PATH", help="the paths you changed: the review reads only these")
+    verify.add_argument("--goal", help="one line of what the change is for, shown to the reviewer")
     for working in (start, status, approve, revise, follow, answer, proceed, pause, resume, verify):
         working.add_argument(
             "--wait",
@@ -1213,6 +1232,8 @@ def main(argv: list[str] | None = None, *, step_type: Callable[..., AgentStep] =
                 base=arguments.base,
                 producer=arguments.producer,
                 review=not arguments.no_review,
+                **({"files": arguments.files} if arguments.files else {}),
+                **({"goal": arguments.goal} if arguments.goal else {}),
                 wait=arguments.wait,
             )
         else:

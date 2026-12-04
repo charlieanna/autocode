@@ -6,8 +6,12 @@ the change introduces. It is a check, not a stage: it plans nothing, edits nothi
 
 Which model reviews is decided here, never asked. The tool that wrote the change (``producer``) is the
 one the person names with ``--producer``, else the agent that started this command when it says so in
-its environment (Claude Code sets ``CLAUDECODE=1`` for the commands it runs), else the project's
-``engine`` setting. The reviewer is the first signed-in tool of another vendor for that producer, by the
+its environment, else the project's ``engine`` setting. The markers are the ones each tool is seen to set
+for the commands it runs: ``GEMINI_CLI=1`` (Gemini CLI), ``CODEX_THREAD_ID`` or ``CODEX_SESSION_ID`` set or
+``CODEX_CI=1`` (Codex), ``ANTIGRAVITY_AGENT=1`` (Antigravity CLI) and ``CLAUDECODE=1`` (Claude Code). Codex
+and Antigravity CLI pass their parent's environment on, so their markers win over ``CLAUDECODE=1``; when
+both are set the caller is not detected and the project's engine decides (#4505). Only observed markers
+are used: a supported tool that sets none stays undetected. The reviewer is the first signed-in tool of another vendor for that producer, by the
 same table and sign-in checks a run's second-vendor checks use (autocode_second_vendor), with that
 tool's Completion Reviewer model. With no producer known, the first signed-in of the four tools reviews,
 and the report says the reviewer's independence is unknown; ``--producer person`` says the person wrote it,
@@ -66,6 +70,8 @@ ROLE = "completion"
 TIMEOUT_SECONDS = 900
 # The diff the prompt carries, in characters; a longer one is cut at a file boundary and the prompt says so.
 MAX_DIFF = 200_000
+# The diff of the check's first observation, saved in its evidence directory: what the review reads.
+DIFF_FILE = "change.diff"
 SCHEMA = util.model_output_schema(
     {
         "type": "object",
@@ -94,15 +100,25 @@ def producer(given: str | None, workspace, environ: Mapping[str, str] | None = N
     environ = os.environ if environ is None else environ
     if given:
         return given, "--producer"
-    if environ.get("CLAUDECODE") == "1":
-        return "claude", "started from Claude Code"
+    codex = bool(environ.get("CODEX_THREAD_ID") or environ.get("CODEX_SESSION_ID")) or environ.get("CODEX_CI") == "1"
+    agy = environ.get("ANTIGRAVITY_AGENT") == "1"
+    both = "Codex and Antigravity CLI markers are both set" if codex and agy else ""
+    if not both:
+        if codex:
+            return "codex", "started from Codex"
+        if agy:
+            return "agy", "started from Antigravity CLI"
+        if environ.get("GEMINI_CLI") == "1":
+            return "gemini", "started from Gemini CLI"
+        if environ.get("CLAUDECODE") == "1":
+            return "claude", "started from Claude Code"
     try:
         engine = project_config.read(workspace).get("engine")
     except ValueError:
         engine = None
     if engine and engine[0] in TOOLS:
-        return str(engine[0]), f"the project's engine ({engine[1]})"
-    return None, "unknown"
+        return str(engine[0]), "; ".join(filter(None, (both, f"the project's engine ({engine[1]})")))
+    return None, "; ".join(filter(None, (both, "unknown")))
 
 
 def _classify_reason(reason: str, *, timed_out: bool = False, not_installed: bool = False) -> tuple[str, str]:
@@ -330,7 +346,15 @@ def _first_signed_in(
     return None
 
 
-def diff_text(workspace, base: str, limit: int = MAX_DIFF) -> tuple[str, bool]:
+def _cut(text: str, limit: int) -> tuple[str, bool]:
+    """``text`` and whether it was cut: a longer one ends at a file boundary."""
+    if len(text) <= limit:
+        return text, False
+    cut = text.rfind("\ndiff --git ", 0, limit)
+    return text[: cut if cut > 0 else limit], True
+
+
+def diff_text(workspace, base: str, limit: int = MAX_DIFF, files: list[str] | None = None) -> tuple[str, bool]:
     """The change as a unified diff against ``base``, untracked files included, and whether it was cut.
 
     Staged through the shared scratch-index plumbing (autocode_git_staging), never `git add`,
@@ -340,29 +364,46 @@ def diff_text(workspace, base: str, limit: int = MAX_DIFF) -> tuple[str, bool]:
     """
     with git_staging.staged(workspace, lambda path: path == ".autocode" or path.startswith(".autocode/")) as env:
         text = subprocess.run(
-            ["git", "-C", str(workspace), "diff", "--cached", "--no-color", "--no-ext-diff", base, "--", "."],
+            [
+                "git",
+                "--literal-pathspecs",
+                "-C",
+                str(workspace),
+                "diff",
+                "--cached",
+                "--no-color",
+                "--no-ext-diff",
+                base,
+                "--",
+                *(files or ["."]),
+            ],
             env=env,
             check=True,
             capture_output=True,
             text=True,
             errors="replace",
         ).stdout
-    if len(text) <= limit:
-        return text, False
-    cut = text.rfind("\ndiff --git ", 0, limit)
-    return text[: cut if cut > 0 else limit], True
+    return _cut(text, limit)
 
 
-def prompt(tests: dict, base: str, diff: str, cut: bool) -> str:
+def prompt(
+    tests: dict, base: str, diff: str, cut: bool, *, files: list[str] | None = None, goal: str | None = None
+) -> str:
     shown = {key: tests.get(key) for key in ("test_command", "regressions", "failing_changed_tests", "lost_tests")}
     shown |= {key: tests.get(key) for key in ("other_failures", "proven_by")}
     shown |= {key: tests.get(key) for key in ("untested", "already_failing", "unverified")}
     return prompts.get("verify-review.md").format(
         tests=json.dumps(shown, indent=2),
         base=base,
-        files=", ".join(tests.get("changed_files") or []),
+        files=", ".join(files or tests.get("changed_files") or []),
         diff=diff,
-        cut="\nThe diff above is cut to fit; read the remaining changed files in the repository.\n" if cut else "",
+        cut=(
+            f"\nThe diff above is cut to fit; read the remaining {'files under review' if files else 'changed files'}"
+            f" in the repository{': ' + ', '.join(files) if files else ''}.\n"
+            if cut
+            else ""
+        ),
+        goal=f"## The requirement\n\n{goal}\n\n" if goal else "",
     )
 
 
@@ -395,6 +436,8 @@ def review(
     *,
     producer_given: str | None = None,
     environ: Mapping[str, str] | None = None,
+    files: list[str] | None = None,
+    goal: str | None = None,
     timeout: int = TIMEOUT_SECONDS,
     choose_reviewer: Callable = choose,
     execute: Callable = transport.execute,
@@ -402,7 +445,8 @@ def review(
     """Run the review and return its part of the report; every outcome is recorded, none is a question."""
     tool, known_by = producer(producer_given, workspace, environ)
     reviewer = choose_reviewer(tool, workspace)
-    record = {"producer": tool, "producer_known_by": known_by}
+    record: dict[str, object] = {"producer": tool, "producer_known_by": known_by}
+    record |= {key: value for key, value in (("files", files), ("goal", goal)) if value}
     if reviewer.get("unavailable"):
         extra = {"candidates": reviewer["candidates"]} if reviewer.get("candidates") else {}
         return record | {
@@ -419,10 +463,15 @@ def review(
         "independent": reviewer["independent"],
         **({"same_vendor": reviewer["same_vendor"]} if reviewer.get("same_vendor") else {}),
     }
-    diff, cut = diff_text(workspace, base)
+    saved = Path(evidence) / DIFF_FILE
+    diff, cut = (
+        _cut(saved.read_text(encoding="utf-8", errors="replace"), MAX_DIFF)
+        if saved.is_file()
+        else diff_text(workspace, base, files=files)
+    )
     directory = evidence / "review"
     adapter = transport.adapter_for(reviewer["provider"]) if execute is transport.execute else None
-    review_prompt = prompt(tests, base, diff, cut)
+    review_prompt = prompt(tests, base, diff, cut, files=files, goal=goal)
     if _needs_inline_schema(adapter):
         review_prompt += (
             "\n\nReturn only one JSON object (no markdown fences, no commentary) matching this JSON Schema:\n"

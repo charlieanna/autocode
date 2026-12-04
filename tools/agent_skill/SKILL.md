@@ -358,10 +358,13 @@ and it changes no file. It runs the project's tests on `HEAD` and on the change,
 then has another vendor's model review the diff. Name your own tool with
 `--producer` (`claude`, `codex`, `agy` or `gemini`) when you wrote the change, so
 the reviewer is of another vendor, and `--producer person` when the person wrote it;
-add `--base REF` to compare with a branch.
+add `--base REF` to compare with a branch. Pass `--files` with the paths you changed and
+`--goal` with one line of what the change is for; never paste your reasoning. The review reads
+only those paths' diff (the tests still run whole), and a path the change does not touch or a
+goal of several lines fails the check.
 
 ```sh
-autocode agent-step verify --producer claude --wait 50
+autocode agent-step verify --producer claude --files calc.py --goal "Make sub return a - b" --wait 50
 ```
 
 It works in the background like a run: while `working` is true, read it again by
@@ -372,21 +375,49 @@ autocode agent-step verify --check CHECK --wait 50
 ```
 
 When `state` is `done` and `outcome` is `not_checked`, tell the person the change
-was not checked (no test shows it and no model reviewed it), never that it has no
-defects. When `outcome` is `no_defects_tests_only` (`review_ran` is `false`),
-say that tests pass and no model reviewed the change (and show `review.unverified`)
-instead of claiming a full 0-defect check. Otherwise report `defects` and, from `report`: the tests the change
-breaks (`regressions`), changed tests that fail (`failing_changed_tests`), tests
-that passed before and are now removed, renamed or skipped (`lost_tests`),
-whatever else the tests fail the change for (`other_failures`), the
-review's `findings` with their file and line, and what it could not establish
-(`unverified`, and `review.unverified`). Say plainly when no test shows the change
-(`untested`). `failed` means it could not check: show `error`. Fix what it found
-only when the person asks; a fix is a new task.
+was not checked (no test shows it and no model reviewed it, or the checkout changed
+during the check), never that it has no defects. When `outcome` is `no_defects_tests_only`
+(`review_ran` is `false`), say that tests pass and no model reviewed the change (and show
+`review.unverified`) instead of claiming a full 0-defect check. Always report `gaps`,
+`test_outcome`, `review_outcome` and `change` (`base`, `snapshot`, `files`, `check_id`;
+`autocode verify --show CHECK_ID` reprints the saved check), alongside `defects` and, from
+`report`: the tests the change breaks (`regressions`), changed tests that fail
+(`failing_changed_tests`), tests that passed before and are now removed, renamed or skipped
+(`lost_tests`), whatever else the tests fail the change for (`other_failures`), the review's
+`findings` with their file and line, and what it could not establish (`unverified`, and
+`review.unverified`). Say plainly when no test shows the change (`untested`). `failed` means
+it could not check: show `error`.
+
+Fix what it found only when the person asks. When fixing, follow `next.action`:
+- `fix_and_reverify`: edit the files in `next.files` (`next.ranges` gives the lines) and run
+  `next.command` exactly to re-check;
+- `escalate_to_run`: stop after `escalate_to_run` (two failed re-checks on the same base and
+  `--files` scope) and tell the person or start the full run `next.command` names instead of
+  trying another edit yourself;
+- `none`: no follow-up check is needed.
 
 For a longer, planned review, start a review run instead
 (`autocode agent-step start "Review the uncommitted change ..." --workflow review`); its plan
 needs the person's approval like any other.
+
+## Simplify a change you made
+
+Use this only when the person asks AutoCode to simplify or clean up a change already made (yours or
+theirs, uncommitted or on a branch). It is a check, not a run: no plan, no approval. A model of another
+vendor edits a scratch copy, and the edit is kept only when the tests stay green, nothing outside the files
+changed and the code got smaller. Run it from the repository root, with the files, the tests and what the change
+was for, and name your own tool with `--producer` so another vendor edits it:
+
+```sh
+autocode simplify --files ... --test-cmd ... --goal ... --producer <your tool> --apply --json
+```
+
+Run it in the background if your tool limits command time, then report the status: `simplified`
+(with `lines`, `complexity` and `modified_files`), `no_safe_simplification` (with its `reason`),
+`nothing_to_simplify`, `tests_not_green` or `no_test_command` (exit 20: the tests must pass first), or
+an `error` (exit 2). Follow `next.action`: after `--apply` (`next.action` is `reload_files`),
+re-read every file in `modified_files` before editing any of them again, because your copies are stale
+(`none` when nothing was written). `undo.command` restores them.
 
 ## Never
 
