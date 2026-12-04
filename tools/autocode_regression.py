@@ -226,13 +226,19 @@ PROMPT_NOTES = {
 # Appended to either note when a mutant survived the proving tests (#699): reported, never a failure.
 MUTATION_NOTE = prompts.get("fragments/regression/mutation-note.md")
 CHANGED_CODE_NOTE = prompts.get("fragments/regression/changed-code-evidence.md")
+PRE_EXISTING_NOTE = (
+    " Tests listed in regression_proof.pre_existing_failures already failed on an authenticated run of the unchanged "
+    "base revision before this change. Unless an approved requirement or criterion targets them, record them as "
+    "pre-existing evidence rather than opening a blocking finding or sending the Builder to fix them on this branch."
+)
 
 
 def mutation_note(proof) -> str:
-    """The judging stages' note on surviving mutants, or "" when the proof has none."""
+    """The judging stages' note on surviving mutants and pre-existing base failures."""
+    pre = PRE_EXISTING_NOTE if (proof or {}).get("pre_existing_failures") else ""
     if isinstance((proof or {}).get("changed_code_evidence"), dict):
-        return CHANGED_CODE_NOTE
-    return MUTATION_NOTE if (((proof or {}).get("mutation_check") or {}).get("survivors")) else ""
+        return CHANGED_CODE_NOTE + pre
+    return (MUTATION_NOTE if (((proof or {}).get("mutation_check") or {}).get("survivors")) else "") + pre
 
 
 def required(state: RunState, *, all_due=False, include_changed_code=True, owed=None):
@@ -2150,6 +2156,8 @@ def _proving(
             out / "verification.json" if family is None else family / f"verification-retained-{uuid.uuid4().hex}.json"
         )
         proof = {key: result.get(key) for key in SUMMARY_KEYS}
+        if result.get("pre_existing_failures"):
+            proof["pre_existing_failures"] = result["pre_existing_failures"]
         if inputs:
             proof["notes"] = [*(proof.get("notes") or []), *inputs.notes]
         if ahead:
@@ -2388,7 +2396,9 @@ def _proving(
     if path:
         # A suite-level PASS may still miss a required case. Persist the final
         # decision and coverage while retaining the full executed check receipts.
-        result.update({key: proof[key] for key in SUMMARY_KEYS if key in proof}, case_scope=scope)
+        result.update(
+            {key: proof[key] for key in (*SUMMARY_KEYS, "pre_existing_failures") if key in proof}, case_scope=scope
+        )
         util.atomic_json(path, result)
     prior_proofs = state.get("regression_proofs") or []
     repeated = any(
@@ -2972,6 +2982,7 @@ def handoff(state: RunState):
         return None
     return {
         **{k: proof.get(k) for k in SUMMARY_KEYS},
+        **({"pre_existing_failures": proof["pre_existing_failures"]} if proof.get("pre_existing_failures") else {}),
         # Only the changed lines' coverage: a proof saved before #3121 holds every measured file.
         "diff_coverage": diff_coverage.bounded(proof.get("diff_coverage")),
         **(

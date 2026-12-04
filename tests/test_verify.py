@@ -3197,7 +3197,49 @@ class VerifyCase(unittest.TestCase):
         result = project.verify()
         self.assertEqual(verify.PASS, result["verdict"], result)
         self.assertEqual(["test_greet.TestGreet.test_blank_name_rejected"], result["fail_to_pass"])
+        self.assertEqual(["test_greet.TestGreet.test_needs_secret"], result["pre_existing_failures"])
         self.assertTrue(any("already fail on base were not counted" in note for note in result["notes"]), result)
+
+    def test_explicit_regression_command_and_feature_seam_excuse_pre_existing_base_failure(self):
+        # #4518: an explicit regression command on a feature branch (importing a newly added module)
+        # where an existing test already fails on base must still PASS and record pre_existing_failures.
+        import autocode_regression as regression
+        import autocode_verify_judgment as judgment
+
+        needs_env = (
+            "\n    def test_needs_secret(self):\n"
+            "        import os\n"
+            "        self.assertTrue(os.environ.get('NO_SUCH_SECRET_XYZ'))\n"
+        )
+        seed = {
+            **SEED,
+            "test_greet.py": SEED["test_greet.py"].replace("\n\nif __name__", needs_env + "\n\nif __name__"),
+        }
+        project = self.project(seed)
+        project.write(
+            {
+                "shout.py": "def shout(name: str) -> str:\n    return f'HELLO, {name.upper()}!'\n",
+                "test_shout.py": (
+                    "import unittest\nfrom shout import shout\n\n"
+                    "class ShoutTests(unittest.TestCase):\n"
+                    "    def test_shouts_name(self):\n"
+                    "        self.assertEqual('HELLO, ADA!', shout('ada'))\n"
+                ),
+            }
+        )
+        explicit_reg = f"{sys.executable} -m unittest -v test_greet.py test_shout.py"
+        result = project.verify(regression_command=explicit_reg, new_behavior=True)
+        self.assertEqual(verify.PASS, result["verdict"], result)
+        self.assertEqual(["test_shout.ShoutTests.test_shouts_name"], result["fail_to_pass"])
+        self.assertIn("test_greet.TestGreet.test_needs_secret", result["pre_existing_failures"])
+
+        # Cross-runner Python test IDs (pytest '::' vs unittest '.') match in known_failures and mutation_note.
+        self.assertIn(
+            "tests.test_change_check.ChangeCheckCliTests.test_x",
+            judgment.python_test_aliases({"tests.test_change_check.ChangeCheckCliTests::test_x"}),
+        )
+        self.assertIn("pre_existing_failures", regression.mutation_note(result))
+        self.assertEqual("", regression.mutation_note({"verdict": "PASS"}))
 
     def test_a_new_test_the_fix_does_not_fix_is_not_excused(self):
         still_broken = REFERENCE["test_greet.py"].replace(

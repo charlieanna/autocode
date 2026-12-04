@@ -112,7 +112,9 @@ def _toplevel(path: Path) -> Path:
     )
     if result.returncode != 0:
         raise CheckError(f"{path} is not in a Git checkout; `autocode verify` compares a change with a Git revision")
-    return Path(result.stdout.strip())
+    top = Path(result.stdout.strip())
+    given = Path(path).absolute()
+    return next((candidate for candidate in (given, *given.parents) if candidate.resolve() == top.resolve()), top)
 
 
 def _commit(workspace: Path, ref: str) -> str:

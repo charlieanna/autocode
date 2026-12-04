@@ -1851,10 +1851,8 @@ def _prove_regression(run: _Run, trees, test_changes, *, no_go_project, no_junit
     repeat for stability, run once under the project's coverage tool, and _judge_regression decides.
     """
     workspace, base, run_dir, framework, commands = run.workspace, run.base, run.run_dir, run.framework, run.commands
-    changes, runnable_tests, cases, timeout = run.changes, run.runnable_tests, run.cases, run.timeout
-    base_suite, base_patch, dependencies_from = run.base_suite, run.base_patch, run.dependencies_from
-    generated_record, generated_unrecorded = run.generated_record, run.generated_unrecorded
-    ignored_inputs, new_behavior, preserve, fail = run.ignored_inputs, run.new_behavior, run.preserve, run.fail
+    changes, cases, timeout = run.changes, run.cases, run.timeout
+    base_suite, new_behavior, preserve, fail = run.base_suite, run.new_behavior, run.preserve, run.fail
     unverified, notes, review_reasons, checks = run.unverified, run.notes, run.review_reasons, run.checks
     proof = run.proof
     suite = source_binding.runner(run_suite, workspace)
@@ -1938,22 +1936,7 @@ def _prove_regression(run: _Run, trees, test_changes, *, no_go_project, no_junit
         absent_first_go=first_go_proved,
         absent_junit_base=no_junit_project
         and junit_first.reported_absence(on_base or {}, junit_first.family(commands["suite"])),
-        known_failures=lambda: _pre_existing(
-            framework,
-            commands,
-            changes,
-            runnable_tests,
-            workspace,
-            base,
-            run_dir,
-            checks,
-            timeout=timeout,
-            dependencies_from=dependencies_from,
-            base_patch=base_patch,
-            generated_record=generated_record,
-            generated_unrecorded=generated_unrecorded,
-            ignored_inputs=ignored_inputs,
-        ),
+        known_failures=lambda: _pre_existing(run, on_candidate),
         seam_names=lambda receipt: _seam_names(workspace, base, changes, receipt, roles=run.roles),
         changed_tests=changed_tests.changed_filter(run, _git, first_go=first_go_proved and on_candidate)
         if new_behavior
@@ -1981,10 +1964,9 @@ def _preserve_suite(run: _Run, trees, *, no_go_project, no_junit_project) -> lis
     suite = source_binding.runner(run_suite, workspace)
     on_candidate = first_suite.suite_on_candidate(run, trees, suite)
     comparable = base_suite if base_suite and base_suite.get("command") == commands["suite"] else None
-    source_reasons = source_binding.reasons(
+    if source_reasons := source_binding.reasons(
         {"candidate": on_candidate, "base": (comparable or {}).get("receipt") or {}}
-    )
-    if source_reasons:
+    ):
         unverified.extend("Runner source resolution is not established — " + reason for reason in source_reasons)
         return []
     first_suite.flip(run, on_candidate)
@@ -2149,6 +2131,7 @@ def _preserve_suite(run: _Run, trees, *, no_go_project, no_junit_project) -> lis
         quarantined=suite_flakes.for_proof(run, trees, on_candidate, comparable, (make_tree, suite, remove_tree)),
         replaced=run.replaced,
         found=proof.setdefault("named_failures", []),
+        proof=proof,
     )
     judgment.judge_retained_runner(None if untyped else base_definition, comparable, fail, unverified)
     # make_tree copies ignored test files into both trees, so a guard could rest on a test base never held.
@@ -2559,50 +2542,46 @@ def _seam_names(workspace, base, changes, receipt, *, roles=None):
     return proof_seam.used(_read(receipt.get("output") or ""), added, test_words)
 
 
-def _pre_existing(
-    framework,
-    commands,
-    changes,
-    runnable_tests,
-    workspace,
-    base,
-    run_dir,
-    checks,
-    *,
-    timeout,
-    dependencies_from,
-    base_patch=None,
-    generated_record=None,
-    generated_unrecorded=False,
-    ignored_inputs=None,
-):
-    """Failures of the changed test files' base versions on the pristine base, by test id."""
-    if not framework or not framework.per_test or not str(commands["regression_source"]).startswith("derived"):
-        return None
-    existing = [p for p in runnable_tests if changes[p] == "modified"]
+def _pre_existing(run: _Run, on_candidate):
+    """Authenticated failures of existing tests on the pristine base, by test id (#4518)."""
+    suite_failed = judgment.pristine_base_failures(run.base_suite, run.base)
+    cand_failed = set(((on_candidate.get("results") or {}).get("failed")) or ())
+    if cand_failed and cand_failed <= judgment.python_test_aliases(suite_failed):
+        return suite_failed
+    framework = run.framework
+    if not framework or not framework.per_test or run.commands["regression_source"] == "builder":
+        return suite_failed or None
+    existing = judgment.existing_regression_targets(
+        run.changes,
+        run.runnable_tests,
+        run.commands["regression"],
+        lambda path: bool(_read_git(run.workspace, "cat-file", "-t", f"{run.base}:{path}", check=False)),
+    )
     command = framework.targeted(existing)
     if not command:
-        return set()
+        return suite_failed
     tree = make_tree(
-        workspace,
-        base,
-        scratch_location.scratch_root(run_dir) / "base",
-        workspace,
+        run.workspace,
+        run.base,
+        scratch_location.scratch_root(run.run_dir) / "base",
+        run.workspace,
         {},
-        dependencies_from=dependencies_from,
-        patch=base_patch,
-        generated_record=generated_record,
-        generated_unrecorded=generated_unrecorded,
-        ignored_inputs=ignored_inputs,
+        dependencies_from=run.dependencies_from,
+        patch=run.base_patch,
+        generated_record=run.generated_record,
+        generated_unrecorded=run.generated_unrecorded,
+        ignored_inputs=run.ignored_inputs,
     )
     try:
-        receipt = source_binding.runner(run_suite, workspace)(
-            framework, command, tree, run_dir, "regression-files-on-base", timeout=timeout
+        receipt = source_binding.runner(run_suite, run.workspace)(
+            framework, command, tree, run.run_dir, "regression-files-on-base", timeout=run.timeout
         )
     finally:
-        remove_tree(workspace, tree)
-    checks["regression_files_on_base"] = receipt
-    return set(receipt["results"]["failed"]) if command_receipt.completed(receipt) and receipt.get("results") else None
+        remove_tree(run.workspace, tree)
+    run.checks["regression_files_on_base"] = receipt
+    if command_receipt.completed(receipt) and receipt.get("results"):
+        return suite_failed | set(receipt["results"]["failed"])
+    return suite_failed or None
 
 
 _judge_suite = judgment.judge_suite  # moved to autocode_verify_judgment (#2753)

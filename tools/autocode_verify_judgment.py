@@ -9,6 +9,10 @@ its verdict. Missing evidence is UNVERIFIED, never PASS.
 
 from __future__ import annotations
 
+import re
+import shlex
+from collections.abc import Callable, Iterable
+
 try:
     from . import autocode_cargo_build_evidence as cargo_build
     from . import autocode_cargo_tests as cargo_tests
@@ -59,6 +63,86 @@ PASSES_ON_BASE = "The new tests pass on the unfixed base code, so they do not re
 # tests' run failing as a whole with no test named: it timed out, reported no result, or names none.
 REGRESSED, LOST, CHANGED_FAILED, SUITE_FAILED = "regressed", "lost", "changed_failed", "suite_failed"
 CHANGED_RUN_FAILED = "changed_run_failed"
+
+_DOTTED_CONTAINER = re.compile(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$")
+
+
+def python_test_aliases(names: Iterable[str]) -> set[str]:
+    """Expand dotted Python test IDs across pytest JUnit (``pkg.Cls::test_x``) and unittest (``pkg.Cls.test_x``)."""
+    expanded: set[str] = set()
+    for name in names or ():
+        if not isinstance(name, str):
+            continue
+        expanded.add(name)
+        if "::" in name:
+            container, rest = name.split("::", 1)
+            if (
+                not container.endswith(".py")
+                and _DOTTED_CONTAINER.fullmatch(container)
+                and _DOTTED_CONTAINER.fullmatch(rest.replace("::", "."))
+            ):
+                expanded.add(f"{container}.{rest.replace('::', '.')}")
+        elif "." in name and _DOTTED_CONTAINER.fullmatch(name):
+            container, test = name.rsplit(".", 1)
+            expanded.add(f"{container}::{test}")
+    return expanded
+
+
+def pristine_base_failures(base_suite, base) -> set[str]:
+    """Authenticated test failures from a completed pristine ``base_suite`` run (excluding uncollected errors)."""
+    if not isinstance(base_suite, dict) or base_suite.get("base") not in (None, base):
+        return set()
+    receipt = base_suite.get("receipt") or {}
+    results = receipt.get("results")
+    if (
+        not command_receipt.completed(receipt)
+        or receipt.get("timed_out")
+        or not isinstance(results, dict)
+        or not results.get("complete")
+        or results.get("aborted")
+    ):
+        return set()
+    uncollected = set(results.get("uncollected") or results.get("collection_errors") or ())
+    return set(results.get("failed") or ()) - uncollected
+
+
+def existing_regression_targets(
+    changes: dict[str, str],
+    runnable_tests: Iterable[str],
+    command: str | None,
+    exists_on_base: Callable[[str], bool],
+) -> list[str]:
+    """Existing base test paths exercised by the regression run (modified tests plus explicit command targets)."""
+    found = [path for path in runnable_tests if changes.get(path) == "modified"]
+    if not isinstance(command, str) or not command:
+        return found
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        words = command.split()
+    for word in words:
+        if not word or word.startswith("-"):
+            continue
+        candidates = [word.removeprefix("./")]
+        if not word.endswith(".py") and _DOTTED_CONTAINER.fullmatch(word):
+            candidates.append(word.replace(".", "/") + ".py")
+        for path in candidates:
+            if path.endswith(".py") and path not in found and exists_on_base(path):
+                found.append(path)
+    return found
+
+
+def _record_pre_existing(proof: dict | None, tests: Iterable[str], results: dict | None = None) -> None:
+    if isinstance(proof, dict):
+        uncollected = set((results or {}).get("uncollected") or (results or {}).get("collection_errors") or ())
+        merged = sorted(
+            {
+                *(proof.get("pre_existing_failures") or ()),
+                *(t for t in tests if isinstance(t, str) and t not in uncollected),
+            }
+        )
+        if merged:
+            proof["pre_existing_failures"] = merged
 
 
 def _named(found, kind, reason, tests=()):
@@ -200,11 +284,12 @@ def judge_regression(
             unverified.append("Command ownership was interrupted; no complete regression proof exists")
         failed = set(outcome["failed"])
         if failed:
-            known = known_failures() or set()
+            known = python_test_aliases(known_failures() or ())
             unexplained = sorted(failed - known)
             if unexplained:
                 _changed_failed(fail, found, unexplained)
             else:
+                _record_pre_existing(proof, failed, candidate)
                 notes.append(
                     "Tests in the changed files that already fail on base were not counted: "
                     + ", ".join(sorted(failed)[:20])
@@ -228,11 +313,12 @@ def judge_regression(
             # failure is judged first, and the fail-to-pass proof is given up after it.
             unverified.append("Per-test results of the regression run were incomplete")
             if failed:
-                known = known_failures() or set()
+                known = python_test_aliases(known_failures() or ())
                 unexplained = sorted(failed - known)
                 if unexplained:
                     _changed_failed(fail, found, unexplained)
                 else:
+                    _record_pre_existing(proof, failed, candidate)
                     notes.append(
                         "Tests in the changed files that already fail on base were not counted: "
                         + ", ".join(sorted(failed)[:20])
@@ -247,18 +333,21 @@ def judge_regression(
                 f"The regression command exited {on_candidate['exit_code']} although every reported test passed, "
                 "so its passing results cannot be trusted"
             )
+        unexplained: list[str] = []
         if failed:
-            known = known_failures() or set()
+            known = python_test_aliases(known_failures() or ())
             unexplained = sorted(failed - known)
             if unexplained:
                 _changed_failed(fail, found, unexplained)
             else:
+                _record_pre_existing(proof, failed, candidate)
                 notes.append(
                     "Tests in the changed files that already fail on base were not counted: "
                     + ", ".join(sorted(failed)[:20])
                 )
+        clean_candidate = (not failed and on_candidate["exit_code"] == 0) or (bool(failed) and not unexplained)
         if absent_first_go and on_base is None and new_behavior and not preserve_only:
-            if not failed and not candidate.get("skipped") and on_candidate["exit_code"] == 0 and changed_tests:
+            if clean_candidate and not candidate.get("skipped") and changed_tests:
                 names = sorted(name for name in passed if changed_tests(name))
                 if names:
                     proof.update(fail_to_pass=names, pass_to_pass=[], not_run_on_base=names)
@@ -313,8 +402,7 @@ def judge_regression(
             and not preserve_only
             and seam_names
             and (base["collection_errors"] or setup_errors)
-            and on_candidate["exit_code"] == 0
-            and not failed
+            and clean_candidate
             else set()
         )
         # A skipped test is no evidence either way: only tests that pass with the change are counted below, so
@@ -346,14 +434,7 @@ def judge_regression(
             notes.append("Changed feature tests were not run on the base because a test build failed.")
             if compiled_framework == "cargo":
                 notes.append("Cargo's failed target is not bound to a particular passing test (#4046).")
-        if (
-            new_behavior
-            and not preserve_only
-            and absent_first_suite
-            and base["collection_errors"]
-            and on_candidate["exit_code"] == 0
-            and not failed
-        ):
+        if new_behavior and not preserve_only and absent_first_suite and base["collection_errors"] and clean_candidate:
             observed = set(base["passed"]) | set(base["failed"]) | set(base.get("skipped") or ())
             first = passed - observed
             if first:
@@ -364,7 +445,7 @@ def judge_regression(
             uncollected = passed - observed if base["collection_errors"] else set()
             # A test the pristine base suite passed (an existing test in a file the change edits) is
             # preserved behavior, not proof that the feature was absent.
-            before = base_suite_passed() if base_suite_passed else set()
+            before = python_test_aliases(base_suite_passed() if base_suite_passed else ())
             loaded = {
                 name for name in (uncollected | imported) - before if changed_tests is None or changed_tests(name)
             }
@@ -392,7 +473,7 @@ def judge_regression(
             # builds); it is still preserved behavior, so it must not depend on entering ``flipped`` (#3981).
             unchanged = {name for name in (passed - set(base["passed"])) if not changed_tests(name)}
             flipped = [name for name in flipped if name not in unchanged]
-            preserved = unchanged & (base_suite_passed() if base_suite_passed else set())
+            preserved = unchanged & python_test_aliases(base_suite_passed() if base_suite_passed else ())
             kept |= preserved
             not_run -= preserved
             if unchanged:
@@ -476,6 +557,7 @@ def judge_suite(
     quarantined=(),
     replaced=None,
     found=None,
+    proof=None,
 ):
     """Nothing that passed on base may fail, be skipped, be deselected or disappear (``kept_tests``: first_suite).
 
@@ -639,15 +721,15 @@ def judge_suite(
     if candidate is not None and base_results is not None:
         flaky = set(quarantined)
         if base_results.get("complete") and not base_receipt.get("timed_out"):
-            new = sorted(set(candidate["failed"]) - set(base_results["failed"]) - flaky)
+            new = sorted(set(candidate["failed"]) - python_test_aliases(base_results["failed"]) - flaky)
         else:
             # The base run stopped early, so a test absent from its failures may simply
             # never have run: only a failure that was observed passing on base is a FAIL.
-            new = sorted(set(candidate["failed"]) & set(base_results["passed"]) - flaky)
+            new = sorted(set(candidate["failed"]) & python_test_aliases(base_results["passed"]) - flaky)
         if new:
             _regressed(fail, found, new)
         if candidate["complete"] and base_results["complete"]:
-            lost = sorted(set(base_results["passed"]) - set(candidate["passed"]) - set(new) - flaky)
+            lost = sorted(set(base_results["passed"]) - python_test_aliases(candidate["passed"]) - set(new) - flaky)
             gone = [test for test in lost if replaced and test not in candidate["skipped"] and replaced(test)]
             if gone:
                 lost = [test for test in lost if test not in gone]
@@ -662,6 +744,9 @@ def judge_suite(
                 f"Fewer tests ran on the candidate ({candidate['total']}) than on base ({base_results['total']})"
             )
         if base_results["failed"] and not new and base_results.get("complete") and not base_results.get("aborted"):
+            uncollected = set(base_results.get("uncollected") or base_results.get("collection_errors") or ())
+            shared = set(candidate["failed"]) & python_test_aliases(set(base_results["failed"]) - uncollected)
+            _record_pre_existing(proof, shared)
             notes.append(f"{len(base_results['failed'])} test(s) already failed on base; none newly fail")
         return
     if on_candidate["exit_code"] == 0:

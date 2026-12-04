@@ -206,6 +206,12 @@ class ChangeCheckCliTests(CalcProject):
         self.assertEqual("python3 -m unittest tests.test_calc", report["test_command"])
         self.assertEqual(str(config), report["test_command_source"])
 
+        # Symlinked workspace spelling (such as /var -> /private/var on macOS) is preserved (#4518).
+        alias_holder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        alias = alias_holder / "linked-project"
+        alias.symlink_to(self.root)
+        self.assertEqual(alias, change_check._toplevel(alias / "tests"))
+
     def test_without_a_test_command_nothing_is_claimed(self):
         for path in ("tests/test_calc.py", "tests/__init__.py"):
             git(self.root, "rm", "-q", path)
