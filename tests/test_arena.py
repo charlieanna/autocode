@@ -1,8 +1,10 @@
 """Arena oracle controls, public CLI attempts and conservative comparison gates."""
 
 import contextlib
+import datetime
 import io
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -16,6 +18,7 @@ import autocode_arena as arena
 import autocode_arena_policy as policy
 import autocode_failure_attribution as attribution
 from autocode_arena_store import ArenaError, Store, write_json
+from autocode_taskrun import TaskRun, TaskRunError
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "tools/autocode_arena.py"
@@ -114,7 +117,29 @@ class StoreConnectionTests(unittest.TestCase):
         self.assert_connection_closed()
 
 
-class ArenaTests(unittest.TestCase):
+class ArenaCommandFixture:
+    def call(self, *args):
+        # Exercise parsing, controls and persistence with a deterministic oracle
+        # transport. The shared birth-identity supervisor has its own tests;
+        # it needs a procfs view matching child PIDs, unavailable in some hosts.
+        def oracle(command, cwd, timeout):
+            p = subprocess.run(command, cwd=cwd, timeout=timeout, capture_output=True, text=True)
+            return p.returncode, p.stdout, p.stderr
+
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            patch.object(arena, "run_oracle", side_effect=oracle),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            try:
+                code = arena.main(["--arena", str(self.store.root), *args])
+            except SystemExit as error:
+                code = error.code
+        return SimpleNamespace(returncode=code, stdout=out.getvalue(), stderr=err.getvalue())
+
+
+class ArenaFixture(ArenaCommandFixture):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -153,26 +178,6 @@ class ArenaTests(unittest.TestCase):
         self.store = Store(self.root / "arena")
         self.store.initialize()
 
-    def call(self, *args):
-        # Exercise parsing, controls and persistence with a deterministic oracle
-        # transport. The shared birth-identity supervisor has its own tests;
-        # it needs a procfs view matching child PIDs, unavailable in some hosts.
-        def oracle(command, cwd, timeout):
-            p = subprocess.run(command, cwd=cwd, timeout=timeout, capture_output=True, text=True)
-            return p.returncode, p.stdout, p.stderr
-
-        out, err = io.StringIO(), io.StringIO()
-        with (
-            patch.object(arena, "run_oracle", side_effect=oracle),
-            contextlib.redirect_stdout(out),
-            contextlib.redirect_stderr(err),
-        ):
-            try:
-                code = arena.main(["--arena", str(self.store.root), *args])
-            except SystemExit as error:
-                code = error.code
-        return SimpleNamespace(returncode=code, stdout=out.getvalue(), stderr=err.getvalue())
-
     def ingest(self, ident="greeting", split="development", oracle=None):
         return self.call(
             "ingest",
@@ -195,6 +200,666 @@ class ArenaTests(unittest.TestCase):
             split,
         )
 
+
+def public_view(status, **fields):
+    return {"status": status, "needs": None, "done": status == "TASK_COMPLETE", **fields}
+
+
+def saved_run(run_dir):
+    """A run directory holding its first checkpoint, which public run discovery lists."""
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "state.json").write_text("{}\n")  # Owned fixture marker, not private state inspection.
+    return run_dir
+
+
+class FrozenClock(datetime.datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return datetime.datetime(2026, 12, 3, 4, 5, 6, tzinfo=tz)
+
+
+class ObservationUnitTests(unittest.TestCase):
+    """What Arena keeps from one public status view and from one external-agent turn, without a child process."""
+
+    def test_observation_keeps_routes_launches_caps_and_its_read_time(self):
+        routes = {"builder": {"model": "claude-sonnet-5-5", "provider": "anthropic", "reasoning_effort": "medium"}}
+        attempts = [
+            "not an accounting row",
+            {"stage": 7, "model": "unnamed-stage"},
+            {"stage": "regression_proof", "runner_owned": True, "model": "runner"},
+            {"stage": "draft_plan"},
+            {"stage": "builder", "model": "claude-haiku-4-5", "reasoning_effort": "medium"},
+            {"stage": "builder", "model": "claude-sonnet-5-5", "reasoning_effort": "medium"},
+            {"stage": "builder", "model": "claude-sonnet-5-5", "reasoning_effort": "high"},
+        ]
+        view = public_view(
+            "BUILDING",
+            cost={"reported_usd": 1.0, "estimated_usd": 0.25, "spent_usd": 1.25, "complete": False, "cap_usd": 5.0},
+            usage={"accounting": {"attempts": attempts}},
+            routes=routes,
+            planning_calls={"used": 3, "cap": 20},
+            delivery_timing={"human_wait_seconds": 7, "complete": False},
+        )
+        with patch.object(arena, "datetime", SimpleNamespace(datetime=FrozenClock, UTC=datetime.UTC)):
+            seen = arena.observation(view, "status")
+        self.assertEqual(
+            {
+                "spend": {
+                    "reported_usd": 1.0,
+                    "estimated_usd": 0.25,
+                    "unlabelled_usd": None,
+                    "known_usd": 1.25,
+                    "complete": False,
+                },
+                "estimated_usd": 1.25,
+                "usage": view["usage"],
+                "run_counts": {"model_calls": 5, "builder_rounds": 3, "report_repairs": 0},
+                "delivery_timing": view["delivery_timing"],
+                "intervention_seconds": 7,
+                "routes": routes,
+                "launches": {
+                    "draft_plan": {"models": [], "efforts": []},
+                    "builder": {"models": ["claude-haiku-4-5", "claude-sonnet-5-5"], "efforts": ["medium", "high"]},
+                },
+                "cap_usd": 5.0,
+                "planning_cap": 20,
+                "observed_status": "BUILDING",
+                "observed_from": "status",
+                "observed_at": "2026-12-03T04:05:06+00:00",
+            },
+            seen,
+        )
+
+        # An observed absent cap is null; a setting the view never shows stays unobserved.
+        sparse = arena.observation(
+            {"status": None, "routes": ["builder"], "planning_calls": {"used": 1}, "cost": {"cap_usd": None}},
+            "reconcile",
+        )
+        self.assertIsNone(sparse["routes"])
+        self.assertIsNone(sparse["launches"])
+        self.assertIsNone(sparse["cap_usd"])
+        self.assertEqual("runner default", sparse["planning_cap"])
+        self.assertIsNone(sparse["observed_status"])
+        self.assertIsNone(sparse["intervention_seconds"])
+        self.assertIsNone(sparse["spend"]["known_usd"])
+        self.assertIsNone(sparse["estimated_usd"])
+        unseen = arena.observation({"status": "BUILDING", "planning_calls": {"cap": None}}, "error_reread")
+        self.assertEqual("not observed", unseen["cap_usd"])
+        self.assertIsNone(unseen["planning_cap"])
+        self.assertEqual({"model_calls": None, "builder_rounds": None, "report_repairs": None}, unseen["run_counts"])
+        # Only a measured number of seconds is a human wait; anything else stays unknown.
+        for timing in ({"human_wait_seconds": True}, {"human_wait_seconds": "12"}, {"human_wait_seconds": None}, "12"):
+            with self.subTest(delivery_timing=timing):
+                waited = arena.observation({"status": "BUILDING", "delivery_timing": timing}, "status")
+                self.assertIsNone(waited["intervention_seconds"])
+                self.assertEqual(timing, waited["delivery_timing"])
+        self.assertEqual(
+            0.5, arena.observation({"delivery_timing": {"human_wait_seconds": 0.5}}, "status")["intervention_seconds"]
+        )
+
+    def agent_turn(self, *events, model=None):
+        stdout = "\n".join(json.dumps(event) for event in events)
+        reply = subprocess.CompletedProcess(["agent", "task"], 0, stdout, "")
+        with patch.object(arena.subprocess, "run", return_value=reply) as run:
+            status, usage, turn = arena._run_external_agent(
+                Path("unused-workspace"), "task", agent_cmd="agent", agent_model=model, timeout=5
+            )
+        run.assert_called_once()
+        self.assertEqual("COMPLETE", status)
+        return usage, turn
+
+    def test_external_agent_turn_keeps_its_price_basis(self):
+        def turn(*, reported=None, estimated=None, unlabelled=None, complete):
+            return {"reported": reported, "estimated": estimated, "unlabelled": unlabelled, "complete": complete}
+
+        tokens = {"model": "m-test", "input_tokens": 200000, "output_tokens": 50000}
+        with patch.object(policy, "_load_prices", return_value={"m-test": {"input": 1.0, "output": 4.0}}):
+            # A price inside the reply's own usage object is still the price the agent reported.
+            _, nested = self.agent_turn({"result": "done", "usage": {"total_cost_usd": 0.3, "input_tokens": 9}})
+            self.assertEqual(turn(reported=0.3, complete=True), nested)
+            # A reported zero is no price: the price table estimates the tokens the reply names.
+            _, zero = self.agent_turn({"total_cost_usd": 0, "usage": tokens})
+            self.assertEqual(turn(estimated=0.4, complete=True), zero)
+
+            # OpenCode steps that name tokens but no cost are estimated from the price table.
+            usage, estimated = self.agent_turn(
+                {"type": "step_finish", "part": {"tokens": {"input": 150000, "output": 20000}}},
+                {"type": "step_finish", "part": {"cost": 0, "tokens": {"input": 50000, "output": 30000}}},
+                model="m-test",
+            )
+            self.assertEqual(turn(estimated=0.4, complete=True), estimated)
+            self.assertEqual(0.4, usage["spent_usd"])
+            self.assertEqual("m-test", usage["model"])
+
+            usage, missing = self.agent_turn(
+                {"type": "step_finish", "part": {"cost": 0, "tokens": {"input": 500, "output": 100}}},
+                model="m-unpriced",
+            )
+            self.assertEqual(turn(complete=False), missing)
+            self.assertNotIn("spent_usd", usage)
+
+        priced = {"type": "step_finish", "part": {"cost": 0.3, "tokens": {"input": 1000, "output": 200}}}
+        for chargeable in (
+            {"input": 1},
+            {"output": 1},
+            {"reasoning": 1},
+            {"cache": {"read": 1}},
+            {"cache": {"write": 1}},
+        ):
+            with self.subTest(tokens=chargeable), patch.object(policy, "_load_prices", return_value={}):
+                usage, partial = self.agent_turn(
+                    priced, {"type": "step_finish", "part": {"cost": 0, "tokens": chargeable}}, model="m-unpriced"
+                )
+                # One token used without a price makes the reported amount a lower bound.
+                self.assertEqual(turn(reported=0.3, complete=False), partial)
+                self.assertEqual(0.3, usage["spent_usd"])
+
+    def test_attempt_environment_installs_the_fixture_provider_once(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp) / "fixture"
+            directory.mkdir()
+            env = arena._attempt_environment(directory, True, ROOT)
+            bindir = directory / "bin"
+            self.assertEqual(str(directory / "registry"), env["AUTOCODE_HOME"])
+            self.assertEqual("1", env["PYTHONDONTWRITEBYTECODE"])
+            self.assertEqual(f"{bindir}{os.pathsep}{os.environ['PATH']}", env["PATH"])
+            self.assertEqual((ROOT / "tools/live_fixture_provider.py").read_bytes(), (bindir / "codex").read_bytes())
+            self.assertTrue(os.access(bindir / "codex", os.X_OK))
+            # A later reconcile of the same attempt reuses the provider it installed.
+            self.assertEqual(env, arena._attempt_environment(directory, True, ROOT))
+
+            plain = Path(temp) / "plain"
+            plain.mkdir()
+            self.assertEqual(
+                {"AUTOCODE_HOME": str(plain / "registry"), "PYTHONDONTWRITEBYTECODE": "1"},
+                arena._attempt_environment(plain, False, ROOT),
+            )
+            self.assertFalse((plain / "bin").exists())
+
+    def test_only_a_completed_parser_refusal_of_new_run_dir_is_retried(self):
+        refusal = "autocode.py: error: unrecognized arguments: --new-run-dir"
+
+        def completed(code, stderr):
+            return subprocess.CompletedProcess(["autocode"], code, "", stderr)
+
+        self.assertTrue(arena._legacy_start_refusal(TaskRunError("refused", completed(2, refusal))))
+        for error in (
+            TaskRunError("another exit", completed(1, refusal)),
+            TaskRunError("another flag", completed(2, refusal.replace("--new-run-dir", "--bogus"))),
+            TaskRunError("no stderr", completed(2, None)),
+            TaskRunError("a run was saved", completed(2, refusal), run_dir=Path("saved")),
+            TaskRunError("partial output", completed(2, refusal), partial_output=("", refusal)),
+            TaskRunError("timed out", partial_output=("", refusal)),
+        ):
+            with self.subTest(error=str(error)):
+                self.assertFalse(arena._legacy_start_refusal(error))
+
+    def test_progress_and_reconcile_touch_only_a_running_attempt(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = Store(Path(temp) / "arena")
+            store.initialize()
+            running = {"id": "r1", "cohort": "c", "verdict": "RUNNING"}
+            store.insert(running)
+            store.insert({"id": "f1", "cohort": "c", "verdict": "RUNNING"})
+            store.finish({"id": "f1", "cohort": "c", "verdict": "ERROR"})
+            self.assertNotIn("reconciliation", store.rows()[0])
+
+            store.progress({**running, "spend": {"known_usd": 0.4}})
+            store.progress({"id": "f1", "cohort": "c", "verdict": "RUNNING", "spend": {"known_usd": 9.9}})
+            store.progress({"id": "unknown", "cohort": "c", "verdict": "RUNNING"})
+            rows = {row["id"]: row for row in store.rows()}
+            self.assertEqual({"r1", "f1"}, set(rows))
+            self.assertEqual({"known_usd": 0.4}, rows["r1"]["spend"])
+            self.assertEqual("ERROR", rows["f1"]["verdict"])
+            self.assertNotIn("spend", rows["f1"])
+
+            for record in ({"spend": {"known_usd": 1.6}}, {"spend": {"known_usd": 2.1}}):
+                store.reconcile("r1", record)
+            rows = {row["id"]: row for row in store.rows()}
+            self.assertEqual({"spend": {"known_usd": 2.1}}, rows["r1"]["reconciliation"])
+            self.assertEqual("RUNNING", rows["r1"]["verdict"])
+            self.assertNotIn("reconciliation", rows["f1"])
+            with self.assertRaisesRegex(ArenaError, "no attempt unknown"):
+                store.reconcile("unknown", {"spend": None})
+
+            # The verdict a progress or reconcile write checks is read under SQLite's write lock.
+            with store._write_lock(), contextlib.closing(sqlite3.connect(store.database, timeout=0)) as other:
+                with self.assertRaisesRegex(sqlite3.OperationalError, "database is locked"):
+                    other.execute("UPDATE attempts SET payload=payload")
+
+    def test_view_spend_keeps_each_part_and_says_what_is_known(self):
+        def spend(reported=None, estimated=None, unlabelled=None, *, known, complete=False):
+            return {
+                "reported_usd": reported,
+                "estimated_usd": estimated,
+                "unlabelled_usd": unlabelled,
+                "known_usd": known,
+                "complete": complete,
+            }
+
+        examples = (
+            (
+                {"reported_usd": 1.0, "spent_usd": 1.0, "running_usd": 0.4, "complete": False},
+                spend(1.0, unlabelled=0.4, known=1.4),
+                "$1.40 known (reported $1.00, unlabelled $0.40), partial",
+            ),
+            (
+                {"reported_usd": 1.4, "spent_usd": 1.4, "complete": True},
+                spend(1.4, known=1.4, complete=True),
+                "$1.40 reported, complete",
+            ),
+            (
+                {"reported_usd": 1.0, "inherited_usd": 0.3, "spent_usd": 1.3, "complete": True},
+                spend(1.0, unlabelled=0.3, known=1.3, complete=True),
+                "$1.30 known (reported $1.00, unlabelled $0.30), complete",
+            ),
+            (
+                {"estimated_usd": 1.5, "spent_usd": 1.5, "complete": True},
+                spend(estimated=1.5, known=1.5, complete=True),
+                "$1.50 known (estimated $1.50), complete",
+            ),
+            # An unpriced first stage still running: 0.0 spent is no measured zero.
+            ({"spent_usd": 0.0, "complete": False}, spend(known=None), "spend unknown, partial"),
+            ({"reported_usd": 0.0, "spent_usd": 0.0, "complete": True}, spend(0.0, known=0.0, complete=True), None),
+            ({"running_usd": 0.4}, spend(unlabelled=0.4, known=0.4), "$0.40 known (unlabelled $0.40), partial"),
+            ({"spent_usd": 2.0, "complete": True}, spend(known=2.0, complete=True), "$2.00 known, complete"),
+            ({"complete": True}, spend(known=None, complete=True), "spend unknown, complete"),
+            ({"reported_usd": True, "spent_usd": "1.0"}, spend(known=None), None),
+            (None, spend(known=None), None),
+        )
+        for cost, expected, summary in examples:
+            with self.subTest(cost=cost):
+                self.assertEqual(expected, arena.view_spend(cost))
+                if summary is not None:
+                    self.assertEqual(summary, arena.spend_summary(expected))
+        self.assertEqual("$0 reported, complete", arena.spend_summary(spend(0.0, known=0.0, complete=True)))
+
+    def test_run_counts_and_attempt_spend(self):
+        attempts = [
+            {"stage": "builder"},
+            "not an accounting row",
+            {"stage": "report_repair", "original_stage": "builder"},
+            {"stage": "builder", "original_stage": "builder"},
+            {"stage": "builder", "original_stage": "tester"},
+            {"stage": "regression_proof", "runner_owned": True},
+        ]
+        self.assertEqual(
+            {"model_calls": 4, "builder_rounds": 2, "report_repairs": 2},
+            arena.run_counts({"accounting": {"attempts": attempts}}),
+        )
+        self.assertEqual(
+            {"model_calls": 0, "builder_rounds": 0, "report_repairs": 0},
+            arena.run_counts({"accounting": {"attempts": []}}),
+        )
+        unknown = {"model_calls": None, "builder_rounds": None, "report_repairs": None}
+        for usage in (None, {}, {"accounting": {}}, {"accounting": {"attempts": "x"}}):
+            with self.subTest(usage=usage):
+                self.assertEqual(unknown, arena.run_counts(usage))
+
+        def turn(*, reported=None, estimated=None, unlabelled=None, complete=True):
+            return {"reported": reported, "estimated": estimated, "unlabelled": unlabelled, "complete": complete}
+
+        def spend(reported=None, estimated=None, unlabelled=None, *, known, complete):
+            return {
+                "reported_usd": reported,
+                "estimated_usd": estimated,
+                "unlabelled_usd": unlabelled,
+                "known_usd": known,
+                "complete": complete,
+            }
+
+        first = turn(reported=0.5)
+        examples = (
+            (([first], False), spend(0.5, known=0.5, complete=True)),
+            (([first], True), spend(0.5, known=0.5, complete=False)),
+            (([first, turn(estimated=0.4)], False), spend(0.5, 0.4, known=0.9, complete=True)),
+            (([first, turn(complete=False)], False), spend(0.5, known=0.5, complete=False)),
+            (([turn(unlabelled=0.7)], False), spend(unlabelled=0.7, known=0.7, complete=True)),
+            (([], False), spend(known=None, complete=False)),
+        )
+        for (turns, pending), expected in examples:
+            with self.subTest(turns=turns, pending=pending):
+                self.assertEqual(expected, arena.attempt_spend(turns, pending=pending))
+
+    def test_driver_hands_every_view_to_observe_in_call_order(self):
+        approve = public_view("AWAITING_GOAL_APPROVAL", needs={"kind": "approve_plan", "token": "plan-tok"})
+        approved = public_view("BUILDING", needs={"kind": "continue"})
+        question = public_view(
+            "NEEDS_INPUT", needs={"kind": "answer", "questions": [{"id": "q-edge", "proposed_default": "Yes"}]}
+        )
+        done = public_view("TASK_COMPLETE", delivery_timing={"human_wait_seconds": 42, "complete": True})
+        calls = []
+
+        class Script:
+            def __init__(self, run_dir, *views):
+                self.run_dir = run_dir
+                self.views = list(views)
+
+            def advance_until_input(self):
+                return self.views.pop(0)
+
+            def show_goal(self):
+                return "Displayed benchmark plan"
+
+            def approve_plan(self, token):
+                calls.append(("approve_plan", token))
+                return approved
+
+            def answer_many(self, picked, resolver_token=None):
+                calls.append(("answer_many", picked))
+                return None  # Not a view: nothing to observe.
+
+        args = SimpleNamespace(approve_benchmark_plans=True)
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            observed = []
+            result = arena._drive_autocode_run(
+                Script(directory, approve, question, done),
+                args,
+                directory,
+                {},
+                observe=lambda view, source: observed.append((source, view["status"])),
+            )
+            self.assertEqual((done, 1, 42, "requirements"), result)
+            self.assertEqual(
+                [
+                    ("advance_until_input", "AWAITING_GOAL_APPROVAL"),
+                    ("approve_plan", "BUILDING"),
+                    ("advance_until_input", "NEEDS_INPUT"),
+                    ("advance_until_input", "TASK_COMPLETE"),
+                ],
+                observed,
+            )
+            self.assertEqual([("approve_plan", "plan-tok"), ("answer_many", {"q-edge": "Yes"})], calls)
+            # Without an observer the run is driven the same way; an unmeasured wait stays unknown.
+            unmeasured = public_view("TASK_COMPLETE")
+            self.assertEqual(
+                (unmeasured, 0, None, None),
+                arena._drive_autocode_run(Script(directory, unmeasured), args, directory, {}),
+            )
+
+
+class InterruptedAttemptTests(ArenaFixture, unittest.TestCase):
+    """Run destinations, the error re-read and reconcile's run discovery through the public CLI."""
+
+    def setUp(self):
+        super().setUp()
+        result = self.ingest()
+        self.assertEqual(0, result.returncode, result.stderr)
+
+    def run_greeting(self, cohort, script):
+        with patch.object(arena, "TaskRun", script):
+            return self.call("run", "greeting", "--cohort", cohort, "--fixture")
+
+    def running_attempt(self, ident, *, run_name=None, options=("--engine", "codex")):
+        workspace = self.store.root / "attempts" / ident / "workspace"
+        workspace.mkdir(parents=True)
+        row = {
+            "id": ident,
+            "cohort": ident,
+            "verdict": "RUNNING",
+            "workspace": str(workspace),
+            "case_id": "greeting",
+            "case_sha256": self.store.case("greeting")["sha256"],
+            "version_sha256": ident,
+            "execution_kind": "fixture",
+            "options": list(options),
+            "plan_approval": "benchmark_automation",
+        }
+        if run_name:
+            row["run_dir"] = str(workspace / ".autocode/runs" / run_name)
+        self.store.insert(row)
+        return row
+
+    def test_error_rereads_the_held_named_or_only_saved_run_once(self):
+        reread = public_view("BUILDING", cost={"reported_usd": 0.9, "spent_usd": 0.9, "complete": False})
+        reads = []
+
+        class Recorded(TaskRun):
+            def status(self):
+                reads.append((self.run_dir, self.timeout, self.cwd))
+                return reread
+
+        class BrokenAdvance(Recorded):
+            @classmethod
+            def start(cls, workspace, brief, *, run_dir=None, **kwargs):
+                return cls(workspace, saved_run(run_dir))
+
+            def advance_until_input(self):
+                raise OSError("disk full")
+
+        class LostStart(Recorded):
+            @classmethod
+            def start(cls, workspace, brief, **kwargs):
+                saved_run(Path(workspace) / ".autocode/runs/legacy")
+                raise TaskRunError("start did not finish")
+
+        class EmptyStart(Recorded):
+            @classmethod
+            def start(cls, workspace, brief, **kwargs):
+                raise OSError("no space left")
+
+        class NamedStart(Recorded):
+            @classmethod
+            def start(cls, workspace, brief, **kwargs):
+                # Discovery alone cannot choose between two saved runs; the failed start names its own.
+                saved_run(Path(workspace) / ".autocode/runs/other")
+                named = saved_run(Path(workspace) / ".autocode/runs/named")
+                raise TaskRunError("start did not finish within 60 s", run_dir=named)
+
+        spend = {
+            "reported_usd": 0.9,
+            "estimated_usd": None,
+            "unlabelled_usd": None,
+            "known_usd": 0.9,
+            "complete": False,
+        }
+        scripts = (("held", BrokenAdvance), ("lost", LostStart), ("empty", EmptyStart), ("named", NamedStart))
+        for cohort, script in scripts:
+            with self.subTest(cohort=cohort):
+                reads.clear()
+                result = self.run_greeting(cohort, script)
+                self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+                row = json.loads(result.stdout)
+                self.assertEqual(row, self.store.rows(cohort)[0])
+                self.assertEqual("ERROR", row["verdict"])
+                runs = Path(row["workspace"]) / ".autocode/runs"
+                if cohort == "empty":
+                    # Nothing was saved: no read, and the row keeps the destination Arena reserved.
+                    self.assertEqual([], reads)
+                    self.assertEqual(str(runs / f"arena-{row['id']}"), row["run_dir"])
+                    self.assertNotIn("observed_from", row)
+                    self.assertIsNone(row["spend"])
+                    continue
+                if cohort == "held":
+                    # The run Arena holds is read with its own handle.
+                    self.assertEqual("disk full", row["error"])
+                    self.assertEqual([(runs / f"arena-{row['id']}", None, None)], reads)
+                elif cohort == "named":
+                    # The run the failed start names is read with the attempt's runner.
+                    self.assertEqual([(runs / "named", 60, ROOT)], reads)
+                else:
+                    # The one run public discovery lists is read with the attempt's runner.
+                    self.assertEqual([(runs / "legacy", 60, ROOT)], reads)
+                self.assertEqual(str(reads[0][0]), row["run_dir"])
+                self.assertEqual("error_reread", row["observed_from"])
+                self.assertEqual("BUILDING", row["observed_status"])
+                self.assertEqual("BUILDING", row["runner_status"])
+                self.assertEqual(spend, row["spend"])
+
+    def test_a_run_started_elsewhere_is_stored_before_the_driver_is_killed(self):
+        starts = []
+
+        class LegacyKilled(TaskRun):
+            @classmethod
+            def start(cls, workspace, brief, **kwargs):
+                starts.append(kwargs)
+                return cls(workspace, saved_run(Path(workspace) / ".autocode/runs/legacy"))
+
+            def advance_until_input(self):
+                raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_greeting("legacy-killed", LegacyKilled)
+        (row,) = self.store.rows("legacy-killed")
+        self.assertEqual("RUNNING", row["verdict"])
+        self.assertEqual(str(Path(row["workspace"]) / ".autocode/runs/legacy"), row["run_dir"])
+        (kwargs,) = starts
+        directory = self.store.root / "attempts" / row["id"]
+        self.assertEqual(Path(row["workspace"]) / ".autocode/runs" / f"arena-{row['id']}", kwargs["run_dir"])
+        self.assertEqual((sys.executable, str(ROOT / "tools/autocode.py")), kwargs["command"])
+        self.assertEqual(tuple(row["options"]), kwargs["options"])
+        self.assertEqual((), kwargs["start_options"])
+        self.assertEqual(1200, kwargs["timeout"])
+        self.assertEqual(ROOT, kwargs["cwd"])
+        self.assertEqual(str(directory / "registry"), kwargs["env"]["AUTOCODE_HOME"])
+        self.assertTrue(kwargs["env"]["PATH"].startswith(f"{directory / 'bin'}{os.pathsep}"))
+
+    def test_each_view_is_stored_before_the_run_acts_on_it(self):
+        store = self.store
+        seen = []
+
+        def cost(amount):
+            return {"reported_usd": amount, "spent_usd": amount, "complete": False}
+
+        class Watched(TaskRun):
+            @classmethod
+            def start(cls, workspace, brief, *, run_dir=None, **kwargs):
+                return cls(workspace, saved_run(run_dir))
+
+            def status(self):
+                return public_view("BUILDING", cost=cost(0.2), delivery_timing={"human_wait_seconds": 3})
+
+            def advance_until_input(self):
+                if getattr(self, "approved", False):
+                    seen.append(store.rows("watched")[0])
+                    raise KeyboardInterrupt
+                self.status()  # The view TaskRun reads before it acts.
+                seen.append(store.rows("watched")[0])
+                return public_view(
+                    "AWAITING_GOAL_APPROVAL", needs={"kind": "approve_plan", "token": "t"}, cost=cost(0.5)
+                )
+
+            def show_goal(self):
+                return "Displayed benchmark plan"
+
+            def approve_plan(self, token):
+                seen.append(store.rows("watched")[0])
+                self.approved = True
+                return public_view(
+                    "BUILDING",
+                    needs={"kind": "continue"},
+                    cost=cost(0.8),
+                    delivery_timing={"human_wait_seconds": 9},
+                )
+
+        with patch.object(arena, "TaskRun", Watched), self.assertRaises(KeyboardInterrupt):
+            self.call("run", "greeting", "--cohort", "watched", "--fixture", "--approve-benchmark-plans")
+        self.assertEqual(
+            [("status", 0.2, 3), ("advance_until_input", 0.5, None), ("approve_plan", 0.8, 9)],
+            [
+                (row.get("observed_from"), row["spend"] and row["spend"]["reported_usd"], row["intervention_seconds"])
+                for row in seen
+            ],
+        )
+        self.assertEqual("RUNNING", seen[-1]["verdict"])
+        self.assertEqual(seen[-1], self.store.rows("watched")[0])
+
+    def test_fresh_review_keeps_the_first_turn_before_the_review_runs(self):
+        first = (
+            "COMPLETE",
+            {"total_cost_usd": 0.5},
+            {"reported": 0.5, "estimated": None, "unlabelled": None, "complete": True},
+        )
+        review = (
+            "COMPLETE",
+            {"model": "m-test"},
+            {"reported": None, "estimated": 0.4, "unlabelled": None, "complete": True},
+        )
+        flags = ("--fixture", "--arm", "fresh-review", "--agent-cmd", "agent")
+
+        with (
+            patch.object(arena, "_run_external_agent", side_effect=[first, KeyboardInterrupt()]) as agent,
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.call("run", "greeting", "--cohort", "review-killed", *flags)
+        self.assertEqual([False, True], [call.kwargs["is_review"] for call in agent.call_args_list])
+        (row,) = self.store.rows("review-killed")
+        self.assertEqual("RUNNING", row["verdict"])
+        self.assertEqual(
+            {"reported_usd": 0.5, "estimated_usd": None, "unlabelled_usd": None, "known_usd": 0.5, "complete": False},
+            row["spend"],
+        )
+        self.assertEqual(0.5, row["estimated_usd"])
+        self.assertEqual({"total_cost_usd": 0.5}, row["usage"])
+
+        with patch.object(arena, "_run_external_agent", side_effect=[first, review]):
+            result = self.call("run", "greeting", "--cohort", "reviewed", *flags)
+        row = json.loads(result.stdout)
+        self.assertEqual(row, self.store.rows("reviewed")[0])
+        self.assertEqual(
+            {"reported_usd": 0.5, "estimated_usd": 0.4, "unlabelled_usd": None, "known_usd": 0.9, "complete": True},
+            row["spend"],
+        )
+        self.assertEqual(0.9, row["estimated_usd"])
+        self.assertEqual({"turn1": {"total_cost_usd": 0.5}, "turn2_review": {"model": "m-test"}}, row["usage"])
+        self.assertIsNone(row["intervention_seconds"])
+
+    def test_reconcile_reads_the_recorded_run_with_the_attempts_own_runner(self):
+        public = public_view("BUILDING", cost={"reported_usd": 0.4, "spent_usd": 0.4, "complete": False})
+        recorded = self.running_attempt(
+            "recorded", run_name="b-recorded", options=("--engine", "codex", "--role-transport", "tester=codex")
+        )
+        unrecorded = self.running_attempt("unrecorded")
+        for row in (recorded, unrecorded):
+            for name in ("a-first", "b-recorded"):
+                saved_run(Path(row["workspace"]) / ".autocode/runs" / name)
+
+        with patch.object(TaskRun, "status", autospec=True, return_value=public) as status:
+            result = self.call("reconcile", "recorded")
+        self.assertEqual(0, result.returncode, result.stderr)
+        (run,), _ = status.call_args
+        directory = self.store.root / "attempts" / "recorded"
+        self.assertEqual(Path(recorded["run_dir"]), run.run_dir)
+        self.assertEqual(Path(recorded["workspace"]), run.workspace)
+        self.assertEqual((sys.executable, str(ROOT / "tools/autocode.py")), run.command)
+        self.assertEqual(("--engine", "codex"), run.options)
+        self.assertEqual(str(directory / "registry"), run.env["AUTOCODE_HOME"])
+        self.assertTrue(run.env["PATH"].startswith(f"{directory / 'bin'}{os.pathsep}"))
+        self.assertEqual(60, run.timeout)
+        self.assertEqual(ROOT, run.cwd)
+        self.assertEqual(recorded["run_dir"], self.store.rows("recorded")[0]["reconciliation"]["run_dir"])
+
+        def status_child(argv, **kwargs):
+            raise AssertionError(f"no status read expected: {argv}")
+
+        for ident, message in (
+            ("unrecorded", "several runs found for attempt unrecorded"),
+            ("unknown", "no attempt unknown"),
+        ):
+            with self.subTest(attempt=ident), patch("autocode_taskrun.run_process", side_effect=status_child):
+                result = self.call("reconcile", ident)
+                self.assertEqual(2, result.returncode, result.stdout + result.stderr)
+                self.assertIn(message, result.stderr)
+        self.assertNotIn("reconciliation", self.store.rows("unrecorded")[0])
+
+    def test_reconcile_refuses_a_status_reply_without_a_view(self):
+        row = self.running_attempt("viewless", run_name="saved")
+        saved_run(Path(row["run_dir"]))
+
+        def status_child(argv, **kwargs):
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"view": None}), "")
+
+        with patch("autocode_taskrun.run_process", side_effect=status_child) as child:
+            result = self.call("reconcile", "viewless")
+        child.assert_called_once()
+        self.assertEqual(2, result.returncode, result.stdout + result.stderr)
+        self.assertIn("the run's status view is not readable", result.stderr)
+        self.assertEqual([row["id"]], [r["id"] for r in self.store.rows("viewless")])
+        self.assertNotIn("reconciliation", self.store.rows("viewless")[0])
+
+
+class ArenaTests(ArenaFixture, unittest.TestCase):
     def test_controls_pins_and_no_future_history(self):
         result = self.ingest()
         self.assertEqual(0, result.returncode, result.stderr)
@@ -319,7 +984,7 @@ class ArenaTests(unittest.TestCase):
         self.assertIn("bundled Codex fixture", provider.stderr)
         self.assertEqual([], self.store.rows())
 
-    def test_worker_options_reach_the_public_taskrun_child_unchanged(self):
+    def test_ac34_start_forwards_options_and_destination_with_legacy_fallback(self):
         self.assertEqual(0, self.ingest().returncode)
         options = (
             "--requirements-model",
@@ -368,8 +1033,8 @@ class ArenaTests(unittest.TestCase):
                     "needs": {"kind": "approve_plan", "token": "fixture-plan"},
                 }
                 return subprocess.CompletedProcess(argv, 0, json.dumps({"view": view}), "")
-            workspace = Path(argv[argv.index("--workspace") + 1])
-            marker = workspace / ".autocode/runs/fixture/state.json"
+            self.assertIn("--new-run-dir", argv)
+            marker = Path(argv[argv.index("--new-run-dir") + 1]) / "state.json"
             marker.parent.mkdir(parents=True)
             marker.write_text("{}\n")  # Owned fixture marker, not private state inspection.
             return subprocess.CompletedProcess(argv, 2, "waiting for plan approval\n", "")
@@ -391,6 +1056,8 @@ class ArenaTests(unittest.TestCase):
         self.assertEqual(list(forwarded), row["options"])
         self.assertEqual(2, len(calls))
         start_argv, start_kwargs = calls[0]
+        destination = Path(row["workspace"]) / ".autocode/runs" / f"arena-{row['id']}"
+        self.assertEqual(str(destination), row["run_dir"])
         self.assertEqual(
             [
                 sys.executable,
@@ -399,6 +1066,8 @@ class ArenaTests(unittest.TestCase):
                 "--in-place",
                 "--no-chat",
                 *forwarded,
+                "--new-run-dir",
+                str(destination),
                 "--workspace",
                 row["workspace"],
             ],
@@ -413,6 +1082,51 @@ class ArenaTests(unittest.TestCase):
         report = self.call("report", "--cohort", "worker-options")
         self.assertEqual(0, report.returncode, report.stderr)
         self.assertEqual(1, json.loads(report.stdout)["outcomes"]["STOPPED"])
+
+        refusal = "autocode.py: error: unrecognized arguments: --new-run-dir"
+        for scenario in ("legacy", "bogus", "timeout"):
+            with self.subTest(scenario=scenario):
+                starts = []
+
+                def legacy_child(argv, **kwargs):
+                    if "--status" in argv:
+                        self.assertEqual("legacy", scenario)
+                        return child_cli(argv, **kwargs)
+                    starts.append(list(argv))
+                    if len(starts) == 1:
+                        self.assertIn("--new-run-dir", argv)
+                        if scenario == "timeout":
+                            raise subprocess.TimeoutExpired(argv, kwargs["timeout"], stderr=refusal)
+                        stderr = refusal if scenario == "legacy" else refusal.replace("--new-run-dir", "--bogus")
+                        return subprocess.CompletedProcess(argv, 2, "", stderr)
+                    self.assertEqual("legacy", scenario)
+                    self.assertNotIn("--new-run-dir", argv)
+                    workspace = Path(argv[argv.index("--workspace") + 1])
+                    checkpoint = workspace / ".autocode/runs/legacy/state.json"
+                    checkpoint.parent.mkdir(parents=True)
+                    checkpoint.write_text("{}\n")
+                    return subprocess.CompletedProcess(argv, 2, "waiting for plan approval\n", "")
+
+                with patch("autocode_taskrun.run_process", side_effect=legacy_child):
+                    result = self.call(
+                        "run",
+                        "greeting",
+                        "--cohort",
+                        "worker-options",
+                        "--fixture",
+                        *("--option=" + token for token in options),
+                    )
+                self.assertEqual(2 if scenario == "legacy" else 1, result.returncode, result.stdout + result.stderr)
+                row = json.loads(result.stdout)
+                if scenario == "legacy":
+                    self.assertEqual("STOPPED", row["verdict"])
+                    self.assertEqual(2, len(starts))
+                    self.assertEqual(str(Path(row["workspace"]) / ".autocode/runs/legacy"), row["run_dir"])
+                    index = starts[0].index("--new-run-dir")
+                    self.assertEqual(starts[0][:index] + starts[0][index + 2 :], starts[1])
+                else:
+                    self.assertEqual("ERROR", row["verdict"])
+                    self.assertEqual(1, len(starts))
 
     def test_worker_option_refusals_precede_child_launch_and_attempt_rows(self):
         self.assertEqual(0, self.ingest().returncode)

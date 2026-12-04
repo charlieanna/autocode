@@ -479,7 +479,7 @@ class TimedOutRunSpendRecordingTests(unittest.TestCase):
                 date="2026-12-02",
                 master="abc1234",
             )
-            self.assertIn("reported spend $5.71", summary_row["note"])
+            self.assertIn("known spend $5.71: reported $0, estimated $0, unlabelled $5.71", summary_row["note"])
             self.assertNotIn("some unknown", summary_row["note"])
 
 

@@ -70,6 +70,14 @@ class Store:
         with contextlib.closing(sqlite3.connect(self.database)) as db, db:
             yield db
 
+    @contextlib.contextmanager
+    def _write_lock(self):
+        """A transaction holding SQLite's write lock before it reads, so a verdict checked here cannot
+        change before the write that depends on it."""
+        with self._transaction() as db:
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+
     def initialize(self):
         if self.catalog.exists() or self.database.exists():
             raise ArenaError("Arena already exists; refusing to overwrite")
@@ -120,6 +128,25 @@ class Store:
                 raise ArenaError("only a running attempt can be finalized")
             db.execute("UPDATE attempts SET payload=? WHERE id=?", (encode(row), row["id"]))
 
+    def progress(self, row: dict):
+        """Replace a still-running attempt's row with its latest observation; a finished row is never touched."""
+        with self._write_lock() as db:
+            existing = db.execute("SELECT payload FROM attempts WHERE id=?", (row["id"],)).fetchone()
+            if existing and json.loads(existing[0])["verdict"] == "RUNNING":
+                db.execute("UPDATE attempts SET payload=? WHERE id=?", (encode(row), row["id"]))
+
+    def reconcile(self, ident: str, record: dict):
+        """Record what a run's public view shows beside a still-running attempt; a repeat replaces it and the
+        attempt's own row and verdict never change."""
+        with self._write_lock() as db:
+            existing = db.execute("SELECT payload FROM attempts WHERE id=?", (ident,)).fetchone()
+            if not existing:
+                raise ArenaError(f"no attempt {ident}")
+            if json.loads(existing[0])["verdict"] != "RUNNING":
+                raise ArenaError("only a running attempt can be reconciled")
+            db.execute("CREATE TABLE IF NOT EXISTS reconciliations (attempt TEXT PRIMARY KEY, payload TEXT)")
+            db.execute("INSERT OR REPLACE INTO reconciliations VALUES (?, ?)", (ident, encode(record)))
+
     def annotate(self, ident: str, document: dict, *, reviewer=None):
         """Append an explicit investigation; completed attempt bytes never change."""
         if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}", ident) is None:
@@ -149,11 +176,16 @@ class Store:
                     ident: payload
                     for ident, payload in db.execute("SELECT attempt, payload FROM attributions ORDER BY rowid")
                 }
+            reconciliations = {}
+            if db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='reconciliations'").fetchone():
+                reconciliations = dict(db.execute("SELECT attempt, payload FROM reconciliations"))
         rows = []
         for ident, payload in saved:
             row = json.loads(payload)
             # Producer reports, including older rows, cannot confer diagnosis authority.
             row["failure_attribution"] = attribution.unknown()
+            if ident in reconciliations:
+                row["reconciliation"] = json.loads(reconciliations[ident])
             if ident in annotations:
                 try:
                     record = json.loads(annotations[ident])

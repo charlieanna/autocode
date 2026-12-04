@@ -57,6 +57,17 @@ PR template asks for an entry here; a change without one is incomplete.
   problems the Tester, Completion Reviewer and runner checks found and the Builder fixed, plans and
   Builder work sent back, regression proofs that refused a change, and answers that cited checks
   that never ran ([What the checks caught](docs/cost-reporting.md#what-the-checks-caught)).
+- **Arena retained spend, cohort delivery accounting and `autocode arena reconcile` / `paired` (#4381).**
+  `autocode arena run` retains the latest public status view's `spend` (`reported_usd`, `estimated_usd`,
+  `unlabelled_usd`, `complete`), `run_counts` and `delivery_timing` on the running row and re-reads the
+  status view after an error or timeout; `autocode arena reconcile ATTEMPT` idempotently records an
+  interrupted attempt's public status beside its `RUNNING` row without double-counting; `arena scorecard`
+  counts every attempt, lists stop reasons, splits reported/estimated/unlabelled/unknown spend, and
+  computes cost and wall time per verified delivery over all attempts (undefined at zero deliveries,
+  labelled a lower bound when any spend is missing or partial, with human wait and active time from
+  `delivery_timing`); `autocode arena paired` reports baseline and candidate cohorts side by side with `n`
+  per arm and flags configuration mismatches (`Not comparable: ...`); and
+  `examples/claude-provider/real_repo_sweep.py` reads retained spend from the Arena row ([Arena](docs/arena.md)).
 
 ### Changed
 

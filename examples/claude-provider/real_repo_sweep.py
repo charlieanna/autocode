@@ -172,6 +172,55 @@ def case_env(out: Path, spec: dict) -> dict:
     return env
 
 
+def _num(value) -> float | None:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _added(*values: float | None) -> float | None:
+    known = [v for v in values if v is not None]
+    return round(sum(known), 6) if known else None
+
+
+def _dollars(value: float) -> str:
+    return "$0" if value == 0 else f"${value:.2f}"
+
+
+def _cost_block_spend(cost_block: dict) -> tuple[float | None, float | None, float | None, float | None, str]:
+    reported = _num(cost_block.get("reported_usd"))
+    estimated = _num(cost_block.get("estimated_usd"))
+    inherited = _num(cost_block.get("inherited_usd"))
+    running = _num(cost_block.get("running_usd"))
+    spent = _num(cost_block.get("spent_usd"))
+    complete = cost_block.get("complete") is True
+    unpriced = reported is None and estimated is None and inherited is None and running is None and not complete
+    known = None if unpriced or (spent is None and running is None) else _added(spent, running)
+    unlabelled = _added(inherited, running)
+    if known is not None and reported is None and estimated is None and unlabelled is None:
+        unlabelled = known
+    label = "missing" if known is None else ("complete" if complete else "partial")
+    return known, reported, estimated, unlabelled, label
+
+
+def _arena_row_spend(row: dict) -> tuple[float | None, float | None, float | None, float | None, str]:
+    spend = row.get("spend")
+    if isinstance(spend, dict):
+        reported = _num(spend.get("reported_usd"))
+        estimated = _num(spend.get("estimated_usd"))
+        unlabelled = _num(spend.get("unlabelled_usd"))
+        complete = spend.get("complete") is True
+        known = _num(spend.get("known_usd"))
+        if known is None:
+            known = _added(reported, estimated, unlabelled)
+        label = "missing" if known is None else ("complete" if complete else "partial")
+        return known, reported, estimated, unlabelled, label
+    legacy = _num(row.get("estimated_usd"))
+    if legacy is not None:
+        return legacy, None, None, legacy, "complete"
+    status = Path(row["workspace"]).parent / "status.json"
+    cost_block = (json.loads(status.read_text()).get("cost") or {}) if status.exists() else {}
+    return _cost_block_spend(cost_block if isinstance(cost_block, dict) else {})
+
+
 def run_arena(out: Path, case: str, spec: dict, cohort: str, timeout: int) -> dict:
     arena = arena_store(out, case)
     spec = {**spec, "env": case_env(out, spec)}
@@ -192,20 +241,22 @@ def run_arena(out: Path, case: str, spec: dict, cohort: str, timeout: int) -> di
     env = {**os.environ, **spec["env"], "PATH": f"{PY.parent}{os.pathsep}{os.environ['PATH']}"}
     done = subprocess.run(command, cwd=REPO, env=env, capture_output=True, text=True)
     row = json.loads(done.stdout)
-    status = Path(row["workspace"]).parent / "status.json"
-    cost = (json.loads(status.read_text()).get("cost") or {}) if status.exists() else {}
-    spent_usd = cost.get("spent_usd")
-    if spent_usd is None and isinstance(row.get("estimated_usd"), (int, float)):
-        spent_usd = row["estimated_usd"]
+    spent_usd, reported_usd, estimated_usd, unlabelled_usd, spend_label = _arena_row_spend(row)
     checks = row.get("checks") or []
+    elapsed = _num(row.get("elapsed_seconds"))
     return {
         "case": case,
         "harness": "arena",
         "verdict": row["verdict"],
         "status": row.get("runner_status"),
         "oracle": f"{sum(1 for c in checks if c['ok'])}/{len(checks)}",
-        "minutes": round(row["elapsed_seconds"] / 60, 1),
+        "minutes": round(elapsed / 60, 1) if elapsed is not None else None,
         "spent_usd": spent_usd,
+        "reported_usd": reported_usd,
+        "estimated_usd": estimated_usd,
+        "unlabelled_usd": unlabelled_usd,
+        "spend_label": spend_label,
+        "delivery_timing": row.get("delivery_timing"),
         "evidence": str(Path(row["workspace"]).parent),
     }
 
@@ -217,6 +268,10 @@ def run_scenario(out: Path, case: str, index: int, timeout: int) -> dict:
     subprocess.run(command, cwd=REPO)
     result = json.loads(next(where.glob("*/result.json")).read_text())
     checks = result.get("checks") or []
+    cost_block = result.get("cost") or result.get("cost_snapshot") or {}
+    spent_usd, reported_usd, estimated_usd, unlabelled_usd, spend_label = _cost_block_spend(
+        cost_block if isinstance(cost_block, dict) else {}
+    )
     return {
         "case": case,
         "harness": "scenario",
@@ -224,7 +279,11 @@ def run_scenario(out: Path, case: str, index: int, timeout: int) -> dict:
         "status": result.get("status"),
         "oracle": f"{sum(1 for c in checks if c.get('ok'))}/{len(checks)}",
         "minutes": round(result["wall_seconds"] / 60, 1),
-        "spent_usd": (result.get("cost") or result.get("cost_snapshot") or {}).get("spent_usd"),
+        "spent_usd": spent_usd,
+        "reported_usd": reported_usd,
+        "estimated_usd": estimated_usd,
+        "unlabelled_usd": unlabelled_usd,
+        "spend_label": spend_label,
         "evidence": str(next(where.glob("*/result.json")).parent),
     }
 
@@ -249,10 +308,30 @@ def run(args) -> int:
     return 0
 
 
+def _normalize_record_spend(r: dict) -> tuple[float | None, float | None, float | None, float | None, str]:
+    spent = _num(r.get("spent_usd"))
+    has_split = "spend_label" in r or any(k in r for k in ("reported_usd", "estimated_usd", "unlabelled_usd"))
+    if spent is None:
+        return None, None, None, None, "missing"
+    if has_split:
+        rep = _num(r.get("reported_usd"))
+        est = _num(r.get("estimated_usd"))
+        unl = _num(r.get("unlabelled_usd"))
+        raw_label = r.get("spend_label")
+        label: str = (
+            raw_label if isinstance(raw_label, str) and raw_label in ("complete", "partial", "missing") else "complete"
+        )
+        return spent, rep, est, unl, label
+    return spent, None, None, spent, "complete"
+
+
 def summarize(records: list[dict], *, date: str, master: str, note: str = "") -> dict:
     """One reliability-sweeps.json row from the sweep's records (pure)."""
     minutes = [r["minutes"] for r in records if isinstance(r.get("minutes"), (int, float))]
-    known = [r["spent_usd"] for r in records if isinstance(r.get("spent_usd"), (int, float))]
+    normalized = [_normalize_record_spend(r) for r in records]
+    known = [spent for spent, *_ in normalized if spent is not None]
+    missing_count = sum(1 for *_, label in normalized if label == "missing")
+    partial_count = sum(1 for *_, label in normalized if label == "partial")
     passed = sum(1 for r in records if r["verdict"] == "PASS")
     false = sum(1 for r in records if r["verdict"] == "FALSE_COMPLETE")
     stops = [
@@ -260,8 +339,23 @@ def summarize(records: list[dict], *, date: str, master: str, note: str = "") ->
         for r in records
         if r["verdict"] not in ("PASS", "FALSE_COMPLETE")
     ]
+    flags: list[str] = []
+    if missing_count:
+        flags.append("some unknown")
+    if partial_count:
+        flags.append(f"{partial_count} partial")
+    flag_str = f" ({', '.join(flags)})" if flags else ""
     detail = f"{len(records)} runs over {len({r['case'] for r in records})} pinned real-repo cases"
-    detail += f"; reported spend ${sum(known):.2f}" + ("" if len(known) == len(records) else " (some unknown)")
+    if known:
+        rep_sum = sum(rep or 0.0 for _, rep, _, _, _ in normalized)
+        est_sum = sum(est or 0.0 for _, _, est, _, _ in normalized)
+        unl_sum = sum(unl or 0.0 for _, _, _, unl, _ in normalized)
+        detail += (
+            f"; known spend {_dollars(sum(known))}{flag_str}: "
+            f"reported {_dollars(rep_sum)}, estimated {_dollars(est_sum)}, unlabelled {_dollars(unl_sum)}"
+        )
+    else:
+        detail += f"; known spend unknown{flag_str}"
     if stops:
         detail += ". Not passed: " + "; ".join(stops)
     return {
@@ -278,12 +372,12 @@ def summarize(records: list[dict], *, date: str, master: str, note: str = "") ->
             {
                 "case": r["case"],
                 "run": None,
-                "estimated_usd": None,
-                "reported_usd": r.get("spent_usd"),
-                "spent_usd": r.get("spent_usd"),
+                "estimated_usd": est,
+                "reported_usd": rep,
+                "spent_usd": spent,
                 "cap_usd": None,
             }
-            for r in records
+            for r, (spent, rep, est, _, _) in zip(records, normalized, strict=True)
         ],
     }
 

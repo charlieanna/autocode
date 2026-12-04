@@ -426,9 +426,43 @@ Interrupted attempts remain `RUNNING` in the ledger and block the comparison gat
 
 Exit codes: PASS 0, STOPPED 2, other attempt outcomes 1; invalid requests 2.
 Reports show both false completions per attempt and per completion, with explicit
-denominators. Raw public usage is retained; dollar cost stays unknown rather than
-equating subscription tokens with an API invoice. There is no inferred human time,
-maintainer acceptance, or independently measured test coverage.
+denominators. While driving an AutoCode run, Arena retains the latest public status
+view's `spend` (`reported_usd`, `estimated_usd`, `unlabelled_usd`, `known_usd`,
+`complete`), `usage`, `run_counts` and `delivery_timing` on the running row, and
+reads the public status view once more if the invocation errors or times out so
+known spend is preserved.
+
+If an Arena driver is interrupted before its final write, the row stays `RUNNING`
+(so `compare` still rejects the cohort) and `autocode arena reconcile ATTEMPT [--runner PATH]`
+reads the run's public status view and records `reconciliation` beside the row.
+Reconciling the same attempt again replaces that record idempotently without
+double-counting spend.
+
+`autocode arena scorecard [--cohort NAME] [--markdown] [--out FILE]` aggregates
+every attempt in each cohort:
+- `spend` splits known totals into `reported_usd`, `estimated_usd` and
+  `unlabelled_usd` (older rows carrying a single `estimated_usd` with no basis
+  split), plus `unknown_attempts` (missing or partial spend).
+  `cost_per_verified_delivery_usd` divides all attempts' known spend by verified
+  deliveries (`PASS`), is `null` with `undefined_reason` (`no verified deliveries`
+  or `no known spend`) when undefined, and sets `lower_bound: true` whenever any
+  attempt's spend is missing or partial.
+- `timing` reads each attempt's `delivery_timing` (`human_wait_seconds`,
+  `active_seconds`, `verified_result_seconds` and `unknown_reasons`, never an
+  inferred constant; arms without a status view report human wait and active time
+  as `unknown`) and computes `wall_seconds_per_verified_delivery` across all
+  attempts so an early stop never looks like a faster delivery.
+- `stop_reasons` lists every non-`PASS` attempt's verdict and runner/observed status.
+
+`autocode arena paired --baseline BASE --candidate CAND [--markdown] [--out FILE]`
+prints both cohorts side by side with sample size `n` per arm (including
+interrupted attempts), verified deliveries, provider calls, repair rounds
+(Builder rounds and report repairs), wall time, wall time per verified delivery,
+human wait and known spend. When tasks, host, toolchain, execution arm/kind,
+role models, providers, reasoning efforts or limits differ (or runtime routes
+were not observed), it exits 0 with `comparable: false` and explicit
+`Not comparable: ...` lines instead of computing deltas or ratios. The `compare`
+promotion gate is unchanged.
 
 `--fixture` uses the existing greeting-only scripted Codex provider, refuses other
 engines/providers, and needs no live-spend authorization. It tests plumbing; fixture

@@ -36,6 +36,13 @@ switched on and no model is called.
   byte splits, two cache shares and `field_budget_overages`, and comparing against
   [efficiency-targets.json](efficiency-targets.json). Unrecorded legacy fields stay `null` and
   legacy rows without outcome/latency fields are counted under `not_recorded`.
+- **Arena cohorts and paired benchmark runs.** `autocode arena` retains each attempt's public
+  status `spend` (`reported_usd`, `estimated_usd`, `unlabelled_usd`, `complete`) and
+  `delivery_timing` across progress checkpoints, timeouts and idempotent `arena reconcile`
+  reads, reports cohort cost and wall time per verified delivery in `arena scorecard` (marked a
+  lower bound when any attempt is partial or unpriced, and undefined at zero deliveries), and
+  summarizes baseline vs candidate cohorts with sample size `n` and comparability checks in
+  `arena paired` ([Arena](arena.md)).
   Each cache share is cached input over the whole input of the same requests, counted only where the
   provider reports both: `first_request_cache_hit_share` for each attempt's first request, and
   `session_cache_read_share` over every request of the attempt. Expect the first to be low: a new stage

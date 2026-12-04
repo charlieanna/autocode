@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import datetime
 import io
 import json
 import os
+import platform
 import re
 import shlex
 import shutil
@@ -361,6 +363,138 @@ def _pick_answer(answers: dict, question: dict) -> str | None:
     return default if isinstance(default, str) else None
 
 
+def _amount(value) -> float | None:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _added(*values) -> float | None:
+    known = [v for v in values if v is not None]
+    return round(sum(known), 6) if known else None
+
+
+def view_spend(cost) -> dict:
+    """What a public status view's ``cost`` block says was spent: provider-reported and estimated amounts,
+    amounts whose basis the view does not state (inherited, running), the known total and whether it is complete.
+
+    An unpriced first stage still running gives a ``spent_usd`` of 0.0 with every part null and the view not
+    complete: that is no known spend, never a measured zero."""
+    cost = cost if isinstance(cost, dict) else {}
+    reported, estimated = _amount(cost.get("reported_usd")), _amount(cost.get("estimated_usd"))
+    inherited, running = _amount(cost.get("inherited_usd")), _amount(cost.get("running_usd"))
+    spent = _amount(cost.get("spent_usd"))
+    complete = cost.get("complete") is True
+    unpriced = reported is None and estimated is None and inherited is None and running is None and not complete
+    known = None if unpriced or (spent is None and running is None) else _added(spent, running)
+    return {
+        "reported_usd": reported,
+        "estimated_usd": estimated,
+        "unlabelled_usd": _added(inherited, running),
+        "known_usd": known,
+        "complete": complete,
+    }
+
+
+run_counts = policy.run_counts
+
+
+def _launches(usage) -> dict | None:
+    accounting = usage.get("accounting") if isinstance(usage, dict) else None
+    attempts = accounting.get("attempts") if isinstance(accounting, dict) else None
+    if not isinstance(attempts, list):
+        return None
+    launches: dict[str, dict[str, list]] = {}
+    for item in attempts:
+        if not isinstance(item, dict) or item.get("runner_owned") or not isinstance(item.get("stage"), str):
+            continue
+        entry = launches.setdefault(item["stage"], {"models": [], "efforts": []})
+        for key, field in (("models", "model"), ("efforts", "reasoning_effort")):
+            if isinstance(item.get(field), str) and item[field] not in entry[key]:
+                entry[key].append(item[field])
+    return launches
+
+
+def _human_wait(view: dict):
+    timing = view.get("delivery_timing")
+    wait = timing.get("human_wait_seconds") if isinstance(timing, dict) else None
+    return wait if isinstance(wait, (int, float)) and not isinstance(wait, bool) else None
+
+
+def observation(view: dict, source: str) -> dict:
+    """The row fields one public status view supplies. Each observation replaces the last as a whole."""
+    spend = view_spend(view.get("cost"))
+    raw_cost = view.get("cost")
+    cost: dict[str, Any] = raw_cost if isinstance(raw_cost, dict) else {}
+    planning = view.get("planning_calls")
+    return {
+        "spend": spend,
+        "estimated_usd": spend["known_usd"],
+        "usage": view.get("usage"),
+        "run_counts": run_counts(view.get("usage")),
+        "delivery_timing": view.get("delivery_timing"),
+        "intervention_seconds": _human_wait(view),
+        "routes": view.get("routes") if isinstance(view.get("routes"), dict) else None,
+        "launches": _launches(view.get("usage")),
+        "cap_usd": cost.get("cap_usd", "not observed"),
+        "planning_cap": planning.get("cap") if isinstance(planning, dict) and "cap" in planning else "runner default",
+        "observed_status": view.get("status") if isinstance(view.get("status"), str) else None,
+        "observed_from": source,
+        "observed_at": datetime.datetime.now(datetime.UTC).isoformat(),
+    }
+
+
+def _dollars(value: float) -> str:
+    return "$0" if value == 0 else f"${value:.2f}"
+
+
+def spend_summary(spend: dict) -> str:
+    state = "complete" if spend["complete"] else "partial"
+    if spend["known_usd"] is None:
+        return f"spend unknown, {state}"
+    parts = [(name, spend[f"{name}_usd"]) for name in ("reported", "estimated", "unlabelled")]
+    parts = [(name, value) for name, value in parts if value is not None]
+    if [name for name, _ in parts] == ["reported"]:
+        return f"{_dollars(spend['known_usd'])} reported, {state}"
+    detail = ", ".join(f"{name} {_dollars(value)}" for name, value in parts)
+    return f"{_dollars(spend['known_usd'])} known{f' ({detail})' if detail else ''}, {state}"
+
+
+def _turn_spend(payload: dict, usage: dict) -> dict:
+    """The price a single-JSON agent reply states, with its basis: a reported price, an estimate, or an amount
+    whose basis is not stated. A price-table token estimate is an estimate. Anything else is missing.
+
+    ``usage`` is the reply's own ``usage`` object, or the reply itself when it has none. A zero is no price."""
+    for source in (payload, usage):
+        cost_usd = source.get("cost_usd")
+        for basis, value in (
+            ("reported", source.get("total_cost_usd")),
+            ("reported", cost_usd.get("reported") if isinstance(cost_usd, dict) else None),
+            ("estimated", cost_usd.get("estimated") if isinstance(cost_usd, dict) else None),
+            ("unlabelled", cost_usd),
+            ("unlabelled", source.get("spent_usd")),
+        ):
+            amount = _amount(value)
+            if amount is not None and amount > 0:
+                return {"reported": None, "estimated": None, "unlabelled": None, basis: amount, "complete": True}
+    estimate = policy._token_estimate_usd(usage)
+    if estimate is not None:
+        return {"reported": None, "estimated": estimate, "unlabelled": None, "complete": True}
+    return {"reported": None, "estimated": None, "unlabelled": None, "complete": False}
+
+
+def attempt_spend(turns: list[dict], *, pending: bool = False) -> dict:
+    """The row ``spend`` of an external-agent attempt from its turns; ``pending`` marks a turn still to come."""
+    reported, estimated, unlabelled = (
+        _added(*(t[key] for t in turns)) for key in ("reported", "estimated", "unlabelled")
+    )
+    return {
+        "reported_usd": reported,
+        "estimated_usd": estimated,
+        "unlabelled_usd": unlabelled,
+        "known_usd": _added(reported, estimated, unlabelled),
+        "complete": bool(turns) and not pending and all(t["complete"] for t in turns),
+    }
+
+
 def _run_external_agent(
     workspace: Path,
     prompt: str,
@@ -369,8 +503,8 @@ def _run_external_agent(
     agent_model: str | None,
     timeout: int,
     is_review: bool = False,
-) -> tuple[str, dict | None, float | None]:
-    """Run a single-model CLI (Arm A or Arm B review turn) in ``workspace``."""
+) -> tuple[str, dict | None, dict]:
+    """Run a single-model CLI (Arm A or Arm B review turn) in ``workspace``; also its turn's spend and basis."""
     env = dict(os.environ)
     env["AUTOCODE_BENCH_PROMPT"] = prompt
     env["AUTOCODE_BENCH_REVIEW"] = "1" if is_review else "0"
@@ -400,7 +534,7 @@ def _run_external_agent(
         timeout=timeout,
     )
     usage: dict | None = None
-    cost_usd: float | None = None
+    turn: dict[str, Any] = {"reported": None, "estimated": None, "unlabelled": None, "complete": False}
     is_error = False
     stdout = proc.stdout.strip()
     if stdout:
@@ -410,8 +544,10 @@ def _run_external_agent(
             if isinstance(payload, dict) and isinstance(payload.get("part"), dict):
                 events = [payload]
             elif isinstance(payload, dict):
-                usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else payload
-                cost_usd = policy.extract_cost_usd(payload) or policy.extract_cost_usd(usage)
+                raw_usage = payload.get("usage")
+                parsed_usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else payload
+                usage = parsed_usage
+                turn = _turn_spend(payload, parsed_usage)
                 is_error = bool(payload.get("is_error"))
         except json.JSONDecodeError:
             for line in stdout.splitlines():
@@ -425,7 +561,8 @@ def _run_external_agent(
                 except json.JSONDecodeError:
                     continue
         if events:
-            step_costs = []
+            step_costs: list[float] = []
+            unpriced_steps = 0
             in_tok = cached_tok = out_tok = 0
             inferred_model = agent_model
             if not inferred_model and agent_cmd:
@@ -440,9 +577,7 @@ def _run_external_agent(
                     is_error = True
                 raw_part = ev.get("part")
                 ev_part: dict[str, Any] = raw_part if isinstance(raw_part, dict) else {}
-                raw_cost = ev_part.get("cost")
-                if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool):
-                    step_costs.append(float(raw_cost))
+                step_cost = _amount(ev_part.get("cost"))
                 raw_tokens = ev_part.get("tokens")
                 tokens: dict[str, Any] = raw_tokens if isinstance(raw_tokens, dict) else {}
                 raw_cache = tokens.get("cache")
@@ -460,6 +595,11 @@ def _run_external_agent(
                 raw_out = t_out if isinstance(t_out, int) else 0
                 reas_out = t_reas if isinstance(t_reas, int) else 0
                 out_tok += raw_out + reas_out
+                # A step's cost of 0 is not a price. A step is chargeable when it used tokens.
+                if step_cost is not None and step_cost > 0:
+                    step_costs.append(step_cost)
+                elif raw_in + cache_read + cache_write + raw_out + reas_out > 0:
+                    unpriced_steps += 1
             usage = {
                 "events": len(events),
                 "input_tokens": in_tok,
@@ -468,19 +608,17 @@ def _run_external_agent(
             }
             if inferred_model:
                 usage["model"] = inferred_model
-            reported_sum = round(sum(step_costs), 6) if step_costs else None
-            if reported_sum and reported_sum > 0:
-                cost_usd = reported_sum
-                usage["spent_usd"] = cost_usd
+            if step_costs:
+                reported = round(sum(step_costs), 6)
+                turn = {"reported": reported, "estimated": None, "unlabelled": None, "complete": not unpriced_steps}
+                usage["spent_usd"] = reported
             else:
-                cost_usd = policy.extract_cost_usd(usage)
-                if cost_usd is not None:
-                    usage["spent_usd"] = cost_usd
-                elif reported_sum is not None:
-                    cost_usd = reported_sum
-                    usage["spent_usd"] = cost_usd
+                estimate = policy._token_estimate_usd(usage)
+                if estimate is not None:
+                    turn = {"reported": None, "estimated": estimate, "unlabelled": None, "complete": True}
+                    usage["spent_usd"] = estimate
     status = "COMPLETE" if proc.returncode == 0 and not is_error else "FAIL"
-    return status, usage, cost_usd
+    return status, usage, turn
 
 
 def _review_prompt(task: str, diff_text: str) -> str:
@@ -521,19 +659,29 @@ def _detect_upstream_catch(run_dir: Path, current: str | None) -> str | None:
     return None
 
 
-def _drive_autocode_run(run: TaskRun, args, directory: Path, answers: dict) -> tuple[dict, int, float, str | None]:
-    """Advance an AutoCode TaskRun, handling plan/requirements approvals and scripted NEEDS_INPUT answers."""
+def _drive_autocode_run(
+    run: TaskRun, args, directory: Path, answers: dict, observe=None
+) -> tuple[dict, int, float | None, str | None]:
+    """Advance an AutoCode TaskRun, handling plan/requirements approvals and scripted NEEDS_INPUT answers.
+
+    ``observe(view, source)`` receives every public view the run returns, in call order. The returned
+    intervention seconds are the final view's measured human wait, or None when it records none."""
+
+    def seen(value, source):
+        if observe is not None and isinstance(value, dict):
+            observe(value, source)
+        return value
+
     intervention_count = 0
-    intervention_seconds = 0.0
     upstream_catch_stage: str | None = None
-    view = run.advance_until_input()
+    view = seen(run.advance_until_input(), "advance_until_input")
     for _ in range(12):
         need = view.get("needs") or {}
         kind = need.get("kind")
         if kind == "approve_plan" and args.approve_benchmark_plans:
             (directory / "approved-plan.txt").write_text(run.show_goal())
-            run.approve_plan(need["token"])
-            view = run.advance_until_input()
+            seen(run.approve_plan(need["token"]), "approve_plan")
+            view = seen(run.advance_until_input(), "advance_until_input")
             continue
         if kind == "answer":
             questions = need.get("questions") or []
@@ -561,14 +709,38 @@ def _drive_autocode_run(run: TaskRun, args, directory: Path, answers: dict) -> t
                 break
             if answered_ambiguity:
                 intervention_count += 1
-                intervention_seconds += 15.0
                 upstream_catch_stage = upstream_catch_stage or "requirements"
-            run.answer_many(picked, resolver_token=need.get("resolver_token"))
-            view = run.advance_until_input()
+            seen(run.answer_many(picked, resolver_token=need.get("resolver_token")), "answer_many")
+            view = seen(run.advance_until_input(), "advance_until_input")
             continue
         break
     upstream_catch_stage = _detect_upstream_catch(Path(run.run_dir), upstream_catch_stage)
-    return view, intervention_count, intervention_seconds, upstream_catch_stage
+    return view, intervention_count, _human_wait(view), upstream_catch_stage
+
+
+def _legacy_start_refusal(error: TaskRunError) -> bool:
+    """A start the runner's own parser refused for ``--new-run-dir``: a completed child that exited 2 and
+    saved no run. A timed-out start (no process, partial output) is never one, whatever its output says."""
+    process = error.process
+    return (
+        process is not None
+        and process.returncode == 2
+        and error.partial_output is None
+        and error.run_dir is None
+        and "unrecognized arguments: --new-run-dir" in str(process.stderr or "")
+    )
+
+
+def _attempt_environment(directory: Path, fixture: bool, runner: Path) -> dict[str, str]:
+    env = {"AUTOCODE_HOME": str(directory / "registry"), "PYTHONDONTWRITEBYTECODE": "1"}
+    if fixture:
+        bindir = directory / "bin"
+        if not bindir.is_dir():
+            bindir.mkdir()
+            shutil.copy2(runner / "tools/live_fixture_provider.py", bindir / "codex")
+            (bindir / "codex").chmod(0o755)
+        env["PATH"] = f"{bindir}{os.pathsep}{os.environ['PATH']}"
+    return env
 
 
 def attempt(args, store: Store):
@@ -590,6 +762,9 @@ def attempt(args, store: Store):
     directory = store.root / "attempts" / ident
     workspace = directory / "workspace"
     directory.mkdir(parents=True)
+    # Arena names the fresh run destination, so a driver killed while start is still advancing still leaves
+    # the row a run directory to reconcile.
+    destination = workspace / ".autocode" / "runs" / f"arena-{ident}"
     row = {
         "id": ident,
         "case_id": case["id"],
@@ -597,8 +772,12 @@ def attempt(args, store: Store):
         "cohort": args.cohort,
         "arm": arm,
         "version_sha256": version_identity(runner),
+        "host": platform.node(),
+        "python_version": platform.python_version(),
         "execution_kind": "fixture" if args.fixture else "live",
         "options": list(options),
+        "timeout": args.timeout,
+        "oracle_timeout": args.oracle_timeout,
         "workspace": str(workspace),
         "verdict": "RUNNING",
         "checks": [],
@@ -607,51 +786,79 @@ def attempt(args, store: Store):
         "elapsed_seconds": None,
         "usage": None,
         "estimated_usd": None,
+        "spend": None,
+        "run_counts": None,
+        "delivery_timing": None,
         "upstream_catch_stage": None,
         "intervention_count": 0,
-        "intervention_seconds": 0.0,
+        "intervention_seconds": None,
         "failure_attribution": attribution.unknown(),
     }
+    if arm == "autocode":
+        row["run_dir"] = str(destination)
+        row["routes"] = "not observed"
+        row["launches"] = "not observed"
+        row["cap_usd"] = "not observed"
     store.insert(row)  # Interrupted attempts remain visible and disqualify comparisons.
     started = time.monotonic()
     run: TaskRun | None = None
+    raw_status = None
     command: tuple[str, ...] = ()
     persist_opts: tuple[str, ...] = ()
     env: dict[str, str] = {}
+
+    def observe(view: dict, source: str) -> None:
+        """Keep what this public view shows on the running row, before anything acts on it."""
+        row.update(observation(view, source))
+        store.progress(row)
+
     try:
         checkout(Path(case["repository"]), case["base_commit"], workspace)
         base_head = git(workspace, "rev-parse", "HEAD")
         if arm == "autocode":
-            env = {"AUTOCODE_HOME": str(directory / "registry"), "PYTHONDONTWRITEBYTECODE": "1"}
-            if args.fixture:
-                bindir = directory / "bin"
-                bindir.mkdir()
-                shutil.copy2(runner / "tools/live_fixture_provider.py", bindir / "codex")
-                (bindir / "codex").chmod(0o755)
-                env["PATH"] = f"{bindir}{os.pathsep}{os.environ['PATH']}"
+            env = _attempt_environment(directory, args.fixture, runner)
             command = (sys.executable, str(runner / "tools/autocode.py"))
             persist_opts, start_opts = _split_start_options(options)
-            run = TaskRun.start(
-                workspace,
-                case["task"],
-                command=command,
-                options=persist_opts,
-                start_options=start_opts,
-                env=env,
-                timeout=args.timeout,
-                cwd=runner,
-            )
+
+            def start(**where):
+                return TaskRun.start(
+                    workspace,
+                    case["task"],
+                    command=command,
+                    options=persist_opts,
+                    start_options=start_opts,
+                    env=env,
+                    timeout=args.timeout,
+                    cwd=runner,
+                    **where,
+                )
+
+            try:
+                run = start(run_dir=destination)
+            except TaskRunError as error:
+                if not _legacy_start_refusal(error):
+                    raise
+                run = start()  # a runner that predates --new-run-dir
             row["run_dir"] = str(run.run_dir)
-            view, interv_count, interv_secs, catch_stage = _drive_autocode_run(run, args, directory, answers)
+            store.progress(row)
+            raw_status = getattr(run, "status", None)
+            if callable(raw_status):
+                read_status = raw_status
+
+                def observed_status(*a, **k):
+                    view = read_status(*a, **k)
+                    if isinstance(view, dict):
+                        observe(view, "status")
+                    return view
+
+                run.status = observed_status  # type: ignore[method-assign]
+            view, interv_count, interv_secs, catch_stage = _drive_autocode_run(
+                run, args, directory, answers, observe=observe
+            )
             write_json(directory / "status.json", view)
-            spent_usd = (view.get("cost") or {}).get("spent_usd") if isinstance(view.get("cost"), dict) else None
             row.update(
                 runner_status=view["status"],
                 needs=view.get("needs"),
-                usage=view.get("usage"),
-                estimated_usd=spent_usd
-                if isinstance(spent_usd, (int, float))
-                else policy.extract_cost_usd(view.get("usage")),
                 intervention_count=interv_count,
                 intervention_seconds=interv_secs,
                 upstream_catch_stage=catch_stage,
@@ -662,7 +869,7 @@ def attempt(args, store: Store):
         else:
             agent_cmd = getattr(args, "agent_cmd", None)
             agent_model = getattr(args, "agent_model", None)
-            status, usage, cost_usd = _run_external_agent(
+            status, usage, turn = _run_external_agent(
                 workspace,
                 case["task"],
                 agent_cmd=agent_cmd,
@@ -670,13 +877,17 @@ def attempt(args, store: Store):
                 timeout=args.timeout,
                 is_review=False,
             )
-            total_cost = cost_usd
+            turns = [turn]
             if arm == "fresh-review":
+                # Keep the first turn's spend before the review turn can fail or time out.
+                row.update(usage=usage, spend=attempt_spend(turns, pending=True))
+                row["estimated_usd"] = row["spend"]["known_usd"]
+                store.progress(row)
                 staged_excludes = (":(exclude).venv", ":(exclude)**/__pycache__/**")
                 patch_excludes = (":(exclude).autocode", *staged_excludes)
                 git(workspace, "add", "-N", "--", ".", *staged_excludes, timeout=BULK_GIT_TIMEOUT)
                 diff_text = git(workspace, "diff", base_head, "--", ".", *patch_excludes, timeout=BULK_GIT_TIMEOUT)
-                status, rev_usage, rev_cost = _run_external_agent(
+                status, rev_usage, rev_turn = _run_external_agent(
                     workspace,
                     _review_prompt(case["task"], diff_text),
                     agent_cmd=agent_cmd,
@@ -684,14 +895,15 @@ def attempt(args, store: Store):
                     timeout=args.timeout,
                     is_review=True,
                 )
-                if rev_cost is not None:
-                    total_cost = (total_cost or 0.0) + rev_cost
+                turns.append(rev_turn)
                 usage = {"turn1": usage, "turn2_review": rev_usage}
+            spend = attempt_spend(turns)
             row.update(
                 runner_status=status,
                 needs=None,
                 usage=usage,
-                estimated_usd=total_cost,
+                spend=spend,
+                estimated_usd=spend["known_usd"],
                 candidate_sha256=snapshot(workspace),
             )
         row["checks"] = evaluate(case, workspace, args.oracle_timeout)
@@ -720,41 +932,78 @@ def attempt(args, store: Store):
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, tarfile.TarError) as error:
         row.update(verdict="ERROR", error=str(error))
         if isinstance(error, TaskRunError) and error.run_dir is not None:
-            row.setdefault("run_dir", str(error.run_dir))
+            row["run_dir"] = str(error.run_dir)
         if arm == "autocode" and command and workspace.is_dir():
+            # One more read of the run's public status view, kept as the attempt's last observation.
             with contextlib.suppress(OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-                target_dir = Path(row["run_dir"]) if row.get("run_dir") else (run.run_dir if run else None)
-                probe = (
-                    TaskRun(
-                        workspace, target_dir, command=command, options=persist_opts, env=env, timeout=60, cwd=runner
+                reread_view: Any
+                if run is not None and callable(raw_status):
+                    reread_view = raw_status()
+                else:
+                    target = Path(error.run_dir) if isinstance(error, TaskRunError) and error.run_dir else None
+                    if target is None and run is None:
+                        listed = TaskRun.runs_in(workspace)
+                        target = listed[0] if len(listed) == 1 else None
+                    reread_view = (
+                        TaskRun(
+                            workspace, target, command=command, options=persist_opts, env=env, timeout=60, cwd=runner
+                        ).status()
+                        if target is not None
+                        else None
                     )
-                    if target_dir is not None
-                    else TaskRun.attach(
-                        workspace, command=command, options=persist_opts, env=env, timeout=60, cwd=runner
-                    )
-                )
-                if probe is not None:
-                    row.setdefault("run_dir", str(probe.run_dir))
-                    view = probe.status()
+                    if target is not None:
+                        row["run_dir"] = str(target)
+                if isinstance(reread_view, dict):
+                    row.update(observation(reread_view, "error_reread"))
                     if not (directory / "status.json").exists():
-                        write_json(directory / "status.json", view)
-                    if row.get("runner_status") is None and isinstance(view.get("status"), str):
-                        row["runner_status"] = view["status"]
-                    if row.get("usage") is None and view.get("usage") is not None:
-                        row["usage"] = view["usage"]
-                    spent_usd = (
-                        (view.get("cost") or {}).get("spent_usd") if isinstance(view.get("cost"), dict) else None
-                    )
-                    if row.get("estimated_usd") is None:
-                        row["estimated_usd"] = (
-                            spent_usd
-                            if isinstance(spent_usd, (int, float))
-                            else policy.extract_cost_usd(view.get("usage"))
-                        )
+                        write_json(directory / "status.json", reread_view)
+                    if row.get("runner_status") is None and isinstance(reread_view.get("status"), str):
+                        row["runner_status"] = reread_view["status"]
     row["elapsed_seconds"] = time.monotonic() - started
     store.finish(row)
     write_json(directory / "result.json", row)
     return row
+
+
+def reconcile(args, store: Store) -> dict:
+    """Record the public status of an interrupted attempt's run beside its RUNNING row.
+
+    The row's verdict never changes (``compare`` still refuses it), and a repeat replaces the earlier record."""
+    row = next((r for r in store.rows() if r["id"] == args.attempt), None)
+    if row is None:
+        raise ArenaError(f"no attempt {args.attempt}")
+    if row["verdict"] != "RUNNING":
+        raise ArenaError("only a running attempt can be reconciled")
+    workspace = Path(row["workspace"])
+    # A run is whatever public discovery lists: a destination reserved before its first checkpoint is not one.
+    listed = TaskRun.runs_in(workspace)
+    named = Path(row["run_dir"]).resolve() if row.get("run_dir") else None
+    matching = [path for path in listed if path.resolve() == named]
+    if matching:
+        run_dir = matching[0]
+    elif len(listed) == 1:
+        run_dir = listed[0]
+    elif listed:
+        raise ArenaError(f"several runs found for attempt {args.attempt}: {sorted(map(str, listed))}")
+    else:
+        raise ArenaError(f"no run found for attempt {args.attempt}")
+    runner = args.runner.resolve()
+    directory = store.root / "attempts" / args.attempt
+    persist_opts, _ = _split_start_options(tuple(row.get("options") or ()))
+    view = TaskRun(
+        workspace,
+        run_dir,
+        command=(sys.executable, str(runner / "tools/autocode.py")),
+        options=persist_opts,
+        env=_attempt_environment(directory, row.get("execution_kind") == "fixture", runner),
+        timeout=60,
+        cwd=runner,
+    ).status()
+    if not isinstance(view, dict):
+        raise ArenaError("the run's status view is not readable")
+    record = {**observation(view, "reconcile"), "run_dir": str(run_dir)}
+    store.reconcile(args.attempt, record)
+    return {"attempt": args.attempt, "reconciliation": record, "summary": spend_summary(record["spend"])}
 
 
 def proposal(store: Store, cohort: str):
@@ -845,12 +1094,26 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("--approve-benchmark-plans", action="store_true", help="approve each plan without review")
     run.add_argument("--timeout", type=int, default=1200, help="per CLI invocation deadline")
     run.add_argument("--oracle-timeout", type=int, default=60, help="seconds per oracle run (default: 60)")
+    reconcile_parser = sub.add_parser(
+        "reconcile", help="record an interrupted attempt's run usage beside its RUNNING row"
+    )
+    reconcile_parser.add_argument("attempt", help="attempt ID")
+    reconcile_parser.add_argument(
+        "--runner", type=Path, default=Path(__file__).resolve().parent.parent, help="autocode checkout to read with"
+    )
     report = sub.add_parser("report", help="summarize recorded attempts")
     report.add_argument("--cohort", help="only this cohort")
     score = sub.add_parser("scorecard", help="compute 5-metric Silent-Killer benchmark scorecard")
     score.add_argument("--cohort", action="append", help="cohort(s) to include (repeatable; default: all)")
     score.add_argument("--markdown", action="store_true", help="print Markdown BENCHMARK.md table")
     score.add_argument("--out", type=Path, help="optional path to write Markdown scorecard")
+    paired_parser = sub.add_parser(
+        "paired", help="report side-by-side delivery time, spend, calls and comparability for two cohorts"
+    )
+    paired_parser.add_argument("--baseline", required=True, help="baseline cohort")
+    paired_parser.add_argument("--candidate", required=True, help="candidate cohort")
+    paired_parser.add_argument("--markdown", action="store_true", help="print Markdown paired report")
+    paired_parser.add_argument("--out", type=Path, help="optional path to write Markdown paired report")
     prop = sub.add_parser("propose", help="propose the next cases to run for a cohort")
     prop.add_argument("--cohort", required=True, help="cohort to propose for")
     annotate = sub.add_parser("annotate", help="append an operator's evidence-backed failure investigation")
@@ -886,12 +1149,28 @@ def main(argv=None):
             if args.timeout <= 0 or args.oracle_timeout <= 0:
                 raise ArenaError("deadlines must be positive")
             result = attempt(args, store)
+        elif args.action == "reconcile":
+            result = reconcile(args, store)
         elif args.action == "report":
             result = policy.summarize(store.rows(args.cohort))
         elif args.action == "scorecard":
             known_cases = {c["id"]: store.case(c["id"]) for c in store.cases()}
             result = policy.scorecard(store.rows(), cohorts=args.cohort, cases=known_cases)
             markdown = policy.format_scorecard_markdown(result)
+            if args.out is not None:
+                args.out.parent.mkdir(parents=True, exist_ok=True)
+                args.out.write_text(markdown)
+            if args.markdown:
+                print(markdown, end="")
+                return 0
+        elif args.action == "paired":
+            result = policy.paired(
+                store.rows(args.baseline),
+                store.rows(args.candidate),
+                baseline_name=args.baseline,
+                candidate_name=args.candidate,
+            )
+            markdown = policy.format_paired_markdown(result)
             if args.out is not None:
                 args.out.parent.mkdir(parents=True, exist_ok=True)
                 args.out.write_text(markdown)

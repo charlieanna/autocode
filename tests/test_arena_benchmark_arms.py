@@ -1,17 +1,20 @@
 """Tests for 3-arm benchmark execution and 5-metric Silent-Killer scorecard."""
 
 import json
+import shlex
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call, patch
 
 import autocode_arena as arena
 import autocode_arena_policy as policy
-from autocode_arena_store import write_json
+from autocode_arena_store import Store, write_json
+
+from tests.test_arena import ArenaCommandFixture
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "tools/autocode_arena.py"
@@ -89,14 +92,27 @@ class ScorecardPolicyTests(unittest.TestCase):
         self.assertEqual(arm_c["silent_escape_rate"], 0.0)
         self.assertEqual(arm_c["upstream_catch_stages"], {"requirements": 1, "plan_reviewer": 1})
         self.assertEqual(arm_c["cost_per_verified_fix_usd"], 2.0)
-        self.assertEqual(arm_c["total_intervention_minutes"], 0.25)
+        self.assertIsNone(arm_c["total_intervention_minutes"])
+        self.assertIsNone(arm_c["avg_intervention_minutes"])
 
         md = policy.format_scorecard_markdown(report)
         self.assertIn("| arm-a | 2 | 50.0% | 50.0% |", md)
         self.assertIn("| arm-c | 2 | 100.0% | 0.0% | plan_reviewer: 1, requirements: 1 | $2.00 |", md)
 
+        measured_wait = policy.scorecard(
+            [
+                {"cohort": "w", "verdict": "PASS", "delivery_timing": {"human_wait_seconds": 120}},
+                {"cohort": "w", "verdict": "STOPPED", "delivery_timing": {"human_wait_seconds": 60}},
+                {"cohort": "w", "verdict": "FAIL", "delivery_timing": {"human_wait_seconds": None}},
+            ],
+            cohorts=["w"],
+        )["cohorts"][0]
+        self.assertEqual(3.0, measured_wait["total_intervention_minutes"])
+        self.assertEqual(1.5, measured_wait["avg_intervention_minutes"])
+        self.assertEqual(2, measured_wait["intervention_measured_attempts"])
 
-class ThreeArmArenaTests(unittest.TestCase):
+
+class ThreeArmArenaTests(ArenaCommandFixture, unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -136,34 +152,149 @@ class ThreeArmArenaTests(unittest.TestCase):
         self.agent.write_text(AGENT_SCRIPT)
 
         self.arena_dir = self.root / "arena"
-        subprocess.run([sys.executable, str(CLI), "--arena", str(self.arena_dir), "init"], check=True)
-        subprocess.run(
-            [
-                sys.executable,
-                str(CLI),
-                "--arena",
-                str(self.arena_dir),
-                "ingest",
-                "calc-add",
-                "--repository",
-                str(self.repo),
-                "--base",
-                self.base_sha,
-                "--issue",
-                "owner/repo@1111111111111111111111111111111111111111",
-                "--issue-file",
-                str(self.issue),
-                "--oracle",
-                str(self.oracle),
-                "--reference",
-                str(self.ref),
-                "--check",
-                "add_check",
-                "--split",
-                "holdout",
-            ],
-            check=True,
+        self.store = Store(self.arena_dir)
+        self.store.initialize()
+        ingested = self.call(
+            "ingest",
+            "calc-add",
+            "--repository",
+            str(self.repo),
+            "--base",
+            self.base_sha,
+            "--issue",
+            "owner/repo@1111111111111111111111111111111111111111",
+            "--issue-file",
+            str(self.issue),
+            "--oracle",
+            str(self.oracle),
+            "--reference",
+            str(self.ref),
+            "--check",
+            "add_check",
+            "--split",
+            "holdout",
         )
+        self.assertEqual(0, ingested.returncode, ingested.stderr)
+
+    def run_scripted_agent(self, cohort, arm, *turns, model=None, before_review=None):
+        command = shlex.join([sys.executable, str(self.agent)])
+        real_run = subprocess.run
+        called = []
+
+        def run(argv, **kwargs):
+            if argv[:2] != [sys.executable, str(self.agent)]:
+                return real_run(argv, **kwargs)
+            review = kwargs["env"]["AUTOCODE_BENCH_REVIEW"] == "1"
+            called.append(review)
+            if review and before_review is not None:
+                before_review()
+            payload = turns[len(called) - 1]
+            if isinstance(payload, subprocess.TimeoutExpired):
+                raise payload
+            events = payload if isinstance(payload, list) else [payload]
+            return subprocess.CompletedProcess(argv, 0, "\n".join(map(json.dumps, events)), "")
+
+        model_args = ("--agent-model", model) if model else ()
+        with patch.object(arena.subprocess, "run", side_effect=run):
+            result = self.call(
+                "run",
+                "calc-add",
+                "--cohort",
+                cohort,
+                "--fixture",
+                "--arm",
+                arm,
+                "--agent-cmd",
+                command,
+                *model_args,
+            )
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        self.assertEqual([False, True] if arm == "fresh-review" else [False], called)
+        return json.loads(result.stdout)
+
+    def assert_agent_spend(self, row, *, reported=None, estimated=None, unlabelled=None, known, complete):
+        self.assertEqual(
+            {
+                "reported_usd": reported,
+                "estimated_usd": estimated,
+                "unlabelled_usd": unlabelled,
+                "known_usd": known,
+                "complete": complete,
+            },
+            row["spend"],
+        )
+        self.assertEqual(known, row["estimated_usd"])
+
+    def test_ac6_external_arm_records_agent_reported_spend(self):
+        first = {"total_cost_usd": 0.5}
+        single = self.run_scripted_agent("single", "single", first)
+        self.assert_agent_spend(single, reported=0.5, known=0.5, complete=True)
+        self.assertIsNone(single["delivery_timing"])
+
+        fresh = self.run_scripted_agent("reported", "fresh-review", first, {"total_cost_usd": 0.4})
+        self.assert_agent_spend(fresh, reported=0.9, known=0.9, complete=True)
+
+        with patch.object(policy, "_load_prices", return_value={"m-test": {"input": 1.0, "output": 4.0}}):
+            fresh = self.run_scripted_agent(
+                "estimated",
+                "fresh-review",
+                first,
+                {"usage": {"model": "m-test", "input_tokens": 200000, "output_tokens": 50000}},
+            )
+        self.assert_agent_spend(fresh, reported=0.5, estimated=0.4, known=0.9, complete=True)
+
+        fresh = self.run_scripted_agent("missing", "fresh-review", first, {"result": "done"})
+        self.assert_agent_spend(fresh, reported=0.5, known=0.5, complete=False)
+
+        def retained_before_review():
+            (running,) = self.store.rows("timeout")
+            self.assertEqual("RUNNING", running["verdict"])
+            self.assertEqual(0.5, running["spend"]["reported_usd"])
+            self.assertEqual(0.5, running["spend"]["known_usd"])
+
+        fresh = self.run_scripted_agent(
+            "timeout",
+            "fresh-review",
+            first,
+            subprocess.TimeoutExpired([str(self.agent)], 1200),
+            before_review=retained_before_review,
+        )
+        self.assertEqual("ERROR", fresh["verdict"])
+        self.assert_agent_spend(fresh, reported=0.5, known=0.5, complete=False)
+        self.assertEqual([fresh], self.store.rows("timeout"))
+
+    def test_ac35_external_agent_cost_keeps_its_price_basis(self):
+        zero_step = {"type": "step_finish", "part": {"cost": 0}}
+        examples = (
+            ({"total_cost_usd": 0.3}, {"reported": 0.3, "known": 0.3, "complete": True}),
+            ({"cost_usd": {"estimated": 0.3}}, {"estimated": 0.3, "known": 0.3, "complete": True}),
+            ({"cost_usd": {"reported": 0.2}}, {"reported": 0.2, "known": 0.2, "complete": True}),
+            ({"spent_usd": 0.7}, {"unlabelled": 0.7, "known": 0.7, "complete": True}),
+            ({"result": "done"}, {"known": None, "complete": False}),
+            (zero_step, {"known": None, "complete": False}),
+        )
+        for payload, expected in examples:
+            with self.subTest(payload=payload):
+                row = self.run_scripted_agent("basis", "single", payload)
+                self.assert_agent_spend(row, **expected)
+                if payload == zero_step:
+                    self.assertNotIn("spent_usd", row["usage"])
+
+    def test_ac47_unpriced_chargeable_step_makes_the_turn_partial(self):
+        first = {"type": "step_finish", "part": {"cost": 0.3, "tokens": {"input": 1000, "output": 200}}}
+        for second, reported, complete in (
+            ({"cost": 0, "tokens": {"input": 500, "output": 100}}, 0.3, False),
+            ({"cost": 0.1, "tokens": {"input": 500, "output": 100}}, 0.4, True),
+            ({"cost": 0}, 0.3, True),
+        ):
+            with self.subTest(second=second), patch.object(policy, "_load_prices", return_value={}):
+                row = self.run_scripted_agent(
+                    "mixed",
+                    "single",
+                    [first, {"type": "step_finish", "part": second}],
+                    model="m-unpriced",
+                )
+                self.assert_agent_spend(row, reported=reported, known=reported, complete=complete)
 
     def test_single_and_fresh_review_arms_and_scorecard_cli(self):
         agent_cmd = f"{sys.executable} {self.agent}"
@@ -325,7 +456,7 @@ class ThreeArmArenaTests(unittest.TestCase):
         self.assertEqual(res["verdict"], "PASS")
         self.assertIn("+    return a + b", Path(res["patch_path"]).read_text())
 
-    def test_drive_autocode_run_handles_needs_input_with_answers(self):
+    def test_ac5_intervention_seconds_come_from_delivery_timing(self):
         run = MagicMock()
         run.run_dir = self.root / "mock-run"
         run.run_dir.mkdir()
@@ -336,7 +467,7 @@ class ThreeArmArenaTests(unittest.TestCase):
             + "\n"
         )
         run.show_goal.return_value = "Plan text"
-        run.advance_until_input.side_effect = [
+        advance_views = [
             {
                 "status": "WAITING_FOR_USER",
                 "needs": {
@@ -370,18 +501,110 @@ class ThreeArmArenaTests(unittest.TestCase):
             },
             {"status": "TASK_COMPLETE", "done": True, "needs": None},
         ]
-        args = SimpleNamespace(approve_benchmark_plans=True)
+        timing = {
+            "human_wait_seconds": 120,
+            "active_seconds": 600,
+            "elapsed_seconds": 720,
+            "verified_result_seconds": 720,
+            "complete": True,
+            "unknown_reasons": [],
+        }
+        measured = {**advance_views[-1], "delivery_timing": timing}
+        first_answer = {"status": "GATHERING_REQUIREMENTS", "needs": {"kind": "continue"}}
+        second_answer = {"status": "PLANNING", "needs": {"kind": "continue"}}
+        approval = {"status": "BUILDING", "needs": {"kind": "continue"}, "delivery_timing": {"human_wait_seconds": 5}}
         answers = {"answers": {"payment_failed_at": "Use payment_failed_at"}}
-        view, count, secs, stage = arena._drive_autocode_run(run, args, self.root, answers)
-        self.assertEqual(view["status"], "TASK_COMPLETE")
-        self.assertEqual(count, 1)
-        self.assertEqual(secs, 15.0)
-        self.assertEqual(stage, "requirements")
-        self.assertEqual(run.answer_many.call_count, 2)
-        run.answer_many.assert_any_call({"grace_anchor": "Use payment_failed_at"}, resolver_token="tok-1")
-        run.answer_many.assert_any_call({"requirements-review-abc123": "plan"}, resolver_token="tok-rev")
-        run.approve_plan.assert_called_once_with("plan-tok")
-        self.assertEqual(arena._detect_upstream_catch(run.run_dir, None), "plan_reviewer")
+        answer_file = self.root / "answers.json"
+        write_json(answer_file, answers)
+
+        def script(mock_run, last):
+            mock_run.show_goal.return_value = "Plan text"
+            mock_run.advance_until_input.side_effect = [*advance_views[:3], last]
+            mock_run.answer_many.side_effect = [first_answer, second_answer]
+            mock_run.approve_plan.return_value = approval
+
+        args = SimpleNamespace(approve_benchmark_plans=True)
+        for final_view, expected_seconds in ((measured, 120), (advance_views[-1], None)):
+            with self.subTest(final_view=final_view):
+                script(run, final_view)
+                run.answer_many.reset_mock()
+                run.approve_plan.reset_mock()
+                observed = []
+                result = arena._drive_autocode_run(
+                    run,
+                    args,
+                    self.root,
+                    arena._load_answers(answer_file),
+                    observe=lambda view, source: observed.append(view),
+                )
+                self.assertEqual((final_view, 1, expected_seconds, "requirements"), result)
+                self.assertEqual(
+                    [
+                        call({"grace_anchor": "Use payment_failed_at"}, resolver_token="tok-1"),
+                        call({"requirements-review-abc123": "plan"}, resolver_token="tok-rev"),
+                    ],
+                    run.answer_many.call_args_list,
+                )
+                run.approve_plan.assert_called_once_with("plan-tok")
+                self.assertEqual("plan_reviewer", arena._detect_upstream_catch(run.run_dir, None))
+                self.assertEqual(
+                    [
+                        advance_views[0],
+                        first_answer,
+                        advance_views[1],
+                        second_answer,
+                        advance_views[2],
+                        approval,
+                        final_view,
+                    ],
+                    observed,
+                )
+
+        for cohort, final_view in (
+            ("measured", measured),
+            ("no-timing", advance_views[-1]),
+            ("interrupted", KeyboardInterrupt),
+        ):
+            with self.subTest(cohort=cohort):
+
+                def start(workspace, brief, *, run_dir=None, **kwargs):
+                    mock_run = MagicMock()
+                    mock_run.run_dir = run_dir or workspace / ".autocode/runs/test"
+                    mock_run.run_dir.mkdir(parents=True)
+                    (workspace / "calc.py").write_text((self.ref / "calc.py").read_text())
+                    script(mock_run, final_view)
+                    return mock_run
+
+                flags = (
+                    "run",
+                    "calc-add",
+                    "--cohort",
+                    cohort,
+                    "--fixture",
+                    "--approve-benchmark-plans",
+                    "--answers-file",
+                    str(answer_file),
+                )
+                with patch.object(arena.TaskRun, "start", side_effect=start):
+                    if cohort == "interrupted":
+                        with self.assertRaises(KeyboardInterrupt):
+                            self.call(*flags)
+                    else:
+                        result = self.call(*flags)
+                        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+                (row,) = self.store.rows(cohort)
+                if cohort == "interrupted":
+                    self.assertEqual("RUNNING", row["verdict"])
+                    self.assertEqual(5, row["intervention_seconds"])
+                elif cohort == "measured":
+                    self.assertEqual(120, row["intervention_seconds"])
+                    self.assertEqual(timing, row["delivery_timing"])
+                else:
+                    self.assertIsNone(row["intervention_seconds"])
+                    self.assertIsNone(row["delivery_timing"])
+
+        single = self.run_scripted_agent("single-timing", "single", {"total_cost_usd": 0.5})
+        self.assertIsNone(single["intervention_seconds"])
 
     def test_drive_autocode_run_uses_proposed_default_on_non_blocker_question(self):
         run = MagicMock()
