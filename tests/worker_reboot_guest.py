@@ -2,6 +2,7 @@
 
 Preparation may dispatch only the offline fixture. Inspection performs public
 reads only. The reboot phase refuses an unmarked or differently identified host.
+Resume, after inspection, takes only the view's own offers and follows the run to its end.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
 import autocode_client_actions as actions
@@ -114,11 +116,62 @@ def check_reboot(before: dict, after: dict) -> None:
         and bool(new["next_command"].strip())
     )
     retained = after["status"]["stale"] is True and new.get("next_command") is None
+    # The interrupted attempt is offered for reconciliation by a named command; the resume phase then has to
+    # follow that offer to a verified completion without replaying finished work (check_resume).
+    offered = (
+        need.get("kind") == "continue"
+        and isinstance(new.get("next_command"), str)
+        and bool(new["next_command"].strip())
+    )
     observed = {key: new.get(key) for key in ("status", "needs", "next_command", "controller", "recovery")}
     observed["stale"] = after["status"]["stale"]
-    assert stopped or retained, "No honest recovery boundary or retained-attempt handoff was exposed: " + json.dumps(
-        observed, default=str
+    assert stopped or retained or offered, (
+        "No honest recovery boundary or retained-attempt handoff was exposed: " + json.dumps(observed, default=str)
     )
+
+
+# Stages finished before the reboot; resuming must not run any of them again.
+FINISHED_STAGES = ("requirements_gather", "draft_plan", "review_plan", "builder")
+
+
+def check_resume(result: dict) -> None:
+    """The run the reboot interrupted completes, verified, without replaying finished work or a launch."""
+    assert result["done"] is True and result["verified_complete"] is True, result["status"]
+    before, after = result["provider_calls_before"], result["provider_calls_after"]
+    assert all(before.get(stage) == after.get(stage) for stage in FINISHED_STAGES), (before, after)
+    assert result["dispatch_counts"] and set(result["dispatch_counts"]) == {1}, result["dispatch_counts"]
+
+
+def provider_calls() -> dict:
+    lines = (FIXTURE / "provider-calls.jsonl").read_text().splitlines()
+    return dict(Counter(json.loads(line)["stage"] for line in lines if line.strip()))
+
+
+def resume(budget: Budget, progress=None) -> dict:
+    driver = PublicDriver(budget, progress=progress)
+    for stage in ("tester", "review_checkpoint"):
+        (FIXTURE / (stage + "-ready")).touch(exist_ok=True)  # A hold not yet reached must not block the resume.
+    before = provider_calls()
+    for _ in range(8):
+        view = driver.wait_stopped()
+        if view.get("done"):
+            break
+        if (view.get("needs") or {}).get("kind") != "continue":
+            raise PublicFailure("resume", "unexpected_boundary")
+        driver.dispatch(view)
+    else:
+        raise PublicFailure("resume", "decision_limit")
+    launches = driver.call(
+        ["worker", "launches", "--workspace", str(driver.workspace), "--run-dir", str(driver.run_dir)], "launches"
+    )
+    return {
+        "status": view.get("status"),
+        "done": view.get("done"),
+        "verified_complete": (view.get("delivery") or {}).get("verified_complete"),
+        "provider_calls_before": before,
+        "provider_calls_after": provider_calls(),
+        "dispatch_counts": [row.get("dispatch_count") for row in launches.get("launches") or []],
+    }
 
 
 def handle() -> dict:
@@ -537,14 +590,14 @@ def diagnose(budget: Budget, progress=None) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=("prepare", "diagnose", "inspect", "reboot"))
+    parser.add_argument("phase", choices=("prepare", "diagnose", "inspect", "resume", "reboot"))
     parser.add_argument("--instance", required=True)
     parser.add_argument("--outer-boot", required=True)
     parser.add_argument("--budget-seconds", type=float)
     args = parser.parse_args()
-    if args.phase in ("prepare", "diagnose") and args.budget_seconds is None:
-        parser.error("--budget-seconds is required for prepare and diagnose")
-    budget = Budget(args.budget_seconds) if args.phase in ("prepare", "diagnose") else None
+    if args.phase in ("prepare", "diagnose", "resume") and args.budget_seconds is None:
+        parser.error("--budget-seconds is required for prepare, diagnose and resume")
+    budget = Budget(args.budget_seconds) if args.phase in ("prepare", "diagnose", "resume") else None
     progress = Progress(budget) if budget is not None else None
     if progress is not None:
         progress.emit("bootstrap", result="started")
@@ -556,6 +609,8 @@ def main() -> None:
             result = diagnose(budget, progress)
         elif args.phase == "inspect":
             result = snapshot()
+        elif args.phase == "resume":
+            result = resume(budget, progress)
         else:
             before = json.loads((FIXTURE / "baseline.json").read_text())
             current = snapshot()

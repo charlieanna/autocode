@@ -75,6 +75,45 @@ def snapshots():
     return before, after
 
 
+def resumed():
+    """The interrupted run completed after the reboot: only its Tester ran again, each launch dispatched once."""
+    return {
+        "status": "TASK_COMPLETE",
+        "done": True,
+        "verified_complete": True,
+        "provider_calls_before": {"requirements_gather": 1, "draft_plan": 1, "review_plan": 1, "builder": 1},
+        "provider_calls_after": {
+            "requirements_gather": 1,
+            "draft_plan": 1,
+            "review_plan": 1,
+            "builder": 1,
+            "tester": 2,
+        },
+        "dispatch_counts": [1, 1],
+    }
+
+
+class ResumeOracleTests(unittest.TestCase):
+    def test_a_verified_completion_without_replayed_work_passes(self):
+        guest.check_resume(resumed())
+
+    def test_an_unfinished_replayed_or_redispatched_resume_fails(self):
+        changes = (
+            ("not done", "done", False),
+            ("unverified", "verified_complete", None),
+            ("replayed builder", "provider_calls_after", {**resumed()["provider_calls_after"], "builder": 2}),
+            ("replanned", "provider_calls_after", {**resumed()["provider_calls_after"], "draft_plan": 2}),
+            ("launch dispatched twice", "dispatch_counts", [1, 2]),
+            ("no launch", "dispatch_counts", []),
+        )
+        for label, key, value in changes:
+            with self.subTest(label=label):
+                result = resumed()
+                result[key] = value
+                with self.assertRaises(AssertionError):
+                    guest.check_resume(result)
+
+
 class RebootOracleTests(unittest.TestCase):
     def test_an_interrupted_recovery_retains_the_accepted_attempt_and_edits(self):
         before, after = snapshots()
@@ -140,10 +179,19 @@ class RebootOracleTests(unittest.TestCase):
         for status, need in (("RUNNING", "continue"), ("PAUSED_PROCESS_CLEANUP", "continue")):
             with self.subTest(status=status, need=need):
                 before, after = snapshots()
-                after["view"].update(status=status, needs={"kind": need})
+                # A continue the view names no command for, on an attempt not handed off as stale.
+                after["view"].update(status=status, needs={"kind": need}, next_command=None)
                 # The refusal names what the view showed, so a failed guest run is diagnosable from its log.
                 with self.assertRaisesRegex(AssertionError, f'recovery boundary.*"status": "{status}"'):
                     guest.check_reboot(before, after)
+
+    def test_a_named_reconciliation_offer_is_an_honest_boundary(self):
+        # The resume phase must then follow this offer to a verified completion (check_resume).
+        before, after = snapshots()
+        after["view"].update(
+            status="RUNNING", needs={"kind": "continue"}, next_command="autocode --reconcile-only checkpoint-v1:fixture"
+        )
+        guest.check_reboot(before, after)
 
     def test_a_paused_label_without_a_recovery_offer_is_not_a_pass(self):
         for needs in ({}, None):
@@ -225,11 +273,11 @@ class PreparationBudgetTests(unittest.TestCase):
     def test_actual_remaining_time_reserves_every_later_phase(self):
         assigned = vm.preparation_allowance(1320, 485)  # a 22-minute cap with 485 seconds spent
         self.assertEqual(
-            {"reboot_request": 45, "reboot": 300, "inspection": 135, "diagnostics": 45, "cleanup": 15},
+            {"reboot_request": 45, "reboot": 300, "inspection": 135, "resume": 240, "diagnostics": 45, "cleanup": 15},
             assigned["reserves"],
         )
-        self.assertEqual(295, assigned["ssh_seconds"])
-        self.assertEqual(280, assigned["guest_seconds"])
+        self.assertEqual(55, assigned["ssh_seconds"])
+        self.assertEqual(40, assigned["guest_seconds"])
         self.assertEqual(835, assigned["ssh_seconds"] + sum(assigned["reserves"].values()))
         self.assertLess(vm.preparation_allowance(1320, 600)["guest_seconds"], assigned["guest_seconds"])
 
@@ -638,6 +686,9 @@ class CoordinatorSafetyTests(unittest.TestCase):
                     clock["now"] += kwargs["timeout"]
                 elif args[-1].endswith("fixture inspect"):
                     text = json.dumps(after)
+                elif args[-1].endswith("fixture resume"):
+                    events.append("resume")
+                    text = json.dumps(resumed())
                 if elapsed_before_prepare is not None and args[0].endswith("/pip") and "--no-deps" in args:
                     clock["now"] = elapsed_before_prepare
                 return subprocess.CompletedProcess(args, 0, stdout=text, stderr=error)
@@ -650,6 +701,7 @@ class CoordinatorSafetyTests(unittest.TestCase):
                     self.assertTrue(
                         (evidence / "after-2.json").is_file(), "The control must reach all proof observations"
                     )
+                    self.assertTrue((evidence / "resume.json").is_file(), "Recovery must be followed to its end")
                 self.assertFalse((evidence / "result.json").exists(), "PASS must wait for cleanup")
                 if fails:
                     raise OSError("fixture cleanup failed")
@@ -724,8 +776,8 @@ class CoordinatorSafetyTests(unittest.TestCase):
                 self.assertEqual("passed", phases["outcome"])
             if elapsed_before_prepare is not None:
                 assigned = json.loads((evidence / "preparation-budget.json").read_text())
-                # What remains of the coordinator's cap after the 540 reserved seconds, less 15 for transport.
-                left = vm.COORDINATOR_SECONDS - elapsed_before_prepare - 540
+                # What remains of the coordinator's cap after the 780 reserved seconds, less 15 for transport.
+                left = vm.COORDINATOR_SECONDS - elapsed_before_prepare - 780
                 self.assertEqual(0.0 if no_budget else left, assigned["ssh_seconds"])
                 self.assertEqual(0.0 if no_budget else left - 15, assigned["guest_seconds"])
 
@@ -733,8 +785,8 @@ class CoordinatorSafetyTests(unittest.TestCase):
         self.completed_fixture_with_cleanup(fails=False, invalid_baseline=True)
 
     def test_exhausted_preparation_budget_never_starts_prepare(self):
-        # Less than the reserved 540 seconds plus transport remain.
-        elapsed = float(vm.COORDINATOR_SECONDS - 540)
+        # Less than the reserved 780 seconds plus transport remain.
+        elapsed = float(vm.COORDINATOR_SECONDS - 780)
         self.completed_fixture_with_cleanup(fails=False, elapsed_before_prepare=elapsed, no_budget=True)
 
     def test_preparation_uses_actual_remaining_budget(self):
