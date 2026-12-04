@@ -115,10 +115,11 @@ def expects_results(framework, command, tree=None, *, scripts=True):
         return False
     if framework.name == "go":
         return _go_test(command)
-    return (
-        (" -m pytest" in command)
-        if framework.name == "pytest"
-        else ((" -m unittest" in command or "autocode_component_tests.py" in command) and " -v" in command)
+    if framework.name == "pytest":
+        return " -m pytest" in command
+    verbose = python_tests.verbose_unittest(command)
+    return (" -m unittest" in verbose or "autocode_component_tests.py" in verbose) and (
+        " -v" in verbose or " --verbose" in verbose
     )
 
 

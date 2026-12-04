@@ -133,6 +133,42 @@ def command_framework(command, *, test_report=None):
     return None
 
 
+def regression_framework(framework, commands, recognize_package=None):
+    """The runner Framework for ``commands['regression']``, or ``framework`` when the suite or an opaque command runs.
+
+    A project detected as ``pytest`` whose approved plan or settings run ``python -m unittest ...`` (or vice
+    versa) must instrument, expect and parse per-test results from the regression command's own runner (#4517),
+    while whole-suite fallback (``suite:...``) and ``--test-report`` bindings keep ``framework`` unchanged.
+    """
+    command = (commands or {}).get("regression") if isinstance(commands, dict) else None
+    source = ((commands or {}).get("regression_source") or "") if isinstance(commands, dict) else ""
+    if (
+        framework is None
+        or not isinstance(command, str)
+        or not command.strip()
+        or command == (commands or {}).get("suite")
+        or source.startswith("suite:")
+        or getattr(framework, "test_report", None) is not None
+    ):
+        return framework
+    found = command_framework(command)
+    if found is None and recognize_package is not None:
+        found = recognize_package(command, command_framework)
+    if found is None:
+        return framework
+    if found.name == framework.name and getattr(found, "directory", None) == getattr(framework, "directory", None):
+        return framework
+    if found.python is None:
+        found.python = framework.python
+    if found.setup is None:
+        found.setup = framework.setup
+    if found.test_root is None:
+        found.test_root = framework.test_root
+    if hasattr(framework, "test_roles") and not hasattr(found, "test_roles"):
+        found.test_roles = framework.test_roles
+    return found
+
+
 def configured_targeted(settings, test_paths):
     """The saved ``--test-command`` narrowed to these test files, or None to use the detected suite (#2609).
 

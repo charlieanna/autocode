@@ -106,6 +106,7 @@ try:
     from .autocode_test_framework import Framework
     from .autocode_verification_commands import _go_test, command_framework, select_commands, unheld
     from .autocode_verification_commands import _mentions_tests as _mentions_tests
+    from .autocode_verification_commands import regression_framework as _reg_fw
 except ImportError:
     import autocode_agent_env as agent_env
     import autocode_base_bound as base_bound
@@ -162,6 +163,7 @@ except ImportError:
     from autocode_test_framework import Framework
     from autocode_verification_commands import _go_test, command_framework, select_commands, unheld
     from autocode_verification_commands import _mentions_tests as _mentions_tests
+    from autocode_verification_commands import regression_framework as _reg_fw
 
 PASS, FAIL, UNVERIFIED = "PASS", "FAIL", "UNVERIFIED"
 # Which files are tests, and which are code, by name: one row per language in autocode_project_kinds.
@@ -1856,18 +1858,17 @@ def _prove_regression(run: _Run, trees, test_changes, *, no_go_project, no_junit
     generated_record, generated_unrecorded = run.generated_record, run.generated_unrecorded
     ignored_inputs, new_behavior, preserve, fail = run.ignored_inputs, run.new_behavior, run.preserve, run.fail
     unverified, notes, review_reasons, checks = run.unverified, run.notes, run.review_reasons, run.checks
-    proof = run.proof
+    proof, reg_fw, on_base = run.proof, _reg_fw(framework, commands, package_scope.recognize), None
     suite = source_binding.runner(run_suite, workspace)
     on_candidate, took = base_bound.timed(
         lambda: suite(
-            framework, commands["regression"], trees["candidate"], run_dir, "regression-on-candidate", timeout=timeout
+            reg_fw, commands["regression"], trees["candidate"], run_dir, "regression-on-candidate", timeout=timeout
         )
     )
     checks["regression_on_candidate"] = on_candidate
     if reasons := source_binding.reasons({"candidate": on_candidate}):
         unverified.extend("Runner source resolution is not established — " + reason for reason in reasons)
         return
-    on_base = None
     first_go, first_go_proved = first_go_proof.qualify(run, trees, on_candidate, no_go_project, test_changes)
     if "base_with_tests" in trees and not first_go:
         if run.progress:
@@ -1880,24 +1881,23 @@ def _prove_regression(run: _Run, trees, test_changes, *, no_go_project, no_junit
         # A test that never finishes on the original code is stopped there, not waited for (autocode_base_bound).
         allowed = base_bound.limit(on_candidate, took, timeout)
         on_base = suite(
-            framework, commands["regression"], trees["base_with_tests"], run_dir, "regression-on-base", timeout=allowed
+            reg_fw, commands["regression"], trees["base_with_tests"], run_dir, "regression-on-base", timeout=allowed
         )
         checks["regression_on_base"] = on_base
         if said := base_bound.stopped(on_base, took, allowed, timeout):
             unverified.append(said)
-
     if reasons := source_binding.reasons({"candidate": on_candidate, "base": on_base or {}}):
         unverified.extend("Runner source resolution is not established — " + reason for reason in reasons)
         return
     unstable, stability = proof_stability.repeat(
-        framework.name if framework else None,
+        reg_fw.name if reg_fw else None,
         commands["regression"],
         cases,
         on_candidate,
         on_base,
-        proof_stability.runner(run, trees, framework, run_suite, timeout),
+        proof_stability.runner(run, trees, reg_fw, run_suite, timeout),
         base_tree="base_with_tests" in trees,
-        directory=getattr(framework, "directory", None),
+        directory=getattr(reg_fw, "directory", None),
     )
     if unstable:
         fail.append(proof_stability.failure_text(unstable))
@@ -1910,7 +1910,7 @@ def _prove_regression(run: _Run, trees, test_changes, *, no_go_project, no_junit
             phase="diff_coverage",
         )
     proof["diff_coverage"] = diff_coverage.collect(
-        framework,
+        reg_fw,
         commands["regression"],
         trees["candidate"],
         Path(run_dir) / "diff-coverage",

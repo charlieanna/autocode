@@ -78,6 +78,129 @@ class TestResultsDomainTests(unittest.TestCase):
             ut_parsed = test_results.per_test_results(ut_fw, {"output": str(ut_log)}, root / "none.xml", tree=root)
             self.assertEqual(["tests.test_x.Case::test_alpha"], ut_parsed["passed"])
 
+    def test_regression_framework_wins_over_detected_framework_without_weakening_suite_kind(self):
+        # #4517: a pytest-detected project whose regression command runs python -m unittest (and vice versa)
+        # resolves the regression command's own runner while keeping whole-suite framework checks strict.
+        import autocode_package_scope as package_scope
+        import autocode_verification_commands as verification_commands
+
+        roles = SimpleNamespace(protected=lambda _path: True)
+        pytest_fw = Framework(
+            "pytest", "/opt/venv/bin/python -m pytest", python="/opt/venv/bin/python", test_root="src"
+        )
+        pytest_fw.test_roles = roles
+        ut_cmd = "/opt/venv/bin/python -m unittest tests/test_simplify.py"
+        reg_ut = verification_commands.regression_framework(
+            pytest_fw,
+            {"regression": ut_cmd, "regression_source": "explicit"},
+            package_scope.recognize,
+        )
+        self.assertEqual("unittest", reg_ut.name)
+        self.assertEqual("src", reg_ut.test_root)
+        self.assertIs(roles, reg_ut.test_roles)
+        self.assertEqual(
+            "/opt/venv/bin/python -m unittest -v tests/test_simplify.py",
+            test_results.with_results(reg_ut, ut_cmd, Path("/tmp/unused.junit.xml")),
+        )
+
+        # Whole-suite fallback (`suite:pytest`), shared `suite == regression`, and `framework=None` stay unchanged.
+        self.assertIs(
+            pytest_fw,
+            verification_commands.regression_framework(
+                pytest_fw,
+                {"regression": ut_cmd, "regression_source": "suite:pytest"},
+                package_scope.recognize,
+            ),
+        )
+        self.assertIs(
+            pytest_fw,
+            verification_commands.regression_framework(
+                pytest_fw,
+                {"suite": ut_cmd, "regression": ut_cmd, "regression_source": "explicit"},
+                package_scope.recognize,
+            ),
+        )
+        self.assertIsNone(
+            verification_commands.regression_framework(
+                None,
+                {"suite": ut_cmd, "regression": ut_cmd, "regression_source": "explicit"},
+                package_scope.recognize,
+            )
+        )
+
+        # Symmetric check: a unittest-detected project running an explicit pytest regression command.
+        ut_fw = Framework("unittest", "/opt/venv/bin/python -m unittest discover -v", python="/opt/venv/bin/python")
+        py_cmd = "/opt/venv/bin/python -m pytest -q tests/test_simplify.py"
+        reg_py = verification_commands.regression_framework(
+            ut_fw,
+            {"regression": py_cmd, "regression_source": "explicit"},
+            package_scope.recognize,
+        )
+        self.assertEqual("pytest", reg_py.name)
+        self.assertIn("--junitxml=", test_results.with_results(reg_py, py_cmd, Path("/tmp/explicit.junit.xml")))
+
+    def test_verify_populates_case_tests_for_unittest_command_under_pytest_project(self):
+        # End-to-end check (#4517): a pytest-detected repository running an explicit `python -m unittest`
+        # regression command establishes named fail-to-pass proof instead of returning UNVERIFIED.
+        import subprocess
+        import sys
+
+        import autocode_regression as regression
+        import autocode_verify as verify
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve() / "repo"
+            evidence = Path(directory).resolve() / "evidence"
+            (root / "tests").mkdir(parents=True)
+            (root / "pyproject.toml").write_text("[tool.pytest.ini_options]\ntestpaths = ['tests']\n")
+            (root / "simplify.py").write_text("def trim(text: str) -> str:\n    return text\n")
+            (root / "tests" / "__init__.py").write_text("")
+            (root / "tests" / "test_simplify.py").write_text(
+                "import unittest\nfrom simplify import trim\n\n"
+                "class SimplifyTests(unittest.TestCase):\n"
+                "    def test_keeps_plain_word(self):\n"
+                "        self.assertEqual('ok', trim('ok'))\n"
+            )
+            git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@t"]
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run([*git, "add", "-A"], check=True)
+            subprocess.run([*git, "commit", "-qm", "base"], check=True)
+            base = subprocess.run(
+                [*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+
+            (root / "simplify.py").write_text("def trim(text: str) -> str:\n    return text.strip()\n")
+            (root / "tests" / "test_simplify.py").write_text(
+                "import unittest\nfrom simplify import trim\n\n"
+                "class SimplifyTests(unittest.TestCase):\n"
+                "    def test_keeps_plain_word(self):\n"
+                "        self.assertEqual('ok', trim('ok'))\n"
+                "    def test_ac1_strips_padding(self):\n"
+                "        self.assertEqual('ok', trim('  ok  '))\n"
+            )
+            fw = verify.detect_framework(root, python=sys.executable)
+            self.assertEqual("pytest", fw.name)
+            base_suite = verify.baseline(root, base, evidence / "base", framework=fw, suite_command=fw.suite)
+            reg_cmd = f"{sys.executable} -m unittest tests/test_simplify.py"
+            cases = [{"id": "AC1", "text": "strips padding", "kind": "restore", "test_name": "test_ac1_strips_padding"}]
+            result = verify.verify(
+                root,
+                base,
+                evidence / "verify",
+                framework=fw,
+                base_suite=base_suite,
+                regression_command=reg_cmd,
+                cases=cases,
+            )
+            self.assertEqual(verify.PASS, result["verdict"], result)
+            self.assertEqual(["tests.test_simplify.SimplifyTests.test_ac1_strips_padding"], result["fail_to_pass"])
+            proof = {key: result.get(key) for key in regression.SUMMARY_KEYS}
+            regression.check_cases(proof, cases, {})
+            self.assertEqual(
+                ["tests.test_simplify.SimplifyTests.test_ac1_strips_padding"],
+                proof["case_tests"]["AC1"],
+            )
+
 
 class SuiteBoundaryDomainTests(unittest.TestCase):
     def test_package_scripts_and_analyze_without_git(self):
