@@ -8,8 +8,9 @@ stack traces and root-cause hypotheses here (``settings["agent_context"]``).
 
 Keeping the two separate preserves human source provenance: ``brief_obligations``,
 ``source_log`` and ``requirement_cues`` read only genuine human sources, while
-Requirements, the Planner and the Plan Reviewer still receive the outer session's
-findings as advisory context (``outer_agent_context``) so they do not rediscover
+Requirements, the Planner and the Plan Reviewer (and, under the approved plan's rule, the
+Builder, Tester and Completion Reviewer) still receive the outer session's findings as
+advisory context (``outer_agent_context``) so they do not rediscover
 everything from scratch or pause on an unreproduced bug whose reproduction was
 already established in chat.
 """
@@ -30,6 +31,7 @@ except ImportError:
 SETTING: Final = "agent_context"
 MAX_CHARS: Final = 32_000
 RULE: Final = "\n" + prompts.get("fragments/agent-context/advisory.md")
+EXECUTION_RULE: Final = "\n" + prompts.get("fragments/agent-context/execution.md")
 PLANNING_STAGES: Final = frozenset(
     {
         "requirements_gather",
@@ -44,6 +46,7 @@ PLANNING_STAGES: Final = frozenset(
         "plan_finalize",
     }
 )
+EXECUTION_STAGES: Final = frozenset({"builder", "plan_task", "tester", "review_checkpoint", "review_completion"})
 
 
 def normalize(text: str | None, *, flag: str = "--agent-context") -> str | None:
@@ -127,8 +130,8 @@ def current(state: RunState) -> str | None:
 
 
 def for_stage(state: RunState, stage: str) -> str | None:
-    """Outer-agent context is supplied to planning stages only; execution stays bound to the approved plan."""
-    return current(state) if stage in PLANNING_STAGES else None
+    """Outer-agent context is supplied to planning and execution stages; execution rules keep the approved plan first."""
+    return current(state) if stage in PLANNING_STAGES or stage in EXECUTION_STAGES else None
 
 
 def advance_turn(state: RunState, previous: dict, new_context: str | None) -> None:

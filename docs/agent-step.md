@@ -288,7 +288,10 @@ Requirements and the plan on the same branch, like the first request.
 When earlier turns in your coding session already investigated a bug or inspected
 code before calling AutoCode, `--context TEXT` or `--context-file PATH` on `start`
 and `follow-up` (MCP `context`) hands those reproduction outputs, stack traces,
-`path:line` notes and root-cause hypotheses to Requirements and the Planner
+`path:line` notes and root-cause hypotheses to Requirements and the Planner, and
+after approval to the Builder, the Tester and the Completion Reviewer (the Resolver
+through the Completion Reviewer handoff), where the approved plan wins over it; the
+acceptance-test writer and the Investigator do not receive it. It is passed
 separately from `brief`, so AutoCode saves the rediscovery without recording
 unconfirmed outer-agent hypotheses as requirements you stated.
 

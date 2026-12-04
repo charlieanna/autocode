@@ -171,6 +171,7 @@ RESOURCE_CONSUMERS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "tools/autocode_agent_context.py",
             "tools/autocode_agent_step.py",
             "tools/prompts/fragments/agent-context/advisory.md",
+            "tools/prompts/fragments/agent-context/execution.md",
             "tools/autocode_client_actions.py",
             "tools/autocode_mcp.py",
             "tools/autocode_run_view.py",

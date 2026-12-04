@@ -483,8 +483,6 @@ def context_packet(state: RunState, stage, state_path, *, response_schema=None):
             instruction += support.REVIEW_DECISIONS
     if base.get("project_notes"):
         instruction += project_notes.RULE
-    if base.get("outer_agent_context"):
-        instruction += agent_context.RULE
     # No previous transcripts or history array is forwarded; exact goals are never truncated.
     contract_milestones = ((state.get("goal_contract") or {}).get("body") or {}).get("milestones")
     single_trivial_milestone = (
@@ -529,6 +527,8 @@ def context_packet(state: RunState, stage, state_path, *, response_schema=None):
             base["consultation_reports"] = state.get("consultation_reports", [])[-1:]
             if stage == "review_checkpoint":
                 instruction += workflow.FINAL_CHECKPOINT
+    if base.get("outer_agent_context"):
+        instruction += agent_context.RULE if stage in agent_context.PLANNING_STAGES else agent_context.EXECUTION_RULE
     if stage == "builder":
         instruction += support.SIMPLICITY
     elif stage in ("review_completion", "review_checkpoint"):

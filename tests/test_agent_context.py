@@ -9,15 +9,26 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import autocode_acceptance_tests as acceptance
+import autocode_acceptance_tests_job as acceptance_tests_job
 import autocode_agent_context as agent_context
 import autocode_args as cli_args
 import autocode_brief_obligations as brief_obligations
 import autocode_follow_up as follow_up
+import autocode_goals as goals
 import autocode_replay_recording as replay_recording
 import autocode_requirement_cues as requirement_cues
 import autocode_source_log as source_log
 import autocode_stage_context as stage_context
+import autocode_support as support
+import autocode_workflow as workflow
+import ci_test_selection
+from goal_fixtures import approve_fixture
 from units import autoplanner
+
+_HYPOTHESIS_CONTEXT = "- Hypothesis: pricing.py:2 converts pct / 100 with int()"
+_EXECUTION_RULE = "the approved plan wins over outer_agent_context"
+_PLANNING_RULE = "outer_agent_context holds non-authoritative background"
 
 
 def _init_git(root: Path) -> None:
@@ -26,6 +37,43 @@ def _init_git(root: Path) -> None:
     (root / "pricing.py").write_text("def tax(amount, pct):\n    return int(pct / 100) * amount\n", encoding="utf-8")
     subprocess.run([*git, "add", "."], check=True)
     subprocess.run([*git, "commit", "-q", "-m", "base"], check=True)
+
+
+def _make_state(
+    workspace: Path,
+    *,
+    brief: str = "Fix tax() when --tax 8 is passed for amount 100.",
+    outer_context: str | None = _HYPOTHESIS_CONTEXT,
+) -> dict:
+    settings: dict = {
+        "engine": "codex",
+        "joint_planning": True,
+        "spec_first": True,
+        "agent_integration": True,
+        "roles": {
+            "requirements": {"model": "gpt-5.6-sol"},
+            "planner": {"model": "gpt-5.6-sol"},
+            "plan_reviewer": {"model": "gpt-6-astra"},
+            "task_planner": {"model": "gpt-5.6-sol"},
+            "builder": {"model": "gpt-5.6-terra"},
+            "tester": {"model": "gpt-6-astra"},
+        },
+    }
+    if outer_context is not None:
+        settings["agent_context"] = outer_context
+    state = {
+        "version": 3,
+        "task": brief,
+        "workspace": str(workspace),
+        "settings": settings,
+        "answers": {},
+        "brief_feedback": [],
+        "user_events": [],
+        "planning": {},
+        "stages": [],
+    }
+    source_log.seed(state)
+    return state
 
 
 class AgentContextUnitTests(unittest.TestCase):
@@ -48,7 +96,130 @@ class AgentContextUnitTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, f"exceeds {agent_context.MAX_CHARS}"):
             agent_context.normalize("x" * (agent_context.MAX_CHARS + 1))
 
-    def test_outer_context_never_enters_human_source_obligations_or_builder_packets(self):
+    def _assert_execution_context_delivered(self, prompt: str) -> None:
+        self.assertIn('"outer_agent_context":', prompt)
+        self.assertIn("pricing.py:2", prompt)
+        self.assertIn(_EXECUTION_RULE, prompt)
+        self.assertNotIn(_PLANNING_RULE, prompt)
+
+    def test_ac1_builder_and_task_planner_receive_outer_context(self):
+        with tempfile.TemporaryDirectory() as folder:
+            workspace = Path(folder)
+            _init_git(workspace)
+            state = _make_state(workspace)
+            state_path = workspace / "state.json"
+            for stage in ("builder", "plan_task"):
+                with self.subTest(stage=stage):
+                    prompt, _ = stage_context.context_packet(state, stage, state_path)
+                    self._assert_execution_context_delivered(prompt)
+            self.assertTrue(
+                {"tests.test_agent_context", "tests.test_agent_step", "tests.test_mcp_server"}
+                <= ci_test_selection.dependencies("tools/prompts/fragments/agent-context/execution.md")
+            )
+
+    def test_ac2_tester_receives_outer_context(self):
+        with tempfile.TemporaryDirectory() as folder:
+            workspace = Path(folder)
+            _init_git(workspace)
+            state = _make_state(workspace)
+            with self.subTest(stage="tester"):
+                tester_prompt, _ = stage_context.context_packet(state, "tester", workspace / "state.json")
+                self._assert_execution_context_delivered(tester_prompt)
+
+            with self.subTest(stage="review_checkpoint"):
+                run_dir = workspace / ".autocode/runs/fixture"
+                run_dir.mkdir(parents=True)
+                evidence = run_dir / "check.log"
+                evidence.write_text("3 tests passed\n", encoding="utf-8")
+                criteria = [
+                    {"id": "C1", "criterion": "Contract holds", "status": "verified", "evidence": str(evidence)}
+                ]
+                wf_state = {
+                    "version": 2,
+                    "workspace": str(workspace),
+                    "task": "Keep the exact course contract",
+                    "status": "RUNNING",
+                    "iteration": 5,
+                    "sessions": {"task_planner": "a-session", "builder": "t-session", "tester": "s-session"},
+                    "stages": [],
+                    "history": [],
+                    "acceptance_criteria": criteria,
+                    "criteria_revision": support.digest(support.criteria_definition(criteria)),
+                    "settings": {
+                        "roles": {
+                            r: {"model": f"model-{r}", "reasoning_effort": "high"}
+                            for r in ("task_planner", "builder", "tester")
+                        },
+                        "context_soft_tokens": 1000,
+                        "rotation_after_input_tokens": 1000000,
+                        "headroom": {"enabled": False},
+                    },
+                    "next_stage": "builder",
+                    "next_action": "repair the full cohort",
+                }
+                approve_fixture(wf_state, goals)
+                wf_state["status"] = "PAUSED_REQUESTED"
+                workflow.activate(wf_state, approval_source="explicit user approval fixture")
+                wf_state["status"] = "RUNNING"
+                wf_state["settings"]["agent_context"] = _HYPOTHESIS_CONTEXT
+                self.assertTrue(workflow.enabled(wf_state))
+                checkpoint_prompt, _ = stage_context.context_packet(
+                    wf_state, "review_checkpoint", run_dir / "state.json"
+                )
+                self._assert_execution_context_delivered(checkpoint_prompt)
+
+    def test_ac3_completion_reviewer_receives_outer_context(self):
+        with tempfile.TemporaryDirectory() as folder:
+            workspace = Path(folder)
+            _init_git(workspace)
+            state = _make_state(workspace)
+            prompt, _ = stage_context.context_packet(state, "review_completion", workspace / "state.json")
+            self._assert_execution_context_delivered(prompt)
+
+    def test_ac4_acceptance_test_writer_gets_no_outer_context(self):
+        with tempfile.TemporaryDirectory() as folder:
+            workspace = Path(folder)
+            _init_git(workspace)
+            state = _make_state(workspace)
+            state["goal_contract"] = {
+                "hash": "approved-hash",
+                "revision": 1,
+                "approval_status": "approved",
+                "body": {
+                    "acceptance_criteria": [
+                        {
+                            "id": "AC1",
+                            "criterion": "tax(100, 8) returns 8.",
+                            "verification_method": "test: test_ac1_tax_returns_eight",
+                            "human_review": False,
+                            "sources": [{"source_id": "task:0", "quote": state["task"]}],
+                        }
+                    ],
+                    "constraints": [],
+                    "permission_boundaries": [],
+                },
+            }
+            state["next_stage"] = "builder"
+            acceptance.route(state)
+            self.assertTrue(acceptance.job_cases(state))
+            prompt, _ = acceptance_tests_job.prompt(state)
+            self.assertNotIn("outer_agent_context", prompt)
+            self.assertNotIn("pricing.py:2", prompt)
+
+    def test_ac5_no_context_run_packets_have_no_outer_context(self):
+        with tempfile.TemporaryDirectory() as folder:
+            workspace = Path(folder)
+            _init_git(workspace)
+            state = _make_state(workspace, outer_context=None)
+            self.assertNotIn("agent_context", state["settings"])
+            state_path = workspace / "state.json"
+            for stage in ("builder", "tester", "review_completion"):
+                with self.subTest(stage=stage):
+                    prompt, _ = stage_context.context_packet(state, stage, state_path)
+                    self.assertNotIn("outer_agent_context", prompt)
+                    self.assertNotIn(_EXECUTION_RULE, prompt)
+
+    def test_ac6_planning_stages_keep_outer_context_and_human_sources_exclude_it(self):
         with tempfile.TemporaryDirectory() as folder:
             workspace = Path(folder)
             _init_git(workspace)
@@ -58,30 +229,7 @@ class AgentContextUnitTests(unittest.TestCase):
                 "- Hypothesis: `pricing.py:2` converts `pct / 100` with `int()`, which must return `0` for `8`.\n"
                 "- Suggested approach: use `decimal.Decimal` everywhere."
             )
-            state = {
-                "version": 3,
-                "task": brief,
-                "workspace": str(workspace),
-                "settings": {
-                    "engine": "codex",
-                    "joint_planning": True,
-                    "spec_first": True,
-                    "agent_integration": True,
-                    "agent_context": outer,
-                    "roles": {
-                        "requirements": {"model": "gpt-5.6-sol"},
-                        "planner": {"model": "gpt-5.6-sol"},
-                        "plan_reviewer": {"model": "gpt-6-astra"},
-                        "builder": {"model": "gpt-5.6-terra"},
-                    },
-                },
-                "answers": {},
-                "brief_feedback": [],
-                "user_events": [],
-                "planning": {},
-                "stages": [],
-            }
-            source_log.seed(state)
+            state = _make_state(workspace, brief=brief, outer_context=outer)
 
             # Human source obligations and checklists read ONLY the person's brief, never outer_agent_context.
             self.assertEqual([brief], [row["text"] for row in source_log.sources(state)])
@@ -91,24 +239,20 @@ class AgentContextUnitTests(unittest.TestCase):
             self.assertNotIn("decimal.Decimal", checklist)
             self.assertNotIn("Hypothesis", checklist)
 
-            # Joint planning stages (Requirements, Planner, Plan Reviewer) receive outer_agent_context + advisory rule.
+            # Joint planning stages (Requirements, Planner, Plan Reviewer) receive outer_agent_context + planning rule.
             state_path = workspace / "state.json"
             for stage in ("requirements_gather", "draft_plan", "review_plan"):
                 with self.subTest(stage=stage):
                     prompt, _ = autoplanner.context(state, stage, state_path)
                     self.assertIn('"outer_agent_context":', prompt)
                     self.assertIn("pricing.py:2", prompt)
-                    self.assertIn("never treat an\nunconfirmed outer-agent hypothesis", prompt)
+                    self.assertIn(_PLANNING_RULE, prompt)
 
-            # Non-joint discovery packet also receives outer_agent_context; Builder never does.
+            # Non-joint discovery packet also receives outer_agent_context + planning rule.
             req_prompt, _ = stage_context.context_packet(state, "requirements_gather", state_path)
             self.assertIn('"outer_agent_context":', req_prompt)
             self.assertIn("pricing.py:2", req_prompt)
-            self.assertIn("outer_agent_context holds non-authoritative background", req_prompt)
-
-            builder_prompt, _ = stage_context.context_packet(state, "builder", state_path)
-            self.assertNotIn("outer_agent_context", builder_prompt)
-            self.assertNotIn("outer_agent_context holds non-authoritative background", builder_prompt)
+            self.assertIn(_PLANNING_RULE, req_prompt)
 
     def test_follow_up_archives_previous_outer_context_and_clears_or_replaces_it(self):
         with tempfile.TemporaryDirectory() as folder:
