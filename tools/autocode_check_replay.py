@@ -64,8 +64,10 @@ try:
     from . import autocode_brief_evidence as brief_evidence
     from . import autocode_check_outcome as check_outcome
     from . import autocode_command_receipt as command_receipt
+    from . import autocode_missing_prerequisite as missing_prerequisite
     from . import autocode_protected_oracles as protected_oracles
     from . import autocode_risk_evidence as risk_evidence
+    from . import autocode_run_status as run_status
     from . import autocode_source_binding as source_binding
     from . import autocode_test_quality as test_quality
     from . import autocode_util as util
@@ -77,8 +79,10 @@ except ImportError:
     import autocode_brief_evidence as brief_evidence
     import autocode_check_outcome as check_outcome
     import autocode_command_receipt as command_receipt
+    import autocode_missing_prerequisite as missing_prerequisite
     import autocode_protected_oracles as protected_oracles
     import autocode_risk_evidence as risk_evidence
+    import autocode_run_status as run_status
     import autocode_source_binding as source_binding
     import autocode_test_quality as test_quality
     import autocode_util as util
@@ -409,12 +413,20 @@ def replay(
         base_run=base_run,
     )
     checks, prescribed = executable_checks(checks, approved_state, required_commands, progressive_context)
+    if isinstance(approved_state, dict):
+        run_status.clear_missing_prerequisites(state)
     test_quality.require_behavioral_tests(workspace, [check["command"] for check in checks])
     rows: list[Any] = []
     failed: list[Any] = []
     undetermined: list[Any] = []
+    prereq_entries: list[dict] = []
     seen: dict[Any, Any] = {}
     on_base: dict[str, Any] = {}
+    contract_criteria = [
+        row
+        for row in (((state.get("goal_contract") or {}).get("body") or {}).get("acceptance_criteria") or [])
+        if isinstance(row, dict) and row.get("id")
+    ]
     for check in checks:
         command = check["command"]
         kind = verification_plan.command_kind(state, command, progressive_context=progressive_context)
@@ -481,6 +493,17 @@ def replay(
                 "source_binding": receipt.get("source_binding"),
                 "source_binding_required": bool(receipt.get("source_binding_required")),
                 "source_uncertain": source_reason,
+                "_outcome": check_outcome.classify(receipt),
+                "_prereq_entry": missing_prerequisite.entry(
+                    receipt,
+                    command,
+                    [
+                        str(row["id"])
+                        for row in contract_criteria
+                        if command in verification_plan.commands(row.get("verification_method") or "")
+                        or command in str(row.get("verification_method") or "")
+                    ],
+                ),
                 **command_receipt.project(receipt),
                 **(
                     {
@@ -491,11 +514,21 @@ def replay(
                     else {}
                 ),
             }
+        saved_row = {k: v for k, v in seen[key].items() if not k.startswith("_")}
         rows.append(
-            {**seen[key], "reported_exit_code": check.get("exit_code"), "evidence_ref": check.get("evidence_ref")}
+            {**saved_row, "reported_exit_code": check.get("exit_code"), "evidence_ref": check.get("evidence_ref")}
         )
         if source_reason := seen[key]["source_uncertain"]:
             undetermined.append({"reason": source_reason, "command": command})
+        elif seen[key]["_outcome"]["reason"] == check_outcome.RUNNER_NOT_STARTED:
+            undetermined.append(
+                {
+                    "reason": check_outcome.describe(f"check `{command}`", seen[key]["_outcome"]),
+                    "command": command,
+                }
+            )
+            prereq_entries.append(seen[key]["_prereq_entry"])
+            break
         if (
             _failed_check(rows[-1])
             and base_run is not None
@@ -510,6 +543,8 @@ def replay(
             failed.append(rows[-1])
             break  # This report cannot pass; preserve the failure before spending on later gates.
     if undetermined:
+        if prereq_entries and isinstance(approved_state, dict):
+            run_status.record_missing_prerequisites(state, prereq_entries)
         result = {
             "verdict": "NOT_VERIFIED",
             "checks": rows,
@@ -524,10 +559,12 @@ def replay(
             "receipt_path": str(out / "replay.json"),
         }
         (out / "replay.json").write_text(json.dumps(result, indent=2) + "\n")
+        could_not_run = missing_prerequisite.could_not_run_clause(prereq_entries)
+        extra = f" {could_not_run}" if could_not_run else ""
         raise check_outcome.CheckUndetermined(
             "The independent check replay could not establish a result: "
             + "; ".join(row["reason"] for row in undetermined)
-            + f". Replay summary: {out / 'replay.json'}.",
+            + f".{extra} Replay summary: {out / 'replay.json'}.",
             outcome={"check": {"reason": "; ".join(row["reason"] for row in undetermined), "detail": ""}},
             receipt=result,
         )

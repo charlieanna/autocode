@@ -993,9 +993,11 @@ class AcceptanceVerificationRetryTests(unittest.TestCase):
         self.apply(acceptance.STAGE, self.state, self.value, self.record, self.workspace)
         self.assertEqual(
             "The runner could not establish the approved pre-build proof: The acceptance test command could not "
-            "start its test runner (exit 1): /usr/bin/python3: No module named pytest. The test command did not "
-            "start on this host, so the written tests were kept and not judged. Correct the environment; "
-            "--resume-paused re-runs the checks without another Tester or Planner call.",
+            "start its test runner (exit 1): pytest is not installed (No module named pytest); /usr/bin/python3: "
+            "No module named pytest. Could not run: `python3 -m pytest tests/test_feature.py` (AC1). Install the "
+            "project's dependencies and resume. The test command did not start on this host, so the written tests "
+            "were kept and not judged. Correct the environment; --resume-paused re-runs the checks without another "
+            "Tester or Planner call.",
             self.state["stop_reason"],
         )
         pending = self.state[acceptance.KEY][retry.KEY]

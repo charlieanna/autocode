@@ -267,6 +267,7 @@ class RunViewTests(unittest.TestCase):
                 "coordination",
                 "related_profile",
                 "proxied_requirements",
+                "missing_prerequisites",
                 "requirements",
             },
             set(run_view.view({"status": "RUNNING"})),
@@ -304,6 +305,33 @@ class RunViewTests(unittest.TestCase):
             }
         )["scope"]["external_parts"][0]
         self.assertEqual({"target", "work", "source_quote", "evidence"}, set(external_part))
+        self.assertEqual([], run_view.view({"status": "RUNNING"})["missing_prerequisites"])
+        shown_prereq = run_view.view(
+            {
+                "status": "PAUSED_ACCEPTANCE_TESTS",
+                "missing_prerequisites": [
+                    {
+                        "prerequisite": "vitest",
+                        "kind": "node package",
+                        "evidence": 'npx canceled due to missing packages and no YES option: ["vitest@5.1.2"]',
+                        "command": "npx --no-install vitest run test/slug.node.test.ts",
+                        "criteria": ["AC1", "AC2", "AC3"],
+                    }
+                ],
+            }
+        )["missing_prerequisites"]
+        self.assertEqual(
+            [
+                {
+                    "prerequisite": "vitest",
+                    "kind": "node package",
+                    "evidence": 'npx canceled due to missing packages and no YES option: ["vitest@5.1.2"]',
+                    "command": "npx --no-install vitest run test/slug.node.test.ts",
+                    "criteria": ["AC1", "AC2", "AC3"],
+                }
+            ],
+            shown_prereq,
+        )
 
     def test_ac7_status_view_names_kept_code(self):
         # The field inventory of the code_checkpoints object: `kept` is the newest kept code (#3945).

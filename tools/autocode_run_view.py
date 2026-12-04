@@ -726,6 +726,17 @@ def view(
     # outside this checkout renders it (#2068): requirement_id, the criteria it cites (evidence) and
     # proxy_reason, from the trace that produced the current contract; [] when none or no plan yet.
     result["proxied_requirements"] = trace_coverage.proxied_rows(plan_retention.validated_trace(state))
+    result["missing_prerequisites"] = [
+        {
+            "prerequisite": row.get("prerequisite"),
+            "kind": row.get("kind"),
+            "evidence": str(row.get("evidence") or ""),
+            "command": str(row.get("command") or ""),
+            "criteria": [str(cid) for cid in (row.get("criteria") or []) if str(cid).strip()],
+        }
+        for row in (state.get("missing_prerequisites") or [])
+        if isinstance(row, dict)
+    ]
     # A done run on a branch of its own: the action that pushes it and opens (or updates) its pull request,
     # with no model call (autocode_pull_request). None otherwise.
     result["pull_request"] = pull_request.offer(
@@ -1156,20 +1167,21 @@ def evidence(state: RunState) -> dict:
         **({"finding_scope_moves": moves} if moves else {}),
         "regression_proof": {
             **{
-                key: proof.get(key)
+                key: deepcopy(proof.get(key)) if key == "framework" else proof.get(key)
                 for key in (
                     "verdict",
                     "fail_to_pass",
                     "failures",
                     "unverified",
                     "commands",
+                    "framework",
                     "source_revision",
                     "case_tests",
                     "follow_up_baseline",
                     "unstable",
                     "changed_code_evidence",
                 )
-                if key != "changed_code_evidence" or proof.get(key) is not None
+                if key not in ("changed_code_evidence", "framework") or proof.get(key) is not None
             },
             **({"role_correction": correction} if correction else {}),
         }

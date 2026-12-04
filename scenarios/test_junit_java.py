@@ -29,6 +29,7 @@ class JavaJUnitScenarioTests(unittest.TestCase):
         if checked.returncode:
             raise RuntimeError("javac is not a working JDK; prepare the pinned Java toolchain")
         cls.scenario = catalog.load("feature-java-page-count")
+        cls.nested_scenario = catalog.load("feature-java-module-below-root")
 
     def test_public_cli_completes_with_persisted_project_junit_selection(self):
         # No fake-only command flags may mask the seed's project settings.
@@ -137,6 +138,40 @@ class JavaJUnitScenarioTests(unittest.TestCase):
         self.assertTrue(checks["hidden_java_behavior"].ok)
         self.assertFalse(checks["regression_fails_on_original_product"].ok)
         self.assertTrue(checks["existing_guard_passes_on_original"].ok)
+
+    def test_maven_module_below_root_completes_and_records_module_directory(self):
+        with tempfile.TemporaryDirectory(prefix="junit-java-nested-cli-") as directory:
+            root = Path(directory)
+            out = root / "results"
+            env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "AUTOCODE_HOME": str(root / "registry")}
+            command = [
+                sys.executable,
+                str(REPO / "scenarios/run.py"),
+                "run",
+                self.nested_scenario.id,
+                "--fake",
+                "--out",
+                str(out),
+                "--timeout-minutes",
+                "10",
+            ]
+            completed = run_cli(command, env=env, cwd=REPO, timeout=720)
+            files = list(out.glob("*/result.json"))
+            self.assertEqual(1, len(files), completed.stdout + completed.stderr)
+            result = json.loads(files[0].read_text())
+            diagnostic = (
+                completed.stdout
+                + completed.stderr
+                + json.dumps(
+                    {key: result.get(key) for key in ("runner_status", "harness_error", "oracle_error", "checks")}
+                )
+            )
+            self.assertEqual(0, completed.returncode, diagnostic)
+            self.assertEqual("TASK_COMPLETE", result["runner_status"], diagnostic)
+            self.assertTrue(result["oracle_passed"], diagnostic)
+            checks = {row["name"]: row for row in result["checks"]}
+            self.assertEqual([], [name for name, row in checks.items() if not row["ok"]], diagnostic)
+            self.assertTrue(checks["proof_records_module_directory_and_command"]["ok"], checks)
 
 
 if __name__ == "__main__":

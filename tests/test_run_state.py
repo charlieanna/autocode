@@ -39,6 +39,7 @@ OWNED_STATE_KEYS: dict[str, frozenset[str]] = {
     "plan_command_roles": frozenset({"autocode_plan_command_roles"}),
     "scope_exclusion_corrections": frozenset({"autocode_scope_question"}),
     "implementation_discrepancies": frozenset({"autocode_implementation_discrepancy"}),
+    "assignment_scope_corrections": frozenset({"autocode_scope_correction"}),
     "superseded_corrections": frozenset({"autocode_superseded_correction"}),
     "reported_check_reruns": frozenset({"autocode_reported_check_rerun"}),
     "validation_only_rounds": frozenset({"autocode_validation_rounds"}),

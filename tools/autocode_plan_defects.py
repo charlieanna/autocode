@@ -51,11 +51,17 @@ USER_INPUT = ("answer", "brief_feedback", "goal_edit", "goal_approval")
 
 
 def active_scope_replan(state: RunState, previous_contract: dict | None = None) -> bool:
-    """Whether an Investigator ``plan_scope_replan`` technical decision is active for this planning cycle.
+    """Whether an Investigator ``plan_scope_replan`` or runner ``assignment_scope_correction`` is active.
 
     Cleared as soon as a newer ``goal_approval`` event follows it, so later user-initiated revisions keep
     the ordinary contract-revision rules.
     """
+    if (
+        isinstance(previous_contract, dict)
+        and previous_contract.get("origin") == "assignment_scope_correction"
+        and previous_contract.get("approval_status") == "draft"
+    ):
+        return True
     prefix = (
         f"r{previous_contract.get('revision')}:"
         if isinstance(previous_contract, dict) and previous_contract.get("revision") is not None

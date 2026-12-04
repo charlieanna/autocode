@@ -65,9 +65,12 @@ try:
     from . import autocode_go_test_prerequisites as go_prerequisites
     from . import autocode_guard_tests as guard_tests
     from . import autocode_handoff_dedup as handoff
+    from . import autocode_missing_prerequisite as missing_prerequisite
+    from . import autocode_package_scope as package_scope
     from . import autocode_plan_environment as plan_environment
     from . import autocode_project_kinds as project_kinds
     from . import autocode_run_status as run_status
+    from . import autocode_runner_reports as runner_reports
     from . import autocode_source_binding as source_binding
     from . import autocode_stray_writes as stray_writes
     from . import autocode_test_cases as test_cases
@@ -87,9 +90,12 @@ except ImportError:
     import autocode_go_test_prerequisites as go_prerequisites
     import autocode_guard_tests as guard_tests
     import autocode_handoff_dedup as handoff
+    import autocode_missing_prerequisite as missing_prerequisite
+    import autocode_package_scope as package_scope
     import autocode_plan_environment as plan_environment
     import autocode_project_kinds as project_kinds
     import autocode_run_status as run_status
+    import autocode_runner_reports as runner_reports
     import autocode_source_binding as source_binding
     import autocode_stray_writes as stray_writes
     import autocode_test_cases as test_cases
@@ -169,9 +175,10 @@ class RunnerDidNotStart(ExecutionEvidenceRequired):
     ran, so the written tests were not judged. The finished writer and its tests are kept, and a resume re-runs
     the checks without another writer or planner call. ``run`` is the failed command's receipt."""
 
-    def __init__(self, message: str, run: dict):
+    def __init__(self, message: str, run: dict, *, criteria=()):
         super().__init__(message)
         self.run = run
+        self.criteria = [str(cid) for cid in criteria if str(cid).strip()]
 
 
 def _package_framework(ws_path: Path) -> str | None:
@@ -207,7 +214,7 @@ def _workspace_framework(state: RunState) -> str | None:
     ws = state.get("workspace")
     ws_path = Path(ws) if ws and Path(ws).is_dir() else None
     if isinstance(explicit, str) and explicit.strip():
-        found = _run_framework({"command": explicit}, ws_path)
+        found = _run_framework({"command": explicit}, ws_path, state)
         if found:
             return found
     if planned := plan_environment.planned_framework(state):
@@ -216,6 +223,9 @@ def _workspace_framework(state: RunState) -> str | None:
         detected = detect_framework(ws_path)
         if detected is not None:
             return detected.name
+        planned = acceptance._planned_paths(state) if state is not None else ()
+        if planned and (nested := package_scope.enclosing(ws_path, planned, detect_framework, runs=bool)):
+            return nested.name
         if found := _package_framework(ws_path):
             return found
         if (ws_path / "Cargo.toml").is_file():
@@ -467,16 +477,21 @@ def _output_excerpt(run: dict, *, keep: int = 3, limit: int = 400) -> str:
     return "\n".join(kept[-keep:])[-limit:]
 
 
-def _run_framework(run: dict, workspace) -> str | None:
+def _run_framework(run: dict, workspace, state: RunState | None = None) -> str | None:
     """The framework name for a scratch acceptance run, for title/native guard matching (R2-7)."""
     if isinstance(run.get("framework"), str) and run["framework"].strip():
         return run["framework"].strip()
     command = run.get("command")
     ws_path = Path(workspace) if workspace and Path(workspace).is_dir() else None
     if isinstance(command, str) and command.strip():
-        found = verification_commands.command_framework(command)
+        found = verification_commands.command_framework(command) or package_scope.recognize(
+            command, verification_commands.command_framework
+        )
         if found is not None:
             return found.name
+        inner_cmd = package_scope.within(command)
+        if junit_runner := runner_reports.runner(inner_cmd):
+            return junit_runner
         if vitest_tests.command_words(command, ws_path):
             return "vitest"
         try:
@@ -490,6 +505,9 @@ def _run_framework(run: dict, workspace) -> str | None:
         detected = detect_framework(ws_path)
         if detected is not None:
             return detected.name
+        planned = acceptance._planned_paths(state) if state is not None else ()
+        if planned and (nested := package_scope.enclosing(ws_path, planned, detect_framework, runs=bool)):
+            return nested.name
     return None
 
 
@@ -511,7 +529,11 @@ def _verdicts(
     if results is None:
         outcome = check_outcome.classify(run)
         if outcome["reason"] == check_outcome.RUNNER_NOT_STARTED:
-            raise RunnerDidNotStart(check_outcome.describe("The acceptance test command", outcome), run)
+            raise RunnerDidNotStart(
+                check_outcome.describe("The acceptance test command", outcome),
+                run,
+                criteria=[case["id"] for case in cases],
+            )
         if run.get("exit_code") not in (0, None):
             # A failed command that printed no events is a command failure, not missing tests (#3091).
             excerpt = _output_excerpt(run)
@@ -523,7 +545,7 @@ def _verdicts(
         raise ExecutionEvidenceRequired(
             "The acceptance tests reported no per-test results; write standard tests for the project"
         )
-    framework = _run_framework(run, workspace)
+    framework = _run_framework(run, workspace, state)
     all_result_ids = [
         *(results.get("passed") or []),
         *(results.get("failed") or []),
@@ -757,12 +779,17 @@ def _runner_not_started(state: RunState, value: dict, record: dict, workspace, e
     verification_retry.retain(
         state, value, record, workspace, error, kind=verification_retry.RUNNER_NOT_STARTED, receipt=receipt
     )
+    criteria = error.criteria or [case["id"] for case in acceptance.job_cases(state)]
+    prereq_entry = missing_prerequisite.entry(run, str(receipt["command"] or ""), criteria)
+    run_status.record_missing_prerequisites(state, [prereq_entry])
+    could_not_run = missing_prerequisite.could_not_run_clause([prereq_entry])
+    extra = f" {could_not_run} Install the project's dependencies and resume." if could_not_run else ""
     run_status.pause(
         state,
         PAUSE,
-        f"The runner could not establish the approved pre-build proof: {error}. The test command did not start on "
-        "this host, so the written tests were kept and not judged. Correct the environment; --resume-paused re-runs "
-        "the checks without another Tester or Planner call.",
+        f"The runner could not establish the approved pre-build proof: {error}.{extra} The test command did not start "
+        "on this host, so the written tests were kept and not judged. Correct the environment; --resume-paused "
+        "re-runs the checks without another Tester or Planner call.",
         next_stage=STAGE,
     )
 
@@ -836,8 +863,9 @@ def apply(
         run = (run_tests or (lambda tests: {"error": "no test runner was given"}))(files)
         if check_outcome.classify(run)["reason"] != check_outcome.RUNNER_NOT_STARTED:
             verification_retry.runner_started(state)
+            run_status.clear_missing_prerequisites(state)
         inherited = provenance.inherited_cases(state, reports=value["tests"], workspace=workspace)
-        framework = _run_framework(run, workspace)
+        framework = _run_framework(run, workspace, state)
         selected = reference.passing(cases, value["tests"], run, inherited, framework=framework)
         if selected and run_reference is not None:
             if problem := reference.candidate_problem(run):
@@ -851,7 +879,14 @@ def apply(
                 # so the finished writer is kept and each resume re-runs the checks without a model call. Read as
                 # an ordinary failure, it spent the one bounded re-check, and a cause AutoCode then fixed (the
                 # interpreter it chose, #4020) left a pause no resume could clear.
-                raise RunnerDidNotStart(original_reference["error"], original_reference["runner_not_started"])
+                ref_run = original_reference["runner_not_started"]
+                ref_outcome = check_outcome.classify(ref_run)
+                ref_msg = (
+                    check_outcome.describe("The original-reference test command", ref_outcome)
+                    if ref_outcome["reason"] == check_outcome.RUNNER_NOT_STARTED
+                    else original_reference["error"]
+                )
+                raise RunnerDidNotStart(ref_msg, ref_run, criteria=sorted(selected))
             if original_reference.get("error"):
                 setup_errors = original_reference.get("setup_errors")
                 if setup_errors and original_reference.get("receipt"):

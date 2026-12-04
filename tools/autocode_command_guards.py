@@ -36,11 +36,13 @@ import shlex
 from typing import TYPE_CHECKING
 
 try:
+    from . import autocode_check_outcome as check_outcome
     from . import autocode_command_receipt as command_receipt
     from . import autocode_plan_proof_command as plan_command
     from . import autocode_source_binding as source_binding
     from . import autocode_test_cases as test_cases
 except ImportError:
+    import autocode_check_outcome as check_outcome
     import autocode_command_receipt as command_receipt
     import autocode_plan_proof_command as plan_command
     import autocode_source_binding as source_binding
@@ -181,6 +183,9 @@ def judge(guard, on_base, on_change) -> tuple[list[str], list[str]]:
     for receipt, when in ((on_base, "on the original code"), (on_change, "with the change")):
         if not command_receipt.completed(receipt) or receipt.get("timed_out"):
             return [], [f"{what} did not finish {when}, so it does not show the behavior holds"]
+        outcome = check_outcome.classify(receipt)
+        if outcome["reason"] == check_outcome.RUNNER_NOT_STARTED:
+            return [], [f"{what} {outcome['detail']} {when}, so it could not run"]
     if on_base.get("exit_code") != 0:
         return [
             f"{what} fails on the original code (exit {on_base.get('exit_code')}), so it guards nothing: a guard "

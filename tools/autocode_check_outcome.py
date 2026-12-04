@@ -18,10 +18,12 @@ from __future__ import annotations
 
 try:
     from . import autocode_command_receipt as command_receipt
+    from . import autocode_missing_prerequisite as missing_prerequisite
     from . import autocode_source_binding as source_binding
     from . import autocode_util as util
 except ImportError:
     import autocode_command_receipt as command_receipt
+    import autocode_missing_prerequisite as missing_prerequisite
     import autocode_source_binding as source_binding
     import autocode_util as util
 
@@ -124,17 +126,35 @@ def classify(receipt) -> dict:
             f": {diagnostic}" if diagnostic else ""
         )
         return _result(UNDETERMINED, SESSION_ABORTED, detail, recorded)
-    if (
-        results is None
-        and receipt.get("results_expected")
-        and receipt.get("results_file_written") is False
-        and type(exit_code) is int
-    ):
-        # Only a runner told to write a results file, that wrote none, did not start. A runner that started and
-        # could not load a test module (unittest exits 1 on an import-time error) failed: its test is defective.
-        line = _last_line(receipt.get("tail"))
-        detail = f"could not start its test runner (exit {exit_code})" + (f": {line}" if line else "")
-        return _result(UNDETERMINED, RUNNER_NOT_STARTED, detail)
+    if results is None and not recorded and type(exit_code) is int:
+        missing_report = bool(receipt.get("results_expected") and receipt.get("results_file_written") is False)
+        prereq = missing_prerequisite.from_receipt(receipt)
+        unstarted_prereq = bool(
+            receipt.get("results_file_written") is not True
+            and exit_code != 0
+            and (
+                exit_code == 127
+                or (
+                    prereq["prerequisite"] is not None
+                    and (prereq["startup_only"] or not receipt.get("results_expected"))
+                )
+            )
+        )
+        if missing_report or unstarted_prereq:
+            # A runner told to write a results file that wrote none, or a command that exited 127 or reported
+            # a missing tool/module before any test ran, did not start. A started runner that failed to import
+            # a test module (unittest exits 1 with a traceback or recorded results) stays FAILED.
+            if prereq["prerequisite"]:
+                clause = f"{prereq['prerequisite']} is not installed ({prereq['summary']})"
+                evidence = prereq["evidence"]
+                suffix = f"{clause}; {evidence}" if evidence else clause
+                detail = f"could not start its test runner (exit {exit_code}): {suffix}"
+                public = missing_prerequisite.public_info(prereq)
+            else:
+                line = prereq["evidence"]
+                detail = f"could not start its test runner (exit {exit_code})" + (f": {line}" if line else "")
+                public = None
+            return {**_result(UNDETERMINED, RUNNER_NOT_STARTED, detail), "prerequisite": public}
     if exit_code != 0 or recorded:
         return _result(FAILED, failed=recorded)
     return _result(PASSED)

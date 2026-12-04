@@ -575,8 +575,17 @@ class IncompleteCheckOutcomeTests(unittest.TestCase):
                 {
                     "outcome": "undetermined",
                     "reason": "runner_not_started",
-                    "detail": "could not start its test runner (exit 1): /usr/bin/python3: No module named pytest",
+                    "detail": (
+                        "could not start its test runner (exit 1): pytest is not installed "
+                        "(No module named pytest); /usr/bin/python3: No module named pytest"
+                    ),
                     "failed": [],
+                    "prerequisite": {
+                        "prerequisite": "pytest",
+                        "kind": "python module",
+                        "evidence": "/usr/bin/python3: No module named pytest",
+                        "summary": "No module named pytest",
+                    },
                 },
             ),
             (
@@ -654,8 +663,9 @@ class IncompleteCheckOutcomeTests(unittest.TestCase):
         self.assertEqual(([], []), (fail, found))
         self.assertEqual(
             [
-                "The regression run could not start its test runner (exit 1): npm error npx canceled due to missing "
-                'packages and no YES option: ["vitest"] on the candidate; no complete fail-to-pass proof exists'
+                "The regression run could not start its test runner (exit 1): vitest is not installed "
+                "(npx: missing packages vitest); npm error npx canceled due to missing packages and no YES option: "
+                '["vitest"] on the candidate; no complete fail-to-pass proof exists'
             ],
             unverified,
         )
@@ -757,7 +767,8 @@ class IncompleteCheckOutcomeTests(unittest.TestCase):
         self.assertEqual([], fail)
         self.assertEqual(
             [
-                "The project suite could not start its test runner (exit 1): /usr/bin/python3: No module named pytest "
+                "The project suite could not start its test runner (exit 1): pytest is not installed "
+                "(No module named pytest); /usr/bin/python3: No module named pytest "
                 "on the candidate; preservation is unproven"
             ],
             unverified,

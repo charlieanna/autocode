@@ -115,9 +115,13 @@ def reports(command, tree=None, root=None) -> bool:
 
 def suite_reports(framework, workspace=None) -> bool:
     """Whether ``framework``'s suite actually yields per-test results in ``workspace`` (not an opaque script)."""
-    if framework is None or not framework.per_test:
+    if framework is None:
         return False
     inner = getattr(framework, "inner", framework)
+    if inner.name in JUNIT_RUNNERS:
+        return True
+    if not framework.per_test:
+        return False
     package = getattr(framework, "directory", None)
     root = Path(workspace) / package if workspace and package else workspace
     if root is None or inner.name not in ("jest", "vitest", "mocha", "node"):

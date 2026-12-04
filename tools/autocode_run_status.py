@@ -79,7 +79,35 @@ def complete(state: RunState, **fields) -> RunState:
     state.update({"status": "TASK_COMPLETE", "phase": "COMPLETE", "next_stage": None, **cast("RunState", fields)})
     state.pop("source_link_recovery", None)
     state.pop("stop_reason", None)
+    state.pop("missing_prerequisites", None)
     return state
+
+
+def record_missing_prerequisites(state: RunState, entries: list[dict]) -> None:
+    """Record unrunnable check prerequisites on ``state`` for the status view and evidence (#4377)."""
+    if not isinstance(state, dict):
+        return
+    cleaned = [
+        {
+            "prerequisite": row.get("prerequisite"),
+            "kind": row.get("kind"),
+            "evidence": str(row.get("evidence") or ""),
+            "command": str(row.get("command") or ""),
+            "criteria": [str(cid) for cid in (row.get("criteria") or []) if str(cid).strip()],
+        }
+        for row in entries
+        if isinstance(row, dict)
+    ]
+    if cleaned:
+        state["missing_prerequisites"] = cleaned
+    else:
+        state.pop("missing_prerequisites", None)
+
+
+def clear_missing_prerequisites(state: RunState) -> None:
+    """Clear recorded ``missing_prerequisites`` once a paused check re-runs and starts."""
+    if isinstance(state, dict):
+        state.pop("missing_prerequisites", None)
 
 
 # How the stop reason of a run AutoCode ended itself begins (autocode_stop.end, #2485). Named here, the

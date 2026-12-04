@@ -88,6 +88,10 @@ def act(task):
             "def test_greeting():\n    assert open('src/greeting.py').read().count('Welcome')\n",
         )
         return ["src/greeting.py", "tests/test_greeting.py"], "Changed greeting and tests", "none", False
+    if scenario == "escape_source":
+        write("src/greeting.py", 'GREETING = "Welcome"\n')
+        write("lib/format.py", "def render(value):\n    return str(value)\n")
+        return ["src/greeting.py", "lib/format.py"], "Changed greeting and shared formatter", "none", False
     if scenario == "escape_config":
         write("src/greeting.py", 'GREETING = "Welcome"\n')
         write("config/app.txt", "mutated\n")

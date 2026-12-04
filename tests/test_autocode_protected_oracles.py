@@ -735,7 +735,10 @@ class UndeterminedReplayTests(unittest.TestCase):
                 {
                     "candidate": {
                         "reason": "runner_not_started",
-                        "detail": "could not start its test runner (exit 1): /usr/bin/python3: No module named pytest",
+                        "detail": (
+                            "could not start its test runner (exit 1): pytest is not installed "
+                            "(No module named pytest); /usr/bin/python3: No module named pytest"
+                        ),
                     }
                 },
             ),

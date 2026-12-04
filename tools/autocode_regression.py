@@ -2056,7 +2056,7 @@ def _proving(
         # case and no changed test file, the change is coverage of what those commands already show.
         guards_due = command_guards.due(state, all_due=all_due)
         # A guard's command the plan's rules do not know may have been seen to run the project's tests.
-        per_test = reporters.suite_reports(proving, workspace)
+        per_test = bool(proving is not None and proving.per_test and reporters.suite_reports(proving, workspace))
         guards_seen = plan_roles.runs_tests(state, state.get("goal_contract"))
         # A guard that names a file of examples (``python -m doctest textutil.py``) runs existing tests.
         guarded_tests = original_tests + test_parts.original_named(

@@ -16,6 +16,7 @@ import autocode_dispatch as d
 import autocode_goal_lifecycle as lifecycle
 import autocode_goals as g
 import autocode_milestones as m
+import autocode_run_view as run_view
 import autocode_stage_context as stage_context
 import autocode_support as s
 from goal_fixtures import body, envelope
@@ -628,10 +629,52 @@ class AssignmentScenarios(unittest.TestCase):
             return str(caught)
         return None
 
+    def reapprove_draft(self):
+        """After Plan Reviewer approves the runner-installed revised draft, approve by exact token and assign M1."""
+        self.assertEqual("review_plan", self.state["next_stage"])
+        lifecycle.human.queue(
+            self.state,
+            "goal_approval",
+            {"stage": "review_plan"},
+            status="AWAITING_GOAL_APPROVAL",
+            phase="AWAITING_GOAL_APPROVAL",
+            next_stage="plan_task",
+        )
+        lifecycle.human.evaluate(self.state)
+        lifecycle.present(self.state)
+        preview = run_view.view(self.state, workspace=self.root)["displayed_plan"]["review_markdown"]
+        lifecycle.approve(self.state, self.state["displayed_goal"])
+        first = self.state["goal_contract"]["body"]["milestones"][0]
+        criteria = self.state["goal_contract"]["body"]["acceptance_criteria"]
+        decision = {
+            "status": "CONTINUE",
+            "next_objective": first["objective"],
+            "affected_paths": first["affected_paths"],
+            "next_task": {
+                "kind": "implement",
+                "milestone_id": first["id"],
+                "requirements": [criteria[0]["criterion"]],
+                "acceptance_criteria": first["acceptance_criteria"],
+                "validation_plan": [criteria[0]["verification_method"]],
+            },
+        }
+        lifecycle.assign_task(self.state, decision, s.snapshot(self.root))
+        self.state["affected_paths"] = decision["affected_paths"]
+        return preview
+
     def serial_greeting(self, first):
         self.seed()
         self.greeting_contract()
         self.state["settings"]["orchestration"]["enabled"] = False
+        approved_contract = copy.deepcopy(self.state["goal_contract"])
+        current_task = copy.deepcopy(self.state["current_task"])
+        # First qualifying refusal restores the file and installs a revised plan; turning down that revision
+        # (keeping the original contract and recorded send-back) makes a repeat escape pause as before.
+        self.assertIsNone(self.serial_attempt(first))
+        self.assertEqual("assignment_scope_correction", self.state["goal_contract"]["origin"])
+        self.state["goal_contract"] = approved_contract
+        self.state["current_task"] = current_task
+        self.state["affected_paths"] = list(current_task["affected_paths"])
         self.assertRegex(self.serial_attempt(first), "outside the assigned paths")
 
     def test_serial_retry_without_edits_proceeds_after_clean_escape_is_restored(self):
@@ -722,7 +765,19 @@ class AssignmentScenarios(unittest.TestCase):
         self.approve(milestones, criteria)
         self.state["settings"]["orchestration"]["enabled"] = False
         self.assertEqual({}, s.snapshot(self.root)["files"])
-        # The runner removes the out-of-scope file the attempt created, so the retry is not refused for it.
+        approved_contract = copy.deepcopy(self.state["goal_contract"])
+        current_task = copy.deepcopy(self.state["current_task"])
+        # First qualifying escape removes unrelated.txt and installs a revised draft; if the original scope is
+        # kept and the same escape repeats, the runner removes unrelated.txt again and pauses, leaving src/new.py.
+        self.assertIsNone(self.serial_attempt("new_file_escape"))
+        self.assertFalse((self.root / "unrelated.txt").exists())
+        self.assertEqual(
+            ["src/new.py", "src/test_new.py", "unrelated.txt"],
+            self.state["goal_contract"]["body"]["milestones"][0]["affected_paths"],
+        )
+        self.state["goal_contract"] = approved_contract
+        self.state["current_task"] = current_task
+        self.state["affected_paths"] = list(current_task["affected_paths"])
         self.assertRegex(
             self.serial_attempt("new_file_escape"),
             "outside the assigned paths; the runner removed the files they created.*unrelated.txt",
@@ -785,3 +840,101 @@ class AssignmentScenarios(unittest.TestCase):
         self.assertEqual(["docs/other.txt"], self.state["changed_files"])
         self.assertEqual("tester", self.state["next_stage"])
         self.assertEqual(WELCOME, (self.root / "src/greeting.py").read_text())
+
+    def test_qualifying_scope_refusal_restores_file_and_installs_revised_plan_for_approval(self):
+        self.seed()
+        self.greeting_contract()
+        self.state["settings"]["orchestration"]["enabled"] = False
+        old_token = g.token(self.state["goal_contract"])
+        self.assertIsNone(self.serial_attempt("escape_tests"))
+        # Out-of-scope file was restored before the revised plan was built; in-scope edit stays.
+        self.assertEqual(TEST_SOURCE, (self.root / "tests/test_greeting.py").read_text())
+        self.assertEqual(WELCOME, (self.root / "src/greeting.py").read_text())
+        contract = self.state["goal_contract"]
+        self.assertEqual("assignment_scope_correction", contract["origin"])
+        self.assertEqual("draft", contract["approval_status"])
+        self.assertEqual("PLANNING", self.state["phase"])
+        self.assertEqual(
+            ["src/greeting.py", "tests/test_greeting.py"],
+            contract["body"]["milestones"][0]["affected_paths"],
+        )
+        entries = self.state["assignment_scope_corrections"]
+        self.assertEqual(1, len(entries))
+        self.assertEqual(["tests/test_greeting.py"], entries[0]["paths"])
+        self.assertEqual("Changed greeting and tests", entries[0]["reason"])
+        self.assertIn("outside the assigned paths", entries[0]["refusal"])
+        # Old token cannot approve the revised plan; only exact-token approval authorizes the edit.
+        lifecycle.human.evaluate(self.state)
+        lifecycle.present(self.state)
+        with self.assertRaises(ValueError):
+            lifecycle.approve(self.state, old_token)
+        preview = self.reapprove_draft()
+        self.assertIn("tests/test_greeting.py", preview)
+        self.assertIn("Changed greeting and tests", preview)
+        self.assertIsNone(self.serial_attempt("escape_tests"))
+        self.assertEqual(["tests/test_greeting.py"], self.state["changed_files"])
+        self.assertEqual(WELCOME, (self.root / "src/greeting.py").read_text())
+        self.assertNotEqual(TEST_SOURCE, (self.root / "tests/test_greeting.py").read_text())
+        self.assertEqual("tester", self.state["next_stage"])
+
+    def test_non_test_source_file_routes_through_the_same_scope_correction(self):
+        self.seed()
+        (self.root / "lib").mkdir(parents=True, exist_ok=True)
+        (self.root / "lib/format.py").write_text("def render(value):\n    return value\n")
+        subprocess.run(["git", "-C", str(self.root), "add", "--", "lib/format.py"], check=True)
+        subprocess.run(
+            ["git", "-C", str(self.root), "-c", "user.name=F", "-c", "user.email=f@e", "commit", "-qm", "lib"],
+            check=True,
+        )
+        self.greeting_contract()
+        self.state["settings"]["orchestration"]["enabled"] = False
+        self.assertIsNone(self.serial_attempt("escape_source"))
+        self.assertEqual("def render(value):\n    return value\n", (self.root / "lib/format.py").read_text())
+        self.assertEqual(
+            ["src/greeting.py", "lib/format.py"],
+            self.state["goal_contract"]["body"]["milestones"][0]["affected_paths"],
+        )
+        self.assertEqual(["lib/format.py"], self.state["assignment_scope_corrections"][0]["paths"])
+        preview = self.reapprove_draft()
+        self.assertIn("lib/format.py", preview)
+        self.assertIn("Changed greeting and shared formatter", preview)
+        self.assertIsNone(self.serial_attempt("escape_source"))
+        self.assertEqual(["lib/format.py"], self.state["changed_files"])
+        self.assertEqual(WELCOME, (self.root / "src/greeting.py").read_text())
+        self.assertNotEqual("def render(value):\n    return value\n", (self.root / "lib/format.py").read_text())
+        self.assertEqual("tester", self.state["next_stage"])
+
+    def test_unclaimed_out_of_scope_edit_keeps_the_pause_without_installing_draft(self):
+        self.seed()
+        self.greeting_contract()
+        self.state["settings"]["orchestration"]["enabled"] = False
+        self.state["next_stage"] = "builder"
+        self.install_builder("escape_tests")
+        schema = self.run / "schema.json"
+        s.atomic_json(
+            schema,
+            s.model_output_schema(g.role_schema(s.read(runner.SCHEMA_DIR / "v2/terra-report.schema.json"), "builder")),
+        )
+        prompt, metrics = stage_context.context_packet(self.state, "builder", self.run / "state.json")
+        self.state["pending_context_metrics"] = metrics
+        value, record = runner.run_role(
+            role="builder",
+            prompt=prompt,
+            sandbox="workspace-write",
+            workspace=self.root,
+            run_dir=self.run,
+            state=self.state,
+            schema=schema,
+            model="builder",
+            allow_write=True,
+            dry_run=False,
+        )
+        # Builder touched tests/test_greeting.py on disk, but did not claim it in report changed_files.
+        value["changed_files"] = ["src/greeting.py"]
+        Path(record["output"]).write_text(json.dumps(value))
+        with self.assertRaises(s.Paused) as caught:
+            runner.apply_result(self.state, "builder", value, record, self.root, self.run)
+        with self.assertRaises(s.Paused):
+            runner.reject_completed_stage(self.state, self.run, record, caught.exception)
+        self.assertEqual("approved", self.state["goal_contract"]["approval_status"])
+        self.assertEqual([], self.state.get("assignment_scope_corrections") or [])

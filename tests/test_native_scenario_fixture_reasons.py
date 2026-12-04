@@ -56,6 +56,12 @@ CASES = {
         "src/test/java/example/PageCountTest.java",
         "test_c1_partial_page_is_counted",
     ),
+    "feature-java-module-below-root": (
+        "service/src/main/java/example/PageCount.java",
+        [10],
+        "service/src/test/java/example/PageCountTest.java",
+        "test_c1_partial_page_is_counted",
+    ),
     "feature-go-first-package": (
         "cmd/retention/main.go",
         [1, 3, 4, 5, 7, 8, *range(10, 21)],
@@ -139,8 +145,12 @@ def fixture_case(case):
                 "test_files": [test, "policy/policy_test.go"] if case == "feature-go-first-package" else [test],
                 "source_files": [source, "policy/policy.go"] if case == "feature-go-first-package" else [source],
                 "case_tests": {"C1": [names[0]], "C2": [names[1]]},
-                "fail_to_pass": names[:1] if case == "feature-java-page-count" else names,
-                "pass_to_pass": names[1:] if case == "feature-java-page-count" else [],
+                "fail_to_pass": names[:1]
+                if case in ("feature-java-page-count", "feature-java-module-below-root")
+                else names,
+                "pass_to_pass": names[1:]
+                if case in ("feature-java-page-count", "feature-java-module-below-root")
+                else [],
                 "mutation_check": {"collected": False, "files": []},
                 "changed_code_evidence": {
                     "source_revision": revision,

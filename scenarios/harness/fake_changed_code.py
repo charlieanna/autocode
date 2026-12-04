@@ -1553,6 +1553,29 @@ NATIVE_FIXTURES = {
             }
         },
     },
+    "Count partial Java pages in a Maven module below the repository root": {
+        "check": "cd service && mvn -o -B -q -Dtest=PageCountTest test",
+        "tests": ["service/src/test/java/example/PageCountTest.java"],
+        "pins": {
+            "service/src/main/java/example/PageCount.java": "04879cef46ca696d823c095452b5fa962c2b28625b4ba3a2da79551fe7772e85",
+            "service/src/test/java/example/PageCountTest.java": "501830cf7bde1d6ecd1d64e78e1b223ab6f7593280e9d6c5661ab5a5bf43bb2e",
+        },
+        "produced": [
+            "service/src/main/java/example/PageCount.java",
+            "service/src/test/java/example/PageCountTest.java",
+        ],
+        "cases": {
+            "C1": ["example.PageCountTest::test_c1_partial_page_is_counted"],
+            "C2": ["example.PageCountTest::test_c2_exact_multiple_remains_two_pages"],
+        },
+        "fail_to_pass": ["example.PageCountTest::test_c1_partial_page_is_counted"],
+        "pass_to_pass": ["example.PageCountTest::test_c2_exact_multiple_remains_two_pages"],
+        "reasons": {
+            "service/src/main/java/example/PageCount.java": {
+                10: "Native JUnit mutation is unavailable. test_c1_partial_page_is_counted requires 21 items at page size 10 to yield 3 and test_c2_exact_multiple_remains_two_pages preserves 20 items yielding 2. Dropping the partial-page increment or always adding it fails one of these delivered assertions."
+            }
+        },
+    },
     "Add a first Go package and CLI beside an existing C# policy": {
         "check": "go test ./...",
         "tests": ["cmd/retention/main_test.go", "policy/policy_test.go"],

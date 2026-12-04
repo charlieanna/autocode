@@ -171,7 +171,13 @@ LANGUAGES: tuple[Language, ...] = (
         lockfiles={"Cargo.lock": "Cargo.toml"},
         build_dirs={"target": ("Cargo.toml",)},
     ),
-    Language("java", (".java",), test_names=_xunit("java"), build_dirs=_JVM_BUILD_DIRS),
+    Language(
+        "java",
+        (".java",),
+        test_names=_xunit("java"),
+        manifests=("pom.xml", *GRADLE_FILES),
+        build_dirs=_JVM_BUILD_DIRS,
+    ),
     Language("kotlin", (".kt", ".kts"), test_names=_xunit("kt"), build_dirs=_JVM_BUILD_DIRS),
     Language("scala", (".scala",), test_names=_xunit("scala"), build_dirs=_JVM_BUILD_DIRS),
     Language("swift", (".swift",), test_names=_xunit("swift")),
@@ -218,7 +224,7 @@ ROOT_TEST_FILE = _whole(pattern for language in LANGUAGES for pattern in languag
 # A test file or a file only tests use, by its name: the test role (autocode_verify.TEST_NAME).
 TEST_ROLE = _whole(pattern for language in LANGUAGES for pattern in (*language.test_names, *language.support_names))
 # The files that make a directory a project of its own.
-MANIFESTS = tuple(manifest for language in LANGUAGES for manifest in language.manifests)
+MANIFESTS = tuple(dict.fromkeys(manifest for language in LANGUAGES for manifest in language.manifests))
 # Lockfiles a toolchain writes on its own, and the manifest it resolves beside it.
 LOCKFILES = {name: manifest for language in LANGUAGES for name, manifest in language.lockfiles.items()}
 # A file a tool writes on its own whenever it runs, and the files it is written beside.

@@ -39,6 +39,7 @@ try:
     from . import autocode_command_receipt as command_receipt
     from . import autocode_focused_suite as focused_suite
     from . import autocode_guard_tests as guard_tests
+    from . import autocode_missing_prerequisite as missing_prerequisite
     from . import autocode_package_scope as package_scope
     from . import autocode_plan_command_roles as plan_roles
     from . import autocode_plan_proof_command as plan_command
@@ -49,8 +50,10 @@ try:
     from . import autocode_protected_store as store
     from . import autocode_python_test_roles as test_roles
     from . import autocode_python_tests as python_tests
+    from . import autocode_run_status as run_status
     from . import autocode_scratch_suites as scratch_suites
     from . import autocode_superseded_tests as superseded_tests
+    from . import autocode_test_cases as test_cases
     from . import autocode_test_homes as test_homes
     from . import autocode_test_role_correction as role_correction
     from . import autocode_test_role_inventory as role_inventory
@@ -64,6 +67,7 @@ except ImportError:
     import autocode_command_receipt as command_receipt
     import autocode_focused_suite as focused_suite
     import autocode_guard_tests as guard_tests
+    import autocode_missing_prerequisite as missing_prerequisite
     import autocode_package_scope as package_scope
     import autocode_plan_command_roles as plan_roles
     import autocode_plan_proof_command as plan_command
@@ -74,8 +78,10 @@ except ImportError:
     import autocode_protected_store as store
     import autocode_python_test_roles as test_roles
     import autocode_python_tests as python_tests
+    import autocode_run_status as run_status
     import autocode_scratch_suites as scratch_suites
     import autocode_superseded_tests as superseded_tests
+    import autocode_test_cases as test_cases
     import autocode_test_homes as test_homes
     import autocode_test_role_correction as role_correction
     import autocode_test_role_inventory as role_inventory
@@ -479,6 +485,7 @@ def replay(state: RunState, workspace, out, scratch_run, *, timeout, run_check=N
     if not changed:
         result["meaning"] = "Original test files unchanged; ordinary independent checks remain required."
         return result
+    run_status.clear_missing_prerequisites(state)
     directory = Path(out) / "protected-tests" / uuid.uuid4().hex
     original = record["command"] or _plan_suite(state, record)
     parts = replay_parts(
@@ -693,8 +700,23 @@ def replay(state: RunState, workspace, out, scratch_run, *, timeout, run_check=N
         reasons = "; ".join(
             check_outcome.describe(f"the {half} half", outcome) for half, outcome in result["undetermined"].items()
         )
+        criteria = [case["id"] for case in test_cases.contract_cases(state)]
+        prereq_entries = []
+        for half, outcome in result["undetermined"].items():
+            if outcome.get("reason") == check_outcome.RUNNER_NOT_STARTED:
+                half_receipt = (
+                    result.get("original_recheck")
+                    if half == "original" and result.get("original_recheck")
+                    else result.get(half)
+                ) or {}
+                half_cmd = str(half_receipt.get("command") or command or "")
+                prereq_entries.append(missing_prerequisite.entry(half_receipt, half_cmd, criteria))
+        if prereq_entries:
+            run_status.record_missing_prerequisites(state, prereq_entries)
+        could_not_run = missing_prerequisite.could_not_run_clause(prereq_entries)
+        extra = f" {could_not_run}" if could_not_run else ""
         raise commands.OriginalGateUndetermined(
-            f"The protected-test check could not establish a result: {reasons}. No result was accepted and "
+            f"The protected-test check could not establish a result: {reasons}.{extra} No result was accepted and "
             "completion stays blocked. The finished Tester answer was set aside; --resume-paused runs the Tester "
             f"again, which re-runs this check. Receipt: {receipt}",
             outcome=result["undetermined"],

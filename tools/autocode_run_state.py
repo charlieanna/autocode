@@ -110,6 +110,7 @@ KEYS: frozenset[str] = frozenset(
         "answer",
         "answers",
         "applied_interventions",
+        "assignment_scope_corrections",
         "automatic_capacity_recoveries",
         "automatic_permission_recoveries",
         "automatic_rate_limit_recoveries",
@@ -216,6 +217,7 @@ KEYS: frozenset[str] = frozenset(
         "milestone_blocker",
         "milestone_carry_forward",
         "milestone_progress",
+        "missing_prerequisites",
         "models",
         "name",
         "needs",
@@ -404,6 +406,12 @@ class RunState(TypedDict, total=False):
     # Original tests the runner sent back to plan review as supersedes entries, once each; written and read only by
     # autocode_superseded_correction (#2748 follow-up).
     superseded_corrections: list
+    # Out-of-scope Builder edits the runner sent back to plan review as widened milestone affected_paths, once per
+    # path; written and read only by autocode_scope_correction (#4377).
+    assignment_scope_corrections: list[dict]
+    # Unrunnable check prerequisites recorded at check-could-not-start stops; written and cleared through
+    # autocode_run_status, read by autocode_run_view (#4377).
+    missing_prerequisites: list[dict]
     # Bug-fix milestones the regression proof could never accept, merged into one with a test: criterion at install,
     # or a saved approved plan sent back to planning, once per contract revision; written by
     # autocode_goal_lifecycle.install_draft and autocode_fail_first.send_back, read by send_back (#3962).

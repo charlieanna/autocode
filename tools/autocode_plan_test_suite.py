@@ -77,9 +77,24 @@ def _plain(path) -> str | None:
     return text if parts and not PurePosixPath(text).is_absolute() and ".." not in parts else None
 
 
+_JVM_TEST_SUFFIXES = frozenset({".java", ".kt", ".kts", ".scala", ".groovy"})
+
+
 def planned_tests(body) -> list[str]:
     """The test files of a known kind the plan's milestones and first task name, in path order."""
     return [path for path in _planned(body) if kind(path)]
+
+
+def suite_tests(body) -> list[str]:
+    """Every test file the plan names, whether collected by file name or run by a whole-suite runner."""
+    return [
+        path
+        for path in _planned(body)
+        if kind(path)
+        or project_kinds.is_test_file(path)
+        or ("/src/test/" in f"/{path}" and PurePosixPath(path).suffix in _JVM_TEST_SUFFIXES)
+        or path.endswith(".rs")
+    ]
 
 
 def problems(workspace, framework, tests, detect_in, *, scoped=False) -> list[str]:
@@ -112,6 +127,15 @@ def _own_suite(workspace, test, detect_in) -> bool:
     return False
 
 
+def _per_test_home(workspace, test, detect_in) -> bool:
+    """Whether a directory around ``test`` (autocode_test_homes.places) has a suite that runs it and names tests."""
+    for project in test_homes.places(test):
+        found = package_scope.detect(workspace, project, detect_in)
+        if found is not None and found.targeted([test]) and reporters.suite_reports(found, workspace):
+            return True
+    return False
+
+
 def unnamed_cases(workspace, framework, tests, body, detect_in) -> str | None:
     """Why the plan's test: and guard: criteria could never be proven by name here, or None.
 
@@ -131,8 +155,14 @@ def unnamed_cases(workspace, framework, tests, body, detect_in) -> str | None:
         return None
     if framework is None and not _existing_tests(workspace):
         return None
-    if tests and package_scope.enclosing(
-        workspace, tests, detect_in, runs=lambda found: reporters.suite_reports(found, workspace)
+    if tests and (
+        package_scope.enclosing(
+            workspace,
+            tests,
+            detect_in,
+            runs=lambda found: bool(found.targeted(tests)) and reporters.suite_reports(found, workspace),
+        )
+        or all(_per_test_home(workspace, test, detect_in) for test in tests)
     ):
         return None
     if framework is None:
@@ -297,7 +327,7 @@ def _guard_problem(state: RunState, workspace, body, framework) -> str | None:
     """Why the plan's command guards could never be proven, or None (autocode_command_guards.problem).
     Where no rule names a test of this project, a guard's command is usable when it is seen to run one
     (``seen_to_run_tests``): the plan says it is the test command, and the look checks that."""
-    per_test = reporters.suite_reports(framework, workspace)
+    per_test = bool(framework is not None and framework.per_test and reporters.suite_reports(framework, workspace))
     guards = command_guards.plan_guards(body, include_suite=not per_test)
     paths, files = _test_paths(workspace), _workspace_files(workspace)
     # A guard that names a file of examples (``python -m doctest textutil.py``) runs existing tests.
@@ -487,7 +517,7 @@ def check(state: RunState, body, *, origin=None) -> None:
     settings = state.get("settings")
     framework = verify.detect_framework(workspace, python=python, **package_scope.detection(settings))
     detect = lambda directory: verify.detect_framework(directory, python=python)  # noqa: E731
-    if unnamed := unnamed_cases(workspace, framework, tests, body, detect):
+    if unnamed := unnamed_cases(workspace, framework, suite_tests(body), body, detect):
         raise ValueError(unnamed)
     # A guard that is a command runs tests the project already has, where no runner names them.
     if unusable := _guard_problem(state, workspace, body, framework):

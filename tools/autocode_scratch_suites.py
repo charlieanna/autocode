@@ -220,7 +220,7 @@ def command_check(
             root, tests, framework, command, execute, complete_results, acceptance_preflight=acceptance_preflight
         )
     receipt = exact(command) if native else execute(None, command, "scratch-command")
-    receipt["results"] = None
+    receipt.setdefault("results", None)
     try:
         words = shlex.split(command)
     except ValueError:

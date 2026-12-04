@@ -53,6 +53,7 @@ _UNAUTHORED_PLAN_ORIGINS = frozenset(
     {
         "adaptive_review_approval",
         "acceptance_tests_correction",
+        "assignment_scope_correction",
         "bugfix_compact_draft",
         "superseded_tests_correction",
         "fail_first_milestone_merge",

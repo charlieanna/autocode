@@ -253,6 +253,58 @@ class NamedCasesTests(unittest.TestCase):
             "make suite `make test`", plan_test_suite.unnamed_cases(str(project.root), make, [], body, detect)
         )
 
+    def test_subfolder_maven_gradle_phpunit_and_cargo_modules_accept_named_criteria(self):
+        cases = {
+            "maven": (
+                {
+                    "README.md": "Library lives in service/.\n",
+                    "service/pom.xml": "<project/>\n",
+                    "service/src/main/java/example/PageCount.java": "package example; class PageCount {}\n",
+                    "service/src/test/java/example/PageCountTest.java": "package example; class PageCountTest {}\n",
+                },
+                [
+                    "service/src/main/java/example/PageCount.java",
+                    "service/src/test/java/example/PageCountTest.java",
+                ],
+            ),
+            "gradle": (
+                {
+                    "README.md": "Library lives in service/.\n",
+                    "service/build.gradle": "plugins { id 'java' }\n",
+                    "service/src/main/java/example/PageCount.java": "package example; class PageCount {}\n",
+                    "service/src/test/java/example/PageCountTest.java": "package example; class PageCountTest {}\n",
+                },
+                [
+                    "service/src/main/java/example/PageCount.java",
+                    "service/src/test/java/example/PageCountTest.java",
+                ],
+            ),
+            "phpunit": (
+                {
+                    "README.md": "Library lives in service/.\n",
+                    "service/composer.json": '{"require-dev": {"phpunit/phpunit": "^10"}}\n',
+                    "service/phpunit.xml": "<phpunit/>\n",
+                    "service/src/PageCount.php": "<?php\n",
+                    "service/tests/PageCountTest.php": "<?php\n",
+                },
+                ["service/src/PageCount.php", "service/tests/PageCountTest.php"],
+            ),
+            "cargo": (
+                {
+                    "README.md": "Crate lives in crates/core/.\n",
+                    "crates/core/Cargo.toml": '[package]\nname = "core"\nversion = "0.1.0"\n',
+                    "crates/core/src/lib.rs": "pub fn count() -> usize { 0 }\n",
+                    "crates/core/tests/page_count.rs": "#[test]\nfn test_c1() {}\n",
+                },
+                ["crates/core/src/lib.rs", "crates/core/tests/page_count.rs"],
+            ),
+        }
+        for kind_name, (files, affected) in cases.items():
+            with self.subTest(kind=kind_name):
+                body = named("test: test_c1_partial_page_is_counted")
+                body["milestones"][0]["affected_paths"] = affected
+                lifecycle.validate_body(self.state(files), body, ready=True)
+
 
 SCRIPT = {"hello.py": 'print("Hello, world!")\n', "README.md": "# hello\n"}
 SHELL_CHECK = 'test "$(python3 hello.py --shout)" = "HELLO, WORLD!"'
