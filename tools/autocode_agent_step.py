@@ -60,11 +60,15 @@ from typing import Any
 try:
     from . import autocode_agent_background as background
     from . import autocode_agent_check as agent_check
+    from . import autocode_github as github
+    from . import autocode_linked_issues as linked_issues
     from . import autocode_taskrun as taskrun
     from .autocode_taskrun import TaskRun, TaskRunError
 except ImportError:
     import autocode_agent_background as background
     import autocode_agent_check as agent_check
+    import autocode_github as github
+    import autocode_linked_issues as linked_issues
     import autocode_taskrun as taskrun
     from autocode_taskrun import TaskRun, TaskRunError
 
@@ -174,6 +178,7 @@ class AgentStep:
         context: str | None = None,
         wait: float = 0,
         conversation: str | None = None,
+        issue: str | None = None,
     ) -> dict:
         """Start a run on ``brief``; it works in the background until it needs a person or completes.
 
@@ -184,6 +189,8 @@ class AgentStep:
         if refusal := taskrun.stage_refusal():
             raise StepError(refusal)
         brief, context = with_conversation(brief, conversation, context)
+        if issue is not None and (not isinstance(issue, str) or not issue.strip()):
+            raise StepError("issue must be a GitHub issue number or URL")
         if workflow is not None and workflow not in WORKFLOWS:
             raise StepError(f"workflow must be one of {', '.join(WORKFLOWS)}, not {workflow!r}")
         if mode is not None and not isinstance(mode, str):
@@ -211,7 +218,14 @@ class AgentStep:
         self.run_dir = run_dir
         self._launch(
             run_dir,
-            {"operation": "start", "brief": brief, "context": context, "workflow": workflow, "start_args": start_args},
+            {
+                "operation": "start",
+                "brief": brief,
+                "context": context,
+                "workflow": workflow,
+                "start_args": start_args,
+                "issue": issue,
+            },
         )
         return self._settled(run_dir, wait)
 
@@ -998,9 +1012,32 @@ def drive(request_path: Path) -> int:
     try:
         if request.get("operation") == "start":
             workflow = request.get("workflow")
+            brief = request["brief"]
+            if issue := request.get("issue"):
+                origin = linked_issues.origin_repo(workspace)
+                if origin is None:
+                    raise StepError("The workspace origin is not a configured GitHub repository")
+                host, port, owner, repo = origin
+                if re.fullmatch(r"#?[1-9][0-9]*", issue.strip()):
+                    ref = github.IssueRef(owner, repo, int(issue.strip().lstrip("#")))
+                else:
+                    links = linked_issues.extract_links(issue.strip())
+                    if len(links) != 1 or links[0]["url"] != issue.strip().split("#", 1)[0]:
+                        raise StepError("Expected a GitHub issue number or URL")
+                    link = links[0]
+                    if (link["host"], link["port"], link["owner"].lower(), link["repo"].lower(), link["route"]) != (
+                        host,
+                        port,
+                        owner.lower(),
+                        repo.lower(),
+                        "issues",
+                    ):
+                        raise StepError("The issue must belong to the workspace origin repository")
+                    ref = github.IssueRef(owner, repo, link["number"])
+                brief = linked_issues.brief(ref, linked_issues._client().issue(ref), note=brief)
             run = TaskRun.start(
                 workspace,
-                request["brief"],
+                brief,
                 start_options=(
                     *(request.get("start_args") or ()),
                     *step.options,
@@ -1170,6 +1207,7 @@ def parser() -> argparse.ArgumentParser:
 
     start = step("start", help="start a run; engine, model and budget flags follow --")
     start.add_argument("brief", help="the request; '-' reads it from standard input")
+    start.add_argument("--issue", help="issue number or URL in the workspace origin repository")
     start.add_argument(
         "--workflow", choices=WORKFLOWS, help="name the kind of job instead of having Requirements name it"
     )
@@ -1314,6 +1352,7 @@ def main(argv: list[str] | None = None, *, step_type: Callable[..., AgentStep] =
                 context=context,
                 wait=arguments.wait,
                 conversation=conversation,
+                issue=arguments.issue,
             )
         elif arguments.step == "status":
             result = step.status(full=arguments.full, wait=arguments.wait)

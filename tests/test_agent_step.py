@@ -802,6 +802,50 @@ class AgentStepTests(unittest.TestCase):
     def test_the_job_kinds_are_the_runners(self):
         self.assertEqual(workflows.WORKFLOWS, agent_step.WORKFLOWS)
 
+    def test_issue_handoff_loads_issue_before_starting_the_run(self):
+        request = {
+            "workspace": str(self.workspace),
+            "run_dir": str(self.run_dir),
+            "operation": "start",
+            "brief": "Fix it",
+            "issue": "#42",
+        }
+        with (
+            mock.patch.object(background, "read_request", return_value=request),
+            mock.patch.object(background, "finish") as finish,
+            mock.patch.object(
+                agent_step.linked_issues, "origin_repo", return_value=("github.com", 443, "acme", "widget")
+            ),
+            mock.patch.object(agent_step.linked_issues, "_client") as client,
+            mock.patch.object(agent_step.TaskRun, "start") as start,
+        ):
+            client.return_value.issue.return_value = {"title": "Broken", "body": "Expected output"}
+            self.assertEqual(0, agent_step.drive(Path("request")))
+            self.assertIn("Expected output", start.call_args.args[1])
+            self.assertIn("Fix it", start.call_args.args[1])
+            self.assertEqual(42, client.return_value.issue.call_args.args[0].number)
+            self.assertEqual("stopped", finish.call_args.args[1]["state"])
+
+    def test_issue_handoff_refuses_another_repository_before_start(self):
+        request = {
+            "workspace": str(self.workspace),
+            "run_dir": str(self.run_dir),
+            "operation": "start",
+            "brief": "Fix it",
+            "issue": "https://github.com/other/widget/issues/42",
+        }
+        with (
+            mock.patch.object(background, "read_request", return_value=request),
+            mock.patch.object(background, "finish") as finish,
+            mock.patch.object(
+                agent_step.linked_issues, "origin_repo", return_value=("github.com", 443, "acme", "widget")
+            ),
+            mock.patch.object(agent_step.TaskRun, "start") as start,
+        ):
+            self.assertEqual(1, agent_step.drive(Path("request")))
+            start.assert_not_called()
+            self.assertIn("origin repository", finish.call_args.args[1]["error"])
+
     def test_verifying_a_change_starts_a_review_run(self):
         # docs/agent-step.md: "verify my change" names the review workflow at start; later calls do not repeat it.
         def started(workspace, brief, *, run_dir, **_):

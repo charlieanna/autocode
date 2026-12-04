@@ -457,3 +457,5 @@ exit is the entry point's own refusal code (2 for the CLI and `autocode verify`,
 a saved check, and standalone `autocode --migrate-only --run-dir RUN` all answer as they do outside
 a stage. A person, or your agent outside an AutoCode stage, starts the run or the check as usual.
 
+
+A GitHub issue handoff can use `autocode agent-step start "Fix this issue" --issue "#42"`. The issue must belong to the workspace origin. AutoCode reads it in the background and reports a failed lookup through status. The agent returns to the conversation after starting and reads status when asked for an update.

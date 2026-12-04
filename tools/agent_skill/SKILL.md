@@ -92,7 +92,9 @@ model account, so whether to use it is theirs to decide. A bug report, a request
 a change or *"check this before I merge"* that does not name AutoCode is yours to
 handle as you would without it: start no run and no check for it, and do not
 suggest one.
-Add no flags: AutoCode uses the routes `autocode setup --json` reports (AutoCode's
+For a GitHub issue handoff, pass the issue number or URL as `--issue`, alongside the person’s request as the brief. AutoCode reads the issue in the background. After the start returns, report the run and return to the conversation. When the person asks for an update, read its status and show any question or plan for their decision. After a decision, return to the conversation again.
+
+Add no flags other than `--issue` for an issue handoff: AutoCode uses the routes `autocode setup --json` reports (AutoCode's
 defaults, or the person's saved choices). Add engine or model flags after `--` only when the person
 names them (for example `-- --engine codex`, `-- --engine agy`, or `-- --provider kilocode`).
 
@@ -149,7 +151,7 @@ names the fix for each problem.
 The step returns at once: the run works in the background, and `working` is
 true until it stops. Tell the person in one line that AutoCode has started and
 is gathering requirements (and report `second_vendor.line` once when
-`second_vendor` is present). Then wait for the stop with a limit shorter than your
+`second_vendor` is present). For an issue handoff, return to the conversation at this point. For other requests, wait for the stop with a limit shorter than your
 own command time limit, and repeat while `working` is still true:
 
 ```sh

@@ -111,7 +111,10 @@ INSTRUCTIONS = (
     "anything about the run: the decision may have gone through and the run may be working. "
     "When a finished run ended at an accepted plan (mode plan, nothing built or changed), summarize the accepted "
     "plan from autocode_evidence and tell the person `autocode plan --export PLAN.md` exports it. "
-    "The run works in the background: "
+    "For a GitHub issue handoff, pass its number or URL as issue with the person’s request as brief. "
+    "After the start returns, report the run and return to the conversation. When the person asks for an update, "
+    "read its status and show any question or plan for their decision. After a decision return to the conversation. "
+    "For other requests, the run works in the background: "
     "while working is "
     "true, nothing is needed yet; call autocode_status with wait_seconds below your tool time limit (for example "
     "50) until working is false, then act on that stop. If several consecutive waits pass with unchanged progress, "
@@ -170,6 +173,10 @@ TOOLS: tuple[dict[str, Any], ...] = (
                 "brief": {
                     "type": "string",
                     "description": "The person's request, in their own words.",
+                },
+                "issue": {
+                    "type": "string",
+                    "description": "GitHub issue number or URL in the workspace origin repository.",
                 },
                 "conversation": {
                     "type": "string",
@@ -374,6 +381,7 @@ def _start(step: agent_step.AgentStep, arguments: dict) -> dict:
         context=_text(arguments, "context"),
         wait=_seconds(arguments),
         conversation=_text(arguments, "conversation"),
+        issue=_text(arguments, "issue"),
     )
 
 

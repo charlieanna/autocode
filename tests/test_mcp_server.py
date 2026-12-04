@@ -82,6 +82,13 @@ class ProtocolTests(unittest.TestCase):
         (response,) = self.exchange(self.request("tools/call", {"name": name, "arguments": arguments}))
         return response["result"]
 
+    def test_issue_handoff_is_forwarded_to_the_background_start(self):
+        with unittest.mock.patch.object(self.server.step, "start", return_value={"working": True}) as start:
+            result = self.call("autocode_start", brief="Fix issue 42", issue="#42")
+        self.assertFalse(result["isError"])
+        self.assertEqual("#42", start.call_args.kwargs["issue"])
+        self.assertEqual(0, start.call_args.kwargs["wait"])
+
     def test_status_of_an_earlier_unsaved_launch_explains_why_it_failed(self):
         failed = self.workspace / background.RUNS / "01-failed"
         newer = failed.with_name("02-starting")
