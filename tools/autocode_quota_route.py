@@ -43,6 +43,7 @@ try:
     from . import autocode_role_transport as role_transport
     from . import autocode_roles as roles
     from . import autocode_route_fit as route_fit
+    from . import autocode_stage_roles as stage_roles
     from . import autocode_verifier_independence as verifier_independence
 except ImportError:
     import autocode_context_window as context_window
@@ -54,6 +55,7 @@ except ImportError:
     import autocode_role_transport as role_transport
     import autocode_roles as roles
     import autocode_route_fit as route_fit
+    import autocode_stage_roles as stage_roles
     import autocode_verifier_independence as verifier_independence
 
 PREFIX = "route-"
@@ -184,22 +186,23 @@ def _routable(state: RunState, record: dict) -> str | None:
     return None
 
 
-def _preflight_role(state: RunState, probe: dict) -> str | None:
-    """The routable role the probe's model was checked for, or the one about to launch among several."""
+def _preflight_roles(state: RunState, probe: dict) -> list[str]:
+    """The routable roles a probe's stop covers: the role the next stage launches on when the probe named it, else every named role."""
     configured = (state.get("settings") or {}).get("roles") or {}
     named = probe.get("preflight_roles")
+    stage = state.get("next_stage")
     # A probe saved before it recorded its roles was for the stage the run was about to launch.
-    candidates = named if isinstance(named, list) else [state.get("next_stage")]
-    routable = [role for role in candidates if _routable(state, {"role": role})]
-    if len(routable) > 1:
-        # One model checked for several roles: the question is for the one about to launch.
-        routable = [role for role in routable if role == state.get("next_stage")]
-    if len(routable) != 1:
-        return None
-    role = routable[0]
-    if isinstance(named, list) and (configured.get(role) or {}).get("model") != probe.get("model"):
-        return None  # The route has moved since the probe: a resume probes the new model.
-    return role
+    candidates = named if isinstance(named, list) else [stage]
+    covered = [role for role in candidates if isinstance(role, str) and _routable(state, {"role": role})]
+    if not isinstance(named, list):
+        return covered
+    # The route has moved since the probe: a resume probes the new model.
+    covered = [role for role in covered if (configured.get(role) or {}).get("model") == probe.get("model")]
+    launched = stage_roles.role_for(state, stage)
+    job = roles.job_for_stage(stage) if isinstance(stage, str) else None
+    if launched == "task_planner" and job in ("plan_reviewer", "completion", "resolver") and job in configured:
+        launched = job  # as the planning unit and the runner launch it
+    return [launched] if isinstance(launched, str) and launched in covered else covered
 
 
 def job_stop_status(failure: dict) -> str | None:
@@ -378,7 +381,8 @@ def stopped_attempt(state: RunState, *, failure_status) -> dict | None:
         else:
             record, kind = latest, "abandoned"
     events = record.get("events")
-    role = _preflight_role(state, record) if kind == "preflight" else _routable(state, record)
+    covered = _preflight_roles(state, record) if kind == "preflight" else []
+    role = (covered[0] if covered else None) if kind == "preflight" else _routable(state, record)
     if kind == "job":
         status = job_stop_status(state["job_failure"])  # classified when the job stopped
     elif kind == "preflight":
@@ -403,7 +407,7 @@ def stopped_attempt(state: RunState, *, failure_status) -> dict | None:
         else None
     )
     bound_route = ((bound.get("roles") if isinstance(bound, dict) else None) or {}).get(role)
-    return {
+    stop = {
         "role": role,
         # A probe is not the role's stage: the question names the job that was about to run.
         "stage": role if kind == "preflight" else record.get("original_stage") or record.get("stage"),
@@ -419,6 +423,9 @@ def stopped_attempt(state: RunState, *, failure_status) -> dict | None:
         "workflow_job": kind == "job" or isinstance(bound, dict),
         "bound_model": bound_route.get("model") if isinstance(bound_route, dict) else None,
     }
+    if kind == "preflight":
+        stop["roles"] = covered
+    return stop
 
 
 def question(
@@ -1132,8 +1139,9 @@ def assign(
             "to": tool["provider"],
         }
         binding = _transport_binding(settings, role)
+        present = [key for key in ("engine", "provider") if key in route]
         role_transport.rebind(settings, role, tool["provider"], tool["identity"])
-        record["transport"] = {"from": binding, "to": _transport_binding(settings, role)}
+        record["transport"] = {"from": binding, "to": _transport_binding(settings, role), "from_present": present}
     # The role keeps its effort; the named model may not declare it (#2006). One fit rule (#2057):
     # a runner-chosen effort moves to the nearest declared variant and is recorded; a level named
     # with this answer that the model does not declare refuses with its flag. A saved level the
@@ -1489,12 +1497,22 @@ def _undo_transport(settings: dict, role: str, change) -> None:
     if not isinstance(change, dict) or _transport_binding(settings, role) != change.get("to"):
         return
     before = change.get("from") or {}
-    route = settings["roles"][role]
+    present = change.get("from_present")
+    roles_map = settings.get("roles") or {}
+    route = roles_map[role]
     for key in ("engine", "provider"):
-        if before.get(key) is None:
-            route.pop(key, None)
-        else:
+        if before.get(key) is not None:
             route[key] = before[key]
+        elif (isinstance(present, list) and key in present) or (
+            present is None
+            and any(
+                other != role and isinstance(row, dict) and key in row and row[key] is None
+                for other, row in roles_map.items()
+            )
+        ):
+            route[key] = None
+        else:
+            route.pop(key, None)
     identities = settings.setdefault("transport_identities", {})
     if before.get("identity") is None:
         identities.pop(role_transport.PREFIX + role, None)

@@ -10,9 +10,11 @@ pauses for a person (PAUSED_STALE_HANDOFF) instead of resolving.
 import copy
 import unittest
 
+import autocode_launch_binding as launch_binding
 import autocode_quota_route as quota_route
 import autocode_resolver_recovery as recovery
 import autocode_role_transport as role_transport
+import autocode_tool_update as tool_update
 
 IDENTITY = {"provider": "fixture_command", "identity": {"engine": "fixture_command", "config_sha256": "a" * 64}}
 
@@ -126,6 +128,113 @@ class ResolverAfterAModelChangeTests(unittest.TestCase):
         saved["settings_hash"] = recovery.util.digest(recovery._bound_settings(run, recovery._CEILINGS, copied=False))
         self.assertNotEqual(saved, recovery._binding(run, "revision"))
         self.assertTrue(recovery._holds(saved, run, "revision"))
+
+    def test_a_runner_quota_switch_on_a_resolver_with_null_provider_keeps_the_recovery(self):
+        # Live dogfood run 20261203-131318-agent-5afdab: roles['resolver'] was copied from task_planner with
+        # 'provider': None, a recovery packet was sealed, 003/resolver-01 hit Claude quota and moved to agy,
+        # and _undo_transport popped 'provider': None so 003/resolver-02 paused PAUSED_STALE_HANDOFF (settings).
+        agy_id = {
+            "engine": "agy",
+            "identity_version": 2,
+            "executable": "/opt/homebrew/bin/agy",
+            "launch_policy_sha256": "a" * 64,
+            "version": "1.5.24",
+        }
+        run = {
+            "goal_contract": {"hash": "contract", "revision": 3},
+            "current_task": {"id": "task-1"},
+            "settings": {
+                "engine": "opencode",
+                "provider": "claude",
+                "roles": {
+                    "builder": {"engine": "opencode", "model": "claude-sonnet-5-5", "provider": None},
+                    "task_planner": {"engine": "opencode", "model": "claude-opus-5-5", "provider": None},
+                },
+                "transport_identities": {},
+            },
+        }
+        launch_resolver(run)
+        saved = recovery._binding(run, "revision")
+        quota_route.assign(
+            run,
+            "resolver",
+            "gemini-4-neon",
+            at="2026-12-04T08:23:05Z",
+            via="runner",
+            actor="runner",
+            tool={"provider": "agy", "identity": agy_id},
+        )
+        self.assertTrue(recovery._holds(saved, run, "revision"))
+        # Also verify already-saved pre-fix route_assignment records that lacked transport.from_present.
+        legacy = copy.deepcopy(run)
+        legacy["user_events"][-1]["transport"].pop("from_present", None)
+        self.assertTrue(recovery._holds(saved, legacy, "revision"))
+
+    def test_a_version_only_tool_update_keeps_held_recovery_and_launch_bindings(self):
+        # #4473 + #4485: adopting a background tool self-update (1.5.23 -> 1.5.24) must not invalidate
+        # an already-sealed recovery packet or launch_binding, even when another role later switches to it.
+        agy_23 = {
+            "engine": "agy",
+            "identity_version": 2,
+            "executable": "/opt/homebrew/bin/agy",
+            "launch_policy_sha256": "a" * 64,
+            "version": "1.5.23",
+        }
+        agy_24 = {**agy_23, "version": "1.5.24"}
+        run = {
+            "goal_contract": {"hash": "contract", "revision": 3},
+            "current_task": {"id": "task-1"},
+            "settings": {
+                "engine": "opencode",
+                "provider": "claude",
+                "roles": {
+                    "builder": {"engine": "opencode", "model": "claude-sonnet-5-5", "provider": None},
+                    "task_planner": {"engine": "opencode", "model": "claude-opus-5-5", "provider": None},
+                    "tester": {"engine": "opencode", "model": "claude-opus-5-5", "provider": None},
+                },
+                "transport_identities": {},
+            },
+        }
+        quota_route.assign(
+            run,
+            "tester",
+            "gemini-4-neon",
+            at="2026-12-04T00:05:00Z",
+            via="runner",
+            actor="runner",
+            tool={"provider": "agy", "identity": agy_23},
+        )
+        launch_resolver(run)
+        before_update_packet = recovery._binding(run, "revision")
+        stage_record: dict = {}
+        launch_binding.capture_launch_binding(run, stage_record, {"revision": "revision"})
+
+        # Background tool update 1.5.23 -> 1.5.24 (#4473) happens while the packet and launch_binding stand.
+        saved_tester = run["settings"]["transport_identities"]["role:tester"]["identity"]
+        self.assertTrue(tool_update.adopt(run["settings"], saved_tester, agy_24, binding="role:tester"))
+        run["settings"]["tool_updates"][-1]["at"] = "2026-12-04T08:15:18Z"
+        self.assertTrue(recovery._holds(before_update_packet, run, "revision"))
+        self.assertEqual([], launch_binding._drift(stage_record["launch_binding"], run, {"revision": "revision"}))
+
+        # A packet sealed AFTER the tool update, followed by a runner quota switch onto the updated tool, also holds.
+        after_update_packet = recovery._binding(run, "revision")
+        quota_route.assign(
+            run,
+            "resolver",
+            "gemini-4-neon",
+            at="2026-12-04T08:23:05Z",
+            via="runner",
+            actor="runner",
+            tool={"provider": "agy", "identity": agy_24},
+        )
+        self.assertTrue(recovery._holds(before_update_packet, run, "revision"))
+        self.assertTrue(recovery._holds(after_update_packet, run, "revision"))
+
+        # Any unrecorded non-version drift still invalidates the binding.
+        tampered = copy.deepcopy(run)
+        tampered["settings"]["transport_identities"]["role:tester"]["identity"]["launch_policy_sha256"] = "b" * 64
+        tampered["user_events"][0]["transport"]["to"]["identity"]["identity"]["launch_policy_sha256"] = "b" * 64
+        self.assertFalse(recovery._holds(after_update_packet, tampered, "revision"))
 
 
 if __name__ == "__main__":

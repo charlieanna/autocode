@@ -31,6 +31,8 @@ try:
     from . import autocode_quota_fallback as quota_fallback
     from . import autocode_quota_route as quota_route
     from . import autocode_quota_wait as quota_wait
+    from . import autocode_role_transport as role_transport
+    from . import autocode_roles as roles
     from . import autocode_route_backend as route_backend
     from . import autocode_route_pool as route_pool
     from . import autocode_run_status as run_status
@@ -43,6 +45,8 @@ except ImportError:
     import autocode_quota_fallback as quota_fallback
     import autocode_quota_route as quota_route
     import autocode_quota_wait as quota_wait
+    import autocode_role_transport as role_transport
+    import autocode_roles as roles
     import autocode_route_backend as route_backend
     import autocode_route_pool as route_pool
     import autocode_run_status as run_status
@@ -646,6 +650,113 @@ def recover_job(
     return True
 
 
+def _recover_probe(
+    runtime,
+    state: RunState,
+    run_dir,
+    workspace,
+    error,
+    *,
+    stages_file=None,
+    which=None,
+    resolve=None,
+    discover=None,
+    clock=None,
+) -> bool:
+    """Move each role a quota-stopped model access probe covers to the next signed-in tool, or as many as can move.
+
+    The probe saves its record while the run is still RUNNING, so it is looked up on a paused copy, as run
+    setup is about to record it. A tool is kept only when the role bound to it keeps every independence and
+    verifier-history rule; a rejected candidate is skipped and the search continues. True when every covered
+    role moved (including derived roles moved through their parent's assignment); some moved are saved and the
+    pause stands (False); none moved changes and writes nothing.
+    """
+    stopped = quota_route.stopped_attempt({**state, "status": error.status}, failure_status=support.failure_status)
+    if not stopped or stopped["kind"] != "preflight" or state.get("pause_requested"):
+        return False
+    if (Path(run_dir) / "pause-requested").exists():
+        return False
+    now_fn = clock or getattr(runtime, "now", None)
+    timestamp = now_fn() if callable(now_fn) else ""
+    candidate = copy.deepcopy(state)
+    selection = (state.get("settings") or {}).get("route_selection") or {}
+    moved = []
+    ordered = [r for r in stopped["roles"] if r not in quota_route.INHERITED_ROLES] + [
+        r for r in stopped["roles"] if r in quota_route.INHERITED_ROLES
+    ]
+    for role in ordered:
+        parent = quota_route.derived_parent(candidate.get("settings") or {}, role)
+        if (((candidate.get("settings") or {}).get("roles") or {}).get(role) or {}).get("model") != stopped[
+            "model"
+        ] or (
+            role in quota_route.INHERITED_ROLES
+            and parent in stopped["roles"]
+            and not quota_route.derived_overridden(candidate, role)
+        ):
+            continue
+        rejected: set[tuple[str | None, str]] = set()
+        while role in quota_route.ROUTABLE:
+            chosen = quota_fallback.choose(
+                runtime,
+                candidate,
+                workspace,
+                role,
+                error.status,
+                valid=lambda model, tool_name=None, _rejected=rejected: (tool_name, model) not in _rejected,
+                which=which,
+                resolve=resolve,
+                discover=discover,
+                stages_file=stages_file,
+                now=timestamp or None,
+            )
+            if chosen is None:
+                break
+            trial = copy.deepcopy(candidate["settings"])
+            role_transport.rebind(trial, role, chosen["tool"], chosen["binding"]["identity"])
+            if route_pool._valid_assignment(
+                candidate, workspace, trial, {role: chosen["model"]}, route_pool._seen_signatures(candidate)
+            ):
+                levels = chosen.get("levels")
+                item = {
+                    "model": chosen["model"],
+                    "account": chosen.get("account") or chosen["tool"],
+                    "billing": "subscription",
+                    "levels": levels,
+                    "levels_listed": isinstance(levels, list),
+                }
+                step = route_pool._build_plan(role, item, [], selection, quota_fallback.TIER)["primary"]
+                step["tool"] = {"provider": chosen["tool"], "identity": chosen["binding"]["identity"]}
+                _apply_step(
+                    candidate,
+                    step,
+                    at=timestamp,
+                    attempt={**stopped, "role": role, "stage": role},
+                    selection=selection,
+                )
+                moved.append(role)
+                break
+            rejected.add((chosen["tool"], chosen["model"]))
+    if not moved or not _guard_recovery_budget(runtime, state, candidate):
+        return False
+    configured = (candidate.get("settings") or {}).get("roles") or {}
+    complete = all((configured.get(role) or {}).get("model") != stopped["model"] for role in stopped["roles"])
+    if complete:
+        next_stage = state.get("next_stage")
+        planning = isinstance(next_stage, str) and roles.base_stage(next_stage) in roles.ALL_PLANNING_STAGES
+        run_status.running(candidate, "PLANNING" if planning else state.get("phase") or "IMPLEMENTING")
+    runtime.write_json(Path(run_dir) / "state.json", candidate)
+    cast(dict, state).clear()
+    state.update(candidate)
+    for role in moved:
+        event = next(e for e in reversed(state["user_events"]) if e.get("role") == role)
+        print(
+            f"{roles.screen_name(role, state)}: {event['from']} stopped ({error.status}); "
+            f"switched to {event['to']} on {event['tool']['to']} without asking",
+            flush=True,
+        )
+    return complete
+
+
 def recover(
     runtime,
     state: RunState,
@@ -677,6 +788,19 @@ def recover(
             worker_stopped,
             offers_fn=offers_fn,
             stages_file=stages_file,
+        )
+    if not state.get("active_stage") and state.get("status") == "RUNNING" and error.status == quota_route.QUOTA_STATUS:
+        return _recover_probe(
+            runtime,
+            state,
+            run_dir,
+            workspace,
+            error,
+            stages_file=stages_file,
+            which=which,
+            resolve=resolve,
+            discover=discover,
+            clock=clock,
         )
     stopped = quota_route.stopped_attempt(state, failure_status=support.failure_status)
     if not stopped or not stopped.get("active") or stopped.get("workflow_job"):

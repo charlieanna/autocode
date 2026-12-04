@@ -5,6 +5,7 @@ usage limit", no other Codex model could take the Plan Reviewer (they share the 
 the person to type ``TOOL:MODEL`` although Antigravity and Claude Code were signed in with quota left.
 """
 
+import copy
 import json
 import os
 import tempfile
@@ -17,6 +18,7 @@ import autocode_activity_log as activity_log
 import autocode_job_failure as job_failure
 import autocode_job_source as job_source
 import autocode_model_identity as model_identity
+import autocode_model_preflight as preflight
 import autocode_quota_fallback as quota_fallback
 import autocode_quota_route as quota_route
 import autocode_role_route as role_route
@@ -25,7 +27,9 @@ import autocode_route_pool as route_pool
 import autocode_route_recovery as route_recovery
 import autocode_route_selector as route_selector
 import autocode_run_view as run_view
+import autocode_support as support
 import autocode_util as util
+import autocode_verifier_independence as independence
 
 QUOTA_EVENT = {"type": "error", "error": {"message": "You've hit your usage limit. Try again at 10:20 PM."}}
 
@@ -50,6 +54,9 @@ class Facade(SimpleNamespace):
 
     def local_settings(self, workspace):
         return identity(self.name)
+
+    def transport_drift(self, current, saved):
+        return current != saved
 
 
 def identity(name):
@@ -83,6 +90,59 @@ def settings():
         },
         "transport_identities": {"role:plan_reviewer": {"provider": "codex", "identity": identity("codex")}},
     }
+
+
+def set_route(state, role, provider, model):
+    configured = state["settings"]
+    configured["roles"][role] = {"engine": "opencode", "provider": provider, "model": model}
+    if provider != configured["provider"]:
+        configured["transport_identities"][f"role:{role}"] = {"provider": provider, "identity": identity(provider)}
+    else:
+        configured["transport_identities"].pop(f"role:{role}", None)
+
+
+def probe_run(*, phase="DISCOVERING", provider="claude"):
+    configured = settings()
+    configured.update(provider=provider, joint_planning=True)
+    configured["transport_identities"]["opencode"] = identity(provider)
+    state = {
+        "status": "RUNNING",
+        "phase": phase,
+        "next_stage": "draft_plan",
+        "settings": configured,
+        "stages": [],
+        "user_events": [],
+        "pending_questions": [],
+        "iteration": 1,
+    }
+    set_route(state, "completion", "codex", "gpt-6.2-sol")
+    for role in ("planner", "builder"):
+        set_route(state, role, "claude", configured["roles"][role]["model"])
+    return state
+
+
+def blocking_probe(state, roles=("plan_reviewer", "completion"), model="gpt-6.2-sol", provider="codex"):
+    record = {
+        "stage": "model_preflight",
+        "role": "model_preflight",
+        "runner_owned": True,
+        "iteration": state["iteration"],
+        "model": model,
+        "launch_route": {"engine": "opencode", "provider": provider, "model": model},
+        "preflight_roles": list(roles),
+        "preflight_outcome": {"model": model, "status": "PAUSED_BUDGET", "blocking": True},
+    }
+    state["stages"].append(record)
+    return record
+
+
+def route_pairs(state, *roles):
+    configured = state["settings"]["roles"]
+    return {role: (configured[role]["provider"], configured[role]["model"]) for role in roles}
+
+
+def assignments(state):
+    return [event for event in state["user_events"] if event["kind"] == "route_assignment"]
 
 
 class QuotaFallbackTests(unittest.TestCase):
@@ -673,6 +733,213 @@ class QuotaStopRecoveryTests(QuotaFallbackTests):
             }
             job_failure.admit(state, retry_record, root)
             self.assertTrue(state["job_retry_authorization"]["consumed"])
+
+
+class ProbeQuotaRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.installed = {"codex", "agy"}
+        self.tools = {
+            **TOOLS,
+            "agy": facade("agy", {**TOOLS["agy"].DEFAULT_MODELS, "completion": "gemini-4-neon"}),
+        }
+        self.state = probe_run()
+        self.runtime = SimpleNamespace(
+            now=lambda: "2026-12-03T05:56:01Z",
+            opencode=self.tools["claude"],
+            abandon_stage=mock.Mock(),
+            write_json=mock.Mock(side_effect=lambda path, value: path.write_text(json.dumps(value))),
+        )
+        for patcher in (
+            mock.patch.dict(os.environ, {"AUTOCODE_SECOND_VENDOR": ""}),
+            mock.patch.object(quota_fallback.shutil, "which", side_effect=self.which),
+            mock.patch.object(quota_fallback.providers, "resolve", side_effect=self.resolve),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def which(self, executable):
+        return f"/usr/bin/{executable}" if executable in self.installed else None
+
+    def resolve(self, provider):
+        if provider not in self.tools:
+            raise ValueError(f"unknown provider {provider}")
+        return self.tools[provider]
+
+    def recover(self, *, offers_fn=lambda backend, workspace: []):
+        return route_recovery.recover(
+            self.runtime,
+            self.state,
+            self.root,
+            self.root,
+            SimpleNamespace(status="PAUSED_BUDGET"),
+            offers_fn=offers_fn,
+        )
+
+    def assert_moves(self, state, roles, source, provider, model):
+        self.assertEqual({role: (provider, model) for role in roles}, route_pairs(state, *roles))
+        self.assertCountEqual(
+            [(role, "runner", {"from": source, "to": provider}) for role in roles],
+            [(event["role"], event["actor"], event["tool"]) for event in assignments(state)],
+        )
+
+    def test_ac1_reported_case_moves_both_checks_to_the_signed_in_fallback(self):
+        blocking_probe(self.state)
+        self.assertTrue(self.recover())
+        checks = ("plan_reviewer", "completion")
+        self.assert_moves(self.state, checks, "codex", "agy", "gemini-4-neon")
+        saved = json.loads((self.root / "state.json").read_text())
+        self.assert_moves(saved, checks, "codex", "agy", "gemini-4-neon")
+        for state in (self.state, saved):
+            self.assertEqual(("RUNNING", "PLANNING"), (state["status"], state["phase"]))
+            self.assertFalse(state["pending_questions"])
+        self.runtime.abandon_stage.assert_not_called()
+
+    def test_ac8_a_stopped_check_with_no_signed_in_tool_left_moves_nothing(self):
+        self.installed = {"codex"}
+        self.tools["codex"] = facade("codex", {"plan_reviewer": "gpt-6.2-sol", "completion": "gpt-6.2-sol"})
+        blocking_probe(self.state)
+        self.assertFalse(self.recover())
+        self.assertEqual(
+            {"plan_reviewer": ("codex", "gpt-6.2-sol"), "completion": ("codex", "gpt-6.2-sol")},
+            route_pairs(self.state, "plan_reviewer", "completion"),
+        )
+        self.assertEqual([], assignments(self.state))
+        self.runtime.write_json.assert_not_called()
+        self.assertEqual(("RUNNING", "DISCOVERING"), (self.state["status"], self.state["phase"]))
+
+    def test_ac13_a_fallback_that_breaks_independence_once_bound_is_passed_over(self):
+        self.installed = {"agy", "gemini", "claude"}
+        self.state["phase"] = "PLANNING"
+        set_route(self.state, "planner", "agy", "gemini-4-hydrogen")
+        set_route(self.state, "plan_reviewer", "agy", "gemini-4-neon")
+        set_route(self.state, "completion", "claude", "claude-fable-5-2")
+        blocking_probe(self.state, ["plan_reviewer"], "gemini-4-neon", "agy")
+        producers = route_pairs(self.state, "planner", "builder")
+
+        self.assertTrue(self.recover())
+        self.assert_moves(self.state, ["plan_reviewer"], "agy", "claude", "claude-fable-5-2")
+        saved = json.loads((self.root / "state.json").read_text())
+        self.assertNotIn("role:plan_reviewer", saved["settings"]["transport_identities"])
+        self.assertFalse(independence.violations(saved["settings"]))
+        self.assertEqual(producers, route_pairs(self.state, "planner", "builder"))
+        self.assertEqual(("RUNNING", "PLANNING"), (self.state["status"], self.state["phase"]))
+
+    def test_ac16_a_fallback_that_is_independent_only_once_bound_is_taken(self):
+        self.installed = {"codex", "claude"}
+        self.state["phase"] = "PLANNING"
+        set_route(self.state, "completion", "claude", "claude-fable-5-2")
+        blocking_probe(self.state, ["plan_reviewer"])
+
+        self.assertTrue(self.recover())
+        self.assert_moves(self.state, ["plan_reviewer"], "codex", "claude", "claude-fable-5-2")
+        saved = json.loads((self.root / "state.json").read_text())
+        self.assertNotIn("role:plan_reviewer", saved["settings"]["transport_identities"])
+        self.assertFalse(independence.violations(saved["settings"]))
+        self.assertEqual(("RUNNING", "PLANNING"), (self.state["status"], self.state["phase"]))
+        self.assertFalse(self.state["pending_questions"])
+
+    def test_ac17_a_probe_stop_takes_the_next_signed_in_tool_not_another_model_on_its_own(self):
+        self.state["phase"] = "PLANNING"
+        set_route(self.state, "completion", "claude", "claude-fable-5-2")
+        stopped_model = "zai-coding-plan/glm-5.3"
+        same_tool_model = "openai/gpt-6-sol"
+        self.tools["kilocode"] = facade("kilocode", {"plan_reviewer": stopped_model, "completion": same_tool_model})
+        self.installed = {"codex", "kilo", "claude"}
+        set_route(self.state, "plan_reviewer", "kilocode", stopped_model)
+        self.state["settings"]["allowed_models_by_backend"] = {"kilocode": [stopped_model, same_tool_model]}
+        blocking_probe(self.state, ["plan_reviewer"], stopped_model, "kilocode")
+
+        def offers(backend, workspace):
+            return [{"model": same_tool_model, "billing": "subscription"}] if backend == "kilocode" else []
+
+        plan = route_pool.choose(
+            self.runtime,
+            copy.deepcopy(self.state),
+            self.root,
+            "plan_reviewer",
+            stopped_model,
+            "PAUSED_BUDGET",
+            offers_fn=offers,
+        )
+        self.assertIsNotNone(plan, "the ordinary route pool must have a same-tool subscription to offer")
+        self.assertEqual(("connected_subscription", same_tool_model), (plan["tier"], plan["primary"]["model"]))
+
+        self.assertTrue(self.recover(offers_fn=offers))
+        self.assert_moves(self.state, ["plan_reviewer"], "kilocode", "codex", "gpt-6.2-sol")
+        self.assertNotIn(same_tool_model, [route["model"] for route in self.state["settings"]["roles"].values()])
+
+    def test_ac19_a_fallback_sharing_the_drafted_plan_family_is_passed_over(self):
+        self.installed = {"codex", "agy", "claude"}
+        self.state.update(
+            phase="PLANNING",
+            next_stage="review_plan",
+            goal_contract={"approval_status": "draft"},
+        )
+        set_route(self.state, "completion", "claude", "claude-fable-5-2")
+        self.state["stages"].append(
+            {
+                "stage": "draft_plan",
+                "role": "planner",
+                "model": "gemini-4-hydrogen",
+                "launch_route": {"engine": "opencode", "provider": "agy", "model": "gemini-4-hydrogen"},
+                "finished_at": "2026-12-03T05:55:00Z",
+                "exit_code": 0,
+            }
+        )
+        blocking_probe(self.state, ["plan_reviewer"])
+
+        self.assertTrue(self.recover())
+        self.assert_moves(self.state, ["plan_reviewer"], "codex", "claude", "claude-fable-5-2")
+        self.assertNotIn("gemini-4-neon", [route["model"] for route in self.state["settings"]["roles"].values()])
+        self.assertEqual(("RUNNING", "PLANNING"), (self.state["status"], self.state["phase"]))
+
+    def test_probe_covering_an_inherited_role_finishes_recovery_without_a_duplicate_assignment(self):
+        # F-215ddd5567: when a shared billing probe covers both a parent role and its materialized inherited child
+        # (e.g. ('architect', 'completion', 'plan_reviewer') at next_stage='builder', or ('resolver', 'task_planner')
+        # at next_stage='orchestrator'), moving the parent moves the child via inherited_routes and completes recovery.
+        self.state.update(phase="EXECUTING", next_stage="builder")
+        set_route(self.state, "architect", "codex", "gpt-6.2-sol")
+        self.tools["codex"] = facade("codex", {"plan_reviewer": "gpt-6.2-sol", "completion": "gpt-6.2-sol"})
+        self.tools["codex"]._config = {"auth": {}}
+        self.assertFalse(quota_route.derived_overridden(self.state, "architect"))
+        ((_, routes, _),) = preflight._billing_groups(self.runtime, self.state["settings"], self.root)
+        covered = tuple(sorted(preflight.due(routes, "builder")))
+        self.assertEqual(("architect", "completion", "plan_reviewer"), covered)
+        blocking_probe(self.state, roles=covered)
+
+        self.assertTrue(self.recover())
+        self.assertEqual({role: ("agy", "gemini-4-neon") for role in covered}, route_pairs(self.state, *covered))
+        self.assertEqual(["completion", "plan_reviewer"], [event["role"] for event in assignments(self.state)])
+        reviewer_event = next(event for event in assignments(self.state) if event["role"] == "plan_reviewer")
+        self.assertIn("architect", reviewer_event["inherited_routes"])
+        self.assertIsNone(
+            quota_route.stopped_attempt(
+                {**self.state, "status": "PAUSED_BUDGET"}, failure_status=support.failure_status
+            )
+        )
+
+        # Also cover ('resolver', 'task_planner'), where 'resolver' sorts ahead of 'task_planner' in ROLES.
+        self.installed = {"codex", "claude"}
+        self.tools["claude"] = facade("claude", {**TOOLS["claude"].DEFAULT_MODELS, "task_planner": "claude-opus-5-5"})
+        self.state = probe_run(phase="EXECUTING")
+        self.state["next_stage"] = "orchestrator"
+        self.state["settings"]["roles"].pop("plan_reviewer")
+        self.state["settings"]["transport_identities"].pop("role:plan_reviewer")
+        set_route(self.state, "completion", "claude", "claude-fable-5-2")
+        for role in ("task_planner", "resolver"):
+            set_route(self.state, role, "codex", "gpt-6.1-terra")
+        blocking_probe(self.state, roles=("resolver", "task_planner"), model="gpt-6.1-terra")
+
+        self.assertTrue(self.recover())
+        self.assertEqual(
+            {"task_planner": ("claude", "claude-opus-5-5"), "resolver": ("claude", "claude-opus-5-5")},
+            route_pairs(self.state, "task_planner", "resolver"),
+        )
+        self.assertEqual(["task_planner"], [event["role"] for event in assignments(self.state)])
+        self.assertIn("resolver", assignments(self.state)[0]["inherited_routes"])
 
 
 if __name__ == "__main__":

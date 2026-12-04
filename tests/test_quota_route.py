@@ -320,6 +320,51 @@ class QuotaRouteTests(unittest.TestCase):
                 self.probe(state, status=status, blocking=blocking)
                 self.assertIsNone(self.stopped(state))
 
+    def test_ac2_a_probe_covers_its_mapped_role_or_every_role_it_named(self):
+        for stage, named, expected in (
+            ("draft_plan", ["plan_reviewer", "completion"], ["plan_reviewer", "completion"]),
+            ("tester", ["completion", "builder"], ["completion", "builder"]),
+            ("tester", ["completion", "tester"], ["tester"]),
+            ("draft_plan", ["completion", "planner"], ["planner"]),
+            ("orchestrator", ["completion", "builder"], ["completion", "builder"]),
+        ):
+            with self.subTest(stage=stage, named=named):
+                state = self.state()
+                state["settings"]["joint_planning"] = True
+                state["settings"]["roles"].update({role: {"model": "gpt-5.6-sol"} for role in named})
+                self.probe(state, roles=named)
+                state["next_stage"] = stage
+                stopped = self.stopped(state)
+                self.assertIsNotNone(stopped)
+                self.assertEqual(("preflight", "PAUSED_BUDGET"), (stopped["kind"], stopped["pause_status"]))
+                self.assertEqual(expected, stopped.get("roles"))
+                self.assertEqual(expected[0], stopped["role"])
+                if stage == "draft_plan" and expected[0] == "plan_reviewer":
+                    self.assertEqual("route-plan_reviewer", quota_route.question(state, stopped)["id"])
+
+    def test_ac18_a_review_stage_probe_stops_only_the_role_that_launches_it(self):
+        for stage, named, expected in (
+            ("review_plan", ["plan_reviewer", "completion"], "plan_reviewer"),
+            ("finalize_plan", ["plan_reviewer", "completion"], "plan_reviewer"),
+            ("review_completion", ["completion", "plan_reviewer"], "completion"),
+            ("resolve", ["task_planner", "resolver"], "resolver"),
+        ):
+            with self.subTest(stage=stage):
+                state = self.state()
+                state["settings"].update(joint_planning=True, planning_flow="legacy")
+                state["settings"]["roles"].update(
+                    {
+                        role: {"model": "gpt-5.6-sol" if role in named else "gpt-6-astra"}
+                        for role in ("plan_reviewer", "completion", "task_planner", "resolver")
+                    }
+                )
+                self.probe(state, roles=named)
+                state["next_stage"] = stage
+                stopped = self.stopped(state)
+                self.assertIsNotNone(stopped)
+                self.assertEqual([expected], stopped.get("roles"))
+                self.assertEqual(expected, stopped["role"])
+
     def test_validate_accepts_another_model_and_refuses_launch_violations(self):
         state = self.state()
         self.validate(state, "gpt-6-luna")

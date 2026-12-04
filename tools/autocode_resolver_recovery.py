@@ -56,6 +56,7 @@ try:
     from . import autocode_support as support
     from . import autocode_time_left as time_left
     from . import autocode_tool_containment as containment
+    from . import autocode_tool_update as tool_update
     from . import autocode_util as util
 except ImportError:
     import autocode_acceptance_test_repair as acceptance_test_repair
@@ -87,6 +88,7 @@ except ImportError:
     import autocode_support as support
     import autocode_time_left as time_left
     import autocode_tool_containment as containment
+    import autocode_tool_update as tool_update
     import autocode_util as util
 
 
@@ -220,7 +222,26 @@ def _bound_settings(state: RunState, ceilings, *, derived=False, copied=True):
     # (``copied=False``) bound the copy as it stood.
     settings = state.get("settings", {})
     if copied:
-        settings = _uninherited_resolver(state, settings)
+        resolver_events = [
+            row
+            for row in quota_route.assignments(state)
+            if row.get("role") == "resolver" and row.get("actor") == "runner"
+        ]
+        if resolver_events:
+            without_resolver = [
+                row
+                for row in state.get("user_events") or []
+                if not (
+                    isinstance(row, dict)
+                    and row.get("kind") == quota_route.KIND
+                    and row.get("role") == "resolver"
+                    and row.get("actor") == "runner"
+                )
+            ]
+            unmoved = quota_route.unassigned({"user_events": resolver_events}, settings)
+            settings = _uninherited_resolver({**state, "user_events": without_resolver, "settings": unmoved}, unmoved)
+        else:
+            settings = _uninherited_resolver(state, settings)
     settings = retry_route.unassigned(state, settings)
     # The launch-boundary fit and its probe evidence describe how an effort was derived, not the
     # source, task or scope a held recovery acts on: another role's first launch must not stale it.
@@ -288,19 +309,20 @@ def _holds(saved, state: RunState, revision):
     each route of the Builder lane's own escalation (``_escalated``).
     """
     current = _binding(state, revision)
-    for located in (state, *_relocated(state)):
-        for candidate in _escalated(located):
-            for copied in (True, False):
-                if saved == {
-                    **current,
-                    "settings_hash": util.digest(_bound_settings(candidate, _CEILINGS, copied=copied)),
-                } or saved == {
-                    **current,
-                    "settings_hash": util.digest(
-                        _bound_settings(candidate, _EARLIER_CEILINGS, derived=True, copied=copied)
-                    ),
-                }:
-                    return True
+    for updated in (state, *_before_tool_updates(state)):
+        for located in (updated, *_relocated(updated)):
+            for candidate in _escalated(located):
+                for copied in (True, False):
+                    if saved == {
+                        **current,
+                        "settings_hash": util.digest(_bound_settings(candidate, _CEILINGS, copied=copied)),
+                    } or saved == {
+                        **current,
+                        "settings_hash": util.digest(
+                            _bound_settings(candidate, _EARLIER_CEILINGS, derived=True, copied=copied)
+                        ),
+                    }:
+                        return True
     return False
 
 
@@ -353,6 +375,54 @@ def _escalated(state: RunState):
         for role, (model, effort) in lane.items():
             moved["roles"][role].update(model=model, reasoning_effort=effort)
         yield {**state, "settings": moved}
+
+
+def _before_tool_updates(state: RunState):
+    """``state`` as bound before each recorded version-only tool update (``autocode_tool_update``, #4473)."""
+    updates = (state.get("settings") or {}).get(tool_update.KEY)
+    if not isinstance(updates, list) or not updates:
+        return
+    cursor = copy.deepcopy(state)
+    while cursor["settings"].get(tool_update.KEY):
+        entry = cursor["settings"][tool_update.KEY].pop()
+        if not cursor["settings"][tool_update.KEY]:
+            cursor["settings"].pop(tool_update.KEY)
+        if not isinstance(entry, dict):
+            continue
+        tool_name, before_ver, after_ver = entry.get("tool"), entry.get("from"), entry.get("to")
+        if not isinstance(tool_name, str) or not isinstance(after_ver, str):
+            continue
+        at = entry.get("at") if isinstance(entry.get("at"), str) else ""
+        settings = cursor["settings"]
+        wrappers = [
+            settings.get("transport_identity"),
+            *((settings.get("transport_identities") or {}).values()),
+            (settings.get("stuck_investigation") or {}).get("transport"),
+        ]
+        for event in cursor.get("user_events") or ():
+            if not isinstance(event, dict) or event.get("kind") != quota_route.KIND:
+                continue
+            if at and isinstance(event.get("at"), str) and event["at"] < at:
+                continue
+            raw_transport = event.get("transport")
+            transport = raw_transport if isinstance(raw_transport, dict) else {}
+            from_binding = transport.get("from")
+            to_binding = transport.get("to")
+            wrappers.extend(
+                (
+                    from_binding.get("identity") if isinstance(from_binding, dict) else None,
+                    to_binding.get("identity") if isinstance(to_binding, dict) else None,
+                    event.get("investigator_transport_before"),
+                )
+            )
+            for child in (event.get("inherited_routes") or {}).values():
+                if isinstance(child, dict) and isinstance(child.get("transport_identity"), dict):
+                    wrappers.extend((child["transport_identity"].get("from"), child["transport_identity"].get("to")))
+        for item in wrappers:
+            ident = item.get("identity") if isinstance(item, dict) and isinstance(item.get("identity"), dict) else item
+            if isinstance(ident, dict) and ident.get("engine") == tool_name and ident.get("version") == after_ver:
+                ident["version"] = before_ver
+        yield copy.deepcopy(cursor)
 
 
 def _relocated(state: RunState):

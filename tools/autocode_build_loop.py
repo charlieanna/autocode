@@ -220,6 +220,23 @@ def run(runner, args, state: RunState, state_path, run_dir, workspace, *, checko
         if calls := planning_calls.reached(current):
             raise support.Paused(planning_calls.STATUS, planning_calls.stop_reason(*calls))
 
+    def check_models(current):
+        """The model access check; a quota stop moves its roles to another signed-in tool and checks again."""
+        while True:
+            try:
+                return model_preflight.check(
+                    runner,
+                    current,
+                    run_dir,
+                    workspace,
+                    checkpoint=lambda: runner.write_json(state_path, current),
+                    before_probe=before_probe,
+                    selection=(current.get("settings") or {}).get("route_selection"),
+                )
+            except support.Paused as error:
+                if not route_recovery.recover(runner, current, run_dir, workspace, error):
+                    raise
+
     def before_probe():
         consume_boundary(state)
         if (run_dir / "pause-requested").exists():
@@ -236,15 +253,7 @@ def run(runner, args, state: RunState, state_path, run_dir, workspace, *, checko
     else:
         try:
             check_tools(state)
-            model_preflight.check(
-                runner,
-                state,
-                run_dir,
-                workspace,
-                checkpoint=lambda: runner.write_json(state_path, state),
-                before_probe=before_probe,
-                selection=(state.get("settings") or {}).get("route_selection"),
-            )
+            check_models(state)
         except runner.orchestrator.LoopExit as stopped:
             return stopped.code
 
@@ -268,15 +277,7 @@ def run(runner, args, state: RunState, state_path, run_dir, workspace, *, checko
         if not check_storage(current):
             raise runner.orchestrator.LoopExit(2)
         if current.get("next_stage") in model_preflight.DEFERRED_STAGES:  # a deferred role's access, first (#1744)
-            model_preflight.check(
-                runner,
-                current,
-                run_dir,
-                workspace,
-                checkpoint=lambda: runner.write_json(state_path, current),
-                before_probe=before_probe,
-                selection=(current.get("settings") or {}).get("route_selection"),
-            )
+            check_models(current)
         native = getattr(runner, "native_calls", None)
         if native is not None:
             native.guard(current)
