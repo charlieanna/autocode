@@ -82,6 +82,16 @@ def branch_of(checkout) -> str | None:
     return head[len(prefix) :] if head.startswith(prefix) else None
 
 
+def own_branch(state: RunState) -> str | None:
+    """The branch of the run's own worktree (``task_branch`` of a run with a ``project_workspace``), else None.
+
+    One reading for the status view's ``worktree`` and a runs row's ``branch``, so the two cannot disagree."""
+    branch, project = state.get("task_branch"), state.get("project_workspace")
+    if isinstance(branch, str) and branch and isinstance(project, str) and project:
+        return branch
+    return None
+
+
 def where(state: RunState, workspace=None) -> dict | None:
     """Where this run changes files, as a person reads it: the status view's ``worktree`` (None before a workspace).
 
@@ -93,8 +103,8 @@ def where(state: RunState, workspace=None) -> dict | None:
         return None
     saved = state.get(KEY)
     record: dict = saved if isinstance(saved, dict) else {}
-    branch, project = state.get("task_branch"), state.get("project_workspace")
-    if isinstance(branch, str) and branch and isinstance(project, str) and project:
+    branch, project = own_branch(state), state.get("project_workspace")
+    if branch and isinstance(project, str):
         existing = bool(record.get("existing_branch"))
         whose = "your branch" if existing else "its own branch"
         return _place(

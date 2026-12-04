@@ -57,6 +57,14 @@ PR template asks for an entry here; a change without one is incomplete.
   against a scripted AutoCode (the real agent-step command line and MCP server, answering at once) and
   checks that the agent stops for the person's questions and plan, looks up repository facts, starts
   promptly and waits while a run works ([Agent conformance](docs/agent-conformance.md)).
+- **Carry a task across agent conversations without losing decisions (#4378).** `autocode agent-step runs [--show active|needs|all]`
+  and `autocode runs --json` rows now report each run's worktree `branch` and `approved_plan` (`{revision, approved_at}`),
+  task-worktree launch records live under the owning project so reads from either folder see the same working run,
+  MCP accepts listed worktree workspaces, re-sending an accepted plan approval returns `already_done` (exit 0, launching
+  nothing), stale plan tokens and refusals at agent-taken stops or exhausted recoveries answer in plain words without
+  raw CLI commands or tokens, and `tools/agent_conformance.py` adds nine cross-session conformance scenarios across
+  five behaviors (`export-csv-decisions`, `revise-then-approve`, `find-earlier-task`, `lost-approval`, `what-is-blocking`)
+  ([AutoCode inside your coding agent](docs/agent-step.md), [Agent conformance](docs/agent-conformance.md)).
 - **`autocode setup` offers to add AutoCode to Claude Code, Codex and Cursor (#4299).** In a terminal it lists
   the coding agents it finds and asks once before adding AutoCode's skill (`~/.claude/skills/autocode`,
   `~/.agents/skills/autocode`) and MCP server (`claude mcp add --scope user`, `codex mcp add`,

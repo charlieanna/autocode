@@ -27,6 +27,10 @@ import shlex
 import sys
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .autocode_run_state import RunState
 
 try:
     from . import autocode_attention as attention
@@ -43,6 +47,7 @@ try:
     from . import autocode_run_view as run_view
     from . import autocode_status_label as status_label
     from . import autocode_util as util
+    from . import autocode_worktree_choice as worktree_choice
 except ImportError:
     import autocode_attention as attention
     import autocode_attention_status as attention_status
@@ -58,6 +63,7 @@ except ImportError:
     import autocode_run_view as run_view
     import autocode_status_label as status_label
     import autocode_util as util
+    import autocode_worktree_choice as worktree_choice
 
 SCHEMA = 1
 # Buckets in display order; what a run needs decides which one it is in.
@@ -113,7 +119,17 @@ def unreadable(run_dir: Path, workspace: Path, reason: str) -> dict:
         "bucket": UNREADABLE,
         "availability": "unreadable",
         "reason": reason,
+        "branch": None,
+        "approved_plan": None,
     }
+
+
+def _approved_plan(state: RunState) -> dict | None:
+    """``{revision, approved_at}`` of the plan in force (the status view's ``approved_contract``), or None."""
+    approved = run_view.approved_contract(state)
+    if not approved:
+        return None
+    return {"revision": approved.get("revision"), "approved_at": approved.get("approved_at")}
 
 
 def title(task) -> str | None:
@@ -163,6 +179,8 @@ def _row(workspace: Path, run_dir: Path, now: float, changesets, *, checkpoint) 
                 "updated_at": starting.get("at"),
                 "ready_to_continue": False,
                 "next_command": None,
+                "branch": None,
+                "approved_plan": None,
             }
         reason = payload.get("message") or availability
         if not os.path.lexists(run_dir):
@@ -259,6 +277,10 @@ def _row(workspace: Path, run_dir: Path, now: float, changesets, *, checkpoint) 
         "reason": reason,
         "updated_at": updated_at,
         "changeset": (changesets or {}).get(str(run_dir.resolve())),
+        # The run's own worktree branch, and the plan in force ({revision, approved_at}): what a later
+        # conversation needs to tell the person which task this is and what they agreed to (#4378).
+        "branch": worktree_choice.own_branch(state),
+        "approved_plan": _approved_plan(state),
     }
 
 

@@ -9,7 +9,12 @@ advancing it to the next stop, to a detached process. The call returns at once, 
 The process runs the agent step's own drive (``autocode_agent_step --background-drive
 REQUEST``), which reaches the run only through the task-run interface. This module
 holds no AutoCode logic: it writes the request, starts the process, and reads three
-small files the step itself owns, under ``workspace/.autocode/agent-step``:
+small files the step itself owns, under ``PROJECT/.autocode/agent-step``, where PROJECT is
+``owning_project(workspace)``: the workspace itself, or for a task worktree
+(``P/.autocode/worktrees/NAME``) the project P that owns it. A run keeps the workspace it was started
+in; only where its launch records live is shared, so a read through the project or through the worktree
+finds the same launch. A record already filed under the workspace's own ``.autocode/agent-step`` (an
+older step, or a start made from a worktree) is read too, and the newer request wins:
 
     RUN.request.json  what to do, written before the process starts (the current launch_id)
     RUN.launch.json   the process id of that launch, written once it started
@@ -47,6 +52,16 @@ def fresh_run_dir(workspace: Path) -> Path:
     """A new run's directory: an immediate child of the workspace's runs, as the task-run start requires."""
     stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
     return workspace / RUNS / f"{stamp}-agent-{secrets.token_hex(3)}"
+
+
+def owning_project(folder: Path) -> Path:
+    """The project that owns ``folder``'s launch records: P for a task worktree ``P/.autocode/worktrees/NAME``
+    of a project whose ``.autocode`` exists, else ``folder`` itself."""
+    folder = Path(folder)
+    worktrees = folder.parent
+    if worktrees.name == "worktrees" and worktrees.parent.name == ".autocode" and worktrees.parent.is_dir():
+        return worktrees.parent.parent
+    return folder
 
 
 def launch(workspace: Path, run_dir: Path, request: dict, argv: list[str], env: dict[str, str], spawn: Spawn) -> str:
@@ -100,12 +115,12 @@ def read_request(path: Path) -> dict:
     request = _read(path)
     if not request.get("launch_id"):
         raise ValueError(f"{path} holds no agent-step request")
-    return request
+    return {**request, "records": str(path.parent)}
 
 
 def finish(request: dict, outcome: dict) -> None:
     """The launch's own process records how it ended."""
-    folder = _folder(Path(request["workspace"]))
+    folder = Path(request["records"]) if request.get("records") else _folder(Path(request["workspace"]))
     _write(
         _path(folder, Path(request["run_dir"]), "result"),
         {**outcome, "launch_id": request["launch_id"], "finished_at": time.time()},
@@ -134,17 +149,60 @@ def _same_workspace_run(workspace: Path, recorded: object, run_dir: Path) -> boo
     return _in_workspace_runs(workspace, recorded_path) and _in_workspace_runs(workspace, run_dir)
 
 
-def state(workspace: Path, run_dir: Path) -> dict | None:
-    """The latest launch for ``run_dir``: ``{state, operation, error}``, or None when the step launched none."""
-    folder = workspace / RECORDS
-    request = _read(_path(folder, run_dir, "request"))
-    launch_id = request.get("launch_id")
-    if (
-        not launch_id
-        or request.get("workspace") != str(workspace)
-        or not _same_workspace_run(workspace, request.get("run_dir"), run_dir)
-    ):
+def _folders(workspace: Path) -> list[Path]:
+    """The folders ``workspace``'s launch records are read from: its owning project's, then its own."""
+    return list(dict.fromkeys([owning_project(workspace) / RECORDS, workspace / RECORDS]))
+
+
+def _same_project(workspace: Path, recorded: object) -> bool:
+    return isinstance(recorded, str) and bool(recorded) and owning_project(Path(recorded)) == owning_project(workspace)
+
+
+def _find(workspace: Path, run_dir: Path, *, seen: set[Path] | None = None) -> tuple[Path, dict] | None:
+    """The records folder and request of the newest launch for ``run_dir`` that belongs to ``workspace``'s project."""
+    owner = owning_project(workspace)
+    best: tuple[float, Path, dict] | None = None
+    for folder in _folders(workspace):
+        resolved_folder = folder.resolve()
+        if seen is not None:
+            if resolved_folder in seen:
+                continue
+            seen.add(resolved_folder)
+        path = _path(folder, run_dir, "request")
+        request = _read(path)
+        if (
+            not request.get("launch_id")
+            or not _same_project(workspace, request.get("workspace"))
+            or not _same_workspace_run(owner, request.get("run_dir"), run_dir)
+        ):
+            continue
+        try:
+            when = path.stat().st_mtime
+        except OSError:
+            continue
+        if best is None or when > best[0]:
+            best = (when, folder, request)
+    return None if best is None else (best[1], best[2])
+
+
+def requested_at(workspace: Path, run_dir: Path) -> float | None:
+    """When the newest launch for ``run_dir`` was requested, or None when the step launched none."""
+    found = _find(workspace, run_dir)
+    if found is None:
         return None
+    try:
+        return _path(found[0], run_dir, "request").stat().st_mtime
+    except OSError:
+        return None
+
+
+def state(workspace: Path, run_dir: Path, *, _seen: set[Path] | None = None) -> dict | None:
+    """The latest launch for ``run_dir``: ``{state, operation, error}``, or None when the step launched none."""
+    found_request = _find(workspace, run_dir, seen=_seen)
+    if found_request is None:
+        return None
+    folder, request = found_request
+    launch_id = request.get("launch_id")
     found = {"operation": request.get("operation"), "error": None}
     result = _read(_path(folder, run_dir, "result"))
     if result.get("launch_id") == launch_id:
@@ -189,11 +247,16 @@ def wait(
 
 def launched_runs(workspace: Path) -> list[Path]:
     """The run directories this step launched work for, including a start whose run is not saved yet."""
-    folder = workspace / RECORDS
-    if not folder.is_dir():
-        return []
-    named = (_read(path).get("run_dir") for path in sorted(folder.glob("*.request.json")))
-    return [Path(run_dir) for run_dir in named if run_dir]
+    paths = sorted(
+        (path for folder in _folders(workspace) if folder.is_dir() for path in folder.glob("*.request.json")),
+        key=lambda path: path.name,
+    )
+    named = (
+        request.get("run_dir")
+        for request in map(_read, paths)
+        if request.get("workspace") == str(workspace) or request.get("workspace") is None
+    )
+    return list(dict.fromkeys(Path(run_dir) for run_dir in named if run_dir))
 
 
 def working(workspace: Path) -> list[Path]:
@@ -231,7 +294,10 @@ def lost(workspace: Path | str | None, run_dir: Path | str | None) -> bool:
     if not run_dir:
         return False
     target = Path(run_dir).resolve()
-    return any((state(root, target) or {}).get("state") == "lost" for root in _candidate_roots(workspace, target))
+    seen: set[Path] = set()
+    return any(
+        (state(root, target, _seen=seen) or {}).get("state") == "lost" for root in _candidate_roots(workspace, target)
+    )
 
 
 def _alive(pid) -> bool:
@@ -261,7 +327,7 @@ def _zombie(pid: int) -> bool:
 
 
 def _folder(workspace: Path) -> Path:
-    folder = workspace / RECORDS
+    folder = owning_project(workspace) / RECORDS
     folder.mkdir(parents=True, exist_ok=True)
     return folder
 

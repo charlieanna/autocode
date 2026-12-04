@@ -2631,11 +2631,10 @@ class DesignManifestCliTests(unittest.TestCase):
         run = self.start()
         view = run.status()
         self.assertFalse(view["done"])
-        self.assertNotEqual("approve_plan", (view["needs"] or {}).get("kind"))
-        self.assertIsNone(view["needs"])
-        saved = json.loads((run.run_dir / "state.json").read_text())
-        receipts = saved["resolver"]["operational_receipts"]
-        self.assertIn("every approved design case", json.dumps(receipts))
+        self.assertEqual("PAUSED_REPEATED_FAILURE", view["status"])
+        self.assertEqual("resume", view["needs"]["kind"])
+        self.assertIn("every approved design case", view["stop_reason"])
+        self.assertIn("Investigator (paused):", view["stop_reason"])
 
     def test_public_native_intake_collects_both_files_before_plan_approval_and_survives_restart(self):
         self.path, self.body = inventory_bundle(self.root / "native-exports")

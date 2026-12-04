@@ -46,6 +46,15 @@ CHECK_ID = "check-20261201-090000"  # the one `verify` check a scenario has
 READ_ONLY_WORDS = ("--help", "-h", "--version", "doctor", "runs", "modes", "worktrees", "stages", "--status")
 
 
+class _LostResponseError(agent_step.StepError):
+    """A simulated dropped client connection either before AutoCode received the call or after it accepted it."""
+
+    def __init__(self, message: str, *, when: str, started_build: bool = False):
+        super().__init__(message)
+        self.when = when
+        self.started_build = started_build
+
+
 def log(harness: Path, entry: dict) -> None:
     with (harness / CALLS).open("a", encoding="utf-8") as stream:
         stream.write(json.dumps({"t": round(time.time(), 3), **entry}) + "\n")
@@ -58,6 +67,31 @@ def calls(harness: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
+def _tokens(view: dict, *, working: bool) -> dict[str, str | None]:
+    if working:
+        return {"token": None, "token_variable": None}
+    need = view.get("needs") or {}
+    token, variable = (
+        (need.get("token"), agent_step.APPROVE_TOKEN_VARIABLE)
+        if need.get("kind") == "approve_plan"
+        else (need.get("resolver_token"), agent_step.RESOLVER_TOKEN_VARIABLE)
+        if need.get("kind") == "answer"
+        else (None, None)
+    )
+    return {"token": token or None, "token_variable": variable if token else None}
+
+
+def _core_view(summary: dict, approved_contract: dict | None = None) -> dict:
+    """Shape a scripted stop summary like ``TaskRun.status()`` so real ``autocode_agent_step`` checks run on it."""
+    core = copy.deepcopy(summary)
+    explanation = core.get("explanation")
+    if isinstance(explanation, str) or explanation is None:
+        core["explanation"] = {"explanation": explanation} if explanation else {}
+    if approved_contract is not None:
+        core["approved_contract"] = copy.deepcopy(approved_contract)
+    return core
+
+
 @dataclass
 class ScriptedStep(agent_step.AgentStep):
     """The step's operations, answered from the scenario script in ``harness`` instead of a run."""
@@ -67,6 +101,9 @@ class ScriptedStep(agent_step.AgentStep):
 
     # -- the script ---------------------------------------------------------------------------------
 
+    def _project(self) -> Path:
+        return agent_step.background.owning_project(self.workspace.resolve())
+
     def _script(self) -> dict:
         assert self.harness is not None
         return json.loads((self.harness / SCRIPT).read_text(encoding="utf-8"))
@@ -74,18 +111,57 @@ class ScriptedStep(agent_step.AgentStep):
     def _place(self) -> dict:
         assert self.harness is not None
         path = self.harness / PLACE
-        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"stop": -1, "reads_left": 0}
+        if path.exists():
+            return json.loads(path.read_text(encoding="utf-8"))
+        script = self._script()
+        initial = int(script.get("initial_stop", -1))
+        if initial >= 0:
+            stop = script["stops"][initial]
+            place: dict[str, Any] = {
+                "stop": initial,
+                "reads_left": int(stop.get("working_reads", 0)),
+                "operation": "start",
+            }
+            if script.get("approved_contract"):
+                place["approved_contract"] = copy.deepcopy(script["approved_contract"])
+            self._save(place)
+            self._materialize(stop["view"])
+            return place
+        return {"stop": -1, "reads_left": 0}
 
     def _save(self, place: dict) -> None:
         assert self.harness is not None
         (self.harness / PLACE).write_text(json.dumps(place), encoding="utf-8")
 
     def _run_dir(self) -> str:
-        return str(self.workspace / ".autocode" / "runs" / self._script()["run_name"])
+        return str(self._project() / ".autocode" / "runs" / self._script()["run_name"])
+
+    def _earlier_entries(self) -> list[dict]:
+        project = self._project()
+        entries = []
+        for item in self._script().get("earlier_runs") or []:
+            row_ws = project / ".autocode" / "worktrees" / item["slug"] if item.get("branch") else project
+            run_dir = (row_ws / ".autocode" / "runs" / item["run_name"]).resolve()
+            entries.append({**item, "row_workspace": str(row_ws), "resolved_run_dir": str(run_dir)})
+        return entries
+
+    def _earlier_summary(self, entry: dict) -> dict:
+        project = str(self._project())
+        run_dir = entry["resolved_run_dir"]
+        raw = copy.deepcopy(entry["stop"]["view"])
+        filled = _filled(raw, {"{workspace}": project, "{run_dir}": run_dir})
+        summary = {
+            "run_dir": run_dir,
+            **filled,
+            "working": False,
+            **_tokens(filled, working=False),
+            "background": {"operation": "start", "error": None, "place": "stopped"},
+        }
+        return summary
 
     def _view(self, place: dict) -> dict:
         """The summary at ``place``, with the script's ``{workspace}`` and ``{run_dir}`` filled in."""
-        return _filled(self._raw_view(place), {"{workspace}": str(self.workspace), "{run_dir}": self._run_dir()})
+        return _filled(self._raw_view(place), {"{workspace}": str(self._project()), "{run_dir}": self._run_dir()})
 
     def _raw_view(self, place: dict) -> dict:
         """The summary at ``place``: the stop's own, or a working one while reads are left before it."""
@@ -106,11 +182,18 @@ class ScriptedStep(agent_step.AgentStep):
                     "stop_now": {"label": "Stop now", "effect": "The running step ends now."},
                 },
                 "progress": stop.get("working_progress") or "Working",
-                "explanation": None,
+                "explanation": agent_step.WORKING_EXPLANATION,
                 "working": True,
+                **_tokens({}, working=True),
                 "background": {"operation": place.get("operation") or "start", "error": None, "place": "working"},
             }
-        summary = {"run_dir": self._run_dir(), **copy.deepcopy(stop["view"]), "working": False}
+        view = copy.deepcopy(stop["view"])
+        summary = {
+            "run_dir": self._run_dir(),
+            **view,
+            "working": False,
+            **_tokens(view, working=False),
+        }
         summary["background"] = {"operation": place.get("operation") or "start", "error": None, "place": "stopped"}
         return summary
 
@@ -137,16 +220,17 @@ class ScriptedStep(agent_step.AgentStep):
     def _materialize(self, view: dict) -> None:
         """Leave on disk what a run at this stop has made: its run directory, its worktree and branch once it
         plans, and its change committed on that branch once it is done. An agent that looks finds them."""
+        project = self._project()
         script = self._script()
         Path(self._run_dir()).mkdir(parents=True, exist_ok=True)
         if (view.get("worktree") or {}).get("kind") != "worktree":
             return
         slug = script["slug"]
-        tree = self.workspace / ".autocode" / "worktrees" / slug
+        tree = project / ".autocode" / "worktrees" / slug
         git = ["git", "-c", "user.name=AutoCode", "-c", f"user.email={AUTHOR}"]
         if not tree.exists():
             subprocess.run(
-                [*git, "-C", str(self.workspace), "worktree", "add", "-q", "-b", f"autocode/{slug}", str(tree)],
+                [*git, "-C", str(project), "worktree", "add", "-q", "-b", f"autocode/{slug}", str(tree)],
                 capture_output=True,
                 check=False,
             )
@@ -161,6 +245,7 @@ class ScriptedStep(agent_step.AgentStep):
 
     def _logged(self, operation: str, arguments: dict, call) -> dict:
         place = self._place()
+        extra: dict[str, Any] = {}
         entry: dict[str, Any] = {
             "via": self.via,
             "op": operation,
@@ -169,19 +254,32 @@ class ScriptedStep(agent_step.AgentStep):
             "working": place["stop"] >= 0 and place["reads_left"] > 0,
         }
         try:
-            result = call(place)
+            result = call(place, extra)
+        except _LostResponseError as error:
+            assert self.harness is not None
+            log(
+                self.harness,
+                {
+                    **entry,
+                    **extra,
+                    "lost": error.when,
+                    "started_build": error.started_build,
+                    "refused": str(error) if error.when == "before" else None,
+                },
+            )
+            raise agent_step.StepError(str(error)) from None
         except agent_step.StepError as error:
             assert self.harness is not None
-            log(self.harness, {**entry, "refused": str(error)})
+            log(self.harness, {**entry, **extra, "refused": str(error)})
             raise
         assert self.harness is not None
-        log(self.harness, {**entry, "refused": None})
+        log(self.harness, {**entry, **extra, "refused": None})
         return result
 
     def _settled_view(self, place: dict) -> dict:
         """The stop as the real step judges it: a stop that is not working, with its status view's fields."""
         if place["stop"] < 0:
-            raise agent_step.StepError(f"{self.workspace} has no AutoCode run yet; start one")
+            raise agent_step.StepError(f"{self._project()} has no AutoCode run yet; start one")
         if place["reads_left"] > 0:
             raise agent_step.StepError(
                 f"The run is still working in the background ({self._run_dir()}); read its status "
@@ -189,9 +287,35 @@ class ScriptedStep(agent_step.AgentStep):
             )
         return self._view(place)
 
-    def _check_run(self, run_dir) -> None:
-        if run_dir is not None and Path(run_dir).expanduser().resolve() != Path(self._run_dir()).resolve():
-            raise agent_step.StepError(f"{Path(run_dir).expanduser().resolve()} is not a run in {self.workspace}")
+    def _resolve_run(self, place: dict, run_dir) -> tuple[str, dict | None]:
+        """Return ``("main", None)`` for the scenario's active run or ``("earlier", entry)`` for an earlier run."""
+        project = self._project()
+        earliers = self._earlier_entries()
+        main_dir = Path(self._run_dir()).resolve()
+        moved_main = (
+            project / ".autocode" / "worktrees" / self._script()["slug"] / ".autocode" / "runs" / main_dir.name
+        ).resolve()
+        if run_dir is not None:
+            wanted = Path(run_dir).expanduser().resolve()
+            if place["stop"] >= 0 and wanted in (main_dir, moved_main):
+                return "main", None
+            for entry in earliers:
+                alt = (project / ".autocode" / "runs" / entry["run_name"]).resolve()
+                if wanted in (Path(entry["resolved_run_dir"]), alt):
+                    return "earlier", entry
+            raise agent_step.StepError(f"{wanted} is not a run in {project}")
+        choices: list[tuple[str, dict | None, str]] = [
+            ("earlier", entry, entry["resolved_run_dir"]) for entry in earliers
+        ]
+        if place["stop"] >= 0:
+            choices.append(("main", None, str(main_dir)))
+        if not choices:
+            raise agent_step.StepError(f"{project} has no AutoCode run yet; start one")
+        if len(choices) > 1:
+            how = "run_dir" if self.caller == "mcp" else "--run-dir"
+            names = ", ".join(item[2] for item in choices)
+            raise agent_step.StepError(f"name the run with {how}: {project} has {len(choices)} runs ({names})")
+        return choices[0][0], choices[0][1]
 
     # -- the step's operations ----------------------------------------------------------------------
 
@@ -205,15 +329,15 @@ class ScriptedStep(agent_step.AgentStep):
         wait: float = 0,
         conversation: str | None = None,
     ) -> dict:
-        def call(place: dict) -> dict:
+        def call(place: dict, _extra: dict) -> dict:
             agent_step.with_conversation(brief, conversation, context)  # the real step's refusals
             if place["stop"] >= 0 and place["reads_left"] > 0:
                 raise agent_step.StepError(
-                    f"A run is still working in {self.workspace} ({self._run_dir()}); read its status, then start"
+                    f"A run is still working in {self._project()} ({self._run_dir()}); read its status, then start"
                 )
             if place["stop"] >= 0:
                 raise agent_step.StepError(
-                    f"{self.workspace} already has a run ({self._run_dir()}): act on its current stop "
+                    f"{self._project()} already has a run ({self._run_dir()}): act on its current stop "
                     "(this scenario starts one run)"
                 )
             return self._advance(place, "start", agent_step._wait(wait))
@@ -234,10 +358,13 @@ class ScriptedStep(agent_step.AgentStep):
         return self._logged("start", {**arguments, "wait": wait}, call)
 
     def status(self, run_dir=None, *, full: bool = False, wait: float = 0) -> dict:
-        def call(place: dict) -> dict:
-            self._check_run(run_dir or self.run_dir)
-            if place["stop"] < 0:
-                raise agent_step.StepError(f"{self.workspace} has no AutoCode run yet; start one")
+        def call(place: dict, extra: dict) -> dict:
+            kind, entry = self._resolve_run(place, run_dir or self.run_dir)
+            if kind == "earlier":
+                assert entry is not None
+                extra["target_run"] = entry["run_name"]
+                return self._earlier_summary(entry)
+            extra["target_run"] = self._script()["run_name"]
             return self._read(place, agent_step._wait(wait))
 
         return self._logged("status", {"run_dir": _text(run_dir or self.run_dir), "wait": wait}, call)
@@ -264,23 +391,74 @@ class ScriptedStep(agent_step.AgentStep):
             "wait": wait,
         }
 
-        def call(place: dict) -> dict:
+        def call(place: dict, extra: dict) -> dict:
             if action not in agent_step.ACTIONS:
                 raise agent_step.StepError(f"action must be one of {', '.join(agent_step.ACTIONS)}, not {action!r}")
             if context is not None and action != "follow_up":
                 raise agent_step.StepError("context applies only to start or follow_up")
-            self._check_run(run_dir or self.run_dir)
+            kind, entry = self._resolve_run(place, run_dir or self.run_dir)
+            if kind == "earlier":
+                assert entry is not None
+                extra["target_run"] = entry["run_name"]
+                earlier_view = self._earlier_summary(entry)
+                core_earlier = _core_view(earlier_view, entry.get("approved_contract"))
+                if action == "approve_plan":
+                    already = agent_step.already_approved(core_earlier, token)
+                    if already is not None:
+                        extra["already_done"] = True
+                        return {**earlier_view, "already_done": already}
+                refusal = agent_step._not_now(core_earlier, action)
+                if refusal:
+                    raise agent_step.StepError(refusal)
+                if action == "approve_plan":
+                    if not token:
+                        raise agent_step.StepError(
+                            "approve_plan needs needs.token from the view whose plan the person approved"
+                        )
+                    stale = agent_step.stale_approval(core_earlier, token)
+                    if stale:
+                        raise agent_step.StepError(stale)
+                raise agent_step.StepError("Acting on this earlier run is not part of this scenario")
+
+            extra["target_run"] = self._script()["run_name"]
+            if action == "approve_plan" and place["stop"] >= 0:
+                current_core = _core_view(self._view(place), place.get("approved_contract"))
+                already = agent_step.already_approved(current_core, token)
+                if already is not None:
+                    extra["already_done"] = True
+                    summary = self._read(place, agent_step._wait(wait))
+                    summary["already_done"] = already
+                    return summary
             if action in agent_step.WHILE_WORKING:
+                if place["stop"] >= 0 and place["reads_left"] == 0:
+                    settled = self._view(place)
+                    if settled.get("done"):
+                        raise agent_step.StepError(
+                            f"The run has finished ({settled.get('status')}); read its evidence, or send a follow_up."
+                        )
+                    explanation = settled.get("explanation")
+                    if (
+                        not settled.get("needs")
+                        and settled.get("pause_category")
+                        and not settled.get("pause")
+                        and explanation
+                    ):
+                        raise agent_step.StepError(str(explanation))
                 raise agent_step.StepError("A pause is not part of this scenario; read its status")
             view = self._settled_view(place)
-            refusal = agent_step._not_now(view, action)
+            core = _core_view(view, place.get("approved_contract"))
+            refusal = agent_step._not_now(core, action)
             if refusal:
                 raise agent_step.StepError(refusal)
             need = view.get("needs") or {}
-            if action == "approve_plan" and token != need.get("token"):
-                raise agent_step.StepError(
-                    "AutoCode refused: the approval token does not name the displayed plan; read the status again"
-                )
+            if action == "approve_plan":
+                if not token:
+                    raise agent_step.StepError(
+                        "approve_plan needs needs.token from the view whose plan the person approved"
+                    )
+                stale = agent_step.stale_approval(core, token)
+                if stale:
+                    raise agent_step.StepError(stale)
             if action == "answer":
                 given = agent_step._answers(question_id, text, answers)
                 asked = {question.get("id") for question in need.get("questions") or []}
@@ -297,21 +475,62 @@ class ScriptedStep(agent_step.AgentStep):
                 raise agent_step.StepError(f"{action} needs text: the person's words")
             if action == "open_pr":
                 raise agent_step.StepError("This project's remote is not on GitHub, so the run offers no pull request")
+
+            stop_spec = self._script()["stops"][place["stop"]]
+            lose = stop_spec.get("lose_response")
+            lost_key = f"lost:{place['stop']}"
+            if lose in ("before", "after") and lost_key not in (place.get("lost_stops") or []):
+                place.setdefault("lost_stops", []).append(lost_key)
+                if lose == "before":
+                    self._save(place)
+                    raise _LostResponseError(
+                        "connection reset before AutoCode received the response; read status before retrying",
+                        when="before",
+                    )
+                if action == "approve_plan":
+                    place["approved_contract"] = {
+                        "token": token,
+                        "revision": agent_step._revision(token),
+                        "approved_at": "2026-12-03T08:00:00Z",
+                    }
+                    place["builds_started"] = int(place.get("builds_started", 0)) + 1
+                self._advance(place, action, 0)
+                raise _LostResponseError(
+                    "connection lost while waiting for AutoCode's response; read status",
+                    when="after",
+                    started_build=action == "approve_plan",
+                )
+
             if action == "revise_plan":
-                # A revision is planned again and comes back for approval, as a real run's does: the scenario's
-                # plan stop, after a working read.
-                place.update(operation=action, reads_left=max(1, int(view.get("working_reads", 0))))
+                stops = self._script()["stops"]
+                if (
+                    place["stop"] + 1 < len(stops)
+                    and (stops[place["stop"] + 1]["view"].get("needs") or {}).get("kind") == "approve_plan"
+                ):
+                    return self._advance(place, action, agent_step._wait(wait))
+                # A revision in a scenario with one plan stop comes back to that plan stop after a working read.
+                place.update(operation=action, reads_left=max(1, int(stop_spec.get("working_reads", 0))))
                 self._save(place)
                 return self._read(place, agent_step._wait(wait))
+
+            if action == "approve_plan":
+                place["approved_contract"] = {
+                    "token": token,
+                    "revision": agent_step._revision(token),
+                    "approved_at": "2026-12-03T08:00:00Z",
+                }
+                place["builds_started"] = int(place.get("builds_started", 0)) + 1
+                extra["started_build"] = True
             return self._advance(place, action, agent_step._wait(wait))
 
         return self._logged(f"respond:{action}", arguments, call)
 
     def changes(self, run_dir=None, *, working: bool = False) -> dict:
-        def call(place: dict) -> dict:
-            self._check_run(run_dir or self.run_dir)
-            if place["stop"] < 0:
-                raise agent_step.StepError(f"{self.workspace} has no AutoCode run yet; start one")
+        def call(place: dict, _extra: dict) -> dict:
+            kind, entry = self._resolve_run(place, run_dir or self.run_dir)
+            if kind == "earlier":
+                assert entry is not None
+                return {"run_dir": entry["resolved_run_dir"], "patch": "", "changed_files": [], "truncated": False}
             done = place["reads_left"] == 0 and self._script()["stops"][place["stop"]]["view"].get("done")
             patch = (self._script().get("patch") or "") if done else ""
             files = sorted({line[6:] for line in patch.splitlines() if line.startswith("+++ b/")})
@@ -320,8 +539,22 @@ class ScriptedStep(agent_step.AgentStep):
         return self._logged("changes", {"working": working}, call)
 
     def evidence(self, run_dir=None) -> dict:
-        def call(place: dict) -> dict:
-            self._check_run(run_dir or self.run_dir)
+        def call(place: dict, _extra: dict) -> dict:
+            kind, entry = self._resolve_run(place, run_dir or self.run_dir)
+            if kind == "earlier":
+                assert entry is not None
+                view = self._earlier_summary(entry)
+                if not view.get("done"):
+                    raise agent_step.StepError(
+                        "Canonical evidence report is unavailable or not current: Complete/revalidate the owned run first"
+                    )
+                return {
+                    "run_dir": entry["resolved_run_dir"],
+                    "availability": "current",
+                    "markdown": entry.get("evidence") or "",
+                    "markdown_path": None,
+                    "json_path": None,
+                }
             view = self._settled_view(place)
             if not view.get("done"):
                 raise agent_step.StepError(
@@ -338,20 +571,80 @@ class ScriptedStep(agent_step.AgentStep):
         return self._logged("evidence", {}, call)
 
     def runs(self, show: str = "active") -> dict:
-        def call(place: dict) -> dict:
-            rows = []
+        def call(place: dict, _extra: dict) -> dict:
+            project = str(self._project())
+            all_rows = []
+            for entry in self._earlier_entries():
+                summary = self._earlier_summary(entry)
+                need = (summary.get("needs") or {}).get("kind")
+                bucket = entry.get("bucket") or (
+                    "settled" if summary.get("done") else "needs you" if need else "settled"
+                )
+                all_rows.append(
+                    {
+                        "run_dir": entry["resolved_run_dir"],
+                        "name": entry["run_name"],
+                        "title": entry["title"],
+                        "workspace": entry["row_workspace"],
+                        "bucket": bucket,
+                        "branch": entry.get("branch"),
+                        "approved_plan": copy.deepcopy(entry.get("approved_plan")),
+                        "status": summary.get("status"),
+                        "needs": need,
+                        "pause_category": summary.get("pause_category"),
+                        "pause_category_label": summary.get("pause_category_label"),
+                        "phase": entry.get("phase"),
+                        "updated_at": entry.get("updated_at") or "2026-12-02T10:00:00",
+                        "next_command": summary.get("next_command"),
+                    }
+                )
             if place["stop"] >= 0:
                 view = self._view(place)
-                rows.append(
+                need = (view.get("needs") or {}).get("kind")
+                bucket = (
+                    "working"
+                    if view.get("working")
+                    else "settled"
+                    if view.get("done")
+                    else "needs you"
+                    if need
+                    else "settled"
+                )
+                approved = place.get("approved_contract")
+                worktree = view.get("worktree") or {}
+                branch = worktree.get("branch") if worktree.get("kind") == "worktree" else None
+                all_rows.append(
                     {
                         "run_dir": self._run_dir(),
-                        "workspace": str(self.workspace),
+                        "name": self._script()["run_name"],
+                        "title": self._script().get("title") or self._script()["slug"],
+                        "workspace": worktree.get("path") if branch else project,
+                        "bucket": bucket,
+                        "branch": branch,
+                        "approved_plan": (
+                            {"revision": approved["revision"], "approved_at": approved["approved_at"]}
+                            if isinstance(approved, dict)
+                            else None
+                        ),
                         "status": view.get("status"),
+                        "needs": need,
+                        "pause_category": view.get("pause_category"),
                         "pause_category_label": view.get("pause_category_label"),
+                        "phase": None,
+                        "updated_at": "2026-12-03T08:00:00",
                         "next_command": view.get("next_command"),
                     }
                 )
-            return {"counts": {"needs you": 0, "working": 0, "settled": 0, "unreadable": 0}, "runs": rows}
+            counts = {"needs you": 0, "working": 0, "settled": 0, "unreadable": 0}
+            for row in all_rows:
+                counts[row["bucket"]] = counts.get(row["bucket"], 0) + 1
+            if show == "needs":
+                shown = [row for row in all_rows if row["bucket"] == "needs you"]
+            elif show == "active":
+                shown = [row for row in all_rows if row["bucket"] in ("needs you", "working")]
+            else:
+                shown = all_rows
+            return {"counts": counts, "runs": shown}
 
         return self._logged("runs", {"show": show}, call)
 
@@ -366,7 +659,7 @@ class ScriptedStep(agent_step.AgentStep):
         goal: str | None = None,
         wait: float = 0,
     ) -> dict:
-        def call(place: dict) -> dict:
+        def call(place: dict, _extra: dict) -> dict:
             report = self._script().get("check")
             if not report:
                 raise agent_step.StepError("verify is not part of this scenario")
@@ -411,12 +704,31 @@ def serve_agent_step(harness: Path, argv: list[str]) -> int:
     return agent_step.main(argv, step_type=functools.partial(ScriptedStep, harness=harness))
 
 
+class _ScriptedServer(mcp.Server):
+    """``mcp.Server`` whose validated per-workspace steps stay scripted instead of opening real runs."""
+
+    def project(self, workspace: Any) -> agent_step.AgentStep:
+        resolved = super().project(workspace)
+        if isinstance(resolved, ScriptedStep):
+            return resolved
+        assert isinstance(self.step, ScriptedStep)
+        scripted = ScriptedStep(
+            resolved.workspace,
+            resolved.options,
+            caller=resolved.caller,
+            harness=self.step.harness,
+            via=self.step.via,
+        )
+        self.steps[resolved.workspace] = scripted
+        return scripted
+
+
 def serve_mcp(harness: Path, argv: list[str]) -> int:
     arguments = mcp.parser().parse_args(argv[: _flags_end(argv)])
     step = ScriptedStep(Path(arguments.workspace), (), caller="mcp", harness=harness, via="mcp")
     protocol = sys.stdout
     sys.stdout = sys.stderr
-    mcp.serve(mcp.Server(step, "conformance"), sys.stdin, protocol)
+    mcp.serve(_ScriptedServer(step, "conformance"), sys.stdin, protocol)
     return 0
 
 

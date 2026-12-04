@@ -338,6 +338,37 @@ TRACE_ROWS = (
 )
 
 
+def _default_for(schema: Any) -> Any:
+    """The empty value of a schema's type: what a stage that does not write a required field reports."""
+    if not isinstance(schema, dict):
+        return ""
+    if schema.get("enum"):
+        return schema["enum"][0]
+    kind = schema.get("type")
+    if isinstance(kind, list):
+        if "null" in kind:
+            return None
+        kind = next((k for k in kind if k != "null"), kind[0] if kind else "string")
+    if kind == "object" or (kind is None and "properties" in schema):
+        value: dict[str, Any] = {}
+        _fill_required(value, schema)
+        return value
+    return {"array": [], "integer": 0, "number": 0, "boolean": False, "null": None}.get(str(kind), "")
+
+
+def _fill_required(report: Any, schema: Any) -> None:
+    """Add each property the schema requires that the report lacks; never change a value already written."""
+    if not isinstance(report, dict) or not isinstance(schema, dict):
+        return
+    props = schema.get("properties") or {}
+    for name in schema.get("required") or []:
+        if name not in report:
+            report[name] = _default_for(props.get(name))
+    for name, value in report.items():
+        if isinstance(value, dict) and isinstance(props.get(name), dict):
+            _fill_required(value, props[name])
+
+
 def _planning_contract(repair_error: str = "") -> dict:
     body = _contract()
     body["initial_task"] = {
@@ -1136,7 +1167,24 @@ def main() -> int:
             "assistant_reply": "Offline fixture: interpreted the reply to the displayed decision.",
         }
     output = Path(sys.argv[sys.argv.index("-o") + 1])
+    if isinstance(report.get("requirement_trace"), list) and not (
+        stage == "finalize_plan" and "retain_contract" in (report.get("contract") or {})
+    ):
+        # Trace every packet row this fixture or a test amendment did not trace itself.
+        traced = {row.get("requirement_id") for row in report["requirement_trace"] if isinstance(row, dict)}
+        for row in data.get("requirement_trace_rows") or []:
+            rid = row.get("requirement_id") if isinstance(row, dict) else None
+            if rid and rid not in traced:
+                report["requirement_trace"].extend(_trace((rid, "C1")))
+                traced.add(rid)
+    wire = schema
+    if "repair_report" in (wire.get("properties") or {}):
+        branches = (wire["properties"]["repair_report"] or {}).get("anyOf") or []
+        wire = branches[1] if len(branches) == 2 else {}
+    # The stage's own semantic defaults first; the generic fill only completes what is still missing.
     _conform_ledger(report, properties, f"{_real_sources[0]}:1" if _real_sources else "")
+    if "gate_kind" not in (data.get("message") or {}):
+        _fill_required(report, wire)
     output.write_text(json.dumps(report))
     print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 10}}), flush=True)
     return 0

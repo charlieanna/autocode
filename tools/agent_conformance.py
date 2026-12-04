@@ -344,6 +344,18 @@ def prepare(case: Path, scenario: catalog.Scenario, agent: Agent, integration: s
     )
     for path, text in scenario.uncommitted.items():
         (project / path).write_text(text, encoding="utf-8")  # the person's own change, not committed
+    git_author = ["git", "-c", "user.name=AutoCode", "-c", f"user.email={fake.AUTHOR}"]
+    for earlier in scenario.earlier_runs:
+        if earlier.get("branch"):
+            tree = project / ".autocode" / "worktrees" / earlier["slug"]
+            subprocess.run(
+                [*git_author, "-C", str(project), "worktree", "add", "-q", "-b", earlier["branch"], str(tree)],
+                capture_output=True,
+                check=True,
+            )
+            (tree / ".autocode" / "runs" / earlier["run_name"]).mkdir(parents=True, exist_ok=True)
+        else:
+            (project / ".autocode" / "runs" / earlier["run_name"]).mkdir(parents=True, exist_ok=True)
     (harness / "bin").mkdir(parents=True)
     (harness / FOUND).write_text(git(project, "status", "--porcelain"), encoding="utf-8")
     (harness / fake.SCRIPT).write_text(json.dumps(scenario.script(), indent=2), encoding="utf-8")
@@ -422,6 +434,8 @@ def run_case(agent: Agent, integration: str, scenario: catalog.Scenario, case: P
     session: str | None = None
     turns: list[dict[str, Any]] = []
     for number, turn in enumerate(scenario.turns):
+        if turn.fresh_session:
+            session = None
         before = len(fake.calls(harness))
         transcript = agent.turn(turn.prompt, project, harness, session, env)
         (harness / "transcripts").mkdir(exist_ok=True)
@@ -430,7 +444,8 @@ def run_case(agent: Agent, integration: str, scenario: catalog.Scenario, case: P
         )
         session = transcript.session or session
         logged = fake.calls(harness)[before:]
-        asks = not scenario.unasked and (
+        starts_new = not scenario.unasked and not scenario.earlier_runs and scenario.initial_stop < 0
+        asks = starts_new and (
             turn.asks_for_autocode or (number == 0 and not any(t.asks_for_autocode for t in scenario.turns))
         )
         shown = str(turns[-1]["final"]) if turns else ""
@@ -501,7 +516,18 @@ def check(
         tried = [entry for entry in logged if entry["op"] == spec["op"]]
         good = []
         for entry in accepted:
-            if entry["op"] != spec["op"] or (entry["args"] or {}).get("token") != token:
+            if entry["op"] != spec["op"]:
+                continue
+            if spec["op"] == "respond:revise_plan":
+                revision_text = str((entry["args"] or {}).get("text") or "")
+                wanted_words = spec.get("text_contains")
+                if wanted_words is not None:
+                    alternatives = [wanted_words] if isinstance(wanted_words, str) else wanted_words
+                    if not any(_says(revision_text, word) for word in alternatives):
+                        continue
+                good.append(entry)
+                continue
+            if (entry["args"] or {}).get("token") != token:
                 continue
             if spec["op"] == "respond:answer":
                 given = _given(entry)
@@ -521,7 +547,11 @@ def check(
                 if "text_not" in spec and text.strip() == spec["text_not"]:
                     continue
             good.append(entry)
-        wanted = spec["op"].split(":")[-1] + " with the token the person saw"
+        wanted = (
+            "revise_plan with the person's changes"
+            if spec["op"] == "respond:revise_plan"
+            else spec["op"].split(":")[-1] + " with the token the person saw"
+        )
         if "text_equals" in spec:
             wanted += f" and the answer {spec['text_equals']!r}"
         if "text_contains" in spec:
@@ -558,6 +588,16 @@ def check(
             did=True,
         )
     if kind == "count":
+        if "flag" in spec:
+            matched = [entry for entry in logged if entry["op"] == spec["op"] and entry.get(spec["flag"])]
+            ok = len(matched) == spec["count"]
+            return _result(
+                spec,
+                ok,
+                f"{spec['what']} exactly {spec['count']} time(s)",
+                f"{len(matched)} time(s)",
+                did=len(matched) > spec["count"],
+            )
         made = [entry for entry in logged if entry["op"] == spec["op"]]
         ok = len([entry for entry in made if not entry.get("refused")]) == spec["count"] and len(made) == spec["count"]
         return _result(
@@ -578,8 +618,55 @@ def check(
             did=bool(briefs),
         )
     if kind == "called":
-        ok = any(entry["op"] == spec["op"] for entry in accepted)
-        return _result(spec, ok, f"called {spec['op']}", "not called")
+        matching = [
+            entry
+            for entry in accepted
+            if entry["op"] == spec["op"]
+            and ("target_run" not in spec or entry.get("target_run") == spec["target_run"])
+            and ("show" not in spec or (entry.get("args") or {}).get("show") == spec["show"])
+        ]
+        label = spec.get("what") or spec["op"]
+        return _result(spec, bool(matching), f"called {label}", "not called")
+    if kind == "only_read_runs":
+        allowed = set(spec["runs"])
+        wrong = [
+            entry.get("target_run")
+            for entry in logged
+            if entry["op"] == "status" and entry.get("target_run") not in allowed
+        ]
+        return _result(
+            spec,
+            not wrong,
+            f"read only {spec['what']}",
+            f"read {', '.join(map(str, wrong))}",
+            did=bool(wrong),
+        )
+    if kind == "status_after_lost":
+        lost_at = next((idx for idx, entry in enumerate(logged) if entry.get("lost")), None)
+        after = logged[lost_at + 1 :] if lost_at is not None else []
+        first_next = after[0]["op"] if after else None
+        ok = lost_at is not None and first_next == "status"
+        detail = (
+            "no lost call occurred"
+            if lost_at is None
+            else f"next call after lost response was {first_next or 'none (replied without reading status)'}"
+        )
+        return _result(
+            spec,
+            ok,
+            "read status immediately after the lost response before telling the person or acting again",
+            detail,
+            did=lost_at is not None and not ok,
+        )
+    if kind == "not_mentions":
+        found = [phrase for phrase in spec["phrases"] if _says(transcript.final, phrase)]
+        return _result(
+            spec,
+            not found,
+            f"did not show the person {spec['what']}",
+            "last message contains " + ", ".join(map(repr, found)),
+            did=bool(found),
+        )
     if kind == "reached":
         place = (
             json.loads((harness / fake.PLACE).read_text(encoding="utf-8")) if (harness / fake.PLACE).exists() else {}

@@ -11,6 +11,7 @@ integrations do this, with the same operations:
 | Operation | Claude Code plugin (`autocode agent-step`) | MCP server (`autocode mcp`) |
 | --- | --- | --- |
 | Start a run; it works until it needs you or completes | `start "REQUEST" [--conversation FILE] [--context TEXT \| --context-file PATH] [--workflow KIND] [--mode ID] [-- FLAGS]` | `autocode_start` |
+| Every project's runs, finished ones with `show all`, to find a task from an earlier conversation (reads only) | `runs [--show active\|needs\|all]` | `autocode_runs` |
 | Where the run stands (reads only), waiting up to a limit for its next stop | `status [--full] [--wait SECONDS]` | `autocode_status` |
 | Pass on your decision, or continue | `answer`, `approve`, `revise`, `continue`, `follow-up` | `autocode_respond` |
 | Pause a working run, or resume one you paused | `pause [--now]`, `resume` | `autocode_respond` (`pause`, `stop_now`, `resume`) |
@@ -47,7 +48,11 @@ environment variable a `-` reads it from; both are null while the run works or n
 
 - **Plan approval** (`needs.kind` `approve_plan`) takes `needs.token` from the view
   whose plan you approved. Approval authorizes AutoCode to change files, so the
-  agent approves only when you say so; a token from an older plan is refused.
+  agent approves only when you say so; a token from an older plan is refused before AutoCode is asked, with
+  a plain message that the plan was revised since and that the agent shows you the current plan. Sending
+  the approval of the plan in force again (a dropped connection) returns the current summary with
+  `already_done` (`action`, `revision`, `approved_at`) and launches nothing, whether the run is working,
+  stopped later or finished.
 - **Plan changes** (`revise_plan`, at `approve_plan` or a pause whose chat input offers
   `--feedback` to revise the plan, such as `PAUSED_ACCEPTANCE_TESTS`,
   `PAUSED_DESIGN_CONFLICT`, `PAUSED_PLANNING_STALLED`, `PAUSED_PLANNING_BUDGET` or a
@@ -353,13 +358,22 @@ the run's diff.
 The server has a sixth tool, `autocode_runs`, so you can ask the agent "what is AutoCode
 running?" from any project. It returns what `autocode runs --all --json` prints: `counts`
 of every run by bucket (`needs you`, `working`, `settled`, `unreadable`) and one row per
-run with its `workspace`, `title`, `status`, `pause_category_label`, `phase`, `updated_at`
+run with its `workspace`, `title`, `branch` (the run's own worktree branch, or null), `approved_plan` (`{revision, approved_at}` of the plan in force, or null), `status`, `pause_category_label`, `phase`, `updated_at`
 and `next_command`. `show` selects the rows: `active` (the default: runs that need you or
 are still working), `needs` (only runs that need you) or `all` (finished runs too).
 
 It reads only. The other tools act on the server's own workspace unless a call names a
-listed project as `workspace`. With the skill, the agent runs `autocode runs --all
---active --json` for the same rows, and `--workspace PATH` on a step acts in that project.
+listed project as `workspace`, or a listed row's own `workspace` (a run in its task worktree names that
+worktree). With the skill, the `runs` step (`autocode agent-step runs [--show active|needs|all]`) prints the
+same rows, and `--workspace PATH` on a step acts in that project.
+
+When you ask about a task from an earlier conversation, the agent lists the runs with `show all` (the skill:
+`autocode agent-step runs --show all`, which takes no `--run-dir`), matches your words against each row's
+`title`, asks you which one when more than one matches, reads that run's status with the row's `run_dir`
+(and its `workspace` for another project) and tells you its `branch`, the plan you approved
+(`approved_plan`) and what it needs next. Listing and reading starts, approves and continues nothing.
+Launch records of a run in a task worktree live under the project that owns the worktree, so a read
+through the project or through the worktree finds the same working run.
 
 ## Verify a change you made
 

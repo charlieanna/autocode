@@ -14,10 +14,10 @@ import time
 from pathlib import Path
 
 try:
-    from .autocode_subcommands import RUNS_NO_STAGE, STAGE_ACTIONS
+    from .autocode_subcommands import RUNS_NO_STAGE, STAGE_ACTIONS, SUBCOMMANDS
     from .autocode_util import Paused, read, redact
 except ImportError:
-    from autocode_subcommands import RUNS_NO_STAGE, STAGE_ACTIONS
+    from autocode_subcommands import RUNS_NO_STAGE, STAGE_ACTIONS, SUBCOMMANDS
     from autocode_util import Paused, read, redact
 
 try:
@@ -39,6 +39,7 @@ PROVIDER_VERBS = {"codex": "exec", "opencode": "run", "opencode.exe": "run"}
 # An agent polls `autocode agent-step status --run-dir RUN` a second after starting RUN; read as a runner,
 # that poll refused the start it was waiting for (#4357).
 CLIENT_COMMANDS = frozenset({"chat", "agent-step", "mcp"})
+CLIENT_MODULES = frozenset(SUBCOMMANDS[command] for command in CLIENT_COMMANDS)
 PROCESS_GONE = object()
 # Interpreter switches that take no value, so the next argument is still the script.
 PYTHON_FLAGS = re.compile(r"-[BbdEIiOPqRSsuv]+")
@@ -234,9 +235,13 @@ def not_a_runner(argv):
             return False
         while index < len(argv) and PYTHON_FLAGS.fullmatch(argv[index]):
             index += 1
+        if argv[index : index + 1] == ["-m"] and index + 1 < len(argv):
+            return argv[index + 1].removeprefix("autocode_cli.") in CLIENT_MODULES
         if index >= len(argv) or argv[index].startswith("-"):
             return False
         script = os.path.basename(argv[index])
+        if script.removesuffix(".py") in CLIENT_MODULES:
+            return True
         if script not in RUNNER_SCRIPTS:
             return not any(runner in script for runner in RUNNER_SCRIPTS)
     return False

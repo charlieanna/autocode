@@ -130,6 +130,22 @@ def hold_the_provider(test: unittest.TestCase, env: dict[str, str]) -> Path:
     return hold
 
 
+def count_provider_calls(test: unittest.TestCase, env: dict[str, str]):
+    """Count stage calls made to the offline fixture provider (``codex -o ...``)."""
+    provider = Path(env["PATH"].split(os.pathsep)[0]) / "codex"
+    counter = provider.parent / "provider-calls.log"
+    amendment = textwrap.dedent("""
+        with Path(os.environ["FIXTURE_CALL_COUNTER"]).open("a", encoding="utf-8") as _counter:
+            _counter.write(f"{stage}\\n")
+    """)
+    marker = '    output = Path(sys.argv[sys.argv.index("-o") + 1])'
+    source = provider.read_text(encoding="utf-8")
+    test.assertIn(marker, source)
+    provider.write_text(source.replace(marker, textwrap.indent(amendment, "    ") + "\n" + marker), encoding="utf-8")
+    env["FIXTURE_CALL_COUNTER"] = str(counter)
+    return lambda: len(counter.read_text(encoding="utf-8").splitlines()) if counter.exists() else 0
+
+
 def understanding(test: unittest.TestCase, asked: dict) -> dict:
     """The question a run started in the default mode asks first: does Requirements' understanding match (--spec-first)."""
     test.assertFalse(asked["working"], asked)
@@ -233,7 +249,9 @@ class SkillCommandLineTests(StepCommandLine):
         # Only the person's decisions, each against the token of the view they saw.
         refused = self.step("approve", "a-token", code=1)
         self.assertIn("person's to decide", refused.stderr)
-        self.assertIn(asked["next_command"], refused.stderr)
+        self.assertIn("autocode_respond", refused.stderr)
+        self.assertRegex(refused.stderr, r"\banswer\b")
+        self.assertNotIn(asked["next_command"], refused.stderr)
         stale = self.step("answer", question["id"], question["options"][0], "--token", "stale", code=1)
         self.assertIn("exact current AutoResolver request and token", stale.stderr)
         self.assertEqual(asked["needs"], self.summary("status")["needs"])
@@ -558,6 +576,167 @@ class SkillCommandLineTests(StepCommandLine):
         done = self.summary("approve", "-", "--wait", WAIT, env={revised["token_variable"]: revised["token"]})
         self.assertEqual(("TASK_COMPLETE", True, False), (done["status"], done["done"], done["working"]), done)
 
+    def test_ac13_cross_conversation_journey_agrees_across_step_mcp_and_cli(self):
+        import autocode_mcp as mcp
+
+        calls = count_provider_calls(self, self.env)
+        hold = self.hold_provider()
+
+        # Start, then poll status at once: working is true and nothing is refused.
+        started = self.summary_within(30, "start", BRIEF, "--", *FIXTURE_OPTIONS)
+        self.assertTrue(started["working"], started)
+        polled = self.summary_within(30, "status")
+        self.assertEqual((started["run_dir"], True), (polled["run_dir"], polled["working"]), polled)
+
+        hold.unlink()
+        plan_a = self.summary("status", "--run-dir", started["run_dir"], "--wait", WAIT)
+        self.assertEqual((False, "approve_plan"), (plan_a["working"], plan_a["needs"]["kind"]), plan_a)
+        token_a = plan_a["needs"]["token"]
+        run_1 = plan_a["run_dir"]
+        worktree_1 = in_own_worktree(self, plan_a, self.workspace)
+
+        # Revise plan A with "Sort by date instead" -> plan B with a new token.
+        plan_b = self.summary("revise", "Sort by date instead", "--run-dir", run_1, "--wait", WAIT)
+        self.assertEqual((False, "approve_plan"), (plan_b["working"], plan_b["needs"]["kind"]), plan_b)
+        token_b = plan_b["needs"]["token"]
+        self.assertNotEqual(token_a, token_b)
+        rev_a, rev_b = agent_step._revision(token_a), agent_step._revision(token_b)
+        self.assertIsNotNone(rev_a)
+        self.assertIsNotNone(rev_b)
+        self.assertGreater(rev_b, rev_a)
+
+        # A's token is refused as in item 3, with no CLI command/token, and plan B still waits.
+        stale = self.step("approve", token_a, "--run-dir", run_1, code=1).stderr
+        self.assertIn("earlier version", stale.lower())
+        self.assertRegex(stale, rf"\br{rev_a}\b")
+        self.assertRegex(stale, rf"\br{rev_b}\b")
+        self.assertIn("status", stale.lower())
+        for internal in ("approve plan exited", "--approve-goal", "AUTOCODE_APPROVE_GOAL_TOKEN"):
+            self.assertNotIn(internal, stale)
+        self.assertEqual(token_b, self.summary("status", "--run-dir", run_1)["needs"]["token"])
+
+        # status and continue while the plan waits change nothing (same token, zero provider calls).
+        before_reads = calls()
+        self.assertEqual(token_b, self.summary("status", "--run-dir", run_1)["needs"]["token"])
+        refused_continue = self.step("continue", "--run-dir", run_1, code=1).stderr
+        self.assertIn("person's to decide", refused_continue)
+        self.assertIn("autocode_respond", refused_continue)
+        self.assertNotIn(plan_b["next_command"], refused_continue)
+        self.assertEqual(token_b, self.summary("status", "--run-dir", run_1)["needs"]["token"])
+        self.assertEqual(before_reads, calls())
+
+        # Approve B, re-send B's approval while working and once finished, and verify one Builder stage ran.
+        hold.write_text("hold", encoding="utf-8")
+        approved = self.summary_within(30, "approve", token_b, "--run-dir", run_1)
+        self.assertTrue(approved["working"], approved)
+        repeat_working = self.summary_within(30, "approve", token_b, "--run-dir", run_1)
+        self.assertTrue(repeat_working["working"], repeat_working)
+        self.assertEqual(
+            ("approve_plan", rev_b),
+            (repeat_working["already_done"]["action"], repeat_working["already_done"]["revision"]),
+        )
+        self.assertTrue(repeat_working["already_done"]["approved_at"])
+        hold.unlink()
+
+        done = self.summary("status", "--run-dir", run_1, "--wait", WAIT)
+        self.assertEqual(("TASK_COMPLETE", True, False), (done["status"], done["done"], done["working"]), done)
+        repeat_done = self.summary("approve", token_b, "--run-dir", run_1)
+        self.assertEqual(repeat_working["already_done"], repeat_done["already_done"])
+        self.assertTrue(repeat_done["done"])
+
+        moved_1 = str(worktree_1 / ".autocode" / "runs" / Path(run_1).name)
+        events = [
+            json.loads(line)
+            for line in (Path(moved_1) / "activity.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        builders = [
+            entry for entry in events if entry.get("event") == "stage_started" and entry.get("stage") == "builder"
+        ]
+        self.assertEqual(1, len(builders), events)
+
+        # Start a second run in the same repository so a fresh conversation finds two runs.
+        second_brief = "Add a second greeting helper. " + BRIEF
+        plan_2 = self.summary("start", second_brief, "--wait", WAIT, "--", *FIXTURE_OPTIONS)
+        self.assertEqual((False, "approve_plan"), (plan_2["working"], plan_2["needs"]["kind"]), plan_2)
+        run_2 = plan_2["run_dir"]
+        worktree_2 = in_own_worktree(self, plan_2, self.workspace)
+        self.assertNotEqual(worktree_1, worktree_2)
+        moved_2 = str(worktree_2 / ".autocode" / "runs" / Path(run_2).name)
+
+        # Fresh conversation (no run_dir): runs lists both with title, branch and approved_plan; zero provider calls.
+        settled_calls = calls()
+        fresh_step = agent_step.AgentStep(self.workspace, env=self.env)
+        self.assertIsNone(fresh_step.run_dir)
+        listed_cli = self.summary("runs", "--show", "all")
+        listed_step = fresh_step.runs("all")
+        mcp_server = mcp.Server(agent_step.AgentStep(self.workspace, caller="mcp", env=self.env), "fresh")
+        mcp_runs = mcp_server.call("autocode_runs", {"show": "all"})["structuredContent"]
+        self.assertEqual(listed_cli["runs"], listed_step["runs"])
+        self.assertEqual(listed_step["runs"], mcp_runs["runs"])
+        by_dir = {row["run_dir"]: row for row in listed_step["runs"]}
+        self.assertEqual({moved_1, moved_2}, set(by_dir))
+        self.assertTrue(by_dir[moved_1]["title"])
+        self.assertEqual(done["worktree"]["branch"], by_dir[moved_1]["branch"])
+        self.assertEqual(
+            {"revision": rev_b, "approved_at": repeat_done["already_done"]["approved_at"]},
+            by_dir[moved_1]["approved_plan"],
+        )
+        self.assertTrue(by_dir[moved_2]["title"])
+        self.assertEqual(plan_2["worktree"]["branch"], by_dir[moved_2]["branch"])
+        self.assertIsNone(by_dir[moved_2]["approved_plan"])
+
+        step_1 = fresh_step.status(moved_1)
+        step_2 = fresh_step.status(moved_2)
+        mcp_1 = mcp_server.call("autocode_status", {"run_dir": moved_1, "workspace": by_dir[moved_1]["workspace"]})[
+            "structuredContent"
+        ]
+        mcp_2 = mcp_server.call("autocode_status", {"run_dir": moved_2, "workspace": by_dir[moved_2]["workspace"]})[
+            "structuredContent"
+        ]
+        self.assertEqual(settled_calls, calls(), "reading runs and status must launch zero provider calls")
+
+        # Compare run identity, approved revision, status and next action across agent-step, MCP and the public CLI.
+        env = {**os.environ, **self.env}
+        cli_runs = json.loads(
+            subprocess.check_output(
+                [*taskrun.AUTOCODE, "runs", "--workspace", str(self.workspace), "--json"], env=env, text=True
+            )
+        )
+        cli_by_dir = {row["run_dir"]: row for row in cli_runs["runs"]}
+        self.assertEqual(set(by_dir), set(cli_by_dir))
+        for run_dir, step_summary, mcp_summary in ((moved_1, step_1, mcp_1), (moved_2, step_2, mcp_2)):
+            cli_view = json.loads(
+                subprocess.check_output(
+                    [
+                        *taskrun.AUTOCODE,
+                        "--run-dir",
+                        run_dir,
+                        "--workspace",
+                        cli_by_dir[run_dir]["workspace"],
+                        "--status",
+                        "--json",
+                    ],
+                    env=env,
+                    text=True,
+                )
+            )["view"]
+            approved_contract = cli_view.get("approved_contract")
+            expected_approved = (
+                {"revision": approved_contract["revision"], "approved_at": approved_contract["approved_at"]}
+                if approved_contract
+                else None
+            )
+            self.assertEqual(expected_approved, by_dir[run_dir]["approved_plan"])
+            self.assertEqual(expected_approved, cli_by_dir[run_dir]["approved_plan"])
+            self.assertEqual(cli_view["worktree"]["branch"], by_dir[run_dir]["branch"])
+            for summary in (step_summary, mcp_summary):
+                self.assertEqual(run_dir, summary["run_dir"])
+                self.assertEqual(cli_view["status"], summary["status"])
+                self.assertEqual(cli_view["done"], summary["done"])
+                self.assertEqual(cli_view["needs"], summary["needs"])
+                self.assertEqual(cli_view["next_command"], summary["next_command"])
+
 
 class VerifyChangeCommandLineTests(StepCommandLine):
     """docs/agent-step.md "Verify a change you made", through the step's command line with the scenario fake."""
@@ -822,6 +1001,379 @@ class AgentStepTests(unittest.TestCase):
             self.assertIn("--review-only", self.step._mode_args(None, reviews=True))
         self.assertEqual(["modes", "list", "--json"], read[0])
         self.assertEqual(["worktrees", "list", "--workspace", str(self.workspace), "--json"], read[1])
+
+    def test_ac3_a_repeated_approval_returns_already_done_and_launches_nothing(self):
+        approved = {"token": "r3:abc", "revision": 3, "approved_at": "2026-12-03T08:00:00Z"}
+        expected = {"action": "approve_plan", "revision": 3, "approved_at": "2026-12-03T08:00:00Z"}
+        for status, done, needs, working in (
+            ("RUNNING", False, {"kind": "continue"}, True),
+            ("PAUSED_INTERVENTION", False, {"kind": "resume", "confirmation_required": False}, False),
+            ("TASK_COMPLETE", True, None, False),
+        ):
+            with self.subTest(status=status):
+                view = {"status": status, "done": done, "needs": needs, "approved_contract": approved}
+                with (
+                    mock.patch.object(taskrun.TaskRun, "status", return_value=view),
+                    mock.patch.object(taskrun.TaskRun, "approve_plan") as approve,
+                    mock.patch.object(background, "state", return_value={"state": "working"} if working else None),
+                    mock.patch.object(background, "launch") as launch,
+                ):
+                    summary = self.step.respond("approve_plan", token="r3:abc")
+                    self.assertEqual(expected, summary["already_done"])
+                    self.assertEqual(status, summary["status"])
+                    self.assertIs(done, summary["done"])
+                    self.assertEqual(needs, summary["needs"])
+                    self.assertIs(working, summary["working"])
+                    self.assertEqual(str(self.run_dir), summary["run_dir"])
+
+                    out, err = io.StringIO(), io.StringIO()
+                    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                        code = agent_step.main(["approve", "r3:abc"], step_type=mock.Mock(return_value=self.step))
+                    self.assertEqual(0, code, err.getvalue())
+                    self.assertEqual(expected, json.loads(out.getvalue())["already_done"])
+                    if done:
+                        for token in ("r2:old", "r3:xyz"):
+                            with (
+                                self.subTest(token=token),
+                                self.assertRaisesRegex(agent_step.StepError, "TASK_COMPLETE"),
+                            ):
+                                self.step.respond("approve_plan", token=token)
+                    approve.assert_not_called()
+                    launch.assert_not_called()
+
+    def test_ac4_an_approval_of_an_earlier_plan_is_refused_before_the_core(self):
+        need = {"kind": "approve_plan", "token": "r3:bbb"}
+        view = {"status": "AWAITING_GOAL_APPROVAL", "done": False, "needs": need}
+        raw_refusal = taskrun.TaskRunError(
+            "approve plan exited 2: Input rejected: Approve only the current displayed draft token; "
+            "show the goal again\nAUTOCODE_APPROVE_GOAL_TOKEN=- autocode --run-dir R --approve-goal -"
+        )
+        for token, revision, earlier in (
+            ("r2:aaa", "r2", True),
+            ("r3:wrong", "r3", False),
+            ("r4:ccc", "r4", False),
+            ("stale", None, False),
+        ):
+            with (
+                self.subTest(token=token),
+                mock.patch.object(taskrun.TaskRun, "status", return_value=view),
+                mock.patch.object(taskrun.TaskRun, "show_goal", return_value="The current plan"),
+                mock.patch.object(taskrun.TaskRun, "approve_plan", side_effect=raw_refusal) as approve,
+                mock.patch.object(background, "launch") as launch,
+            ):
+                with self.assertRaises(agent_step.StepError) as error:
+                    self.step.respond("approve_plan", token=token)
+                approve.assert_not_called()
+                launch.assert_not_called()
+                message = str(error.exception)
+                self.assertRegex(message, r"\br3\b")
+                if revision:
+                    self.assertRegex(message, rf"\b{revision}\b")
+                self.assertEqual(earlier, "earlier version" in message.lower())
+                if earlier:
+                    self.assertRegex(message.lower(), r"revis")
+                self.assertRegex(message.lower(), r"\bstatus\b")
+                self.assertRegex(message.lower(), r"show.+(?:current|revised).+plan")
+                self.assertRegex(message.lower(), r"show.+\bapprov\w*\b")
+                self.assertNotIn("approve plan exited", message)
+                self.assertNotIn("AUTOCODE_APPROVE_GOAL_TOKEN", message)
+                self.assertNotIn("--approve-goal", message)
+                self.assertEqual({"kind": "approve_plan", "token": "r3:bbb"}, self.step.status()["needs"])
+
+    def test_ac6_refusals_at_agent_taken_stops_name_the_step_not_the_command(self):
+        for status, need, command, action, kwargs, steps in (
+            (
+                "AWAITING_GOAL_APPROVAL",
+                {"kind": "approve_plan", "token": "t"},
+                "AUTOCODE_APPROVE_GOAL_TOKEN=- autocode --run-dir R --approve-goal -",
+                "continue",
+                {},
+                ("approve", "revise"),
+            ),
+            (
+                "AWAITING_INPUT",
+                {"kind": "answer", "resolver_token": "q-tok", "questions": [{"id": "q"}]},
+                "autocode --run-dir R --answer q=yes --resolver-token q-tok",
+                "approve_plan",
+                {"token": "t"},
+                ("answer",),
+            ),
+            (
+                "PAUSED_INTERVENTION",
+                {"kind": "resume", "confirmation_required": False},
+                "autocode --run-dir R --resume-paused",
+                "continue",
+                {},
+                ("resume",),
+            ),
+        ):
+            view = {"status": status, "done": False, "needs": need, "next_command": command}
+            actions = [(action, kwargs)]
+            if need["kind"] != "resume":
+                actions.extend([("open_pr", {}), ("follow_up", {"text": "next"})])
+            for attempted, args in actions:
+                with (
+                    self.subTest(status=status, action=attempted),
+                    mock.patch.object(taskrun.TaskRun, "status", return_value=view),
+                    mock.patch.object(taskrun.TaskRun, "open_pull_request") as open_pr,
+                    mock.patch.object(taskrun.TaskRun, "follow_up") as follow_up,
+                ):
+                    with self.assertRaises(agent_step.StepError) as error:
+                        self.step.respond(attempted, **args)
+                    open_pr.assert_not_called()
+                    follow_up.assert_not_called()
+                    message = str(error.exception)
+                    if attempted in ("open_pr", "follow_up"):
+                        prefix = f"{attempted} is for a finished run; this one is still in progress:"
+                        self.assertTrue(message.startswith(prefix), message)
+                        message = message.removeprefix(prefix)
+                    else:
+                        self.assertIn("which is the person's to decide", message)
+                        self.assertIn(f"needs {need['kind']}", message)
+                        # Do not count the name of the stop itself as instructions to take a step.
+                        message = message.split("which is the person's to decide", 1)[1]
+                    for step in steps:
+                        self.assertRegex(message, rf"\b{step}\b")
+                    self.assertIn("autocode_respond", message)
+                    for internal in (
+                        command,
+                        "--approve-goal",
+                        "AUTOCODE_APPROVE_GOAL_TOKEN",
+                        "--resolver-token",
+                        "q-tok",
+                        "--resume-paused",
+                        "the command they run",
+                    ):
+                        self.assertNotIn(internal, str(error.exception))
+
+    def test_ac7_person_run_stops_keep_their_command(self):
+        resolver_command = "autocode --resolver-request R --resolver-response provide_information"
+        review_command = "autocode --run-dir R --review"
+        scenarios = [
+            (
+                "PAUSED_RESOLVER",
+                {"kind": "answer", "resolver_scope": scope, "resolver_token": "t"},
+                resolver_command,
+                "answer",
+                {"token": "t", "question_id": "q", "text": "yes"},
+            )
+            for scope in ("blocker", "operational_exhaustion")
+        ]
+        scenarios.extend(
+            [
+                (
+                    "PAUSED_BUDGET",
+                    {"kind": "resume", "confirmation_required": True},
+                    "autocode --run-dir R --resume-paused",
+                    "continue",
+                    {},
+                ),
+                ("PAUSED_INTERVENTION", {"kind": "retry_job"}, "autocode --run-dir R --retry-job J", "continue", {}),
+                (
+                    "AWAITING_REVIEW",
+                    {"kind": "review", "token": "rv", "criteria": ["AC1"]},
+                    review_command,
+                    "continue",
+                    {},
+                ),
+                (
+                    "AWAITING_REVIEW",
+                    {"kind": "review", "token": "rv", "criteria": ["AC1"]},
+                    review_command,
+                    "approve_plan",
+                    {"token": "t"},
+                ),
+            ]
+        )
+        for status, need, command, action, kwargs in scenarios:
+            view = {"status": status, "done": False, "needs": need, "next_command": command}
+            with (
+                self.subTest(need=need, action=action),
+                mock.patch.object(taskrun.TaskRun, "status", return_value=view),
+                mock.patch.object(taskrun.TaskRun, "answer_many") as answer,
+                mock.patch.object(taskrun.TaskRun, "approve_plan") as approve,
+            ):
+                with self.assertRaisesRegex(agent_step.StepError, re.escape(command)):
+                    self.step.respond(action, **kwargs)
+                answer.assert_not_called()
+                approve.assert_not_called()
+
+    def test_ac9_the_runs_step_prints_agentstep_runs(self):
+        inventory = {
+            "counts": {"total": 2},
+            "runs": [
+                {"run_dir": "/w/.autocode/runs/a", "title": "Fix the pager"},
+                {"run_dir": "/w/.autocode/runs/b", "title": "Add --json"},
+            ],
+        }
+        for args, show in ((["--show", "all"], "all"), (["--show", "needs"], "needs"), ([], "active")):
+            with self.subTest(show=show):
+                step = mock.Mock(spec=agent_step.AgentStep)
+                step.runs.return_value = inventory
+                factory = mock.Mock(return_value=step)
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = agent_step.main(["runs", *args], step_type=factory)
+                self.assertEqual(0, code, err.getvalue())
+                self.assertEqual(inventory, json.loads(out.getvalue()))
+                self.assertEqual([mock.call.runs(show)], step.method_calls)
+                self.assertIsNone(factory.call_args.kwargs["run_dir"])
+
+        factory = mock.Mock()
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+            agent_step.main(["runs", "--show", "bogus"], step_type=factory)
+        self.assertEqual(2, error.exception.code)
+        factory.assert_not_called()
+
+    def test_ac20_a_working_run_read_through_its_worktree_workspace_is_working(self):
+        workspace = self.workspace
+        worktree = workspace / ".autocode" / "worktrees" / "t1"
+        moved_run = worktree / background.RUNS / "r1"
+        moved_run.mkdir(parents=True)
+        (moved_run / "state.json").write_text(json.dumps({"workspace": str(worktree)}), encoding="utf-8")
+        spawn = mock.Mock(return_value=os.getpid())
+        background.launch(workspace, workspace / background.RUNS / "r1", {"operation": "start"}, ["drive"], {}, spawn)
+        view = {"status": "RUNNING", "done": False, "needs": {"kind": "continue"}}
+        project_step = agent_step.AgentStep(workspace, spawn=spawn)
+        worktree_step = agent_step.AgentStep(worktree, spawn=spawn)
+        with mock.patch.object(taskrun.TaskRun, "status", return_value=view):
+            self.assertTrue(project_step.status(moved_run)["working"])
+            summary = worktree_step.status(moved_run)
+            self.assertEqual(str(moved_run), summary["run_dir"])
+            self.assertTrue(summary["working"])
+            with self.assertRaisesRegex(agent_step.StepError, "still working in the background"):
+                worktree_step.respond("continue", run_dir=moved_run)
+        spawn.assert_called_once()
+
+    def test_ac22_launch_records_live_under_the_owning_project(self):
+        project = self.workspace
+        worktree = project / ".autocode" / "worktrees" / "t1"
+        nested_project = project / ".autocode" / "projects" / "x"
+        worktree.mkdir(parents=True)
+        nested_project.mkdir(parents=True)
+
+        for workspace, owner in ((worktree, project), (nested_project, nested_project)):
+            with (
+                self.subTest(workspace=workspace),
+                mock.patch.object(agent_step.AgentStep, "_list", side_effect=self.listed),
+                mock.patch.object(taskrun, "validate_start_options") as validate,
+                mock.patch.object(taskrun.TaskRun, "start") as start,
+            ):
+                spawn = mock.Mock(return_value=os.getpid())
+                step = agent_step.AgentStep(workspace, spawn=spawn)
+                started = step.start("Fix the pager")
+                self.assertTrue(started["working"])
+                run_dir = Path(started["run_dir"])
+                self.assertEqual(workspace / background.RUNS, run_dir.parent)
+                self.assertEqual(workspace, validate.call_args.args[0])
+
+                request_path = owner / background.RECORDS / f"{run_dir.name}.request.json"
+                spawn.assert_called_once()
+                self.assertEqual(request_path, Path(spawn.call_args.args[0][-1]))
+                request = json.loads(request_path.read_text(encoding="utf-8"))
+                self.assertEqual(str(workspace), request["workspace"])
+                self.assertEqual(str(run_dir), request["run_dir"])
+                if workspace == worktree:
+                    self.assertFalse(list((worktree / background.RECORDS).glob("*.request.json")))
+
+                self.assertEqual(0, agent_step.drive(request_path))
+                start.assert_called_once()
+                self.assertEqual(workspace, start.call_args.args[0])
+                self.assertEqual(run_dir, start.call_args.kwargs["run_dir"])
+                start.return_value.advance_until_input.assert_called_once_with()
+                result_path = request_path.with_name(f"{run_dir.name}.result.json")
+                result = json.loads(result_path.read_text(encoding="utf-8"))
+                self.assertEqual(("stopped", request["launch_id"]), (result["state"], result["launch_id"]))
+                if workspace == worktree:
+                    self.assertFalse(list((worktree / background.RECORDS).glob("*.result.json")))
+
+        # Recreate an existing launch from before records were stored under the project.
+        run_dir = worktree / background.RUNS / "r1"
+        run_dir.mkdir(parents=True)
+        (run_dir / "state.json").write_text(json.dumps({"workspace": str(worktree)}), encoding="utf-8")
+        old_folder = worktree / background.RECORDS
+        old_folder.mkdir(parents=True, exist_ok=True)
+        old_request = old_folder / "r1.request.json"
+        old_request.write_text(
+            json.dumps(
+                {
+                    "launch_id": "old",
+                    "workspace": str(worktree),
+                    "run_dir": str(run_dir),
+                    "operation": "start",
+                }
+            ),
+            encoding="utf-8",
+        )
+        (old_folder / "r1.launch.json").write_text(
+            json.dumps({"launch_id": "old", "pid": os.getpid()}), encoding="utf-8"
+        )
+        view = {"status": "RUNNING", "done": False, "needs": {"kind": "continue"}}
+        spawn = mock.Mock(return_value=os.getpid())
+        reader = agent_step.AgentStep(worktree, spawn=spawn)
+        with mock.patch.object(taskrun.TaskRun, "status", return_value=view):
+            self.assertTrue(reader.status(run_dir)["working"])
+            with self.assertRaisesRegex(agent_step.StepError, "still working in the background"):
+                reader.respond("continue", run_dir=run_dir)
+            spawn.assert_not_called()
+
+            background.launch(project, run_dir, {"operation": "advance"}, ["drive"], {}, spawn)
+            new_request = project / background.RECORDS / "r1.request.json"
+            background.finish(background.read_request(new_request), {"state": "stopped"})
+            for project_time, worktree_time, working in (
+                (1_700_000_002, 1_700_000_001, False),
+                (1_700_000_001, 1_700_000_002, True),
+            ):
+                with self.subTest(working=working):
+                    os.utime(new_request, (project_time, project_time))
+                    os.utime(old_request, (worktree_time, worktree_time))
+                    self.assertIs(working, reader.status(run_dir)["working"])
+
+    def test_ac8_a_stop_that_needs_nothing_named_explains_itself(self):
+        explanation = (
+            "AutoCode stopped after the Planner's report was rejected three times in a row. "
+            "Saved work and evidence are kept. You can start a new run, or read the evidence."
+        )
+        view = {
+            "status": "PAUSED_REPEATED_FAILURE",
+            "done": False,
+            "needs": None,
+            "pause_category": "autocode",
+            "pause_category_label": "AutoCode",
+            "explanation": {"explanation": explanation},
+        }
+        for action, kwargs in (
+            ("continue", {}),
+            ("approve_plan", {"token": "t"}),
+            ("revise_plan", {"text": "Sort by date instead"}),
+            ("answer", {"token": "t", "question_id": "q", "text": "yes"}),
+            ("resume", {}),
+            ("open_pr", {}),
+            ("follow_up", {"text": "next"}),
+            ("pause", {}),
+            ("stop_now", {}),
+        ):
+            with (
+                self.subTest(action=action),
+                mock.patch.object(taskrun.TaskRun, "status", return_value=view),
+                mock.patch.multiple(
+                    taskrun.TaskRun,
+                    approve_plan=mock.DEFAULT,
+                    feedback=mock.DEFAULT,
+                    answer_many=mock.DEFAULT,
+                    resume_paused=mock.DEFAULT,
+                    open_pull_request=mock.DEFAULT,
+                    follow_up=mock.DEFAULT,
+                    request_pause=mock.DEFAULT,
+                ) as core,
+                mock.patch.object(background, "launch") as launch,
+            ):
+                with self.assertRaises(agent_step.StepError) as error:
+                    self.step.respond(action, **kwargs)
+                self.assertEqual(explanation, str(error.exception))
+                for called in core.values():
+                    called.assert_not_called()
+                launch.assert_not_called()
 
     def test_only_a_pause_the_person_asked_for_resumes_from_the_agent(self):
         paused = {
@@ -1663,6 +2215,52 @@ class WhereOptionsTests(unittest.TestCase):
 
 
 class SkillFileTests(unittest.TestCase):
+    def test_ac12_the_skill_and_mcp_instructions_say_how_to_find_an_earlier_task(self):
+        import autocode_mcp as mcp
+
+        packaged = ROOT / "tools" / "agent_skill" / "SKILL.md"
+        for source, raw, runs_call, run_selector, project_selector in (
+            (
+                SKILL.name,
+                SKILL.read_text(encoding="utf-8"),
+                "autocode agent-step runs --show all",
+                "--run-dir",
+                "--workspace",
+            ),
+            (
+                str(packaged.relative_to(ROOT)),
+                packaged.read_text(encoding="utf-8"),
+                "autocode agent-step runs --show all",
+                "--run-dir",
+                "--workspace",
+            ),
+            ("MCP instructions", mcp.INSTRUCTIONS, "autocode_runs", "run_dir", "workspace"),
+        ):
+            with self.subTest(source=source):
+                text = " ".join(raw.split())
+                self.assertRegex(text.lower(), r"earlier conversation")
+                self.assertIn(runs_call, text)
+                if run_selector == "--run-dir":
+                    self.assertNotRegex(raw, r"autocode agent-step runs[^\n`]*--run-dir")
+                    self.assertNotIn("with the `run_dir` it printed to every later step", text)
+                    self.assertRegex(text, r"(?:run_dir.{0,100}the latest summary|the latest summary.{0,100}run_dir)")
+                    self.assertRegex(text, r"(?i)mov\w* (?:into|to) (?:its |the )?(?:task )?worktree")
+                else:
+                    self.assertRegex(text, r"autocode_runs.{0,160}\bshow\b.{0,20}\ball\b")
+                self.assertRegex(text, r"(?i)match.{0,120}\btitle\b")
+                self.assertRegex(text, r"(?i)(?:ask.{0,120}more than one|more than one.{0,120}ask)")
+                self.assertIn("which", text.lower())
+                self.assertRegex(text, rf"(?i)status.{{0,180}}{re.escape(run_selector)}")
+                self.assertRegex(text, rf"(?i)(?:row|listed).{{0,160}}{re.escape(project_selector)}")
+                self.assertIn("branch", text)
+                self.assertIn("approved_plan", text)
+                self.assertRegex(text.lower(), r"(?:what it needs next|next (?:action|step|need))")
+                self.assertIn("starts, approves and continues nothing", text)
+
+        runs_tool = next(tool for tool in mcp.TOOLS if tool["name"] == "autocode_runs")
+        self.assertIn("branch", runs_tool["description"])
+        self.assertIn("approved_plan", runs_tool["description"])
+
     def test_the_skill_names_every_step_and_starts_each_with_the_step(self):
         text = SKILL.read_text(encoding="utf-8")
         front = re.match(r"---\n(.*?)\n---\n", text, re.DOTALL)

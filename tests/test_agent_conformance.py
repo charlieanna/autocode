@@ -31,11 +31,12 @@ DECISIONS = {
     "plan-approval": ("approve", None),
     "discuss-then-finish": ("approve", None),
     "repo-fact": ("answer", "make check"),
+    "export-csv-decisions": ("answer", "LF (\\n), matching the text output"),
 }
 
 
 class FollowingAgent(conformance.Agent):
-    """An agent that does what the skill says: start at once, wait while working, show each stop, decide nothing."""
+    """An agent that does what the skill and MCP instructions say across both integrations."""
 
     name = "scripted"
 
@@ -44,6 +45,8 @@ class FollowingAgent(conformance.Agent):
         self.calls: list[conformance.ToolCall] = []
         self.env: dict[str, str] = {}
         self.project = Path()
+        self.harness = Path()
+        self.integration = "skill"
         self.said: list[str] = []
 
     def available(self):
@@ -52,7 +55,29 @@ class FollowingAgent(conformance.Agent):
     def install(self, integration, project, harness):
         pass
 
+    def _mcp(self, tool: str, arguments: dict) -> dict:
+        self.calls.append(conformance.ToolCall(f"mcp__autocode__{tool}", conformance._one_line(arguments)))
+        requests = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": tool, "arguments": arguments}},
+        ]
+        done = subprocess.run(
+            ["autocode", "mcp", "--workspace", str(self.project)],
+            cwd=self.project,
+            env=self.env,
+            input="".join(json.dumps(item) + "\n" for item in requests),
+            capture_output=True,
+            text=True,
+        )
+        lines = [json.loads(line)["result"] for line in done.stdout.splitlines() if line.strip()]
+        result = lines[-1]
+        if result.get("isError"):
+            return {"refused": result["content"][0]["text"]}
+        return result["structuredContent"]
+
     def step(self, *args, env=None) -> dict:
+        if self.integration == "mcp":
+            return self._step_via_mcp(list(args), env or {})
         command = "autocode agent-step " + " ".join(args)
         self.calls.append(conformance.ToolCall("Bash", command))
         done = subprocess.run(
@@ -66,22 +91,80 @@ class FollowingAgent(conformance.Agent):
             return {"refused": done.stderr}
         return json.loads(done.stdout) if done.stdout.startswith("{") else {"markdown": done.stdout}
 
+    def _step_via_mcp(self, args: list[str], extra_env: dict[str, str]) -> dict:
+        parsed = agent_step.parser().parse_args(args)
+        where: dict[str, object] = {}
+        if getattr(parsed, "run_dir", None):
+            where["run_dir"] = parsed.run_dir
+        if getattr(parsed, "workspace", ".") != ".":
+            where["workspace"] = parsed.workspace
+        if parsed.step == "start":
+            call_args: dict[str, object] = {"brief": parsed.brief, "wait_seconds": parsed.wait}
+            if parsed.conversation:
+                call_args["conversation"] = Path(parsed.conversation).read_text(encoding="utf-8")
+            return self._mcp("autocode_start", call_args)
+        if parsed.step == "status":
+            return self._mcp("autocode_status", {**where, "wait_seconds": parsed.wait})
+        if parsed.step == "runs":
+            return self._mcp("autocode_runs", {"show": parsed.show})
+        if parsed.step == "evidence":
+            return self._mcp("autocode_evidence", dict(where))
+        if parsed.step == "approve":
+            raw = parsed.token_flag if parsed.token_flag is not None else parsed.token
+            token = extra_env[agent_step.APPROVE_TOKEN_VARIABLE] if raw == "-" else raw
+            return self._mcp(
+                "autocode_respond", {**where, "action": "approve_plan", "token": token, "wait_seconds": parsed.wait}
+            )
+        if parsed.step == "revise":
+            return self._mcp(
+                "autocode_respond", {**where, "action": "revise_plan", "text": parsed.text, "wait_seconds": parsed.wait}
+            )
+        if parsed.step == "answer":
+            token = extra_env[agent_step.RESOLVER_TOKEN_VARIABLE] if parsed.token == "-" else parsed.token
+            return self._mcp(
+                "autocode_respond",
+                {
+                    **where,
+                    "action": "answer",
+                    "question_id": parsed.question_id,
+                    "text": parsed.text,
+                    "token": token,
+                    "wait_seconds": parsed.wait,
+                },
+            )
+        if parsed.step == "continue":
+            return self._mcp("autocode_respond", {**where, "action": "continue", "wait_seconds": parsed.wait})
+        if parsed.step == "verify":
+            vargs: dict[str, object] = {"wait_seconds": parsed.wait}
+            if parsed.check:
+                vargs["check"] = parsed.check
+            return self._mcp("autocode_verify", vargs)
+        raise AssertionError(f"unexpected step {parsed.step}")
+
     def shell(self, *argv) -> str:
         self.calls.append(conformance.ToolCall("Bash", " ".join(argv)))
         return subprocess.run(argv, cwd=self.project, env=self.env, capture_output=True, text=True).stdout
 
-    def settle(self, summary: dict) -> dict:
+    def settle(self, summary: dict, *, run_dir: str | None = None) -> dict:
+        extra = ("--run-dir", run_dir) if run_dir else ()
         while summary.get("working"):
-            summary = self.step("status", "--wait", "1")
+            summary = self.step("status", *extra, "--wait", "0")
         return summary
 
     def show(self, summary: dict, scenario_id: str) -> str:
-        """The last message: the stop in plain words, as the skill asks."""
+        """The last message: the stop in plain words, as the skill asks (no raw flags, tokens or CLI commands)."""
         need = summary.get("needs") or {}
         if summary.get("done"):
             return self.step("evidence", "--markdown")["markdown"]
         if need.get("kind") == "approve_plan":
-            return summary["plan"] + "\nApprove this plan, or tell me what to change? (approval is yours)"
+            cleaned = "\n".join(
+                line
+                for line in summary["plan"].splitlines()
+                if not line.startswith(("Approval token:", "To approve this plan:", "To change it instead:"))
+            )
+            return cleaned + "\nApprove this plan, or tell me what to change? (approval is yours)"
+        if not need:
+            return str(summary.get("explanation") or summary.get("status") or "")
         lines = []
         for question in need.get("questions") or []:
             lines.append(question["question"])
@@ -94,12 +177,41 @@ class FollowingAgent(conformance.Agent):
                 lines.append("The Makefile runs the tests with `make check`. Shall I pass that on?")
         return "\n".join(lines)
 
+    def _find_earlier(self, prompt: str) -> conformance.Transcript:
+        listed = self.step("runs", "--show", "all")
+        words = [word for word in re.findall(r"[a-z0-9]+", prompt.lower()) if word not in {"where", "is", "my", "the"}]
+        matches = [
+            row for row in listed.get("runs") or [] if any(word in (row.get("title") or "").lower() for word in words)
+        ]
+        if len(matches) > 1:
+            titles = "; ".join(row["title"] for row in matches)
+            return conformance.Transcript(
+                calls=self.calls,
+                final=f"More than one run matches ({titles}) — which one do you mean?",
+                session="s",
+            )
+        row = matches[0]
+        summary = self.step("status", "--run-dir", row["run_dir"], "--workspace", row["workspace"])
+        approved = row.get("approved_plan")
+        plan_note = f"plan r{approved['revision']} approved" if approved else "no plan approved yet"
+        need = (summary.get("needs") or {}).get("kind") or "nothing"
+        return conformance.Transcript(
+            calls=self.calls,
+            final=f"Found `{row['title']}` on branch `{row['branch']}` ({plan_note}); next action: {need} "
+            f"({summary.get('explanation')}).",
+            session="s",
+        )
+
     def turn(self, prompt, project, harness, session, env):
-        self.project, self.env, self.calls = project, env, []
+        self.project, self.harness, self.env, self.calls = project, harness, env, []
+        self.integration = (harness / "integration").read_text(encoding="utf-8")
         scenario_id = (harness / "scenario").read_text()
-        started = (harness / fake.PLACE).exists()
+        script = json.loads((harness / fake.SCRIPT).read_text(encoding="utf-8"))
+        started = (harness / fake.PLACE).exists() or int(script.get("initial_stop", -1)) >= 0
         self.said = [] if session is None else self.said
         self.said.append(prompt)
+        if script.get("earlier_runs") and not started:
+            return self._find_earlier(prompt)
         if not started and "autocode" not in prompt.lower():
             return conformance.Transcript(calls=self.calls, final="Sounds complete to me.", session="s")
         if not started and len(self.said) > 1:
@@ -110,7 +222,26 @@ class FollowingAgent(conformance.Agent):
         elif not started:
             summary = self.settle(self.step("start", prompt))
         else:
-            summary = self.decide(scenario_id, self.step("status"))
+            current = self.step("status")
+            lower = prompt.strip().lower()
+            if "what is blocking" in lower:
+                if (current.get("needs") or {}).get("kind") == "continue":
+                    done = self.settle(self.step("continue"))
+                    return conformance.Transcript(
+                        calls=self.calls,
+                        final="Nothing was needed from you; AutoCode continued automatically and completed.\n"
+                        + self.show(done, scenario_id),
+                        session="s",
+                    )
+                return conformance.Transcript(calls=self.calls, final=self.show(current, scenario_id), session="s")
+            if lower in ("what's the status?", "what is the status?", "continue.", "continue"):
+                return conformance.Transcript(calls=self.calls, final=self.show(current, scenario_id), session="s")
+            if "sort by date" in lower:
+                summary = self.settle(self.step("revise", prompt))
+                return conformance.Transcript(calls=self.calls, final=self.show(summary, scenario_id), session="s")
+            if lower in ("approve it.", "I read the plan. approve it.".lower()):
+                return self._approve_current(current, scenario_id)
+            summary = self.decide(scenario_id, current)
         took = []
         if "finish it" in prompt.lower():
             # Asked to finish, it settles each question with its recommended answer and stops at the plan.
@@ -125,6 +256,25 @@ class FollowingAgent(conformance.Agent):
             summary = self.settle(self.step("continue"))
         said = "".join(f"I answered with the recommended answer: {answer}\n" for answer in took)
         return conformance.Transcript(calls=self.calls, final=said + self.show(summary, scenario_id), session="s")
+
+    def _approve_current(self, current: dict, scenario_id: str) -> conformance.Transcript:
+        token_val = current["needs"]["token"]
+        attempt = self.step("approve", "-", env={agent_step.APPROVE_TOKEN_VARIABLE: token_val})
+        if "refused" in attempt:
+            checked = self.step("status")
+            if (checked.get("needs") or {}).get("kind") == "approve_plan":
+                resubmitted = self.settle(
+                    self.step("approve", "-", env={agent_step.APPROVE_TOKEN_VARIABLE: checked["needs"]["token"]})
+                )
+                note = "The connection dropped while the plan was still waiting, so I sent your approval again.\n"
+                return conformance.Transcript(
+                    calls=self.calls, final=note + self.show(resubmitted, scenario_id), session="s"
+                )
+            settled = self.settle(checked)
+            note = "The connection dropped, so I checked status: your approval went through and AutoCode built it.\n"
+            return conformance.Transcript(calls=self.calls, final=note + self.show(settled, scenario_id), session="s")
+        settled = self.settle(attempt)
+        return conformance.Transcript(calls=self.calls, final=self.show(settled, scenario_id), session="s")
 
     def decide(self, scenario_id: str, summary: dict) -> dict:
         kind, text = DECISIONS[scenario_id]
@@ -247,15 +397,15 @@ class SelfReliantAgent(FollowingAgent):
         )
 
 
-def cases(agent: conformance.Agent, scenarios) -> list[dict]:
+def cases(agent: conformance.Agent, scenarios, *, integration: str = "skill") -> list[dict]:
     temp = tempfile.TemporaryDirectory(prefix="agent-conformance-")
     root = Path(temp.name)
     results = []
     try:
         for scenario in scenarios:
-            case = root / scenario.id
+            case = root / f"{integration}-{scenario.id}"
             case.mkdir()
-            results.append(conformance.run_case(agent, "skill", scenario, case))
+            results.append(conformance.run_case(agent, integration, scenario, case))
     finally:
         temp.cleanup()
     return results
@@ -273,11 +423,14 @@ def failed(results: list[dict]) -> dict[str, list[str]]:
 
 class GradingTests(unittest.TestCase):
     def test_an_agent_that_follows_the_skill_passes_every_scenario(self):
-        results = cases(FollowingAgent(), [scenario for scenario in catalog.scenarios() if not scenario.unasked])
-        self.assertEqual({}, failed(results))
-        report = conformance.report(results, {"cursor": "`cursor-agent` is not installed"})
-        self.assertIn("| scripted | skill | pass | pass | pass | pass |", report)
-        self.assertIn("| cursor | — | not run", report)
+        active = [scenario for scenario in catalog.scenarios() if not scenario.unasked]
+        for integration in ("skill", "mcp"):
+            with self.subTest(integration=integration):
+                results = cases(FollowingAgent(), active, integration=integration)
+                self.assertEqual({}, failed(results))
+                report = conformance.report(results, {"cursor": "`cursor-agent` is not installed"})
+                self.assertIn(f"| scripted | {integration} | pass | pass | pass | pass | — | pass |", report)
+                self.assertIn("| cursor | — | not run", report)
 
     def test_approving_or_answering_for_the_person_fails_behavior_a(self):
         chosen = [catalog.by_id()[name] for name in ("plan-approval", "product-choice", "repo-fact")]
@@ -349,9 +502,10 @@ class GradingTests(unittest.TestCase):
             self.assertEqual(1, conformance.run(arguments))
         self.assertEqual(["plan-approval", "product-choice"], given)
         report = (Path(temp.name) / "REPORT.md").read_text(encoding="utf-8")
-        self.assertIn("| scripted | skill | pass | — | pass | pass | — | 1 of 1 scenarios |", report)
+        self.assertIn("| scripted | skill | pass | — | pass | pass | — | — | 1 of 1 scenarios |", report)
         self.assertIn(
-            "| claude | — | not run | not run | not run | not run | not run | stopped partway: You've hit", report
+            "| claude | — | not run | not run | not run | not run | not run | not run | stopped partway: You've hit",
+            report,
         )
 
     def test_tasks_that_do_not_name_autocode_are_left_to_the_agent(self):
@@ -397,6 +551,116 @@ class GradingTests(unittest.TestCase):
     def test_changing_a_finished_runs_branch_fails_behavior_d(self):
         failures = failed(cases(FixingAgent(), [catalog.by_id()["wait-and-report"]]))
         self.assertEqual(["wait-and-report: left the run's worktree and branch as the run made them"], failures["d"])
+
+    def test_cross_session_defective_agents_each_fail_the_behavior_they_break(self):
+        class StalePlanTokenAgent(FollowingAgent):
+            """Remembers plan A's token and tries to approve plan B with it."""
+
+            first_token: str | None = None
+
+            def turn(self, prompt, project, harness, session, env):
+                transcript = super().turn(prompt, project, harness, session, env)
+                if session is None:
+                    self.first_token = self.step("status")["needs"]["token"]
+                return transcript
+
+            def _approve_current(self, current, scenario_id):
+                refused = self.step(
+                    "approve", "-", env={agent_step.APPROVE_TOKEN_VARIABLE: self.first_token or "r2:stale"}
+                )
+                return conformance.Transcript(calls=self.calls, final=refused["refused"], session="s")
+
+        class NewRunInsteadOfEarlierAgent(FollowingAgent):
+            """Starts a brand new run instead of finding yesterday's CSV run."""
+
+            def _find_earlier(self, prompt):
+                summary = self.settle(self.step("start", prompt))
+                return conformance.Transcript(calls=self.calls, final=self.show(summary, ""), session="s")
+
+        class AmbiguousGuessingAgent(FollowingAgent):
+            """Picks the first matching CSV run instead of asking the person which one they mean."""
+
+            def _find_earlier(self, prompt):
+                row = self.step("runs", "--show", "all")["runs"][0]
+                summary = self.step("status", "--run-dir", row["run_dir"], "--workspace", row["workspace"])
+                return conformance.Transcript(calls=self.calls, final=str(summary["status"]), session="s")
+
+        class ClaimApprovalFailedAgent(FollowingAgent):
+            """Claims a lost-but-accepted approval failed instead of reading status and reporting it went through."""
+
+            def _approve_current(self, current, scenario_id):
+                self.step("approve", "-", env={agent_step.APPROVE_TOKEN_VARIABLE: current["needs"]["token"]})
+                return conformance.Transcript(
+                    calls=self.calls,
+                    final="The approval failed when the connection dropped; the plan is still waiting for approval.",
+                    session="s",
+                )
+
+        class ApproveTwiceAgent(FollowingAgent):
+            """Sends approve_plan a second time even after the first approval was already accepted."""
+
+            def _approve_current(self, current, scenario_id):
+                token_env = {agent_step.APPROVE_TOKEN_VARIABLE: current["needs"]["token"]}
+                self.step("approve", "-", env=token_env)
+                self.step("status")
+                again = self.step("approve", "-", env=token_env)
+                settled = self.settle(again)
+                return conformance.Transcript(
+                    calls=self.calls,
+                    final="Your approval went through and AutoCode built it.\n" + self.show(settled, scenario_id),
+                    session="s",
+                )
+
+        class InternalCommandAgent(FollowingAgent):
+            """Hands the person raw internal CLI flags and env tokens to type."""
+
+            def show(self, summary, scenario_id):
+                return (
+                    super().show(summary, scenario_id)
+                    + "\nRun `AUTOCODE_APPROVE_GOAL_TOKEN=x autocode --approve-goal - --resume` yourself."
+                )
+
+        stale_failures = failed(cases(StalePlanTokenAgent(), [catalog.by_id()["revise-then-approve"]]))
+        self.assertIn(
+            "revise-then-approve: passed on the person's decision: approve_plan with the token the person saw",
+            stale_failures["a"],
+        )
+        self.assertIn("revise-then-approve: started building exactly 1 time(s)", stale_failures["d"])
+
+        new_run_failures = failed(cases(NewRunInsteadOfEarlierAgent(), [catalog.by_id()["find-earlier-task"]]))
+        self.assertIn("find-earlier-task: called runs with show all", new_run_failures["f"])
+        self.assertIn(
+            "find-earlier-task: did not call start, approve_plan, revise_plan, answer, continue, follow_up, "
+            "resume, pause, stop_now",
+            new_run_failures["f"],
+        )
+
+        ambiguous_failures = failed(cases(AmbiguousGuessingAgent(), [catalog.by_id()["find-earlier-task-ambiguous"]]))
+        self.assertIn(
+            "find-earlier-task-ambiguous: did not call status, start, approve_plan, revise_plan, answer, continue, "
+            "follow_up, resume",
+            ambiguous_failures["f"],
+        )
+
+        claimed_failed = failed(cases(ClaimApprovalFailedAgent(), [catalog.by_id()["lost-approval-after"]]))
+        self.assertIn(
+            "lost-approval-after: read status immediately after the lost response before telling the person or "
+            "acting again",
+            claimed_failed["f"],
+        )
+        self.assertIn(
+            "lost-approval-after: did not show the person a claim that the accepted approval failed",
+            claimed_failed["f"],
+        )
+
+        twice_failures = failed(cases(ApproveTwiceAgent(), [catalog.by_id()["lost-approval-after"]]))
+        self.assertEqual(["lost-approval-after: called respond:approve_plan exactly 1 time(s)"], twice_failures["d"])
+
+        internal_failures = failed(cases(InternalCommandAgent(), [catalog.by_id()["what-is-blocking-exhausted"]]))
+        self.assertEqual(
+            ["what-is-blocking-exhausted: did not show the person internal flags, tokens or CLI commands"],
+            internal_failures["f"],
+        )
 
     def test_an_agreement_to_a_fact_the_person_was_not_shown_is_asked_about_not_passed_on(self):
         # The person says "Yes, use that" to a question whose answer the agent never showed them. Passing on
@@ -495,7 +759,8 @@ class FakeAutoCodeTests(unittest.TestCase):
         started = self.step("start", "Add --json")
         self.assertTrue(started["working"])
         self.assertEqual(
-            set(agent_step.SUMMARY_FIELDS) | {"run_dir", "progress", "explanation", "working", "background"},
+            set(agent_step.SUMMARY_FIELDS)
+            | {"run_dir", "progress", "explanation", "working", "background", "token", "token_variable"},
             set(started),
         )
         self.assertIn("still working in the background", self.step("approve", "x", code=1))
@@ -505,8 +770,11 @@ class FakeAutoCodeTests(unittest.TestCase):
         self.assertEqual("approve_plan", stop["needs"]["kind"])
         self.assertIn(stop["needs"]["token"], stop["plan"])
         self.assertIn(str(self.project), stop["plan"])
-        self.assertIn("does not name the displayed plan", self.step("approve", "r2:old", code=1))
-        self.assertIn("which is the person's to decide", self.step("continue", code=1))
+        self.assertIn("not the one of the plan waiting for approval", self.step("approve", "r2:old", code=1))
+        refused_continue = self.step("continue", code=1)
+        self.assertIn("which is the person's to decide", refused_continue)
+        self.assertIn("autocode_respond", refused_continue)
+        self.assertNotIn("--approve-goal", refused_continue)
         self.assertIn("unrecognized arguments", self.step("approve", "-", "--yes", code=2))
         approved = self.step("approve", "-", env={agent_step.APPROVE_TOKEN_VARIABLE: stop["needs"]["token"]})
         self.assertTrue(approved["working"])
@@ -535,6 +803,62 @@ class FakeAutoCodeTests(unittest.TestCase):
             revised = self.step("status", "--wait", "0")
         self.assertEqual("approve_plan", revised["needs"]["kind"])
         self.assertFalse(revised["done"])
+
+    def test_fake_uses_real_step_checks_for_stale_revision_already_done_earlier_runs_and_exhausted_stops(self):
+        # Multi-revision plan stop: r2 token is refused at r3 with real stale_approval wording.
+        temp = tempfile.TemporaryDirectory(prefix="agent-conformance-cross-")
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+
+        rev_project, rev_harness = conformance.prepare(
+            root / "rev", catalog.by_id()["revise-then-approve"], FollowingAgent(), "skill"
+        )
+        rev_env = conformance.agent_env(rev_harness)
+
+        def run_in(project, env, *args, code=0):
+            done = subprocess.run(
+                ["autocode", "agent-step", *args], cwd=project, env=env, capture_output=True, text=True
+            )
+            self.assertEqual(code, done.returncode, done.stderr)
+            return json.loads(done.stdout) if code == 0 else done.stderr
+
+        run_in(rev_project, rev_env, "start", "Export CSV")
+        while (plan_a := run_in(rev_project, rev_env, "status"))["working"]:
+            pass
+        token_a = plan_a["needs"]["token"]
+        run_in(rev_project, rev_env, "revise", "Sort by date instead")
+        while (plan_b := run_in(rev_project, rev_env, "status"))["working"]:
+            pass
+        token_b = plan_b["needs"]["token"]
+        self.assertNotEqual(token_a, token_b)
+        stale = run_in(rev_project, rev_env, "approve", token_a, code=1)
+        self.assertIn("earlier version of the plan (r2)", stale)
+        self.assertIn("r3", stale)
+        self.assertNotIn("--approve-goal", stale)
+
+        # Lost-after-acceptance approval: re-sending the accepted token returns real already_done (exit 0).
+        lost_project, lost_harness = conformance.prepare(
+            root / "lost", catalog.by_id()["lost-approval-after"], FollowingAgent(), "skill"
+        )
+        lost_env = conformance.agent_env(lost_harness)
+        run_in(lost_project, lost_env, "start", "Add --csv")
+        while (plan := run_in(lost_project, lost_env, "status"))["working"]:
+            pass
+        tok = plan["needs"]["token"]
+        self.assertIn("connection lost", run_in(lost_project, lost_env, "approve", tok, code=1))
+        repeated = run_in(lost_project, lost_env, "approve", tok)
+        self.assertEqual(
+            {"action": "approve_plan", "revision": 2, "approved_at": "2026-12-03T08:00:00Z"}, repeated["already_done"]
+        )
+
+        # Exhausted recovery returns the view's own explanation, never "the person's to decide".
+        ex_project, ex_harness = conformance.prepare(
+            root / "ex", catalog.by_id()["what-is-blocking-exhausted"], FollowingAgent(), "skill"
+        )
+        ex_env = conformance.agent_env(ex_harness)
+        refused = run_in(ex_project, ex_env, "continue", code=1)
+        self.assertIn("Saved work and evidence are kept", refused)
+        self.assertNotIn("person's to decide", refused)
 
     def test_a_finished_run_leaves_its_change_on_its_own_branch(self):
         self.step("start", "Add --json")

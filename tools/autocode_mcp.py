@@ -118,6 +118,12 @@ INSTRUCTIONS = (
     "report the current progress and run_dir to the person and ask whether to keep waiting or pause rather than "
     "looping indefinitely. autocode_runs lists the runs of every project on this "
     "machine and reads only; to act on a run of another project, pass that project's folder as workspace. "
+    'When the person asks about a task from an earlier conversation, call autocode_runs with show "all" so '
+    "finished runs are listed, match their words against each row's title, and ask the person which one when "
+    "more than one matches. Then read that run with autocode_status, passing the row's run_dir as run_dir and, "
+    "for a run of another project, the row's workspace as listed as workspace, and tell them its branch, the "
+    "plan they approved (approved_plan) and what it needs next. Listing and reading starts, approves and "
+    "continues nothing. "
     "When the person asks AutoCode to check or verify a change already made (yours or theirs), call "
     "autocode_verify: it "
     "is not a run and needs no plan; pass producer as your own tool when you wrote the change, or person when "
@@ -287,7 +293,9 @@ TOOLS: tuple[dict[str, Any], ...] = (
         "name": "autocode_runs",
         "description": "Every AutoCode run in every project on this machine, as `autocode runs --all --json` "
         "lists them: counts of all runs by bucket (needs you, working, settled, unreadable) and one row per "
-        "run with its workspace, title, status, pause_category_label, phase, updated_at and next_command. "
+        "run with its workspace, title, branch (the run's own worktree branch, or null), approved_plan "
+        "({revision, approved_at} of the plan in force, or null), status, pause_category_label, phase, updated_at "
+        "and next_command. "
         "Reads only: it starts, approves and resumes nothing. A run of another workspace is the person's to "
         "act on there.",
         "inputSchema": {
@@ -566,7 +574,12 @@ class Server:
         if folder in self.steps:
             return self.steps[folder]
         listed = self.step.runs("all")
-        known = {_project_of(row.get("run_dir")) for row in listed.get("runs") or [] if isinstance(row, dict)}
+        rows = [row for row in listed.get("runs") or [] if isinstance(row, dict)]
+        known = {_project_of(row.get("run_dir")) for row in rows}
+        # A row's own workspace, as listed (a run in its task worktree names that worktree), selects its project too.
+        known |= {
+            Path(row["workspace"]).expanduser().resolve() for row in rows if isinstance(row.get("workspace"), str)
+        }
         if folder not in known:
             raise agent_step.StepError(
                 f"{folder} is not a project AutoCode has run in; autocode_runs lists them. Starting in a new "

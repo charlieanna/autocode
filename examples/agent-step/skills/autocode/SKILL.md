@@ -1,6 +1,6 @@
 ---
 name: autocode
-description: Hand a coding task, or a change already made, to AutoCode in this repository and report what it needs and what it verified. Use only when the person names AutoCode (or /autocode) to plan and build a change, answer a question about the code, or verify a change with its independent review; never for a task that does not name it, and do not suggest it. AutoCode plans, builds and checks; the person approves its plan and answers its questions.
+description: Hand a coding task, or a change already made, to AutoCode in this repository, find an earlier AutoCode task or run, and report what it needs and what it verified. Use only when the person names AutoCode (or /autocode) to plan and build a change, answer a question about the code, or verify a change with its independent review, or when they ask about an earlier task or run in this repository; never start a new run or check for a task that does not name AutoCode, and do not suggest it. AutoCode plans, builds and checks; the person approves its plan and answers its questions.
 ---
 
 # AutoCode
@@ -36,9 +36,12 @@ once to the person), `token`
 (the token the stop's step takes, for an answer or an approval alike, with `token_variable`,
 the variable a `-` reads it from), and `plan` while a plan waits for approval. A step that is
 refused exits 1 and says why on stderr. Run steps from the repository root, or
-add `--workspace PATH`. After a start, add `--run-dir RUN` with the `run_dir` it
-printed to every later step (for example `autocode agent-step status --run-dir RUN --wait 25`): once
-the workspace has an earlier run, a step without it is refused.
+add `--workspace PATH`. After a start, each later step passes the `run_dir` the
+latest summary reports, since it changes when the run moves into its worktree (for
+example `autocode agent-step status --run-dir RUN --wait 25`): once the workspace has an
+earlier run, a step without it is refused. For a run of an earlier conversation, pass
+the listed row's `run_dir` and `workspace` instead (see "A task from an earlier
+conversation").
 
 ## Set up AutoCode and its models
 
@@ -186,6 +189,37 @@ works while the run works too; `--working` shows what the running Builder has ch
 autocode agent-step changes
 ```
 
+## A task from an earlier conversation
+
+When the person asks about a task from an earlier conversation ("what happened to the
+sort-by-date task?"), list the runs, finished ones included. This step reads only and
+takes no `--run-dir`:
+
+```sh
+autocode agent-step runs --show all
+```
+
+Match the person's words against each row's `title`. When more than one row matches,
+ask the person which one they mean; do not pick for them. Then read that run's
+status with the row's `run_dir` as `--run-dir` and, for a run of another project, the
+row's `workspace` as listed as `--workspace`:
+
+```sh
+autocode agent-step status --run-dir ROW_RUN_DIR --workspace ROW_WORKSPACE
+```
+
+Tell them the run's `branch`, the plan they approved (`approved_plan`: its
+`revision` and `approved_at`, null when no plan was approved) and what it needs next
+(the summary's `needs` and `explanation`). Listing and reading starts, approves and
+continues nothing; act on the run only when the person decides.
+
+If a decision step fails or loses its response (for example a connection drop), read
+`status` first before telling the person anything or resending: if the plan still awaits
+approval, send the approval once more with the same token and tell the person the plan
+still awaited approval after the drop so you resent it; if `status` shows the run moved
+on or a resent approval returns `already_done`, tell the person the approval went through
+and approve nothing more.
+
 ## At every stop
 
 A stop is a summary with `working` false. Say in plain words what AutoCode needs
@@ -265,6 +299,8 @@ Then, by `needs.kind`:
   person says to approve this plan, with `needs.token` from the summary they read.
   A person who is away, or who asked you to take it as far as you can or to
   finish it, has not approved a plan they have not read: leave it waiting for them.
+  Asking for status or saying *"continue"* while a plan waits is not approval either:
+  leave the plan waiting and ask them to approve it or say what to change.
 
   ```sh
   autocode agent-step approve TOKEN

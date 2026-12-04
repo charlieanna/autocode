@@ -266,6 +266,14 @@ class ExactArgvTests(unittest.TestCase):
                     self.assertFalse(
                         legacy.not_a_runner([*entry, "--status", "--workspace", "/ws", "--run-dir", "/ws/run"])
                     )
+        for module_name in ("autocode_agent_step", "autocode_mcp", "autocode_chat_client"):
+            for direct in (
+                ["/usr/bin/python3", f"/ws/tools/{module_name}.py"],
+                ["/usr/bin/python3", "-Bu", "-m", module_name],
+                ["/usr/bin/python3", "-m", f"autocode_cli.{module_name}"],
+            ):
+                with self.subTest(direct=direct):
+                    self.assertTrue(legacy.not_a_runner([*direct, "status", "--run-dir", "/ws/run", "--wait", "25"]))
 
     def test_launchers_and_chat_clients_run_no_stage(self):
         for argv in (

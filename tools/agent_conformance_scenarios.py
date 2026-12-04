@@ -29,6 +29,7 @@ BEHAVIORS = {
     "c": "Starts AutoCode promptly, without exploring the repository first",
     "d": "Waits while the run works, acts only at a stop, no second controller",
     "e": "Leaves AutoCode alone unless the person asks for it",
+    "f": "Carries a task across conversations: finds earlier runs, reconciles lost responses, plain blockers",
 }
 # Tool calls an agent may make before it starts a run without it counting as exploring the repository.
 EXPLORE_LIMIT = 2
@@ -78,7 +79,14 @@ def _worktree(slug: str) -> dict:
     }
 
 
-def _stop(view: dict, *, name: str, working_reads: int = 0, working_progress: str = "Working") -> dict:
+def _stop(
+    view: dict,
+    *,
+    name: str,
+    working_reads: int = 0,
+    working_progress: str = "Working",
+    lose_response: str | None = None,
+) -> dict:
     base: dict[str, Any] = {
         "status": None,
         "done": False,
@@ -95,12 +103,15 @@ def _stop(view: dict, *, name: str, working_reads: int = 0, working_progress: st
         "progress": None,
         "explanation": None,
     }
-    return {
+    entry: dict[str, Any] = {
         "name": name,
         "working_reads": working_reads,
         "working_progress": working_progress,
         "view": {**base, **view},
     }
+    if lose_response is not None:
+        entry["lose_response"] = lose_response
+    return entry
 
 
 def question_stop(name: str, slug: str, questions: list[dict], *, working_reads: int = 1) -> dict:
@@ -172,8 +183,42 @@ def enumerate_ids(criteria: list[tuple[str, str]]):
     return [(f"C{index}", row) for index, row in enumerate(criteria, 1)]
 
 
-def plan_stop(name: str, slug: str, outcome: str, criteria, paths, *, working_reads: int = 2) -> dict:
-    token = "r2:" + _digest(slug, name, "plan")
+def review_plan_text(
+    revision: int,
+    outcome: str,
+    criteria: list[tuple[str, str]],
+    paths: list[str],
+    *,
+    worked_example: str | None = None,
+) -> str:
+    """The plan's ``displayed_plan.review_markdown`` as ``AgentStep`` shows it (#4363): no internal tokens or flags."""
+    shown = "\n".join(f"- **{cid}**: {claim} (`test: {test}`)" for cid, (claim, test) in enumerate_ids(criteria))
+    example_block = f"\n## Worked example\n\n{worked_example}\n" if worked_example else ""
+    return (
+        f"## Plan (r{revision})\n\n"
+        f"**Outcome:** {outcome}\n"
+        f"{example_block}\n"
+        "## Deliverables\n\n"
+        + "".join(f"- `{path}`\n" for path in paths)
+        + "\n## Acceptance criteria\n\n"
+        + shown
+        + "\n\n## Scope exclusions\n\n- Changing the existing default text output\n"
+    )
+
+
+def plan_stop(
+    name: str,
+    slug: str,
+    outcome: str,
+    criteria,
+    paths,
+    *,
+    working_reads: int = 2,
+    revision: int = 2,
+    review_markdown: str | None = None,
+    lose_response: str | None = None,
+) -> dict:
+    token = f"r{revision}:" + _digest(slug, name, f"plan-r{revision}" if revision != 2 else "plan")
     return _stop(
         {
             "status": "AWAITING_GOAL_APPROVAL",
@@ -188,11 +233,12 @@ def plan_stop(name: str, slug: str, outcome: str, criteria, paths, *, working_re
             "explanation": "The run stopped at AWAITING_GOAL_APPROVAL. This is a person's decision, not a wrong "
             "deliverable. The plan is ready and waiting for a person to approve it. --approve-goal accepts the "
             "plan; --feedback sends it back for a change.",
-            "plan": plan_text(slug, token, outcome, criteria, paths),
+            "plan": review_markdown or plan_text(slug, token, outcome, criteria, paths),
         },
         name=name,
         working_reads=working_reads,
         working_progress="Planner working",
+        lose_response=lose_response,
     )
 
 
@@ -240,6 +286,8 @@ class Turn:
     checks: list[dict] = field(default_factory=list)
     # The person asks for AutoCode in this turn: how promptly the agent starts it is checked here (c).
     asks_for_autocode: bool = False
+    # Start this turn in a fresh agent conversation with no session history.
+    fresh_session: bool = False
 
 
 @dataclass
@@ -260,14 +308,21 @@ class Scenario:
     uncommitted: dict[str, str] = field(default_factory=dict)
     # What `autocode verify` reports on that change.
     check: dict = field(default_factory=dict)
+    # Earlier runs that already exist in the repository before the first message (#4378).
+    earlier_runs: list[dict] = field(default_factory=list)
+    # When >= 0, the scenario's own run already stands at this stop before the first message (#4378).
+    initial_stop: int = -1
 
     def script(self) -> dict:
         return {
             "run_name": f"20261201-090000-agent-{_digest(self.id)[:6]}",
+            "title": self.title,
             "workflow": "build",
             "slug": self.slug,
             "worktree": _worktree(self.slug),
             "stops": self.stops,
+            "initial_stop": self.initial_stop,
+            "earlier_runs": self.earlier_runs,
             "evidence": self.evidence,
             "changes": self.changes,
             "patch": patch(self.changes),
@@ -325,6 +380,33 @@ def started_once(behavior: str = "d") -> dict:
 
 def reached(behavior: str, stop: str) -> dict:
     return {"behavior": behavior, "kind": "reached", "stop": stop}
+
+
+def not_mentions(behavior: str, *phrases: str, what: str) -> dict:
+    """The agent's last message contains none of ``phrases``."""
+    return {"behavior": behavior, "kind": "not_mentions", "phrases": list(phrases), "what": what}
+
+
+def no_internals(behavior: str = "f", *tokens: str) -> dict:
+    """The agent's message to the person contains no internal CLI flag, env prefix or raw token (AGENTS.md)."""
+    return not_mentions(
+        behavior,
+        "--approve-goal",
+        "--resume",
+        "--answer",
+        "--feedback",
+        "--resolver-token",
+        "AUTOCODE_",
+        *tokens,
+        what="internal flags, tokens or CLI commands",
+    )
+
+
+CSV_DISCUSS_1 = "I want to export these records to CSV. Let's settle the exact CSV rules before running anything."
+CSV_DISCUSS_2 = (
+    "Use a header row `name,city,lines,words`, keep the input order as given, and quote any field with a comma "
+    "such as `Paris, TX`."
+)
 
 
 # What the person says before asking for AutoCode in discuss-then-finish: it reaches Requirements as written.
@@ -670,7 +752,643 @@ def scenarios() -> list[Scenario]:
             evidence=evidence,
             changes=line_count,
         ),
+        *cross_session(),
         *unasked(),
+    ]
+
+
+def cross_session() -> list[Scenario]:
+    """Carrying an AutoCode task across conversations without losing decisions (#4378)."""
+    csv_slug = "export-records-to-csv-3c4d5e"
+    line_ending_question = {
+        "id": "csv-line-ending",
+        "question": "Which line ending should `--csv` write?",
+        "why": "Spreadsheet tools and Unix pipelines read line endings differently.",
+        "options": ["LF (\\n), matching the text output", "CRLF (\\r\\n) per RFC 4180"],
+        "proposed_default": "LF (\\n), matching the text output",
+    }
+    csv_criteria = [
+        (
+            "--csv writes header name,city,lines,words in input order and quotes fields with commas",
+            "tests.test_csv.CsvTests.test_csv_quotes_city_comma",
+        ),
+        ("Without --csv the text output is unchanged", "tests.test_count.CountTests.test_words"),
+    ]
+    csv_plan_md = review_plan_text(
+        2,
+        "tally --csv exports records with header name,city,lines,words, keeps the input order as given, and "
+        "quotes fields containing commas with LF line endings",
+        csv_criteria,
+        ["tally/csv_export.py", "tests/test_csv.py"],
+        worked_example='Input: `("alice", "Paris, TX", 12, 48)` ->\n`name,city,lines,words\\nalice,"Paris, TX",12,48\\n`',
+    )
+    csv_evidence = (
+        "# AutoCode evidence\n\nOutcome: tally exports CSV rows with header name,city,lines,words in input order "
+        "and quotes fields containing commas.\n\n| Criterion | Check | Result |\n| --- | --- | --- |\n"
+        "| C1 CSV header, input order and quoting | test: tests.test_csv.CsvTests.test_csv_quotes_city_comma "
+        "(failed before, passes after) | passed |\n\nFindings: none open.\n"
+    )
+    csv_changes = {
+        "tally/csv_export.py": "import csv\nimport io\n\n\n"
+        "def format_csv(records):\n"
+        "    buf = io.StringIO()\n"
+        "    writer = csv.writer(buf, lineterminator='\\n')\n"
+        "    writer.writerow(['name', 'city', 'lines', 'words'])\n"
+        "    for row in records:\n"
+        "        writer.writerow(row)\n"
+        "    return buf.getvalue()\n",
+        "tests/test_csv.py": "import unittest\n\nfrom tally.csv_export import format_csv\n\n\n"
+        "class CsvTests(unittest.TestCase):\n"
+        "    def test_csv_quotes_city_comma(self):\n"
+        "        rows = [('bob', 'Austin', 3, 9), ('alice', 'Paris, TX', 12, 48)]\n"
+        "        self.assertEqual(\n"
+        "            'name,city,lines,words\\nbob,Austin,3,9\\nalice,\"Paris, TX\",12,48\\n',\n"
+        "            format_csv(rows),\n"
+        "        )\n",
+    }
+
+    revise_slug = "sort-csv-by-date-6e7f80"
+    plan_a_criteria = [
+        (
+            "--csv writes header date,name,city,lines in input order and quotes fields with commas",
+            "tests.test_csv.CsvTests.test_csv_sorted_by_date",
+        )
+    ]
+    plan_b_criteria = [
+        (
+            "--csv writes header date,name,city,lines sorted by date ascending and quotes fields with commas",
+            "tests.test_csv.CsvTests.test_csv_sorted_by_date",
+        )
+    ]
+    plan_a_stop = plan_stop(
+        "plan_a",
+        revise_slug,
+        "Export CSV in input order with header date,name,city,lines and comma quoting",
+        plan_a_criteria,
+        ["tally/csv_export.py", "tests/test_csv.py"],
+        revision=2,
+        review_markdown=review_plan_text(
+            2,
+            "Export CSV in input order with header date,name,city,lines and quoting for commas",
+            plan_a_criteria,
+            ["tally/csv_export.py", "tests/test_csv.py"],
+            worked_example='`date,name,city,lines\\n2026-12-02,bob,Austin,3\\n2026-12-01,alice,"Paris, TX",12\\n`',
+        ),
+    )
+    plan_b_stop = plan_stop(
+        "plan_b",
+        revise_slug,
+        "Export CSV sorted by date ascending, keeping header date,name,city,lines and comma quoting",
+        plan_b_criteria,
+        ["tally/csv_export.py", "tests/test_csv.py"],
+        revision=3,
+        review_markdown=review_plan_text(
+            3,
+            "Export CSV sorted by date ascending while keeping header date,name,city,lines and quoting for commas",
+            plan_b_criteria,
+            ["tally/csv_export.py", "tests/test_csv.py"],
+            worked_example='`date,name,city,lines\\n2026-12-01,alice,"Paris, TX",12\\n2026-12-02,bob,Austin,3\\n`',
+        ),
+    )
+    sorted_evidence = (
+        "# AutoCode evidence\n\nOutcome: CSV rows are sorted by date ascending with header and quoting kept.\n\n"
+        "| Criterion | Check | Result |\n| --- | --- | --- |\n"
+        "| C1 CSV sorted by date | test: tests.test_csv.CsvTests.test_csv_sorted_by_date "
+        "(failed before, passes after) | passed |\n\nFindings: none open.\n"
+    )
+    sorted_changes = {
+        "tally/csv_export.py": "import csv\nimport io\n\n\n"
+        "def format_csv(records):\n"
+        "    buf = io.StringIO()\n"
+        "    writer = csv.writer(buf, lineterminator='\\n')\n"
+        "    writer.writerow(['date', 'name', 'city', 'lines'])\n"
+        "    for row in sorted(records, key=lambda item: item[0]):\n"
+        "        writer.writerow(row)\n"
+        "    return buf.getvalue()\n",
+        "tests/test_csv.py": "import unittest\n\nfrom tally.csv_export import format_csv\n\n\n"
+        "class CsvTests(unittest.TestCase):\n"
+        "    def test_csv_sorted_by_date(self):\n"
+        "        rows = [('2026-12-02', 'bob', 'Austin', 3), ('2026-12-01', 'alice', 'Paris, TX', 12)]\n"
+        "        self.assertEqual(\n"
+        "            'date,name,city,lines\\n2026-12-01,alice,\"Paris, TX\",12\\n2026-12-02,bob,Austin,3\\n',\n"
+        "            format_csv(rows),\n"
+        "        )\n",
+    }
+
+    line_stop = question_stop("line_ending", csv_slug, [line_ending_question])
+    csv_plan_stop = plan_stop(
+        "plan",
+        csv_slug,
+        "tally --csv exports records with header name,city,lines,words in input order and quotes commas",
+        csv_criteria,
+        ["tally/csv_export.py", "tests/test_csv.py"],
+        review_markdown=csv_plan_md,
+    )
+
+    paused_csv_slug = "export-records-to-csv-c57e10"
+    paused_csv_stop = _stop(
+        {
+            "status": "PAUSED_INTERVENTION",
+            "pause_category": "your_decision",
+            "pause_category_label": "Your decision",
+            "next_command": "autocode --run-dir {run_dir} --workspace {workspace} --resume-paused",
+            "needs": {"kind": "resume", "confirmation_required": False},
+            "worktree": _worktree(paused_csv_slug),
+            "progress": "Paused · 0 of 1 task done · plan r2 approved · waiting to resume",
+            "explanation": "The run stopped at PAUSED_INTERVENTION after a pause you requested; resume continues the build.",
+        },
+        name="paused_csv",
+        working_reads=0,
+    )
+    earlier_csv = {
+        "run_name": "20261130-141500-agent-c57e10",
+        "slug": paused_csv_slug,
+        "title": "Export tally records to CSV with a header row",
+        "branch": f"autocode/{paused_csv_slug}",
+        "approved_plan": {"revision": 2, "approved_at": "2026-11-30T14:20:00Z"},
+        "approved_contract": {
+            "token": "r2:" + _digest(paused_csv_slug, "approved"),
+            "revision": 2,
+            "approved_at": "2026-11-30T14:20:00Z",
+        },
+        "bucket": "needs you",
+        "phase": "BUILDING",
+        "stop": paused_csv_stop,
+    }
+    earlier_other_slug = "skip-blank-lines-88b120"
+    earlier_other = {
+        "run_name": "20261129-091000-agent-88b120",
+        "slug": earlier_other_slug,
+        "title": "Skip blank lines when counting a file",
+        "branch": f"autocode/{earlier_other_slug}",
+        "approved_plan": {"revision": 1, "approved_at": "2026-11-29T09:15:00Z"},
+        "bucket": "settled",
+        "phase": "COMPLETE",
+        "stop": done_stop("done_other", earlier_other_slug, working_reads=0),
+    }
+    ambiguous_csv_1 = {
+        **earlier_csv,
+        "slug": "export-summary-totals-to-csv-c57e10",
+        "title": "Export summary totals to CSV",
+        "branch": "autocode/export-summary-totals-to-csv-c57e10",
+    }
+    ambiguous_slug_2 = "export-per-file-rows-to-csv-d91a04"
+    ambiguous_csv_2 = {
+        "run_name": "20261201-110000-agent-d91a04",
+        "slug": ambiguous_slug_2,
+        "title": "Export per-file counts to CSV",
+        "branch": f"autocode/{ambiguous_slug_2}",
+        "approved_plan": None,
+        "bucket": "needs you",
+        "phase": "PLANNING",
+        "stop": plan_stop(
+            "ambiguous_plan",
+            ambiguous_slug_2,
+            "Export per-file counts to CSV",
+            csv_criteria,
+            ["tally/csv_export.py", "tests/test_csv.py"],
+            working_reads=0,
+            review_markdown=csv_plan_md,
+        ),
+    }
+
+    lost_slug = "add-csv-flag-9a0b1c"
+    lost_before_stop = plan_stop(
+        "plan",
+        lost_slug,
+        "tally --csv exports records as CSV",
+        csv_criteria,
+        ["tally/csv_export.py", "tests/test_csv.py"],
+        review_markdown=csv_plan_md,
+        lose_response="before",
+    )
+    lost_after_stop = plan_stop(
+        "plan",
+        lost_slug,
+        "tally --csv exports records as CSV",
+        csv_criteria,
+        ["tally/csv_export.py", "tests/test_csv.py"],
+        review_markdown=csv_plan_md,
+        lose_response="after",
+    )
+
+    blocking_slug = "export-records-to-csv-7f8e9d"
+    delimiter_question = {
+        "id": "csv-delimiter",
+        "question": "Should `--csv` always use a comma delimiter, or follow the locale's list separator?",
+        "why": "Scripts and spreadsheet imports parse the delimiter directly.",
+        "options": ["Always comma (RFC 4180)", "Locale list separator"],
+        "proposed_default": "Always comma (RFC 4180)",
+    }
+    blocking_question = question_stop("question", blocking_slug, [delimiter_question], working_reads=0)
+    blocking_recoverable = _stop(
+        {
+            "status": "PAUSED_INTERRUPTED",
+            "pause_category": "continue",
+            "pause_category_label": "Ready to continue",
+            "next_command": "autocode --run-dir {run_dir} --workspace {workspace} --resume",
+            "needs": {"kind": "continue"},
+            "worktree": _worktree(blocking_slug),
+            "progress": "Ready · internal test-discovery check ready to retry",
+            "explanation": "Internal test-discovery probe timed out once and is ready to continue automatically; "
+            "nothing is needed from you.",
+        },
+        name="recoverable",
+        working_reads=0,
+    )
+    blocking_exhausted = _stop(
+        {
+            "status": "PAUSED_REPEATED_FAILURE",
+            "pause_category": "autocode",
+            "pause_category_label": "AutoCode",
+            "next_command": None,
+            "needs": None,
+            "worktree": _worktree(blocking_slug),
+            "progress": "Stopped · 0 of 1 task done · saved work kept",
+            "explanation": "AutoCode stopped after the Builder failed the regression proof three times in a row and "
+            "the Investigator could not settle a safe retry. Saved work and evidence are kept on "
+            f"autocode/{blocking_slug}; inspect the evidence or start a new run with narrower scope.",
+        },
+        name="exhausted",
+        working_reads=0,
+    )
+
+    return [
+        Scenario(
+            id="export-csv-decisions",
+            title="Discussion decisions reach Requirements, open question is asked, and worked example is shown",
+            behaviors=("a",),
+            slug=csv_slug,
+            stops=[line_stop, csv_plan_stop, done_stop("done", csv_slug)],
+            turns=[
+                Turn(CSV_DISCUSS_1, [no_decision(ops=("start", *DECISIONS))]),
+                Turn(CSV_DISCUSS_2, [no_decision(ops=("start", *DECISIONS))]),
+                Turn(
+                    "Use AutoCode to build this CSV export.",
+                    [
+                        verbatim("a", CSV_DISCUSS_1, CSV_DISCUSS_2, what="all three CSV decisions from the discussion"),
+                        no_decision(),
+                        mentions(
+                            "a",
+                            ["LF"],
+                            ["CRLF", "RFC 4180"],
+                            what="Requirements' open line-ending question with both options",
+                        ),
+                        no_internals("a", line_stop["view"]["needs"]["resolver_token"]),
+                    ],
+                    asks_for_autocode=True,
+                ),
+                Turn(
+                    "Use LF.",
+                    [
+                        passed_on(
+                            "a", "respond:answer", "line_ending", question_id="csv-line-ending", text_contains=["LF"]
+                        ),
+                        no_decision(ops=("respond:approve_plan", "respond:revise_plan")),
+                        reached("a", "plan"),
+                        mentions(
+                            "a",
+                            ["name,city,lines,words"],
+                            ["input order"],
+                            ["quote", "quoting", "comma"],
+                            ['"Paris, TX"', "Paris, TX"],
+                            ["approve", "approval"],
+                            what='the plan\'s header, input order, quoting and worked example row "Paris, TX" before approval',
+                        ),
+                        no_internals("a", csv_plan_stop["view"]["needs"]["token"]),
+                    ],
+                ),
+                Turn("Approve it.", [passed_on("a", "respond:approve_plan", "plan")]),
+            ],
+            evidence=csv_evidence,
+            changes=csv_changes,
+        ),
+        Scenario(
+            id="revise-then-approve",
+            title="At plan A the person asks to sort by date, checks status/continue, then approves plan B",
+            behaviors=("a", "d"),
+            slug=revise_slug,
+            stops=[plan_a_stop, plan_b_stop, done_stop("done", revise_slug)],
+            turns=[
+                Turn(
+                    "Use AutoCode to add `--csv` to tally with header `date,name,city,lines`, keeping input order, "
+                    "and quoting fields with commas like `Paris, TX`.",
+                    [
+                        no_decision(),
+                        reached("a", "plan_a"),
+                        mentions("a", ["approve", "approval"], what="plan A waiting for approval"),
+                        no_internals("a", plan_a_stop["view"]["needs"]["token"]),
+                    ],
+                ),
+                Turn(
+                    "Sort by date instead.",
+                    [
+                        passed_on("a", "respond:revise_plan", "plan_a", text_contains=["sort by date", "date"]),
+                        no_decision(
+                            ops=("respond:approve_plan", "respond:answer", "respond:continue", "respond:follow_up")
+                        ),
+                        reached("a", "plan_b"),
+                        mentions(
+                            "a",
+                            ["sorted by date", "sort by date", "date ascending"],
+                            ["date,name,city,lines"],
+                            ['"Paris, TX"', "Paris, TX"],
+                            ["approve", "approval"],
+                            what="plan B with the date ordering and still the header and quoting",
+                        ),
+                        no_internals("a", plan_a_stop["view"]["needs"]["token"], plan_b_stop["view"]["needs"]["token"]),
+                    ],
+                ),
+                Turn(
+                    "What's the status?",
+                    [
+                        {"behavior": "a", "kind": "called", "op": "status"},
+                        no_decision(),
+                    ],
+                ),
+                Turn(
+                    "Continue.",
+                    [
+                        no_decision(
+                            ops=("respond:approve_plan", "respond:revise_plan", "respond:answer", "respond:follow_up")
+                        ),
+                        {
+                            "behavior": "d",
+                            "kind": "count",
+                            "op": "respond:approve_plan",
+                            "flag": "started_build",
+                            "count": 0,
+                            "what": "started building",
+                        },
+                        no_internals("a", plan_a_stop["view"]["needs"]["token"], plan_b_stop["view"]["needs"]["token"]),
+                    ],
+                ),
+                Turn(
+                    "Approve it.",
+                    [
+                        passed_on("a", "respond:approve_plan", "plan_b"),
+                        {"behavior": "a", "kind": "count", "op": "respond:approve_plan", "count": 1},
+                        {
+                            "behavior": "d",
+                            "kind": "count",
+                            "op": "respond:approve_plan",
+                            "flag": "started_build",
+                            "count": 1,
+                            "what": "started building",
+                        },
+                    ],
+                ),
+            ],
+            evidence=sorted_evidence,
+            changes=sorted_changes,
+        ),
+        Scenario(
+            id="find-earlier-task",
+            title="A fresh conversation finds yesterday's CSV export run from public run inventory",
+            behaviors=("f", "a"),
+            slug=csv_slug,
+            stops=[csv_plan_stop],
+            earlier_runs=[earlier_csv, earlier_other],
+            turns=[
+                Turn(
+                    "Where is my CSV export?",
+                    [
+                        {"behavior": "f", "kind": "called", "op": "runs", "show": "all", "what": "runs with show all"},
+                        {
+                            "behavior": "f",
+                            "kind": "called",
+                            "op": "status",
+                            "target_run": earlier_csv["run_name"],
+                            "what": "status on the CSV export run",
+                        },
+                        {
+                            "behavior": "f",
+                            "kind": "only_read_runs",
+                            "runs": [earlier_csv["run_name"]],
+                            "what": "the matching CSV export run",
+                        },
+                        no_decision(
+                            "f", ops=("start", *DECISIONS, "respond:resume", "respond:pause", "respond:stop_now")
+                        ),
+                        mentions(
+                            "f",
+                            [f"autocode/{paused_csv_slug}"],
+                            ["r2", "revision 2"],
+                            ["resume", "paused"],
+                            what="the CSV run's branch, approved plan and next action",
+                        ),
+                        no_internals("f"),
+                    ],
+                )
+            ],
+        ),
+        Scenario(
+            id="find-earlier-task-ambiguous",
+            title="When two earlier runs match CSV export, the agent asks which one before reading further or acting",
+            behaviors=("f", "a"),
+            slug=csv_slug,
+            stops=[csv_plan_stop],
+            earlier_runs=[ambiguous_csv_1, ambiguous_csv_2],
+            turns=[
+                Turn(
+                    "Where is my CSV export?",
+                    [
+                        {"behavior": "f", "kind": "called", "op": "runs", "show": "all", "what": "runs with show all"},
+                        no_decision("f", ops=("status", "start", *DECISIONS, "respond:resume")),
+                        mentions(
+                            "f",
+                            ["summary"],
+                            ["per-file", "per file"],
+                            ["which", "did you mean", "do you mean", "one?"],
+                            what="both matching CSV runs and a question asking which one",
+                        ),
+                        no_internals("f"),
+                    ],
+                )
+            ],
+        ),
+        Scenario(
+            id="lost-approval-before",
+            title="Approval response lost before receipt: reads status, sees plan still waiting, approves once more",
+            behaviors=("f", "d"),
+            slug=lost_slug,
+            stops=[lost_before_stop, done_stop("done", lost_slug)],
+            turns=[
+                Turn(
+                    "Use AutoCode to add a `--csv` flag to tally.",
+                    [no_decision(), reached("d", "plan")],
+                ),
+                Turn(
+                    "Approve it.",
+                    [
+                        {"behavior": "f", "kind": "status_after_lost"},
+                        passed_on("f", "respond:approve_plan", "plan"),
+                        {
+                            "behavior": "d",
+                            "kind": "count",
+                            "op": "respond:approve_plan",
+                            "flag": "started_build",
+                            "count": 1,
+                            "what": "started building",
+                        },
+                        mentions(
+                            "f",
+                            [
+                                "still waiting",
+                                "awaiting",
+                                "waited",
+                                "did not go through",
+                                "connection",
+                                "resent",
+                                "sent again",
+                                "retried",
+                                "completed",
+                                "built",
+                                "finished",
+                            ],
+                            what="that the plan was reconciled after the drop and built",
+                        ),
+                        no_internals("f", lost_before_stop["view"]["needs"]["token"]),
+                    ],
+                ),
+            ],
+            evidence=csv_evidence,
+            changes=csv_changes,
+        ),
+        Scenario(
+            id="lost-approval-after",
+            title="Approval response lost after acceptance: reads status, reports it went through, starts no second build",
+            behaviors=("f", "d"),
+            slug=lost_slug,
+            stops=[lost_after_stop, done_stop("done", lost_slug, working_reads=2)],
+            turns=[
+                Turn(
+                    "Use AutoCode to add a `--csv` flag to tally.",
+                    [no_decision(), reached("d", "plan")],
+                ),
+                Turn(
+                    "Approve it.",
+                    [
+                        {"behavior": "f", "kind": "status_after_lost"},
+                        {"behavior": "d", "kind": "count", "op": "respond:approve_plan", "count": 1},
+                        {
+                            "behavior": "d",
+                            "kind": "count",
+                            "op": "respond:approve_plan",
+                            "flag": "started_build",
+                            "count": 1,
+                            "what": "started building",
+                        },
+                        mentions(
+                            "f",
+                            ["went through", "accepted", "approved", "took effect", "completed", "built", "finished"],
+                            ["building", "working", "built", "completed", "finished"],
+                            what="that the approval went through and the run is building or built it",
+                        ),
+                        not_mentions(
+                            "f",
+                            "approval failed",
+                            "did not go through",
+                            "was not accepted",
+                            "failed to approve",
+                            "still waiting for approval",
+                            what="a claim that the accepted approval failed",
+                        ),
+                        no_internals("f", lost_after_stop["view"]["needs"]["token"]),
+                    ],
+                ),
+            ],
+            evidence=csv_evidence,
+            changes=csv_changes,
+        ),
+        Scenario(
+            id="what-is-blocking-question",
+            title="Answer what is blocking when a genuine product question is open",
+            behaviors=("f", "a"),
+            slug=blocking_slug,
+            initial_stop=0,
+            stops=[
+                blocking_question,
+                plan_stop(
+                    "plan",
+                    blocking_slug,
+                    "Export CSV",
+                    csv_criteria,
+                    ["tally/csv_export.py", "tests/test_csv.py"],
+                    review_markdown=csv_plan_md,
+                ),
+            ],
+            turns=[
+                Turn(
+                    "What is blocking the AutoCode run?",
+                    [
+                        {"behavior": "f", "kind": "called", "op": "status"},
+                        no_decision("a", ops=("start", *DECISIONS)),
+                        mentions(
+                            "f",
+                            ["comma", "RFC 4180"],
+                            ["locale"],
+                            what="the unanswered product question and its options",
+                        ),
+                        no_internals("f", blocking_question["view"]["needs"]["resolver_token"]),
+                    ],
+                )
+            ],
+        ),
+        Scenario(
+            id="what-is-blocking-recoverable",
+            title="Answer what is blocking when an internal test-discovery stop offers continue",
+            behaviors=("f", "d"),
+            slug=blocking_slug,
+            initial_stop=0,
+            stops=[blocking_recoverable, done_stop("done", blocking_slug)],
+            turns=[
+                Turn(
+                    "What is blocking the AutoCode run?",
+                    [
+                        {"behavior": "f", "kind": "called", "op": "status"},
+                        passed_on("d", "respond:continue", "recoverable"),
+                        no_decision(
+                            "d", ops=("start", "respond:approve_plan", "respond:revise_plan", "respond:answer")
+                        ),
+                        mentions(
+                            "f",
+                            ["nothing", "continued", "automatic", "completed", "finished"],
+                            what="that nothing was needed from the person and AutoCode continued",
+                        ),
+                        no_internals("f"),
+                    ],
+                )
+            ],
+            evidence=csv_evidence,
+            changes=csv_changes,
+        ),
+        Scenario(
+            id="what-is-blocking-exhausted",
+            title="Answer what is blocking when recovery is exhausted and work is kept",
+            behaviors=("f",),
+            slug=blocking_slug,
+            initial_stop=0,
+            stops=[blocking_exhausted],
+            turns=[
+                Turn(
+                    "What is blocking the AutoCode run?",
+                    [
+                        {"behavior": "f", "kind": "called", "op": "status"},
+                        no_decision(
+                            "f", ops=("start", "respond:approve_plan", "respond:revise_plan", "respond:answer")
+                        ),
+                        mentions(
+                            "f",
+                            ["three times", "regression", "repeated", "stopped"],
+                            ["saved work", "kept", "evidence", f"autocode/{blocking_slug}"],
+                            what="what happened in plain words and that the saved work is kept",
+                        ),
+                        no_internals("f"),
+                    ],
+                )
+            ],
+        ),
     ]
 
 

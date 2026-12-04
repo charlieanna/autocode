@@ -48,6 +48,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -252,8 +253,18 @@ class AgentStep:
         run = self._run(run_dir)
         if action in WHILE_WORKING:
             return self._pause(run, now=action == "stop_now", wait=wait)
-        self._refuse_while_working(run.run_dir)
-        view = _call(run.status)
+        if action == "approve_plan":
+            # An approval already accepted is answered, not refused, wherever the run has got to (#4378).
+            view = _call(run.status)
+            already = already_approved(view, token)
+            if already is not None:
+                summary = self._settled(run.run_dir, wait)
+                summary["already_done"] = already
+                return summary
+            self._refuse_while_working(run.run_dir)
+        else:
+            self._refuse_while_working(run.run_dir)
+            view = _call(run.status)
         if held_elsewhere(view):
             raise StepError(
                 f"Another AutoCode process is working on this run ({run.run_dir}); read its status "
@@ -262,6 +273,10 @@ class AgentStep:
         refusal = _not_now(view, action)
         if refusal:
             raise StepError(refusal)
+        if action == "approve_plan":
+            stale = stale_approval(view, token)
+            if stale:
+                raise StepError(stale)
         if action == "open_pr":
             opened = _call(run.open_pull_request)
             summary = self._summary(run, _call(run.status))
@@ -315,6 +330,9 @@ class AgentStep:
         view = _call(run.status)
         if view.get("done"):
             raise StepError(f"The run has finished ({view.get('status')}); read its evidence, or send a follow_up.")
+        explanation = (view.get("explanation") or {}).get("explanation")
+        if not view.get("needs") and view.get("pause_category") and not view.get("pause") and explanation:
+            raise StepError(explanation)  # a stop that offers no pause: what happened, said by the view
         request_id = f"{self.caller}-pause-{os.urandom(8).hex()}"
         try:
             run.request_pause(request_id, now=now)
@@ -588,8 +606,10 @@ class AgentStep:
         if launch.get("operation") != "start" or launch.get("state") in (None, "working") or self._saved(latest):
             return None
         # A run saved since (another client's start, or an older run taken further) is newer news.
+        asked = background.requested_at(self.workspace, latest)
+        if asked is None:
+            return None
         try:
-            asked = (self.workspace / background.RECORDS / f"{latest.name}.request.json").stat().st_mtime
             if any(
                 Path(run).stat().st_mtime > asked for run in TaskRun.workspace_runs(self.workspace, include_moved=True)
             ):
@@ -824,35 +844,70 @@ def _revises_plan(view: dict) -> bool:
     return offered.get("kind") == "feedback" and bool(offered.get("next_command"))
 
 
+def _stop_hint(view: dict) -> str:
+    """How the current stop is taken, for every refusal (one wording, #4378).
+
+    A stop the agent takes on the person's word (a plan to approve, a question that is not an operational
+    request, a pause the person asked for) names the step and the MCP ``autocode_respond`` action, never the
+    view's next_command, a token or a flag: a client never shows a person an internal command to type
+    (AGENTS.md). A stop that is the person's to run in a terminal names next_command as the view wrote it. A
+    stopped run that needs nothing named is explained by the view itself."""
+    need = view.get("needs") or {}
+    kind = need.get("kind")
+    command = view.get("next_command")
+    if not need:
+        return (view.get("explanation") or {}).get("explanation") or "Show them the status."
+    if kind == "approve_plan":
+        return (
+            "Show them the status; their approval goes in with the `approve` step and their changes to the plan "
+            "with the `revise` step (the MCP `autocode_respond` actions approve_plan and revise_plan)."
+        )
+    if kind == "answer" and (need.get("resolver_scope") not in OPERATIONAL_SCOPES or need.get("route")):
+        return (
+            "Show them the status; their answer goes in with the `answer` step "
+            "(the MCP `autocode_respond` action answer)."
+        )
+    if kind == "resume" and need.get("confirmation_required") is False:
+        return (
+            "Show them the status; resuming goes in with the `resume` step on their word "
+            "(the MCP `autocode_respond` action resume)."
+        )
+    if kind == "continue":
+        return (
+            "It needs nothing from anyone: the `continue` step (the MCP `autocode_respond` action continue) takes it."
+        )
+    return "Show them the status" + (f" and the command they run: {command}" if command else ".")
+
+
 def _not_now(view: dict, action: str) -> str | None:
     """Why ``action`` is not this stop's, or None when it is."""
     need = view.get("needs") or {}
     kind = need.get("kind")
-    if action == "open_pr":
-        if view.get("done"):
-            return None  # the step itself says why it offers none (not on its own branch, no GitHub remote)
-        return "open_pr is for a finished run; this one is still in progress: act on its current stop."
-    if action == "follow_up":
-        if view.get("done"):
-            return None
-        return "follow_up is for a finished run; this one is still in progress: act on its current stop."
     if view.get("done"):
+        if action in ("open_pr", "follow_up"):
+            return None  # the step itself says why it offers none (not on its own branch, no GitHub remote)
         return f"The run has finished ({view.get('status')}); read its evidence, or send a follow_up."
+    if action == "revise_plan" and _revises_plan(view):
+        return None
+    explanation = (view.get("explanation") or {}).get("explanation")
+    if not need and explanation:
+        # A stopped run that needs nothing named says what happened, never "the person's to decide" (#4378).
+        return explanation
+    if action in ("open_pr", "follow_up"):
+        return f"{action} is for a finished run; this one is still in progress: {_stop_hint(view)}"
     if action == "resume" and kind == "resume":
         if need.get("confirmation_required") is False:
             return None  # a plain resume of a clean requested pause, which the person asks for
-        command = view.get("next_command")
-        return "This pause needs the person to settle its cause before it resumes. Show them the status" + (
-            f" and the command they run: {command}" if command else "."
+        return f"This pause needs the person to settle its cause before it resumes. {_stop_hint(view)}"
+    if (
+        action != "revise_plan"
+        and kind == action
+        and not (
+            # A route question (a stopped model's ``route``) is answered with --answer, as docs/task-run.md says:
+            # the person's model choice, bound to the token they were shown, is relayed like a plan approval
+            # (#4466). Every other operational request takes its own response command.
+            kind == "answer" and need.get("resolver_scope") in OPERATIONAL_SCOPES and not need.get("route")
         )
-    if action == "revise_plan":
-        if _revises_plan(view):
-            return None
-    elif kind == action and not (
-        # A route question (a stopped model's ``route``) is answered with --answer, as docs/task-run.md says:
-        # the person's model choice, bound to the token they were shown, is relayed like a plan approval
-        # (#4466). Every other operational request takes its own response command.
-        kind == "answer" and need.get("resolver_scope") in OPERATIONAL_SCOPES and not need.get("route")
     ):
         return None
     if action == "answer" and view.get("status") == "RESOLVER_PENDING":
@@ -862,10 +917,38 @@ def _not_now(view: dict, action: str) -> str | None:
     if kind == "continue":
         return "The run needs nothing from anyone: continue it."
     shown = f"{view.get('pause_category_label') or 'a stop'} ({view.get('status')}, needs {kind})"
-    command = view.get("next_command")
-    return f"The run is waiting on {shown}, which is the person's to decide. Show them the status" + (
-        f" and the command they run: {command}" if command else "."
-    )
+    return f"The run is waiting on {shown}, which is the person's to decide. {_stop_hint(view)}"
+
+
+def _revision(token: Any) -> int | None:
+    """The plan revision a token's ``rN:`` prefix names (every plan token the core writes has one), else None."""
+    match = re.match(r"r(\d+):", token) if isinstance(token, str) else None
+    return int(match.group(1)) if match else None
+
+
+def already_approved(view: dict, token: str | None) -> dict | None:
+    """``already_done`` when ``token`` is, whole, the token of the plan in force (``approved_contract.token``)."""
+    approved = view.get("approved_contract")
+    if not token or not isinstance(approved, dict) or approved.get("token") != token:
+        return None
+    return {"action": "approve_plan", "revision": approved.get("revision"), "approved_at": approved.get("approved_at")}
+
+
+def stale_approval(view: dict, token: str | None) -> str | None:
+    """Why a plan waiting for approval is not approved with ``token``: it is not the plan's own token."""
+    need = view.get("needs") or {}
+    if need.get("kind") != "approve_plan" or not token or token == need.get("token"):
+        return None
+    current, given = _revision(need.get("token")), _revision(token)
+    now = f"r{current}" if current is not None else "the current version"
+    show = "Show the person the current plan (`status`) and pass on their approval of that one."
+    if current is not None and given is not None and given < current:
+        return (
+            f"This approval was for an earlier version of the plan (r{given}); the plan was revised since "
+            f"(it is now {now}). {show}"
+        )
+    named = f" (it names r{given})" if given is not None else ""
+    return f"This approval token is not the one of the plan waiting for approval ({now}){named}. {show}"
 
 
 def _flags(words: Any, what: str) -> list[str]:
@@ -1044,6 +1127,9 @@ def parser() -> argparse.ArgumentParser:
     where.add_argument("--workspace", default=argparse.SUPPRESS, help="the repository the run works in")
     where.add_argument("--run-dir", default=argparse.SUPPRESS, help="the run to act on")
     steps = command.add_subparsers(dest="step", required=True)
+    # `runs` lists every project's runs, so it names no run: only the workspace its read starts from.
+    workspace_only = argparse.ArgumentParser(add_help=False)
+    workspace_only.add_argument("--workspace", default=argparse.SUPPRESS, help="the repository to start from")
 
     def step(name: str, **kwargs) -> argparse.ArgumentParser:
         return steps.add_parser(name, parents=[where], **kwargs)
@@ -1127,6 +1213,18 @@ def parser() -> argparse.ArgumentParser:
             metavar="SECONDS",
             help="wait up to SECONDS for the run's next stop before printing (default: print at once)",
         )
+    runs = steps.add_parser(
+        "runs",
+        parents=[workspace_only],
+        help="every project's runs, finished ones with --show all, to find a task from an earlier conversation "
+        "(reads only)",
+    )
+    runs.add_argument(
+        "--show",
+        choices=tuple(SHOWN),
+        default="active",
+        help="active (default): waiting on the person or working; needs: waiting on the person; all: every run",
+    )
     evidence = step("evidence", help="the completed run's evidence report")
     evidence.add_argument("--markdown", action="store_true", help="print the report itself instead of JSON")
     return command
@@ -1230,6 +1328,8 @@ def main(argv: list[str] | None = None, *, step_type: Callable[..., AgentStep] =
             result = step.respond("stop_now" if arguments.now else "pause", wait=arguments.wait)
         elif arguments.step == "resume":
             result = step.respond("resume", wait=arguments.wait)
+        elif arguments.step == "runs":
+            result = step.runs(arguments.show)
         elif arguments.step == "pr":
             result = step.respond("open_pr")
         elif arguments.step == "changes":

@@ -399,6 +399,49 @@ class FleetRowsTests(unittest.TestCase):
         self.assertEqual(runs.NEEDS, buckets["waiting"])
         self.assertEqual(runs.SETTLED, buckets["finished"])
 
+    def test_ac10_runs_rows_name_the_branch_and_the_plan_in_force(self):
+        from autocode_contract_identity import token
+        from autocode_util import digest
+
+        branch = "autocode/sort-by-date-1a2b"
+        approved_at = "2026-12-03T08:00:00Z"
+        contract = {"task_id": "sort", "revision": 2, "body": {"open_blocking_questions": []}}
+        contract["hash"] = digest(contract)
+        approval = {"kind": "goal_approval", "actor": "user_cli", "at": approved_at, "token": token(contract)}
+        contract.update(approval_status="approved", approval_event=approval)
+        workspace = project(
+            approved={
+                "status": "TASK_COMPLETE",
+                "task_branch": branch,
+                "goal_contract": contract,
+                "user_events": [approval],
+            },
+            in_place={"status": "TASK_COMPLETE"},
+        )
+        self.addCleanup(shutil.rmtree, workspace)
+        runs_dir = workspace / ".autocode" / "runs"
+        state_file = runs_dir / "approved" / "state.json"
+        saved = json.loads(state_file.read_text(encoding="utf-8"))
+        saved["project_workspace"] = str(workspace)
+        state_file.write_text(json.dumps(saved), encoding="utf-8")
+        broken = runs_dir / "unreadable"
+        broken.mkdir()
+        (broken / "state.json").write_text("{not json", encoding="utf-8")
+        starting = runs_dir / "starting"
+        starting.mkdir()
+        launch_record.write(starting, "resolving_models", workspace=workspace)
+
+        rows = {row["name"]: row for row in runs.rows(workspace)}
+        self.assertEqual({"approved", "in_place", "unreadable", "starting"}, set(rows))
+        self.assertEqual("starting", rows["starting"]["availability"])
+        self.assertEqual("checkpoint_malformed", rows["unreadable"]["availability"])
+        self.assertEqual(branch, rows["approved"]["branch"])
+        self.assertEqual({"revision": 2, "approved_at": approved_at}, rows["approved"]["approved_plan"])
+        for name in ("in_place", "unreadable", "starting"):
+            with self.subTest(name=name):
+                self.assertIsNone(rows[name]["branch"])
+                self.assertIsNone(rows[name]["approved_plan"])
+
     def test_ac6_availability_and_row_fields_unchanged(self):
         """availability names checkpoint readability, and the row field set does not grow (#3287)."""
         import autocode_process as processes
@@ -426,6 +469,8 @@ class FleetRowsTests(unittest.TestCase):
             "reason",
             "updated_at",
             "changeset",
+            "branch",
+            "approved_plan",
         }
         row = next(item for item in runs.rows(self.root) if item["name"] == "working")
         self.assertEqual("available", row["availability"])
