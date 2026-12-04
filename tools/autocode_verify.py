@@ -1960,6 +1960,13 @@ def _prove_regression(run: _Run, trees, test_changes, *, no_go_project, no_junit
         else None,
         base_suite_passed=lambda: first_suite.passed_on(base_suite, base),
         reloaded=lambda: first_suite.reloads(run, trees, run_suite),
+        covered_tests=first_go_proof.covered_filter(
+            first_go_proved,
+            run,
+            trees,
+            lambda command, log: run_command(command, trees["candidate"], log, timeout=timeout),
+            lambda: product_diff(workspace, base, product_files(changes, roles=run.roles)),
+        ),
         found=proof.setdefault("named_failures", []),
         unshown=run.unshown,
     )
@@ -2325,11 +2332,12 @@ def verify(
         reported=reported,
     )
     notes += commands["notes"]
-    if ignored_inputs is None:
-        notes += classify_generated_sources(
-            dependencies_from or workspace, generated_record, unrecorded=generated_unrecorded
-        )[1]
     # Coverage the source already has: no test changed, so nothing can flip; the guards must hold.
+    if ignored_inputs is None:
+        _, gen_notes, proof["omitted_generated"] = classify_generated_sources(
+            dependencies_from or workspace, generated_record, unrecorded=generated_unrecorded
+        )
+        notes += gen_notes
     existing_guards = preserve_only and not runnable_tests
     # A repair whose regression test the project already had (first_suite.existing_repair): the suite on
     # the candidate decides below whether the base's failing tests, or its failing exit code, pass now.
@@ -2406,11 +2414,20 @@ def verify(
     trees, hidden = {}, []
     suite = source_binding.runner(run_suite, workspace)
     baseline_timed_out = bool(base_suite and (base_suite.get("receipt") or {}).get("timed_out") is True)
+    # Retain the timeout receipt without spending command budget on an unprovable attempt.
     if baseline_timed_out:
-        # A settled timeout cannot anchor preservation. Retain its receipt, but
-        # do not spend another command budget on an already unprovable attempt.
         checks["suite_on_base"] = base_suite["receipt"]
         unverified.append("The original project suite timed out; candidate checks were not started")
+    copied_gen = _copied_generated(dependencies_from, generated_record, generated_unrecorded, ignored_inputs)
+    no_go_project = bool(
+        test_root is None
+        and new_behavior
+        and not preserve
+        and not base_patch
+        and framework is not None
+        and framework.name == "go"
+        and first_suite.no_go_project(_read_git(workspace, "ls-tree", "-r", "-l", "-z", base), copied_gen)
+    )
     try:
         if (
             not baseline_timed_out
@@ -2440,25 +2457,12 @@ def verify(
                 changes,
                 notes,
                 run_command,
-                dependencies_from=dependencies_from,
+                dependencies_from=None if no_go_project else dependencies_from,
                 patch=base_patch,
                 generated_record=generated_record,
                 generated_unrecorded=generated_unrecorded,
                 ignored_inputs=ignored_inputs,
             )
-        # Use the pinned inventory to establish eligibility for the first-Go rule (#685).
-        no_go_project = bool(
-            test_root is None
-            and new_behavior
-            and not preserve
-            and not base_patch
-            and framework is not None
-            and framework.name == "go"
-            and first_suite.no_go_project(
-                _read_git(workspace, "ls-tree", "-r", "-l", "-z", base),
-                _copied_generated(dependencies_from, generated_record, generated_unrecorded, ignored_inputs),
-            )
-        )
         no_junit_project = bool(
             framework is not None
             and framework.name == "junit"
@@ -2466,9 +2470,7 @@ def verify(
             and not preserve
             and not base_patch
             and junit_proof.no_project(
-                commands["suite"],
-                _read_git(workspace, "ls-tree", "-r", "-l", "-z", base),
-                _copied_generated(dependencies_from, generated_record, generated_unrecorded, ignored_inputs),
+                commands["suite"], _read_git(workspace, "ls-tree", "-r", "-l", "-z", base), copied_gen
             )
         )
         # Regression proof: identical tests, base source versus candidate source.

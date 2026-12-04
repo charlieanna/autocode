@@ -274,6 +274,62 @@ class FirstGoSuiteTests(unittest.TestCase):
         self.assertNotEqual(verify.PASS, result["verdict"], result)
         self.assertFalse(any(NOTE in note for note in result["notes"]), result["notes"])
 
+    def test_executable_base_files_and_tracked_vendor_allow_first_go_while_vacuous_tests_fail(self):
+        project = Project(
+            {"reference/Policy.cs": CS, "static/vendor/app.css": "body {}\n", "release.sh": "#!/bin/sh\n"}
+        )
+        self.addCleanup(project.close)
+        (project.root / "release.sh").chmod(0o755)
+        verify._git(project.root, "add", "-A")
+        verify._git(project.root, "-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-qm", "exec")
+        project.base = verify._git(project.root, "rev-parse", "HEAD").strip()
+        project.evidence = project.evidence.resolve()
+        project.evidence.mkdir()
+        state = {"base_commit": project.base}
+        launch_inputs.record(state, project.root, project.evidence)
+        project.write({"go.mod": GO_MOD, "policy.go": POLICY, "policy_test.go": TEST_OK})
+        inputs = launch_inputs.supply(state, project.root, project.evidence)
+        framework = verify.detect_framework(project.root)
+        base = verify.baseline(
+            project.root,
+            project.base,
+            project.evidence,
+            framework=framework,
+            suite_command=framework.suite,
+            timeout=60,
+            ignored_inputs=inputs,
+        )
+        passed = verify.verify(
+            project.root,
+            project.base,
+            project.evidence,
+            framework=framework,
+            suite_command=framework.suite,
+            base_suite=base,
+            new_behavior=True,
+            timeout=60,
+            ignored_inputs=inputs,
+        )
+        self.assertEqual(verify.PASS, passed["verdict"], passed)
+
+        vacuous = (
+            'package policy\nimport "testing"\nfunc TestNothing(t *testing.T) { if 1+1 != 2 { t.Fatal("math") } }\n'
+        )
+        project.write({"policy_test.go": vacuous})
+        failed = verify.verify(
+            project.root,
+            project.base,
+            project.evidence / "vacuous",
+            framework=framework,
+            suite_command=framework.suite,
+            base_suite=base,
+            new_behavior=True,
+            timeout=60,
+            ignored_inputs=inputs,
+        )
+        self.assertEqual(verify.FAIL, failed["verdict"], failed)
+        self.assertFalse(failed.get("fail_to_pass"))
+
 
 if __name__ == "__main__":
     unittest.main()

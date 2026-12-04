@@ -12,6 +12,7 @@ from __future__ import annotations
 import re
 import shlex
 from collections.abc import Callable, Iterable
+from pathlib import PurePosixPath
 
 try:
     from . import autocode_cargo_build_evidence as cargo_build
@@ -145,6 +146,36 @@ def _record_pre_existing(proof: dict | None, tests: Iterable[str], results: dict
             proof["pre_existing_failures"] = merged
 
 
+def _omitted_generated_stems(proof: dict | None) -> set[str]:
+    omitted = (proof or {}).get("omitted_generated") or ()
+    return {PurePosixPath(path).stem for path in omitted if isinstance(path, str) and path}
+
+
+def _missing_omitted_generated(proof: dict | None, *receipts: dict | None) -> set[str]:
+    stems = _omitted_generated_stems(proof)
+    if not stems or any(r is None for r in receipts):
+        return set()
+    found = set(stems)
+    for receipt in receipts:
+        text = str((receipt or {}).get("tail") or "")
+        names = proof_seam.missing_names(text) | set(
+            re.findall(r"Cannot find module ['\"](?:[^'\"]*/)?([A-Za-z_][\w.-]*?)['\"]", text)
+        )
+        found &= {PurePosixPath(name).stem if "." in name else name for name in names}
+    return found
+
+
+def ran_no_changed_lines(coverage: dict | None) -> bool:
+    """True when collected diff coverage measured every changed product hunk and none executed."""
+    if not isinstance(coverage, dict) or not coverage.get("collected") or coverage.get("unmeasured"):
+        return False
+    measured = coverage.get("measured_lines") or {}
+    statements = [
+        rows for rows in measured.values() if isinstance(rows, dict) and (rows.get("executed") or rows.get("missing"))
+    ]
+    return bool(statements) and not any(rows.get("executed") for rows in statements)
+
+
 def _named(found, kind, reason, tests=()):
     """``reason``, recorded in ``found`` with every test it is about: its text lists the first twenty.
 
@@ -235,6 +266,7 @@ def judge_regression(
     reloaded=None,
     compiled_framework=None,
     absent_first_suite=False,
+    covered_tests=None,
     found=None,
     unshown=None,
 ):
@@ -337,9 +369,20 @@ def judge_regression(
         if failed:
             known = python_test_aliases(known_failures() or ())
             unexplained = sorted(failed - known)
+            if unexplained and base is not None and _missing_omitted_generated(proof, on_candidate, on_base):
+                uncollected_both = set(candidate.get("uncollected") or candidate.get("collection_errors") or ()) & set(
+                    base.get("uncollected") or base.get("collection_errors") or ()
+                )
+                excused = [name for name in unexplained if name in uncollected_both]
+                if excused:
+                    unexplained = [name for name in unexplained if name not in uncollected_both]
+                    unverified.append(
+                        "The changed tests could not be imported in the scratch copies because ignored generated "
+                        "sources were left out: " + ", ".join(excused[:5])
+                    )
             if unexplained:
                 _changed_failed(fail, found, unexplained)
-            else:
+            elif failed <= known:
                 _record_pre_existing(proof, failed, candidate)
                 notes.append(
                     "Tests in the changed files that already fail on base were not counted: "
@@ -350,7 +393,18 @@ def judge_regression(
             if clean_candidate and not candidate.get("skipped") and changed_tests:
                 names = sorted(name for name in passed if changed_tests(name))
                 if names:
-                    proof.update(fail_to_pass=names, pass_to_pass=[], not_run_on_base=names)
+                    if ran_no_changed_lines(proof.get("diff_coverage")):
+                        credited: list[str] = []
+                    else:
+                        filtered = covered_tests(names) if covered_tests is not None else None
+                        credited = names if filtered is None else filtered
+                    if not credited:
+                        proof.update(fail_to_pass=[], pass_to_pass=[], not_run_on_base=names)
+                        unshown.append(
+                            "The changed tests did not run on the base and executed none of the changed lines"
+                        )
+                        return
+                    proof.update(fail_to_pass=credited, pass_to_pass=[], not_run_on_base=names)
                     notes.append("The pinned base has no Go project; these changed tests did not run on base.")
                     return
             unverified.append("The first Go project's changed named tests were not completely established")
@@ -363,6 +417,10 @@ def judge_regression(
         if base is None:
             if new_behavior and not preserve_only and absent_junit_base and passed:
                 names = sorted(passed)
+                if ran_no_changed_lines(proof.get("diff_coverage")):
+                    proof.update(fail_to_pass=[], pass_to_pass=[], not_run_on_base=names)
+                    unshown.append("The changed tests did not run on the base and executed none of the changed lines")
+                    return
                 proof["fail_to_pass"] = names
                 proof["pass_to_pass"] = []
                 proof["not_run_on_base"] = names
@@ -505,6 +563,13 @@ def judge_regression(
                 for name in flipped
                 if name in ran_and_failed or (name not in skipped and cargo_build.was_blocked(base, candidate, name))
             ]
+        if flipped and set(flipped) <= not_run and ran_no_changed_lines(proof.get("diff_coverage")):
+            flipped = []
+            proof["fail_to_pass"] = []
+            proof["pass_to_pass"] = sorted(kept)
+            proof["not_run_on_base"] = sorted(not_run)
+            unshown.append("The changed tests did not run on the base and executed none of the changed lines")
+            return
         proof["fail_to_pass"] = flipped
         proof["pass_to_pass"] = sorted(kept)
         proof["not_run_on_base"] = sorted(not_run)
@@ -740,6 +805,10 @@ def judge_suite(
         flaky = set(quarantined)
         if base_results.get("complete") and not base_receipt.get("timed_out"):
             new = sorted(set(candidate["failed"]) - python_test_aliases(base_results["failed"]) - flaky)
+            if new and _missing_omitted_generated(proof, on_candidate, base_receipt):
+                cand_uncollected = set(candidate.get("uncollected") or candidate.get("collection_errors") or ())
+                base_passed_aliases = python_test_aliases(base_results["passed"])
+                new = [name for name in new if name not in cand_uncollected or name in base_passed_aliases]
         else:
             # The base run stopped early, so a test absent from its failures may simply
             # never have run: only a failure that was observed passing on base is a FAIL.

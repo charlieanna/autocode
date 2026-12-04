@@ -661,6 +661,72 @@ class ProofFailureCliTests(CalcProject):
         self.assertEqual(["tests.test_calc.M.test_mul"], report["failing_changed_tests"])
         self.assertEqual(([], [], []), (report["regressions"], report["lost_tests"], report["other_failures"]))
 
+    def test_4516_unloadable_changed_tests_from_ignored_generated_code_are_unverified_and_name_omitted_files(self):
+        # First confirm an unrelated ignored generated file does not pollute unverified when tests pass.
+        (self.root / ".gitignore").write_text("_unused.py\n_version.py\n", encoding="utf-8")
+        git(self.root, "add", ".gitignore")
+        git(self.root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "ignore generated")
+        (self.root / "_unused.py").write_text('UNUSED = "1"\n', encoding="utf-8")
+        self.edit("calc.py", CALC, CALC + "\n\ndef mul(a, b):\n    return a * b\n")
+        self.edit("tests/test_calc.py", TESTS, TESTS + MUL_TEST)
+        code, report, _ = self.checked("--no-review")
+        self.assertEqual((0, 0, []), (code, report["defects"], report["unverified"]))
+        self.assertEqual("no_defects_tests_only", report["outcome"])
+
+        # Now set up a repository whose tracked code imports gitignored _version.py (#4516).
+        git(self.root, "checkout", "--", "calc.py", "tests/test_calc.py")
+        (self.root / "_unused.py").unlink()
+        self.edit("calc.py", CALC, "from _version import VERSION\n\n\n" + CALC.replace("return a + b", "return a - b"))
+        git(self.root, "add", "calc.py")
+        git(self.root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "import _version")
+        (self.root / "_version.py").write_text('VERSION = "1.0"\n', encoding="utf-8")
+        self.edit("calc.py", "return a - b", "return a + b")
+
+        # 1. Edited test file under both unittest and pytest: 0 defects, omitted _version.py reported.
+        self.edit(
+            "tests/test_calc.py",
+            TESTS,
+            TESTS + "\n    def test_sum(self):\n        self.assertEqual(add(2, 3), 5)\n",
+        )
+        commands = [(None,), ("--test-command", f"{sys.executable} -m pytest -q")]
+        for extra in commands:
+            args = [arg for arg in extra if arg is not None]
+            with self.subTest(case="edited", args=args):
+                code, report, shown = self.checked("--no-review", *args)
+                self.assertEqual((0, 0, "not_checked"), (code, report["defects"], report["outcome"]))
+                self.assertEqual(
+                    ([], [], []), (report["failing_changed_tests"], report["regressions"], report["already_failing"])
+                )
+                self.assertTrue(
+                    any(
+                        "_version.py" in item and "left out of the scratch copies" in item
+                        for item in report["unverified"]
+                    ),
+                    report["unverified"],
+                )
+                self.assertIn("_version.py", shown)
+
+        # 2. Added test file importing calc under both unittest and pytest: 0 defects, omitted _version.py reported.
+        git(self.root, "checkout", "--", "tests/test_calc.py")
+        (self.root / "tests" / "test_new.py").write_text(
+            "import unittest\nimport calc\n\nclass N(unittest.TestCase):\n"
+            "    def test_sum(self):\n        self.assertEqual(calc.add(2, 3), 5)\n",
+            encoding="utf-8",
+        )
+        for extra in commands:
+            args = [arg for arg in extra if arg is not None]
+            with self.subTest(case="added", args=args):
+                code, report, _ = self.checked("--no-review", *args)
+                self.assertEqual((0, 0, "not_checked"), (code, report["defects"], report["outcome"]))
+                self.assertEqual(([], []), (report["failing_changed_tests"], report["regressions"]))
+                self.assertTrue(any("_version.py" in item for item in report["unverified"]), report["unverified"])
+
+        # 3. Guard: a new test file with its own SyntaxError still fails as a defect.
+        (self.root / "tests" / "test_new.py").write_text("def broken(:\n", encoding="utf-8")
+        code, report, _ = self.checked("--no-review")
+        self.assertEqual((1, "defects"), (code, report["outcome"]))
+        self.assertGreaterEqual(report["defects"], 1)
+
 
 @unittest.skipUnless(shutil.which("go"), "Go is required to replay a Go suite")
 class FirstGoModuleCliTests(unittest.TestCase):
@@ -701,6 +767,111 @@ class FirstGoModuleCliTests(unittest.TestCase):
         self.assertEqual((1, "defects"), (code, report["outcome"]))
         self.assertEqual(["retention::TestGermanDomainsAreKeptSevenDays"], report["failing_changed_tests"])
         self.assertEqual([], report["proven_by"])
+        self.assertEqual([], report["already_failing"])
+
+    def test_4514_first_go_module_is_shown_with_other_deps_exec_files_tracked_vendor_and_subfolder(self):
+        # 1. Ignored node_modules and .venv in the checkout (#4514).
+        for dep_dir in ("node_modules", ".venv"):
+            with self.subTest(dep_dir=dep_dir):
+                root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "project"
+                root.mkdir()
+                (root / "README.md").write_text("# Retention\n", encoding="utf-8")
+                (root / ".gitignore").write_text(f"{dep_dir}/\n", encoding="utf-8")
+                git(root, "init", "-q")
+                git(root, "add", "-A")
+                git(root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base")
+                (root / dep_dir / "pkg").mkdir(parents=True)
+                (root / dep_dir / "pkg" / "index.js").write_text("module.exports = 1\n", encoding="utf-8")
+                (root / "go.mod").write_text(GO_MOD, encoding="utf-8")
+                (root / "retention.go").write_text(GO_CODE, encoding="utf-8")
+                (root / "retention_test.go").write_text(GO_TEST, encoding="utf-8")
+                code, out, _ = run_cli(root, "--no-review", "--json")
+                report = json.loads(out)
+                self.assertEqual((0, ["retention::TestGermanDomainsAreKeptSevenDays"]), (code, report["proven_by"]))
+                self.assertEqual((False, [], []), (report["untested"], report["unverified"], report["already_failing"]))
+                self.assertEqual("no_defects_tests_only", report["outcome"])
+
+        # 2. Tracked executable file (mode 100755) and tracked static/vendor/app.css on base (#4514 comment).
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "project-exec-vendor"
+        root.mkdir()
+        (root / "README.md").write_text("# Retention\n", encoding="utf-8")
+        release = root / "release.sh"
+        release.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        release.chmod(0o755)
+        (root / "static" / "vendor").mkdir(parents=True)
+        (root / "static" / "vendor" / "app.css").write_text("body {}\n", encoding="utf-8")
+        git(root, "init", "-q")
+        git(root, "add", "-A")
+        git(root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base")
+        (root / "go.mod").write_text(GO_MOD, encoding="utf-8")
+        (root / "retention.go").write_text(GO_CODE, encoding="utf-8")
+        (root / "retention_test.go").write_text(GO_TEST, encoding="utf-8")
+        code, out, _ = run_cli(root, "--no-review", "--json")
+        report = json.loads(out)
+        self.assertEqual((0, ["retention::TestGermanDomainsAreKeptSevenDays"]), (code, report["proven_by"]))
+        self.assertEqual((False, [], []), (report["untested"], report["unverified"], report["already_failing"]))
+        self.assertEqual("no_defects_tests_only", report["outcome"])
+
+        # 3. Module below the root (svc/go.mod), whether svc/ existed on base or is added by the change.
+        for precreate_dir in (False, True):
+            with self.subTest(precreate_dir=precreate_dir):
+                sub_root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "project-sub"
+                sub_root.mkdir()
+                (sub_root / "README.md").write_text("# Retention\n", encoding="utf-8")
+                if precreate_dir:
+                    (sub_root / "svc").mkdir()
+                    (sub_root / "svc" / "README.md").write_text("# Service\n", encoding="utf-8")
+                git(sub_root, "init", "-q")
+                git(sub_root, "add", "-A")
+                git(sub_root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base")
+                (sub_root / "svc").mkdir(exist_ok=True)
+                (sub_root / "svc" / "go.mod").write_text(GO_MOD, encoding="utf-8")
+                (sub_root / "svc" / "retention.go").write_text(GO_CODE, encoding="utf-8")
+                (sub_root / "svc" / "retention_test.go").write_text(GO_TEST, encoding="utf-8")
+                code, out, _ = run_cli(sub_root, "--no-review", "--json")
+                report = json.loads(out)
+                self.assertEqual((0, ["retention::TestGermanDomainsAreKeptSevenDays"]), (code, report["proven_by"]))
+                self.assertEqual("cd svc && go test ./...", report["test_command"])
+                self.assertEqual((False, [], []), (report["untested"], report["unverified"], report["already_failing"]))
+                self.assertEqual("no_defects_tests_only", report["outcome"])
+
+    def test_4519_first_go_module_credits_only_tests_that_run_changed_lines_and_omits_build_failed(self):
+        nothing_test = (
+            'package retention\n\nimport "testing"\n\n'
+            'func TestNothing(t *testing.T) {\n\tif 1+1 != 2 {\n\t\tt.Fatal("math")\n\t}\n}\n'
+        )
+        # 1. Only TestNothing (at root and in svc/): untested is True, proven_by and already_failing are [].
+        for subdir in ("", "svc"):
+            with self.subTest(subdir=subdir or "."):
+                root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "project-nothing"
+                root.mkdir()
+                (root / "README.md").write_text("# Retention\n", encoding="utf-8")
+                git(root, "init", "-q")
+                git(root, "add", "-A")
+                git(root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base")
+                mod_dir = root / subdir if subdir else root
+                mod_dir.mkdir(exist_ok=True)
+                (mod_dir / "go.mod").write_text(GO_MOD, encoding="utf-8")
+                (mod_dir / "retention.go").write_text(GO_CODE, encoding="utf-8")
+                (mod_dir / "retention_test.go").write_text(nothing_test, encoding="utf-8")
+                code, out, _ = run_cli(root, "--no-review", "--json")
+                report = json.loads(out)
+                self.assertEqual((0, 0, "not_checked"), (code, report["defects"], report["outcome"]))
+                self.assertEqual(
+                    ([], [], True, []),
+                    (report["proven_by"], report["already_failing"], report["untested"], report["unverified"]),
+                )
+
+        # 2. Both TestGermanDomainsAreKeptSevenDays and TestNothing: only the test that executes changed lines is credited.
+        both_tests = GO_TEST + '\nfunc TestNothing(t *testing.T) {\n\tif 1+1 != 2 {\n\t\tt.Fatal("math")\n\t}\n}\n'
+        root = self.project(".")
+        (root / "retention_test.go").write_text(both_tests, encoding="utf-8")
+        code, out, _ = run_cli(root, "--no-review", "--json")
+        report = json.loads(out)
+        self.assertEqual((0, ["retention::TestGermanDomainsAreKeptSevenDays"]), (code, report["proven_by"]))
+        self.assertEqual(
+            ([], False, "no_defects_tests_only"), (report["already_failing"], report["untested"], report["outcome"])
+        )
 
 
 class SummarizeTests(unittest.TestCase):

@@ -73,6 +73,7 @@ def assemble(
         "diff_coverage": proof.get("diff_coverage"),
         "test_prerequisites": proof.get("test_prerequisites"),
         "test_support": proof.get("test_support"),
+        **({"omitted_generated": proof["omitted_generated"]} if proof.get("omitted_generated") else {}),
         **({"deleted_test_ids": proof["deleted_test_ids"]} if proof.get("deleted_test_ids") else {}),
         **({"pre_existing_failures": proof["pre_existing_failures"]} if proof.get("pre_existing_failures") else {}),
         # The tests behind the failures that name them, in full; only the ones still in ``failures`` count.

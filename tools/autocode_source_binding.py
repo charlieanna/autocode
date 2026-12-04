@@ -443,6 +443,19 @@ def plan(framework, command, tree, root, label, *, workspace, evidence_dir=None)
     if not selected(label):
         return None
     declared = getattr(framework, "name", None) or "unknown"
+    if not Path(root).is_dir():
+        return {
+            "binding": {
+                "version": VERSION,
+                "framework": declared,
+                "command": command,
+                "status": UNOBSERVED,
+                "reason": "the package directory does not exist in this copy",
+                "tree": str(Path(tree).resolve()),
+                "workspace": str(Path(workspace).resolve()) if workspace else None,
+                "observations": [],
+            }
+        }
     name = _command_framework(command, root) or declared
     if name not in FRAMEWORKS:
         return {"binding": unsupported(framework, command, tree, workspace)}

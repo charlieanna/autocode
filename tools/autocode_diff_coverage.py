@@ -22,12 +22,14 @@ try:
     from . import autocode_coverage_reports as coverage_reports
     from . import autocode_external_venv as external_venv
     from . import autocode_native_coverage as native_coverage
+    from . import autocode_package_scope as package_scope
     from . import autocode_python_tests as python_tests
     from . import autocode_shell_syntax as shell_syntax
 except ImportError:
     import autocode_coverage_reports as coverage_reports
     import autocode_external_venv as external_venv
     import autocode_native_coverage as native_coverage
+    import autocode_package_scope as package_scope
     import autocode_python_tests as python_tests
     import autocode_shell_syntax as shell_syntax
 
@@ -180,11 +182,15 @@ def prepare(framework, command, tree, evidence_dir, *, workspace=None) -> dict |
         )
         finalize = shlex.join([invocation.python, "-m", "coverage", "json", f"--data-file={data}", "-o", str(report)])
         return {"tool": "coverage.py", "command": wrapped, "finalize": finalize, "report": report}
-    if name == "go" and command.startswith("go test ") and not shell_syntax.outside_quotes(command):
-        evidence_dir.mkdir(parents=True, exist_ok=True)
-        report = evidence_dir / "cover.out"
-        wrapped = "go test -coverprofile=" + shlex.quote(str(report)) + " " + command[len("go test ") :]
-        return {"tool": "go coverprofile", "command": wrapped, "finalize": None, "report": report}
+    if name == "go":
+        package, inner = package_scope.split(framework, command)
+        if inner.startswith("go test ") and not shell_syntax.outside_quotes(inner):
+            evidence_dir.mkdir(parents=True, exist_ok=True)
+            report = (evidence_dir / "cover.out").resolve()
+            wrapped = "go test -coverprofile=" + shlex.quote(str(report)) + " " + inner[len("go test ") :]
+            if package:
+                wrapped = package_scope.command(package, wrapped)
+            return {"tool": "go coverprofile", "command": wrapped, "finalize": None, "report": report}
     if name == "node" and command.startswith("node --test"):
         if not _probe(["npx", "--no-install", "c8", "--version"], tree):
             return None
