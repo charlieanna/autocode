@@ -1,7 +1,9 @@
 name: prompt-evidence
 
+# GitHub blocks pull_request_target on public repositories unless an Actions policy allows it
+# (enforced 2026-12-02, #4521), so this runs on pull_request: the job needs no secret and only reads.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened, edited, ready_for_review]
 
 permissions:
@@ -17,8 +19,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      # Never check out or execute the PR head. Both this workflow and the checker
-      # come from the trusted base; the PR contributes JSON disclosure data only.
+      # Never check out or execute the PR head. The checker comes from the trusted base; the PR
+      # contributes JSON disclosure data only. The workflow file itself is the pull request's.
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository }}

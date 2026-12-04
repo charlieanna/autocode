@@ -6,8 +6,9 @@ or all of: Command, Provider, Models, Verdict, Duration, Run directory, Reach.
 A run may cover several resources. These are reviewer-readable declarations,
 not an attestation that a command ran or that an exemption is justified.
 
-Only trusted base code runs this gate. PR code, patches and body commands are
-never evaluated; GitHub metadata is fetched with bounded, read-only requests.
+This checker runs from the trusted base commit, which the workflow checks out; the
+workflow file itself is the pull request's (#4521). PR code, patches and body commands
+are never evaluated; GitHub metadata is fetched with bounded, read-only requests.
 """
 
 from __future__ import annotations

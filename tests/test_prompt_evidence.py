@@ -255,7 +255,9 @@ class TransportAndWorkflowTests(unittest.TestCase):
 
     def test_workflow_uses_trusted_base_and_retriggers_on_body_edits(self):
         text = (Path(__file__).resolve().parents[1] / ".github/workflows/prompt-evidence.yml").read_text()
-        self.assertIn("pull_request_target:", text)
+        # GitHub refuses to start a pull_request_target workflow on a public repository (#4521).
+        self.assertIn("  pull_request:", text)
+        self.assertNotIn("pull_request_target:", text)
         self.assertIn("edited", text)
         self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", text)
         self.assertIn("repository: ${{ github.repository }}", text)
