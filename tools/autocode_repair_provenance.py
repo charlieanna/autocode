@@ -19,15 +19,38 @@ except ImportError:
     import autocode_util as util
 
 
+def record_sources(record) -> tuple[str, ...]:
+    """Saved report and response-text paths a bounded-edit offer for ``record`` may pin."""
+    if not isinstance(record, dict):
+        return ()
+    paths = [record.get("output"), record.get("response_text")]
+    if isinstance(record.get("output"), str) and record["output"]:
+        paths.append(str(Path(record["output"]).with_suffix("")) + ".response.txt")
+    return tuple(dict.fromkeys(p for p in paths if isinstance(p, str) and p))
+
+
+def rejected_repair_sources(state: RunState, original, *, pending=None) -> list[str]:
+    """Saved report and response-text paths of ``original``'s earlier rejected repairs."""
+    stage = (original or {}).get("stage")
+    rows = [
+        row
+        for row in state.get("stages", [])
+        if row.get("report_only") and row.get("rejected") and row.get("original_stage") == stage
+    ]
+    if isinstance(pending, dict) and isinstance(pending.get("latest_rejected"), dict):
+        rows.append(pending["latest_rejected"])
+    return list(dict.fromkeys(path for row in rows for path in record_sources(row)))
+
+
 def same_schema(original, repair, *, reports=()):
     """Whether report-only ``repair`` answered under ``original``'s output schema.
 
     Either the same schema, or the bounded-edits offer (autocode_report_edits) made from it and
-    pinned to the rejected report it edits: the original's output or one of ``reports``, the later
-    rejected repairs' reports. The offer is a different file by design, so comparing the two files
-    alone judged every timed-out edit repair as changed bindings and held the run for a person (a
-    Requirements repair, 2026-11-16). The timeout recovery, the report retry and the accepted-report
-    provenance check read this one answer.
+    pinned to the rejected report or raw text response it edits: the original's or one of ``reports``,
+    the later rejected repairs' artifacts. The offer is a different file by design, so comparing the
+    two files alone judged every timed-out edit repair as changed bindings and held the run for a
+    person (a Requirements repair, 2026-11-16). The timeout recovery, the report retry and the
+    accepted-report provenance check read this one answer.
     """
     try:
         if Path(repair["schema"]).is_file() and util.file_hash(repair["schema"]) == util.file_hash(original["schema"]):
@@ -36,7 +59,7 @@ def same_schema(original, repair, *, reports=()):
         return False
     return any(
         _matching_schema(original, repair, original.get("stage"), report=report)
-        for report in (original.get("output"), *reports)
+        for report in (*record_sources(original), *reports)
         if report
     )
 
@@ -55,18 +78,22 @@ def _matching_schema(original, accepted, stage, *, report=None):
             return False
         schema = json.loads(schema_path.read_text())
         metadata = schema.get(report_edits.META) or {}
+        fmt = metadata.get("format")
+        edit_field = "text_edits" if fmt == "text" else "edits" if fmt == "json" else None
         validation = report_edits.validation_schema(json.loads(original_path.read_text()))
         branches = schema["properties"][report_edits.KEY]["anyOf"]
+        patch_props = branches[0]["properties"]
         return bool(
-            metadata.get("source_path") == str(source)
+            edit_field is not None
+            and metadata.get("source_path") == str(source)
             and metadata.get("sha256") == util.file_hash(source)
             and metadata.get("stage") == stage
-            and metadata.get("format") == "json"
             and metadata.get("original_schema") == validation
             and report_edits.validation_schema(schema) == validation
             and len(branches) == 2
             and branches[1] == util.model_output_schema(validation)
-            and branches[0]["properties"]["sha256"] == {"type": "string", "const": metadata["sha256"]}
+            and set(patch_props) == {"sha256", edit_field}
+            and patch_props["sha256"] == {"type": "string", "const": metadata["sha256"]}
         )
     except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
         return False
@@ -141,11 +168,23 @@ def witness(state: RunState, stage, output):
             original.get(key) != accepted.get(key)
             for key in ("role", "source_revision", "iteration", "contract_hash", "criteria_revision")
         )
-        or not _matching_schema(original, accepted, stage)
+        or not (
+            any(
+                _matching_schema(original, accepted, stage, report=report)
+                for report in (*record_sources(original), *rejected_repair_sources(state, original))
+                if report
+            )
+            if accepted.get("report_only")
+            else _matching_schema(original, accepted, stage)
+        )
     ):
         raise ValueError("planning report lacks matching original provenance")
     try:
-        if not Path(output).is_file() or not Path(original["output"]).is_file():
+        if not Path(output).is_file() or not (
+            any(Path(p).is_file() for p in record_sources(original))
+            if accepted.get("report_only")
+            else Path(original["output"]).is_file()
+        ):
             raise ValueError("planning report artifact is missing")
         saved = original.get("thread_id")
         if saved or accepted.get("report_only"):

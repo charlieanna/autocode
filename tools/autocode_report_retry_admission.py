@@ -120,15 +120,6 @@ def stale_report_repair(state: RunState, workspace, *, revision=None):
     return checked, revision
 
 
-def _rejected_repair_reports(state: RunState, original):
-    """The reports of ``original``'s earlier rejected repairs: a later repair may have edited one of them."""
-    return [
-        row.get("output")
-        for row in state.get("stages", [])
-        if row.get("report_only") and row.get("rejected") and row.get("original_stage") == original.get("stage")
-    ]
-
-
 def report_retry_frontier(state: RunState, workspace, selected, pending):
     """The original source/schema/pin/bound checks over one retained repair input."""
     original = pending.get("original") or {}
@@ -157,7 +148,9 @@ def report_retry_frontier(state: RunState, workspace, selected, pending):
         or not original.get("schema")
         or not Path(repair["schema"]).is_file()
         or not Path(original["schema"]).is_file()
-        or not repair_provenance.same_schema(original, repair, reports=_rejected_repair_reports(state, original))
+        or not repair_provenance.same_schema(
+            original, repair, reports=repair_provenance.rejected_repair_sources(state, original, pending=pending)
+        )
         or not report_retry.bounded_failure_evidence(state, pending, records.repair_limit(state))
     ):
         raise ValueError("--retry-report must match the bounded rejected report-only attempt")

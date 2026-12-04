@@ -190,3 +190,49 @@ class RepairSchemaWitnessTests(unittest.TestCase):
         self.repair.update(stage="plan_report_repair", original_stage="plan")
         with self.assertRaises(ValueError):
             provenance.witness(self.state, "plan", str(self.output))
+
+    def test_text_edit_offer_on_raw_response_or_prior_rejected_repair_keeps_provenance(self):
+        self.original_output.unlink()
+        raw = self.root / "original.response.txt"
+        raw.write_text('{"summary": "unclosed')
+        self.original["response_text"] = str(raw)
+        source = {
+            "format": "text",
+            "path": str(raw),
+            "content": raw.read_text(),
+            "sha256": util.file_hash(raw),
+        }
+        self.repair["schema"] = str(edits.prepare(self.schema, source, "draft_plan"))
+        self.assertTrue(provenance.same_schema(self.original, self.repair))
+        self.assertEqual((self.original, "original-session"), self.witness())
+
+        # A second repair editing an earlier rejected repair's response_text also matches.
+        prior_raw = self.root / "repair-01.response.txt"
+        prior_raw.write_text('{"summary": "still unclosed')
+        prior = {
+            **self.repair,
+            "output": str(self.root / "repair-01.json"),
+            "response_text": str(prior_raw),
+            "rejected": True,
+        }
+        self.state["stages"] = [self.original, prior, self.repair]
+        prior_source = {
+            "format": "text",
+            "path": str(prior_raw),
+            "content": prior_raw.read_text(),
+            "sha256": util.file_hash(prior_raw),
+        }
+        offered = edits.prepare(self.schema, prior_source, "draft_plan")
+        self.repair["schema"] = str(offered)
+        reports = provenance.rejected_repair_sources(self.state, self.original)
+        self.assertTrue(provenance.same_schema(self.original, self.repair, reports=reports))
+        self.assertEqual((self.original, "original-session"), self.witness())
+
+        # Swapping patch properties from text_edits to edits under format="text" is refused.
+        tampered = json.loads(offered.read_text())
+        props = tampered["properties"][edits.KEY]["anyOf"][0]["properties"]
+        props["edits"] = props.pop("text_edits")
+        util.atomic_json(offered, tampered)
+        self.assertFalse(provenance.same_schema(self.original, self.repair, reports=reports))
+        with self.assertRaises(ValueError):
+            self.witness()

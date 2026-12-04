@@ -359,7 +359,7 @@ def _recover_stopped_report_repair(state: RunState, run_dir, workspace, error, *
             or record.get("role") != original.get("role")
             or not Path(record.get("schema", "")).is_file()
             or not repair_provenance.same_schema(
-                original, record, reports=[(pending.get("latest_rejected") or {}).get("output")]
+                original, record, reports=repair_provenance.rejected_repair_sources(state, original, pending=pending)
             )
             or record.get("contract_hash") != original.get("contract_hash")
             or record.get("task_id") != original.get("task_id")
