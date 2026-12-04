@@ -314,6 +314,14 @@ def validate_body(state: RunState, body, *, ready=False, allow_legacy=False, ori
             )
     if "initial_task" in body and not (body["initial_task"]["kind"] == "none" and body["open_blocking_questions"]):
         validate_initial_task(state, body)
+        if not legacy:
+            reqs = run_requirements(state)
+            if criteria_wording.bare_requirement_ids(body["initial_task"]["requirements"], reqs):
+                raise ValueError(
+                    criteria_wording.requirement_refusal(
+                        "initial_task.requirements", body["initial_task"]["requirements"], reqs
+                    )
+                )
     for key, value in body.items():
         if isinstance(value, list) and any(isinstance(x, str) and not x.strip() for x in value):
             raise ValueError(f"{key} contains an empty entry")
@@ -502,10 +510,21 @@ def check_planner_assumptions(state: RunState, body):
             )
 
 
+def run_requirements(state: RunState) -> list[dict]:
+    """The run's gathered and feedback requirement rows (``id`` and ``text``) for task grounding (#4507)."""
+    handoff = ((state.get("requirements_handoff") or {}).get("report") or {}).get("requirements") or []
+    return [row for row in [*handoff, *adaptive.feedback_requirements(state)] if isinstance(row, dict)]
+
+
 def install_draft(state: RunState, body, *, origin, allow_legacy=False, changes=None, record=None, queue_human=True):
     # On the auto lane the Planner's first complete draft picks the lane; a fast one discloses the combined review.
     # A first task listing a criterion by the plan's own wording lists it by its id.
     body, _ = criteria_wording.name_initial_task(body)
+    body, expanded_reqs = criteria_wording.expand_initial_task_requirements(body, run_requirements(state))
+    if expanded_reqs and isinstance(record, dict):
+        record["task_requirements_expanded"] = sorted(
+            set(record.get("task_requirements_expanded", [])) | set(expanded_reqs)
+        )
     if isinstance(body, dict) and "task_kind" in body:
         effective = workflows.effective_task_kind(state, body.get("task_kind"))
         if effective != body.get("task_kind"):
@@ -1727,6 +1746,9 @@ def assign_task(state: RunState, decision, current, *, draft_slice=None, visual_
         raise ValueError("Task criteria must reference the approved brief")
     if not set(ids) <= {c["id"] for c in body["acceptance_criteria"]}:
         raise ValueError(criteria_wording.refusal("next_task.acceptance_criteria", ids, body["acceptance_criteria"]))
+    reqs = run_requirements(state)
+    if criteria_wording.bare_requirement_ids(spec["requirements"], reqs):
+        raise ValueError(criteria_wording.requirement_refusal("next_task.requirements", spec["requirements"], reqs))
     milestones = {m["id"]: m for m in body.get("milestones", [])}
     previous_batch = (state.get("current_task") or {}).get("milestone_ids", [])
     allowed = (

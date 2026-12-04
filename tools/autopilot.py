@@ -1124,7 +1124,9 @@ def _apply_result(runtime, state: RunState, stage, value, record, workspace, run
         raise runtime.support.Paused("PAUSED_STALE_VALIDATION", str(error)) from error
     support, goals, planning = runtime.support, runtime.goals, runtime.planning
     # The approved criteria copied one escaping level apart, or listed by wording in a next task, are the approved ones.
-    value = criteria_wording.admit_report(stage, value, state.get("acceptance_criteria"), record)
+    value = criteria_wording.admit_report(
+        stage, value, state.get("acceptance_criteria"), record, requirements=lifecycle.run_requirements(state)
+    )
     workflow, milestones, escalation = runtime.workflow, runtime.milestones, runtime.escalation
     dispatch, save_record, now = runtime.dispatch, runtime.save_record, runtime.now
     if continuation:

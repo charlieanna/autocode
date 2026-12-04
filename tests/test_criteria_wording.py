@@ -217,5 +217,92 @@ class TaskCriteriaTests(unittest.TestCase):
         self.assertIn(problems[0].replace("'AC1', ", ""), errors)
 
 
+class TaskRequirementsExpansionTests(unittest.TestCase):
+    """A task listing bare requirement ids (`R1` ... `R28`) where requirement sentences belong (#4507)."""
+
+    REQUIREMENTS = [
+        {"id": "R1", "text": "Route verify's review to the other model family from the calling agent."},
+        {"id": "R2", "text": "Extend autocode verify and its read-only review."},
+    ]
+
+    def test_first_task_bare_requirement_ids_expand_in_install_draft_and_review_markdown(self):
+        import autocode_plan_file as plan_file
+
+        plan = draft()
+        plan["initial_task"] = {
+            "objective": "Implement M1 end to end",
+            "affected_paths": ["greet.py"],
+            "kind": "implement",
+            "milestone_id": "M1",
+            "requirements": ["R1", "[R2]", "Requirement: R1"],
+            "acceptance_criteria": ["C1"],
+            "validation_plan": ["python3 -m unittest"],
+        }
+        state = {
+            "task_id": "t",
+            "answers": {},
+            "user_events": [],
+            "requirements_handoff": {"report": {"requirements": list(self.REQUIREMENTS)}},
+        }
+        record = {}
+        lifecycle.install_draft(state, plan, origin="plan", record=record)
+        installed_reqs = state["goal_contract"]["body"]["initial_task"]["requirements"]
+        self.assertEqual([row["text"] for row in self.REQUIREMENTS], installed_reqs)
+        self.assertEqual(["R1", "R2"], record["task_requirements_expanded"])
+        rendered = plan_file.review_markdown(state["goal_contract"]["body"])
+        self.assertIn(
+            "- Requirement: Route verify's review to the other model family from the calling agent.", rendered
+        )
+        self.assertNotIn("- Requirement: R1", rendered)
+
+    def test_unknown_bare_requirement_id_is_refused_by_report_check_and_install_draft(self):
+        plan = draft()
+        plan["initial_task"] = {
+            "objective": "Implement M1",
+            "affected_paths": ["greet.py"],
+            "kind": "implement",
+            "milestone_id": "M1",
+            "requirements": ["R1", "R99"],
+            "acceptance_criteria": ["C1"],
+            "validation_plan": ["python3 -m unittest"],
+        }
+        state = {
+            "task_id": "t",
+            "answers": {},
+            "user_events": [],
+            "requirements_handoff": {"report": {"requirements": list(self.REQUIREMENTS)}},
+        }
+        spec = report_check.build_spec(stage="draft_plan", workspace=".", schema={}, state=state)
+        errors = report_check.check_report(json.dumps({"contract": plan}), spec=spec)
+        self.assertTrue(any("initial_task.requirements lists 'R99'" in err for err in errors), errors)
+        with self.assertRaises(ValueError) as refused:
+            lifecycle.install_draft(state, plan, origin="plan")
+        self.assertIn("initial_task.requirements lists 'R99'", str(refused.exception))
+
+    def test_next_task_bare_requirement_ids_expand_in_admit_report_and_refuse_unknown(self):
+        record = {}
+        payload = {
+            "decision": {
+                "status": "REWORK",
+                "next_task": {
+                    "kind": "implement",
+                    "requirements": ["R2", "Keep existing exit code"],
+                    "acceptance_criteria": ["AC1"],
+                },
+            }
+        }
+        admitted = wording.admit_report("review_checkpoint", payload, BRIEF, record, requirements=self.REQUIREMENTS)
+        self.assertEqual(
+            ["Extend autocode verify and its read-only review.", "Keep existing exit code"],
+            admitted["decision"]["next_task"]["requirements"],
+        )
+        self.assertEqual(["R2"], record["task_requirements_expanded"])
+
+        bad = {"next_task": {"kind": "implement", "requirements": ["R42"], "acceptance_criteria": ["AC1"]}}
+        problems = wording.task_requirement_problems("review_completion", bad, self.REQUIREMENTS)
+        self.assertEqual(1, len(problems))
+        self.assertIn("next_task.requirements lists 'R42'", problems[0])
+
+
 if __name__ == "__main__":
     unittest.main()

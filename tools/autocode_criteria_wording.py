@@ -21,6 +21,8 @@ from typing import Any
 # The escapes a JSON or Python string literal adds to text: one level of them is not a change of wording.
 _ESCAPES = {"\\n": "\n", "\\t": "\t", "\\r": "\r", '\\"': '"', "\\'": "'", "\\\\": "\\"}
 _ESCAPE = re.compile(r"\\[ntr\"'\\]")
+_BARE_REQUIREMENT_ID = re.compile(r"^\s*(?:requirement\s*:?\s*)?\[?((?:R|REQ|FB)[-_]?\d+)\]?\s*:?\s*$", re.I)
+_REQUIREMENT_TOKEN = re.compile(r"^\s*(?:requirement\s*:?\s*)?\[?([A-Za-z0-9_.-]+)\]?\s*:?\s*$", re.I)
 
 # The stages whose report repeats the approved criteria and is refused when it changes them.
 STAGES = frozenset({"plan_task", "review_completion", "review_checkpoint"})
@@ -187,11 +189,108 @@ def task_problems(stage: str, value: Any, approved_criteria: Any) -> list[str]:
     return found
 
 
-def admit_report(stage: str, value: Any, approved_criteria: Any, record: dict) -> Any:
-    """``value`` after ``admit`` and ``name_tasks``, noting on the stage's ``record`` the ids each one read."""
+def _requirement_texts(requirements: Any) -> dict[str, str]:
+    return {
+        row["id"].strip(): row["text"].strip()
+        for row in requirements or []
+        if isinstance(row, dict)
+        and isinstance(row.get("id"), str)
+        and row["id"].strip()
+        and isinstance(row.get("text"), str)
+        and row["text"].strip()
+    }
+
+
+def _expanded_requirements(task: Any, known: dict[str, str]) -> tuple[Any, list[str]]:
+    entries = task.get("requirements") if isinstance(task, dict) else None
+    if not isinstance(entries, list) or not known:
+        return task, []
+    expanded, out = [], []
+    for entry in entries:
+        if isinstance(entry, str) and (match := _REQUIREMENT_TOKEN.fullmatch(entry)) and match.group(1) in known:
+            rid = match.group(1)
+            entry = known[rid]
+            expanded.append(rid)
+        if not isinstance(entry, str) or entry not in out:
+            out.append(entry)
+    return ({**task, "requirements": out} if expanded else task), expanded
+
+
+def expand_initial_task_requirements(body: Any, requirements: Any) -> tuple[Any, list[str]]:
+    """A draft plan with bare requirement ids in ``initial_task.requirements`` expanded to their text (#4507)."""
+    if not isinstance(body, dict):
+        return body, []
+    task, expanded = _expanded_requirements(body.get("initial_task"), _requirement_texts(requirements))
+    return ({**body, "initial_task": task} if expanded else body), expanded
+
+
+def expand_task_requirements(stage: str, value: Any, requirements: Any) -> tuple[Any, list[str]]:
+    """``value`` with bare requirement ids in ``next_task.requirements`` expanded to their text (#4507)."""
+    known = _requirement_texts(requirements) if _applies(stage, value) else {}
+    if not known:
+        return value, []
+    task, expanded = _expanded_requirements(value.get("next_task"), known)
+    if expanded:
+        value = {**value, "next_task": task}
+    decision = value.get("decision")
+    if isinstance(decision, dict):
+        task, nested = _expanded_requirements(decision.get("next_task"), known)
+        if nested:
+            value = {**value, "decision": {**decision, "next_task": task}}
+            expanded += nested
+    return value, expanded
+
+
+def bare_requirement_ids(entries: Any, requirements: Any) -> list[str]:
+    """Unresolvable bare requirement ids left in a task's ``requirements`` list after deterministic expansion."""
+    known = _requirement_texts(requirements)
+    if not known or not isinstance(entries, list):
+        return []
+    task, _ = _expanded_requirements({"requirements": entries}, known)
+    listed = task.get("requirements") if isinstance(task, dict) else None
+    return [
+        str(entry).strip() for entry in listed or [] if isinstance(entry, str) and _BARE_REQUIREMENT_ID.fullmatch(entry)
+    ]
+
+
+def requirement_refusal(where: str, entries: Any, requirements: Any) -> str:
+    """The refusal of a task whose ``requirements`` lists an unknown bare requirement id (#4507)."""
+    found = bare_requirement_ids(entries, requirements)
+    shown = ", ".join(repr(entry) for entry in found)
+    ids = ", ".join(_requirement_texts(requirements))
+    return (
+        f"Task requirements must state what the Builder does, not bare requirement ids: {where} lists {shown}, which "
+        f"{'is not a requirement id' if len(found) == 1 else 'are not requirement ids'} of this run ({ids}); "
+        "write the requirement sentence or cite one of the run's requirement ids"
+    )
+
+
+def task_requirement_problems(stage: str, value: Any, requirements: Any) -> list[str]:
+    """What report-check refuses before the stage finishes: an unknown bare requirement id in ``next_task``."""
+    if not (_applies(stage, value) and _requirement_texts(requirements)):
+        return []
+    found = []
+    for where, holder in (
+        ("next_task.requirements", value),
+        ("decision.next_task.requirements", value.get("decision")),
+    ):
+        task = holder.get("next_task") if isinstance(holder, dict) else None
+        entries = task.get("requirements") if isinstance(task, dict) else None
+        if isinstance(entries, list) and bare_requirement_ids(entries, requirements):
+            found.append(requirement_refusal(where, entries, requirements))
+    return found
+
+
+def admit_report(stage: str, value: Any, approved_criteria: Any, record: dict, *, requirements: Any = None) -> Any:
+    """``value`` after ``admit``, ``name_tasks`` and ``expand_task_requirements``, noting the ids on ``record``."""
     value, reworded = admit(stage, value, approved_criteria)
     value, named = name_tasks(stage, value, approved_criteria)
-    for key, ids in (("approved_wording_kept", reworded), ("task_criteria_named", named)):
+    value, expanded = expand_task_requirements(stage, value, requirements)
+    for key, ids in (
+        ("approved_wording_kept", reworded),
+        ("task_criteria_named", named),
+        ("task_requirements_expanded", expanded),
+    ):
         if ids:
             record[key] = sorted(set(record.get(key, [])) | set(ids))
     return value

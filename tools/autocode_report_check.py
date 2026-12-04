@@ -200,6 +200,15 @@ def build_spec(
     if stage in criteria_wording.STAGES and state.get("acceptance_criteria"):
         # The approved wording each criterion a decision repeats must keep, as the runner requires.
         spec["approved_criteria"] = util.criteria_definition(state["acceptance_criteria"])
+    if stage in (*_PLANNING_STAGES, *criteria_wording.STAGES):
+        handoff_reqs = ((state.get("requirements_handoff") or {}).get("report") or {}).get("requirements") or []
+        run_reqs = [
+            {"id": str(row["id"]), "text": str(row["text"])}
+            for row in [*handoff_reqs, *adaptive.feedback_requirements(state)]
+            if isinstance(row, dict) and str(row.get("id") or "").strip() and str(row.get("text") or "").strip()
+        ]
+        if run_reqs:
+            spec["run_requirements"] = run_reqs
     if stage in ("review_completion", "review_checkpoint"):
         continuity = completion_continuity.prior_review_context(state)
         if continuity:
@@ -444,6 +453,14 @@ def _check_planning(stage: str, data: dict[str, Any], spec: dict[str, Any], erro
             errors.append(
                 criteria_wording.refusal("initial_task.acceptance_criteria", entries, contract["acceptance_criteria"])
             )
+        req_entries = first.get("requirements") if isinstance(first, dict) else None
+        if isinstance(req_entries, list) and criteria_wording.bare_requirement_ids(
+            req_entries, spec.get("run_requirements")
+        ):
+            errors.append(
+                criteria_wording.requirement_refusal("initial_task.requirements", req_entries, spec["run_requirements"])
+            )
+        contract, _ = criteria_wording.expand_initial_task_requirements(contract, spec.get("run_requirements"))
         if "progressive_proposal" in data:
             proposal = data.get("progressive_proposal")
             prior_disc = spec.get("progressive_candidate_disclosure") or {}
@@ -853,6 +870,7 @@ def check_report(raw_text: str, *, spec: dict[str, Any]) -> list[str]:
                 errors.append(str(exc))
     errors += criteria_wording.changes(stage, data, spec.get("approved_criteria"))
     errors += criteria_wording.task_problems(stage, data, spec.get("approved_criteria"))
+    errors += criteria_wording.task_requirement_problems(stage, data, spec.get("run_requirements"))
     if stage == "requirements_gather":
         _check_requirements_gather(data, spec, errors)
     elif stage in _PLANNING_STAGES:
