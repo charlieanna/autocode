@@ -328,6 +328,7 @@ class ScriptedStep(agent_step.AgentStep):
         context: str | None = None,
         wait: float = 0,
         conversation: str | None = None,
+        issue: str | None = None,
     ) -> dict:
         def call(place: dict, _extra: dict) -> dict:
             agent_step.with_conversation(brief, conversation, context)  # the real step's refusals
@@ -348,6 +349,7 @@ class ScriptedStep(agent_step.AgentStep):
         except agent_step.StepError:
             given, advisory = brief, context
         arguments = {
+            "issue": issue,
             "brief": given,
             "context": advisory,
             "request": brief,
