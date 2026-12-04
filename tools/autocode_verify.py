@@ -1276,7 +1276,7 @@ def execution_identity(
     paths = [(Path(p) if Path(p).is_absolute() else workspace / p).resolve() for p in paths if p]
     roots = test_env.external_roots(paths, workspace)
     editable_sources, unbound_editables = {}, []
-    own_roots = {workspace.resolve(), *([Path(dependencies_from).resolve()] if dependencies_from else [])}
+    own_roots = {Path(r).resolve() for r in (workspace, *test_env.dependency_roots(dependencies_from or workspace))}
     controller_root = Path(__file__).resolve().parent.parent
     for site in set(paths):
         for metadata in site.glob("*.dist-info/direct_url.json"):

@@ -761,6 +761,16 @@ def _baseline(
                 baseline_source = "project_baseline"
 
     if result is None or path is None:
+        if cached.get("path") and cached.get("command") == suite:
+            reason, extra = _baseline_reuse_refusal(cached, binding)
+            _record_reuse_refused(
+                state,
+                target="regression_baseline",
+                reason=reason,
+                saved_path=cached.get("path"),
+                command=suite,
+                **extra,
+            )
         if progress:
             progress(
                 "Testing the original code before comparing the change",
@@ -909,6 +919,135 @@ def prove(state: RunState, workspace, run_dir, *, all_due=False):
         ):
             return prove(state, workspace, run_dir, all_due=all_due)
         raise
+
+
+def _changed_dict_keys(before, after) -> list[str]:
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return []
+    return sorted(str(key) for key in set(before) | set(after) if before.get(key) != after.get(key))
+
+
+def _runtime_refusal_extra(runtime_binding) -> dict:
+    if not isinstance(runtime_binding, dict):
+        return {}
+    return {
+        key: runtime_binding[key]
+        for key in ("cache_policy", "unbound_editables", "unbound_relative_pythonpath")
+        if runtime_binding.get(key)
+    }
+
+
+def _record_reuse_refused(state: RunState, *, target: str, reason: str, saved_path=None, **extra) -> None:
+    """Append a runner event explaining why a saved proof, mutation study or baseline was not reused (#4512)."""
+    state.setdefault("user_events", []).append(
+        {
+            "kind": "verification_reuse_refused",
+            "actor": "runner",
+            "at": util.now(),
+            "target": target,
+            "reason": reason,
+            **({"saved_path": saved_path} if saved_path else {}),
+            **{key: value for key, value in extra.items() if value not in (None, [], {})},
+        }
+    )
+
+
+def _baseline_reuse_refusal(cached: dict, binding: dict) -> tuple[str, dict]:
+    if not binding["runtime"].get("reuse_supported"):
+        return "runtime_reuse_unsupported", _runtime_refusal_extra(binding["runtime"])
+    if cached.get("binding") != binding:
+        return "binding_changed", {"changed_keys": _changed_dict_keys(cached.get("binding") or {}, binding)}
+    return "saved_baseline_not_intact", {}
+
+
+def _cached_focus_baseline(state: RunState, workspace, base, focused, suite, dependencies, base_patch, inputs):
+    """Reuse an intact cached focused-suite baseline before re-running narrowest over it (#4512)."""
+    cached = regression_state.mapping(state)
+    saved_binding = cached.get("binding")
+    if cached.get("command") != suite or not isinstance(saved_binding, dict):
+        return None
+    runtime = verify.baseline_identity(
+        workspace, command=suite, dependencies_from=dependencies, ignored_inputs=inputs, framework=focused
+    )
+    configured = suite_timeout(state)
+    expected = {
+        "base": base,
+        "command": suite,
+        "framework": focused.to_dict() if focused else None,
+        "base_patch": schedule.tree_identity(base_patch) if base_patch else None,
+        "timeout": saved_binding.get("timeout", configured),
+        **({"suite_timeout": configured} if "suite_timeout" in saved_binding else {}),
+        "runtime": runtime,
+    }
+    if saved_binding != expected or not runtime.get("reuse_supported"):
+        return None
+    try:
+        result = util.read(cached["path"])
+        if (
+            util.file_hash(cached["path"]) == cached.get("sha256")
+            and schedule.intact(result["receipt"], root=Path(cached["path"]).parent)
+            and not result["receipt"].get("timed_out")
+            and (not result["receipt"].get("results_expected") or schedule.complete_results(result["receipt"]))
+        ):
+            return result
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    return None
+
+
+def _proof_reuse_refusal(
+    state: RunState,
+    saved: dict,
+    current: str,
+    scope: list[str],
+    execution_context: dict,
+    proof_runtime_binding: dict,
+    inputs,
+    artifact_reason: str | None,
+) -> tuple[str, dict]:
+    if saved.get("source_revision") != current:
+        return "source_revision_changed", {
+            "saved_source_revision": saved.get("source_revision"),
+            "source_revision": current,
+        }
+    if saved.get("case_scope", scope) != scope:
+        return "case_scope_changed", {}
+    if saved.get("execution_context") != execution_context:
+        return "execution_context_changed", {
+            "changed_keys": _changed_dict_keys(saved.get("execution_context") or {}, execution_context)
+        }
+    if saved.get("verdict") not in (verify.PASS, verify.FAIL):
+        return "verdict_not_reusable", {"saved_verdict": saved.get("verdict")}
+    if saved.get("verdict") == verify.FAIL and not _fail_proof_reusable(state, saved, current, execution_context):
+        return "anti_flake_replay_required", {"saved_verdict": saved.get("verdict")}
+    if saved.get("unverified"):
+        return "saved_proof_unverified", {}
+    if proof_infrastructure.disturbed(saved):
+        return "saved_proof_disturbed", {}
+    if not proof_runtime_binding.get("reuse_supported"):
+        return "runtime_reuse_unsupported", _runtime_refusal_extra(proof_runtime_binding)
+    if inputs and inputs.unverified:
+        return "ignored_inputs_unverified", {}
+    return artifact_reason or "saved_artifact_not_intact", {}
+
+
+def _mutation_retention_refusal(saved: dict, execution_context: dict, current: str | None) -> tuple[str, dict]:
+    context = saved.get("execution_context")
+    if not changed_code_continuation.runtime_reusable(context):
+        runtime = (context or {}).get("runtime_binding") or (context or {}).get("identity") or {}
+        return "runtime_reuse_unsupported", _runtime_refusal_extra(runtime)
+    context_fn = (
+        changed_code.same_source_study_context
+        if isinstance(current, str) and current and saved.get("source_revision") == current
+        else changed_code.retention_context
+    )
+    if context_fn(context) != context_fn(execution_context):
+        return "retention_context_changed", {
+            "changed_keys": _changed_dict_keys(context_fn(context) or {}, context_fn(execution_context) or {})
+        }
+    if not changed_code.self_custody(saved):
+        return "custody_incomplete", {}
+    return "family_directory_unavailable", {}
 
 
 def _record_reuse(state: RunState, saved, runtime_binding):
@@ -1234,6 +1373,7 @@ def _prove_once(state: RunState, workspace, run_dir, current, *, all_due=False):
             else {}
         ),
     }
+    artifact_reason = None
     if (
         saved.get("source_revision") == current
         and saved.get("case_scope", scope) == scope
@@ -1250,15 +1390,18 @@ def _prove_once(state: RunState, workspace, run_dir, current, *, all_due=False):
         reusable = False
         try:
             result = util.read(saved["path"])
-            if (
-                util.file_hash(saved["path"]) == saved.get("receipt_sha256")
-                and schedule.proof_intact(result["checks"], root=Path(saved["path"]).parent)
-                and changed_code.intact(saved, result)
-                and _results_reusable(result)
-            ):
+            if util.file_hash(saved["path"]) != saved.get("receipt_sha256"):
+                artifact_reason = "saved_artifact_hash_mismatch"
+            elif not schedule.proof_intact(result["checks"], root=Path(saved["path"]).parent):
+                artifact_reason = "saved_checks_not_intact"
+            elif not changed_code.intact(saved, result):
+                artifact_reason = "saved_changed_code_not_intact"
+            elif not _results_reusable(result):
+                artifact_reason = "saved_results_not_reusable"
+            else:
                 reusable = True
         except (OSError, ValueError, TypeError, KeyError):
-            pass
+            artifact_reason = "saved_artifact_unreadable"
         if reusable:
             _record_reuse(state, saved, proof_runtime_binding)
             if saved.get("verdict") != verify.PASS:
@@ -1278,6 +1421,18 @@ def _prove_once(state: RunState, workspace, run_dir, current, *, all_due=False):
                     ignored_inputs=inputs,
                 ),
             )
+    proof_refusal = None
+    if saved.get("path"):
+        proof_refusal, refusal_extra = _proof_reuse_refusal(
+            state, saved, current, scope, execution_context, proof_runtime_binding, inputs, artifact_reason
+        )
+        _record_reuse_refused(
+            state,
+            target="regression_proof",
+            reason=proof_refusal,
+            saved_path=saved.get("path"),
+            **refusal_extra,
+        )
     with runner_check.track(state, run_dir, STAGE, "Preparing regression checks", status.persist) as progress:
         proof = _prove(
             state,
@@ -1293,6 +1448,7 @@ def _prove_once(state: RunState, workspace, run_dir, current, *, all_due=False):
             companions=(companions, companion_notes),
             guard_suites=guard_suites,
             test_suites=test_suites,
+            proof_refusal=proof_refusal,
         )
         proof["execution_context"] = execution_context
         if proof.get("path"):
@@ -1366,6 +1522,7 @@ def _prove(
     companions=((), ()),
     guard_suites=(),
     test_suites=(),
+    proof_refusal=None,
 ):
     kept: list = []  # the candidate tree verify() leaves for the mutation check (#699), removed here
     try:
@@ -1384,6 +1541,7 @@ def _prove(
             companions=companions,
             guard_suites=guard_suites,
             test_suites=test_suites,
+            proof_refusal=proof_refusal,
         )
     except verify.command_receipt.OwnershipUncertain:
         # The supervisor could not establish that every child stopped. Keep
@@ -1645,6 +1803,7 @@ def _proving(
     companions=((), ()),
     guard_suites=(),
     test_suites=(),
+    proof_refusal=None,
 ):
     started_at, started = util.now(), time.monotonic()
     listed: dict = {}  # which file of the change lists its tests, when the proof had to look
@@ -1764,55 +1923,71 @@ def _proving(
             narrower = focus.get("narrower_tiers")
             narrowest = narrower[-1] if narrower else None
             if focused_suite.timed_out(whole) and narrowest is not None and narrowest["command"] != focus["command"]:
-                narrowest_fw = focused_suite.framework_for(framework, narrowest["command"])
-                narrowest_base = _baseline(
+                focused = focused_suite.framework_for(framework, focus["command"])
+                cached_focus = _cached_focus_baseline(
                     state,
                     workspace,
-                    run_dir,
                     base,
-                    narrowest_fw,
-                    narrowest["command"],
+                    focused,
+                    focus["command"],
                     dependencies["dependencies_from"],
                     base_patch,
-                    progress,
                     inputs,
-                    settled_timeout=True,
                 )
-                narrowest_record = _kept_baseline(state, narrowest["command"])
-                if focused_suite.timed_out(narrowest_base):
-                    timed_out_focus = focus
-                    focus, focused, focused_base = narrowest, narrowest_fw, narrowest_base
+                if cached_focus is not None:
+                    focused_base = cached_focus
                 else:
-                    focus_timeout = None
-                    if focused_suite.usable(narrowest_base):
-                        duration = float((narrowest_base.get("receipt") or {}).get("duration_seconds") or 0.0)
-                        per_unit = max(duration, 0.1) / max(len(narrowest.get("tests") or ()), 1)
-                        proportional = max(
-                            60,
-                            min(180, math.ceil(per_unit * max(len(focus.get("tests") or ()), 1) * 4)),
-                        )
-                        full_limit = suite_timeout(state)
-                        focus_timeout = min(full_limit, proportional) if full_limit is not None else proportional
-                    focused = focused_suite.framework_for(framework, focus["command"])
-                    focused_base = _baseline(
+                    prior_focus = _kept_baseline(state, focus["command"])
+                    narrowest_fw = focused_suite.framework_for(framework, narrowest["command"])
+                    narrowest_base = _baseline(
                         state,
                         workspace,
                         run_dir,
                         base,
-                        focused,
-                        focus["command"],
+                        narrowest_fw,
+                        narrowest["command"],
                         dependencies["dependencies_from"],
                         base_patch,
                         progress,
                         inputs,
                         settled_timeout=True,
-                        timeout_override=focus_timeout,
                     )
-                    if focused_suite.timed_out(focused_base):
+                    narrowest_record = _kept_baseline(state, narrowest["command"])
+                    if focused_suite.timed_out(narrowest_base):
                         timed_out_focus = focus
                         focus, focused, focused_base = narrowest, narrowest_fw, narrowest_base
-                        if narrowest_record is not None:
-                            regression_state.write_record(state, narrowest_record, preserve_settled_timeouts=True)
+                    else:
+                        focus_timeout = None
+                        if focused_suite.usable(narrowest_base):
+                            duration = float((narrowest_base.get("receipt") or {}).get("duration_seconds") or 0.0)
+                            per_unit = max(duration, 0.1) / max(len(narrowest.get("tests") or ()), 1)
+                            proportional = max(
+                                60,
+                                min(180, math.ceil(per_unit * max(len(focus.get("tests") or ()), 1) * 4)),
+                            )
+                            full_limit = suite_timeout(state)
+                            focus_timeout = min(full_limit, proportional) if full_limit is not None else proportional
+                        if prior_focus is not None and prior_focus.get("path"):
+                            regression_state.write_record(state, prior_focus, preserve_settled_timeouts=True)
+                        focused_base = _baseline(
+                            state,
+                            workspace,
+                            run_dir,
+                            base,
+                            focused,
+                            focus["command"],
+                            dependencies["dependencies_from"],
+                            base_patch,
+                            progress,
+                            inputs,
+                            settled_timeout=True,
+                            timeout_override=focus_timeout,
+                        )
+                        if focused_suite.timed_out(focused_base):
+                            timed_out_focus = focus
+                            focus, focused, focused_base = narrowest, narrowest_fw, narrowest_base
+                            if narrowest_record is not None:
+                                regression_state.write_record(state, narrowest_record, preserve_settled_timeouts=True)
             else:
                 focused = focused_suite.framework_for(framework, focus["command"])
                 focused_base = _baseline(
@@ -1848,6 +2023,16 @@ def _proving(
         family = _retention_family(saved, execution_context, run_dir, current=current)
         if family is not None:
             out = family / out.name
+        elif isinstance(saved, dict) and ((saved.get("mutation_check") or {}).get("collected") is True):
+            study_reason, study_extra = _mutation_retention_refusal(saved, execution_context, current)
+            _record_reuse_refused(
+                state,
+                target="mutation_study",
+                reason=study_reason,
+                saved_path=saved.get("path"),
+                source_revision=current,
+                **study_extra,
+            )
         if progress:
             progress(
                 "Comparing regression tests and checking the full candidate suite",
@@ -2215,12 +2400,27 @@ def _proving(
     )
     if repeated:
         proof["repeated_source_check"] = True
+    context_digest = util.digest(execution_context)
+    prior_identical = next(
+        (
+            entry
+            for entry in reversed(prior_proofs)
+            if isinstance(entry, dict)
+            and entry.get("kind") != "mutation_continuation"
+            and "action" not in entry
+            and "round" not in entry
+            and entry.get("source_revision") == current
+            and entry.get("proof_context") == context_digest
+            and isinstance(entry.get("proved_at"), str)
+        ),
+        None,
+    )
     state["regression_proof"] = proof
     state.setdefault("regression_proofs", []).append(
         {
             **{k: proof.get(k) for k in ("verdict", "source_revision", "path", "proved_at", "duration_seconds")},
             **({"repeated_source_check": True} if repeated else {}),
-            "proof_context": util.digest(execution_context),
+            "proof_context": context_digest,
         }
     )
     # A visible, runner-owned step in the stage history: no provider, no tokens.
@@ -2249,6 +2449,33 @@ def _proving(
     }
     state.setdefault("stages", []).append(record)
     state.setdefault("history", []).append(record)
+    if prior_identical is not None:
+        repeat_reason = (
+            "duplicate_no_new_information"
+            if prior_identical.get("verdict") == verify.PASS and proof.get("verdict") == verify.PASS
+            else "new_failure"
+        )
+        efficiency.record_observation(
+            state,
+            event_id=f"regression-proof:repeat:{proof.get('path') or len(state['regression_proofs'])}",
+            kind="repeat",
+            category="functional_proof",
+            reason=repeat_reason,
+            attempt_id=proof.get("path"),
+            started_at=record["started_at"],
+            finished_at=record["finished_at"],
+            provenance={
+                "stage": state.get("next_stage"),
+                "operation": "regression proof",
+                "proof": proof.get("path"),
+                "previous_proof": prior_identical.get("path"),
+                "source_revision": current,
+                "proof_context": context_digest,
+                "verdict": proof.get("verdict"),
+                "previous_verdict": prior_identical.get("verdict"),
+                **({"refusal_reason": proof_refusal} if proof_refusal else {}),
+            },
+        )
     print(
         f"{STAGE}: {proof['verdict']}" + "".join(f"\n  - {r}" for r in proof["failures"] + proof["unverified"]),
         flush=True,

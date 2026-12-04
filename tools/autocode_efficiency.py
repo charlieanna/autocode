@@ -533,7 +533,78 @@ def _observations(state: RunState):
     observations.extend(_waiting(state, seen))
     seen.update(row.get("event_id") for row in observations)
     observations.extend(_planning_scope_observations(state, seen))
+    seen.update(row.get("event_id") for row in observations)
+    observations.extend(_repeated_proof_observations(state, seen))
     return observations, issues
+
+
+def _repeated_proof_observations(state: RunState, seen):
+    """Repeated identical regression proofs derived from saved proof records so older runs are measured too (#4512)."""
+    rows = []
+    stages_by_output = {
+        str(stage["output"]): stage
+        for stage in _rows(state.get("stages"))
+        if stage.get("stage") == "regression_proof" and stage.get("output")
+    }
+    prior_by_key: dict[tuple[str, str], dict] = {}
+    for index, entry in enumerate(_rows(state.get("regression_proofs")), 1):
+        if entry.get("kind") == "mutation_continuation" or "action" in entry or "round" in entry:
+            continue
+        src, ctx, proved_at = entry.get("source_revision"), entry.get("proof_context"), entry.get("proved_at")
+        if not (isinstance(src, str) and src and isinstance(ctx, str) and ctx and isinstance(proved_at, str)):
+            continue
+        key = (src, ctx)
+        prior = prior_by_key.get(key)
+        if prior is None:
+            prior_by_key[key] = entry
+            continue
+        path = entry.get("path")
+        event_id = f"regression-proof:repeat:{path or index}"
+        if event_id in seen:
+            prior_by_key[key] = entry
+            continue
+        stage_row = stages_by_output.get(str(path or "")) or {}
+        started_at, finished_at = stage_row.get("started_at"), stage_row.get("finished_at")
+        duration = entry.get("duration_seconds")
+        end_ts = _time(proved_at)
+        if (
+            started_at is None
+            and finished_at is None
+            and end_ts is not None
+            and type(duration) in (int, float)
+            and math.isfinite(duration)
+            and duration >= 0
+        ):
+            finished_at = proved_at
+            started_at = dt.datetime.fromtimestamp(end_ts - float(duration), dt.UTC).isoformat()
+        reason = (
+            "duplicate_no_new_information"
+            if prior.get("verdict") == "PASS" and entry.get("verdict") == "PASS"
+            else "new_failure"
+        )
+        rows.append(
+            {
+                "event_id": event_id,
+                "kind": "repeat",
+                "category": "functional_proof",
+                "reason": reason,
+                "provenance": {
+                    "operation": "regression proof",
+                    "proof": path,
+                    "previous_proof": prior.get("path"),
+                    "source_revision": src,
+                    "proof_context": ctx,
+                    "verdict": entry.get("verdict"),
+                    "previous_verdict": prior.get("verdict"),
+                },
+                "attempt_id": path,
+                "finding_ids": [],
+                "started_at": started_at,
+                "finished_at": finished_at,
+            }
+        )
+        prior_by_key[key] = entry
+    return rows
 
 
 def _planning_scope_observations(state: RunState, seen):
