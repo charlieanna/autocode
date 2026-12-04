@@ -256,3 +256,42 @@ def diagnose_builder_rework(state: RunState, evidence, diagnosis, investigator_r
     """Attach verified Investigator guidance to a runner-observed changed-code or regression-proof Builder rework."""
     changed_code_rework.diagnosed(state, evidence, diagnosis, investigator_record, action)
     proof_investigation.diagnosed(state, evidence, diagnosis, investigator_record, action)
+
+
+def resume_extended_continue(runner, state: RunState, run_dir, workspace) -> bool:
+    """Extend a default milestone bound once on an unpaused CONTINUE assignment and complete it (#4503)."""
+    if getattr(runner, "native_calls", None) is not None or state.get("status") not in (
+        "PAUSED_MILESTONE_BUDGET",
+        "PAUSED_MILESTONE_TIME_LIMIT",
+    ):
+        return False
+    recover = getattr(runner, "recover_default_budget", None)
+    if not callable(recover) or not recover(state, run_dir, workspace, "milestone_max_seconds"):
+        return False
+    decision = (state.get("last_decision") or {}).get("report")
+    if (
+        state.get("next_stage") == "review_completion"
+        and isinstance(decision, dict)
+        and decision.get("status") == "CONTINUE"
+    ):
+        candidate = copy.deepcopy(state)
+        current = source_scope.snapshot(workspace, candidate, base_snapshot=runner.support.snapshot)
+        try:
+            kind = lifecycle.assign_task(candidate, decision, current)
+        except (ValueError, util.Paused):
+            return False
+        next_stage = (
+            runner.workflow.review_stage(candidate)
+            if kind == "validate"
+            else "builder"
+            if progressive_state.enabled(candidate)
+            else runner.dispatch.build_stage(candidate)
+        )
+        candidate["next_action"] = decision["next_objective"]
+        run_status.running(candidate, "EXECUTING", next_stage=next_stage)
+        cast(dict, state).clear()
+        state.update(candidate)
+    else:
+        run_status.running(state, "EXECUTING", next_stage=state.get("next_stage") or "builder")
+    runner.write_json(Path(run_dir) / "state.json", state)
+    return True

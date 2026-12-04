@@ -152,10 +152,13 @@ def collect(
         else:
             # A changed candidate (#4217) retains per file, so its own product bytes are authenticated
             # site by site in the study. Everything that decides whether a prior observation still
-            # means the same thing is bound here exactly as before: the command, framework, runner,
-            # interpreter, dependencies, environment, contract, cases and base. Only the candidate
-            # tree's own content digest is projected out, and `retention` binds every other input.
-            if retention_context(previous.get("execution_context")) != retention_context(execution_context):
+            # means the same thing is bound here: the command, framework, runner, interpreter,
+            # dependencies, environment, contract and base. On the identical source revision (#4503),
+            # widening a milestone's due cases projects out only ``cases_identity`` and ``preserve_only``
+            # while keeping ``confirm_kills=False`` because no workspace bytes changed.
+            same_source = previous.get("source_revision") == source_revision
+            context_fn = same_source_study_context if same_source else retention_context
+            if context_fn(previous.get("execution_context")) != context_fn(execution_context):
                 raise ValueError("Retained changed-code evidence is not intact in this execution context")
             if not self_custody(previous):
                 raise ValueError("Retained changed-code evidence is not intact in this execution context")
@@ -173,8 +176,9 @@ def collect(
                 previous = None
             else:
                 # A kill depends on every changed file, not only the one it mutates: an edit elsewhere
-                # can leave the same tests passing with the line broken. Each prior kill is observed again.
-                changed_candidate = True
+                # can leave the same tests passing with the line broken. Each prior kill is observed
+                # again only when the candidate itself changed (#4503).
+                changed_candidate = not same_source
     coverage_outputs = {row["output"] for row in coverage_receipts}
     receipts = [
         row for row in (previous or {}).get("changed_code_receipts", []) if row["output"] not in coverage_outputs
@@ -399,6 +403,7 @@ def intact(proof, result):
 # They are the only fields per-file retention projects out (#4217); every other input is bound by
 # `retention_identity`, and each retained product file by its exact bytes and site inventory.
 CANDIDATE_IDENTITY_KEYS = ("source_revision", "source_metadata")
+SAME_SOURCE_SCOPE_KEYS = ("cases_identity", "preserve_only")
 
 
 def retention_context(execution_context):
@@ -416,6 +421,19 @@ def retention_context(execution_context):
             key: value for key, value in execution_context["identity"].items() if key not in CANDIDATE_IDENTITY_KEYS
         },
     }
+
+
+def same_source_study_context(execution_context):
+    """The execution context for retaining a study measured on the identical source revision (#4503).
+
+    Widening a milestone's due cases (a validate recheck, or final completion's ``all_due``) changes
+    ``cases_identity`` and ``preserve_only`` without changing the workspace bytes, runner, runtime
+    or selected proving tests. When ``source_revision`` itself changed, ``retention_context`` applies.
+    """
+    base = retention_context(execution_context)
+    if not isinstance(base, dict):
+        return base
+    return {key: value for key, value in base.items() if key not in SAME_SOURCE_SCOPE_KEYS}
 
 
 def retention_identity(workspace_files, files):

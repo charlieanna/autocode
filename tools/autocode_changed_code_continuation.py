@@ -188,6 +188,28 @@ def continue_proof(state: RunState, workspace, run_dir, proof, framework, inputs
     return proof
 
 
+def _repeated_source_family(state: RunState, previous) -> bool:
+    """Whether an earlier proof family already completed a check of this source revision (#4503)."""
+    if previous.get("repeated_source_check"):
+        return True
+    revision = previous.get("source_revision")
+    path = previous.get("path")
+    if not isinstance(revision, str) or not revision or not isinstance(path, str) or not path:
+        return False
+    family = Path(path).parent
+    for entry in state.get("regression_proofs") or ():
+        if (
+            isinstance(entry, dict)
+            and entry.get("kind") != "mutation_continuation"
+            and entry.get("source_revision") == revision
+            and entry.get("verdict") in (verify.PASS, verify.FAIL)
+            and isinstance(entry.get("path"), str)
+            and entry["path"]
+        ):
+            return Path(entry["path"]).parent != family
+    return False
+
+
 def _window(
     state: RunState,
     workspace,
@@ -203,6 +225,7 @@ def _window(
     progress=None,
 ):
     started, started_at = time.monotonic(), util.now()
+    repeated = _repeated_source_family(state, previous)
     root = Path(previous["path"]).parent
     identifier = uuid.uuid4().hex
     out = root / f"mutation-continuation-{identifier}"
@@ -295,6 +318,8 @@ def _window(
             "exit_code": 0,
             "engine": "runner",
             "iteration": state.get("iteration"),
+            "source_revision": proof["source_revision"],
+            **({"repeated_source_check": True} if repeated else {}),
             "started_at": started_at,
             "finished_at": util.now(),
             "duration_seconds": duration,
@@ -323,10 +348,11 @@ def _window(
         failure = type(error).__name__
         raise
     finally:
-        # Extra windows are active verification work, counted even when stopped.
-        # The saved cap is never raised and the next model preflight sees the use.
+        # Extra windows are active verification work, counted even when stopped, unless this source
+        # revision was already checked by an earlier proof family (#4503).
         elapsed = max(0, time.monotonic() - started)
-        budget_state.add_active_seconds(state, elapsed, treat_falsy_as_zero=True)
+        if not repeated:
+            budget_state.add_active_seconds(state, elapsed, treat_falsy_as_zero=True)
         if failure is not None:
             attempt = out / "attempt.json"
             record = {
@@ -335,6 +361,8 @@ def _window(
                 "runner_owned": True,
                 "exit_code": 1,
                 "engine": "runner",
+                "source_revision": previous.get("source_revision"),
+                **({"repeated_source_check": True} if repeated else {}),
                 "started_at": started_at,
                 "finished_at": util.now(),
                 "duration_seconds": round(elapsed, 3),

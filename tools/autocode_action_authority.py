@@ -456,11 +456,18 @@ def settle(runner, args, parser, state: RunState, state_path, run_dir, workspace
         and not resolver_human.current(state)
         and not state.get(resolver_human.PRIVATE)
         and default_budget_kind
-        and runner.recover_default_budget(state, run_dir, workspace, default_budget_kind)
     ):
-        state.update({"status": "RUNNING", "phase": "EXECUTING"})
-        state.pop("stop_reason", None)
-        runner.write_json(state_path, state)
+        autopilot_mod = getattr(runner, "autopilot", None)
+        if (
+            default_budget_kind == "milestone_max_seconds"
+            and state.get("next_stage") == "review_completion"
+            and autopilot_mod is not None
+        ):
+            autopilot_mod.decision_routes.resume_extended_continue(runner, state, run_dir, workspace)
+        elif runner.recover_default_budget(state, run_dir, workspace, default_budget_kind):
+            state.update({"status": "RUNNING", "phase": "EXECUTING"})
+            state.pop("stop_reason", None)
+            runner.write_json(state_path, state)
     # The pause holding the run's own authority, given by this invocation (reconsideration adds one below):
     # what is checked before queued input is applied, and --retry-builder, which is checked after it.
     checked_authority = (

@@ -400,7 +400,8 @@ def account_stage(state: RunState, record):
         if not progressive.account_stage(state, record):
             record["accounted"] = True
             return
-        budget_state.add_active_seconds(state, duration or 0)
+        if not record.get("repeated_source_check"):
+            budget_state.add_active_seconds(state, duration or 0)
         milestones.account(state, record)
         record["accounted"] = True
 

@@ -1358,6 +1358,137 @@ class PendingReplanThroughTheCLI(unittest.TestCase):
         self.assertEqual("RUNNING", state["status"])
         self.assertTrue(written)
 
+    def test_runner_checks_and_repeated_same_source_checks_do_not_consume_milestone_budget(self):
+        self.start()
+        task = self.state["current_task"]["id"]
+        m.dispatch_guard(self.state, "builder")
+        builder_rec = {
+            "stage": "builder",
+            "role": "builder",
+            "task_id": task,
+            "source_revision": "rev-a",
+            "changed_files": ["greet.py"],
+            "duration_seconds": 3000,
+            "output": str(self.run / "b-1.json"),
+        }
+        runner.account_stage(self.state, builder_rec)
+        self.state["stages"].append(builder_rec)
+
+        proof_rec = {
+            "stage": "regression_proof",
+            "role": "runner",
+            "runner_owned": True,
+            "task_id": task,
+            "source_revision": "rev-a",
+            "repeated_source_check": True,
+            "duration_seconds": 4000,
+            "output": str(self.run / "proof-1.json"),
+        }
+        runner.account_stage(self.state, proof_rec)
+        self.state["stages"].append(proof_rec)
+
+        tester_first = {
+            "stage": "tester",
+            "role": "tester",
+            "task_id": task,
+            "source_revision": "rev-a",
+            "duration_seconds": 1500,
+            "output": str(self.run / "t-1.json"),
+        }
+        runner.account_stage(self.state, tester_first)
+        self.state["stages"].append(tester_first)
+
+        tester_repeat = {
+            "stage": "tester",
+            "role": "tester",
+            "task_id": task,
+            "source_revision": "rev-a",
+            "duration_seconds": 1200,
+            "output": str(self.run / "t-2.json"),
+        }
+        runner.account_stage(self.state, tester_repeat)
+        self.state["stages"].append(tester_repeat)
+
+        row = m.progress(self.state)
+        self.assertEqual(4500, row["seconds"])
+        self.assertEqual(4000, row["runner_seconds"])
+        self.assertEqual(4000, row["repeated_runner_seconds"])
+        self.assertEqual(1200, row["repeated_check_seconds"])
+        m.dispatch_guard(self.state, "builder")
+
+        info = m.summary(self.state)
+        self.assertNotIn("runner", info["seconds_by_role"])
+        self.assertEqual(4000, info["runner_seconds"])
+        self.assertEqual(4000, info["repeated_runner_seconds"])
+        self.assertIn("runner checks 1.11h", m.status_line(self.state))
+
+        # A check on a new source revision still counts toward the milestone budget.
+        tester_new_rev = {
+            "stage": "tester",
+            "role": "tester",
+            "task_id": task,
+            "source_revision": "rev-b",
+            "duration_seconds": 1000,
+            "output": str(self.run / "t-3.json"),
+        }
+        runner.account_stage(self.state, tester_new_rev)
+        self.state["stages"].append(tester_new_rev)
+        self.assertEqual(5500, row["seconds"])
+
+    def test_continue_implement_assignment_extends_default_milestone_budget_once_and_assigns_task(self):
+        self.start()
+        self.state["stages"] = []
+        self.state["no_progress_batches"] = 0
+        m.dispatch_guard(self.state, "builder")
+        task = self.state["current_task"]["id"]
+        rev = s.snapshot(self.root)["revision"]
+        b_out = self.run / "b-1.json"
+        b_out.write_text("{}")
+        b_rec = {
+            "stage": "builder",
+            "role": "builder",
+            "task_id": task,
+            "exit_code": 0,
+            "changed_files": ["greet.py"],
+            "source_revision": rev,
+            "finished_at": "2026-01-01T00:00:00+00:00",
+            "duration_seconds": 5100,
+            "output": str(b_out),
+            "metrics": {"provider_tokens": {"input_tokens": 100, "output_tokens": 50}},
+        }
+        runner.account_stage(self.state, b_rec)
+        self.state["stages"].append(b_rec)
+
+        decision = self.decision("M1", "CONTINUE")
+        cr_out = self.run / "cr-continue.json"
+        cr_out.write_text(json.dumps(decision))
+        cr_rec = {
+            "stage": "review_completion",
+            "role": "task_planner",
+            "task_id": task,
+            "exit_code": 0,
+            "source_revision": rev,
+            "finished_at": runner.now(),
+            "duration_seconds": 400,
+            "output": str(cr_out),
+            "metrics": {"provider_tokens": {"input_tokens": 200, "output_tokens": 80}},
+        }
+        runner.account_stage(self.state, cr_rec)
+        self.state["settings"].setdefault("budget_origins", {})["milestone_max_seconds"] = "runner_default"
+        runner.apply_result(self.state, "review_completion", decision, cr_rec, self.root, self.run)
+        self.assertEqual("PAUSED_MILESTONE_BUDGET", self.state["status"])
+        self.assertTrue(
+            runner.autopilot.decision_routes.resume_extended_continue(runner, self.state, self.run, self.root)
+        )
+        self.assertEqual("RUNNING", self.state["status"])
+        self.assertEqual("builder", self.state["next_stage"])
+        self.assertEqual(10800, self.state["settings"]["milestone_checkpoints"]["max_seconds"])
+        self.assertNotEqual(task, self.state["current_task"]["id"])
+        self.assertEqual(
+            "completion_review_continue",
+            self.state["resolver"]["budget_extensions"][-1]["evidence"]["source"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

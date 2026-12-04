@@ -410,6 +410,34 @@ class ChangedCodeProofTests(unittest.TestCase):
         self.assertNotEqual(projected, proof_policy.retention_context({**context, "cases_identity": "other"}))
         self.assertEqual(None, proof_policy.retention_context(None))
 
+    def test_same_source_study_context_projects_out_case_scope_without_relaxing_retention_context(self):
+        context = {
+            "test_command": "python -m unittest",
+            "contract_identity": "contract",
+            "cases_identity": "m1-cases",
+            "preserve_only": False,
+            "identity": {
+                "source_revision": "rev-1",
+                "source_metadata": "meta-1",
+                "runtime_sources": "runtime",
+                "dependencies": ["deps"],
+                "reuse_supported": True,
+            },
+        }
+        widened = {**context, "cases_identity": "m1-m2-cases", "preserve_only": True}
+        self.assertEqual(
+            proof_policy.same_source_study_context(context),
+            proof_policy.same_source_study_context(widened),
+        )
+        self.assertNotEqual(proof_policy.retention_context(context), proof_policy.retention_context(widened))
+        for key, value in (("test_command", "other"), ("contract_identity", "other")):
+            with self.subTest(key=key):
+                self.assertNotEqual(
+                    proof_policy.same_source_study_context(context),
+                    proof_policy.same_source_study_context({**context, key: value}),
+                )
+        self.assertEqual(None, proof_policy.same_source_study_context(None))
+
     def test_retention_identity_binds_every_input_except_the_changed_product_files(self):
         files = {"calc.py": "product", "other.py": "untouched", "tests/test_calc.py": "test", "data.json": "fixture"}
         base = proof_policy.retention_identity(files, [("calc.py", "modified")])

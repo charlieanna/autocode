@@ -1014,6 +1014,89 @@ class VerificationProofCache(unittest.TestCase):
             receipt = json.loads(Path(second["path"]).read_text())
             self.assertEqual(7, receipt["checks"]["suite_on_candidate"]["exit_code"])
 
+    def test_intact_failing_proof_reuses_and_same_source_scope_widening_retains_mutation_study(self):
+        import autocode_regression as regression
+
+        from .test_verify import REFERENCE, Project
+
+        project = Project()
+        self.addCleanup(project.close)
+        # Candidate breaks the test instead of fixing it -> verdict FAIL.
+        broken_greet = REFERENCE["greet.py"].replace("Hello, ", "Broken, ")
+        project.write({**REFERENCE, "greet.py": broken_greet})
+        state = {
+            "goal_contract": {
+                "hash": "contract-1",
+                "body": {
+                    "task_kind": "bugfix",
+                    "acceptance_criteria": [
+                        {
+                            "id": "AC1",
+                            "criterion": "Reject blank names",
+                            "verification_method": "test: test_blank_name_rejected",
+                            "human_review": False,
+                        },
+                        {
+                            "id": "AC2",
+                            "criterion": "Keep Ada greeting",
+                            "verification_method": "guard: test_ada",
+                            "human_review": False,
+                        },
+                    ],
+                    "milestones": [
+                        {"id": "M1", "acceptance_criteria": ["AC1"]},
+                        {"id": "M2", "acceptance_criteria": ["AC2"]},
+                    ],
+                },
+            },
+            "current_task": {"id": "t-m1", "milestone_id": "M1", "contract_hash": "contract-1"},
+            "base_commit": project.base,
+            "settings": {
+                "milestone_checkpoints": {"enabled": True},
+                "regression": {"python": self.python, "test_timeout": 15},
+            },
+        }
+        first_fail = regression.prove(state, project.root, project.evidence)
+        self.assertEqual("FAIL", first_fail["verdict"], first_fail)
+        reused_fail = regression.prove(state, project.root, project.evidence)
+        self.assertEqual("FAIL", reused_fail["verdict"], reused_fail)
+        self.assertEqual(first_fail["path"], reused_fail["path"])
+        self.assertEqual(1, len(state["regression_proofs"]))
+        self.assertTrue(
+            any(
+                obs.get("kind") == "reuse" and (obs.get("provenance") or {}).get("verdict") == "FAIL"
+                for obs in state.get("efficiency_observations", [])
+            )
+        )
+        # An abandoned check retry still reuses first_fail, whereas a non-abandoned Builder round replays it.
+        state["stages"].append({"stage": "tester", "abandoned": True, "output": "/tmp/t-abandoned.json"})
+        self.assertEqual(first_fail["path"], regression.prove(state, project.root, project.evidence)["path"])
+        state["stages"].append({"stage": "builder", "output": "/tmp/b-direct.json"})
+        replayed_fail = regression.prove(state, project.root, project.evidence)
+        self.assertEqual("FAIL", replayed_fail["verdict"], replayed_fail)
+        self.assertNotEqual(first_fail["path"], replayed_fail["path"])
+
+        # Fix the candidate -> PASS for M1 scope (all_due=False), collecting the mutation study.
+        project.write(REFERENCE)
+        first_pass = regression.prove(state, project.root, project.evidence, all_due=False)
+        self.assertEqual("PASS", first_pass["verdict"], first_pass)
+        self.assertTrue(first_pass["mutation_check"]["collected"])
+        first_family = Path(first_pass["path"]).parent
+
+        # Widen due cases on the identical source_revision (all_due=True adds AC2):
+        # joins first_pass's family, retains killed mutants without re-running them, and marks repeated_source_check.
+        first_mutant_logs = sorted(first_family.rglob("mutant-*.log"))
+        widened_pass = regression.prove(state, project.root, project.evidence, all_due=True)
+        self.assertEqual("PASS", widened_pass["verdict"], widened_pass)
+        self.assertEqual(first_family, Path(widened_pass["path"]).parent)
+        self.assertIn("verification-retained-", Path(widened_pass["path"]).name)
+        self.assertEqual(
+            first_mutant_logs,
+            sorted(first_family.rglob("mutant-*.log")),
+            "already-killed mutants on unchanged source must not re-run",
+        )
+        self.assertTrue(state["stages"][-1].get("repeated_source_check"))
+
 
 if __name__ == "__main__":
     unittest.main()
