@@ -204,6 +204,36 @@ class BlockerNeedTests(unittest.TestCase):
             recovery_limits.scoped_retry_refusal(self.state, public),
         )
 
+    def test_intervention_pause_omits_scoped_retry_unavailable_and_names_resume_command(self):
+        # #4528: a run stopped by the person (`pause --now` -> PAUSED_INTERVENTION) while a repair_plan still
+        # held an earlier Builder novelty_hold carried retry_unavailable in needs even though no novelty hold
+        # was active at PAUSED_INTERVENTION or on the Tester stage.
+        self.contract()
+        self.state.update(
+            status="PAUSED_INTERVENTION",
+            stop_reason=(
+                "Stopped by you. The step that was running was ended; its partial work and logs are kept. "
+                "Resume runs it again."
+            ),
+            current_task={"id": "task-1", "milestone_id": "M1", "objective": "Fix simplify"},
+            repair_plan={
+                "tasks": [{"id": "task-1"}],
+                "novelty_hold": {"stage": "builder", "incident_id": "inc-1"},
+            },
+            pause_intent={"applied_at": "2026-12-04T03:32:29Z", "acknowledged_at": None, "next_stage": "tester"},
+        )
+        for next_stage in ("tester", "builder"):
+            with self.subTest(next_stage=next_stage):
+                self.state["next_stage"] = next_stage
+                view = run_view.view(self.state)
+                self.assertEqual("resume", view["needs"]["kind"])
+                self.assertIs(False, view["needs"]["confirmation_required"])
+                self.assertNotIn("retry_unavailable", view["needs"])
+                self.assertIn("--resume-paused", view["next_command"])
+        # Even at RESOLVER_PENDING, a novelty_hold recorded for an earlier Builder stage does not attach to tester.
+        self.state.update(status="RESOLVER_PENDING", next_stage="tester", pause_intent=None)
+        self.assertIsNone(recovery_limits.scoped_retry_unavailable(self.state))
+
     def test_a_requirements_question_keeps_its_answer_path(self):
         self.queue_question()
         self.assertEqual("escalate", human.evaluate(self.state))

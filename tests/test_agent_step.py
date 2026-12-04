@@ -402,11 +402,37 @@ class SkillCommandLineTests(StepCommandLine):
         self.assertEqual(
             ("PAUSED_INTERVENTION", "resume", False), (stopped["status"], stopped["needs"]["kind"], stopped["working"])
         )
+        self.assertIn("--resume-paused", stopped["next_command"] or "")
         self.assertIn("person's to decide", self.step("continue", code=1).stderr)
         planned = self.summary("resume", "--wait", WAIT)
         self.assertNotEqual(started["run_dir"], "")
         self.assertEqual("approve_plan", planned["needs"]["kind"], planned)
         self.assertEqual({"agent-step"}, callers(planned["run_dir"]))
+
+    def test_pause_now_names_resume_next_command_and_resumes_through_the_agent(self):
+        # #4528: `agent-step pause --now` stopped at PAUSED_INTERVENTION with confirmation_required=False and
+        # next_command=None, leaving clients that execute only named actions with no resume command.
+        hold = self.hold_provider()
+        self.summary_within(30, "start", BRIEF, "--", *FIXTURE_OPTIONS)
+        working = self.summary("status", "--wait", "5")
+        self.assertTrue(working["working"], working)
+        self.addCleanup(hold.unlink, missing_ok=True)
+        stopped = self.summary_within(30, "pause", "--now", "--wait", WAIT)
+        self.assertEqual(
+            ("PAUSED_INTERVENTION", "resume", False, False),
+            (
+                stopped["status"],
+                stopped["needs"]["kind"],
+                stopped["needs"]["confirmation_required"],
+                stopped["working"],
+            ),
+            stopped,
+        )
+        self.assertNotIn("retry_unavailable", stopped["needs"])
+        self.assertIn("--resume-paused", stopped["next_command"] or "")
+        hold.unlink()
+        planned = self.summary("resume", "--wait", WAIT)
+        self.assertEqual("approve_plan", planned["needs"]["kind"], planned)
 
     def test_a_run_another_controller_resumed_reads_as_working_with_no_action(self):
         # #4446: the person's terminal resumed a paused run with the CLI while the agent polled its status. The
@@ -1590,7 +1616,7 @@ class WhereOptionsTests(unittest.TestCase):
                 self.assertEqual(str(issue_run), res_issue["run_dir"])
                 self.assertEqual((issue_run.parent.parent.parent, issue_run), seen_workspaces[-1])
 
-    def test_summary_projects_second_vendor_clears_plain_resume_next_command_and_bounds_full_view(self):
+    def test_summary_projects_second_vendor_keeps_plain_resume_next_command_and_bounds_full_view(self):
         with tempfile.TemporaryDirectory() as folder:
             ws = Path(folder).resolve()
             run_dir = ws / ".autocode" / "runs" / "r1"
@@ -1626,7 +1652,7 @@ class WhereOptionsTests(unittest.TestCase):
             with mock.patch.object(taskrun.TaskRun, "status", return_value=raw_view):
                 summary = step.status(run_dir, full=True)
             self.assertEqual(raw_view["second_vendor"], summary["second_vendor"])
-            self.assertIsNone(summary["next_command"])
+            self.assertEqual(raw_view["next_command"], summary["next_command"])
             self.assertNotIn("requests", summary["view"]["usage"]["accounting"]["attempts"][0])
             self.assertNotIn("requests", summary["view"]["request_context"]["last_completed_stage"]["accounting"])
             self.assertNotIn("requests", summary["view"]["request_context"]["last"]["accounting"])

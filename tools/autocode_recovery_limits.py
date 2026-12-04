@@ -244,16 +244,35 @@ def scoped_retry_refusal(state: RunState, public: dict | None) -> str | None:
     return None
 
 
+def _active_novelty_hold(state: RunState) -> dict | None:
+    held = held_request(state, state.get("next_stage")).get("novelty_hold")
+    if not isinstance(held, dict) or not held:
+        return None
+    stage = held.get("stage")
+    next_stage = state.get("next_stage")
+    if (
+        isinstance(stage, str)
+        and stage
+        and next_stage
+        not in (
+            stage,
+            "orchestrator" if stage == "builder" else "resolve" if stage == "astra_resolve" else stage,
+        )
+    ):
+        return None
+    return held
+
+
 def scoped_retry(state: RunState) -> str | None:
     """``SCOPED_RETRY`` while a novelty hold on the next stage waits for one and the CLI would admit it."""
-    if not held_request(state, state.get("next_stage")).get("novelty_hold"):
+    if not _active_novelty_hold(state):
         return None
     return None if scoped_retry_refusal(state, published_request(state)) else SCOPED_RETRY
 
 
 def scoped_retry_unavailable(state: RunState) -> str | None:
     """Why a novelty hold's one scoped retry cannot be given yet, else None (no hold, or it can)."""
-    if not held_request(state, state.get("next_stage")).get("novelty_hold"):
+    if state.get("status") not in HOLD_STATUSES or not _active_novelty_hold(state):
         return None
     return scoped_retry_refusal(state, published_request(state))
 

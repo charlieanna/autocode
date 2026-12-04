@@ -679,10 +679,6 @@ class AgentStep:
             # The saved run reads as a checkpoint nothing runs until its next_command, because the background
             # process has not picked it up yet; that command would start a second controller (#4302).
             summary.update(next_command=None, explanation=WORKING_EXPLANATION, token=None, token_variable=None)
-        elif need.get("kind") == "resume" and need.get("confirmation_required") is False:
-            # A plain resume of a requested pause goes through agent-step resume / autocode_respond(action="resume"),
-            # not raw --resume-paused.
-            summary["next_command"] = None
         if not working and (view.get("needs") or {}).get("kind") == "approve_plan":
             # Displaying the brief binds the plan to its token; the person reads the plan's own terms (#4363).
             brief = _call(run.show_goal)
