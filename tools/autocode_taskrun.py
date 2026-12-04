@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -26,6 +27,8 @@ from typing import Any
 try:
     from . import autocode_capability_startup as capability_startup
     from . import autocode_conversation_session as conversation_session
+    from . import autocode_github as github
+    from . import autocode_linked_issues as linked_issues
     from . import autocode_names as names
     from . import autocode_operational_change as operational_change
     from . import autocode_route_fit as route_fit
@@ -39,6 +42,8 @@ try:
 except ImportError:
     import autocode_capability_startup as capability_startup
     import autocode_conversation_session as conversation_session
+    import autocode_github as github
+    import autocode_linked_issues as linked_issues
     import autocode_names as names
     import autocode_operational_change as operational_change
     import autocode_route_fit as route_fit
@@ -75,6 +80,31 @@ def _default_place(options=(), start_options=()) -> tuple[str, ...]:
     if any(str(opt).split("=", 1)[0] in _PLACE_FLAGS for opt in (*options, *start_options)):
         return ()
     return ("--in-place",)
+
+
+def issue_brief(workspace: Path, issue: str, brief: str) -> str:
+    """Load an issue in the workspace origin as the task request."""
+    origin = linked_issues.origin_repo(workspace)
+    if origin is None:
+        raise TaskRunError("The workspace origin is not a configured GitHub repository")
+    host, port, owner, repo = origin
+    if re.fullmatch(r"#?[1-9][0-9]*", issue.strip()):
+        ref = github.IssueRef(owner, repo, int(issue.strip().lstrip("#")))
+    else:
+        links = linked_issues.extract_links(issue.strip())
+        if len(links) != 1 or links[0]["url"] != issue.strip().split("#", 1)[0]:
+            raise TaskRunError("Expected a GitHub issue number or URL")
+        link = links[0]
+        if (link["host"], link["port"], link["owner"].lower(), link["repo"].lower(), link["route"]) != (
+            host,
+            port,
+            owner.lower(),
+            repo.lower(),
+            "issues",
+        ):
+            raise TaskRunError("The issue must belong to the workspace origin repository")
+        ref = github.IssueRef(owner, repo, link["number"])
+    return linked_issues.brief(ref, linked_issues._client().issue(ref), note=brief)
 
 
 def stage_refusal() -> str | None:

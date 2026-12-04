@@ -813,10 +813,8 @@ class AgentStepTests(unittest.TestCase):
         with (
             mock.patch.object(background, "read_request", return_value=request),
             mock.patch.object(background, "finish") as finish,
-            mock.patch.object(
-                agent_step.linked_issues, "origin_repo", return_value=("github.com", 443, "acme", "widget")
-            ),
-            mock.patch.object(agent_step.linked_issues, "_client") as client,
+            mock.patch.object(taskrun.linked_issues, "origin_repo", return_value=("github.com", 443, "acme", "widget")),
+            mock.patch.object(taskrun.linked_issues, "_client") as client,
             mock.patch.object(agent_step.TaskRun, "start") as start,
         ):
             client.return_value.issue.return_value = {"title": "Broken", "body": "Expected output"}
@@ -837,9 +835,7 @@ class AgentStepTests(unittest.TestCase):
         with (
             mock.patch.object(background, "read_request", return_value=request),
             mock.patch.object(background, "finish") as finish,
-            mock.patch.object(
-                agent_step.linked_issues, "origin_repo", return_value=("github.com", 443, "acme", "widget")
-            ),
+            mock.patch.object(taskrun.linked_issues, "origin_repo", return_value=("github.com", 443, "acme", "widget")),
             mock.patch.object(agent_step.TaskRun, "start") as start,
         ):
             self.assertEqual(1, agent_step.drive(Path("request")))
@@ -857,13 +853,11 @@ class AgentStepTests(unittest.TestCase):
         with (
             mock.patch.object(background, "read_request", return_value=request),
             mock.patch.object(background, "finish") as finish,
-            mock.patch.object(
-                agent_step.linked_issues, "origin_repo", return_value=("github.com", 443, "acme", "widget")
-            ),
-            mock.patch.object(agent_step.linked_issues, "_client") as client,
+            mock.patch.object(taskrun.linked_issues, "origin_repo", return_value=("github.com", 443, "acme", "widget")),
+            mock.patch.object(taskrun.linked_issues, "_client") as client,
             mock.patch.object(agent_step.TaskRun, "start") as start,
         ):
-            client.return_value.issue.side_effect = agent_step.github.GitHubError("issue unavailable")
+            client.return_value.issue.side_effect = taskrun.github.GitHubError("issue unavailable")
             self.assertEqual(1, agent_step.drive(Path("request")))
             self.assertEqual(42, client.return_value.issue.call_args.args[0].number)
             start.assert_not_called()
