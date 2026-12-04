@@ -301,6 +301,48 @@ class ProtocolTests(unittest.TestCase):
                 self.assertIn("result", only)
                 status.assert_called_once()
 
+    def test_respond_answer_relays_a_stopped_jobs_route_question_and_retries(self):
+        saved_dir = self.workspace / ".autocode" / "runs" / "r1"
+        saved_dir.mkdir(parents=True)
+        (saved_dir / "state.json").write_text(json.dumps({"workspace": str(self.workspace)}), encoding="utf-8")
+        routed = {
+            "status": "PAUSED_JOB_FAILURE",
+            "done": False,
+            "needs": {
+                "kind": "retry_job",
+                "job_retry_token": "jr:mcp-1",
+                "route": {"question_id": "route-acceptance_tester", "role": "acceptance_tester", "cause": "quota"},
+            },
+        }
+        assigned = {
+            "status": "PAUSED_JOB_FAILURE",
+            "done": False,
+            "needs": {
+                "kind": "retry_job",
+                "job_retry_token": "jr:mcp-2",
+                "route": {"question_id": "route-acceptance_tester", "role": "acceptance_tester", "cause": "quota"},
+            },
+        }
+        running = {"status": "RUNNING", "done": False, "needs": {"kind": "continue"}}
+        self.server.step.spawn = agent_step.in_process
+        with (
+            mock.patch.object(agent_step.taskrun.TaskRun, "status", side_effect=[routed, running, running]),
+            mock.patch.object(agent_step.taskrun.TaskRun, "assign_model", return_value=assigned) as assign_model,
+            mock.patch.object(agent_step.taskrun.TaskRun, "retry_job", return_value=running) as retry_job,
+            mock.patch.object(agent_step.taskrun.TaskRun, "advance_until_input", return_value=running),
+        ):
+            reply = self.call(
+                "autocode_respond",
+                action="answer",
+                token="jr:mcp-1",
+                question_id="route-acceptance_tester",
+                text="agy:gemini-4-neon",
+                wait_seconds=5,
+            )
+        self.assertFalse(reply.get("isError"), reply)
+        assign_model.assert_called_once_with("acceptance_tester", "agy:gemini-4-neon", job_retry_token="jr:mcp-1")
+        retry_job.assert_called_once_with("jr:mcp-2")
+
     def test_one_call_waits_less_than_a_clients_tool_limit_whatever_it_asks(self):
         # #4360: an agent asked for 100 seconds, Claude Code ended the call at 60 and the agent misread the run.
         for asked, waited in ((0, 0), (20, 20), (100, mcp.MAX_CALL_WAIT_SECONDS), (3600, mcp.MAX_CALL_WAIT_SECONDS)):

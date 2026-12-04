@@ -11,6 +11,7 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Added
 
+- **Stopped workflow jobs with a model route question (`needs.kind` `retry_job` with `needs.route`) are answered through `agent-step answer` and MCP `autocode_respond` (#4523).** When a workflow job such as the spec-first acceptance-test writer, Design Reviewer or stuck-stage Investigator pauses with `needs.route`, the summary now exposes `needs.job_retry_token` as `token` (`token_variable`: `AUTOCODE_JOB_RETRY_TOKEN`), `agent-step answer` accepts `--job-retry-token` (and `-` reads `AUTOCODE_JOB_RETRY_TOKEN`), and answering `route-ROLE` calls `TaskRun.assign_model` and retries the stopped job in the background under the rotated retry token while keeping unrouted `retry_job` stops person-owned.
 - A run AutoCode ended itself resumes with `--resume-paused` once the AutoCode code or the project's files
   changed since the end: the stage that could not finish runs again with the plan and evidence kept, and the
   status view names that resume after an upgrade (#4328).

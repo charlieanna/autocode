@@ -108,6 +108,7 @@ OPERATIONAL_SCOPES = ("blocker", "operational_exhaustion")
 # The variables a "-" token argument is read from: the same ones the view's next_command uses.
 APPROVE_TOKEN_VARIABLE = "AUTOCODE_APPROVE_GOAL_TOKEN"
 RESOLVER_TOKEN_VARIABLE = "AUTOCODE_RESOLVER_TOKEN"
+JOB_RETRY_TOKEN_VARIABLE = "AUTOCODE_JOB_RETRY_TOKEN"
 # Which runs runs() lists, and the `autocode runs` flag that selects them (docs/cli.md).
 SHOWN = {"active": ("--active",), "needs": ("--needs",), "all": ()}
 # What `autocode verify --producer` names: a tool, or the person (autocode_change_review.PRODUCERS; a test
@@ -236,7 +237,8 @@ class AgentStep:
     ) -> dict:
         """Pass on the person's decision, or continue a run that needs none; it then works in the background.
 
-        ``approve_plan`` takes ``needs.token`` and ``answer`` takes ``needs.resolver_token`` from the
+        ``approve_plan`` takes ``needs.token`` and ``answer`` takes ``needs.resolver_token`` (or a stopped
+        workflow job's ``needs.job_retry_token`` when ``needs.route`` asks a model question) from the
         view the person decided on; AutoCode refuses a token for anything but that exact plan or request.
         ``revise_plan`` takes the person's requested changes as ``text`` and drafts a revised plan for a
         new approval; ``follow_up`` takes the next change the person asks a finished run for as ``text``.
@@ -302,8 +304,24 @@ class AgentStep:
             if not given or not token:
                 raise StepError(
                     "answer needs question_id with the person's answer as text (or answers: each question id with "
-                    "the person's answer), and needs.resolver_token from the view the person answered"
+                    "the person's answer), and needs.resolver_token (or a stopped job's needs.job_retry_token) "
+                    "from the view the person answered"
                 )
+            if (job_route := _job_route(view.get("needs") or {})) is not None:
+                expected_id = job_route.get("question_id") or f"route-{job_route['role']}"
+                if set(given) != {expected_id}:
+                    raise StepError(
+                        f"This stopped job asks only {expected_id} (its model route), not {', '.join(sorted(given))}"
+                    )
+                answered = _decide(
+                    lambda: run.assign_model(job_route["role"], given[expected_id], job_retry_token=token)
+                )
+                answered_need = answered.get("needs") or {}
+                fresh = answered_need.get("job_retry_token") if answered_need.get("kind") == "retry_job" else None
+                if not fresh:
+                    return self._summary(run, answered)
+                self._launch(run.run_dir, {"operation": "retry_job", "job_retry_token": fresh})
+                return self._settled(run.run_dir, wait)
             answered = _decide(lambda: run.answer_many(given, resolver_token=token))
             if (answered.get("needs") or {}).get("kind") != "continue":
                 return self._summary(run, answered)  # the questions left, under a new token, or another stop
@@ -706,13 +724,16 @@ class AgentStep:
         if held_elsewhere(view):
             summary["needs"] = None  # nothing to take while another controller holds the run (#4446)
         # The token the current stop's step takes, under one name whatever the stop (#4317): approve takes the
-        # plan's needs.token, answer takes needs.resolver_token. token_variable is where '-' reads it from.
+        # plan's needs.token, answer takes needs.resolver_token (or needs.job_retry_token when a stopped workflow
+        # job asks needs.route, #4523). token_variable is where '-' reads it from.
         need = view.get("needs") or {}
         token, variable = (
             (need.get("token"), APPROVE_TOKEN_VARIABLE)
             if need.get("kind") == "approve_plan"
             else (need.get("resolver_token"), RESOLVER_TOKEN_VARIABLE)
             if need.get("kind") == "answer"
+            else (need.get("job_retry_token"), JOB_RETRY_TOKEN_VARIABLE)
+            if _job_route(need)
             else (None, None)
         )
         summary.update(token=token or None, token_variable=variable if token else None)
@@ -831,6 +852,12 @@ def _answers(question_id, text, answers) -> dict[str, str]:
     return given
 
 
+def _job_route(need: dict) -> dict | None:
+    """A stopped workflow job's model question (``needs.kind`` ``retry_job`` with ``route``), else None."""
+    route = need.get("route") if need.get("kind") == "retry_job" and need.get("job_retry_token") else None
+    return route if isinstance(route, dict) and isinstance(route.get("role"), str) and route["role"] else None
+
+
 def _revises_plan(view: dict) -> bool:
     """Whether ``view`` offers ``revise_plan``: a plan waiting for approval, or a stop whose chat input
     offers ``--feedback`` to revise the plan (#4496)."""
@@ -862,7 +889,9 @@ def _stop_hint(view: dict) -> str:
             "Show them the status; their approval goes in with the `approve` step and their changes to the plan "
             "with the `revise` step (the MCP `autocode_respond` actions approve_plan and revise_plan)."
         )
-    if kind == "answer" and (need.get("resolver_scope") not in OPERATIONAL_SCOPES or need.get("route")):
+    if (kind == "answer" and (need.get("resolver_scope") not in OPERATIONAL_SCOPES or need.get("route"))) or _job_route(
+        need
+    ):
         return (
             "Show them the status; their answer goes in with the `answer` step "
             "(the MCP `autocode_respond` action answer)."
@@ -909,6 +938,8 @@ def _not_now(view: dict, action: str) -> str | None:
             kind == "answer" and need.get("resolver_scope") in OPERATIONAL_SCOPES and not need.get("route")
         )
     ):
+        return None
+    if action == "answer" and _job_route(need):
         return None
     if action == "answer" and view.get("status") == "RESOLVER_PENDING":
         # #4399: a binding refresh can project RESOLVER_PENDING/continue while the caller holds the
@@ -984,6 +1015,8 @@ def drive(request_path: Path) -> int:
             run = step._task_run(run_dir)
             if request.get("operation") == "resume":
                 run.resume_paused()
+            elif request.get("operation") == "retry_job":
+                run.retry_job(request["job_retry_token"])
         run.advance_until_input()
         outcome = {"state": "stopped"}
     except TaskRunError as error:
@@ -1059,14 +1092,15 @@ def _decide(function: Callable[[], Any], *, sleep: Callable[[float], None] | Non
         pause(BUSY_POLL_SECONDS)
 
 
-def _token(value: str, variable: str) -> str:
+def _token(value: str, *variables: str) -> str:
     if value != "-":
         return value
-    token = os.environ.get(variable, "")
+    token = next((found for name in variables if (found := os.environ.get(name, ""))), "")
     if not token and sys.stdin is not None and not sys.stdin.isatty():
         token = sys.stdin.read().strip()
     if not token:
-        raise StepError(f"'-' reads the token from {variable}, which is not set")
+        names = " or ".join(variables)
+        raise StepError(f"'-' reads the token from {names}, which is not set")
     return token
 
 
@@ -1182,9 +1216,13 @@ def parser() -> argparse.ArgumentParser:
     answer.add_argument(
         "--token",
         "--resolver-token",
+        "--job-retry-token",
         dest="token",
         required=True,
-        help=f"needs.resolver_token (the summary's token) from the view; '-' reads {RESOLVER_TOKEN_VARIABLE}",
+        help=(
+            "needs.resolver_token (or a stopped job's needs.job_retry_token: the summary's token) from the view; "
+            f"'-' reads {RESOLVER_TOKEN_VARIABLE} or {JOB_RETRY_TOKEN_VARIABLE}"
+        ),
     )
     revise = step("revise", help="send the person's changes to the plan; a revised plan follows")
     revise.add_argument("text", help="what the person wants changed in the plan, in their words")
@@ -1297,7 +1335,7 @@ def main(argv: list[str] | None = None, *, step_type: Callable[..., AgentStep] =
             token = _token(raw_token, APPROVE_TOKEN_VARIABLE)
             result = step.respond("approve_plan", token=token, wait=arguments.wait)
         elif arguments.step == "answer":
-            token = _token(arguments.token, RESOLVER_TOKEN_VARIABLE)
+            token = _token(arguments.token, RESOLVER_TOKEN_VARIABLE, JOB_RETRY_TOKEN_VARIABLE)
             question_id, text = arguments.question_id, arguments.text
             if text is None:
                 # The view's next_command writes an answer as --answer QUESTION_ID=ANSWER (#4314).

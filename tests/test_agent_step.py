@@ -1569,6 +1569,94 @@ class AgentStepTests(unittest.TestCase):
             self.step.respond("answer", token="t", question_id="route-plan_reviewer", text="agy:gemini-4-neon")
         answer_many.assert_called_once_with({"route-plan_reviewer": "agy:gemini-4-neon"}, resolver_token="t")
 
+    def test_a_stopped_job_route_question_assigns_the_model_and_retries_in_the_background(self):
+        # #4523: a workflow job (such as acceptance_tester) stopped on quota or refusal publishes
+        # needs.kind == "retry_job" with needs.route and needs.job_retry_token instead of needs.kind == "answer".
+        routed_view = {
+            "status": "PAUSED_JOB_FAILURE",
+            "done": False,
+            "pause_category": "recovery",
+            "pause_category_label": "Job stopped",
+            "next_command": "autocode --run-dir R --answer route-acceptance_tester=MODEL --job-retry-token -",
+            "needs": {
+                "kind": "retry_job",
+                "job_retry_token": "jr:old",
+                "route": {"question_id": "route-acceptance_tester", "role": "acceptance_tester", "cause": "quota"},
+            },
+        }
+        assigned_view = {
+            "status": "PAUSED_JOB_FAILURE",
+            "done": False,
+            "needs": {
+                "kind": "retry_job",
+                "job_retry_token": "jr:new",
+                "route": {"question_id": "route-acceptance_tester", "role": "acceptance_tester", "cause": "quota"},
+            },
+        }
+        settled_view = {"status": "RUNNING", "done": False, "needs": {"kind": "continue"}}
+        unrouted_view = {
+            "status": "PAUSED_JOB_FAILURE",
+            "done": False,
+            "needs": {"kind": "retry_job", "job_retry_token": "jr:plain"},
+        }
+        with mock.patch.object(taskrun.TaskRun, "status", return_value=routed_view):
+            summary = self.step.status()
+        self.assertEqual("jr:old", summary["token"])
+        self.assertEqual(agent_step.JOB_RETRY_TOKEN_VARIABLE, summary["token_variable"])
+        with mock.patch.object(taskrun.TaskRun, "status", return_value=unrouted_view):
+            plain_summary = self.step.status()
+        self.assertIsNone(plain_summary["token"])
+        self.assertIsNone(plain_summary["token_variable"])
+
+        with (
+            mock.patch.object(taskrun.TaskRun, "status", side_effect=[routed_view, settled_view, settled_view]),
+            mock.patch.object(taskrun.TaskRun, "assign_model", return_value=assigned_view) as assign_model,
+            mock.patch.object(taskrun.TaskRun, "retry_job", return_value=settled_view) as retry_job,
+            mock.patch.object(taskrun.TaskRun, "advance_until_input", return_value=settled_view) as advance,
+        ):
+            self.step.spawn = agent_step.in_process
+            result = self.step.respond(
+                "answer",
+                token="jr:old",
+                question_id="route-acceptance_tester",
+                text="agy:gemini-4-neon",
+                wait=5,
+            )
+        assign_model.assert_called_once_with("acceptance_tester", "agy:gemini-4-neon", job_retry_token="jr:old")
+        retry_job.assert_called_once_with("jr:new")
+        advance.assert_called_once_with()
+        self.assertEqual("RUNNING", result["status"])
+
+        with (
+            mock.patch.object(taskrun.TaskRun, "status", return_value=routed_view),
+            mock.patch.object(taskrun.TaskRun, "assign_model") as assign_model,
+        ):
+            with self.assertRaisesRegex(agent_step.StepError, "route-acceptance_tester"):
+                self.step.respond("answer", token="jr:old", question_id="other", text="agy:gemini-4-neon")
+            with self.assertRaisesRegex(agent_step.StepError, r"\banswer\b"):
+                self.step.respond("continue")
+            assign_model.assert_not_called()
+
+        step = mock.Mock(spec=agent_step.AgentStep)
+        step.respond.return_value = {"status": "RUNNING", "working": True}
+        factory = mock.Mock(return_value=step)
+        for flag, env in (
+            ("--token", {agent_step.JOB_RETRY_TOKEN_VARIABLE: "jr:env"}),
+            ("--job-retry-token", {agent_step.JOB_RETRY_TOKEN_VARIABLE: "jr:flag"}),
+        ):
+            with (
+                self.subTest(flag=flag),
+                mock.patch.dict(os.environ, env, clear=False),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                os.environ.pop(agent_step.RESOLVER_TOKEN_VARIABLE, None)
+                code = agent_step.main(
+                    ["answer", "route-acceptance_tester=agy:gemini-4-neon", flag, "-"],
+                    step_type=factory,
+                )
+            self.assertEqual(0, code)
+            self.assertEqual(env[agent_step.JOB_RETRY_TOKEN_VARIABLE], step.respond.call_args.kwargs["token"])
+
     def test_answer_on_resolver_pending_delegates_to_core_instead_of_dropping_answers(self):
         """#4399: RESOLVER_PENDING/continue does not pre-reject answer so core can rebind_stale atomically."""
         pending_view = {"status": "RESOLVER_PENDING", "done": False, "needs": {"kind": "continue"}}
@@ -2274,7 +2362,11 @@ class SkillFileTests(unittest.TestCase):
         self.assertNotIn("$STEP", text)
         # #4359: a token passed as an environment prefix kept Claude Code's `Bash(autocode agent-step:*)` rule from
         # matching, and each new token asked the person again. Every step starts with the step itself.
-        for variable in (agent_step.APPROVE_TOKEN_VARIABLE, agent_step.RESOLVER_TOKEN_VARIABLE):
+        for variable in (
+            agent_step.APPROVE_TOKEN_VARIABLE,
+            agent_step.RESOLVER_TOKEN_VARIABLE,
+            agent_step.JOB_RETRY_TOKEN_VARIABLE,
+        ):
             self.assertNotIn(f"{variable}=", text)
         commands = re.findall(r"```sh\n(.*?)```", text, re.DOTALL)
         for line in (line.strip() for block in commands for line in block.splitlines()):

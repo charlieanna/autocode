@@ -40,9 +40,10 @@ directory, request ids, hashes and the contract diff that `autocode --show-goal`
 there and in `status --full` (#4363). The agent shows you these at each stop.
 
 The summary's `token` is the token the stop's step takes, whichever the stop (`needs.token`
-for an approval, `needs.resolver_token` for an answer), and `token_variable` names the
+for an approval, `needs.resolver_token` for an answer, or `needs.job_retry_token` when a stopped
+workflow job carries `needs.route`), and `token_variable` names the
 environment variable a `-` reads it from; both are null while the run works or needs no token.
-`answer` also takes `QUESTION_ID=TEXT` and `--resolver-token`, the shape the view's
+`answer` also takes `QUESTION_ID=TEXT` and `--resolver-token` or `--job-retry-token`, the shapes the view's
 `next_command` writes; `approve` accepts either positional `TOKEN` or `--token TOKEN`
 (alias `--approve-goal`).
 
@@ -189,8 +190,10 @@ need no flag, and changes a stage only when the person names a model for it.
 
 A stage whose model runs out of quota during a run first moves by itself to another
 subscription model it can take ([When a role's quota runs out](models.md#when-a-roles-quota-runs-out)).
-When AutoCode cannot move it, the run asks a `route-ROLE` question. The skill has the agent answer it
-itself, through `autocode agent-step answer`, with the first model `autocode stages list
+When AutoCode cannot move it, the run asks a `route-ROLE` question (at `answer`, or on
+`needs.route` of a stopped workflow job's `retry_job`). The skill has the agent answer it
+itself, through `autocode agent-step answer` (which saves the route and, at a stopped workflow
+job, retries the job under the rotated token in the background), with the first model `autocode stages list
 --run-dir RUN --json` offers on a signed-in subscription in the same order, never a model billed
 per token through an API key; when none is left, the stage waits for its quota to reset.
 

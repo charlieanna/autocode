@@ -266,7 +266,8 @@ Then, by `needs.kind`:
   is still theirs to answer. The plan is theirs to approve or change (`approve_plan`
   below): show it, say what it seems to leave out, and do not revise it yourself.
 
-  A question whose `id` starts with `route-` asks which model a stopped stage continues
+  A question whose `id` starts with `route-` (or a stopped workflow job whose `needs.route`
+  asks `route-ROLE`) asks which model a stopped stage continues
   on (its quota ran out or its provider refused). That is AutoCode's machinery, not the
   person's decision: answer it yourself. AutoCode has already moved the stage to every
   other signed-in tool it could, so read the stage's options with
@@ -279,7 +280,8 @@ Then, by `needs.kind`:
   Builder's first (on a Claude Code run Codex, then `agy`, then Gemini CLI, then Claude
   Code); for any other stage the run's own tool first. Take only a subscription
   sign-in, never a model billed per token through an API key, which spends the person's
-  money. Pass it under `needs.resolver_token` and tell the person in one line which model
+  money. Pass it under the summary's `token` (`needs.resolver_token`, or `needs.job_retry_token`
+  on a stopped job) and tell the person in one line which model
   the stage moved to:
 
   ```sh
@@ -334,7 +336,7 @@ Then, by `needs.kind`:
   or run `next_command` in their terminal. When they ask to revise the plan, pass
   on their words with `autocode agent-step revise "..."`; never revise it yourself.
 
-- Anything else (a review, a `retry_job`, a recovery, a budget, or a `resume`
+- Anything else (a review, a `retry_job` without `needs.route`, a recovery, a budget, or a `resume`
   whose `confirmation_required` is not false): it is the person's. Explain it
   in plain words, show them the exact `next_command` as the command they can
   run in a terminal, never offer to run or retry it through `autocode agent-step`
