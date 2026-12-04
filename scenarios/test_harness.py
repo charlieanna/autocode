@@ -6659,8 +6659,8 @@ class PlanCompareTests(unittest.TestCase):
             "tiny-greeting": (["requirements_gather", plan, review], [plan, review]),
             "vague-refunds": (["requirements_gather", plan, review], [plan, review]),
             "diamond-four-milestones": (
-                ["requirements_gather", plan, review, revise, review],
-                [plan, review, revise, review],
+                ["requirements_gather", plan, review, revise, "finalize_plan"],
+                [plan, review, revise, "finalize_plan"],
             ),
             # The Planner sends feedback that changes the product back to Requirements.
             "vague-reading-list": (
@@ -7027,7 +7027,8 @@ class AdaptiveCompletionTests(unittest.TestCase):
                 self.assertEqual(verdict.PASS, result["verdict"], result["summary"])
                 stages = result["metrics"]["model_stage_names"]
                 self.assertIn("revise_plan", stages)
-                self.assertEqual(2 if id_ == "parallel-diamond" else 1, stages.count("review_plan"))
+                self.assertEqual(1, stages.count("review_plan"))
+                self.assertEqual(1, stages.count("finalize_plan"))
                 self.assertIn("tester", stages)
 
     def test_broken_deliveries_are_rejected_by_the_original_brief_oracle(self):

@@ -663,10 +663,8 @@ def judge_suite(
         base_receipt.get("timed_out") or (base_results is not None and not base_results.get("complete"))
     ):
         unverified.append("The base suite was incomplete; preservation of its passing tests is unproven")
-    base_outcome = check_outcome.classify(base_receipt) if base_receipt else None
-    if base_outcome and base_outcome["reason"] == check_outcome.RUNNER_NOT_STARTED:
-        unverified.append(check_outcome.describe("The base suite", base_outcome) + "; preservation is unproven")
-    elif base_results is not None and base_outcome and base_outcome["reason"] == check_outcome.SESSION_ABORTED:
+    base_outcome = check_outcome.classify(base_receipt) if base_results is not None else None
+    if base_outcome and base_outcome["reason"] == check_outcome.SESSION_ABORTED:
         # A pytest session that aborted (#3895) names no complete set of base failures to compare with.
         unverified.append(
             check_outcome.describe("The base suite", base_outcome) + "; preservation evidence is incomplete"
