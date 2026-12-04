@@ -846,6 +846,29 @@ class AgentStepTests(unittest.TestCase):
             start.assert_not_called()
             self.assertIn("origin repository", finish.call_args.args[1]["error"])
 
+    def test_issue_handoff_accepts_origin_url_and_reports_lookup_failure(self):
+        request = {
+            "workspace": str(self.workspace),
+            "run_dir": str(self.run_dir),
+            "operation": "start",
+            "brief": "Fix it",
+            "issue": "https://github.com/acme/widget/issues/42",
+        }
+        with (
+            mock.patch.object(background, "read_request", return_value=request),
+            mock.patch.object(background, "finish") as finish,
+            mock.patch.object(
+                agent_step.linked_issues, "origin_repo", return_value=("github.com", 443, "acme", "widget")
+            ),
+            mock.patch.object(agent_step.linked_issues, "_client") as client,
+            mock.patch.object(agent_step.TaskRun, "start") as start,
+        ):
+            client.return_value.issue.side_effect = agent_step.github.GitHubError("issue unavailable")
+            self.assertEqual(1, agent_step.drive(Path("request")))
+            self.assertEqual(42, client.return_value.issue.call_args.args[0].number)
+            start.assert_not_called()
+            self.assertIn("issue unavailable", finish.call_args.args[1]["error"])
+
     def test_verifying_a_change_starts_a_review_run(self):
         # docs/agent-step.md: "verify my change" names the review workflow at start; later calls do not repeat it.
         def started(workspace, brief, *, run_dir, **_):
