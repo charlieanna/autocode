@@ -34,7 +34,7 @@ ACCELERATOR = "kvm"
 # 32 minutes since 2026-12-03 (#4380): the guest reached the held Tester 364 seconds into a 372-second
 # preparation allowance under 22, as the fixture task now runs more stages before its Tester.
 COORDINATOR_SECONDS = 32 * 60
-RESERVES = {"reboot_request": 45, "reboot": 300, "inspection": 135, "diagnostics": 45, "cleanup": 15}
+RESERVES = {"reboot_request": 45, "reboot": 300, "inspection": 135, "resume": 240, "diagnostics": 45, "cleanup": 15}
 TRANSPORT_SECONDS = 15
 TRACE_FIELDS = {
     "phase",
@@ -416,7 +416,7 @@ def main() -> None:
     if args.image is None:
         parser.error("--image is required unless --admission-only is used")
     # The early admission command needs only the standard library, before dependencies are installed.
-    from tests.worker_reboot_guest import check_reboot
+    from tests.worker_reboot_guest import check_reboot, check_resume
 
     source = Path(os.environ["GITHUB_WORKSPACE"]).resolve(strict=True)
     image = args.image.resolve(strict=True)
@@ -537,7 +537,12 @@ def main() -> None:
         enter_phase("guest_reboot_request")
         request_deadline = min(
             time.monotonic() + RESERVES["reboot_request"],
-            deadline - RESERVES["reboot"] - RESERVES["inspection"] - RESERVES["diagnostics"] - RESERVES["cleanup"],
+            deadline
+            - RESERVES["reboot"]
+            - RESERVES["inspection"]
+            - RESERVES["resume"]
+            - RESERVES["diagnostics"]
+            - RESERVES["cleanup"],
         )
         pid = machine.child.pid
         try:
@@ -554,7 +559,7 @@ def main() -> None:
         enter_phase("guest_reconnect")
         reboot_deadline = min(
             time.monotonic() + RESERVES["reboot"],
-            deadline - RESERVES["inspection"] - RESERVES["diagnostics"] - RESERVES["cleanup"],
+            deadline - RESERVES["inspection"] - RESERVES["resume"] - RESERVES["diagnostics"] - RESERVES["cleanup"],
         )
         machine.wait(
             ["cat", str(BOOT)], seconds=remaining_timeout(reboot_deadline, RESERVES["reboot"]), changed_boot=guest_boot
@@ -563,7 +568,8 @@ def main() -> None:
             raise RuntimeError("Outer host or QEMU incarnation changed")
         enter_phase("read_only_inspection")
         inspection_deadline = min(
-            time.monotonic() + RESERVES["inspection"], deadline - RESERVES["diagnostics"] - RESERVES["cleanup"]
+            time.monotonic() + RESERVES["inspection"],
+            deadline - RESERVES["resume"] - RESERVES["diagnostics"] - RESERVES["cleanup"],
         )
         for sample in range(3):
             after = machine.ssh(
@@ -571,6 +577,18 @@ def main() -> None:
             ).stdout
             (evidence / f"after-{sample}.json").write_text(after)
             check_reboot(baseline, json.loads(after))
+        # Recovery is proven by doing it: take the view's offers until the interrupted task completes.
+        enter_phase("guest_resume")
+        seconds = remaining_timeout(
+            min(time.monotonic() + RESERVES["resume"], deadline - RESERVES["diagnostics"] - RESERVES["cleanup"]),
+            RESERVES["resume"],
+        )
+        resumed = machine.ssh(
+            in_source(machine.phase("resume", budget_seconds=max(1.0, seconds - TRANSPORT_SECONDS))),
+            timeout=seconds,
+        ).stdout
+        (evidence / "resume.json").write_text(resumed)
+        check_resume(json.loads(resumed))
         with archive.open("rb") as stream:
             source_digest = hashlib.file_digest(stream, "sha256").hexdigest()
         enter_phase("cleanup")

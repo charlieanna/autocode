@@ -552,6 +552,8 @@ def run(runner, args, state: RunState, state_path, run_dir, workspace, *, checko
         return record
 
     def after_code_stage(current, stage, _record):
+        if current.get("status") in ("PAUSED_MILESTONE_BUDGET", "PAUSED_MILESTONE_TIME_LIMIT"):
+            autopilot.decision_routes.resume_extended_continue(runner, current, run_dir, workspace)
         print(
             f"{stage}: saved; next={current['next_stage']}; status={current['status']}",
             flush=True,

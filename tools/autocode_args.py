@@ -707,7 +707,8 @@ def parse(unit, argv, default_models):
     if (args.brief is not None or args.brief_file is not None) and (args.run_dir or resume_only):
         parser.error("--brief and --brief-file start a new run; they cannot accompany a saved run or resume")
     if args.reconcile_only is not None:
-        allowed = {"--reconcile-only", "--run-dir", "--workspace", "--json", "--no-chat"}
+        # --worker-receipt is the durable envelope's own word (`worker execute`), verified before any action.
+        allowed = {"--reconcile-only", "--run-dir", "--workspace", "--json", "--no-chat", "--worker-receipt"}
         if (
             resume_only
             or not args.run_dir

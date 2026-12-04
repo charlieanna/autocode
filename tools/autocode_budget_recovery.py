@@ -303,6 +303,93 @@ def _milestone_investigator_evidence(state: RunState, task, stages, clock):
     return None
 
 
+def _milestone_continue_evidence(state: RunState, task, milestone_row, stages, clock):
+    """Progress from a recent Completion Review ``CONTINUE`` with a next task and no repeated finding (#4503)."""
+    if (
+        not isinstance(task, dict)
+        or not isinstance(milestone_row, dict)
+        or milestone_row.get("reviews_without_progress", 0) != 0
+        or milestone_row.get("needs_replan")
+    ):
+        return None
+    for entry in state.get("findings_ledger") or ():
+        if not isinstance(entry, dict) or entry.get("status") != "open":
+            continue
+        times = entry.get("times_reported", 1)
+        if type(times) is not int or times > 1:
+            return None
+    members = set(milestone_row.get("milestone_ids") or ())
+    if isinstance(milestone_row.get("id"), str) and milestone_row["id"]:
+        members.add(milestone_row["id"])
+    last_decision = state.get("last_decision")
+    if isinstance(last_decision, dict):
+        report = last_decision.get("report")
+        next_task = report.get("next_task") if isinstance(report, dict) else None
+        if (
+            not isinstance(report, dict)
+            or report.get("status") != "CONTINUE"
+            or not isinstance(report.get("next_objective"), str)
+            or not report["next_objective"].strip()
+            or not isinstance(next_task, dict)
+            or next_task.get("kind") not in ("implement", "validate")
+            or next_task.get("milestone_id") not in members
+        ):
+            return None
+    elif (
+        task.get("decision") != "CONTINUE"
+        or task.get("kind") not in ("implement", "validate")
+        or not isinstance(task.get("objective"), str)
+        or not task["objective"].strip()
+    ):
+        return None
+    for index, row in reversed(list(enumerate(stages))):
+        if row.get("runner_owned"):
+            continue
+        if row.get("stage") != "review_completion":
+            continue
+        if (
+            type(row.get("exit_code")) is not int
+            or row["exit_code"] != 0
+            or row.get("accounted") is not True
+            or any(
+                row.get(flag)
+                for flag in (
+                    "rejected",
+                    "abandoned",
+                    "timed_out",
+                    "report_only",
+                    "runner_owned",
+                    "dry_run",
+                    "cleanup_error",
+                )
+            )
+            or not isinstance(row.get("output"), str)
+            or not row["output"]
+            or not isinstance(row.get("source_revision"), str)
+            or not row["source_revision"]
+        ):
+            return None
+        later = [item for item in stages[index + 1 :] if not item.get("runner_owned")]
+        if any(
+            item.get("task_id") != task.get("id")
+            or (item.get("original_stage") or item.get("stage")) in ("builder", "orchestrator")
+            or item.get("source_revision") != row["source_revision"]
+            for item in later
+        ):
+            return None
+        anchor = later[-1] if later else row
+        finished = _timestamp(anchor.get("finished_at"))
+        if finished is None or not 0 <= clock - finished <= RECENT_SECONDS:
+            return None
+        return {
+            "source": "completion_review_continue",
+            "stage_index": index,
+            "output": row["output"],
+            "source_revision": row["source_revision"],
+        }
+    return None
+
+
 def recover(state: RunState, *, kind, now) -> bool:
     """Change one settings/planning limit and resolver.budget_extensions on success.
 
@@ -496,6 +583,25 @@ def recover(state: RunState, *, kind, now) -> bool:
             and all(value is None for value in values)
         ):
             unknown_usage = True  # Preserved explicitly below; never converted to zero.
+        elif (
+            kind == "milestone_max_seconds"
+            and type(row.get("exit_code")) is int
+            and row["exit_code"] != 0
+            and (row.get("abandoned") is True or row.get("rejected") is True)
+            and all(value is None for value in values)
+        ):
+            unknown_usage = True
+            unknown_records.append(
+                {
+                    "stage_index": index,
+                    "stage": row.get("stage"),
+                    "output": row.get("output"),
+                    "events": row.get("events"),
+                    "source_revision": row.get("source_revision"),
+                    "provider_tokens_partial": False,
+                    "provider_tokens": copy.deepcopy(tokens),
+                }
+            )
         else:
             return False
     used = state.get("iteration") if kind == "iteration_ceiling" else budget_state.raw_active_seconds(state)
@@ -505,6 +611,7 @@ def recover(state: RunState, *, kind, now) -> bool:
         used = planning.get("plan_review_calls")
         if type(used) is not int or used != 2:
             return False
+    milestone_row = None
     if kind == "milestone_max_seconds":
         task, progress = state.get("current_task"), state.get("milestone_progress")
         if (
@@ -532,9 +639,15 @@ def recover(state: RunState, *, kind, now) -> bool:
             or matches[0].get("reviews_without_progress", 0) != 0
         ):
             return False
-        used = matches[0].get("seconds")
+        milestone_row = matches[0]
+        used = milestone_row.get("seconds")
     investigator_evidence = (
         _milestone_investigator_evidence(state, task, stages, clock) if kind == "milestone_max_seconds" else None
+    )
+    continue_evidence = (
+        _milestone_continue_evidence(state, task, milestone_row, stages, clock)
+        if kind == "milestone_max_seconds"
+        else None
     )
     latest = next((row for row in reversed(stages) if not row.get("runner_owned")), None)
     attempts = [row for row in stages if not row.get("runner_owned")]
@@ -656,16 +769,19 @@ def recover(state: RunState, *, kind, now) -> bool:
                 }
     if evidence is None and investigator_evidence is not None:
         evidence = investigator_evidence
+    if evidence is None and continue_evidence is not None:
+        evidence = continue_evidence
     no_progress = state["no_progress_batches"]
     no_progress_limit = limits.get("no_progress_batches", 0)
     validation_progress = evidence and evidence.get("source") == "accepted_independent_validation"
     investigator_progress = evidence and evidence.get("source") == "stuck_investigation_guidance"
+    continue_progress = evidence and evidence.get("source") == "completion_review_continue"
     if no_progress and (
-        not (validation_progress or investigator_progress)
+        not (validation_progress or investigator_progress or continue_progress)
         or (type(no_progress_limit) is int and no_progress_limit > 0 and no_progress >= no_progress_limit)
     ):
         return False
-    if unknown_usage and not (validation_progress or correction):
+    if unknown_usage and not (validation_progress or investigator_progress or continue_progress or correction):
         return False
     if evidence is None:
         return False

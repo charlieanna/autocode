@@ -95,6 +95,7 @@ try:
     from . import autocode_plan_environment as plan_environment
     from . import autocode_plan_proof_command as plan_command
     from . import autocode_project_suite_health as project_suite_health
+    from . import autocode_proof_findings as proof_findings
     from . import autocode_proof_infrastructure as proof_infrastructure
     from . import autocode_python_test_roles as role_policy
     from . import autocode_recovery_review as recovery_review
@@ -149,6 +150,7 @@ except ImportError:
     import autocode_plan_environment as plan_environment
     import autocode_plan_proof_command as plan_command
     import autocode_project_suite_health as project_suite_health
+    import autocode_proof_findings as proof_findings
     import autocode_proof_infrastructure as proof_infrastructure
     import autocode_python_test_roles as role_policy
     import autocode_recovery_review as recovery_review
@@ -910,7 +912,7 @@ def prove(state: RunState, workspace, run_dir, *, all_due=False):
 
 
 def _record_reuse(state: RunState, saved, runtime_binding):
-    """Record that this proof reused a saved PASS instead of running it again (#4381).
+    """Record that this proof reused a saved proof instead of running it again (#4381, #4503).
 
     A runner reuse observation in ``efficiency_observations`` (``autocode_efficiency``), so the
     saved work is visible in the status view's efficiency summary: it names the stage that asked
@@ -943,6 +945,50 @@ def _record_reuse(state: RunState, saved, runtime_binding):
 # autocode_proof_stability). A new test that imports what the change adds cannot load there, and the
 # proof's judgment records those tests in ``not_run_on_base`` (#4381).
 _BASE_CHECK_PREFIXES = ("regression_on_base", "suite_on_base", "stability-base-")
+
+
+def _fail_proof_reusable(state: RunState, saved, current, execution_context) -> bool:
+    """Whether an intact saved FAIL proof may be reused instead of running an anti-flake replay (#4503).
+
+    After a non-abandoned Builder, Orchestrator or Investigator round on the same source, when the
+    failure is a suspected suite flake whose reruns passed (``proof_findings.passed_again``), or when
+    Completion Review asks for the second proof of a single-failure context (``_review_needs_proof``),
+    the proof runs again to confirm the failure is not a timing flake. When only check retries,
+    quota stops, timeouts or report repairs intervened since ``saved``, nothing new happened and
+    the saved FAIL proof is reused.
+    """
+    if proof_findings.passed_again(saved):
+        return False
+    if state.get("next_stage") == "review_completion":
+        context_digest = util.digest(execution_context)
+        same_context = sum(
+            1
+            for row in state.get("regression_proofs") or ()
+            if isinstance(row, dict)
+            and row.get("source_revision") == current
+            and row.get("proof_context") == context_digest
+        )
+        if same_context < 2:
+            return False
+    stages = state.get("stages") or ()
+    path = saved.get("path")
+    start = next(
+        (
+            i + 1
+            for i in range(len(stages) - 1, -1, -1)
+            if isinstance(stages[i], dict) and stages[i].get("output") == path
+        ),
+        None,
+    )
+    if start is None:
+        return True
+    return not any(
+        isinstance(row, dict)
+        and not row.get("abandoned")
+        and not row.get("timed_out")
+        and (row.get("original_stage") or row.get("stage")) in ("builder", "orchestrator", "investigate_stuck")
+        for row in stages[start:]
+    )
 
 
 def _results_reusable(result) -> bool:
@@ -1192,7 +1238,12 @@ def _prove_once(state: RunState, workspace, run_dir, current, *, all_due=False):
         saved.get("source_revision") == current
         and saved.get("case_scope", scope) == scope
         and saved.get("execution_context") == execution_context
-        and saved.get("verdict") == verify.PASS
+        and (
+            saved.get("verdict") == verify.PASS
+            or (saved.get("verdict") == verify.FAIL and _fail_proof_reusable(state, saved, current, execution_context))
+        )
+        and not saved.get("unverified")
+        and not proof_infrastructure.disturbed(saved)
         and proof_runtime_binding["reuse_supported"]
         and not (inputs and inputs.unverified)
     ):
@@ -1210,6 +1261,8 @@ def _prove_once(state: RunState, workspace, run_dir, current, *, all_due=False):
             pass
         if reusable:
             _record_reuse(state, saved, proof_runtime_binding)
+            if saved.get("verdict") != verify.PASS:
+                return saved
             return changed_code_continuation.continue_proof(
                 state,
                 workspace,
@@ -1262,8 +1315,8 @@ def _prove_once(state: RunState, workspace, run_dir, current, *, all_due=False):
     )
 
 
-def _retention_family(saved, execution_context, run_dir):
-    """The prior proof's directory this fresh proof joins when it may retain per file (#4217).
+def _retention_family(saved, execution_context, run_dir, *, current=None):
+    """The prior proof's directory this fresh proof joins when it may retain per file (#4217, #4503).
 
     A retained observation keeps the capture that produced it, so the new proof's artifact and its
     checks are written inside that same proof family, exactly as a continuation window is: every
@@ -1279,7 +1332,12 @@ def _retention_family(saved, execution_context, run_dir):
     context = saved.get("execution_context")
     if not changed_code_continuation.runtime_reusable(context):
         return None
-    if changed_code.retention_context(context) != changed_code.retention_context(execution_context):
+    context_fn = (
+        changed_code.same_source_study_context
+        if isinstance(current, str) and current and saved.get("source_revision") == current
+        else changed_code.retention_context
+    )
+    if context_fn(context) != context_fn(execution_context):
         return None
     if not changed_code.self_custody(saved):
         return None
@@ -1787,7 +1845,7 @@ def _proving(
         # A proof that may retain an unchanged file's observations (#4217) joins the prior proof's
         # directory family, so every receipt it carries stays inside the root its own artifact pins.
         saved = state.get("regression_proof")
-        family = _retention_family(saved, execution_context, run_dir)
+        family = _retention_family(saved, execution_context, run_dir, current=current)
         if family is not None:
             out = family / out.name
         if progress:
@@ -2147,10 +2205,21 @@ def _proving(
         # decision and coverage while retaining the full executed check receipts.
         result.update({key: proof[key] for key in SUMMARY_KEYS if key in proof}, case_scope=scope)
         util.atomic_json(path, result)
+    prior_proofs = state.get("regression_proofs") or []
+    repeated = any(
+        isinstance(entry, dict)
+        and entry.get("kind") != "mutation_continuation"
+        and entry.get("source_revision") == current
+        and entry.get("verdict") in (verify.PASS, verify.FAIL)
+        for entry in prior_proofs
+    )
+    if repeated:
+        proof["repeated_source_check"] = True
     state["regression_proof"] = proof
     state.setdefault("regression_proofs", []).append(
         {
             **{k: proof.get(k) for k in ("verdict", "source_revision", "path", "proved_at", "duration_seconds")},
+            **({"repeated_source_check": True} if repeated else {}),
             "proof_context": util.digest(execution_context),
         }
     )
@@ -2159,6 +2228,8 @@ def _proving(
         "stage": STAGE,
         "role": "runner",
         "iteration": state.get("iteration"),
+        "source_revision": current,
+        **({"repeated_source_check": True} if repeated else {}),
         "started_at": started_at,
         "finished_at": util.now(),
         "runner_owned": True,

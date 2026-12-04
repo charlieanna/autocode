@@ -206,6 +206,28 @@ def _infrastructure_killed(record) -> bool:
     )
 
 
+def _repeated_source_check(state: RunState, record, role: str) -> bool:
+    """Whether a read-only check stage already completed on this exact source revision (#4503)."""
+    if role in WRITER_ROLES or record.get("changed_files") or acceptance_test_work(state, record):
+        return False
+    revision = record.get("source_revision")
+    base = record.get("original_stage") or record.get("stage")
+    if not isinstance(revision, str) or not revision or not isinstance(base, str) or not base:
+        return False
+    return any(
+        prior is not record
+        and isinstance(prior, dict)
+        and prior.get("accounted") is True
+        and not prior.get("runner_owned")
+        and not prior.get("abandoned")
+        and not prior.get("timed_out")
+        and not _infrastructure_killed(prior)
+        and (prior.get("original_stage") or prior.get("stage")) == base
+        and prior.get("source_revision") == revision
+        for prior in (state.get("stages") or ())
+    )
+
+
 def account(state: RunState, record):
     if not enabled(state):
         return
@@ -217,6 +239,14 @@ def account(state: RunState, record):
         row["interrupted_seconds"] = round(row.get("interrupted_seconds", 0.0) + seconds, 3)
         return
     role = attempt_route(record) or "unknown"
+    if record.get("runner_owned") or role == "runner":
+        row["runner_seconds"] = round(row.get("runner_seconds", 0.0) + seconds, 3)
+        if record.get("repeated_source_check"):
+            row["repeated_runner_seconds"] = round(row.get("repeated_runner_seconds", 0.0) + seconds, 3)
+        return
+    if building(row) and _repeated_source_check(state, record, role):
+        row["repeated_check_seconds"] = round(row.get("repeated_check_seconds", 0.0) + seconds, 3)
+        return
     row["seconds_by_role"][role] = row["seconds_by_role"].get(role, 0) + seconds
     if not building(row):
         # The budget bounds building the milestone. Planning, plan review and writing the wave's tests
@@ -964,6 +994,8 @@ def owns_pause(run_dir):
 def summary(state: RunState, *, current=None, visual_proof=None):
     """Read-only status; durations are provider-stage elapsed time, not billing."""
     roles: dict = {}
+    runner_seconds = 0.0
+    repeated_runner_seconds = 0.0
     seen = set()
     for record in state.get("stages", []):
         identity = record.get("output")
@@ -971,8 +1003,14 @@ def summary(state: RunState, *, current=None, visual_proof=None):
             continue
         if identity:
             seen.add(identity)
+        duration = record.get("duration_seconds") or 0
         role = attempt_route(record) or "unknown"
-        roles[role] = roles.get(role, 0) + (record.get("duration_seconds") or 0)
+        if record.get("runner_owned") or role == "runner":
+            runner_seconds += duration
+            if record.get("repeated_source_check"):
+                repeated_runner_seconds += duration
+            continue
+        roles[role] = roles.get(role, 0) + duration
     active = state.get("active_stage") or {}
     active_seconds: float | None = 0
     if active.get("output") not in seen and active.get("started_at"):
@@ -1016,6 +1054,8 @@ def summary(state: RunState, *, current=None, visual_proof=None):
         "enabled": checkpoint_enabled,
         "seconds_by_role": roles,
         "hours_by_role": {r: round(t / 3600, 3) for r, t in roles.items()},
+        "runner_seconds": round(runner_seconds, 3),
+        "repeated_runner_seconds": round(repeated_runner_seconds, 3),
         "current": copy.deepcopy(
             {k: v for k, v in row.items() if k not in ("accepted_validation", "reviews", "reuse_manifest")}
             if row
@@ -1046,10 +1086,11 @@ def status_line(state: RunState):
     if not info["enabled"] or row is None:
         return ""
     durations = ", ".join(f"{role} {seconds / 3600:.2f}h" for role, seconds in info["seconds_by_role"].items())
+    runner_note = f"; runner checks {info['runner_seconds'] / 3600:.2f}h" if info.get("runner_seconds") else ""
     limit = info["limits"]["max_seconds"]
     budget = f"{limit / 3600:.2f}h" if limit else "unlimited"
     return (
         f"Milestone {row['id']}: {row['seconds'] / 3600:.2f}h / {budget}; "
         f"reviews without progress {row['reviews_without_progress']}; replans {row['replans']}. "
-        f"Recorded stage time: {durations}"
+        f"Recorded stage time: {durations}{runner_note}"
     )

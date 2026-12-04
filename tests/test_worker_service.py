@@ -63,6 +63,8 @@ class ServiceDispatch(unittest.TestCase):
         self.assertNotIn("--pty", command)
         self.assertNotIn("--pipe", command)
         self.assertIn("--service-type=exec", command)
+        # A lost worker's recovery reads the unit's absence as proof that all its processes ended.
+        self.assertIn("--property=KillMode=control-group", command)
 
     def test_lost_or_failed_launch_receipt_never_retries_dispatch(self):
         for result in (subprocess.TimeoutExpired("systemd-run", 5), reply(code=1)):

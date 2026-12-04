@@ -1505,5 +1505,149 @@ class Version2VisualProjectionTests(unittest.TestCase):
         self.assertIsNone(visual["current_all_accepted"])
 
 
+class PlanningRevisionScopeGrowthTests(unittest.TestCase):
+    def _criterion(self, cid: str) -> dict:
+        return {
+            "id": cid,
+            "criterion": f"Deliver {cid} behavior.",
+            "verification_method": "Execute greeting and invalid-input regression checks",
+            "human_review": False,
+        }
+
+    def _draft_body(self, criteria_ids: list[str], milestone_ids: list[str] | None = None) -> dict:
+        from goal_fixtures import body as fixture_body
+
+        mids = ["M1"] if milestone_ids is None else milestone_ids
+        value = fixture_body()
+        value["acceptance_criteria"] = [self._criterion(cid) for cid in criteria_ids]
+        value["milestones"] = [
+            {
+                "id": mid,
+                "objective": f"Deliver {mid}",
+                "depends_on": [],
+                "affected_paths": ["greet.py", "test_greeting.py"],
+                "acceptance_criteria": list(criteria_ids) if index == 0 else [criteria_ids[-1]],
+            }
+            for index, mid in enumerate(mids)
+        ]
+        value["accepted_assumptions"] = []
+        return value
+
+    def test_scope_only_planning_revisions_are_visible_in_live_and_saved_efficiency_evidence(self):
+        # #4498: revision rounds that only add scope without new person input are recorded in
+        # efficiency_observations and projected in efficiency.planning_revisions (including saved runs),
+        # while person-answered additions, replacements and unauthored copies are not miscounted.
+        import autocode_goal_lifecycle as lifecycle
+
+        current = {
+            "version": 3,
+            "task_id": "task-scope-growth",
+            "task": "Report cohort spend and delivery timing accurately.",
+            "workspace": "/absent-workspace",
+            "status": "RUNNING",
+            "next_stage": "draft_plan",
+            "settings": {"joint_planning": True},
+            "stages": [attempt("draft_plan", "d1", start=0, end=10)],
+            "answers": {"Q1": {"kind": "answer", "text": "Keep RUNNING"}},
+            "user_events": [
+                {
+                    "kind": "answer",
+                    "actor": "user_cli",
+                    "question_id": "Q1",
+                    "at": "2026-12-03T06:50:00+00:00",
+                }
+            ],
+        }
+        r1 = self._draft_body(["C1", "C2"])
+        lifecycle.install_draft(current, r1, origin="planner_draft")
+        current["goal_contract"]["created_at"] = "2026-12-03T07:00:00+00:00"
+
+        # r2: revise_plan adds C3, C4 (and cites pre-existing Q1 answered before r1) -> scope-only round 1!
+        r2 = self._draft_body(["C1", "C2", "C3", "C4"])
+        r2["accepted_assumptions"] = [{"text": "Keep RUNNING", "basis": "user_answer", "answer_id": "Q1"}]
+        lifecycle.install_draft(current, r2, origin="revise_plan")
+        current["goal_contract"]["created_at"] = "2026-12-03T07:20:00+00:00"
+
+        # r3: revise_plan adds C5 -> scope-only round 2!
+        r3 = self._draft_body(["C1", "C2", "C3", "C4", "C5"])
+        r3["accepted_assumptions"] = deepcopy(r2["accepted_assumptions"])
+        lifecycle.install_draft(current, r3, origin="revise_plan")
+        current["goal_contract"]["created_at"] = "2026-12-03T07:40:00+00:00"
+
+        # Person gives feedback at 07:45 -> r4 adding C6 and M2 follows person input, NOT scope-only internal growth.
+        current.setdefault("brief_feedback", []).append(
+            {"id": "fb-1", "actor": "user_cli", "text": "Also report C6", "at": "2026-12-03T07:45:00+00:00"}
+        )
+        current["user_events"].append(
+            {
+                "id": "fb-1",
+                "kind": "brief_feedback",
+                "actor": "user_cli",
+                "text": "Also report C6",
+                "at": "2026-12-03T07:45:00+00:00",
+            }
+        )
+        r4 = self._draft_body(["C1", "C2", "C3", "C4", "C5", "C6"], milestone_ids=["M1", "M2"])
+        r4["accepted_assumptions"] = deepcopy(r2["accepted_assumptions"])
+        lifecycle.install_draft(current, r4, origin="planner_draft")
+        current["goal_contract"]["created_at"] = "2026-12-03T07:50:00+00:00"
+
+        # r5: revise_plan cuts milestone M2 while adding C7 (-M=1, +C=1) -> not scope-only addition.
+        r5 = self._draft_body(["C1", "C2", "C3", "C4", "C5", "C6", "C7"], milestone_ids=["M1"])
+        r5["accepted_assumptions"] = deepcopy(r2["accepted_assumptions"])
+        lifecycle.install_draft(current, r5, origin="revise_plan")
+        current["goal_contract"]["created_at"] = "2026-12-03T08:00:00+00:00"
+
+        # r6: unauthored adaptive_review_approval copy -> ignored.
+        lifecycle.install_draft(current, deepcopy(r5), origin="adaptive_review_approval")
+
+        live = efficiency.summary(current)
+        self.assertIsNotNone(live["time"]["wall_union_seconds"])
+        self.assertEqual(10, live["by_category"]["planning"]["summed_execution_seconds"])
+        self.assertEqual(0, live["repeats"]["observed"])
+        self.assertEqual(
+            {
+                "revisions": 6,
+                "initial_criteria": 2,
+                "final_criteria": 7,
+                "scope_only_rounds": 2,
+                "rows": [
+                    {
+                        "from_revision": 1,
+                        "to_revision": 2,
+                        "origin": "revise_plan",
+                        "criteria_before": 2,
+                        "criteria_after": 4,
+                        "added_criteria": ["C3", "C4"],
+                        "added_milestones": [],
+                    },
+                    {
+                        "from_revision": 2,
+                        "to_revision": 3,
+                        "origin": "revise_plan",
+                        "criteria_before": 4,
+                        "criteria_after": 5,
+                        "added_criteria": ["C5"],
+                        "added_milestones": [],
+                    },
+                ],
+            },
+            live["planning_revisions"],
+        )
+        scope_events = [row for row in live["observations"] if row["kind"] == "scope_growth"]
+        self.assertEqual(["plan-scope:r1->r2", "plan-scope:r2->r3"], [row["event_id"] for row in scope_events])
+
+        # Historical saved state without recorded efficiency_observations derives the exact same evidence,
+        # and run_view.view exposes it publicly under view["efficiency"].
+        saved = deepcopy(current)
+        saved.pop("efficiency_observations", None)
+        historical = run_view.view(saved)["efficiency"]
+        self.assertEqual(live["planning_revisions"], historical["planning_revisions"])
+        self.assertEqual(
+            ["plan-scope:r1->r2", "plan-scope:r2->r3"],
+            [row["event_id"] for row in historical["observations"] if row["kind"] == "scope_growth"],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

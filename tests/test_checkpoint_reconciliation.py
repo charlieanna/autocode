@@ -1,8 +1,11 @@
 """A lost supervised checkpoint has a safe, bound public reconciliation action."""
 
 import copy
+import os
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import autocode_client_actions as client
 import autocode_run_view as run_view
@@ -38,6 +41,22 @@ class CheckpointReconciliationTests(unittest.TestCase):
         self.assertTrue(command.env.get("AUTOCODE_RECONCILE_ONLY_TOKEN"))
         self.assertEqual("continue", view["needs"]["kind"])
         self.assertEqual(before, state, "The status projection must remain read-only")
+
+    def test_the_reconciliation_parses_inside_the_durable_worker_envelope(self):
+        # A durable run takes this offer through `worker launch`, whose service runs the action with the
+        # envelope's own words appended. The reconcile check refused --worker-receipt, so a run whose worker
+        # was lost could never be reconciled (#4380, S5 on the real host).
+        import autocode_args
+        import autocode_configure
+
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory) / "run"
+            run.mkdir()
+            envelope = ["--no-chat", "--workspace", directory, "--run-dir", str(run)]
+            argv = ["--reconcile-only", "-", *envelope, "--worker-receipt", str(Path(directory) / "r.json")]
+            with mock.patch.dict(os.environ, {"AUTOCODE_RECONCILE_ONLY_TOKEN": "checkpoint-v1:" + "0" * 64}):
+                args, _ = autocode_args.parse(None, argv, autocode_configure.DEFAULT_ROLE_MODELS)
+        self.assertEqual("checkpoint-v1:" + "0" * 64, args.reconcile_only)
 
     def test_live_unknown_or_finished_supervision_does_not_offer_reconciliation(self):
         for fault in (

@@ -106,16 +106,34 @@ def named_parts(question, body) -> list[str]:
     return sorted(ident for ident in plan_ids(body) if _names_id(text, ident))
 
 
+_CONTRACT_RECONCILIATION_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])(?:"
+    r"supersedes|affected_paths|permission_boundaries|validation_plan|scope_exclusions|initial_task"
+    r")(?![A-Za-z0-9_])"
+    r"|[A-Za-z0-9_./-]+::[A-Za-z0-9_.:-]+"
+    r"|\bsupersed(?:e|ed|es|ing)\b[^.\n]{0,80}\btests?\b"
+    r"|\btests?\b[^.\n]{0,80}\bsupersed(?:e|ed|es|ing)\b",
+    re.IGNORECASE,
+)
+
+
+def is_contract_reconciliation(question: dict) -> bool:
+    """Whether ``question`` asks the person how to reconcile contract fields or existing tests (#4498)."""
+    parts = [str(question.get("question") or "")]
+    parts.extend(str(opt) for opt in (question.get("options") or []) if str(opt).strip())
+    return bool(_CONTRACT_RECONCILIATION_RE.search("\n".join(parts)))
+
+
 def is_human_decision_capable(question: dict) -> bool:
-    """Whether ``question`` frames a genuine non-technical choice with >= 2 options and a default (#4468)."""
-    if question.get("category") == "technical":
+    """Whether ``question`` frames a genuine non-technical choice with >= 2 options and a default (#4468, #4498)."""
+    if question.get("category") == "technical" or is_contract_reconciliation(question):
         return False
     options = [str(opt).strip() for opt in (question.get("options") or []) if str(opt).strip()]
     return len(options) >= 2 and bool(str(question.get("proposed_default") or "").strip())
 
 
 def question_refusal(body, *, exempt: set[str] | frozenset[str] = frozenset(), greenfield: bool = False) -> str | None:
-    """Refuse non-plan_defect questions that lack options/defaults or expose internal milestones when ``milestones=[]`` (#4468, #4476, #4482)."""
+    """Refuse non-plan_defect questions that lack options/defaults, ask contract bookkeeping, or expose internal milestones when ``milestones=[]`` (#4468, #4476, #4482, #4498)."""
     if not isinstance(body, dict):
         return None
     questions = body.get("open_blocking_questions") or []
@@ -141,6 +159,12 @@ def question_refusal(body, *, exempt: set[str] | frozenset[str] = frozenset(), g
             tech_settleable = (
                 question.get("category") == "technical" and bool(default) and (bool(convention_ref) or greenfield)
             )
+            if not tech_settleable and is_contract_reconciliation(question):
+                return (
+                    f"Question {qid} asks the person how to reconcile the plan's contract or existing tests; "
+                    "settle it from the brief and existing tests (drop unrequested additions that break an existing "
+                    "test, or list only requested assertion updates in supersedes) or use kind='plan_defect'"
+                )
             if not (tech_settleable or len(options) >= 2):
                 if question.get("category") == "technical":
                     return (
@@ -215,14 +239,21 @@ def _display_parts(parts: list[str], body) -> list[str]:
 
 def correction(question, parts, body=None) -> str:
     shown = _display_parts(parts, body)
+    asked = str(question.get("question") or "").strip()
+    why = str(question.get("why") or "").strip()
+    detail = f"{asked} ({why})" if asked and why else (asked or why)
     return (
         "Correct the plan instead of asking the person: "
-        + str(question.get("question", "")).strip()
+        + detail
         + " Revise "
         + ", ".join(shown)
         + " so the plan's parts agree with each other and every acceptance criterion can be "
-        "carried out as written, keeping every outcome the person asked for. If the correction needs a choice "
-        "only the person can make, ask that choice as a decision question."
+        "carried out as written, keeping every outcome the person asked for. "
+        "Drop any unrequested addition that breaks an existing test rather than superseding that test; "
+        "when the brief or saved answers change behavior an existing test asserts, list only that test in "
+        "supersedes (updating affected_paths, deliverables and permission_boundaries as needed) and keep its "
+        "remaining assertions. If the correction needs a choice only the person can make, ask that choice as a "
+        "decision question."
     )
 
 

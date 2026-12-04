@@ -117,6 +117,8 @@ class UserServices:
             "--property=StandardOutput=append:" + str(log).replace("%", "%%"),
             "--property=StandardError=inherit",
             "--property=Restart=no",
+            # Stopping the unit ends every process it started; a lost worker's recovery relies on it.
+            "--property=KillMode=control-group",
             "--property=UMask=0077",
             *inherited,
             "--",

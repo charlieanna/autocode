@@ -18,8 +18,11 @@ A defect in the plan itself is never the person's choice: two of its parts contr
 other, or a criterion cannot be carried out as written. Correct the plan if you can. If you
 cannot correct it in this report, ask it with kind="plan_defect" and name the acceptance
 criterion or milestone ids it is about in the question or why. AutoCode then has the Planner
-correct those parts instead of asking the person. A choice between behaviors the person must
-make stays kind="decision".
+correct those parts instead of asking the person. Reconciling the plan with existing tests or
+contract fields (supersedes, affected_paths, permission_boundaries) is never kind="decision":
+drop unrequested additions that break an existing test, list only brief-requested assertion
+updates in supersedes, or emit kind="plan_defect". A choice between behaviors the person must
+make when the brief and repository leave it open stays kind="decision".
 
 QUESTION FRAMING. Every question in open_questions must read cleanly on its own: never start a
 question with a dangling "If you go with that:" or refer to prose outside the question; only use "If

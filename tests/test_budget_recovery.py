@@ -781,6 +781,153 @@ class PlanningBudgetRecoveryTests(unittest.TestCase):
         # Second automatic extension is still denied.
         self.assertFalse(recover(state, kind="milestone_max_seconds", now=NOW))
 
+    def test_milestone_budget_extends_once_on_completion_review_continue_without_repeated_finding(self):
+        state = fixture()
+        contract_hash = state["goal_contract"]["hash"]
+        state.update(
+            status="RUNNING",
+            next_stage="builder",
+            no_progress_batches=1,
+            current_task={
+                "id": "task-validate",
+                "kind": "validate",
+                "decision": "CONTINUE",
+                "objective": "Recheck M1+M2 criteria on source rev-2",
+                "milestone_id": "M1",
+                "milestone_ids": ["M1", "M2"],
+                "contract_hash": contract_hash,
+            },
+            last_decision={
+                "iteration": 2,
+                "source_revision": "rev-2",
+                "report": {
+                    "status": "CONTINUE",
+                    "next_objective": "Recheck M1+M2 criteria on source rev-2",
+                    "next_task": {
+                        "kind": "validate",
+                        "milestone_id": "M1",
+                        "acceptance_criteria": ["AC1", "AC2"],
+                    },
+                },
+            },
+            findings_ledger=[
+                {"id": "F-1", "status": "open", "times_reported": 1, "blocking": True},
+                {"id": "F-0", "status": "resolved", "times_reported": 2, "blocking": True},
+            ],
+            milestone_progress={
+                f"{contract_hash}:batch:1": {
+                    "id": "batch:1",
+                    "milestone_ids": ["M1", "M2"],
+                    "contract_hash": contract_hash,
+                    "seconds": 5950,
+                    "reviews_without_progress": 0,
+                }
+            },
+            stages=[
+                {
+                    "stage": "write_acceptance_tests",
+                    "exit_code": 1,
+                    "rejected": True,
+                    "abandoned": False,
+                    "accounted": True,
+                    "duration_seconds": 10,
+                    "finished_at": "2026-09-27T08:00:00+00:00",
+                    "output": "/tmp/run/at-quota.json",
+                    "events": "/tmp/run/at-quota.jsonl",
+                    "source_revision": "rev-0",
+                    "metrics": {
+                        "provider_tokens_partial": False,
+                        "provider_tokens": {"input_tokens": None, "output_tokens": None},
+                    },
+                },
+                {
+                    "stage": "tester",
+                    "task_id": "task-prev",
+                    "exit_code": 1,
+                    "rejected": True,
+                    "abandoned": True,
+                    "accounted": True,
+                    "duration_seconds": 5,
+                    "finished_at": "2026-09-27T08:30:00+00:00",
+                    "output": "/tmp/run/t-quota.json",
+                    "events": "/tmp/run/t-quota.jsonl",
+                    "source_revision": "rev-1",
+                    "metrics": {
+                        "provider_tokens_partial": False,
+                        "provider_tokens": {"input_tokens": None, "output_tokens": None},
+                    },
+                },
+                {
+                    "stage": "review_completion",
+                    "task_id": "task-prev",
+                    "exit_code": 0,
+                    "accounted": True,
+                    "duration_seconds": 384,
+                    "finished_at": "2026-09-27T09:40:00+00:00",
+                    "output": "/tmp/run/cr-01.json",
+                    "source_revision": "rev-2",
+                    "metrics": {"provider_tokens": {"input_tokens": 500, "output_tokens": 100}},
+                },
+                {
+                    "stage": "regression_proof",
+                    "runner_owned": True,
+                    "exit_code": 0,
+                    "duration_seconds": 1200,
+                    "output": "/tmp/run/proof.json",
+                    "metrics": {"provider_tokens": {"input_tokens": 0, "output_tokens": 0}},
+                },
+                {
+                    "stage": "tester",
+                    "task_id": "task-validate",
+                    "exit_code": 0,
+                    "rejected": True,
+                    "accounted": True,
+                    "duration_seconds": 759,
+                    "finished_at": "2026-09-27T09:55:00+00:00",
+                    "output": "/tmp/run/val-rejected.json",
+                    "source_revision": "rev-2",
+                    "metrics": {"provider_tokens": {"input_tokens": 400, "output_tokens": 80}},
+                },
+            ],
+        )
+        state["settings"]["limits"]["no_progress_batches"] = 2
+        state["settings"]["milestone_checkpoints"] = {"enabled": True, "max_seconds": 5400}
+        state["settings"]["budget_origins"]["milestone_max_seconds"] = "runner_default"
+
+        # Repeated open finding blocks automatic extension.
+        repeated_finding = copy.deepcopy(state)
+        repeated_finding["findings_ledger"][0]["times_reported"] = 2
+        self.assertFalse(recover(repeated_finding, kind="milestone_max_seconds", now=NOW))
+
+        # Stalled reviews or REWORK without changed files block automatic extension.
+        stalled = copy.deepcopy(state)
+        stalled["milestone_progress"][f"{contract_hash}:batch:1"]["reviews_without_progress"] = 1
+        self.assertFalse(recover(stalled, kind="milestone_max_seconds", now=NOW))
+
+        rework = copy.deepcopy(state)
+        rework["last_decision"]["report"]["status"] = "REWORK"
+        self.assertFalse(recover(rework, kind="milestone_max_seconds", now=NOW))
+
+        # Explicit user milestone cap and exhausted no_progress_limit still refuse.
+        explicit = copy.deepcopy(state)
+        explicit["settings"]["budget_origins"]["milestone_max_seconds"] = "user_explicit"
+        self.assertFalse(recover(explicit, kind="milestone_max_seconds", now=NOW))
+
+        exhausted_batches = copy.deepcopy(state)
+        exhausted_batches["no_progress_batches"] = 2
+        self.assertFalse(recover(exhausted_batches, kind="milestone_max_seconds", now=NOW))
+
+        # Default milestone bound extends once from 5400 -> 10800 and preserves historical unknown usage.
+        self.assertTrue(recover(state, kind="milestone_max_seconds", now=NOW))
+        self.assertEqual(10800, state["settings"]["milestone_checkpoints"]["max_seconds"])
+        ext = state["resolver"]["budget_extensions"][-1]
+        self.assertEqual("completion_review_continue", ext["evidence"]["source"])
+        self.assertEqual("/tmp/run/cr-01.json", ext["evidence"]["output"])
+        self.assertTrue(ext["evidence"]["unknown_usage_preserved"])
+        self.assertEqual(1080, ext["evidence"]["known_reported_tokens"])
+        self.assertEqual([0, 1], [row["stage_index"] for row in ext["evidence"]["historical_unknown_usage"]])
+        self.assertFalse(recover(state, kind="milestone_max_seconds", now=NOW))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -58,7 +58,7 @@ def require_binding(state: RunState, expected):
         raise ValueError("The retained checkpoint changed; refresh its status before reconciling supervision")
 
 
-def _durable_service_gone(execution_inspection) -> bool:
+def durable_service_gone(execution_inspection) -> bool:
     return (
         isinstance(execution_inspection, dict)
         and execution_inspection.get("checked") is True
@@ -82,7 +82,7 @@ def offer(
     durable = (state.get("execution") or {}).get("mode") == "durable_local"
     allowed_controllers = ("ended", "boundary") if retained else ("ended",)
     if (
-        (durable and (not _durable_service_gone(execution_inspection) or controller is None))
+        (durable and (not durable_service_gone(execution_inspection) or controller is None))
         # A stop already applied or still in the inbox comes first: the CLI refuses to reconcile under it.
         or stop_pending
         or any(row.get("kind") == "stop" for row in state.get("applied_interventions") or [])
