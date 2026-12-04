@@ -356,6 +356,56 @@ class UnittestResultParserTests(unittest.TestCase):
         )
         self.assertTrue(results["complete"], results)
 
+    def test_separator_banners_in_test_stdout_do_not_drop_test_outcomes(self):
+        # A test printing === or --- banners (including 70-char separator lines) under -v without -b
+        # must keep its header until its status arrives, while unittest's real failure/summary separators
+        # still close any unfinished header (#4510).
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "test_banner.py").write_text(
+                "import unittest\n\n"
+                "class BannerTests(unittest.TestCase):\n"
+                "    def test_prints_banner(self):\n"
+                "        print('=' * 20)\n"
+                "        print('OSS REPLAY SCORECARD')\n"
+                "        print('-' * 20)\n"
+                "        print('=' * 70)\n"
+                "        print('-' * 70)\n\n"
+                "    def test_plain(self):\n"
+                "        pass\n"
+            )
+            run = subprocess.run(
+                [sys.executable, "-m", "unittest", "-v", "test_banner"],
+                cwd=tmp,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                env={**os.environ, "PYTHONUNBUFFERED": "1"},
+                text=True,
+            )
+        results = unittest_results(run.stdout)
+        self.assertEqual(2, results["total"], run.stdout)
+        self.assertEqual(
+            ["test_banner.BannerTests.test_plain", "test_banner.BannerTests.test_prints_banner"],
+            results["passed"],
+        )
+        self.assertTrue(results["complete"], results)
+
+        failing_with_ok_in_traceback = (
+            "test_sub (suite.Case.test_sub) ... \n"
+            "  test_sub (suite.Case.test_sub) (k=1) ... FAIL\n"
+            "======================================================================\n"
+            "FAIL: test_sub (suite.Case.test_sub) (k=1)\n"
+            "----------------------------------------------------------------------\n"
+            "AssertionError:\n"
+            "ok\n"
+            "----------------------------------------------------------------------\n"
+            "Ran 1 test in 0.001s\n\n"
+            "FAILED (failures=1)\n"
+        )
+        failed_results = unittest_results(failing_with_ok_in_traceback)
+        self.assertEqual([], failed_results["passed"])
+        self.assertEqual(["suite.Case.test_sub"], failed_results["failed"])
+        self.assertTrue(failed_results["complete"])
+
     def test_ensure_python_shim_links_only_python_and_verifies_target_and_owner(self):
         with tempfile.TemporaryDirectory() as tmp:
             shim_root = Path(tmp) / "shims"

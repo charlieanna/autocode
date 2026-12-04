@@ -515,10 +515,16 @@ def unittest_results(
     if not ran:
         return None
     total = sum(map(int, ran)) if component else int(ran[-1])
+    lines = text.splitlines()
     current = None
-    for line in text.splitlines():
-        if line.startswith(("=====", "-----")):
-            current = None  # the failure details section follows
+    for index, line in enumerate(lines):
+        next_line = lines[index + 1] if index + 1 < len(lines) else ""
+        if (
+            (line == "=" * 70 and next_line.startswith(("FAIL: ", "ERROR: ")))
+            or (line == "-" * 70 and re.match(r"^Ran \d+ tests? in ", next_line) is not None)
+            or re.match(r"^Ran \d+ tests? in ", line) is not None
+        ):
+            current = None  # unittest's failure details or summary footer follows
             continue
         match = UNITTEST_HEADER.match(line)
         if match:

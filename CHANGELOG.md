@@ -113,6 +113,7 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **`unittest` per-test parser keeps tests whose stdout prints `===` or `---` banners (#4510).** `autocode_python_tests.unittest_results` cleared the active test header on any line starting with `=====` or `-----`, dropping tests that printed table/scorecard banners under `-v` without `-b` and leaving `complete: False` despite a clean `Ran N tests ... OK` summary. Separator lines now close an open test header only at `unittest`'s own 70-character `FAIL:`/`ERROR:` detail blocks and `Ran N tests` summary footers.
 - A plain approval of the Requirements review ("approved", "yes, go ahead") starts planning, as `plan` does;
   before, any other words ran Requirements again and asked the same review (#4301).
 - When a coding agent edits the folder while Requirements, the Planner or the Plan Reviewer reads it, the stage
