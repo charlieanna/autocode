@@ -106,7 +106,8 @@ class CodexTransportCliTests(unittest.TestCase):
         view = self.finish(run, run.status())
         self.assertEqual("TASK_COMPLETE", view["status"], view)
         stages = self.stages()
-        # GPT-6.2 Astra reviews the plan at high; GPT-6.2 Sol tests at medium and completes at high.
+        # GPT-6.2 Astra reviews the plan (climbed from high to xhigh on a vague brief by autocode_plan_difficulty);
+        # GPT-6.2 Sol tests at medium and completes at high.
         routes = {
             (
                 call["prompt_head"].split("\n", 1)[0],
@@ -115,18 +116,20 @@ class CodexTransportCliTests(unittest.TestCase):
             )
             for call in stages
         }
-        plan_reviews = {(model, level) for head, model, level in routes if "Plan Reviewer" in head}
-        if plan_reviews:
-            self.assertEqual({("gpt-6.2-astra", "high")}, plan_reviews, routes)
+        plan_reviews = {
+            (model, level) for head, model, level in routes if head.startswith("You are the independent Plan Reviewer")
+        }
+        self.assertTrue(plan_reviews, routes)
+        self.assertEqual({"gpt-6.2-astra"}, {model for model, _level in plan_reviews}, routes)
+        self.assertTrue({level for _model, level in plan_reviews} <= {"high", "xhigh"}, routes)
         validator = {(model, level) for head, model, level in routes if head.startswith("You are the Validator")}
         self.assertEqual({("gpt-6.2-sol", "medium")}, validator, routes)
-        other = {
+        completion = {
             (model, level)
             for head, model, level in routes
-            if not head.startswith("You are the Validator") and "Plan Reviewer" not in head
+            if not head.startswith(("You are the Validator", "You are the independent Plan Reviewer"))
         }
-        if other:
-            self.assertEqual({("gpt-6.2-sol", "high")}, other, routes)
+        self.assertEqual({("gpt-6.2-sol", "high")}, completion, routes)
 
     def codex_run(self, start_options):
         """A Codex-engine run, and the stage calls the fixture Claude Code answered for it."""
