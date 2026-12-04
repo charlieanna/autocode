@@ -189,23 +189,29 @@ def summarize(base_suite: dict | None, result: dict) -> dict:
     suite = _results(checks.get(SUITE_ON_CANDIDATE))
     changed = _results(checks.get(CHANGED_ON_CANDIDATE))
     base_passed = set((base or {}).get("passed") or [])
-    base_failed = set((base or {}).get("failed") or []) | set((base or {}).get("collection_errors") or [])
+    base_uncollected = set((base or {}).get("uncollected") or (base or {}).get("collection_errors") or [])
+    base_known = set((base or {}).get("failed") or []) | base_uncollected
+    already_failing = sorted(set((base or {}).get("failed") or []) - base_uncollected)
     failing = set((suite or {}).get("failed") or []) | set((suite or {}).get("collection_errors") or [])
-    failing_changed = sorted(
-        (set((changed or {}).get("failed") or []) | set((changed or {}).get("collection_errors") or []))
-        - base_passed
-        - base_failed
-    )
     # The engine's verdict says whether its failures stand. When it cannot tell which source its runner read
-    # (#4152) the verdict is UNVERIFIED and it attributes none of them, though the result still lists them.
-    failures = list(result.get("failures") or []) if result.get("verdict") == proof.FAIL else []
+    # (#4152), or when a changed test already failed to load on the base (#4516), the verdict is UNVERIFIED and
+    # it attributes none of them, though the receipts still list them.
+    verdict = result.get("verdict")
+    failures = list(result.get("failures") or []) if verdict == proof.FAIL else []
     named = [row for row in result.get("named_failures") or [] if row["reason"] in failures]
 
     def tests(kind) -> set:
         return {test for row in named if row["kind"] == kind for test in row["tests"]}
 
+    changed_failures = (
+        tests(judgment.CHANGED_FAILED)
+        if verdict is not None
+        else (set((changed or {}).get("failed") or []) | set((changed or {}).get("collection_errors") or []))
+    )
+    failing_changed = sorted(changed_failures - base_passed - base_known)
     # A test that fails with the change and did not fail on the base: a regression, unless the change wrote it.
-    regressions = sorted((failing & base_passed) | (tests(judgment.REGRESSED) - set(failing_changed)))
+    suite_regressed = (failing & base_passed) if verdict != proof.UNVERIFIED else set()
+    regressions = sorted(suite_regressed | (tests(judgment.REGRESSED) - set(failing_changed)))
     lost = sorted(tests(judgment.LOST) - set(regressions))  # a test that could not be collected is listed once
     unverified = list(result.get("unverified") or [])
     suite_receipt = checks.get(SUITE_ON_CANDIDATE) or {}
@@ -237,6 +243,28 @@ def summarize(base_suite: dict | None, result: dict) -> dict:
     other = [reason for reason in failures if reason not in itemized]
     proven = list(result.get("fail_to_pass") or [])
     stats = result.get("stats") or {}
+    not_run = set(result.get("not_run_on_base") or [])
+    coverage = result.get("diff_coverage")
+    if proven and not_run and stats.get("source_files") and isinstance(coverage, dict):
+        if judgment.ran_no_changed_lines(coverage):
+            proven = [test for test in proven if test not in not_run]
+        elif (
+            (not coverage.get("collected") or coverage.get("unmeasured"))
+            and _results(checks.get("regression_on_base")) is None
+            and not any("which only the change adds" in str(note) for note in result.get("notes") or [])
+        ):
+            unmeasured_tests = [test for test in proven if test in not_run]
+            if unmeasured_tests:
+                proven = [test for test in proven if test not in not_run]
+                unverified.append(
+                    "The changed tests could not run on the base and line coverage did not measure the changed "
+                    "files, so whether they exercise the change was not established"
+                )
+    omitted = list(result.get("omitted_generated") or [])
+    if unverified and omitted:
+        unverified.append(
+            "Ignored generated sources in the checkout were left out of the scratch copies: " + ", ".join(omitted[:10])
+        )
     return {
         "base": result.get("base"),
         "changed_files": sorted({*(result.get("source_files") or []), *(result.get("test_files") or [])}),
@@ -248,7 +276,7 @@ def summarize(base_suite: dict | None, result: dict) -> dict:
         "other_failures": other,
         "proven_by": proven,
         "untested": bool(stats.get("source_files")) and not proven,
-        "already_failing": sorted(base_failed),
+        "already_failing": already_failing,
         "unverified": unverified,
         "defects": len(regressions) + len(failing_changed) + len(lost) + len(other),
     }
@@ -454,7 +482,17 @@ def check(
     else:
         (evidence / change_review.DIFF_FILE).write_text(first["diff"], encoding="utf-8")
         written = proof.stamps(workspace, changes)
-        framework = proof.detect_framework(workspace, python=proof.python_for(workspace))
+        python = proof.python_for(workspace)
+        detect_in = lambda directory: proof.detect_framework(directory, python=python)  # noqa: E731
+        framework = detect_in(workspace)
+        active_paths = [path for path, st in changes.items() if st != "deleted"]
+        changed_test_paths = [path for path in active_paths if proof.is_test_path(path)]
+        if changed_test_paths and (
+            nested := proof.package_scope.for_tests(workspace, framework, changed_test_paths, detect_in)
+        ):
+            framework = nested
+        elif framework is None and active_paths:
+            framework = proof.package_scope.enclosing(workspace, active_paths, detect_in, runs=bool)
         command, source = test_command(workspace, test_command_given, framework)
         proving = {"framework": framework, "suite_command": command, "timeout": timeout}
         try:

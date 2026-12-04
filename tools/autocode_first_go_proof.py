@@ -3,13 +3,15 @@
 import json
 import os
 import re
+import shlex
 import stat
 import subprocess
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 try:
     from . import autocode_changed_code_measurement as measurement
     from . import autocode_command_receipt as command_receipt
+    from . import autocode_diff_coverage as diff_coverage
     from . import autocode_first_suite as first_suite
     from . import autocode_go_tests as go_tests
     from . import autocode_package_scope as package_scope
@@ -19,6 +21,7 @@ try:
 except ImportError:
     import autocode_changed_code_measurement as measurement
     import autocode_command_receipt as command_receipt
+    import autocode_diff_coverage as diff_coverage
     import autocode_first_suite as first_suite
     import autocode_go_tests as go_tests
     import autocode_package_scope as package_scope
@@ -45,6 +48,16 @@ def inputs_safe(tree, supply, *, expected_files=None):
     def raise_walk_error(error):
         raise error
 
+    expected_dirs = (
+        {
+            parent.as_posix()
+            for item in expected_files
+            for parent in PurePosixPath(item).parents
+            if parent.as_posix() != "."
+        }
+        if expected_files is not None
+        else set()
+    )
     try:
         tree = Path(tree)
         if tree.is_symlink() or not tree.is_dir():
@@ -54,14 +67,20 @@ def inputs_safe(tree, supply, *, expected_files=None):
             for name in (*dirs, *files):
                 path = folder / name
                 mode = path.lstat().st_mode
-                if name in ("node_modules", ".venv", "venv", "vendor") or not (
-                    stat.S_ISDIR(mode) or stat.S_ISREG(mode)
+                if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+                    return False
+                relative = path.relative_to(tree).as_posix()
+                if name in ("node_modules", ".venv", "venv") or (
+                    name == "vendor" and not (stat.S_ISDIR(mode) and relative in expected_dirs)
                 ):
                     return False
-                if stat.S_ISREG(mode) and expected_files is not None:
-                    relative = path.relative_to(tree).as_posix()
-                    if relative != ".git" and relative not in expected_files:
-                        return False
+                if (
+                    stat.S_ISREG(mode)
+                    and expected_files is not None
+                    and relative != ".git"
+                    and relative not in expected_files
+                ):
+                    return False
         return True
     except OSError:
         return False
@@ -76,8 +95,10 @@ def _command(framework, command):
     return package_scope.command(package, result) if package else result
 
 
-def _only_no_project_output(text):
+def _only_no_project_output(text, *, package=None):
     """Reject an unrelated tool failure even when it quotes a no-project phrase."""
+    if first_suite.missing_package_dir_output(text, package):
+        return True
     marker = False
     for raw in text.splitlines():
         if not raw.strip():
@@ -202,29 +223,80 @@ def absent(base_suite, base, suite_command, candidate, regression_command, frame
         return False
     before = _capture(base_suite.get("receipt"), before_command, root)
     after = _capture(candidate, after_command, root)
+    package = getattr(framework, "directory", None)
     return bool(
         before
         and after
-        and _only_no_project_output(before[1])
+        and _only_no_project_output(before[1], package=package)
         and first_suite.absent_go_suite(before[0], after[0], no_go_project=True)
         and _started_passes(after[1], after[0]["results"]["passed"])
     )
 
 
 def _prepared_inputs(run, tree, test_changes):
-    if run.ignored_inputs is not None:
-        return inputs_safe(tree, run.ignored_inputs)
-    if tree is None or run.generated_unrecorded:
+    if tree is None or (run.ignored_inputs is None and run.generated_unrecorded):
         return False
-    # Separate task worktrees have no in-place manifest. Compare the prepared
-    # tree to its base index and the two overlays the verification owner supplied.
+    # Compare the prepared tree to its base index and the two overlays the verification
+    # owner supplied; when ignored_inputs is present, also verify its supply record.
     try:
         indexed = set(util.git_names(util.source_git(tree, "ls-files", "-z", timeout=15)))
     except (OSError, ValueError, subprocess.TimeoutExpired, util.Paused):
-        return False
+        return inputs_safe(tree, run.ignored_inputs) if run.ignored_inputs is not None else False
     prerequisites = (run.proof.get("test_prerequisites") or {}).get("files", {})
     overlays = {name for name, status in test_changes.items() if status != "deleted"}
-    return inputs_safe(tree, None, expected_files=indexed | overlays | prerequisites.keys())
+    return inputs_safe(tree, run.ignored_inputs, expected_files=indexed | overlays | prerequisites.keys())
+
+
+def covered_filter(first_go_proved, run, trees, execute, diff_text):
+    if not first_go_proved:
+        return None
+    return lambda names: covered_tests(names, run, trees, execute, diff_text)
+
+
+def covered_tests(names, run, trees, execute, diff_text):
+    """Subset of ``names`` that execute at least one changed product line on a multi-test first-Go run."""
+    coverage = run.proof.get("diff_coverage")
+    if len(names) <= 1 or not isinstance(coverage, dict) or not coverage.get("collected") or coverage.get("unmeasured"):
+        return None
+    measured = coverage.get("measured_lines") or {}
+    if not any(isinstance(r, dict) and r.get("executed") for r in measured.values()):
+        return []
+    if len(names) > 20:
+        return list(names)
+    text = diff_text()
+    if not text:
+        return list(names)
+    tree = Path(trees["candidate"])
+    package = getattr(run.framework, "directory", None)
+    mod_root = tree / package if package else tree
+    module = diff_coverage.go_module(mod_root)
+    evidence = Path(run.run_dir) / "diff-coverage" / "per-test"
+    evidence.mkdir(parents=True, exist_ok=True)
+    kept = []
+    for index, item in enumerate(names):
+        pkg, sep, func = item.partition("::")
+        if not sep or not func:
+            kept.append(item)
+            continue
+        target = (
+            "."
+            if module and pkg == module
+            else f"./{pkg[len(module) + 1 :]}"
+            if module and pkg.startswith(module + "/")
+            else "./..."
+        )
+        report = (evidence / f"cover-{index}.out").resolve()
+        report.unlink(missing_ok=True)
+        inner = f"go test -coverprofile={shlex.quote(str(report))} -run {shlex.quote('^' + re.escape(func) + '$')} {shlex.quote(target)}"
+        cmd = package_scope.command(package, inner) if package else inner
+        execute(cmd, evidence / f"run-{index}.log")
+        single = diff_coverage.finish("go coverprofile", report, tree, text)
+        single_measured = single.get("measured_lines") or {}
+        if not single.get("collected") or any(
+            isinstance(r, dict) and r.get("executed") for r in single_measured.values()
+        ):
+            kept.append(item)
+    return kept
 
 
 def qualify(run, trees, candidate, no_go_project, test_changes):

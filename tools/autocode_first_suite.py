@@ -9,6 +9,7 @@ from pathlib import PurePosixPath
 
 try:
     from . import autocode_changed_tests as changed_tests
+    from . import autocode_package_scope as package_scope
     from . import autocode_project_inventory as project_inventory
     from . import autocode_project_kinds as project_kinds
     from . import autocode_source_binding as source_binding
@@ -18,6 +19,7 @@ try:
     from . import autocode_verification_schedule as schedule
 except ImportError:
     import autocode_changed_tests as changed_tests
+    import autocode_package_scope as package_scope
     import autocode_project_inventory as project_inventory
     import autocode_project_kinds as project_kinds
     import autocode_source_binding as source_binding
@@ -46,7 +48,7 @@ def source_established(*receipts):
 
 def no_go_project(inventory, copied) -> bool:
     """A link, submodule or copied Go source keeps ordinary preservation rules."""
-    paths = project_inventory.regular_paths(inventory)
+    paths = project_inventory.regular_paths(inventory, executable=True)
     return paths is not None and not contains_go_project([*paths, *copied])
 
 
@@ -349,9 +351,31 @@ def _candidate_passed(candidate_receipt):
     )
 
 
+def missing_package_dir_output(text: str, package: str | None) -> bool:
+    """True when a scoped suite's base output is solely the shell reporting ``package`` absent on base."""
+    if not package:
+        return False
+    lines = [raw.strip() for raw in str(text or "").splitlines() if raw.strip()]
+    if len(lines) != 1:
+        return False
+    escaped = re.escape(package)
+    return bool(
+        re.fullmatch(
+            rf"(?:[^\n]*:\s*)?cd:\s*(?:{escaped}:\s*no such file or directory"
+            rf"|no such file or directory:\s*{escaped}"
+            rf"|can't cd to {escaped})",
+            lines[0],
+            re.I,
+        )
+    )
+
+
 def go_reported_nothing(base_receipt):
     """The Go suite produced no package results, only the known no-project report."""
     text = base_receipt.get("tail") or ""
+    entered = package_scope.entered(base_receipt.get("command") or "")
+    if entered and base_receipt.get("results") is None and missing_package_dir_output(text, entered[0]):
+        return True
     if not any(phrase in text for phrase in _NO_GO_SUITE):
         return False
     results = base_receipt.get("results")
@@ -373,11 +397,18 @@ def absent_go_suite(base_receipt, candidate_receipt, *, no_go_project):
     to build. This is evidence of no old Go behavior to preserve, not a
     successful base run. It never substitutes for the separate new-behavior proof.
     """
+    entered = package_scope.entered(base_receipt.get("command") or "")
+    missing_dir = bool(
+        entered
+        and base_receipt.get("results") is None
+        and missing_package_dir_output(base_receipt.get("tail") or "", entered[0])
+    )
+    allowed_codes = (1, 2) if missing_dir else (1,)
     return bool(
         no_go_project
-        and go_reported_nothing(base_receipt)
+        and (missing_dir or go_reported_nothing(base_receipt))
         and base_receipt.get("results_expected") is True
-        and base_receipt.get("exit_code") == 1
+        and base_receipt.get("exit_code") in allowed_codes
         and base_receipt.get("timed_out") is False
         and _candidate_passed(candidate_receipt)
     )
