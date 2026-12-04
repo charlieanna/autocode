@@ -19,10 +19,12 @@ try:
     from . import autocode_native_calls as native_calls
     from . import autocode_native_launch as native_launch
     from . import autocode_native_stage_recovery as stage_recovery
+    from . import autocode_owned_operations as owned_operations
     from . import autocode_run_destination as run_destination
     from . import autocode_second_vendor as second_vendor
     from . import autocode_source_host as source_host
     from . import autocode_stage_choices as stage_choices
+    from . import autocode_stage_guard as stage_guard
     from . import autocode_visual_profile as native_profile
     from . import autocode_worker_binding as worker_binding
 except ImportError:
@@ -33,10 +35,12 @@ except ImportError:
     import autocode_native_calls as native_calls
     import autocode_native_launch as native_launch
     import autocode_native_stage_recovery as stage_recovery
+    import autocode_owned_operations as owned_operations
     import autocode_run_destination as run_destination
     import autocode_second_vendor as second_vendor
     import autocode_source_host as source_host
     import autocode_stage_choices as stage_choices
+    import autocode_stage_guard as stage_guard
     import autocode_visual_profile as native_profile
     import autocode_worker_binding as worker_binding
 
@@ -69,7 +73,7 @@ def main_body(base, unit=None, *, launched_at=None):
         from . import autocode_subcommands as subcommands
     except ImportError:
         import autocode_subcommands as subcommands
-    if not sys.argv[1:] and unit is None and sys.stdin.isatty() and sys.stdout.isatty():
+    if not sys.argv[1:] and not stage_guard.refusal() and unit is None and sys.stdin.isatty() and sys.stdout.isatty():
         return subcommands.dispatch(["chat"])  # plain `autocode` in a terminal opens the chat
     handled = subcommands.dispatch(sys.argv[1:])
     if handled is not None:
@@ -78,6 +82,29 @@ def main_body(base, unit=None, *, launched_at=None):
     if sys.argv[1:2] and sys.argv[1] in builtins:
         rest, entry = sys.argv[2:], builtins[sys.argv[1]]
         return subcommands.as_program(sys.argv[1], lambda: entry(rest), rest)
+    if refusal := stage_guard.refusal():
+        recognized = base.cli_args.recognize(unit, sys.argv[1:], base.opencode.DEFAULT_MODELS)
+        if recognized is not None:
+            recognized_args, defaults, resume_only = recognized
+            read_only = not resume_only and any(
+                owned_operations.only_action(recognized_args, action) for action in base.cli_args.READ_ACTIONS
+            )
+            changed = {
+                key
+                for key in set(vars(recognized_args)) | set(vars(defaults))
+                if getattr(recognized_args, key, None) != getattr(defaults, key, None)
+            }
+            standalone_migrate = (
+                recognized_args.run_dir is not None
+                and owned_operations.only_action(recognized_args, "--migrate-only")
+                and recognized_args.task is None
+                and not resume_only
+                and changed <= {"migrate_only", "run_dir", "workspace", "json", "chat"}
+                and recognized_args.chat is not True
+            )
+            if not (read_only or standalone_migrate):
+                print(f"autocode: {refusal}", file=sys.stderr)
+                return 2
     args, parser = base.cli_args.parse(unit, sys.argv[1:], base.opencode.DEFAULT_MODELS)
     args._native_action_argv = tuple(sys.argv[1:])
     if args.worker_receipt:

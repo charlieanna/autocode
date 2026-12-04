@@ -201,6 +201,8 @@ def environment(runtime, scratch, control_name, original, verification, tools=No
         ):
             raise ValueError("Invalid runner capture context for tool containment")
         safe["AUTOCODE_CAPTURE_CONTEXT"] = json.dumps(context)
+    if original.get("AUTOCODE_STAGE"):
+        safe["AUTOCODE_STAGE"] = original["AUTOCODE_STAGE"]
     return safe
 
 

@@ -218,6 +218,12 @@ class IsolationTests(unittest.TestCase):
         env["AUTOCODE_NATIVE_ROLE_ISOLATION"] = json.dumps(descriptor)
         return command, env, boundary, descriptor
 
+    def test_ac10_native_role_isolation_carries_the_marker(self):
+        self.env["AUTOCODE_STAGE"] = "1"
+        _, child = self.stage(self.owner())
+        self.assertNotIn("UNRELATED_SECRET", child)
+        self.assertEqual("1", child.get("AUTOCODE_STAGE"))
+
     def test_preapproval_readonly_stages_exact_route_sdk_and_caps_without_execution(self):
         saved = deepcopy(self.state)
         owner = self.owner()

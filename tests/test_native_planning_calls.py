@@ -1021,7 +1021,7 @@ class InitialIntentAndScopeTests(unittest.TestCase):
             native_role_isolation=authority,
             native_environment=provided,
         )
-        self.assertEqual(provided, seen[0]["env"])
+        self.assertEqual({**provided, "AUTOCODE_STAGE": "1"}, seen[0]["env"])
         self.assertEqual("1.18.33", seen[0]["opencode_version"])
         self.assertTrue(all(environment[key] == value for key, value in provided.items()))
         self.assertEqual(environment, worker["environment"])

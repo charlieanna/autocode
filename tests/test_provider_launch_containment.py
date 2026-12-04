@@ -2,8 +2,11 @@
 
 import importlib
 import json
+import os
 import shlex
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import ExitStack
@@ -193,6 +196,56 @@ class LaunchContainment(unittest.TestCase):
             chatgpt=True,
             provider=None,
         )
+
+    def test_ac24_contained_shell_command_sees_the_marker(self):
+        from providers import opencode
+
+        from tests.test_kilo_isolation import committed_project
+
+        if problem := containment.sandbox_problem():
+            self.skipTest(problem)
+        root = committed_project(self)
+        bundle = root.parent / "bin"
+        bundle.mkdir()
+        shutil.copy2(tests.TOOLS / "fake_opencode.py", bundle / "opencode")
+        shutil.copy2(tests.TOOLS / "goal_fixtures.py", bundle / "goal_fixtures.py")
+        (bundle / "opencode").chmod(0o755)
+        options = {
+            **self.options,
+            "adapter": opencode,
+            "workspace": root,
+            "run_dir": root / ".autocode/runs/one",
+            "report": root / "output.json",
+            "schema": root / "schema.json",
+            "prompt_file": root / "prompt.txt",
+            "settings": None,
+        }
+
+        def assert_shell(shell, expected):
+            result = subprocess.run(
+                [shell, "-c", 'printf %s "${AUTOCODE_STAGE-unset}"'],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertEqual(expected, result.stdout)
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "PATH": os.pathsep.join((str(bundle), str(Path(sys.executable).parent), os.environ["PATH"])),
+                "AUTOCODE_FIXTURE_QUALIFIED_OPENCODE": "1",
+            },
+        ):
+            os.environ.pop("AUTOCODE_STAGE", None)
+            with self.subTest(shell="stage launch"):
+                _, _, overrides, _ = launch.prepare(**options)
+                assert_shell(overrides["shell"], "1")
+            with self.subTest(shell="plain containment"):
+                boundary = containment.prepare(root, allow_write=True, environment={"PATH": "/usr/bin:/bin"})
+                assert_shell(boundary["shell"], "unset")
 
     def test_real_native_launch_requests_boundary_and_preserves_model(self):
         _, _, _, worker = launch.prepare(**self.options)

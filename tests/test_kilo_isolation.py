@@ -3,6 +3,7 @@
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -242,22 +243,27 @@ class ClientPolicyTests(unittest.TestCase):
         client.assert_not_called()
 
 
+def committed_project(case):
+    parent = Path(__file__).resolve().parents[1] / ".autocode"
+    parent.mkdir(exist_ok=True)
+    directory = tempfile.TemporaryDirectory(prefix="kilo-isolation-tests-", dir=parent)
+    case.addCleanup(directory.cleanup)
+    root = Path(directory.name).resolve() / "project"
+    (root / "pkg").mkdir(parents=True)
+    (root / "pkg/module.py").write_text("VALUE = 1\n")
+    (root / "alias.py").symlink_to("pkg/module.py")
+    git = ["/usr/bin/git", "-C", str(root), "-c", "user.name=T", "-c", "user.email=t@example.invalid"]
+    for arguments in (["init", "-q"], ["add", "."], ["commit", "-qm", "fixture"]):
+        subprocess.run([*git, *arguments], check=True, capture_output=True)
+    return root
+
+
 @unittest.skipUnless(SEATBELT, "requires real macOS Seatbelt enforcement")
 class ClientPolicyKernelTests(unittest.TestCase):
     """What the kernel does under the client policy: Kilo's own Bash child runs under this profile alone."""
 
     def setUp(self):
-        parent = Path(__file__).resolve().parents[1] / ".autocode"
-        parent.mkdir(exist_ok=True)
-        directory = tempfile.TemporaryDirectory(prefix="kilo-isolation-tests-", dir=parent)
-        self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name).resolve() / "project"
-        (self.root / "pkg").mkdir(parents=True)
-        (self.root / "pkg/module.py").write_text("VALUE = 1\n")
-        (self.root / "alias.py").symlink_to("pkg/module.py")
-        git = ["/usr/bin/git", "-C", str(self.root), "-c", "user.name=T", "-c", "user.email=t@example.invalid"]
-        for arguments in (["init", "-q"], ["add", "."], ["commit", "-qm", "fixture"]):
-            subprocess.run([*git, *arguments], check=True, capture_output=True)
+        self.root = committed_project(self)
         roots = [Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve()]
         environment = {**os.environ, "PATH": str(Path(sys.executable).parent) + ":/usr/bin:/bin"}
         request = {"read_roots": roots, "protected_paths": [], "runtime_links": []}
@@ -285,6 +291,7 @@ class ClientPolicyKernelTests(unittest.TestCase):
     def run_under_policy(self, command):
         return subprocess.run(
             ["/usr/bin/sandbox-exec", "-f", str(self.profile), "/bin/sh", "-c", command],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=30,
@@ -333,3 +340,178 @@ class ClientPolicyKernelTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class KiloStageMarkerTests(unittest.TestCase):
+    def assert_shell_marker(self, root, shell, expected):
+        self.assertTrue(Path(shell).is_file(), shell)
+        result = subprocess.run(
+            [shell, "-c", 'printf %s "${AUTOCODE_STAGE-unset}"'],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(expected, result.stdout)
+
+    def native_child(self, root, marker):
+        class VersionObserved(Exception):
+            pass
+
+        owner = isolation.KiloRoleIsolation.__new__(isolation.KiloRoleIsolation)
+        owner._root, owner._role = root, "tester"
+        owner._prepared = owner._state = owner._identity = owner._source = owner._image_preparation = None
+        owner._run = root / ".autocode/runs/fixture"
+        owner._sdk = owner._run / "sdk"
+        owner._sdk.mkdir(parents=True, exist_ok=True)
+        (owner._sdk / isolation.files.MANIFEST).write_text("{}", encoding="utf-8")
+        owner._executable = owner._sdk / "kilo"
+        owner._files, owner._executables = {}, set()
+        model = isolation.rules.MODEL
+        adapter = SimpleNamespace(
+            _path=owner._sdk / "kilo.toml",
+            _config={
+                "command": [
+                    "kilo",
+                    "run",
+                    "--dir",
+                    str(root),
+                    "--format",
+                    "json",
+                    "--agent",
+                    "autocode_tester",
+                    "--model",
+                    model,
+                    "--variant",
+                    "high",
+                ],
+            },
+            _fill=lambda part, values: part,
+        )
+        recorded = {}
+
+        def source(command, child):
+            socket_path = owner._prepared["target"] / "source.sock"
+            # The real client is stopped at --version. Only its policy needs this path.
+            socket_path.touch()
+            owner._source = SimpleNamespace(socket_path=socket_path, close=lambda **kwargs: None)
+
+        def run(command, *, environment, **kwargs):
+            self.assertEqual("--version", command[-1])
+            recorded.update(environment)
+            raise VersionObserved
+
+        env = {"PATH": f"{Path(sys.executable).parent}:/usr/bin:/bin", "UNRELATED_SECRET": "x"}
+        if marker:
+            env["AUTOCODE_STAGE"] = "1"
+        with (
+            patch.object(isolation, "saved_config", return_value=True),
+            patch.object(owner, "_check"),
+            patch.object(isolation, "_prepare_config_directory"),
+            patch.object(owner, "stage_image"),
+            patch.object(owner, "_configure_source", side_effect=source),
+            patch.object(isolation, "_run", side_effect=run) as client,
+            self.assertRaises(VersionObserved),
+        ):
+            owner.launch(
+                adapter,
+                "tester",
+                root,
+                owner._run,
+                None,
+                model,
+                "high",
+                False,
+                schema=owner._sdk / isolation.files.MANIFEST,
+                env=env,
+                containment={"read_roots": [], "protected_paths": []},
+                image_preparation=object(),
+            )
+        client.assert_called_once()
+        return recorded
+
+    def ordinary_child(self, root, marker):
+        import autocode_captured_process as captured_process
+        import autocode_toolchain as toolchain
+        from providers import kilocode_policy
+
+        run_metadata = captured_process.run_metadata
+        which = shutil.which
+        fake_kilo = "/owned/kilo"
+
+        def executable(name, **kwargs):
+            return fake_kilo if name == "kilo" else which(name, **kwargs)
+
+        def native(argv, **kwargs):
+            if argv[0] != fake_kilo:
+                return run_metadata(argv, **kwargs)
+            environment = kwargs["env"]
+            config = json.loads(environment["KILO_CONFIG_CONTENT"])
+            if argv[-1] == "--version":
+                return subprocess.CompletedProcess(argv, 0, "7.8.3", "")
+            if argv[1:] == ["debug", "config"]:
+                value = {"default_agent": "operator-agent"}
+            elif argv[1:] == ["debug", "agent", "code"]:
+                return subprocess.CompletedProcess(argv, 1, "", "no agent named code")
+            elif argv[1:] == ["debug", "agent", "operator-agent"]:
+                value = {"permission": [{"permission": "*", "pattern": "*", "action": "allow"}]}
+            elif "--params" in argv:
+                params = json.loads(argv[-1])
+                shell = Path(environment["SHELL"])
+                (shell.parent / "scratch/conformance-capture").touch()
+                value = {"input": params, "result": {"metadata": {"exit": 0}, "output": "Permission denied"}}
+            else:
+                definition = config["agent"][argv[3]]
+                rules = [
+                    {"permission": tool, "pattern": pattern, "action": action}
+                    for tool, patterns in definition["permission"].items()
+                    for pattern, action in (patterns.items() if isinstance(patterns, dict) else [("*", patterns)])
+                ]
+                value = {"permission": rules, "tools": {"bash": True, "read": False}}
+            return subprocess.CompletedProcess(argv, 0, json.dumps(value), "")
+
+        child = {"PATH": "/bin", "KILO_CONFIG_CONTENT": "{}"}
+        if marker:
+            child["AUTOCODE_STAGE"] = "1"
+        with (
+            patch.dict(containment.KILO_VERSIONS, {containment.backend(): ("7.8.3",)}),
+            patch.object(shutil, "which", side_effect=executable),
+            patch.object(captured_process, "run_metadata", side_effect=native),
+            patch.object(containment, "verify"),
+            patch.object(toolchain, "discover", return_value={"read_roots": [], "probes": []}),
+        ):
+            _, prepared = kilocode_policy.restrict(
+                ["kilo", "run", "--model", "openai/gpt-6.1-sol", "--variant", "medium", "--session", "old"],
+                child,
+                root,
+                role="tester",
+                request={},
+            )
+        return prepared
+
+    def test_ac19_kilo_isolation_copies_the_marker(self):
+        with self.subTest(launch="environment copy"):
+            self.assertTrue(hasattr(isolation, "copied_environment"), "Kilo isolation has no environment copier")
+            self.assertEqual(
+                {"PATH": "/usr/bin:/bin", "AUTOCODE_STAGE": "1"},
+                isolation.copied_environment({"PATH": "/usr/bin:/bin", "AUTOCODE_STAGE": "1", "UNRELATED_SECRET": "x"}),
+            )
+        if containment.sandbox_problem() is None:
+            root = committed_project(self)
+            launches = (self.native_child, self.ordinary_child) if SEATBELT else (self.ordinary_child,)
+            for launch in launches:
+                for marker in (True, False):
+                    with self.subTest(launch=launch.__name__, marker=marker):
+                        child = launch(root, marker)
+                        shell = child["SHELL"]
+                        if launch == self.native_child:
+                            self.assertNotIn("UNRELATED_SECRET", child)
+                            self.assertEqual("inherited-shell", Path(shell).name)
+                        with self.subTest(observed="shell"):
+                            self.assert_shell_marker(root, shell, "1" if marker else "unset")
+                        with self.subTest(observed="client"):
+                            if marker:
+                                self.assertEqual("1", child.get("AUTOCODE_STAGE"))
+                            else:
+                                self.assertNotIn("AUTOCODE_STAGE", child)

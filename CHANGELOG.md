@@ -14,6 +14,7 @@ PR template asks for an entry here; a change without one is incomplete.
 - A run AutoCode ended itself resumes with `--resume-paused` once the AutoCode code or the project's files
   changed since the end: the stage that could not finish runs again with the plan and evidence kept, and the
   status view names that resume after an upgrade (#4328).
+- **Stage re-entry guard refuses starting another AutoCode run or check from inside a stage (#4382).** Every stage process AutoCode launches across all backends (`claude`, `codex`, `opencode`, `kilocode`, `agy`, `gemini`, contained shells, native/Kilo role isolation, replay transport, and `autocode verify`'s model reviewer) carries `AUTOCODE_STAGE=1` in its environment, and starting or advancing a run or starting a new `autocode verify` check through the bare CLI (`autocode`, `resume`, `--run-dir`), `autocode agent-step` (`start`, `verify`) or MCP (`autocode_start`, `autocode_verify`) refuses deterministically with one shared plain message before touching disk or stdin, while read-only commands (`--status`, `status`, `explain`, `--dry-run`, `runs`, `report-check`, `verify --check ID`) and standalone `--migrate-only --run-dir RUN` remain allowed.
 
 - **A started run's stage can move to another signed-in tool (#4445).** `stages list --run-dir` offered only
   the run's own tool's models and `--role-transport` was refused once a run started, so following the new default

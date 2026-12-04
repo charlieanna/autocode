@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -78,6 +79,32 @@ class Project(unittest.TestCase):
 
 
 class ReviewTests(Project):
+    def test_ac21_verify_reviewer_is_marked(self):
+        bin_dir = self.root.parent / "bin"
+        bin_dir.mkdir()
+        captured = bin_dir / "environment.json"
+        codex = bin_dir / "codex"
+        codex.write_text(
+            "#!/bin/sh\n"
+            f"exec {shlex.quote(sys.executable)} -c "
+            + shlex.quote("import json, os, sys; json.dump(dict(os.environ), open(sys.argv[1], 'w'))")
+            + f" {shlex.quote(str(captured))}\n",
+            encoding="utf-8",
+        )
+        codex.chmod(0o755)
+        record = change_review.review(
+            self.root,
+            self.base,
+            {"changed_files": ["calc.py", "new.py"]},
+            self.evidence,
+            producer_given="claude",
+            choose_reviewer=self.reviewer(),
+            environ={"PATH": f"{bin_dir}:/usr/bin:/bin"},
+        )
+        self.assertEqual("codex", record["provider"])
+        self.assertTrue(captured.is_file(), record)
+        self.assertEqual("1", json.loads(captured.read_text(encoding="utf-8")).get("AUTOCODE_STAGE"))
+
     def test_blocking_findings_count_and_the_call_is_read_only_with_the_diff_and_the_test_results(self):
         report = answer(("calc.py", "blocking", "sub(5, 3) returns -2"), ("new.py", "advisory", "unused"))
         record = self.run_review({"report": report, "exit_code": 0, "timed_out": False})

@@ -179,6 +179,8 @@ class AgentStep:
         the person chose (default: the core's default mode) and of the default place to work, from the
         core's own lists (``modes list --json``, ``worktrees list --json``), passed unchanged.
         """
+        if refusal := taskrun.stage_refusal():
+            raise StepError(refusal)
         brief, context = with_conversation(brief, conversation, context)
         if workflow is not None and workflow not in WORKFLOWS:
             raise StepError(f"workflow must be one of {', '.join(WORKFLOWS)}, not {workflow!r}")
@@ -434,6 +436,8 @@ class AgentStep:
                     "and so are files and goal"
                 )
         else:
+            if refusal := taskrun.stage_refusal():
+                raise StepError(refusal)
             if base is not None and (not isinstance(base, str) or not base.strip() or base.startswith("-")):
                 raise StepError("base must be a Git revision")
             if producer is not None and producer not in PRODUCERS:
@@ -698,8 +702,10 @@ class AgentStep:
             summary.update(next_command=None, explanation=WORKING_EXPLANATION, token=None, token_variable=None)
         if not working and (view.get("needs") or {}).get("kind") == "approve_plan":
             # Displaying the brief binds the plan to its token; the person reads the plan's own terms (#4363).
-            brief = _call(run.show_goal)
-            summary["plan"] = person_plan(view, run) or brief
+            brief = None if taskrun.stage_refusal() else _call(run.show_goal)
+            plan = person_plan(view, run) or brief
+            if plan is not None:
+                summary["plan"] = plan
         if full:
             summary["view"] = _bounded_view(view)
         return summary
@@ -1144,6 +1150,8 @@ def main(argv: list[str] | None = None, *, step_type: Callable[..., AgentStep] =
     step = step_type(Path(arguments.workspace), tuple(options), run_dir=run_dir)
     try:
         if arguments.step == "start":
+            if refusal := taskrun.stage_refusal():
+                raise StepError(refusal)
             readers = [arguments.brief, arguments.conversation, arguments.context]
             if readers.count("-") > 1:
                 print(

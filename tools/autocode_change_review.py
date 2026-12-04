@@ -46,6 +46,7 @@ try:
     from . import autocode_providers as providers
     from . import autocode_second_vendor as second_vendor
     from . import autocode_stage_choices as stage_choices
+    from . import autocode_stage_guard as stage_guard
     from . import autocode_util as util
     from . import provider_conformance_transport as transport
 except ImportError:
@@ -56,6 +57,7 @@ except ImportError:
     import autocode_providers as providers
     import autocode_second_vendor as second_vendor
     import autocode_stage_choices as stage_choices
+    import autocode_stage_guard as stage_guard
     import autocode_util as util
     import provider_conformance_transport as transport
 
@@ -491,7 +493,7 @@ def review(
             allow_write=False,
             prompt=review_prompt,
             schema=SCHEMA,
-            env=dict(os.environ if environ is None else environ),
+            env=stage_guard.mark(os.environ if environ is None else environ),
             timeout=timeout,
             supervised=True,
             role=ROLE,

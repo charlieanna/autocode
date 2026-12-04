@@ -60,6 +60,15 @@ class ToolShellTests(unittest.TestCase):
         dependencies.assert_called_once_with(Path("/bin/bash").resolve())
         self.assertEqual(str(Path("/bin/bash").resolve()), runtime["path"])
 
+    def test_ac18_tool_shell_carries_the_marker(self):
+        runtime = {"path": str(self.binary), "alias": str(self.root / "shell-bin/bash")}
+        original = {"PATH": "/bin:/usr/bin"}
+        scratch = self.root / "scratch"
+        with_marker = shell.environment(runtime, scratch, "control", {**original, "AUTOCODE_STAGE": "1"}, None)
+        ordinary = shell.environment(runtime, scratch, "control", original, None)
+        self.assertNotIn("AUTOCODE_STAGE", ordinary)
+        self.assertEqual("1", with_marker.get("AUTOCODE_STAGE"))
+
     def test_environment_keeps_scratch_and_selected_runtime_without_ambient_credentials(self):
         scratch = self.root / "scratch"
         context = {"attempt": "attempt", "nonce": "nonce", "source_revision": "revision"}

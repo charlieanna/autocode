@@ -25,12 +25,14 @@ try:
     from . import autocode_replay_bindings as identity_bindings
     from . import autocode_replay_recording as recording
     from . import autocode_requirements_triage as requirements_triage
+    from . import autocode_stage_guard as stage_guard
     from . import autocode_util as util
     from .providers import opencode as native
 except ImportError:
     import autocode_replay_bindings as identity_bindings
     import autocode_replay_recording as recording
     import autocode_requirements_triage as requirements_triage
+    import autocode_stage_guard as stage_guard
     import autocode_util as util
     from providers import opencode as native
 
@@ -373,7 +375,7 @@ def prepare(
     runtime = str(Path(__file__).resolve().parent)
     bootstrap = "import sys;sys.path.insert(0,sys.argv.pop(1));import autocode_replay_transport as r;sys.exit(r.main(sys.argv[1:]))"
     command = [sys.executable, "-I", "-c", bootstrap, runtime, "emit", str(target), hashlib.sha256(data).hexdigest()]
-    environment = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "PYTHONNOUSERSITE": "1"}
+    environment = stage_guard.mark({"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "PYTHONNOUSERSITE": "1"})
     worker = {
         "engine": engine,
         "provider": row["provider"],

@@ -77,6 +77,15 @@ def _default_place(options=(), start_options=()) -> tuple[str, ...]:
     return ("--in-place",)
 
 
+def stage_refusal() -> str | None:
+    """The shared refusal when running inside an AutoCode stage, or None."""
+    try:
+        from . import autocode_stage_guard as stage_guard
+    except ImportError:
+        import autocode_stage_guard as stage_guard
+    return stage_guard.refusal()
+
+
 def validate_start_options(
     workspace,
     brief: str,

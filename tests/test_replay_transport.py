@@ -330,7 +330,13 @@ class OwnedTransportTests(unittest.TestCase):
         self.assertEqual("-I", command[1])
         self.assertIn("autocode_replay_transport", command[3])
         self.assertEqual(("codex", "fixture-model", None), (worker["engine"], worker["model"], worker["provider"]))
-        self.assertEqual({"PATH", "PYTHONNOUSERSITE"}, set(environment))
+        expected_environment = {
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            "PYTHONNOUSERSITE": "1",
+            "AUTOCODE_STAGE": "1",
+        }
+        self.assertEqual(expected_environment, environment)
+        self.assertEqual(expected_environment, worker["environment"])
         self.assertIsNone(overrides)
         result, emitted = self.emit(prepared)
         self.assertEqual(0, result.returncode, result.stderr)

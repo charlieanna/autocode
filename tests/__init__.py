@@ -34,6 +34,10 @@ os.environ["AUTOCODE_SUBSCRIPTION_FIRST"] = "off"
 # the tests of the suggestion turn it on themselves.
 os.environ["AUTOCODE_AUTO_CHOICE"] = "off"
 
+# This suite's own tests start fake AutoCode runs, including when Builder and Tester stages run them inside a
+# stage whose environment carries AUTOCODE_STAGE (#4382). Drop the marker for the suite unless a test sets it.
+os.environ.pop("AUTOCODE_STAGE", None)
+
 # Every `git commit` (also merge, fetch, a push's receive-pack) starts
 # `git maintenance run --auto --detach`, which outlives the command. On CI's Git
 # 2.55 it repacks once two loose objects share the objects/17 shard, writing

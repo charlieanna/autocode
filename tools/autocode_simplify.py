@@ -39,6 +39,7 @@ try:
     from . import autocode_git_staging as git_staging
     from . import autocode_prompts as prompts
     from . import autocode_scratch_location as scratch_location
+    from . import autocode_stage_guard as stage_guard
     from . import autocode_util as util
     from . import autocode_verify as proof
     from . import provider_conformance_transport as transport
@@ -49,6 +50,7 @@ except ImportError:
     import autocode_git_staging as git_staging
     import autocode_prompts as prompts
     import autocode_scratch_location as scratch_location
+    import autocode_stage_guard as stage_guard
     import autocode_util as util
     import autocode_verify as proof
     import provider_conformance_transport as transport
@@ -261,6 +263,8 @@ def _attempt(workspace, base_commit, evidence, changes, scope, args, choose_revi
 
 def simplify(workspace, args, *, choose_reviewer=change_review.choose, execute=None) -> dict:
     """The change in ``workspace`` against ``args.base``, simplified or not; saved and returned."""
+    if refusal := stage_guard.refusal():
+        raise check.CheckError(refusal)
     workspace = check._toplevel(Path(workspace))
     base_commit = check._commit(workspace, args.base)
     with contextlib.suppress(OSError, subprocess.CalledProcessError):

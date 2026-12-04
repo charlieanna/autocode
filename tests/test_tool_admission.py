@@ -86,7 +86,9 @@ class RequirementsToolAdmissionTests(unittest.TestCase):
             )
             discover.assert_called_once_with(workspace, (), seen[0]["env"])
             self.assertEqual([], seen[0]["containment"]["tool_commands"])
-            self.assertEqual({"PATH": environment["PATH"], "HOME": environment["HOME"]}, seen[0]["env"])
+            self.assertEqual(
+                {"PATH": environment["PATH"], "HOME": environment["HOME"], "AUTOCODE_STAGE": "1"}, seen[0]["env"]
+            )
             self.assertEqual(environment, dict(os.environ), "Preparation must not mutate the caller mapping")
 
 

@@ -15,6 +15,8 @@ own checkout (a user's run; a parallel Builder's run keeps the usual workspace e
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import json
 import os
 import shlex
@@ -682,15 +684,13 @@ def build_parser(unit, default_models) -> argparse.ArgumentParser:
 user_actions = owned_operations.user_actions  # One parser/owner inventory; signature and answers unchanged.
 
 
-def parse(unit, argv, default_models):
-    """Parse argv (sys.argv[1:]) and return (args, parser); an invalid combination exits via parser.error."""
+def _parse_command_words(parser, argv):
     argv = list(argv)
     # `resume` continues a saved run; the read commands become their corresponding flags.
     if resume_only := argv[:1] == ["resume"]:
         argv = argv[1:]
     elif argv and argv[0] in COMMAND_WORDS:
         argv = [f"--{argv[0]}", *argv[1:]]
-    parser = build_parser(unit, default_models)
     if typo := subcommands.task_typed_as_option(argv):
         parser.error(typo)  # `autocode --task "..."` is --task-preflight to argparse
     args = parser.parse_args(argv)
@@ -704,6 +704,24 @@ def parse(unit, argv, default_models):
         argv, args.task
     ):
         parser.error(typo)  # `autocode approve-goal` and `autocode stauts` are not tasks
+    return args, argv, resume_only
+
+
+def recognize(unit, argv, default_models):
+    """Parse argv without reading files, stdin or saved runs; return (args, defaults, resume_only) or None."""
+    parser = build_parser(unit, default_models)
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        try:
+            args, _, resume_only = _parse_command_words(parser, argv)
+            return args, parser.parse_args([]), resume_only
+        except SystemExit:
+            return None
+
+
+def parse(unit, argv, default_models):
+    """Parse argv (sys.argv[1:]) and return (args, parser); an invalid combination exits via parser.error."""
+    parser = build_parser(unit, default_models)
+    args, argv, resume_only = _parse_command_words(parser, argv)
     if (args.brief is not None or args.brief_file is not None) and (args.run_dir or resume_only):
         parser.error("--brief and --brief-file start a new run; they cannot accompany a saved run or resume")
     if args.reconcile_only is not None:
@@ -910,12 +928,7 @@ def parse(unit, argv, default_models):
 
 
 def _command_word_at(parser, argv, word):
-    """Where argparse reads ``word`` as the task among the options of argv, else None.
-
-    After `--` it stays task text. The same word may also be an option's value (--feedback resume):
-    mark each occurrence in turn until argparse reads the mark as the task. A word in place of a
-    word parses alike. An argv argparse refuses exits via parser.error.
-    """
+    """Where argparse reads ``word`` as the task among the options of argv (before ``--``), else None."""
     words = argv[: argv.index("--")] if "--" in argv else argv
     if word not in words or parser.parse_args(argv).task != word:
         return None
@@ -927,12 +940,7 @@ def _command_word_at(parser, argv, word):
 
 
 def is_resume_command(argv) -> bool:
-    """Whether autocode reads argv as `autocode resume`: the command word, not task text or an option's value.
-
-    For a caller that must recognize the word without acting on the rest (autocode_unattended): on a
-    paused or blocked run the word stands for --resume-paused (_acknowledges_pause). An argv
-    argparse refuses exits via parser.error, as autocode itself would.
-    """
+    """Whether autocode reads argv as ``autocode resume`` (the command word, not task text or an option value)."""
     argv = list(argv)
     if argv[:1] == ["resume"]:
         return True
@@ -940,17 +948,7 @@ def is_resume_command(argv) -> bool:
 
 
 def _acknowledges_pause(args):
-    """Whether `autocode resume` stands for --resume-paused: the run is paused or blocked
-    (run_finder.resume_acknowledges) and nothing else is asked.
-
-    Typing the command is the explicit acknowledgement --resume-paused records, with the same
-    effects: no new budget or --grant-recovery allowance, but the per-cycle report-repair and
-    resolver attempt counts restart and an invalid-output pause gets its one fresh attempt. A plain
-    `autocode` still only shows the pause, and a finished or running run is left to the usual
-    relaunch. Recovery companions also acknowledge a verified operational pause published as
-    WAITING_FOR_USER; bare resume leaves that request alone. A design conflict waits for the
-    user to edit the design: resume shows it.
-    """
+    """Whether ``autocode resume`` stands for ``--resume-paused`` on a paused or blocked run."""
     if args.resume_paused or not args.run_dir or args.resolver_response or any(user_actions(args).values()):
         return False
     try:

@@ -68,6 +68,7 @@ try:
     from . import autocode_check_outcome as check_outcome
     from . import autocode_git_staging as git_staging
     from . import autocode_project_config as project_config
+    from . import autocode_stage_guard as stage_guard
     from . import autocode_util as util
     from . import autocode_verify as proof
     from . import autocode_verify_judgment as judgment
@@ -77,6 +78,7 @@ except ImportError:
     import autocode_check_outcome as check_outcome
     import autocode_git_staging as git_staging
     import autocode_project_config as project_config
+    import autocode_stage_guard as stage_guard
     import autocode_util as util
     import autocode_verify as proof
     import autocode_verify_judgment as judgment
@@ -395,6 +397,8 @@ def check(
 ) -> dict:
     """Run the clean test replay of ``workspace``'s change against ``base``, then the review by another
     vendor's model unless ``review`` is False; save and return the report."""
+    if refusal := stage_guard.refusal():
+        raise CheckError(refusal)
     if goal is not None and len(goal.splitlines()) > 1:
         raise CheckError("--goal must be one line")
     workspace = _toplevel(Path(workspace))
@@ -719,6 +723,8 @@ def cli(argv=None) -> int:
             text, report = show(Path(args.workspace) if args.workspace else Path.cwd(), args.show)
             print(text.rstrip("\n") if args.json else render(report))
             return 1 if report["defects"] else 0
+        if refusal := stage_guard.refusal():
+            raise CheckError(refusal)
         report = check(
             Path(args.workspace) if args.workspace else Path.cwd(),
             base=args.base,

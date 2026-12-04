@@ -26,6 +26,7 @@ try:
     from . import autocode_proof_projection as proof_projection
     from . import autocode_route_evidence as route_evidence
     from . import autocode_route_fit as route_fit
+    from . import autocode_stage_guard as stage_guard
     from . import autocode_storage_errors as storage_errors
     from . import autocode_tool_admission as tool_admission
     from . import autocode_tool_handoff as tool_handoff
@@ -47,6 +48,7 @@ except ImportError:
     import autocode_proof_projection as proof_projection
     import autocode_route_evidence as route_evidence
     import autocode_route_fit as route_fit
+    import autocode_stage_guard as stage_guard
     import autocode_storage_errors as storage_errors
     import autocode_tool_admission as tool_admission
     import autocode_tool_handoff as tool_handoff
@@ -368,6 +370,8 @@ def prepare(
             f"engine {engine!r} is not bundled in this checkout; providers live in "
             "~/.config/autocode/providers/ and run with --provider"
         )
+    if native_role_isolation is None:
+        environment = stage_guard.mark(environment)
     if (
         not containment
         and locked_containment is None

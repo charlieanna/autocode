@@ -419,3 +419,24 @@ A longer, planned review of a change is still a review run: `start "Review the u
 --workflow review` (MCP: `autocode_start` with `"workflow": "review"`). It takes the same path as every
 task (#3010) and starts in the Review only mode, which writes nothing but `review/findings.json`.
 
+## Inside an AutoCode stage: no second AutoCode
+
+AutoCode's own stages (Requirements, Planner, Builder, Tester and the rest) run your coding agent in
+the workspace, and a stage process may hold repository instructions that ask it to run AutoCode
+itself. It cannot: every process AutoCode launches as a stage is marked with `AUTOCODE_STAGE` in
+its environment, and each start entry point checks that marker and refuses with one plain message
+before anything is written or started:
+
+> AUTOCODE_STAGE is set: this process runs inside an AutoCode stage, so it refuses to start another AutoCode run or check. Reading status is still allowed; start it outside a stage.
+
+The refusal covers the bare `autocode` run (including `autocode resume` and a `--run-dir`
+continuation), `autocode agent-step start` (this skill's `start`), the MCP `autocode_start` tool,
+and `autocode verify` through the CLI, `autocode agent-step verify` and the MCP `autocode_verify`
+tool when it would start a new check: no run directory, worktree or check record appears, and the
+exit is the entry point's own refusal code (2 for the CLI and `autocode verify`, 1 for
+`agent-step`, an `isError` tool result over MCP). Reads and standalone migration stay allowed:
+`status`, `changes`, `evidence`, `autocode --status`, `autocode status`, `autocode explain`,
+`autocode --dry-run`, `autocode runs --json`, `autocode report-check`, `verify --check ID` reading
+a saved check, and standalone `autocode --migrate-only --run-dir RUN` all answer as they do outside
+a stage. A person, or your agent outside an AutoCode stage, starts the run or the check as usual.
+

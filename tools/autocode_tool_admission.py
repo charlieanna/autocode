@@ -22,6 +22,7 @@ try:
     from . import autocode_output_policy as output_policy
     from . import autocode_process as processes
     from . import autocode_role_transport as role_transport
+    from . import autocode_stage_guard as stage_guard
     from . import autocode_stage_roles as stage_roles
     from . import autocode_tool_containment as containment
     from . import autocode_tool_handoff as tool_handoff
@@ -36,6 +37,7 @@ except ImportError:
     import autocode_output_policy as output_policy
     import autocode_process as processes
     import autocode_role_transport as role_transport
+    import autocode_stage_guard as stage_guard
     import autocode_stage_roles as stage_roles
     import autocode_tool_containment as containment
     import autocode_tool_handoff as tool_handoff
@@ -97,7 +99,7 @@ def environment(source=None):
     result = agent_env.scrubbed(os.environ if source is None else source)
     for name in ("AUTOCODE_VERIFICATION_COPY", "AUTOCODE_VERIFICATION_COPY_SHA256"):
         result.pop(name, None)
-    return result
+    return stage_guard.mark(result)
 
 
 def failure(error, *, kilo_readonly=False, isolation=None):

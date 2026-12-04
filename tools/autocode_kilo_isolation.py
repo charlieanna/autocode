@@ -305,7 +305,8 @@ def _inherited_shell_body(raw, profile):
     index = argv.index("/usr/bin/sandbox-exec")
     _require(
         argv[index : index + 3] == ["/usr/bin/sandbox-exec", "-f", str(profile)]
-        and argv[index + 3 :] == ["/bin/bash", "--noprofile", "--norc"],
+        and argv[index + 3 : index + 4] in (["/bin/bash"], [str(containment.tool_shell.executable())])
+        and argv[index + 4 :] == ["--noprofile", "--norc"],
         "prepared shell invocation changed",
     )
     head = "#!/bin/sh -p\n" + guard + ("\n" + lock_guard if lock_guard is not None else "")
@@ -565,6 +566,31 @@ def saved_config(path, identity) -> bool:
     return Path(path).is_file() and util.file_hash(path) == identity.get("config_sha256")
 
 
+def copied_environment(env) -> dict[str, str]:
+    """Copy the allowlisted nonsecret variables (and Git snapshot excludes) into Kilo's isolated child."""
+    source = {} if env is None else env
+    return {
+        **native_snapshots.git_config_env(source),  # the snapshot excludes file (#1630)
+        **{
+            key: source[key]
+            for key in (
+                "PATH",
+                "LANG",
+                "LC_CTYPE",
+                "LC_ALL",
+                "TZ",
+                "AUTOCODE_OUTPUT_MODE",
+                "AUTOCODE_OUTPUT_STORE",
+                "AUTOCODE_OUTPUT_ATTEMPT",
+                "AUTOCODE_CAPTURE_CONTEXT",
+                "AUTOCODE_STAGE",
+                "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX",
+            )
+            if key in source
+        },
+    }
+
+
 class KiloRoleIsolation:
     """Only the two explicitly pinned readonly Claude roles can construct this."""
 
@@ -721,28 +747,7 @@ class KiloRoleIsolation:
         self._check(self._state)
         target = self._run / ("native-kilo-" + uuid.uuid4().hex)
         target.mkdir(mode=0o700)
-        pins, child = (
-            {},
-            {
-                **native_snapshots.git_config_env(env),  # the snapshot excludes file (#1630)
-                **{
-                    key: env[key]
-                    for key in (
-                        "PATH",
-                        "LANG",
-                        "LC_CTYPE",
-                        "LC_ALL",
-                        "TZ",
-                        "AUTOCODE_OUTPUT_MODE",
-                        "AUTOCODE_OUTPUT_STORE",
-                        "AUTOCODE_OUTPUT_ATTEMPT",
-                        "AUTOCODE_CAPTURE_CONTEXT",
-                        "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX",
-                    )
-                    if key in env
-                },
-            },
-        )
+        pins, child = {}, copied_environment(env)
         for key, name in DIRECTORIES.items():
             path = target / name
             path.mkdir(mode=0o700)

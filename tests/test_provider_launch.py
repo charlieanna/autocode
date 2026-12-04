@@ -126,6 +126,56 @@ class ProviderLaunchTests(unittest.TestCase):
                 self.assertEqual("Prepared", observed["provenance"]["exception_type"])
                 self.assertIsNone(observed["attempt_id"])
 
+    def test_ac9_every_stage_environment_is_marked(self):
+        import autocode_agent_env as agent_env
+        from providers import agy, claude, env_prep, gemini
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ):
+            os.environ.pop("AUTOCODE_STAGE", None)
+            root = Path(directory)
+            for engine, configured in (("codex", None), ("opencode", True), ("opencode", False)):
+                with self.subTest(engine=engine, configured=configured):
+                    adapter = None
+                    if configured is not None:
+                        adapter = mock.Mock(spec=["NAME", "CONFIGURED", "launch"])
+                        adapter.NAME, adapter.CONFIGURED = "stub", configured
+                        adapter.launch.return_value = (["stub"], {"PATH": "/usr/bin:/bin"}, {})
+                    _, child, _, _ = launch.prepare(
+                        engine=engine,
+                        adapter=adapter,
+                        role="builder",
+                        route_role="builder",
+                        workspace=root,
+                        run_dir=root,
+                        session=None,
+                        model="m",
+                        effort="medium",
+                        allow_write=True,
+                        planning=False,
+                        report=root / "report",
+                        schema=root / "schema",
+                        prompt_file=root / "prompt",
+                        sandbox="workspace-write",
+                        transport_args=[],
+                        chatgpt=False,
+                        provider=None,
+                    )
+                    if adapter is not None:
+                        adapter.launch.assert_called_once()
+                        incoming = adapter.launch.call_args.kwargs["env"]
+                        self.assertEqual("1", incoming.get("AUTOCODE_STAGE"))
+                    self.assertEqual("1", child.get("AUTOCODE_STAGE"))
+        marked = {"PATH": "/usr/bin:/bin", "AUTOCODE_STAGE": "1"}
+        for build in (
+            claude.child_environment,
+            gemini.child_environment,
+            agy.child_environment,
+            env_prep.child_environment,
+            agent_env.scrubbed,
+        ):
+            with self.subTest(builder=build.__module__):
+                self.assertEqual("1", build(marked).get("AUTOCODE_STAGE"))
+
     def test_catalog_read_authority_is_added_only_to_readonly_intake_launches(self):
         import autocode_catalog_context as catalog_context
 
