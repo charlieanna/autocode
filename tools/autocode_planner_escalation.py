@@ -1,12 +1,11 @@
-"""The Planner's one stronger attempt: a revised plan the Plan Reviewer still blocks (owner decision 2026-10-23).
+"""The Planner's one stronger attempt: a draft the Plan Reviewer blocks (owner decisions 2026-10-23, 2026-12-03).
 
 Pure domain logic over the run state; imports only autocode_model_identity,
 autocode_route_permission and autocode_verifier_independence.
 
 The trigger is substance, not format. In an adaptive run the Plan Reviewer's first challenge
-with a blocking concern sends the draft back for revision; when a later challenge of the same
-planning cycle blocks the revised draft again, the Planner (the ``planner`` route) moves once onto a
-stronger model for the next revision (units.autoplanner.after_challenge). Schema errors,
+with a blocking concern moves the Planner (the ``planner`` route) once onto a stronger model for
+``revise_plan`` (units.autoplanner.after_challenge). Schema errors,
 silences and output caps never trigger it: the existing report repair, recovery and route
 handling answer those, and a stronger model would not.
 
@@ -15,18 +14,15 @@ The climb is recorded like an effort climb, in ``reasoning_escalations`` with tr
 climbs at most once. If the stronger revision is still blocked, the final review returns the
 open concerns to the person as blocking questions, as before.
 
-A second challenge only runs where the review allowance leaves room for it
-(autocode_adaptive_planning.after_revise): a large plan, an unlimited allowance, or one the
-person raised. Under the default allowance of two review calls the first revision goes straight
-to the final review, so the climb never fires there.
-
-Targets, strongest preferred first: Claude Opus 5.5, then GPT-6 Sol, both at high effort. GPT-6
-Astra is never a target (it is the Resolver's alone, user 2026-09-28), and neither is Fable 5.1,
+Targets, strongest preferred first: Claude Fable 5.2 at medium on the built-in Claude Code
+subscription provider (measured 2026-12-03: 164.5 s vs 476.9 s at high), then Claude Opus 5.5
+and GPT-6 Sol at high. GPT-6
+Astra is never a Planner escalation target, and neither is Fable 5.1,
 which no provider route lists. A Planner model the person chose (route origin ``user_explicit``) or pinned never
-climbs. A target is taken only when it is a different model from the
-Planner's, the run's provider serves it (``settings["route_ladders"]["planner"]``, filtered at
-launch like the effort ladders), the run's saved accounts permit it, and it does not share a
-family with the Plan Reviewer (autocode_verifier_independence).
+climbs. A target is taken only when it outranks the Planner's current model, the run's provider
+serves it (``settings["route_ladders"]["planner"]``, filtered at launch like the effort ladders),
+the run's saved accounts permit it, and it does not share a family with the Plan Reviewer
+(autocode_verifier_independence).
 """
 
 from __future__ import annotations
@@ -50,16 +46,18 @@ ROLE = "planner"
 TRIGGER = "plan_sent_back"
 # autocode_role_route.USER_EXPLICIT: the route origin of a model the person chose.
 USER_EXPLICIT = "user_explicit"
-# (model, effort, label). The bare Opus spelling is the built-in Claude provider's; the others are
-# OpenCode's. A run keeps only the rungs its provider spells (``rungs``) and serves (``serve``).
+# (model, effort, label). Bare Claude spellings are the built-in Claude subscription provider's; the
+# slashed ones are OpenCode's. A run keeps only the rungs its provider spells (``rungs``) and serves (``serve``).
 TARGETS = (
+    ("claude-fable-5-2", "medium", "Claude Fable 5.2 Medium"),
     ("anthropic/claude-opus-5-5", "high", "Claude Opus 5.5 High"),
     ("claude-opus-5-5", "high", "Claude Opus 5.5 High"),
     ("openai/gpt-6-sol", "high", "GPT-6 Sol High"),
 )
-# The challenge of one planning cycle whose blocking concerns trigger the climb: the review of a
-# draft the Planner already revised once.
-CHALLENGE = 2
+_RANK = {"claude-fable-5.2": 2, "claude-opus-5.5": 1, "gpt-6-sol": 1}
+# The challenge of one planning cycle whose blocking concerns trigger the climb: the first blocked review,
+# so revise_plan runs on the stronger rung inside the two-call review cap.
+CHALLENGE = 1
 
 # Why ``decide`` keeps the Planner on its route.
 STAYS = {
@@ -163,8 +161,9 @@ def decide(settings, escalations=()):
     if _engine(settings) == "codex":
         return {"stay": "engine"}
     current = model_identity.identity(route["model"])
-    candidates = rungs(settings)
-    if any(model_identity.identity(model) == current for model, _effort, _label in TARGETS):
+    current_rank = _RANK.get(current, 0)
+    candidates = [rung for rung in rungs(settings) if _RANK.get(model_identity.identity(rung[0]), 0) > current_rank]
+    if current_rank and not candidates:
         return {"stay": "already_strong"}
     reviewer = (roles.get("plan_reviewer") or {}).get("model")
     vendor = independence.same_vendor_engine(settings, ROLE, "plan_reviewer")
@@ -206,7 +205,7 @@ def escalate(state: RunState, *, detail="", struggle_id=None):
                 "role": ROLE,
                 "old_session": old_session,
                 "at": event["at"],
-                "reason": f"Plan sent back twice: Planner moved to {climb['profile']}",
+                "reason": f"Plan blocked at review: Planner moved to {climb['profile']}",
             }
         )
     return event

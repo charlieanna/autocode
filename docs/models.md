@@ -98,19 +98,17 @@ followed by the [retry policy](#builder-retry-policy)'s cross-model stronger att
 No role other than the Resolver escalates onto GPT-6 Astra.
 
 The Planner has one stronger attempt of its own (`autocode_planner_escalation`, owner
-decision 2026-10-23). In an adaptive run, when the Plan Reviewer's second challenge in a
-planning cycle still has a blocking concern about the revised plan, the next revision runs
-on Claude Opus 5.5 High, or on GPT-6 Sol High when the Plan Reviewer is a Claude model. Only
+decisions 2026-10-23 and 2026-12-03). In an adaptive run, when the Plan Reviewer's first challenge
+in a planning cycle has a blocking concern, `revise_plan` climbs once to Claude Fable 5.2 Medium on
+the built-in Claude Code subscription provider (when a second vendor reviews the plan), or on
+OpenCode to Claude Opus 5.5 High or GPT-6 Sol High when the Plan Reviewer is outside that family. Only
 a blocking concern counts: schema errors, silences and output caps go through report repair
-and recovery as before. A target is used only when the run's provider serves it, the saved
-accounts permit it, it is a different model from the Planner's and it is outside the Plan
+and recovery as before. A target is used only when it outranks the Planner's current model, the
+run's provider serves it, the saved accounts permit it and it is outside the Plan
 Reviewer's family; otherwise the Planner stays. The climb is a `reasoning_escalations` row
 with trigger `plan_sent_back`, the Planner's session is rotated, and the route stays climbed
-for the rest of the run, so a run climbs at most once. A second challenge runs only when the
-review allowance leaves room for it (a large plan, `plan_review_call_limit` of 3 or more, or
-`0`, in `~/.config/autocode/config.toml`): under the default allowance of two calls the first revision goes straight to the
-final review and the Planner never climbs. If the stronger revision is still blocked, the
-final review returns the open concerns to you as blocking questions.
+for the rest of the run, so a run climbs at most once. If the stronger revision is still blocked,
+the diff-locked final review returns any open user decisions as blocking questions.
 
 Two scripted scenarios check these rows end to end, through `autocode --status --json`
 ([catalog](../scenarios/README.md#catalog)). In `escalation-converts` the Builder's stronger
@@ -152,7 +150,7 @@ Other engines keep their own defaults, set where each engine is configured:
 | Engine or provider | Defaults |
 | --- | --- |
 | `--engine codex` | `gpt-5.6-terra` for the Builder; `gpt-5.6-sol` for the Resolver, Tester and Completion Reviewer (`DEFAULT_ROLE_MODELS` in `tools/autocode_configure.py`); with `--joint-planning`, Requirements and the Planner take the Resolver's model and a new Plan Reviewer takes `gpt-6-astra`, or `gpt-5.6-sol` when the Planner runs `gpt-6-astra` (`CODEX_PLAN_REVIEWER_MODELS`) |
-| `--engine claude` (or `--provider claude`) | The owner's defaults (2026-12-02): `claude-opus-5-5` for Requirements (`medium`), the Planner (`high`) and the Resolver and per-task Planner (`high`); `claude-sonnet-5-5` for the Builder (`medium`). With Codex signed in, `gpt-6.2-sol` on Codex runs the Plan Reviewer (`high`), the Tester (`medium`) and the Completion Reviewer (`high`) ([checks by a second vendor](#checks-by-a-second-vendor)); then Gemini 4 Neon on a signed-in Antigravity CLI, then Gemini CLI; with neither, `claude-fable-5-2` reviews the plan, so no model reviews its own plan, and `claude-opus-5-5` tests and completes, at the same levels (`tools/providers/claude.py`, [Claude Code provider](providers.md#claude-code-provider)) |
+| `--engine claude` (or `--provider claude`) | The owner's defaults (2026-12-02, 2026-12-03): `claude-opus-5-5` for Requirements (`medium`), the Planner (`high`) and the Resolver and per-task Planner (`high`); `claude-sonnet-5-5` for the Builder (`medium`). With Codex signed in, `gpt-6.2-astra` on Codex runs the Plan Reviewer (`high`) and `gpt-6.2-sol` runs the Tester (`medium`) and Completion Reviewer (`high`) ([checks by a second vendor](#checks-by-a-second-vendor)), and a blocked draft moves `revise_plan` to `claude-fable-5-2` (`medium`); then Gemini 4 Neon on a signed-in Antigravity CLI, then Gemini CLI; with neither, `claude-fable-5-2` reviews the plan, so no model reviews its own plan, and `claude-opus-5-5` tests and completes, at the same levels (`tools/providers/claude.py`, [Claude Code provider](providers.md#claude-code-provider)) |
 | `--provider kilocode` | `openai/gpt-5.6-terra` for the Builder, `zai-coding-plan/glm-5.3` for the Planner, `openai/gpt-5.6-sol` for every other role (`tools/providers/configs/kilocode.toml`) |
 | a user-level provider | whatever its `~/.config/autocode/providers/<name>.toml` `[roles]` specify |
 
@@ -188,7 +186,7 @@ are three ways to get that:
 - **Sign in to a second vendor's tool; AutoCode uses it by itself.** A new run on Claude
   Code, Codex, Antigravity CLI or Gemini CLI with another of them also signed in runs its Plan
   Reviewer, Tester and Completion Reviewer on the other tool, with that tool's default
-  model for each (Fable and Opus on Claude Code; `gpt-6.2-sol` on Codex;
+  model for each (Fable and Opus on Claude Code; `gpt-6.2-astra` for the Plan Reviewer and `gpt-6.2-sol` for the Tester and Completion Reviewer on Codex;
   on Antigravity CLI the strongest Gemini model your account lists, such as `gemini-4-neon`;
   on Gemini CLI the newest Pro your Google account lists, `gemini-2.5-pro` when it lists no
   newer one). A second tool never takes a final review with a model older than the one it
@@ -196,7 +194,7 @@ are three ways to get that:
   `gemini-3.5-flash`, only the Tester moves to it, and the Plan Reviewer and Completion
   Reviewer stay on the run's own tool (the run's one line and its `second_vendor` setting say
   so, as `own`). A Claude Code run takes Codex, then Antigravity CLI, then Gemini CLI (owner
-  decision 2026-12-02: GPT-6.2 Sol checks, and without a ChatGPT login Gemini 4 Neon); an
+  decisions 2026-12-02, 2026-12-03: GPT-6.2 Astra reviews the plan and GPT-6.2 Sol tests and completes, and without a ChatGPT login Gemini 4 Neon); an
   Antigravity CLI or Gemini CLI run takes Claude Code, then Codex; a Codex run takes Claude Code,
   then Antigravity CLI, then Gemini CLI. Codex
   checks through its bundled [provider config](providers.md#codex-for-one-role), so it needs

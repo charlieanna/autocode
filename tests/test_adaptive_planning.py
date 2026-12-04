@@ -459,9 +459,10 @@ class Size(unittest.TestCase):
         sized = adaptive.plan_size(body(milestones=1, paths_each=3, criteria=16))
         self.assertEqual((sized["size"], sized["signals"]["acceptance_criteria"]), ("small", 16))
 
-    def test_only_a_large_plan_gets_more_review_calls(self):
+    def test_large_plans_keep_the_two_call_review_allowance(self):
         self.assertEqual(adaptive.review_limit("small", 2), 2)
-        self.assertEqual(adaptive.review_limit("large", 2), adaptive.LARGE_PLAN_REVIEW_LIMIT)
+        self.assertEqual(adaptive.review_limit("large", 2), 2)
+        self.assertEqual(adaptive.LARGE_PLAN_REVIEW_LIMIT, 2)
         self.assertEqual(adaptive.review_limit("large", 5), 5, "never lowers an allowance")
         self.assertEqual(adaptive.review_limit("large", 0), 0, "unlimited stays unlimited")
 

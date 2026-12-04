@@ -244,24 +244,24 @@
     "sha256": "07172a18cb51cae05cf8b398115ffe152571252eb95daba1c45ba26a5c833ac8"
   },
   "planning/finalize_plan/adaptive": {
-    "bytes": 66264,
-    "sha256": "7af1cbac75089c05b2346cd14a5d24f5bae46b33f9ead26776a327df00fe12ba"
+    "bytes": 66569,
+    "sha256": "066918700be74a57bf84145fa941ef03b3b7b82cf36eed9baf3b5347689cba2f"
   },
   "planning/finalize_plan/design": {
-    "bytes": 67376,
-    "sha256": "23f4125c42a9a4e7ae445c848e2169d18ffa49d2e3e72e36e4f4f0d9a29a7a23"
+    "bytes": 67681,
+    "sha256": "b4579804b5b7abffdb6de94f8eaa4441ce0655cfbd32b4078b93794ae32d3b44"
   },
   "planning/finalize_plan/figma": {
-    "bytes": 67152,
-    "sha256": "50ef57964154678a5edf8eaf734b548389191ab15965d5d5f14949cebd907cb3"
+    "bytes": 67457,
+    "sha256": "7038c49f846ac706d8d4d47b0c519093bdc1a9d14d9888fda4cb915151810979"
   },
   "planning/finalize_plan/investigation": {
-    "bytes": 67174,
-    "sha256": "79fd650a2fb0756a524e05eb4af6111e28700e265ff788f0d8cfeb45c78fb2bd"
+    "bytes": 67479,
+    "sha256": "e18d8b716b6617d6eed43cbc345ae44eea38af81a3266c0fc77d9944b7024a8c"
   },
   "planning/finalize_plan/ordinary": {
-    "bytes": 66264,
-    "sha256": "7af1cbac75089c05b2346cd14a5d24f5bae46b33f9ead26776a327df00fe12ba"
+    "bytes": 66569,
+    "sha256": "066918700be74a57bf84145fa941ef03b3b7b82cf36eed9baf3b5347689cba2f"
   },
   "planning/plan/adaptive": {
     "bytes": 58901,

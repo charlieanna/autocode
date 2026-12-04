@@ -42,7 +42,7 @@ KIND = "plan_defect"
 SCOPE_REPLAN_KIND = "plan_scope_replan"
 GRANT_KIND = "plan_defect_grant"
 STALLED_STATUS = "PAUSED_PLANNING_STALLED"
-MAX_DEFECT_ROUNDS = 2
+MAX_DEFECT_ROUNDS = 1
 # Runner-synthesized pre-approval checks (#4015) get one pass per question without spending reviewer defect rounds.
 SINGLE_ROUND_IDS = frozenset({"plan-tool-boundary", "plan-guard-base"})
 # The person's input that starts a new round. Approving the corrected plan is one: a defect found after

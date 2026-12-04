@@ -556,9 +556,10 @@ autocode doctor --engine claude       # claude on PATH and logged in, in the age
 autocode --engine claude "Add a --json flag to the export command"
 ```
 
-Default routes (owner decision 2026-12-02): Opus (`claude-opus-5-5`) gathers requirements at
+Default routes (owner decisions 2026-12-02, 2026-12-03): Opus (`claude-opus-5-5`) gathers requirements at
 `medium`, plans at `high`, and resolves and plans each task at `high`; Sonnet (`claude-sonnet-5-5`)
-builds at `medium`. The checks go to GPT-6.2 Sol on a signed-in Codex, else to Gemini 4 Neon on a
+builds at `medium`. The checks go to Codex (`gpt-6.2-astra` for the Plan Reviewer at `high`, `gpt-6.2-sol`
+for the Tester at `medium` and Completion Reviewer at `high`), else to Gemini 4 Neon on a
 signed-in Antigravity CLI ([checks by a second vendor](models.md#checks-by-a-second-vendor)). On
 Claude Code alone, Fable (`claude-fable-5-2`) reviews the plan at `high`, so Opus never reviews its own
 plan, and Opus tests at `medium` and completes at `high`. A stuck Builder's stronger attempt runs Opus
@@ -939,9 +940,9 @@ checks are evidence through capture receipts. It only runs single roles of anoth
 tool's run: a run on Codex alone is `--engine codex`, and `--provider codex` or
 `AUTOCODE_PROVIDER=codex` is refused. A `~/.config/autocode/providers/codex.toml` of your
 own replaces the bundled one. A new run on Claude Code or Gemini CLI with Codex signed in
-hands Codex its checks by itself ([checks by a second vendor](models.md#checks-by-a-second-vendor)),
-on `gpt-6.2-sol`: the Plan Reviewer at `high`, the Tester at `medium` and the Completion
-Reviewer at `high`. The bundled config reads its model list from Codex itself
+hands Codex its checks by itself ([checks by a second vendor](models.md#checks-by-a-second-vendor)):
+`gpt-6.2-astra` for the Plan Reviewer at `high`, and `gpt-6.2-sol` for the Tester at `medium` and the
+Completion Reviewer at `high`. The bundled config reads its model list from Codex itself
 (`models_command = ["codex", "debug", "models"]` with `models_format = "codex_catalog"`): a model
 Codex adds is accepted and one it hides or retires is refused. A config of your own may set
 `models_format = "codex_catalog"` for any command that prints that JSON catalog; the default,

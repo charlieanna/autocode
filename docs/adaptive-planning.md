@@ -25,7 +25,7 @@ has the evidence for it:
 | Decision | Made by | Evidence | Effect |
 | --- | --- | --- | --- |
 | Is the plan finished? | Plan Reviewer | Its own concerns, each marked blocking or not | No blocking concern: an ordinary Planner draft goes to you, with the non-blocking concerns as notes. Otherwise the Planner revises. Progressive delegations keep revision and final independent review, which supply their approval authority. |
-| How many review rounds? | The runner | The draft's declared milestones and the files they touch (`plan_size`) | A large plan (3+ milestones or 10+ files) gets 3 review calls instead of 2, so a revision is reviewed again before the final decision. |
+| How many review rounds? | The runner | The draft's declared milestones and the files they touch (`plan_size`) | Every plan gets the 2-call review allowance (`review_plan` then `finalize_plan`), while `plan_size` (`small`, `medium`, `large`) is recorded in `planning_depth`; a cold third review invented blockers on untouched criteria (2026-12-03). |
 | Does feedback on a plan need requirements gathering? | The runner, then the Planner | The run's status: a complete plan waiting for your approval | The Planner revises the plan you were shown, then the Plan Reviewer reviews it. The Planner can send feedback that changes what is being built back to Requirements. See [below](#feedback-on-a-plan-you-were-shown). |
 
 For this to work, the Planner's draft includes its `initial_task` (the first

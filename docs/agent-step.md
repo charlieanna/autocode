@@ -176,8 +176,8 @@ runner itself uses (#4440), and `routes` gives each stage's `tool`, `model`, `ef
 `source`: `default` (AutoCode's default stage models), `second_vendor` (a checking stage that
 another vendor's signed-in tool takes) or `chosen` (a choice saved with `autocode stages`). On
 a machine with Claude Code and Codex signed in that is Opus 5.5 for Requirements and the
-Planner, Sonnet 5.5 for the Builder, and GPT-6.2 Sol on Codex for the Plan Reviewer, Tester
-and Completion Reviewer; without Codex the checks go to Gemini 4 Neon on a signed-in
+Planner, Sonnet 5.5 for the Builder, and GPT-6.2 Astra (Plan Reviewer) and GPT-6.2 Sol (Tester
+and Completion Reviewer) on Codex; without Codex the checks go to Gemini 4 Neon on a signed-in
 Antigravity CLI, and with Claude Code alone Fable 5.2 reviews the plan and Opus tests and
 completes ([Default models](models.md#default-models)). The agent keeps these defaults, which
 need no flag, and changes a stage only when the person names a model for it.

@@ -79,6 +79,24 @@ class Decide(unittest.TestCase):
         claude["roles"]["planner"]["model"] = "claude-haiku-4-5-20251001"
         self.assertEqual("claude-opus-5-5", escalation.decide(claude)["model"])
 
+    def test_claude_opus_climbs_to_fable_medium_when_second_vendor_reviews_and_stays_when_fable_reviews(self):
+        from providers import claude as claude_provider
+
+        second = settings(planner="claude-opus-5-5", reviewer="gpt-6.2-astra", provider="claude")
+        second["roles"]["plan_reviewer"]["provider"] = "codex"
+        second["route_ladders"] = route_ladder.configure_ladders(claude_provider.LISTED_MODELS)
+        self.assertEqual(
+            {"model": "claude-fable-5-2", "reasoning_effort": "medium", "profile": "Claude Fable 5.2 Medium"},
+            escalation.decide(second),
+        )
+        same_vendor = settings(planner="claude-opus-5-5", reviewer="claude-fable-5-2", provider="claude")
+        same_vendor["route_ladders"] = route_ladder.configure_ladders(claude_provider.LISTED_MODELS)
+        self.assertEqual({"stay": "no_target"}, escalation.decide(same_vendor))
+        already_fable = settings(planner="claude-fable-5-2", reviewer="gpt-6.2-astra", provider="claude")
+        already_fable["roles"]["plan_reviewer"]["provider"] = "codex"
+        already_fable["route_ladders"] = route_ladder.configure_ladders(claude_provider.LISTED_MODELS)
+        self.assertEqual({"stay": "already_strong"}, escalation.decide(already_fable))
+
     def test_stays(self):
         pinned = settings()
         pinned["roles"]["planner"]["model_pinned"] = True
@@ -144,24 +162,25 @@ class PlanSentBackTwice(unittest.TestCase):
         drafts = [index for index, row in enumerate(rows) if row["stage"] == "draft_plan"]
         return [(row["stage"], (row.get("launch_route") or {}).get("model")) for row in rows[drafts[-1] :]]
 
-    def test_the_second_blocked_challenge_moves_the_next_revision_to_a_stronger_model(self):
+    def test_the_first_blocked_challenge_moves_revise_plan_to_a_stronger_model_under_default_allowance(self):
         # The fake provider lists GPT, GLM and MiMo models but no Claude one, so the launch keeps only the
-        # GPT-6 Sol rung; a MiMo Plan Reviewer leaves it outside the reviewer's family.
-        run, state = self.plan(3, "--plan-reviewer-model", "xiaomi-token-plan-sgp/mimo-v2.6-pro")
+        # GPT-6 Sol rung; a MiMo Plan Reviewer leaves it outside the reviewer's family, and CHALLENGE = 1
+        # climbs immediately on the first blocked review inside the 2-call review cap.
+        run, state = self.plan(None, "--plan-reviewer-model", "xiaomi-token-plan-sgp/mimo-v2.6-pro")
         self.assertEqual(
             [["openai/gpt-6-sol", "high", "GPT-6 Sol High"]], state["settings"]["route_ladders"]["planner"]
         )
         self.assertEqual("AWAITING_GOAL_APPROVAL", state["status"])
         stages = [stage for stage, _model in self.planning_stages(state)]
         self.assertEqual(
-            ["draft_plan", "review_plan", "revise_plan", "review_plan", "revise_plan", "finalize_plan"],
+            ["draft_plan", "review_plan", "revise_plan", "finalize_plan"],
             stages,
         )
         revisions = [model for stage, model in self.planning_stages(state) if stage == "revise_plan"]
-        self.assertEqual(["zai-coding-plan/glm-5.3", "openai/gpt-6-sol"], revisions)
+        self.assertEqual(["openai/gpt-6-sol"], revisions)
         [event] = [row for row in state["reasoning_escalations"] if row["role"] == "planner"]
         self.assertEqual("plan_sent_back", event["trigger"])
-        self.assertIn("challenge 2", event["detail"])
+        self.assertIn("challenge 1", event["detail"])
         self.assertEqual("openai/gpt-6-sol", state["settings"]["roles"]["planner"]["model"])
         rotated = [row for row in state.get("session_rotations", []) if row["role"] == "planner"]
         self.assertEqual(1, len(rotated))
@@ -169,7 +188,7 @@ class PlanSentBackTwice(unittest.TestCase):
         view = json.loads(self.launch(["--run-dir", str(run), "--status", "--json"], 0).stdout)["view"]
         self.assertEqual(1, sum(view["escalation_outcomes"].values()))
 
-    def test_under_the_default_allowance_the_planner_never_climbs(self):
+    def test_when_the_only_rung_shares_the_reviewers_family_the_planner_stays(self):
         _run, state = self.plan()
         self.assertEqual("AWAITING_GOAL_APPROVAL", state["status"])
         self.assertEqual(

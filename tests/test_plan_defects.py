@@ -139,16 +139,15 @@ class SettleTests(unittest.TestCase):
     def test_one_correction_per_round_of_the_persons_input_so_planning_never_loops(self):
         current = state()
         lifecycle.install_draft(current, draft(defect()), origin="revise_plan")
+        self.assertEqual(1, plan_defects.settled_rounds(current))
         lifecycle.install_draft(current, draft(defect("P2")), origin="revise_plan")
-        self.assertEqual(2, plan_defects.settled_rounds(current))
-        lifecycle.install_draft(current, draft(defect("P3")), origin="revise_plan")
         lifecycle.human.evaluate(current)
-        self.assertEqual(["P3"], [q["id"] for q in current["pending_questions"]])
+        self.assertEqual(["P2"], [q["id"] for q in current["pending_questions"]])
         self.assertIn("already asked the Planner to correct the plan", current["pending_questions"][0]["why"])
-        self.assertEqual(["P1", "P2"], [e["question_id"] for e in corrections(current)])
-        current["user_events"].append({"kind": "answer", "actor": "user_cli", "question_id": "P3"})
-        lifecycle.install_draft(current, draft(defect("P4")), origin="revise_plan")
-        self.assertEqual(["P1", "P2", "P4"], [e["question_id"] for e in corrections(current)])
+        self.assertEqual(["P1"], [e["question_id"] for e in corrections(current)])
+        current["user_events"].append({"kind": "answer", "actor": "user_cli", "question_id": "P2"})
+        lifecycle.install_draft(current, draft(defect("P3")), origin="revise_plan")
+        self.assertEqual(["P1", "P3"], [e["question_id"] for e in corrections(current)])
 
     def test_technical_or_optionless_plan_defect_naming_initial_task_m1_never_reaches_the_person(self):
         # #4468: finalize_plan emitted kind="plan_defect", category="technical", options=[], proposed_default=""
@@ -175,9 +174,20 @@ class SettleTests(unittest.TestCase):
         self.assertIn("Revise initial_task so", first_event["text"])
         self.assertNotIn("Revise M1 so", first_event["text"])
 
-        # Second technical defect without naming any criterion/milestone still settles to goal_contract (pass 2 of 2).
+        # Second technical defect exceeds MAX_DEFECT_ROUNDS (1) -> pauses PAUSED_PLANNING_STALLED, never WAITING_FOR_USER.
+        plan2 = copy.deepcopy(plan)
+        plan2["open_blocking_questions"] = [
+            defect("P2", part="C1", category="technical", options=[], proposed_default="")
+        ]
+        lifecycle.install_draft(current, plan2, origin="finalize_plan")
+        self.assertEqual("PAUSED_PLANNING_STALLED", current["status"])
+        self.assertNotEqual("WAITING_FOR_USER", current["status"])
+        self.assertEqual([], current["pending_questions"])
+
+        # A technical defect without naming any criterion/milestone still settles to goal_contract on a fresh round.
+        untargeted_state = state()
         untargeted = defect(
-            "P2",
+            "P_UNTARGETED",
             part="NONE",
             question="Plan validation steps still miss guard cases.",
             why="Must cover guards.",
@@ -185,25 +195,15 @@ class SettleTests(unittest.TestCase):
             options=[],
             proposed_default="",
         )
-        plan2 = copy.deepcopy(plan)
-        plan2["open_blocking_questions"] = [untargeted]
-        lifecycle.install_draft(current, plan2, origin="finalize_plan")
-        self.assertEqual(("RUNNING", "draft_plan"), (current["status"], current["next_stage"]))
-        self.assertEqual(["goal_contract"], corrections(current)[-1]["plan_parts"])
-
-        # Third technical defect exceeds MAX_DEFECT_ROUNDS -> pauses PAUSED_PLANNING_STALLED, never WAITING_FOR_USER.
-        plan3 = copy.deepcopy(plan)
-        plan3["open_blocking_questions"] = [
-            defect("P3", part="C1", category="technical", options=[], proposed_default="")
-        ]
-        lifecycle.install_draft(current, plan3, origin="finalize_plan")
-        self.assertEqual("PAUSED_PLANNING_STALLED", current["status"])
-        self.assertNotEqual("WAITING_FOR_USER", current["status"])
-        self.assertEqual([], current["pending_questions"])
+        untargeted_plan = copy.deepcopy(plan)
+        untargeted_plan["open_blocking_questions"] = [untargeted]
+        lifecycle.install_draft(untargeted_state, untargeted_plan, origin="finalize_plan")
+        self.assertEqual(("RUNNING", "draft_plan"), (untargeted_state["status"], untargeted_state["next_stage"]))
+        self.assertEqual(["goal_contract"], corrections(untargeted_state)[-1]["plan_parts"])
 
     def test_single_round_runner_checks_keep_one_pass_cap_without_spending_reviewer_defect_rounds(self):
         # #4482: runner-synthesized plan-tool-boundary and plan-guard-base get 1 pass each without stealing
-        # half of MAX_DEFECT_ROUNDS from reviewer plan_defect passes.
+        # MAX_DEFECT_ROUNDS from reviewer plan_defect passes.
         current = state()
         boundary_q = defect(
             "plan-tool-boundary",
@@ -224,7 +224,7 @@ class SettleTests(unittest.TestCase):
         self.assertEqual("WAITING_FOR_USER", second_boundary["status"])
         self.assertEqual(["plan-tool-boundary"], [q["id"] for q in second_boundary["pending_questions"]])
 
-        # Meanwhile on `current`, the Planner still has all 2 reviewer plan_defect passes available!
+        # Meanwhile on `current`, the Planner still has its reviewer plan_defect pass available!
         lifecycle.install_draft(
             current,
             draft(defect("P1", part="C1", category="technical", options=[], proposed_default="")),
@@ -234,12 +234,6 @@ class SettleTests(unittest.TestCase):
         lifecycle.install_draft(
             current,
             draft(defect("P2", part="C1", category="technical", options=[], proposed_default="")),
-            origin="finalize_plan",
-        )
-        self.assertEqual(("RUNNING", 2), (current["status"], plan_defects.settled_rounds(current)))
-        lifecycle.install_draft(
-            current,
-            draft(defect("P3", part="C1", category="technical", options=[], proposed_default="")),
             origin="finalize_plan",
         )
         self.assertEqual("PAUSED_PLANNING_STALLED", current["status"])
@@ -278,15 +272,10 @@ class SettleTests(unittest.TestCase):
                 },
             },
         )
-        # Spend the 2 reviewer plan_defect rounds first so the next technical defect triggers PAUSED_PLANNING_STALLED.
+        # Spend the 1 reviewer plan_defect round first so the next technical defect triggers PAUSED_PLANNING_STALLED.
         lifecycle.install_draft(
             current,
             draft(defect("P1", part="C1", category="technical", options=[], proposed_default="")),
-            origin="finalize_plan",
-        )
-        lifecycle.install_draft(
-            current,
-            draft(defect("P2", part="C1", category="technical", options=[], proposed_default="")),
             origin="finalize_plan",
         )
         current.update(status="RUNNING", phase="PLANNING", next_stage="finalize_plan")
@@ -420,8 +409,6 @@ class SettleTests(unittest.TestCase):
         self.assertEqual(["goal_contract"], settled[1]["plan_parts"])
 
         lifecycle.install_draft(current, draft({**pd6_defect, "id": "PD8"}), origin="finalize_plan")
-        self.assertEqual(("RUNNING", 2), (current["status"], plan_defects.settled_rounds(current)))
-        lifecycle.install_draft(current, draft({**pd6_defect, "id": "PD9"}), origin="finalize_plan")
         self.assertEqual("PAUSED_PLANNING_STALLED", current["status"])
         self.assertEqual([], current["pending_questions"])
 

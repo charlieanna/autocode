@@ -2171,8 +2171,8 @@ def after_challenge(state: RunState, value, record):
 
 
 def escalate_planner(state: RunState, value):
-    """A revised draft the Plan Reviewer blocks again moves the Planner once to a stronger model for the next
-    revision (autocode_planner_escalation). Only blocking concerns count: a draft sent back because it could not
+    """A draft the Plan Reviewer blocks moves the Planner once to a stronger model for revise_plan
+    (autocode_planner_escalation). Only blocking concerns count: a draft sent back because it could not
     be approved as written, or because a progressive delegation needs a revision, is not the reviewer's verdict."""
     challenges = state["planning"]["adaptive"]["challenges"]
     blocking = adaptive.blocking(value["concerns"])
@@ -2181,7 +2181,7 @@ def escalate_planner(state: RunState, value):
     ids = ", ".join(str(concern["id"]) for concern in blocking)
     return planner_escalation.escalate(
         state,
-        detail=f"Plan Reviewer challenge {challenges} still blocks the revised plan: {ids}",
+        detail=f"Plan Reviewer challenge {challenges} blocks the plan: {ids}",
         struggle_id=f"planning:{len(state.get('planning_history') or [])}",
     )
 

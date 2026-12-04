@@ -56,6 +56,13 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Changed
 
+- **Two-round planning cap, Round-2 Fable 5.2 escalation and GPT-6.2 Astra Plan Reviewer (owner decision 2026-12-03).**
+  On a Claude Code run checked by a second vendor, a blocked first review now moves `revise_plan` onto Claude Fable 5.2
+  at `medium` (`autocode_planner_escalation.CHALLENGE = 1`), `codex.toml` runs the Plan Reviewer on `gpt-6.2-astra` at
+  `high` while keeping the Tester and Completion Reviewer on `gpt-6.2-sol`, adaptive planning keeps the two-call review
+  cap on large plans (`LARGE_PLAN_REVIEW_LIMIT = 2`), `finalize_plan` is diff-locked against inventing new hypotheticals
+  on untouched parts, and reviewer `plan_defect` restarts cap at one round (`MAX_DEFECT_ROUNDS = 1`)
+  ([live comparison](docs/bugs/2026-12-03-planning-loop-models.md)).
 - **The Builder's cleanup pass runs and is recorded (#4477).** The runner reads each Builder attempt's own
   events: an attempt that edited files and ran no `git diff` after its last edit goes back to the Builder once
   per task, its work kept, with a note asking for the pass. Each pass is recorded under `builder_diff_reviews`.

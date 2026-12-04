@@ -16,15 +16,16 @@ version_command = ["codex", "--version"]
 models_command = ["codex", "debug", "models"]
 models_format = "codex_catalog"
 
-# The checking stages Codex takes on a Claude Code or Gemini CLI run (autocode_second_vendor): GPT-6.2 Sol, at the
-# levels the owner chose for them (2026-12-02). The other roles serve a `--role-transport` a person names.
+# The checking stages Codex takes on a Claude Code or Gemini CLI run (autocode_second_vendor): GPT-6.2 Astra
+# reviews the plan and GPT-6.2 Sol tests and completes, at the levels the owner chose (2026-12-02, 2026-12-03).
+# The other roles serve a `--role-transport` a person names.
 [roles]
 task_planner = { model = "gpt-6.2-sol", effort = "high" }
 builder = { model = "gpt-6.1-terra", effort = "medium" }
 tester = { model = "gpt-6.2-sol", effort = "medium" }
 completion = { model = "gpt-6.2-sol", effort = "high" }
 planner = { model = "gpt-6.2-astra", effort = "high" }
-plan_reviewer = { model = "gpt-6.2-sol", effort = "high" }
+plan_reviewer = { model = "gpt-6.2-astra", effort = "high" }
 
 # Codex bills the ChatGPT subscription only on a ChatGPT login; an API key in the environment would bill per token.
 [auth]

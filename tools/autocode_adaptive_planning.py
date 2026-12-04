@@ -70,9 +70,9 @@ import copy
 
 SETTING = "adaptive_planning"
 CLARITY = ("clear", "vague")
-# The default review allowance is two calls (challenge and finalize). A large plan
-# gets one more, so it can be revised twice before the final decision.
-LARGE_PLAN_REVIEW_LIMIT = 3
+# Every plan uses the default two-call review allowance (challenge and finalize); a third cold
+# review invented hypothetical blockers on untouched criteria (owner decision 2026-12-03).
+LARGE_PLAN_REVIEW_LIMIT = 2
 # With an unlimited allowance (0), stop re-reviewing after this many challenges.
 MAX_CHALLENGES = 3
 

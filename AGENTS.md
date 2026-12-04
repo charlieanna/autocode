@@ -312,15 +312,19 @@ Auto-selection takes it after the original four backends (ahead of Gemini CLI); 
 prefer signed-in `agy` over `gemini` on Claude Code and Codex runs, and an `agy` run takes Claude Code
 or Codex as its second vendor when signed in.
 
-**Default stage models, owner decision 2026-12-02.** The owner set, from models already measured, what every
-new run takes when the person chose nothing: Requirements on Opus 5.5 at medium, the Planner, Resolver and per-task
-Planner on Opus 5.5 at high, the Builder on Sonnet 5.5 at medium (`tools/providers/claude.py`), and the checks on
-GPT-6.2 Sol through Codex (Plan Reviewer high, Tester medium, Completion Reviewer high; `configs/codex.toml`, taken
-first by `autocode_second_vendor`). Without a ChatGPT login the checks go to Gemini 4 Neon on a signed-in
-Antigravity CLI; on Claude Code alone Fable 5.2 reviews the plan, since no model reviews its own, and Opus tests and
-completes. A signed-in Claude Code, then Codex, runs a new task ahead of an installed OpenCode
-(`autocode_connected_engine.SUBSCRIPTIONS_FIRST`). The bundled Codex config reads Codex's own model catalog
-(`codex debug models`), so no model list in AutoCode falls behind Codex's. A saved stage choice still wins.
+**Default stage models, owner decisions 2026-12-02 and 2026-12-03.** The owner set, from models already measured, what
+every new run takes when the person chose nothing: Requirements on Opus 5.5 at medium, the Planner, Resolver and per-task
+Planner on Opus 5.5 at high, the Builder on Sonnet 5.5 at medium (`tools/providers/claude.py`), and the checks through
+Codex on GPT-6.2 Astra for the Plan Reviewer at high and GPT-6.2 Sol for the Tester at medium and Completion Reviewer at
+high (`configs/codex.toml`, taken first by `autocode_second_vendor`). When the Plan Reviewer blocks a draft, the Planner
+climbs once on `revise_plan` to Fable 5.2 at medium (`autocode_planner_escalation`, `CHALLENGE = 1`), `finalize_plan` is
+diff-locked to Round-1 concerns and the revision's changes under a two-call review cap (`LARGE_PLAN_REVIEW_LIMIT = 2`),
+and reviewer `plan_defect` restarts cap at one round (`MAX_DEFECT_ROUNDS = 1`, `docs/bugs/2026-12-03-planning-loop-models.md`).
+Without a ChatGPT login the checks go to Gemini 4 Neon on a signed-in Antigravity CLI; on Claude Code alone Fable 5.2
+reviews the plan, since no model reviews its own, and Opus tests and completes. A signed-in Claude Code, then Codex, runs
+a new task ahead of an installed OpenCode (`autocode_connected_engine.SUBSCRIPTIONS_FIRST`). The bundled Codex config
+reads Codex's own model catalog (`codex debug models`), so no model list in AutoCode falls behind Codex's. A saved stage
+choice still wins.
 
 **Agent integration.** The skill calls `autocode agent-step`, and `autocode mcp`
 exposes the same task-run operations. Both use the public
