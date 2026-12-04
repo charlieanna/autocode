@@ -231,11 +231,15 @@ def _dependencies(workspace) -> dict:
 
     The project's installed dependencies (node_modules, a virtualenv, an ignored vendor directory) are ignored
     files, so Git gives a scratch copy none of them and a runner that needs them cannot start there. They come
-    from this checkout. Ignored code beside tracked code does not (``generated_unrecorded``): this checkout
-    holds the build output of the change, nothing records what the base's was, and a copy of it in the base
-    tree would make the original code fail as the change does.
+    from this checkout. Ignored code beside tracked code does not: this checkout holds the build output of the
+    change, nothing records what the base's was, and a copy of it in the base tree would make the original code
+    fail as the change does. So the record of generated sources this check trusts is empty.
+
+    An empty record, not ``generated_unrecorded``: that flag also tells the proof engine a saved run lost the
+    record of its inputs (#529), and the engine then refuses what it decides from the prepared copies
+    themselves, such as the comparison for a repository's first Go module (#4511).
     """
-    return {"dependencies_from": workspace, "generated_unrecorded": True}
+    return {"dependencies_from": workspace, "generated_record": {}}
 
 
 def _replay(workspace, base_commit, evidence, proving: dict, supplied: dict):

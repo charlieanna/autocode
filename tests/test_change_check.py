@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -34,8 +35,24 @@ CHECKS = (
 )
 
 
+# A Go module that a repository without Go code gets from a change.
+GO_MOD = "module retention\n\ngo 1.21\n"
+GO_CODE = 'package retention\n\nfunc Days(tld string) int {\n\tif tld == "de" {\n\t\treturn 7\n\t}\n\treturn 30\n}\n'
+GO_TEST = (
+    'package retention\n\nimport "testing"\n\nfunc TestGermanDomainsAreKeptSevenDays(t *testing.T) {\n'
+    '\tif Days("de") != 7 {\n\t\tt.Fatal(Days("de"))\n\t}\n}\n'
+)
+
+
 def git(root, *args):
     subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True)
+
+
+def run_cli(root, *argv):
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = change_check.cli(["--workspace", str(root), *argv])
+    return code, out.getvalue(), err.getvalue()
 
 
 class CalcProject(unittest.TestCase):
@@ -59,10 +76,7 @@ class CalcProject(unittest.TestCase):
         target.write_text(target.read_text(encoding="utf-8").replace(old, new), encoding="utf-8")
 
     def run_cli(self, *argv):
-        out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = change_check.cli(["--workspace", str(self.root), *argv])
-        return code, out.getvalue(), err.getvalue()
+        return run_cli(self.root, *argv)
 
 
 class ChangeCheckCliTests(CalcProject):
@@ -446,6 +460,47 @@ class ProofFailureCliTests(CalcProject):
         self.assertEqual((1, 1), (code, report["defects"]))
         self.assertEqual(["tests.test_calc.M.test_mul"], report["failing_changed_tests"])
         self.assertEqual(([], [], []), (report["regressions"], report["lost_tests"], report["other_failures"]))
+
+
+@unittest.skipUnless(shutil.which("go"), "Go is required to replay a Go suite")
+class FirstGoModuleCliTests(unittest.TestCase):
+    """#4511: a change that adds a repository's first Go module is shown by the module's own tests.
+
+    The original code has no Go project, so the suite cannot run there. The proof engine accepts that for scratch
+    copies it can inspect, and refused it while this check told it that the record of its inputs was lost: every
+    such change read as untested, with nothing checked when no model reviewed it.
+    """
+
+    def project(self, package, code=GO_CODE):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "project"
+        root.mkdir()
+        (root / "README.md").write_text("# Retention\n", encoding="utf-8")
+        git(root, "init", "-q")
+        git(root, "add", "-A")
+        git(root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base")
+        (root / "go.mod").write_text(GO_MOD, encoding="utf-8")
+        (root / package).mkdir(exist_ok=True)
+        (root / package / "retention.go").write_text(code, encoding="utf-8")
+        (root / package / "retention_test.go").write_text(GO_TEST, encoding="utf-8")
+        return root
+
+    def test_the_modules_own_tests_show_the_change_wherever_its_package_is(self):
+        named = {".": "retention", "policy": "retention/policy"}
+        for package, path in named.items():
+            with self.subTest(package=package):
+                code, out, _ = run_cli(self.project(package), "--no-review", "--json")
+                report = json.loads(out)
+                self.assertEqual((0, [f"{path}::TestGermanDomainsAreKeptSevenDays"]), (code, report["proven_by"]))
+                self.assertEqual((False, []), (report["untested"], report["unverified"]))
+                self.assertEqual("no_defects_tests_only", report["outcome"])
+
+    def test_a_first_module_whose_own_test_fails_is_still_a_defect(self):
+        broken = GO_CODE.replace("return 7", "return 30")
+        code, out, _ = run_cli(self.project(".", broken), "--no-review", "--json")
+        report = json.loads(out)
+        self.assertEqual((1, "defects"), (code, report["outcome"]))
+        self.assertEqual(["retention::TestGermanDomainsAreKeptSevenDays"], report["failing_changed_tests"])
+        self.assertEqual([], report["proven_by"])
 
 
 class SummarizeTests(unittest.TestCase):
