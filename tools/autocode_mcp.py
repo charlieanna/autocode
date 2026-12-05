@@ -112,6 +112,9 @@ INSTRUCTIONS = (
     "When a finished run ended at an accepted plan (mode plan, nothing built or changed), summarize the accepted "
     "plan from autocode_evidence and tell the person `autocode plan --export PLAN.md` exports it. "
     "For a GitHub issue handoff, pass its number or URL as issue with the person’s request as brief. "
+    "When the person asks AutoCode to review something (a change, a pull request, a branch, an issue or a design "
+    "document), pass workflow review: the run is then Review only and changes nothing but its findings. Name an "
+    "issue to review in brief, not as issue, which makes resolving the issue the task. "
     "After the start returns, report the run and return to the conversation. When the person asks for an update, "
     "read its status and show any question or plan for their decision. After a decision return to the conversation. "
     "For other requests, the run works in the background: "
@@ -195,7 +198,7 @@ TOOLS: tuple[dict[str, Any], ...] = (
                     "type": "string",
                     "enum": list(agent_step.WORKFLOWS),
                     "description": "Name the kind of job instead of having Requirements name it. "
-                    "review: judge an existing change, changing nothing.",
+                    "review: judge an existing change, or a proposal such as an issue or design document, changing nothing.",
                 },
                 "mode": {
                     "type": "string",

@@ -94,7 +94,7 @@ handle as you would without it: start no run and no check for it, and do not
 suggest one.
 For a GitHub issue handoff, pass the issue number or URL as `--issue`, alongside the person’s request as the brief. AutoCode reads the issue in the background. After the start returns, report the run and return to the conversation. When the person asks for an update, read its status and show any question or plan for their decision. After a decision, return to the conversation again.
 
-Add no flags other than `--issue` for an issue handoff: AutoCode uses the routes `autocode setup --json` reports (AutoCode's
+Add no flags other than `--issue` for an issue handoff (and `--workflow review` for a review, below): AutoCode uses the routes `autocode setup --json` reports (AutoCode's
 defaults, or the person's saved choices). Add engine or model flags after `--` only when the person
 names them (for example `-- --engine codex`, `-- --engine agy`, or `-- --provider kilocode`).
 
@@ -131,6 +131,12 @@ Agent: ...
 CONVERSATION
 autocode agent-step start "THE PERSON'S REQUEST" --context "OBSERVED REPRO, STACK TRACE, FILE:LINE NOTES AND HYPOTHESES"
 ```
+
+When the person asks AutoCode to review something (a change, a pull request, a branch, an issue or a
+design document), add `--workflow review`: the run is then Review only, judges what they named and
+changes nothing but its findings (`review/findings.json`). Without it Requirements may still name a
+review, but the run is planned as a build and no stage reads the review's rule. Name an issue to review
+in the request itself, not with `--issue`, which makes resolving the issue the task.
 
 The run starts in the person's default run mode (`auto`: AutoCode picks the fast
 or slow lane from the first plan). Add `--mode ID` only when the person chose

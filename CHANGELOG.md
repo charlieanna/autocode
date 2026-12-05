@@ -145,6 +145,18 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **Review only reviews a proposal, and agents start a requested review in it.** Reviewing architecture issue
+  #4549, a run was started without `--workflow review`, so it was planned as a build; and the Review only rule
+  knew only a change to merge, so a proposal had nothing a finding could block. All nine findings came out
+  advisory and unranked, the plan listed the issue's headings as topics to cover, and its ~20k-line target went
+  unmeasured. The rule now takes a proposal (an issue, a design document or a plan) as its target, judged by what
+  it commits to (a comment naming a concern settles nothing, and an earlier review's verdict decides nothing),
+  defines a blocking finding as one to settle before anyone builds it, has each claim a command can settle
+  measured in a scratch copy (a proposal's targets by measuring the parts its steps keep or reuse), orders
+  findings most consequential first, keeps the plan's criteria on what the review concludes, and has a
+  proposal's report judge every part it commits to in `parts` (`holds`, `needs change` or `blocks`), so no
+  section is skipped silently. The agent skill and MCP instructions pass `--workflow review` (MCP `workflow`) when the person asks
+  AutoCode to review something, naming an issue in the request rather than with `--issue`.
 - **Bounded text-edit repair offers preserve original schema provenance across report retry, stall recovery, and planning witnesses.** `autocode_repair_provenance` previously accepted only `format: "json"` (`edits`) `.repair-edits.schema.json` offers pinned to `output`, rejecting `format: "text"` (`text_edits`) offers pinned to raw `response_text` or prior rejected repairs and dropping `--retry-report` from `needs` after a failed format correction (#4462 follow-up).
 - **`unittest` per-test parser keeps tests whose stdout prints `===` or `---` banners (#4510).** `autocode_python_tests.unittest_results` cleared the active test header on any line starting with `=====` or `-----`, dropping tests that printed table/scorecard banners under `-v` without `-b` and leaving `complete: False` despite a clean `Ran N tests ... OK` summary. Separator lines now close an open test header only at `unittest`'s own 70-character `FAIL:`/`ERROR:` detail blocks and `Ran N tests` summary footers.
 - **Outer-session context (`--context-file`, `--agent-context`) now reaches the Builder, Tester and Completion Reviewer (#4433).** Previously `autocode_agent_context.for_stage` delivered `outer_agent_context` only to planning stages, so execution stages could not read quoted review feedback, reproductions or `path:line` notes that an approved plan cited from `--context-file`. Execution stages (`builder`, `plan_task`, `tester`, `review_checkpoint`, `review_completion`, and the Resolver through the Completion Reviewer handoff) now receive `outer_agent_context` with an explicit execution rule that the approved plan, the person's task and saved answers win over it, while `write_acceptance_tests` and `investigate_stuck` stay excluded.

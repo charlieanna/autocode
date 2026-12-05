@@ -3673,6 +3673,24 @@ fixed shape (`verdict` `approve` or `request_changes`, `change_under_review`, an
 under review (a pull request the request names, a branch, a commit range, a patch file or the
 uncommitted change), and that every blocking finding is confirmed by the Tester from its evidence.
 
+The rule also covers a proposal (2026-12-04): an issue, a design document or a plan that says what to
+build is judged by what it commits to against the repository as it is now; comments on it are context, so
+a comment naming a concern does not settle it and an earlier review's verdict decides nothing. A blocking
+finding on a proposal is one that must be settled before anyone builds it (a premise the repository or
+its cited evidence contradicts, a goal its own steps cannot reach, a step that breaks an invariant, a
+gate that cannot show what it claims), so a proposal is not approved for want of a merge to block. For a
+change or a proposal, each claim a command can settle (a count, a size, a dependency, a benchmark figure,
+a budget) is measured in a scratch copy rather than hedged, a proposal's own targets included, by
+measuring the parts its steps keep or reuse, the findings are ordered most consequential first, and the
+plan's criteria ask for what the review concludes, never a list of the proposal's headings to mention. A
+proposal's report also holds `parts`: one row for every part it commits to (each section, step, removal,
+target and gate) with its `judgment` (`holds`, `needs change` or `blocks`), the findings that settle it
+and why, judged against the interfaces, clients and recorded decisions the repository relies on as well
+as its own claims; a part no row judges was not reviewed. Before, a review of an architecture issue
+(#4549) marked all nine findings advisory and approved it without measuring the size target it doubted, a
+rerun read the earlier review posted on the issue as settling its concerns, and the next went deep on
+seven points while skipping whole sections of the proposal.
+
 Before the first Builder attempt the runner saves the workspace as a Git object, uncommitted changes
 included. A Builder attempt that changes any file outside `review/` has that file put back from it and
 goes again at once, its findings kept, and its next prompt names the files; after two such attempts
