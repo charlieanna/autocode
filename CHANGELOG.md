@@ -145,6 +145,11 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **A brief literal with adjacent capitalized words no longer hangs the runner.** Quoting SQL such as
+  `CREATE INDEX IF NOT EXISTS charges_event_id ON charges (event_id)` made its five capitalized words adjacent
+  placeholders, and checking that the plan's criteria kept the literal tried every way to split their words among
+  them: a design review held the runner at 100% CPU after the Plan Reviewer for over ten minutes. Every placeholder
+  but the last in such a run now takes one word, so the same strings match in milliseconds.
 - **Bounded text-edit repair offers preserve original schema provenance across report retry, stall recovery, and planning witnesses.** `autocode_repair_provenance` previously accepted only `format: "json"` (`edits`) `.repair-edits.schema.json` offers pinned to `output`, rejecting `format: "text"` (`text_edits`) offers pinned to raw `response_text` or prior rejected repairs and dropping `--retry-report` from `needs` after a failed format correction (#4462 follow-up).
 - **`unittest` per-test parser keeps tests whose stdout prints `===` or `---` banners (#4510).** `autocode_python_tests.unittest_results` cleared the active test header on any line starting with `=====` or `-----`, dropping tests that printed table/scorecard banners under `-v` without `-b` and leaving `complete: False` despite a clean `Ran N tests ... OK` summary. Separator lines now close an open test header only at `unittest`'s own 70-character `FAIL:`/`ERROR:` detail blocks and `Ran N tests` summary footers.
 - **Outer-session context (`--context-file`, `--agent-context`) now reaches the Builder, Tester and Completion Reviewer (#4433).** Previously `autocode_agent_context.for_stage` delivered `outer_agent_context` only to planning stages, so execution stages could not read quoted review feedback, reproductions or `path:line` notes that an approved plan cited from `--context-file`. Execution stages (`builder`, `plan_task`, `tester`, `review_checkpoint`, `review_completion`, and the Resolver through the Completion Reviewer handoff) now receive `outer_agent_context` with an explicit execution rule that the approved plan, the person's task and saved answers win over it, while `write_acceptance_tests` and `investigate_stuck` stay excluded.

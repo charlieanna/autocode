@@ -1,5 +1,9 @@
 """The literals a brief states survive into the goal contract (tools/autocode_brief_literals.py)."""
 
+import json
+import os
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 
@@ -104,6 +108,43 @@ class LiteralsTests(unittest.TestCase):
         self.assertTrue(literals.template("ID TEXT [open|done]").search("7 buy milk [done]"))
         self.assertFalse(literals.template("ID TEXT [open|done]").search("7 buy milk done"))
         self.assertTrue(literals.template("--name=NAME").search("run --name=Ada"))
+
+    def test_adjacent_placeholders_match_the_same_text_without_backtracking_for_minutes(self):
+        # Seen 2026-12-04: a design review quoting `CREATE INDEX IF NOT EXISTS charges_event_id ON charges (event_id)`
+        # held the runner at 100% CPU after the Plan Reviewer. Its five capitalized words are adjacent placeholders,
+        # and searching a criterion for them tried every way to split its words among them.
+        sql = "CREATE INDEX IF NOT EXISTS charges_event_id ON charges (event_id)"
+        criterion = (
+            "Given the complete proposed revision 3, when its parts are reviewed, then parts has one row for every "
+            "section, step, removal, target and gate in proposal order, including each of the four goals, all four "
+            "design steps and their substeps, every crash/recovery row, both database concurrency arguments, "
+            "notification and history constraints, rollout and rollback, and every proposed test commitment. Each row "
+            "states holds, needs change or blocks, explains the evidence, and links advisory or blocking findings when "
+            "applicable; a holds row links no finding. Judge the proposal's commitments as written, including all "
+            "literal values, negations and operational preconditions, rather than treating them as implementation "
+            "work authorized by this review."
+        )
+        script = (
+            "import json, sys, autocode_brief_literals as literals\n"
+            "sql, criterion = json.loads(sys.argv[1])\n"
+            "print(json.dumps(literals.missing([sql], {'acceptance_criteria': [{'criterion': criterion}]})))\n"
+        )
+        tools = Path(literals.__file__).resolve().parent
+        done = subprocess.run(
+            [sys.executable, "-c", script, json.dumps([sql, criterion])],
+            env={**os.environ, "PYTHONPATH": str(tools)},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual([sql], json.loads(done.stdout), done.stderr)
+        # The same strings still match: a run of placeholders takes at least one word each, and any more.
+        pattern = literals.template(sql)
+        self.assertTrue(pattern.search("run CREATE UNIQUE INDEX IF NOT EXISTS charges_event_id ON charges (event_id)"))
+        self.assertTrue(pattern.search("CREATE INDEX IF NOT EXISTS charges_event_id ON charges (event_id)"))
+        self.assertFalse(pattern.search("INDEX IF NOT EXISTS charges_event_id ON charges (event_id)"))
+        self.assertTrue(literals.template("A B C").fullmatch("x  y z w"))
+        self.assertFalse(literals.template("A B C").fullmatch("x y"))
 
 
 class MissingTests(unittest.TestCase):
