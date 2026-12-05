@@ -19,6 +19,7 @@ import autocode_command_guards as command_guards
 import autocode_companion_suites as companion_suites
 import autocode_first_suite as first_suite
 import autocode_follow_up_proof as follow_up_proof
+import autocode_linked_inputs as linked_inputs
 import autocode_proof_stability as proof_stability
 import autocode_scratch_suites as scratch_suites
 import autocode_source_binding as source_binding
@@ -218,6 +219,69 @@ class SourceBindingTests(unittest.TestCase):
         unsafe = self.probe("go", "go test ./...", env={"GOFLAGS": "-overlay=/tmp/overlay"})
         self.assertEqual(source_binding.UNOBSERVED, unsafe["status"], unsafe)
         self.assertIn("GOFLAGS", unsafe["reason"])
+
+    @unittest.skipUnless(shutil.which("go"), "Go is not installed")
+    def test_a_completed_linked_producer_is_admitted_and_any_other_outside_source_is_not(self):
+        # A change set's consumer builds against its linked producer's checkout (#4561).
+        producer = self.base / "producer"
+        self.write(
+            producer,
+            {
+                "go.mod": "module example.test/producer\n\ngo 1.21\n",
+                "value.go": "package producer\n\nconst Value = 1\n",
+            },
+        )
+        self.write(
+            self.tree,
+            {
+                "go.mod": (
+                    "module example.test/fixture\n\ngo 1.21\n\n"
+                    f"require example.test/producer v0.0.0\n\nreplace example.test/producer => {producer}\n"
+                ),
+                "app.go": 'package fixture\n\nimport "example.test/producer"\n\nconst Value = producer.Value\n',
+                "app_test.go": "package fixture\n",
+            },
+        )
+        row = {"target": "example.test/producer", "workspace": str(producer), "run_dir": "r", "source_revision": "x"}
+        framework = test_framework.Framework("go", "go test ./...")
+        for admitted, expected in (([row], "established"), ([], "unverified")):
+            with self.subTest(admitted=admitted), mock.patch.object(linked_inputs, "admitted", return_value=admitted):
+                evidence = self.base / f"evidence-{expected}"
+                receipt = verify.run_suite(
+                    framework,
+                    "go test ./...",
+                    self.tree,
+                    evidence,
+                    "candidate",
+                    timeout=120,
+                    source_workspace=self.workspace,
+                )
+                binding = receipt["source_binding"]
+                self.assertEqual(expected, binding["status"], binding.get("reason"))
+                self.assertEqual(admitted, binding.get("linked", []))
+                self.assertEqual(expected == "established", intact(receipt, root=evidence))
+
+    def test_a_linked_checkout_admits_its_source_but_never_a_test_or_root(self):
+        producer = self.base / "producer"
+        row = {"target": "producer", "workspace": str(producer), "run_dir": "r", "source_revision": "x"}
+        for kind, role, expected in (
+            ("go_package", "source", "established"),
+            ("python_test", "test", "unverified"),
+            ("go_module", "root", "unverified"),
+        ):
+            with self.subTest(kind=kind):
+                result = {
+                    "observations": [
+                        {"kind": "go_root", "path": str(self.tree), "role": "root"},
+                        {"kind": "go_package", "path": str(self.tree), "role": "source"},
+                        {"kind": kind, "path": str(producer / "pkg"), "role": role},
+                    ],
+                    "errors": [],
+                }
+                self.assertEqual(
+                    expected, source_binding.assess(result, self.tree, self.workspace, linked=[row])["status"]
+                )
+                self.assertEqual("unverified", source_binding.assess(result, self.tree, self.workspace)["status"])
 
     @unittest.skipUnless(shutil.which("go"), "Go is not installed")
     def test_gowork_off_names_no_workspace_root(self):

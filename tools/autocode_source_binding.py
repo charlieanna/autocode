@@ -273,10 +273,13 @@ def _inside(path, root):
     return root is not None and path.is_relative_to(root)
 
 
-def assess(result, tree, workspace):
-    """One pure answer shared by observation, judgment and receipt authentication."""
+def assess(result, tree, workspace, *, linked=()):
+    """One pure answer shared by observation, judgment and receipt authentication. ``linked`` are the
+    change-set peers admitted when the binding was observed (``autocode_linked_inputs.admitted``)."""
     tree = Path(tree).resolve()
     workspace = Path(workspace).resolve() if workspace else None
+    linked = [dict(row) for row in linked or ()]
+    peers = [Path(row["workspace"]).resolve() for row in linked if isinstance(row.get("workspace"), str)]
     errors, unseen, roots = [], [], []
     if not isinstance(result, dict):
         result = {}
@@ -342,6 +345,8 @@ def assess(result, tree, workspace):
             if role == "dependency" and _installed(path.relative_to(workspace)):
                 continue  # installed third-party code is dependency custody wherever it is installed
             (errors if role != "root" else roots).append(f"{kind} resolved into the live workspace: {path}")
+        elif role == "source" and any(_inside(path, peer) for peer in peers):
+            continue  # a completed change-set peer's checked checkout (autocode_linked_inputs, #4561)
         elif role != "dependency":
             (errors if role != "root" else roots).append(f"{kind} resolved outside its owning copy: {path}")
     # A root outside the copy is an escape once the runner loaded a test or source under it. When it
@@ -356,6 +361,7 @@ def assess(result, tree, workspace):
         "tree": str(tree),
         "workspace": str(workspace) if workspace else None,
         "observations": observations,
+        **({"linked": linked} if linked else {}),
     }
 
 
@@ -611,6 +617,22 @@ def plan(framework, command, tree, root, label, *, workspace, evidence_dir=None)
     return classification
 
 
+def _with_linked(assessment, result, tree, workspace):
+    """``assessment``, or the same capture judged with the completed change-set peers it may load, when
+    only that admits it. The peers are read only for a held binding, so a run in no set pays nothing."""
+    if assessment["status"] != "unverified" or not workspace:
+        return assessment
+    try:
+        from . import autocode_linked_inputs as linked_inputs
+    except ImportError:
+        import autocode_linked_inputs as linked_inputs
+    peers = linked_inputs.admitted(workspace)
+    if not peers:
+        return assessment
+    admitted = assess(result, tree, workspace, linked=peers)
+    return admitted if admitted["status"] != "unverified" else assessment
+
+
 def observe(framework, command, tree, root, evidence_dir, label, *, workspace, execute, timeout, classification=None):
     """Retain one owned probe beside the test receipt and bind its exact capture."""
     classification = (
@@ -676,7 +698,7 @@ def observe(framework, command, tree, root, evidence_dir, label, *, workspace, e
         result, digest = _capture(capture)
         if not command_receipt.completed(receipt) or receipt.get("timed_out") or receipt.get("exit_code") != 0:
             result["errors"] = [*result.get("errors", []), INCOMPLETE]
-        assessment = assess(result, tree, workspace)
+        assessment = _with_linked(assess(result, tree, workspace), result, tree, workspace)
     except (OSError, ValueError, TypeError) as error:
         result = {"observations": [], "errors": [str(error)]}
         if not command_receipt.completed(receipt) or receipt.get("timed_out") or receipt.get("exit_code") != 0:
@@ -779,6 +801,9 @@ def intact(binding, *, root, receipt=None):
             return False
         output = Path(binding["probe"]["output"])
         command_receipt.pinned_bytes(str(output), binding["probe"]["output_sha256"], root, limit=MAX_CAPTURE_BYTES)
-        return assess(result, binding["tree"], binding.get("workspace"))["status"] == "established"
+        return (
+            assess(result, binding["tree"], binding.get("workspace"), linked=binding.get("linked"))["status"]
+            == "established"
+        )
     except (OSError, KeyError, TypeError, ValueError):
         return False

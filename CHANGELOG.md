@@ -145,6 +145,7 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **A change set's consumer can be proven against its completed linked producer (#4561).** A consumer whose plan points at its producer's unreleased checkout (a Go `replace`) loads source outside its proof copy, and the source binding held that as an escape: a live two-repository run with passing code waited on a question about runner internals, and the set's joint check never ran. The proof now admits source from a linked peer whose run is `TASK_COMPLETE` and whose checkout still matches the source revision its own checks passed on, and records it in the binding (`autocode_linked_inputs`). Any other outside source, and any test or root there, is still held.
 - **A brief literal with adjacent capitalized words no longer hangs the runner.** Quoting SQL such as
   `CREATE INDEX IF NOT EXISTS charges_event_id ON charges (event_id)` made its five capitalized words adjacent
   placeholders, and checking that the plan's criteria kept the literal tried every way to split their words among
