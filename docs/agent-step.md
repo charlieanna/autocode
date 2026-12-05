@@ -125,7 +125,11 @@ the plan: the plan, and any question without a recommended answer, stay yours (o
 decision 2026-12-01).
 A review (`--workflow review` or the `review` mode) runs in the Review only mode and
 works in the folder itself (the core keeps a Review only run there): it judges the
-folder as it is, uncommitted changes included, and writes only its findings.
+folder as it is, uncommitted changes included, and writes only its findings. When you
+ask AutoCode to review something (a change, a pull request, a branch, an issue or a design
+document), the skill and the MCP instructions have the agent pass `--workflow review` (MCP
+`workflow`): without it Requirements may still name a review, but the run is planned as a
+build and no stage reads the review's rule (seen reviewing issue #4549, 2026-12-04).
 
 A refused call changes nothing. Engine, model and budget flags are set when a run
 starts (the skill's `start -- FLAGS`, the MCP server's own command line); later

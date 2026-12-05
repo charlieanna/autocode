@@ -2484,6 +2484,18 @@ class SkillFileTests(unittest.TestCase):
         self.assertIn("After a step that timed out, failed or was interrupted", text)
         self.assertIn("one call waits at most 50 seconds", text)
 
+    def test_the_skill_starts_a_review_the_person_asks_for_as_the_review_job(self):
+        # 2026-12-04: asked to "use autocode to review" issue #4549, an agent started a default run. Requirements
+        # named the review job, but the run was planned as a build and no stage read the Review only rule.
+        text = " ".join(SKILL.read_text(encoding="utf-8").split())
+        self.assertIn(
+            "When the person asks AutoCode to review something (a change, a pull request, a branch, an issue or a "
+            "design document), add `--workflow review`",
+            text,
+        )
+        # `--issue` makes the brief "Resolve GitHub issue ...": an issue under review is named in the request.
+        self.assertIn("Name an issue to review in the request itself, not with `--issue`", text)
+
     def test_the_skill_says_to_write_the_step_out_in_each_command(self):
         # Codex runs each command in a new shell: it wrote `export AUTOCODE_RESOLVER_TOKEN=... undefinedanswer`
         # for `$STEP answer` in a conformance run (docs/agent-conformance.md).
