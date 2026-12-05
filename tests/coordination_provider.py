@@ -10,6 +10,7 @@ import os
 import shlex
 import subprocess
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -308,6 +309,14 @@ def main():
             raise RuntimeError("Joint proof must not receive circular prerequisite-member instructions")
         if "checkout" not in json.loads((root / "repositories.json").read_text()):
             target = "checkout"
+            if stage == "requirements_gather":
+                # Keep the participant visible until the status client observes it.
+                observed = root / ".autocode/joint-observed"
+                deadline = time.monotonic() + 90
+                while not observed.is_file():
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("The terminal never observed the joint participant")
+                    time.sleep(0.1)
     source = PRODUCT[name][0] if not joint else "repositories.json"
     test_path = "tests/test_joint.py" if joint else "tests/test_behavior.py"
     paths = [test_path]

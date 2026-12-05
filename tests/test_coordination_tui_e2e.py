@@ -582,8 +582,14 @@ class CoordinationTuiEndToEnd(unittest.TestCase):
     def test_joint_requirements_discover_a_missing_member_before_any_approval(self):
         self.env["COORDINATION_FIXTURE_JOINT_SCOPE"] = "1"
         self.env["COORDINATION_FIXTURE_EARLY_SCOPE"] = "1"
+        observed = []
+
+        def observe(view):
+            if "/joint-1/" in view.get("run_dir", ""):
+                (Path(view["workspace"]) / ".autocode/joint-observed").touch()
+                observed.append(view)
+
         with patch.dict(os.environ, self.env, clear=True):
-            observed = []
             client = chat.start(
                 self.intake,
                 "Fix checkout showing the wrong final total.",
@@ -592,7 +598,7 @@ class CoordinationTuiEndToEnd(unittest.TestCase):
                 env=self.env,
                 ask=self.answer,
                 say=self.lines.append,
-                observe=observed.append,
+                observe=observe,
             )
             self.addCleanup(client.close)
             for _ in range(80):
@@ -607,7 +613,7 @@ class CoordinationTuiEndToEnd(unittest.TestCase):
             self.assertEqual({"checkout", "history", "tax"}, {row["target"] for row in summary["members"]})
             self.assertEqual(1, summary["joint_attempts"], "The incomplete joint attempt remains recorded")
             self.assertTrue(
-                any("/joint-1/" in view.get("run_dir", "") for view in observed),
+                observed,
                 "The public TUI must follow the joint participant while the coordinator starts it",
             )
             self.assertIsNone(summary["integration"], "The old joint plan cannot approve an expanded cohort")
