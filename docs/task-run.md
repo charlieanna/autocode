@@ -3682,10 +3682,14 @@ gate that cannot show what it claims), so a proposal is not approved for want of
 change or a proposal, each claim a command can settle (a count, a size, a dependency, a benchmark figure,
 a budget) is measured in a scratch copy rather than hedged, a proposal's own targets included, by
 measuring the parts its steps keep or reuse, the findings are ordered most consequential first, and the
-plan's criteria ask for what the review concludes, never a list of the proposal's headings to mention.
-Before, a review of an architecture issue (#4549) marked all nine findings advisory and approved it
-without measuring the size target it doubted, and a rerun read the earlier review posted on the issue as
-settling its concerns.
+plan's criteria ask for what the review concludes, never a list of the proposal's headings to mention. A
+proposal's report also holds `parts`: one row for every part it commits to (each section, step, removal,
+target and gate) with its `judgment` (`holds`, `needs change` or `blocks`), the findings that settle it
+and why, judged against the interfaces, clients and recorded decisions the repository relies on as well
+as its own claims; a part no row judges was not reviewed. Before, a review of an architecture issue
+(#4549) marked all nine findings advisory and approved it without measuring the size target it doubted, a
+rerun read the earlier review posted on the issue as settling its concerns, and the next went deep on
+seven points while skipping whole sections of the proposal.
 
 Before the first Builder attempt the runner saves the workspace as a Git object, uncommitted changes
 included. A Builder attempt that changes any file outside `review/` has that file put back from it and

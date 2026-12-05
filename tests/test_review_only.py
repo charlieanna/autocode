@@ -341,6 +341,10 @@ class RuleTests(unittest.TestCase):
         # still left the target unmeasured: a goal is a claim, and a comment that names a concern settles nothing.
         self.assertIn("check whether its steps reach the targets it states", rule)
         self.assertIn("a comment that names a concern does not settle it", rule)
+        # The third run went deep on seven points and silently skipped whole sections of the proposal (its CLI cut,
+        # the stages it removes, the clients it archives): every part a proposal commits to gets a judgment.
+        self.assertIn("one row for every part it commits to", rule)
+        self.assertIn('"judgment": "holds", "needs change" or "blocks"', rule)
         self.assertEqual("", review_only.instruction({"settings": {}}))
 
 

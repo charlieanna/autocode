@@ -34,9 +34,9 @@ file that shows the problem), the findings are ordered as below, each checkable 
 every blocking finding is confirmed:
 the Tester reproduces it from its evidence (a command run in a scratch copy, or the quoted lines) and the
 review lists nothing as blocking that the Tester could not confirm. The criteria ask for what the review
-concludes, never a list of topics the review must mention: a proposal's headings are not criteria. The
-runner itself keeps every other file as it was, so plan no criterion or check for that, and never name git
-status in one.
+concludes, never a list of topics the review must mention: a proposal's headings are not criteria, but for a
+proposal one criterion asks that its parts (below) judge every part it commits to. The runner itself keeps
+every other file as it was, so plan no criterion or check for that, and never name git status in one.
 
 The shape of {report}:
 {{"verdict": "approve" or "request_changes",
@@ -45,6 +45,14 @@ The shape of {report}:
    "lines": [first, last], "summary": "what is wrong", "evidence": "how you know: a command and its result,
    or the lines and the rule they break"}}],
  "tests_run": ["each command run, and where"]}}
+For a proposal the report also holds "parts": one row for every part it commits to (each section, step,
+removal, target and gate), in the proposal's order:
+{{"part": "its heading or number and what it commits to", "judgment": "holds", "needs change" or "blocks",
+ "findings": ["F1"], "why": "one line: the evidence, or the finding that settles it"}}
+A part that holds names no finding; one that needs change names its advisory findings, and one that blocks
+its blocking findings. Judge each part against what the repository already relies on, as well as its own
+claims: the interfaces and clients that use what it changes or removes, and the decisions recorded in the
+repository that it would reverse. A part no row judges was not reviewed, and the review is not complete.
 Order the findings most consequential first: the one that most changes whether the change should merge, or
 the proposal be built, comes first.
 A blocking finding must be fixed before merge: a behavior that regresses, a broken invariant, an
