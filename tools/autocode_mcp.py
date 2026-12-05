@@ -195,7 +195,7 @@ TOOLS: tuple[dict[str, Any], ...] = (
                     "type": "string",
                     "enum": list(agent_step.WORKFLOWS),
                     "description": "Name the kind of job instead of having Requirements name it. "
-                    "review: judge an existing change, changing nothing.",
+                    "review: judge an existing change, or a proposal such as an issue or design document, changing nothing.",
                 },
                 "mode": {
                     "type": "string",

@@ -1,7 +1,8 @@
 """A review-only run (`--review-only`, the "Review only" run mode): judge a change and change nothing else.
 
 Owner decision 2026-11-27: alongside the slow lane, the fast lane and Plan only, the person may start a chat
-that reviews a pull request, a branch, a patch or an uncommitted change. It takes the same path as every task
+that reviews a pull request, a branch, a patch or an uncommitted change (or, since 2026-12-04, a proposal: an
+issue or a design document). It takes the same path as every task
 (#3010): Requirements, the Planner, the Plan Reviewer, the exact-plan approval, the Builder, the Tester and the
 Completion Reviewer. No retired stage comes back. What the mode adds:
 
@@ -69,7 +70,8 @@ def add_argument(parser) -> None:
         FLAG,
         action="store_true",
         default=None,
-        help="New run: review a pull request, branch, patch or uncommitted change and change nothing else. "
+        help="New run: review a pull request, branch, patch or uncommitted change, or a proposal (an issue or design "
+        "document), and change nothing else. "
         f"Runs as --workflow {WORKFLOW}; the only file written is {REPORT}. Needs joint planning",
     )
 
