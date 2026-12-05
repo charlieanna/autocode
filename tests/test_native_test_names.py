@@ -373,7 +373,7 @@ class ProblemsTests(unittest.TestCase):
         self.assertEqual(2, len(errors), errors)
         self.assertIn(
             "AC1 declares no test name the runner reads (a name stands alone after the mark, or is "
-            'followed by " — " or a parenthesis) but refers to TestFixedReturnsTwo (write '
+            'followed by " — ", a parenthesis or "; ") but refers to TestFixedReturnsTwo (write '
             '"test: TestFixedReturnsTwo")',
             errors,
         )

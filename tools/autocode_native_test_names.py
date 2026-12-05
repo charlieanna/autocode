@@ -670,7 +670,7 @@ def problems(body, names: list[str]) -> list[str]:
         # The prose alias may sit in the verification method or in the criterion's own text.
         declares = declared or (
             "no test name the runner reads (a name stands alone after the mark, or is followed "
-            'by " — " or a parenthesis)'
+            'by " — ", a parenthesis or "; ")'
         )
         told = set()  # one requested path per test function on a criterion, which can declare only one
         both = rest + "\n" + text

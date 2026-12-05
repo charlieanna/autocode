@@ -146,7 +146,8 @@ Submitting an empty-selector command as a regression or suite still cannot
 satisfy that proof: it must execute named tests.
 
 The identifier right after `test:` or `guard:` is the one the runner proves; an
-explanation may follow after ` — ` or in parentheses. Without one, the test is
+explanation may follow after ` — `, in parentheses or after `; ` (a semicolon before
+another test name is a list, which keeps the fallback). Without one, the test is
 named after the criterion ID (`test_c1_...`; Go's `TestC1...` matches it).
 
 Use a bare Python test name, such as `test_health`, after `test:` or `guard:`.
@@ -154,9 +155,14 @@ Qualified selectors such as `tests.test_health.HealthTests.test_health`, includi
 those inside paired Markdown backticks, are not supported as proof declarations:
 a new draft, or a saved draft at approval, is refused before building. No module,
 class or method is inferred from a suffix.
-Supported Go test/subtest names and annotations remain valid. Prose,
-placeholders and declarations naming multiple tests retain the criterion-ID
-fallback; they do not bind a qualified selector. An already approved proof is
+Supported Go test/subtest names and annotations remain valid. A name is
+declared as the runner reports it: a Go subtest path keeps every character Go
+keeps (`TestUnlock/removes_lock,_then_hold`, `TestParse/#00`,
+`TestParse/size=10`), since Go only replaces whitespace with `_`, and a
+parametrized Python case may be named by its id (`test_add[1-2]`). Prose,
+placeholders, a trailing sentence punctuation mark and declarations naming
+multiple tests retain the criterion-ID fallback; they do not bind a qualified
+selector. An already approved proof is
 not rewritten; changing it needs a goal edit and approval of the new exact plan.
 
 When the user's brief asks for Go tests by name ("add Go tests

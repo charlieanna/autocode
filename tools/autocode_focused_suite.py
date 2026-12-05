@@ -159,7 +159,12 @@ def _plan_named_tests(base_files, roles, goal_contract, read) -> set[str]:
     if not isinstance(goal_contract, dict) or goal_contract.get("approval_status") != "approved":
         return set()  # only an approved plan's names are trusted, as for its commands
     names = sorted(
-        {case["test_name"] for case in test_cases.plan_cases(goal_contract.get("body")) if case.get("test_name")}
+        {
+            test_cases.function_name(case["test_name"])
+            for case in test_cases.plan_cases(goal_contract.get("body"))
+            if case.get("test_name")
+        }
+        - {""}
     )
     if not names or read is None:
         return set()

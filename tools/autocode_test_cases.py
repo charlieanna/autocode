@@ -109,6 +109,19 @@ def design_only(state: RunState) -> bool:
     return (state.get("workflow") or {}).get("kind") == "design"
 
 
+# A test as its runner reports it (#4556): a bare test_ name, with a parametrized case's id after it
+# (pytest's test_add[1-2]), or a Go Test name with its subtest path. Go replaces whitespace in a subtest
+# name with "_" and keeps every other printable character, so a segment is anything but whitespace and
+# "/". A placeholder's brackets and a sentence's closing punctuation are no part of a name. An explanation follows
+# " — ", a parenthesis or a semicolon ("TestX_Success; in the new fixture ..."); a semicolon or comma before another
+# name is a list, which keeps the criterion-id fallback, and "TestX: ..." stays refused (autocode_native_test_names).
+_DECLARED = re.compile(
+    r"(test_[A-Za-z0-9_]+(?:\[[^\s\]<>]+\])?|Test[A-Z0-9_][A-Za-z0-9_]*(?:/[^\s/<>]+)*)"
+    r"(?:;\s+(?!test_|Test[A-Z0-9_]).+|\s+(?:[—–-]\s+.+|\(.+\)))?",
+    re.DOTALL,
+)
+
+
 def declared_test_name(text: str) -> str | None:
     """Keep a declared identifier when an annotation follows a clear separator.
 
@@ -116,13 +129,8 @@ def declared_test_name(text: str) -> str | None:
     with the criterion ID. Placeholders and free-form methods keep the existing
     ID-based convention. Native Go names are valid explicit identifiers too.
     """
-    match = re.fullmatch(
-        r"(test_[A-Za-z0-9_]+|Test[A-Z0-9_][A-Za-z0-9_]*(?:/[A-Za-z0-9_.-]+)*)"
-        r"(?:\s+(?:[—–-]\s+.+|\(.+\)))?",
-        text,
-        re.DOTALL,
-    )
-    return match[1] if match else None
+    match = _DECLARED.fullmatch(text)
+    return match[1] if match and match[1][-1] not in ".,;:!?" else None
 
 
 # The runners whose tests need no test_ prefix. A Rust test is any function, so a plan names one the
