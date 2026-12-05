@@ -97,7 +97,16 @@ class MilestoneCheckpointTests(unittest.TestCase):
                 self.run,
             )
 
-    def validate(self, statuses=None, verdict=None, flow_status=None, reported=(), dispositions=(), **record_extra):
+    def validate(
+        self,
+        statuses=None,
+        verdict=None,
+        flow_status=None,
+        reported=(),
+        dispositions=(),
+        unverified=None,
+        **record_extra,
+    ):
         statuses = statuses or {"C1": "PASS", "C2": "PASS", "C3": "NOT_VERIFIED"}
         criterion_ids = m.scope(self.state)["acceptance_criteria"]
         passed = all(statuses.get(cid) == "PASS" for cid in criterion_ids)
@@ -152,6 +161,8 @@ class MilestoneCheckpointTests(unittest.TestCase):
                 },
                 pending_human_criteria=human,
             )
+        if unverified is not None:
+            value["unverified_criteria"] = list(unverified)
         for member in m.scope(self.state).get("members", []):
             value.setdefault("milestone_results", []).append(
                 {
@@ -249,6 +260,14 @@ class MilestoneCheckpointTests(unittest.TestCase):
         self.assertEqual("builder", self.state["next_stage"])
         self.assertTrue(self.state["milestone_progress"][old_key]["accepted"])
         self.assertEqual("tester", self.state["milestone_progress"][old_key]["accepted_validation"]["reviewer_role"])
+
+    def test_an_unverified_entry_names_its_milestone_criterion_by_id_and_a_note_names_none(self):
+        # The milestone and completion gates read unverified_criteria one way (#4557).
+        self.start()
+        self.validate(flow_status="NOT_VERIFIED", unverified=["C1: no device on this host"])
+        self.assertFalse(m.evidence_ready(self.state, s.snapshot(self.root)))
+        self.validate(flow_status="NOT_VERIFIED", unverified=["Browser checks could not run on this host"])
+        self.assertTrue(m.evidence_ready(self.state, s.snapshot(self.root)))
 
     def test_later_milestone_finding_does_not_deadlock_passing_prerequisite(self):
         self.start(dependent=True)

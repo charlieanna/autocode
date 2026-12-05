@@ -421,6 +421,13 @@ and its pinned evidence on the current source revision. Completion prints each c
 with its evidence and any agreed limitations. Unknown, skipped and untested results cannot pass. Green tests
 cannot substitute for missing criterion results.
 
+The Tester's `unverified_criteria` names criteria by their IDs (`C1`, `C1: no device here`); an entry
+naming one keeps that criterion unverified and blocks, at a milestone and at completion alike. A note
+that names no criterion, such as a tool the Tester could not run, blocks nothing when every criterion
+passed with evidence: it stays on the validation record and in its summary
+(`tools/autocode_unverified.py`, #4557). A refusal names what blocked it: the criteria listed as
+unverified, the checks that exited non-zero and the blocking findings.
+
 <a id="the-runner-re-runs-the-validators-checks"></a>
 
 ### The runner re-runs the Tester's checks

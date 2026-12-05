@@ -91,6 +91,32 @@ class CompletionGateProperties(unittest.TestCase):
     def test_the_unmutated_state_completes(self):
         self.assertTrue(self.ready())
 
+    def test_a_note_naming_no_criterion_does_not_refuse_a_passing_validation(self):
+        # A Tester records a tool it could not run in unverified_criteria (#4557); every criterion still passed.
+        self.state["validation"]["unverified_criteria"] = [
+            "Integration tests could not run here: the toolchain fails to link, as on the parent commit."
+        ]
+        self.assertTrue(self.ready())
+
+    def test_an_unverified_entry_naming_a_criterion_refuses_and_the_reason_names_it(self):
+        for entry in ("C1", "C1: the device was unavailable", "Could not run C1 on this host"):
+            with self.subTest(entry=entry):
+                self.state["validation"]["unverified_criteria"] = [entry]
+                self.assertFalse(self.ready())
+                reason = completion_gate.rejection(self.state)
+                self.assertIn("lists C1 as unverified", reason)
+                self.assertIn("kind=validate", reason)
+
+    def test_a_refusal_names_failed_checks_and_severe_findings(self):
+        self.state["validation"]["checks"] = [{"command": "make test", "exit_code": 2}]
+        self.state["validation"]["findings"] = [
+            {"severity": "high", "finding": "The parser drops the last record", "evidence": "log"}
+        ]
+        self.assertFalse(self.ready())
+        reason = completion_gate.rejection(self.state)
+        self.assertIn("make test exited 2", reason)
+        self.assertIn("high finding: The parser drops the last record", reason)
+
     def test_a_retained_pass_without_evidence_names_the_criterion_and_validation_action(self):
         self.state["validation"]["criterion_results"][0]["evidence_refs"] = []
         self.assertFalse(self.ready())
