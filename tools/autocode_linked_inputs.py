@@ -59,11 +59,10 @@ def _checked_revision(row: dict) -> str | None:
     return revision if isinstance(revision, str) and revision else None
 
 
-def admitted(workspace) -> list[dict]:
-    """The completed peers of the change-set run in ``workspace`` whose checkouts are unchanged since their
-    checks: target, workspace, run_dir and the checked source_revision. [] otherwise."""
+def admitted_for_run(run_dir) -> list[dict]:
+    """The completed peers of ``run_dir``'s change set whose checkouts are unchanged since their checks:
+    target, workspace, run_dir and the checked source_revision. [] otherwise."""
     try:
-        run_dir = _run_in(Path(workspace).resolve())
         peers = store.linked_for(run_dir) if run_dir else []
     except (store.ChangesetError, OSError):
         return []
@@ -86,3 +85,12 @@ def admitted(workspace) -> list[dict]:
                 }
             )
     return result
+
+
+def admitted(workspace) -> list[dict]:
+    """``admitted_for_run`` for the one change-set run kept in ``workspace``; [] when it keeps none or several."""
+    try:
+        run_dir = _run_in(Path(workspace).resolve())
+    except (store.ChangesetError, OSError):
+        return []
+    return admitted_for_run(run_dir) if run_dir else []
