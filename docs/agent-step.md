@@ -200,7 +200,7 @@ per token through an API key; when none is left, the stage waits for its quota t
 ## Add AutoCode to your agents with setup
 
 `autocode setup` does this once for every coding agent it finds. In a terminal it lists
-Claude Code, Codex and Cursor where it finds them, says whether each already has
+Claude Code, Codex, Antigravity and Cursor where it finds them, says whether each already has
 AutoCode, then lists every change it would make and asks once before making any:
 
 - **Claude Code:** the skill in `~/.claude/skills/autocode` (`$CLAUDE_CONFIG_DIR/skills`
@@ -208,6 +208,10 @@ AutoCode, then lists every change it would make and asks once before making any:
   at user scope, through Claude Code's own `claude mcp add --scope user autocode -- autocode mcp`.
 - **Codex:** the skill in `~/.agents/skills/autocode`, the user skills folder Codex and other
   agents read, and the MCP server, through `codex mcp add autocode -- autocode mcp`.
+- **Antigravity:** the skill in `~/.gemini/config/skills/autocode` (nothing when an `autocode`
+  plugin in `~/.gemini/config/plugins` already carries it), and the MCP server in
+  `~/.gemini/config/mcp_config.json`, through `agy mcp add autocode -- autocode mcp` when `agy`
+  is on `PATH` or merged directly otherwise.
 - **Cursor:** the MCP server in `~/.cursor/mcp.json`, keeping every other entry there. A file
   that is not a JSON object is reported and left as it is.
 

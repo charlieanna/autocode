@@ -2529,7 +2529,9 @@ class SkillFileTests(unittest.TestCase):
         self.assertIn("autocode agent-step answer route-tester", text)
         # A headless agent set up from the skill met `agents`, which the skill did not name, and tried to import
         # autocode_agent_clients and to write the person's global Claude Code config (dogfood 2026-12-03).
-        self.assertIn("`agents`: whether Claude Code, Codex and Cursor already have AutoCode's skill", text)
+        self.assertIn(
+            "`agents`: whether Claude Code, Codex, Antigravity and Cursor already have AutoCode's skill", text
+        )
         self.assertIn("Do not run the `command` it lists or edit an agent's configuration yourself", text)
         self.assertIn("import AutoCode's Python modules", text)
         # The JSON fields the skill names are the ones setup prints.

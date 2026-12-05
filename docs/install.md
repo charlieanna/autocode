@@ -67,7 +67,7 @@ choice and reports the install or sign-in command needed before a task can start
 Kilo. It then asks which model and reasoning level each stage runs, with advice for each, and
 every task uses that choice; change it any time with `autocode stages choose`
 ([Choosing each stage's model](models.md#choosing-each-stages-model)). After that a task needs no flags.
-In a terminal, setup also lists the coding agents it finds (Claude Code, Codex, Cursor) and asks
+In a terminal, setup also lists the coding agents it finds (Claude Code, Codex, Antigravity, Cursor) and asks
 before adding AutoCode's skill and MCP server to them
 ([what it adds](agent-step.md#add-autocode-to-your-agents-with-setup)).
 

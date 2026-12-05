@@ -1277,7 +1277,7 @@ def all_checks(
 
 
 def agents_check(which=shutil.which, plan=None) -> Check:
-    """Whether the coding agents found here (Claude Code, Codex, Cursor) have AutoCode's skill and MCP
+    """Whether the coding agents found here (Claude Code, Codex, Antigravity, Cursor) have AutoCode's skill and MCP
     server (#4299). A missing one is a warning, never a failure: AutoCode runs without them, and only
     `autocode setup` adds them, after asking."""
     try:
@@ -1285,7 +1285,7 @@ def agents_check(which=shutil.which, plan=None) -> Check:
     except OSError as error:
         return Check("agents", WARN, f"the coding agents on this machine could not be checked: {error}")
     if not changes:
-        return Check("agents", OK, "no Claude Code, Codex or Cursor found; nothing to add AutoCode to")
+        return Check("agents", OK, "no Claude Code, Codex, Antigravity or Cursor found; nothing to add AutoCode to")
     detail = "; ".join(line[2:] for line in agent_clients.summary(changes).splitlines())
     if all(change.state == agent_clients.PRESENT for change in changes):
         return Check("agents", OK, detail)

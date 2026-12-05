@@ -8,7 +8,7 @@ runs. In a terminal, when neither OpenCode nor Kilo is installed, it asks which 
 with npm (OpenCode, the pinned containment-qualified release, is the first choice), or neither: the
 one question it asks before changing the machine; ``--install opencode|kilocode`` installs that hub without asking. It then offers each
 installed, signed-out backend's own sign-in, where a person connects ChatGPT, GLM, MiMo or an API
-key. In a terminal it then lists the coding agents found on this machine (Claude Code, Codex, Cursor)
+key. In a terminal it then lists the coding agents found on this machine (Claude Code, Codex, Antigravity, Cursor)
 and asks once whether to add AutoCode's skill and MCP server to them (autocode_agent_clients, #4299), so
 a person can ask for AutoCode by name in the agent they already use; nothing is written there without
 that answer. It then says which backend new runs will use and, in a terminal, offers to choose the
