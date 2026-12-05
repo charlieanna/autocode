@@ -32,6 +32,8 @@ except ImportError:
 VERSION = 1
 FRAMEWORKS = frozenset({"go", "node", "pytest", "unittest"})
 MAX_CAPTURE_BYTES = 2 * 1024 * 1024
+# The probe's capture holds one row per observed file (autocode_source_probe.MAX_RESULT_BYTES, #4560).
+MAX_RESULT_BYTES = 64 * 1024 * 1024
 PROBE_FILES = (
     "autocode_source_probe.py",
     "autocode_python_tests.py",
@@ -362,12 +364,12 @@ def assess(result, tree, workspace):
 def _capture(path, *, digest=None, root=None):
     path = Path(path)
     if digest is not None:
-        data = command_receipt.pinned_bytes(str(path), digest, root, limit=MAX_CAPTURE_BYTES)
+        data = command_receipt.pinned_bytes(str(path), digest, root, limit=MAX_RESULT_BYTES)
     else:
-        if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_CAPTURE_BYTES:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_RESULT_BYTES:
             raise ValueError("source-resolution capture is not a bounded regular file")
         data = path.read_bytes()
-    if len(data) > MAX_CAPTURE_BYTES:
+    if len(data) > MAX_RESULT_BYTES:
         raise ValueError("source-resolution capture is too large")
     value = json.loads(data)
     if not isinstance(value, dict):

@@ -585,6 +585,12 @@ existing admission (`autocode_source_binding.holds`). A blind spot is not eviden
 source came from outside the copy, and holding it paused ordinary Jest, Vitest, pytest and
 syntax-repair runs for the person, so only what the observer saw holds a proof.
 
+The observer reads every source and test file the command loads, however large the
+project; the probe's own time limit bounds its cost. A cap on file count or bytes made
+the size of a project one more blind spot: a Go module past 8 MB was never checked for a
+test naming the live workspace, and a Node or Python project with over 1,000 test files
+was not observed at all (#4560).
+
 A required test, root or source origin outside the owning copy makes the proof
 `UNVERIFIED`, before timeout, ownership, merged-suite, failed-name or exit-code
 judgment. The same hold applies to the original code, stability repeats,
