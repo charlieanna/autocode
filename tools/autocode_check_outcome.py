@@ -91,16 +91,20 @@ def classify(receipt) -> dict:
     """
     if not isinstance(receipt, dict):
         return _result(UNDETERMINED, INCOMPLETE_RECEIPT, "supervision receipt is missing: no run was recorded")
-    if reasons := source_binding.reasons({"run": receipt}):
-        return _result(UNDETERMINED, SOURCE_UNVERIFIED, "; ".join(reasons), _recorded_failures(receipt))
     if isinstance(receipt.get("suites"), list) and receipt["suites"]:
         parts = [classify(part) for part in receipt["suites"]]
+        if any(part["reason"] == SOURCE_UNVERIFIED for part in parts):
+            reasons = source_binding.reasons({"run": receipt})
+            detail = "; ".join(reasons) or next(p["detail"] for p in parts if p["reason"] == SOURCE_UNVERIFIED)
+            return _result(UNDETERMINED, SOURCE_UNVERIFIED, detail, _recorded_failures(receipt))
         failing = [part for part in parts if part["outcome"] == FAILED]
         if failing:
             return _result(FAILED, failed=[name for part in failing for name in part["failed"]])
         for index, part in enumerate(parts, 1):
             if part["outcome"] == UNDETERMINED:
                 return {**part, "detail": f"{part['detail']} (in part {index} of {len(parts)})"}
+        if reasons := source_binding.reasons({"run": receipt}):
+            return _result(UNDETERMINED, SOURCE_UNVERIFIED, "; ".join(reasons), _recorded_failures(receipt))
         return _result(PASSED)
     results = receipt.get("results") if isinstance(receipt.get("results"), dict) else None
     recorded = [str(name) for name in (results or {}).get("failed") or []]
@@ -155,6 +159,8 @@ def classify(receipt) -> dict:
                 detail = f"could not start its test runner (exit {exit_code})" + (f": {line}" if line else "")
                 public = None
             return {**_result(UNDETERMINED, RUNNER_NOT_STARTED, detail), "prerequisite": public}
+    if reasons := source_binding.reasons({"run": receipt}):
+        return _result(UNDETERMINED, SOURCE_UNVERIFIED, "; ".join(reasons), recorded)
     if exit_code != 0 or recorded:
         return _result(FAILED, failed=recorded)
     return _result(PASSED)

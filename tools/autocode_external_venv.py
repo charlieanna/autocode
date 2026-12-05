@@ -381,12 +381,20 @@ def python_in_tree(
     if bin_dir.name not in ("bin", "Scripts"):
         return raw
     venv_root = bin_dir.parent
+    unwrapped = False
+    while built := dependency_dirs.built_from(venv_root):
+        source_venv = Path(built).resolve()
+        if not source_venv.is_dir() or source_venv == venv_root:
+            break
+        venv_root = source_venv
+        unwrapped = True
+    upstream_exe = str(venv_root / bin_dir.name / exe.name) if unwrapped else raw
     if venv_root.is_relative_to(tree_path) or not (venv_root / "pyvenv.cfg").is_file():
-        return raw
+        return upstream_exe
     ws_path = Path(workspace).resolve() if workspace is not None else tree_path
     live_roots = _editable_live_roots(venv_root, tree_path, ws_path, extra_roots=extra_roots)
     if not _site_touches_live(venv_root, live_roots, tree_path):
-        return raw
+        return upstream_exe
     tree_lexical = Path(os.path.abspath(tree))
     key_input = json.dumps([str(venv_root), [str(p) for p in live_roots]], sort_keys=True).encode("utf-8")
     view = dependency_dirs.view_in(tree_lexical, "_external_venv", hashlib.sha256(key_input).hexdigest()[:12])
@@ -397,8 +405,56 @@ def python_in_tree(
     if not (view_python.is_file() or view_python.is_symlink()):
         view_python = view / bin_dir.name / "python"
     if not (view_python.is_file() or view_python.is_symlink()):
-        return raw
+        return upstream_exe
     return str(view_python)
+
+
+_EXT_VENV_REF = re.compile(
+    r"(?P<prefix>[^\s\"';&|()]*?/)?\.autocode/dependencies/_external_venv/(?P<key>[0-9a-f]+)/(?P<bin>bin|Scripts)/(?P<prog>[^\s\"';&|()]+)"
+)
+
+
+def tree_command(command: str, workspace: str | Path, tree: str | Path) -> str:
+    """Rewrite ``workspace`` paths in ``command`` to ``tree``, rebinding any workspace ``_external_venv`` view to ``tree``."""
+    ws_path, tree_str = Path(workspace), str(tree)
+    for root in dict.fromkeys((str(ws_path.resolve()), str(ws_path))):
+        command = command.replace(root, tree_str)
+    if ".autocode/dependencies/_external_venv/" not in command:
+        return command
+    tree_prefixes = {f"{p.rstrip('/')}/" for p in (tree_str, str(Path(tree).resolve()))} | {"./", ""}
+    resolved_bins: dict[tuple[str, str], str | None] = {}
+
+    def _replace(match: re.Match[str]) -> str:
+        prefix = match.group("prefix") or ""
+        if prefix not in tree_prefixes:
+            return match.group(0)
+        key, bin_name, prog = match.group("key"), match.group("bin"), match.group("prog")
+        cache_key = (key, bin_name)
+        if cache_key not in resolved_bins:
+            ws_view = ws_path / dependency_dirs.VIEWS / "_external_venv" / key
+            upstream = ws_view
+            while built := dependency_dirs.built_from(upstream):
+                cand = Path(built).resolve()
+                if not cand.is_dir() or cand == upstream:
+                    break
+                upstream = cand
+            py = next(
+                (
+                    p
+                    for name in ("python", "python3", "python.exe")
+                    if (p := upstream / bin_name / name).is_file() or p.is_symlink()
+                ),
+                None,
+            )
+            bound = python_in_tree(py, tree, workspace=ws_path) if py is not None and upstream != ws_view else None
+            resolved_bins[cache_key] = str(Path(bound).parent) if bound else None
+        target_bin = resolved_bins[cache_key]
+        if not target_bin:
+            return match.group(0)
+        target = Path(target_bin) / prog
+        return str(target) if target.is_file() or target.is_symlink() else match.group(0)
+
+    return _EXT_VENV_REF.sub(_replace, command)
 
 
 def command_in_tree(

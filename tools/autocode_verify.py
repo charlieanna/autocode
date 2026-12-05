@@ -1687,8 +1687,7 @@ def check_in_tree(
     workspace, run_dir = Path(workspace), Path(run_dir)
     suite = source_binding.runner(run_suite, workspace)
     # A command naming the workspace's absolute path runs against the copy, never the workspace.
-    for root in dict.fromkeys((str(workspace.resolve()), str(workspace))):
-        command = command.replace(root, str(tree))
+    command = external_venv.tree_command(command, workspace, tree)
     framework = command_framework(command) or package_scope.recognize(command, command_framework)
     if framework is None and check_kind in ("full_suite", "named_regression", "named_guard"):
         # The project's runner holds the check to per-test results only when, run this way, it

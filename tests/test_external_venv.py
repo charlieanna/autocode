@@ -212,6 +212,8 @@ class ExternalVenvCustodyTests(unittest.TestCase):
         (task_wt / "tests" / "test_number.py").write_text(
             "import unittest\nfrom humanize_demo import intcomma\n\n"
             "class NumberTests(unittest.TestCase):\n"
+            "    def test_small(self):\n"
+            "        self.assertEqual('42', intcomma(42))\n\n"
             "    def test_large(self):\n"
             "        self.assertEqual('1,000,000', intcomma(1000000))\n",
             encoding="utf-8",
@@ -271,6 +273,79 @@ class ExternalVenvCustodyTests(unittest.TestCase):
         )
         self.assertIn(str(main_venv.resolve()), discovered["read_roots"])
         self.assertNotIn(str(main_checkout.resolve()), discovered["read_roots"])
+
+        # Scratch trees (write_acceptance_tests preflight, non-suite check_in_tree commands, relative _external_venv
+        # commands, plan_base_guards, and full regression proof) must materialize their own tree-bound venv view
+        # rather than rewriting `<task_wt>/.autocode/dependencies/_external_venv/<key>` to a missing `<tree>/...` path
+        # or leaking live `task_wt` source into a base-commit tree.
+        import autocode_plan_base_guards as plan_base_guards
+
+        base_rev = subprocess.run(
+            ["git", "-C", str(task_wt), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+        preflight = verify.scratch_run(
+            task_wt,
+            self.home / "acceptance-preflight",
+            tests=["tests/test_number.py"],
+            command=check_cmd,
+            acceptance_preflight=True,
+        )
+        self.assertEqual("", preflight["error"], preflight)
+        self.assertIn("tests.test_number.NumberTests.test_large", preflight["results"]["passed"])
+
+        rel_py = str(Path(resolved).relative_to(task_wt))
+        for raw_cmd in (
+            f"{resolved} -c \"import humanize_demo; assert humanize_demo.intcomma(1000000) == '1,000,000'\"",
+            f"{rel_py} -c \"import humanize_demo; assert humanize_demo.intcomma(1000000) == '1,000,000'\"",
+        ):
+            probe = verify.scratch_run(task_wt, self.home / "non-suite-probe", command=raw_cmd)
+            self.assertEqual((0, ""), (probe["exit_code"], probe["error"]), probe)
+
+        # On base commit number.py is unfixed, so a guard asserting comma formatting on base must be observed as
+        # failing on base rather than silently returning [] on exit 127 or leaking live `task_wt` source.
+        candidate_test = (task_wt / "tests" / "test_number.py").read_text(encoding="utf-8")
+        subprocess.run(
+            ["git", "-C", str(task_wt), "checkout", "--", "src/humanize_demo/number.py", "tests/test_number.py"],
+            check=True,
+        )
+        (task_wt / "tests" / "test_guard_fail.py").write_text(
+            "import unittest\nfrom humanize_demo import intcomma\n\n"
+            "class GuardFailTests(unittest.TestCase):\n"
+            "    def test_already_formatted(self):\n"
+            "        self.assertEqual('1,000,000', intcomma(1000000))\n",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            ["git", "-C", str(task_wt), "-c", "user.name=t", "-c", "user.email=t@e", "add", "tests/test_guard_fail.py"],
+            check=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(task_wt), "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "base-guard"],
+            check=True,
+        )
+        base_with_guard = subprocess.run(
+            ["git", "-C", str(task_wt), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+        (task_wt / "src" / "humanize_demo" / "number.py").write_text(
+            "def intcomma(value: int) -> str:\n    return f'{value:,}'\n",
+            encoding="utf-8",
+        )
+        (task_wt / "tests" / "test_number.py").write_text(candidate_test, encoding="utf-8")
+        observed = plan_base_guards.observe(
+            {**state, "base_commit": base_with_guard},
+            {"acceptance_criteria": [{"id": "G1", "verification_method": "guard: test_already_formatted"}]},
+        )
+        self.assertEqual(["G1"], [row["id"] for row in observed], observed)
+
+        proof = verify.verify(
+            task_wt,
+            base_rev,
+            self.home / "full-proof-4529",
+            framework=verify.command_framework(check_cmd),
+            suite_command=check_cmd,
+        )
+        self.assertEqual("PASS", proof["verdict"], proof)
+        self.assertIn("tests.test_number.NumberTests.test_large", proof["fail_to_pass"])
 
 
 if __name__ == "__main__":

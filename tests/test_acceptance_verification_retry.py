@@ -1311,3 +1311,20 @@ class AcceptanceVerificationRetryTests(unittest.TestCase):
         need = run_view.needs(self.state)
         self.assertEqual("--resume-paused", need["action"])
         self.assertIn("retained report", need["guidance"])
+
+    def test_runner_not_started_is_not_masked_by_unverified_source_binding(self):
+        self.candidate.return_value = {
+            **self.not_started(),
+            "exit_code": 127,
+            "tail": "/bin/sh: /missing/python: No such file or directory",
+            "source_binding_required": True,
+            "source_binding": {
+                "status": "unverified",
+                "reason": "the source-resolution probe did not complete normally; source-resolution capture is not a bounded regular file",
+            },
+        }
+        self.apply(acceptance.STAGE, self.state, self.value, self.record, self.workspace)
+        self.assertEqual("PAUSED_ACCEPTANCE_TESTS", self.state["status"])
+        self.assertEqual(retry.RUNNER_NOT_STARTED, self.state[acceptance.KEY][retry.KEY]["kind"])
+        self.assertIn("exit 127", self.state["stop_reason"])
+        self.assertNotIn("source-resolution probe", self.state["stop_reason"])
