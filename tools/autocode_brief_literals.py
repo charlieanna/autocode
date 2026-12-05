@@ -64,14 +64,21 @@ def literals(texts, *, protected_locations=()) -> list[str]:
 
 
 def template(literal: str) -> re.Pattern | None:
-    """A pattern that a filled-in ``literal`` matches, or None when it has no placeholder or alternation."""
+    """A pattern that a filled-in ``literal`` matches, or None when it has no placeholder or alternation.
+
+    A placeholder takes one or more words. Placeholders with only spaces between them (`CREATE INDEX IF NOT EXISTS`)
+    match a span of at least that many words however they share it, so every one but the last in such a run takes a
+    single word: the same strings match, without trying each way to split the words among them, which kept a runner
+    at 100% CPU on one SQL literal (2026-12-04)."""
+    tokens = [(match.lastgroup, match.group()) for match in TOKEN.finditer(literal)]
     parts, variable = [], False
-    for match in TOKEN.finditer(literal):
-        kind, token = match.lastgroup, match.group()
+    for index, (kind, token) in enumerate(tokens):
         if kind == "alternation":
             parts.append("(?:" + "|".join(re.escape(part) for part in token.split("|")) + ")")
         elif kind == "placeholder":
-            parts.append(r"\S(?:.*?\S)?")
+            adjacent = tokens[index + 1 : index + 3]
+            run = [name for name, _ in adjacent] == ["space", "placeholder"]
+            parts.append(r"\S+" if run else r"\S(?:.*?\S)?")
         else:
             parts.append(r"\s+" if kind == "space" else re.escape(token))
         variable = variable or kind in ("alternation", "placeholder")
