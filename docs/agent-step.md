@@ -14,7 +14,7 @@ integrations do this, with the same operations:
 | Every project's runs, finished ones with `show all`, to find a task from an earlier conversation (reads only) | `runs [--show active\|needs\|all]` | `autocode_runs` |
 | Where the run stands (reads only), waiting up to a limit for its next stop | `status [--full] [--wait SECONDS]` | `autocode_status` |
 | Pass on your decision, or continue | `answer`, `approve`, `revise`, `continue`, `follow-up` | `autocode_respond` |
-| Pause a working run, or resume one you paused | `pause [--now]`, `resume` | `autocode_respond` (`pause`, `stop_now`, `resume`) |
+| Pause a working run, or resume a paused run | `pause [--now]`, `resume [--max-seconds SECONDS \| --max-milestone-seconds SECONDS] [--expected-recovery-token TOKEN]` | `autocode_respond` (`pause`, `stop_now`, `resume`) |
 | What the run has changed so far, as a diff (reads only) | `changes [--working]` | `autocode_changes` |
 | Open or update a finished run's pull request | `pr` | `autocode_respond` (`open_pr`) |
 | The completed run's evidence report | `evidence [--markdown]` | `autocode_evidence` |
@@ -40,8 +40,9 @@ directory, request ids, hashes and the contract diff that `autocode --show-goal`
 there and in `status --full` (#4363). The agent shows you these at each stop.
 
 The summary's `token` is the token the stop's step takes, whichever the stop (`needs.token`
-for an approval, `needs.resolver_token` for an answer, or `needs.job_retry_token` when a stopped
-workflow job carries `needs.route`), and `token_variable` names the
+for an approval, `needs.resolver_token` for an answer, `needs.job_retry_token` when a stopped
+workflow job carries `needs.route`, or `recovery.token` when a recovery-bound `resume` such as
+`PAUSED_TIME_LIMIT` or `PAUSED_MILESTONE_BUDGET` takes `AUTOCODE_EXPECTED_RECOVERY_TOKEN`), and `token_variable` names the
 environment variable a `-` reads it from; both are null while the run works or needs no token.
 `answer` also takes `QUESTION_ID=TEXT` and `--resolver-token` or `--job-retry-token`, the shapes the view's
 `next_command` writes; `approve` accepts either positional `TOKEN` or `--token TOKEN`
@@ -76,9 +77,12 @@ environment variable a `-` reads it from; both are null while the run works or n
   while the run works, and only when you ask: it takes the pause the status view
   offers (`pause.next_command`, or its `stop_now`). The current step finishes and is saved (or, with `stop_now`, ends now), then
   the run stops at `PAUSED_INTERVENTION`.
-- **Resume** (`resume`) works only at a pause you asked for (`needs.kind` `resume`
-  with `confirmation_required` false), when you say so. A pause whose cause you
-  must settle first (a budget, a recovery) is refused with its command.
+- **Resume** (`resume`) works at a resumable `PAUSED_INTERVENTION` or `PAUSED_INVALID_OUTPUT`
+  pause whose `next_command` resumes the run, and at `PAUSED_TIME_LIMIT` or
+  `PAUSED_MILESTONE_BUDGET` when given `--max-seconds SECONDS` or `--max-milestone-seconds SECONDS`
+  (MCP `max_seconds` or `max_milestone_seconds`) with `--expected-recovery-token TOKEN` (or `--token TOKEN`;
+  `-` reads `AUTOCODE_EXPECTED_RECOVERY_TOKEN`, MCP `token` or `expected_recovery_token`). Any other
+  pause is refused with its command.
 - **A follow-up** (`follow_up`) works only once the run has finished: your next
   request is planned and approved like the first, on the same branch.
 - **A pull request** (`open_pr`) works only for a finished run whose view offers

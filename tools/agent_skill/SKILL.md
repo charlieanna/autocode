@@ -33,7 +33,7 @@ Each step prints one JSON summary of the run: `run_dir`, `working`, `status`,
 working run offers), `pull_request` (a finished run's pull request step),
 `second_vendor` (when a second vendor checks the run, with its `line` to report
 once to the person), `token`
-(the token the stop's step takes, for an answer or an approval alike, with `token_variable`,
+(the token the stop's step takes, for an answer, an approval or a recovery-bound resume alike, with `token_variable`,
 the variable a `-` reads it from), and `plan` while a plan waits for approval. A step that is
 refused exits 1 and says why on stderr. Run steps from the repository root, or
 add `--workspace PATH`. After a start, each later step passes the `run_dir` the
@@ -333,12 +333,15 @@ Then, by `needs.kind`:
   autocode agent-step continue
   ```
 
-- `resume` after a pause the person asked for (`status` `PAUSED_INTERVENTION`,
-  `needs.confirmation_required` false): resume only when the person says to.
-  Any other `resume` (`confirmation_required` true or omitted) is the person's, below.
+- `resume` at a resumable pause (`PAUSED_INTERVENTION` or `PAUSED_INVALID_OUTPUT`
+  whose `next_command` resumes the run, or `PAUSED_TIME_LIMIT` / `PAUSED_MILESTONE_BUDGET`
+  extended with `--max-seconds SECONDS` or `--max-milestone-seconds SECONDS` and
+  `--expected-recovery-token TOKEN` from `token`): resume only when the person asks
+  (or within authorized active-time recovery). Any other `resume` is the person's, below.
 
   ```sh
   autocode agent-step resume
+  autocode agent-step resume --max-seconds SECONDS --expected-recovery-token TOKEN
   ```
 
 - A pause whose `explanation` names `--feedback` to revise the plan or record a

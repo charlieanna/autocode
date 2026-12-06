@@ -356,6 +356,92 @@ class ProtocolTests(unittest.TestCase):
         assign_model.assert_called_once_with("acceptance_tester", "agy:gemini-4-neon", job_retry_token="jr:mcp-1")
         retry_job.assert_called_once_with("jr:mcp-2")
 
+    def test_respond_resume_supports_token_bound_time_limits_and_resumable_pauses(self):
+        saved_dir = self.workspace / ".autocode" / "runs" / "r-budget"
+        saved_dir.mkdir(parents=True)
+        (saved_dir / "state.json").write_text(json.dumps({"workspace": str(self.workspace)}), encoding="utf-8")
+        running = {"status": "RUNNING", "done": False, "needs": {"kind": "continue"}}
+        time_paused = {
+            "status": "PAUSED_TIME_LIMIT",
+            "done": False,
+            "next_command": (
+                "AUTOCODE_EXPECTED_RECOVERY_TOKEN=recovery-v1:mcp "
+                "autocode --run-dir R --workspace W --resume-paused --max-seconds N --expected-recovery-token -"
+            ),
+            "needs": {
+                "kind": "resume",
+                "confirmation_required": True,
+                "command_inputs": [{"id": "max_seconds", "flag": "--max-seconds", "minimum": 43201, "maximum": 999999}],
+            },
+            "recovery": {"token": "recovery-v1:mcp"},
+        }
+        milestone_paused = {
+            "status": "PAUSED_MILESTONE_BUDGET",
+            "done": False,
+            "next_command": (
+                "AUTOCODE_EXPECTED_RECOVERY_TOKEN=recovery-v1:ms "
+                "autocode --run-dir R --workspace W --resume-paused --max-milestone-seconds N --expected-recovery-token -"
+            ),
+            "needs": {
+                "kind": "resume",
+                "confirmation_required": True,
+                "command_inputs": [
+                    {
+                        "id": "max_milestone_seconds",
+                        "flag": "--max-milestone-seconds",
+                        "minimum": 5401,
+                        "maximum": 999999,
+                    }
+                ],
+            },
+            "recovery": {"token": "recovery-v1:ms"},
+        }
+        invalid_output = {
+            "status": "PAUSED_INVALID_OUTPUT",
+            "done": False,
+            "next_command": "autocode --run-dir R --workspace W --resume-paused",
+            "needs": {"kind": "resume", "confirmation_required": True},
+        }
+        self.server.step.spawn = agent_step.in_process
+        with (
+            mock.patch.object(agent_step.taskrun.TaskRun, "status", side_effect=[time_paused, running, running]),
+            mock.patch.object(agent_step.taskrun.TaskRun, "resume_paused", return_value=running) as resume,
+            mock.patch.object(agent_step.taskrun.TaskRun, "advance_until_input", return_value=running),
+        ):
+            reply = self.call(
+                "autocode_respond",
+                action="resume",
+                max_seconds=86400,
+                expected_recovery_token="recovery-v1:mcp",
+            )
+        self.assertFalse(reply.get("isError"), reply)
+        resume.assert_called_once_with(max_seconds=86400, expected_recovery_token="recovery-v1:mcp")
+
+        with (
+            mock.patch.object(agent_step.taskrun.TaskRun, "status", side_effect=[milestone_paused, running, running]),
+            mock.patch.object(agent_step.taskrun.TaskRun, "resume_paused", return_value=running) as resume,
+            mock.patch.object(agent_step.taskrun.TaskRun, "advance_until_input", return_value=running),
+        ):
+            reply = self.call("autocode_respond", action="resume", max_milestone_seconds=10800, token="recovery-v1:ms")
+        self.assertFalse(reply.get("isError"), reply)
+        resume.assert_called_once_with(max_milestone_seconds=10800, expected_recovery_token="recovery-v1:ms")
+
+        with (
+            mock.patch.object(agent_step.taskrun.TaskRun, "status", side_effect=[invalid_output, running, running]),
+            mock.patch.object(agent_step.taskrun.TaskRun, "resume_paused", return_value=running) as resume,
+            mock.patch.object(agent_step.taskrun.TaskRun, "advance_until_input", return_value=running),
+        ):
+            reply = self.call("autocode_respond", action="resume")
+        self.assertFalse(reply.get("isError"), reply)
+        resume.assert_called_once_with()
+
+        with mock.patch.object(agent_step.taskrun.TaskRun, "status", return_value=time_paused):
+            missing = self.call("autocode_respond", action="resume", max_seconds=86400)
+            self.assertTrue(missing["isError"])
+            self.assertIn("recovery token", missing["content"][0]["text"])
+            bad_type = self.call("autocode_respond", action="resume", max_seconds=True, token="recovery-v1:mcp")
+            self.assertTrue(bad_type["isError"])
+
     def test_one_call_waits_less_than_a_clients_tool_limit_whatever_it_asks(self):
         # #4360: an agent asked for 100 seconds, Claude Code ended the call at 60 and the agent misread the run.
         for asked, waited in ((0, 0), (20, 20), (100, mcp.MAX_CALL_WAIT_SECONDS), (3600, mcp.MAX_CALL_WAIT_SECONDS)):

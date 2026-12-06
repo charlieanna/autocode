@@ -49,6 +49,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -109,6 +110,12 @@ OPERATIONAL_SCOPES = ("blocker", "operational_exhaustion")
 APPROVE_TOKEN_VARIABLE = "AUTOCODE_APPROVE_GOAL_TOKEN"
 RESOLVER_TOKEN_VARIABLE = "AUTOCODE_RESOLVER_TOKEN"
 JOB_RETRY_TOKEN_VARIABLE = "AUTOCODE_JOB_RETRY_TOKEN"
+EXPECTED_RECOVERY_TOKEN_VARIABLE = "AUTOCODE_EXPECTED_RECOVERY_TOKEN"
+TIME_BUDGET_FLAGS = {
+    "PAUSED_TIME_LIMIT": ("max_seconds", "--max-seconds"),
+    "PAUSED_MILESTONE_BUDGET": ("max_milestone_seconds", "--max-milestone-seconds"),
+    "PAUSED_MILESTONE_TIME_LIMIT": ("max_milestone_seconds", "--max-milestone-seconds"),
+}
 # Which runs runs() lists, and the `autocode runs` flag that selects them (docs/cli.md).
 SHOWN = {"active": ("--active",), "needs": ("--needs",), "all": ()}
 # What `autocode verify --producer` names: a tool, or the person (autocode_change_review.PRODUCERS; a test
@@ -244,6 +251,8 @@ class AgentStep:
         text: str | None = None,
         answers: dict[str, str] | None = None,
         context: str | None = None,
+        max_seconds: int | None = None,
+        max_milestone_seconds: int | None = None,
         run_dir: str | Path | None = None,
         wait: float = 0,
     ) -> dict:
@@ -255,13 +264,22 @@ class AgentStep:
         ``revise_plan`` takes the person's requested changes as ``text`` and drafts a revised plan for a
         new approval; ``follow_up`` takes the next change the person asks a finished run for as ``text``.
         ``answer`` takes one answer (``question_id``, ``text``), ``answers`` (question id to the person's
-        answer), or both, all under the one token. ``open_pr`` pushes a done run's branch and opens, or
+        answer), or both, all under the one token. ``resume`` resumes a resumable intervention or invalid-output
+        pause, or extends ``PAUSED_TIME_LIMIT`` / ``PAUSED_MILESTONE_BUDGET`` when given ``max_seconds`` or
+        ``max_milestone_seconds`` with ``recovery.token``. ``open_pr`` pushes a done run's branch and opens, or
         updates, its draft pull request: the view's own ``pull_request`` step, when the person asks for it.
         """
         if action not in ACTIONS:
             raise StepError(f"action must be one of {', '.join(ACTIONS)}, not {action!r}")
         if context is not None and action != "follow_up":
             raise StepError("context applies only to start or follow_up")
+        if (max_seconds is not None or max_milestone_seconds is not None) and action != "resume":
+            raise StepError("max_seconds and max_milestone_seconds apply only to resume")
+        if max_seconds is not None and max_milestone_seconds is not None:
+            raise StepError("pass at most one of max_seconds or max_milestone_seconds")
+        for name, value in (("max_seconds", max_seconds), ("max_milestone_seconds", max_milestone_seconds)):
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
+                raise StepError(f"{name} must be a positive integer")
         context = _context(context)
         wait = _wait(wait)
         run = self._run(run_dir)
@@ -337,7 +355,66 @@ class AgentStep:
             answered = _decide(lambda: run.answer_many(given, resolver_token=token))
             if (answered.get("needs") or {}).get("kind") != "continue":
                 return self._summary(run, answered)  # the questions left, under a new token, or another stop
-        self._launch(run.run_dir, {"operation": "resume" if action == "resume" else "advance"})
+        elif action == "resume":
+            expected_token = (view.get("recovery") or {}).get("token")
+            expected_token = expected_token if isinstance(expected_token, str) and expected_token else None
+            if (budget_pause := _time_budget_pause(view)) is not None:
+                field_name, flag_name = budget_pause
+                other_value = max_milestone_seconds if field_name == "max_seconds" else max_seconds
+                chosen = max_seconds if field_name == "max_seconds" else max_milestone_seconds
+                pause_name = (view.get("needs") or {}).get("pause_origin") or view.get("status")
+                if other_value is not None or chosen is None:
+                    raise StepError(
+                        f"Resuming {pause_name} requires {flag_name} SECONDS and "
+                        f"--expected-recovery-token TOKEN (reads {EXPECTED_RECOVERY_TOKEN_VARIABLE} when '-')"
+                    )
+                rows = (view.get("needs") or {}).get("command_inputs") or ()
+                row = rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else {}
+                minimum, maximum = row.get("minimum"), row.get("maximum")
+                if type(minimum) is int and chosen < minimum:
+                    raise StepError(f"{flag_name} must be at least {minimum} seconds, not {chosen}")
+                if type(maximum) is int and chosen > maximum:
+                    raise StepError(f"{flag_name} must be at most {maximum} seconds, not {chosen}")
+                if not token:
+                    raise StepError(
+                        f"Resuming {pause_name} requires the current recovery token "
+                        f"(--expected-recovery-token TOKEN or '-', reading {EXPECTED_RECOVERY_TOKEN_VARIABLE})"
+                    )
+                if expected_token is not None and token != expected_token:
+                    raise StepError(
+                        "This recovery token does not match the current saved pause; "
+                        "read status again and pass its current token"
+                    )
+                resume_request: dict[str, Any] = {
+                    "operation": "resume",
+                    field_name: chosen,
+                    "expected_recovery_token": token,
+                }
+            else:
+                if max_seconds is not None or max_milestone_seconds is not None:
+                    raise StepError(
+                        "max_seconds and max_milestone_seconds apply only when resuming "
+                        "PAUSED_TIME_LIMIT or PAUSED_MILESTONE_BUDGET"
+                    )
+                resumable = _resumable_command(view) or {"retry_report": None, "needs_recovery_token": False}
+                if resumable["needs_recovery_token"] and not token:
+                    raise StepError(
+                        "This pause requires the current recovery token "
+                        f"(--expected-recovery-token TOKEN or '-', reading {EXPECTED_RECOVERY_TOKEN_VARIABLE})"
+                    )
+                if token is not None and expected_token is not None and token != expected_token:
+                    raise StepError(
+                        "This recovery token does not match the current saved pause; "
+                        "read status again and pass its current token"
+                    )
+                resume_request = {
+                    "operation": "resume",
+                    **({"retry_report": resumable["retry_report"]} if resumable["retry_report"] else {}),
+                    **({"expected_recovery_token": token} if token else {}),
+                }
+            self._launch(run.run_dir, resume_request)
+            return self._settled(run.run_dir, wait)
+        self._launch(run.run_dir, {"operation": "advance"})
         return self._settled(run.run_dir, wait)
 
     def changes(self, run_dir: str | Path | None = None, *, working: bool = False) -> dict:
@@ -750,13 +827,20 @@ class AgentStep:
         # plan's needs.token, answer takes needs.resolver_token (or needs.job_retry_token when a stopped workflow
         # job asks needs.route, #4523). token_variable is where '-' reads it from.
         need = view.get("needs") or {}
+        resumable = _resumable_command(view)
+        recovery_token = (view.get("recovery") or {}).get("token")
+        recovery_token = recovery_token if isinstance(recovery_token, str) and recovery_token else None
         token, variable = (
             (need.get("token"), APPROVE_TOKEN_VARIABLE)
             if need.get("kind") == "approve_plan"
+            else (recovery_token, EXPECTED_RECOVERY_TOKEN_VARIABLE)
+            if _time_budget_pause(view) is not None
             else (need.get("resolver_token"), RESOLVER_TOKEN_VARIABLE)
             if need.get("kind") == "answer"
             else (need.get("job_retry_token"), JOB_RETRY_TOKEN_VARIABLE)
             if _job_route(need)
+            else (recovery_token, EXPECTED_RECOVERY_TOKEN_VARIABLE)
+            if resumable and resumable["needs_recovery_token"]
             else (None, None)
         )
         summary.update(token=token or None, token_variable=variable if token else None)
@@ -881,6 +965,77 @@ def _job_route(need: dict) -> dict | None:
     return route if isinstance(route, dict) and isinstance(route.get("role"), str) and route["role"] else None
 
 
+def _time_budget_pause(view: dict) -> tuple[str, str] | None:
+    """``(field, flag)`` when ``view`` holds a run or milestone active-time limit pause, else None."""
+    need = view.get("needs") or {}
+    if (
+        view.get("done")
+        or not need
+        or need.get("new_run_required")
+        or need.get("edit_required")
+        or need.get("resume_unavailable")
+        or need.get("abandon_stage")
+        or need.get("route")
+    ):
+        return None
+    pause = need.get("pause_origin") if need.get("resolver_scope") == "operational_exhaustion" else view.get("status")
+    if pause not in TIME_BUDGET_FLAGS and view.get("status") in TIME_BUDGET_FLAGS:
+        pause = view.get("status")
+    return TIME_BUDGET_FLAGS.get(pause) if isinstance(pause, str) else None
+
+
+def _resumable_command(view: dict) -> dict[str, Any] | None:
+    """Resume kwargs when ``view`` is a resumable requested, intervention or invalid-output pause, else None."""
+    need = view.get("needs") or {}
+    if (
+        view.get("done")
+        or need.get("kind") != "resume"
+        or need.get("new_run_required")
+        or need.get("edit_required")
+        or need.get("resume_unavailable")
+        or need.get("abandon_stage")
+    ):
+        return None
+    if need.get("confirmation_required") is False:
+        command = view.get("next_command")
+        needs_token = isinstance(command, str) and "--expected-recovery-token" in command
+        return {"retry_report": None, "needs_recovery_token": needs_token}
+    if view.get("status") not in ("PAUSED_INTERVENTION", "PAUSED_INVALID_OUTPUT"):
+        return None
+    command = view.get("next_command")
+    if not isinstance(command, str) or not command.strip():
+        return None
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return None
+    while words and words[0] != "autocode" and re.match(r"[A-Za-z_][A-Za-z0-9_]*=", words[0]):
+        words.pop(0)
+    if words[:1] != ["autocode"]:
+        return None
+    argv = words[1:]
+    for flag in ("--run-dir", "--workspace"):
+        if flag in argv:
+            idx = argv.index(flag)
+            if idx + 1 >= len(argv):
+                return None
+            del argv[idx : idx + 2]
+    needs_token = False
+    if argv[-2:] == ["--expected-recovery-token", "-"]:
+        needs_token = True
+        argv = argv[:-2]
+    if argv == ["--resume-paused"]:
+        return {"retry_report": None, "needs_recovery_token": needs_token}
+    if (
+        view.get("status") == "PAUSED_INVALID_OUTPUT"
+        and len(argv) == 3
+        and argv[:2] == ["--resume-paused", "--retry-report"]
+        and argv[2]
+    ):
+        return {"retry_report": argv[2], "needs_recovery_token": needs_token}
+    return None
+
+
 def _revises_plan(view: dict) -> bool:
     """Whether ``view`` offers ``revise_plan``: a plan waiting for approval, or a stop whose chat input
     offers ``--feedback`` to revise the plan (#4496)."""
@@ -919,7 +1074,7 @@ def _stop_hint(view: dict) -> str:
             "Show them the status; their answer goes in with the `answer` step "
             "(the MCP `autocode_respond` action answer)."
         )
-    if kind == "resume" and need.get("confirmation_required") is False:
+    if _resumable_command(view) is not None or _time_budget_pause(view) is not None:
         return (
             "Show them the status; resuming goes in with the `resume` step on their word "
             "(the MCP `autocode_respond` action resume)."
@@ -947,10 +1102,11 @@ def _not_now(view: dict, action: str) -> str | None:
         return explanation
     if action in ("open_pr", "follow_up"):
         return f"{action} is for a finished run; this one is still in progress: {_stop_hint(view)}"
-    if action == "resume" and kind == "resume":
-        if need.get("confirmation_required") is False:
-            return None  # a plain resume of a clean requested pause, which the person asks for
-        return f"This pause needs the person to settle its cause before it resumes. {_stop_hint(view)}"
+    if action == "resume":
+        if _time_budget_pause(view) is not None or _resumable_command(view) is not None:
+            return None
+        if kind == "resume":
+            return f"This pause needs the person to settle its cause before it resumes. {_stop_hint(view)}"
     if (
         action != "revise_plan"
         and kind == action
@@ -1048,7 +1204,12 @@ def drive(request_path: Path) -> int:
         else:
             run = step._task_run(run_dir)
             if request.get("operation") == "resume":
-                run.resume_paused()
+                resume_kwargs = {
+                    key: request[key]
+                    for key in ("max_seconds", "max_milestone_seconds", "expected_recovery_token", "retry_report")
+                    if request.get(key) is not None
+                }
+                run.resume_paused(**resume_kwargs)
             elif request.get("operation") == "retry_job":
                 run.retry_job(request["job_retry_token"])
         run.advance_until_input()
@@ -1267,7 +1428,28 @@ def parser() -> argparse.ArgumentParser:
     proceed = step("continue", help="continue a run that needs nothing from anyone")
     pause = step("pause", help="pause the working run after its current step, as the person asked")
     pause.add_argument("--now", action="store_true", help="end the running step now instead (the view's stop_now)")
-    resume = step("resume", help="resume a run the person paused, as the person asked")
+    resume = step("resume", help="resume a paused run, extending a time cap when authorized")
+    resume.add_argument(
+        "--max-seconds",
+        type=int,
+        metavar="SECONDS",
+        help="new total active-time limit in seconds when resuming PAUSED_TIME_LIMIT",
+    )
+    resume.add_argument(
+        "--max-milestone-seconds",
+        type=int,
+        metavar="SECONDS",
+        help="new milestone active-time limit in seconds when resuming PAUSED_MILESTONE_BUDGET",
+    )
+    resume.add_argument(
+        "--token",
+        "--expected-recovery-token",
+        dest="token",
+        help=(
+            "recovery.token (the summary's token) for a recovery-bound resume; "
+            f"'-' reads {EXPECTED_RECOVERY_TOKEN_VARIABLE}"
+        ),
+    )
     step("pr", help="push a finished run's branch and open or update its draft pull request, as asked")
     changes = step("changes", help="what the run has changed so far, as a diff (reads only)")
     changes.add_argument("--working", action="store_true", help="what the running Builder has changed so far")
@@ -1401,7 +1583,16 @@ def main(argv: list[str] | None = None, *, step_type: Callable[..., AgentStep] =
         elif arguments.step == "pause":
             result = step.respond("stop_now" if arguments.now else "pause", wait=arguments.wait)
         elif arguments.step == "resume":
-            result = step.respond("resume", wait=arguments.wait)
+            recovery_token = (
+                _token(arguments.token, EXPECTED_RECOVERY_TOKEN_VARIABLE) if arguments.token is not None else None
+            )
+            result = step.respond(
+                "resume",
+                token=recovery_token,
+                max_seconds=arguments.max_seconds,
+                max_milestone_seconds=arguments.max_milestone_seconds,
+                wait=arguments.wait,
+            )
         elif arguments.step == "runs":
             result = step.runs(arguments.show)
         elif arguments.step == "pr":

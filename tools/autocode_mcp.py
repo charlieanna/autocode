@@ -243,8 +243,10 @@ TOOLS: tuple[dict[str, Any], ...] = (
         "assigns the model and retries the job). continue: only when needs.kind is continue. "
         "follow_up: the person's next request to a finished run, as text; it is planned on the same branch. "
         "pause: while the run works, when the person asks to pause it after the current step; stop_now: the "
-        "same pause, also ending the running step. resume: only when the person asks to resume a run they "
-        "paused (needs.kind resume). open_pr: only when the person asks for a pull request of a finished run "
+        "same pause, also ending the running step. resume: when resuming a paused run at PAUSED_INTERVENTION "
+        "or a resumable PAUSED_INVALID_OUTPUT, or extending PAUSED_TIME_LIMIT / PAUSED_MILESTONE_BUDGET with "
+        "max_seconds or max_milestone_seconds and token / expected_recovery_token. open_pr: only when the person "
+        "asks for a pull request of a finished run "
         "that offers pull_request; it pushes the run's branch and opens or updates its draft pull request, and "
         "merges nothing. Every other stop is refused with the command the person runs.",
         "inputSchema": {
@@ -252,6 +254,20 @@ TOOLS: tuple[dict[str, Any], ...] = (
             "properties": {
                 "action": {"type": "string", "enum": list(agent_step.ACTIONS)},
                 "token": {"type": "string", "description": "From the view the person decided on."},
+                "expected_recovery_token": {
+                    "type": "string",
+                    "description": "resume: recovery token from the view (token when token_variable is AUTOCODE_EXPECTED_RECOVERY_TOKEN).",
+                },
+                "max_seconds": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "resume at PAUSED_TIME_LIMIT: new total active-time limit in seconds, bound to token / expected_recovery_token.",
+                },
+                "max_milestone_seconds": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "resume at PAUSED_MILESTONE_BUDGET: new milestone active-time limit in seconds, bound to token / expected_recovery_token.",
+                },
                 "question_id": {"type": "string", "description": "answer: the question's id."},
                 "text": {
                     "type": "string",
@@ -399,13 +415,21 @@ def _status(step: agent_step.AgentStep, arguments: dict) -> dict:
 
 
 def _respond(step: agent_step.AgentStep, arguments: dict) -> dict:
+    token = _text(arguments, "token")
+    recovery_token = _text(arguments, "expected_recovery_token")
+    if token is not None and recovery_token is not None and token != recovery_token:
+        raise agent_step.StepError("pass one recovery token (token or expected_recovery_token)")
+    max_seconds = _positive_int(arguments, "max_seconds")
+    max_milestone_seconds = _positive_int(arguments, "max_milestone_seconds")
     return step.respond(
         _required(arguments, "action"),
-        token=_text(arguments, "token"),
+        token=recovery_token if recovery_token is not None else token,
         question_id=_text(arguments, "question_id"),
         text=_text(arguments, "text"),
         answers=_answers(arguments),
         context=_text(arguments, "context"),
+        max_seconds=max_seconds,
+        max_milestone_seconds=max_milestone_seconds,
         run_dir=_text(arguments, "run_dir"),
         wait=_seconds(arguments),
     )
@@ -485,6 +509,13 @@ def _text(arguments: dict, name: str) -> str | None:
     value = arguments.get(name)
     if value is not None and not isinstance(value, str):
         raise agent_step.StepError(f"{name} must be a string")
+    return value
+
+
+def _positive_int(arguments: dict, name: str) -> int | None:
+    value = arguments.get(name)
+    if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
+        raise agent_step.StepError(f"{name} must be a positive integer")
     return value
 
 

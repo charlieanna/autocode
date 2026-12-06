@@ -841,10 +841,56 @@ class TaskRun:
             raise TaskRunError(f"{name} exited {proc.returncode}: {_detail(proc)}", proc)
         return proc
 
-    def resume_paused(self) -> dict:
+    def resume_paused(
+        self,
+        *,
+        max_seconds: int | None = None,
+        max_milestone_seconds: int | None = None,
+        expected_recovery_token: str | None = None,
+        retry_report: str | None = None,
+    ) -> dict:
         """Acknowledge a pause after its cause is resolved, and continue."""
-        self._invoke("resume", "--resume-paused", "--no-chat", *self.options, advancing=True)
+        if max_seconds is not None and max_milestone_seconds is not None:
+            raise TaskRunError("pass at most one time limit (--max-seconds or --max-milestone-seconds)")
+        for name, value in (("max_seconds", max_seconds), ("max_milestone_seconds", max_milestone_seconds)):
+            if value is not None and (type(value) is not int or value < 1):
+                raise TaskRunError(f"{name} must be a positive integer")
+        if (max_seconds is not None or max_milestone_seconds is not None) and not expected_recovery_token:
+            raise TaskRunError("extending a time budget on resume requires expected_recovery_token")
+        if expected_recovery_token is not None and (
+            not isinstance(expected_recovery_token, str) or not expected_recovery_token.strip()
+        ):
+            raise TaskRunError("expected_recovery_token must be a non-empty token")
+        options = self.options
+        extra: list[str] = []
+        secret_env: dict[str, str] = {}
+        if max_seconds is not None:
+            options, _ = _split_flag(options, "--max-seconds")
+            extra += ["--max-seconds", str(max_seconds)]
+        if max_milestone_seconds is not None:
+            options, _ = _split_flag(options, "--max-milestone-seconds")
+            extra += ["--max-milestone-seconds", str(max_milestone_seconds)]
+        if retry_report is not None:
+            extra += ["--retry-report", retry_report]
+        if expected_recovery_token is not None:
+            extra += ["--expected-recovery-token", "-"]
+            secret_env["AUTOCODE_EXPECTED_RECOVERY_TOKEN"] = expected_recovery_token
+        if secret_env:
+            self._invoke(
+                "resume",
+                "--resume-paused",
+                *extra,
+                "--no-chat",
+                *options,
+                advancing=True,
+                secret_env=secret_env,
+            )
+        else:
+            self._invoke("resume", "--resume-paused", *extra, "--no-chat", *options, advancing=True)
+        self.options = options
         return self.status()
+
+    resume = resume_paused
 
     def abandon_stage(self, attempt_id: str) -> dict:
         """Set aside the inspected uncertain attempt (retains edits and evidence)."""

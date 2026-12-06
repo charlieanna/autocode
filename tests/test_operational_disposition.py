@@ -2615,15 +2615,16 @@ class OperationalDispositionTests(unittest.TestCase):
 
     def test_existing_bound_handler_keeps_exact_owner_change_and_survives_a_metadata_return(self):
         self.state.pop("active_stage")
-        self.state["settings"]["limits"]["max_seconds"] = 1
-        self.state["settings"]["budget_origins"] = {"max_seconds": "runner_default"}
-        self.legacy(pause="PAUSED_TIME_LIMIT", budget=disposition.budget(self.state, "PAUSED_TIME_LIMIT"))
+        self.state["no_progress_batches"] = 3
+        self.state["settings"]["limits"]["no_progress_batches"] = 3
+        self.state["settings"]["budget_origins"] = {"no_progress_batches": "runner_default"}
+        self.legacy(pause="PAUSED_NO_PROGRESS", budget=disposition.budget(self.state, "PAUSED_NO_PROGRESS"))
         previous = copy.deepcopy(self.state["settings"])
-        self.state["settings"]["limits"]["max_seconds"] = 5
-        self.state["settings"]["budget_origins"]["max_seconds"] = "user_explicit"
+        self.state["settings"]["limits"]["no_progress_batches"] = 5
+        self.state["settings"]["budget_origins"]["no_progress_batches"] = "user_explicit"
         limit_events.record(self.state, previous, self.state["settings"], at=support.now())
         args, decided, writer = (
-            Arguments(resume_paused=True, _explicit_budget_flags={"max_seconds"}),
+            Arguments(resume_paused=True, _explicit_budget_flags={"no_progress_limit"}),
             actions.Decided(),
             self.recovery_writer(),
         )
@@ -2639,7 +2640,7 @@ class OperationalDispositionTests(unittest.TestCase):
         self.assertTrue(admission.ready(self.state, actions.Decided()))
         self.assertIsNotNone(disposition.held(self.state), "checked metadata still does not retire")
         saved = copy.deepcopy(self.state)
-        self.state["settings"]["limits"]["max_seconds"] = 6
+        self.state["settings"]["limits"]["no_progress_batches"] = 6
         self.assertFalse(admission.ready(self.state, actions.Decided()))
         self.state = saved
         self.state["user_events"][0]["actor"] = "model"
@@ -2746,6 +2747,94 @@ class OperationalDispositionTests(unittest.TestCase):
         self.assertIn("--max-milestone-seconds", str(view.get("next_command")))
         self.assertTrue((view.get("needs") or {}).get("command_inputs"))
         self.assertEqual("--max-milestone-seconds", view["needs"]["command_inputs"][0]["flag"])
+
+    def test_time_limit_boundary_pause_classifies_as_limit_keeps_boundary_cause_and_unblocks_saved_receipts(self):
+        self.state.pop("active_stage")
+        contract = self.approved_contract()
+        pristine = copy.deepcopy(self.state)
+        self.assertEqual(
+            "The run reached its active-time limit.",
+            disposition.cause("tester", "PAUSED_TIME_LIMIT", state=self.state),
+        )
+        self.assertEqual(
+            "The milestone reached its active-time budget.",
+            disposition.cause("builder", "PAUSED_MILESTONE_BUDGET", state=self.state),
+        )
+        self.assertEqual(
+            "The Tester step stopped: it ran past its time limit.",
+            disposition.cause("tester", "PAUSED_STAGE_TIMEOUT", state=self.state),
+        )
+        for origin in ("runner_default", "resolver_delegated"):
+            with self.subTest(origin=origin):
+                self.state = copy.deepcopy(pristine)
+                self.state.update(
+                    status="PAUSED_TIME_LIMIT",
+                    next_stage="tester",
+                    active_seconds=43200.5,
+                    stop_reason="Saved active-time limit reached at stage boundary",
+                    current_task={"id": "T1", "milestone_id": "M1", "contract_hash": contract["hash"]},
+                )
+                self.state["settings"]["limits"].update(max_seconds=43200, iteration_ceiling=30)
+                self.state["settings"]["budget_origins"] = {"max_seconds": origin, "iteration_ceiling": origin}
+                for status in ("PAUSED_TIME_LIMIT", "PAUSED_ITERATION_LIMIT"):
+                    proposal = {
+                        "scope": disposition.SCOPE,
+                        "origin": {
+                            "pause_status": status,
+                            "stage": "tester",
+                            "budget": disposition.budget(self.state, status),
+                        },
+                        "questions": [],
+                    }
+                    self.assertEqual("limit", disposition.classify(proposal))
+                self.assertTrue(
+                    runtime.record_operational_exhaustion(
+                        self.runner,
+                        self.state,
+                        self.run,
+                        support.Paused("PAUSED_TIME_LIMIT", "Saved active-time limit reached at stage boundary"),
+                    )
+                )
+                self.assertIsNone(disposition.held(self.state))
+                self.assertNotIn("The Tester step stopped", self.state["stop_reason"])
+                self.assertNotIn("ran past its time limit", self.state["stop_reason"])
+                self.assertEqual("escalate", human.evaluate(self.state))
+                view = run_view.view(self.state, run_dir=str(self.run), workspace=str(self.root))
+                self.assertNotIn("AutoCode cannot continue this chat from here", str(view.get("explanation")))
+                self.assertNotIn("--answer or --feedback replies", str(view.get("explanation")))
+                self.assertIn("--max-seconds", str((view.get("explanation") or {}).get("explanation")))
+                self.assertIn("--resume-paused --max-seconds N --expected-recovery-token -", str(view["next_command"]))
+                self.assertEqual("--max-seconds", view["needs"]["command_inputs"][0]["flag"])
+                self.assertEqual("--resume-paused --max-seconds N", view["needs"]["action"])
+
+        # Already-saved runs where an earlier runner wrote a blocked machinery receipt for PAUSED_TIME_LIMIT
+        # still surface their bounded recovery offer instead of a dead-end blocked state.
+        self.state = copy.deepcopy(pristine)
+        self.state.update(
+            status="PAUSED_TIME_LIMIT",
+            next_stage="tester",
+            active_seconds=43200.5,
+            stop_reason="Saved active-time limit reached at stage boundary",
+        )
+        self.state["settings"]["limits"]["max_seconds"] = 43200
+        self.state["settings"]["budget_origins"] = {"max_seconds": "runner_default"}
+        runtime._operational_receipt(
+            self.state,
+            self.run,
+            "blocked",
+            disposition.MESSAGE,
+            {
+                "status": "PAUSED_TIME_LIMIT",
+                "stage": "tester",
+                "budget": disposition.budget(self.state, "PAUSED_TIME_LIMIT"),
+                "disposition": "machinery",
+                "questions": [],
+            },
+        )
+        self.assertIsNone(disposition.held(self.state))
+        legacy_view = run_view.view(self.state, run_dir=str(self.run), workspace=str(self.root))
+        self.assertIn("--resume-paused --max-seconds N --expected-recovery-token -", str(legacy_view["next_command"]))
+        self.assertEqual("--max-seconds", legacy_view["needs"]["command_inputs"][0]["flag"])
 
     def test_existing_milestone_initialization_preserves_progressive_budgets_and_requires_resume_admission(self):
         import autocode_recovery_accounting as accounting

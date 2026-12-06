@@ -380,6 +380,8 @@ class ScriptedStep(agent_step.AgentStep):
         text: str | None = None,
         answers: dict[str, str] | None = None,
         context: str | None = None,
+        max_seconds: int | None = None,
+        max_milestone_seconds: int | None = None,
         run_dir=None,
         wait: float = 0,
     ) -> dict:
@@ -389,6 +391,8 @@ class ScriptedStep(agent_step.AgentStep):
             "text": text,
             "answers": answers,
             "context": context,
+            "max_seconds": max_seconds,
+            "max_milestone_seconds": max_milestone_seconds,
             "run_dir": _text(run_dir or self.run_dir),
             "wait": wait,
         }

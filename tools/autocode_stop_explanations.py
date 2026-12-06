@@ -665,7 +665,22 @@ def explain(
             "what_the_command_does": does,
             "explanation": f"{happened} {means} {does}",
         }
-    entry = ENDED if status == "RUNNING" and ended else READY if status == "RUNNING" and ready else TABLE.get(status)
+    origin = (
+        needs.get("pause_origin")
+        if status == "WAITING_FOR_USER"
+        and isinstance(needs, dict)
+        and needs.get("resolver_scope") == "operational_exhaustion"
+        and needs.get("command_inputs")
+        and "command" not in ((needs.get("command_inputs") or [{}])[0] or {})
+        else None
+    )
+    entry = (
+        ENDED
+        if status == "RUNNING" and ended
+        else READY
+        if status == "RUNNING" and ready
+        else TABLE.get(origin or status)
+    )
     means, does = (
         entry
         if entry

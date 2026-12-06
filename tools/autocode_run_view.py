@@ -1474,7 +1474,11 @@ def action(
     )
     if raise_next and need is not None and inputs:
         # The typed slot is then next_command's own, as for any named raise: the row names no second command.
-        need = {**need, "command_inputs": [{key: value for key, value in inputs[0].items() if key != "command"}]}
+        need = {
+            **need,
+            "action": command_inputs.raise_action(inputs[0]),
+            "command_inputs": [{key: value for key, value in inputs[0].items() if key != "command"}],
+        }
     job_times = (
         job_time_view.offers(
             state, need, run_dir=run_dir or state.get("run_dir"), workspace=workspace or state.get("workspace")

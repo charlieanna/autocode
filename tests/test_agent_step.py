@@ -1608,6 +1608,180 @@ class AgentStepTests(unittest.TestCase):
                 self.step.respond("resume")
         resume.assert_not_called()
 
+    def test_time_and_milestone_budget_pauses_expose_recovery_token_and_resume_with_bounded_limits(self):
+        import autocode_resolver_human as human
+        import autocode_resolver_runtime as runtime
+        import autocode_run_view as run_view
+        import autocode_support as support
+
+        run = taskrun.TaskRun(self.workspace, self.run_dir, options=("--max-seconds", "43200"))
+        ok = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        with (
+            mock.patch.object(taskrun, "run_process", return_value=ok) as invoked,
+            mock.patch.object(taskrun.TaskRun, "status", return_value={"status": "RUNNING", "done": False}),
+        ):
+            run.resume_paused(max_seconds=86400, expected_recovery_token="recovery-v1:test")
+        argv = invoked.call_args.args[0]
+        env = invoked.call_args.kwargs["env"]
+        self.assertIn("--resume-paused", argv)
+        self.assertIn("--max-seconds", argv)
+        self.assertEqual(["86400"], [argv[i + 1] for i, word in enumerate(argv[:-1]) if word == "--max-seconds"])
+        self.assertEqual(
+            ["-"], [argv[i + 1] for i, word in enumerate(argv[:-1]) if word == "--expected-recovery-token"]
+        )
+        self.assertEqual("recovery-v1:test", env["AUTOCODE_EXPECTED_RECOVERY_TOKEN"])
+        self.assertEqual((), run.options)
+
+        base_state = {
+            "task": "Fix #4575",
+            "workspace": str(self.workspace),
+            "run_dir": str(self.run_dir),
+            "iteration": 3,
+            "next_stage": "tester",
+            "stages": [],
+            "user_events": [],
+            "current_task": {"id": "T1", "milestone_id": "M1", "contract_hash": "h1"},
+            "milestone_progress": {"h1:M1": {"id": "M1", "contract_hash": "h1", "seconds": 5400}},
+            "settings": {
+                "limits": {"max_seconds": 43200, "max_cost_usd": 0},
+                "milestone_checkpoints": {"enabled": True, "max_seconds": 5400},
+                "budget_origins": {"max_seconds": "runner_default", "milestone_max_seconds": "runner_default"},
+            },
+            "active_seconds": 43200.5,
+        }
+        runner = mock.Mock(recovery_count=lambda _s: 3, MAX_AUTOMATIC_RECOVERIES=3)
+        for status, flag, kwarg, chosen, wrong_kwarg in (
+            ("PAUSED_TIME_LIMIT", "--max-seconds", "max_seconds", 86400, "max_milestone_seconds"),
+            ("PAUSED_MILESTONE_BUDGET", "--max-milestone-seconds", "max_milestone_seconds", 10800, "max_seconds"),
+        ):
+            for published in (False, True):
+                with self.subTest(status=status, published=published):
+                    state = json.loads(json.dumps(base_state))
+                    state.update(status=status, stop_reason=f"{status} reached at stage boundary")
+                    if published:
+                        runtime.record_operational_exhaustion(
+                            runner, state, self.run_dir, support.Paused(status, state["stop_reason"])
+                        )
+                        human.evaluate(state)
+                    view = run_view.view(state, workspace=self.workspace, run_dir=self.run_dir)
+                    settled = {"status": "RUNNING", "done": False, "needs": {"kind": "continue"}}
+                    with mock.patch.object(taskrun.TaskRun, "status", return_value=view):
+                        summary = self.step.status()
+                    self.assertEqual(view["recovery"]["token"], summary["token"])
+                    self.assertEqual(agent_step.EXPECTED_RECOVERY_TOKEN_VARIABLE, summary["token_variable"])
+                    self.assertIn(flag, summary["next_command"])
+                    self.assertNotIn("AutoCode cannot continue this chat from here", summary["explanation"])
+
+                    with (
+                        mock.patch.object(taskrun.TaskRun, "status", return_value=view),
+                        mock.patch.object(taskrun.TaskRun, "resume_paused") as resume,
+                    ):
+                        with self.assertRaisesRegex(agent_step.StepError, re.escape(flag)):
+                            self.step.respond("resume")
+                        with self.assertRaisesRegex(agent_step.StepError, "recovery token"):
+                            self.step.respond("resume", **{kwarg: chosen})
+                        with self.assertRaisesRegex(agent_step.StepError, "recovery token"):
+                            self.step.respond("resume", token="recovery-v1:stale", **{kwarg: chosen})
+                        with self.assertRaisesRegex(agent_step.StepError, re.escape(flag)):
+                            self.step.respond("resume", token=summary["token"], **{wrong_kwarg: chosen})
+                        with self.assertRaisesRegex(agent_step.StepError, "at least"):
+                            self.step.respond("resume", token=summary["token"], **{kwarg: 10})
+                        resume.assert_not_called()
+
+                    with (
+                        mock.patch.object(taskrun.TaskRun, "status", side_effect=[view, settled, settled]),
+                        mock.patch.object(taskrun.TaskRun, "resume_paused", return_value=settled) as resume,
+                        mock.patch.object(taskrun.TaskRun, "advance_until_input", return_value=settled) as advance,
+                        mock.patch.dict(
+                            os.environ, {agent_step.EXPECTED_RECOVERY_TOKEN_VARIABLE: summary["token"]}, clear=False
+                        ),
+                        contextlib.redirect_stdout(io.StringIO()),
+                    ):
+                        code = agent_step.main(
+                            ["resume", flag, str(chosen), "--expected-recovery-token", "-"],
+                            step_type=lambda *a, **kw: self.step,
+                        )
+                    self.assertEqual(0, code)
+                    resume.assert_called_once_with(**{kwarg: chosen, "expected_recovery_token": summary["token"]})
+                    advance.assert_called_once_with()
+
+    def test_resumable_intervention_and_invalid_output_pauses_resume_while_unresumable_ones_refuse(self):
+        settled = {"status": "RUNNING", "done": False, "needs": {"kind": "continue"}}
+        admitted = (
+            (
+                {
+                    "status": "PAUSED_INTERVENTION",
+                    "done": False,
+                    "next_command": "autocode --run-dir R --workspace W --resume-paused",
+                    "needs": {"kind": "resume", "confirmation_required": True, "reason": "Queued feedback applied"},
+                },
+                {},
+            ),
+            (
+                {
+                    "status": "PAUSED_INVALID_OUTPUT",
+                    "done": False,
+                    "next_command": "autocode --run-dir R --workspace W --resume-paused",
+                    "needs": {"kind": "resume", "confirmation_required": True, "reason": "Stage output rejected"},
+                },
+                {},
+            ),
+            (
+                {
+                    "status": "PAUSED_INVALID_OUTPUT",
+                    "done": False,
+                    "next_command": "autocode --run-dir R --workspace W --resume-paused --retry-report 002/tester",
+                    "needs": {
+                        "kind": "resume",
+                        "confirmation_required": True,
+                        "retry_report_attempt": "002/tester",
+                        "action": "--resume-paused --retry-report 002/tester",
+                    },
+                },
+                {"retry_report": "002/tester"},
+            ),
+        )
+        for view, expected_kwargs in admitted:
+            with (
+                self.subTest(status=view["status"], expected=expected_kwargs),
+                mock.patch.object(taskrun.TaskRun, "status", side_effect=[view, settled, settled]),
+                mock.patch.object(taskrun.TaskRun, "resume_paused", return_value=settled) as resume,
+                mock.patch.object(taskrun.TaskRun, "advance_until_input", return_value=settled) as advance,
+            ):
+                self.step.respond("resume")
+            resume.assert_called_once_with(**expected_kwargs)
+            advance.assert_called_once_with()
+
+        refused = (
+            {
+                "status": "PAUSED_INVALID_OUTPUT",
+                "done": False,
+                "next_command": "autocode --run-dir R --abandon-stage 001/builder",
+                "needs": {
+                    "kind": "resume",
+                    "confirmation_required": True,
+                    "abandon_stage": "001/builder",
+                    "action": "--abandon-stage 001/builder then --resume-paused",
+                },
+            },
+            {
+                "status": "PAUSED_INTERVENTION",
+                "done": False,
+                "next_command": None,
+                "needs": None,
+                "explanation": {"explanation": "Durable stop applied; nothing continues this run."},
+            },
+        )
+        for view in refused:
+            with (
+                self.subTest(refused=view["status"], needs=view["needs"]),
+                mock.patch.object(taskrun.TaskRun, "status", return_value=view),
+                mock.patch.object(taskrun.TaskRun, "resume_paused") as resume,
+            ):
+                with self.assertRaises(agent_step.StepError):
+                    self.step.respond("resume")
+                resume.assert_not_called()
+
     def test_a_pause_is_taken_only_from_the_views_own_offer(self):
         command = ["intervention", "submit", "--workspace", str(self.workspace), "--run-dir", str(self.run_dir)]
         command += ["--request-id", "REQUEST_ID", "--kind", "pause", "--json"]
@@ -2573,6 +2747,7 @@ class SkillFileTests(unittest.TestCase):
             agent_step.APPROVE_TOKEN_VARIABLE,
             agent_step.RESOLVER_TOKEN_VARIABLE,
             agent_step.JOB_RETRY_TOKEN_VARIABLE,
+            agent_step.EXPECTED_RECOVERY_TOKEN_VARIABLE,
         ):
             self.assertNotIn(f"{variable}=", text)
         commands = re.findall(r"```sh\n(.*?)```", text, re.DOTALL)
