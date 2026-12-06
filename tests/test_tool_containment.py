@@ -1701,6 +1701,12 @@ class AvailabilityTests(unittest.TestCase):
         self.assertIn("this machine is darwin, where the probe exited 71", reason)
         self.assertIn("sandbox_apply: Operation not permitted", reason)
         self.assertIn("outer macOS Seatbelt sandbox", reason)
+        with (
+            patch.object(containment, "sys", self.mac),
+            patch.object(containment, "SANDBOX_EXEC", str(self.bin / "no-sandbox-exec")),
+            patch.object(containment, "sandbox_problem", return_value=None),
+        ):
+            self.assertTrue(containment.seatbelt_available())
 
     def test_other_or_unreadable_opencode_version_is_named(self):
         with patch.object(containment, "sys", self.mac), self.sandbox:

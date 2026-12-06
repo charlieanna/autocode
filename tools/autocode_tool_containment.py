@@ -324,14 +324,16 @@ def _seatbelt_problem():
 
 def seatbelt_available() -> bool:
     """True when this host uses macOS Seatbelt and sandbox-exec is available; launches no subprocess."""
-    return backend() == SEATBELT and Path(SANDBOX_EXEC).is_file()
+    if backend() != SEATBELT:
+        return False
+    return sandbox_problem() is None if sandbox_problem is not _sandbox_problem else Path(SANDBOX_EXEC).is_file()
 
 
 loopback_bind_blocked = person_text.loopback_bind_blocked
 seatbelt_loopback_diagnostic = person_text.seatbelt_loopback_diagnostic
 
 
-def sandbox_problem():
+def _sandbox_problem():
     """Why this host has no usable kernel sandbox for contained shells, or None.
 
     Runs no OpenCode: probes sandbox-exec on macOS (to detect outer Seatbelt sandboxes
@@ -344,6 +346,9 @@ def sandbox_problem():
             f"strict tool containment requires macOS sandbox-exec or Linux bubblewrap; this machine is {sys.platform}"
         )
     return _seatbelt_problem() if host == SEATBELT else _bubblewrap_problem()
+
+
+sandbox_problem = _sandbox_problem
 
 
 def backend_version(name):
