@@ -46,7 +46,7 @@ class SourceBindingTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
 
-    def probe(self, framework, command, *, env=None):
+    def probe(self, framework, command, *, env=None, timeout=90):
         request = self.base / "request.json"
         capture = self.base / "capture.json"
         request.write_text(
@@ -72,7 +72,7 @@ class SourceBindingTests(unittest.TestCase):
             env=environment,
             capture_output=True,
             text=True,
-            timeout=90,
+            timeout=timeout,
         )
         self.assertEqual(0, completed.returncode, completed.stderr)
         result = json.loads(capture.read_text())
@@ -252,6 +252,21 @@ class SourceBindingTests(unittest.TestCase):
         self.write(self.tree, files)
         result = self.probe("unittest", f"{sys.executable} -m unittest discover -s tests -t . -v")
         self.assertEqual("established", result["status"], result.get("reason"))
+
+    def test_a_test_module_that_edits_sys_path_and_is_imported_back_is_observed_once(self):
+        # Without the old file bound, each pass through the cycle repeated the module's own insert, so the
+        # observer never saw the same context again and ran until the probe's time limit.
+        insert = "import os\nimport sys\nsys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))\n"
+        self.write(
+            self.tree,
+            {
+                "tests/test_cycle.py": insert + "import helper\nimport unittest\n",
+                "tests/helper.py": "import test_cycle\n",
+            },
+        )
+        result = self.probe("unittest", f"{sys.executable} -m unittest discover -s tests -t . -v", timeout=20)
+        self.assertEqual("established", result["status"], result.get("reason"))
+        self.assertIn(str(self.tree / "tests/helper.py"), {row["path"] for row in result["observations"]})
 
     def test_a_capture_larger_than_the_old_bound_is_kept_whole(self):
         capture = self.base / "large-capture.json"

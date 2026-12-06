@@ -1320,7 +1320,15 @@ def _python(request):
 
     def observe_file(path, role, inherited=(), search_paths=()):
         path = path.resolve()
-        context = (path, inherited, tuple(search_paths))
+        # A file reached again through its own import repeats its sys.path insert. Imports resolve from the first
+        # entry for each directory, so the context is that path, not the list of edits that built it.
+        effective = sys.path[:]
+        for method, index, directory in inherited:
+            if method == "insert":
+                effective.insert(index, str(directory))
+            else:
+                effective.append(str(directory))
+        context = (path, tuple(dict.fromkeys(effective)), tuple(search_paths))
         if context in observed_contexts:
             return
         try:
