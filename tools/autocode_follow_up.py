@@ -178,6 +178,8 @@ def accept(state: RunState, text: str, workspace, now: str, *, outer_context: st
         previous["design"] = design
     # A new request can revise the previous contract. Reuse the recorded-feedback
     # identity understood by planning and the contract guard, without granting approval.
+    if (state.get("settings") or {}).get("review_only") and isinstance(say, str):
+        say = source_log.linked_issues.resolve_review_refs(workspace, say)
     contract = state.get("goal_contract")
     event = {
         "kind": "brief_feedback",

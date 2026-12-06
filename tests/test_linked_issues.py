@@ -82,6 +82,30 @@ class ExtractLinksTests(unittest.TestCase):
         self.assertEqual(["issue:acme:widget:42", "pr:acme:widget:77"], [row["id"] for row in links])
         self.assertEqual(["issues", "pull"], [row["route"] for row in links])
 
+    def test_resolves_origin_issue_and_pr_numbers_for_reviews_without_false_positives(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _init_origin_repo(root, "git@github.com:acme/widget.git")
+            for raw, expected_url in (
+                ("Review issue #4549.", "https://github.com/acme/widget/issues/4549"),
+                ("Review issue 4549", "https://github.com/acme/widget/issues/4549"),
+                ("Review #4549", "https://github.com/acme/widget/issues/4549"),
+                ("Review acme/widget#4549", "https://github.com/acme/widget/issues/4549"),
+                ("Review PR #77", "https://github.com/acme/widget/pull/77"),
+            ):
+                with self.subTest(raw=raw):
+                    resolved = linked_issues.resolve_review_refs(root, raw)
+                    self.assertIn(expected_url, resolved)
+                    self.assertFalse(resolved.startswith("Resolve GitHub"))
+                    self.assertEqual(resolved, linked_issues.resolve_review_refs(root, resolved))
+            for untouched in (
+                "Review section #2 of docs/design.md and `issue #42`.",
+                "Review other/repo#9.",
+                "Review https://github.com/acme/widget/issues/4549.",
+            ):
+                with self.subTest(untouched=untouched):
+                    self.assertEqual(untouched, linked_issues.resolve_review_refs(root, untouched))
+
 
 class LinkedIssueIntakeTests(unittest.TestCase):
     def test_origin_issue_and_pr_fetched_grounded_and_citable(self):

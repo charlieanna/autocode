@@ -88,6 +88,11 @@ def new_run_setting(args, joint: bool) -> bool:
         raise ValueError(f"{FLAG} cannot be combined with --plan-only: a plan-only run never writes the review")
     if getattr(args, "skip_to_build", False):
         raise ValueError(f"{FLAG} cannot be combined with --skip-to-build: the review plan still needs approval")
+    if getattr(args, "fast_lane", None) or getattr(args, "review_routing", None) == "combined":
+        raise ValueError(
+            f"{FLAG} needs the Plan Reviewer and a separate Tester to confirm blocking findings; "
+            "it cannot run on the fast lane or with --review-routing combined"
+        )
     return True
 
 

@@ -40,6 +40,8 @@ class NewRunTests(unittest.TestCase):
             (args(workflow="build"), True),
             (args(plan_only=True), True),
             (args(skip_to_build=True), True),
+            (args(fast_lane=True), True),
+            (args(review_routing="combined"), True),
         ):
             with self.subTest(refused=refused, joint=joint), self.assertRaises(ValueError):
                 review_only.new_run_setting(refused, joint)

@@ -552,6 +552,8 @@ def resolve(runner, args, parser):
                 )
             except ValueError as error:
                 parser.error(str(error))
+        if getattr(args, "review_only", None) and isinstance(task, str):
+            task = source_log.linked_issues.resolve_review_refs(workspace, task)
         task_input.assign(state, task)
         source_log.seed(state)
         project_memory_lifecycle.install(state, getattr(args, "_project_memory_input", None))

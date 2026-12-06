@@ -3696,8 +3696,11 @@ included. A Builder attempt that changes any file outside `review/` has that fil
 goes again at once, its findings kept, and its next prompt names the files; after two such attempts
 under one plan the next is rejected through the ordinary invalid-output path, where the Investigator
 takes it. Completion is refused while the turn has changed a file outside `review/`. The finished
-chat's result is the verdict, the counts and each blocking finding by file and line. The flag needs
-joint planning, cannot be combined with another `--workflow`, `--plan-only` or `--skip-to-build`, and
+chat's result is the verdict, the counts and each blocking finding by file and line. Short `origin`
+issue and pull-request references in the brief (`#N`, `issue N`, `PR N`, `OWNER/REPO#N`) are resolved to
+their canonical GitHub URLs so `linked_issues` loads their text while keeping the request framed as a
+review. The flag needs joint planning, cannot be combined with another `--workflow`, `--plan-only`,
+`--skip-to-build`, `--fast-lane` or `--review-routing combined`, and
 is chosen when the run starts; a saved run keeps its choice, so acting on the findings is a new chat.
 A review-only run started with `--build-in-worktree` (a new chat's default place) works in the folder
 it was started in instead of moving to a worktree, since a worktree starts from the committed HEAD,
