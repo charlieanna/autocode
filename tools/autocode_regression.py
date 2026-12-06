@@ -598,7 +598,17 @@ def _on_the_change(state: RunState, workspace, run_dir, framework, command, labe
     own results (a scratch run reads a command it does not recognize by its exit code alone). None when
     the copy cannot be made."""
 
-    def scratch(workspace, folder, *, command, timeout, dependencies_from=None, ignored_inputs=None, python=None):
+    def scratch(
+        workspace,
+        folder,
+        *,
+        command,
+        timeout,
+        dependencies_from=None,
+        ignored_inputs=None,
+        python=None,
+        source_run_dir=None,
+    ):
         # ``command`` names its own interpreter; the run's recorded ``python`` changes nothing here.
         parameters = preparation.scratch_parameters(
             None, None, None, (), dependencies_from, None, False, ignored_inputs
@@ -615,7 +625,7 @@ def _on_the_change(state: RunState, workspace, run_dir, framework, command, labe
                 label,
                 timeout=timeout,
                 source_workspace=workspace,
-                source_run_dir=run_dir,
+                source_run_dir=source_run_dir or run_dir,
             )
         finally:
             verify.remove_tree(workspace, tree)

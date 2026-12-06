@@ -120,7 +120,7 @@ def _run(state: RunState, workspace: Path, base: str, files: list[str]) -> dict 
         dependencies = state.get("project_workspace") or str(workspace)
         verify.make_tree(workspace, base, tree, workspace, {}, dependencies_from=dependencies)
         command = verify.external_venv.tree_command(command, workspace, tree)
-        receipt = source_binding.runner(verify.run_suite, workspace)(
+        receipt = source_binding.runner(verify.run_suite, workspace, run_dir=state.get("run_dir"))(
             framework, command, tree, evidence, "plan-guards", timeout=TIMEOUT
         )
     finally:
