@@ -65,6 +65,7 @@ def normalize(validation: dict[str, Any], criterion_ids: Any) -> dict[str, Any]:
         **validation,
         "unverified_ids": [*matched, *unknown],
         "unverified_scope": ordered,
+        "unverified_source": entries,
         "notes": list(dict.fromkeys([*explicit_notes, *caveat_notes])),
     }
 
@@ -75,9 +76,15 @@ def ids(validation: dict[str, Any] | None, criterion_ids: Any, *, include_unknow
         return []
     ordered = [str(cid) for cid in criterion_ids or [] if isinstance(cid, str) and cid]
     known = set(ordered)
+    entries = [str(entry) for entry in validation.get("unverified_criteria") or []]
     saved_ids = validation.get("unverified_ids")
     saved_scope = validation.get("unverified_scope")
-    if isinstance(saved_ids, list) and isinstance(saved_scope, list) and known <= set(saved_scope):
+    if (
+        isinstance(saved_ids, list)
+        and isinstance(saved_scope, list)
+        and validation.get("unverified_source") == entries
+        and known <= set(saved_scope)
+    ):
         pool = [str(cid) for cid in saved_ids]
         scope_set = set(saved_scope)
     else:
@@ -93,7 +100,12 @@ def notes(validation: dict[str, Any] | None, criterion_ids: Any = ()) -> list[st
     """Normalized caveat notes from ``validation`` that name no criterion ID."""
     if not isinstance(validation, dict):
         return []
-    if isinstance(validation.get("notes"), list) and isinstance(validation.get("unverified_ids"), list):
+    entries = [str(entry) for entry in validation.get("unverified_criteria") or []]
+    if (
+        isinstance(validation.get("notes"), list)
+        and isinstance(validation.get("unverified_ids"), list)
+        and validation.get("unverified_source") == entries
+    ):
         return [str(item) for item in validation["notes"] if str(item).strip()]
     return normalize(validation, criterion_ids)["notes"]
 

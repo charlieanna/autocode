@@ -122,11 +122,7 @@ def human_only_pending_validation(criteria, validation, criterion):
         return not pending_ids or pending_ids == human
     # Retain older reports with a completed flow and explicit unverified human
     # rows. A PASS flow alone cannot establish that PASS rows await acceptance.
-    return (
-        pending_ids == human
-        and not unverified.notes(validation, criteria_list)
-        and all(results[cid].get("status") == "NOT_VERIFIED" for cid in human)
-    )
+    return pending_ids == human and all(results[cid].get("status") == "NOT_VERIFIED" for cid in human)
 
 
 def flow_awaits_only(flow, human):
