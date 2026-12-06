@@ -61,19 +61,23 @@ def normalize(validation: dict[str, Any], criterion_ids: Any) -> dict[str, Any]:
     entries = [str(entry) for entry in validation.get("unverified_criteria") or []]
     matched = named(entries, ordered)
     unknown = _unknown_family_ids(entries, ordered, known)
-    caveat_notes = [
-        entry
-        for entry in entries
-        if entry.strip()
-        and not any(_matches_id(entry, cid) for cid in ordered)
-        and not _unknown_family_ids([entry], ordered, known)
-    ]
+    unidentified = list(
+        dict.fromkeys(
+            entry
+            for entry in entries
+            if entry.strip()
+            and not any(_matches_id(entry, cid) for cid in ordered)
+            and not _unknown_family_ids([entry], ordered, known)
+        )
+    )
+    passing = validation.get("verdict") == "PASS"
     return {
         **validation,
-        "unverified_ids": [*matched, *unknown],
+        "unverified_ids": [*matched, *unknown, *([] if passing else unidentified)],
         "unverified_scope": ordered,
         "unverified_source": entries,
-        "unverified_notes": list(dict.fromkeys(caveat_notes)),
+        "unverified_verdict": validation.get("verdict"),
+        "unverified_notes": unidentified if passing else [],
     }
 
 
@@ -88,7 +92,18 @@ def ids(validation: dict[str, Any] | None, criterion_ids: Any, *, include_unknow
             for row in validation.get("criterion_results") or []
             if row.get("status") in ("NOT_VERIFIED", "UNVERIFIED")
         }
-        return [cid for cid in ordered if cid in pending]
+        approved = [cid for cid in ordered if cid in pending]
+        if not include_unknown:
+            return approved
+        known = set(ordered)
+        extra = list(
+            dict.fromkeys(
+                str(entry)
+                for entry in validation.get("unverified_criteria") or []
+                if str(entry).strip() and str(entry) not in known
+            )
+        )
+        return [*approved, *extra]
     known = set(ordered)
     entries = [str(entry) for entry in validation.get("unverified_criteria") or []]
     saved_ids = validation.get("unverified_ids")
@@ -97,6 +112,7 @@ def ids(validation: dict[str, Any] | None, criterion_ids: Any, *, include_unknow
         isinstance(saved_ids, list)
         and isinstance(saved_scope, list)
         and validation.get("unverified_source") == entries
+        and validation.get("unverified_verdict") == validation.get("verdict")
         and known <= set(saved_scope)
     ):
         pool = [str(cid) for cid in saved_ids]
@@ -117,7 +133,11 @@ def notes(validation: dict[str, Any] | None, criterion_ids: Any = ()) -> list[st
     if _structured(validation):
         return [item for item in validation["notes"] if isinstance(item, str) and item.strip()]
     entries = [str(entry) for entry in validation.get("unverified_criteria") or []]
-    if isinstance(validation.get("unverified_notes"), list) and validation.get("unverified_source") == entries:
+    if (
+        isinstance(validation.get("unverified_notes"), list)
+        and validation.get("unverified_source") == entries
+        and validation.get("unverified_verdict") == validation.get("verdict")
+    ):
         return validation["unverified_notes"]
     return normalize(validation, criterion_ids)["unverified_notes"]
 

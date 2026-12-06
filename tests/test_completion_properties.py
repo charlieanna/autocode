@@ -140,8 +140,28 @@ class CompletionGateProperties(unittest.TestCase):
             unverified_source=["C1"],
             unverified_ids=["C1"],
             unverified_scope=["C1"],
+            unverified_verdict="PASS",
         )
         self.assertFalse(self.ready())
+
+    def test_unnamed_entries_on_a_non_passing_report_stay_unknown_gaps_not_caveat_notes(self):
+        legacy = {
+            **self.state["validation"],
+            "verdict": "BLOCKED",
+            "unverified_criteria": ["C1", "another gap"],
+        }
+        self.assertEqual(["C1"], completion_gate.unverified.ids(legacy, ["C1"]))
+        self.assertEqual(["C1", "another gap"], completion_gate.unverified.ids(legacy, ["C1"], include_unknown=True))
+        self.assertEqual([], completion_gate.unverified.notes(legacy, ["C1"]))
+        structured = {
+            **legacy,
+            "notes": [],
+            "criterion_results": [{"id": "C1", "status": "NOT_VERIFIED", "evidence_refs": [str(self.evidence)]}],
+        }
+        self.assertEqual(["C1"], completion_gate.unverified.ids(structured, ["C1"]))
+        self.assertEqual(
+            ["C1", "another gap"], completion_gate.unverified.ids(structured, ["C1"], include_unknown=True)
+        )
 
     def test_unverified_matching_binds_only_the_complete_criterion_id(self):
         self.assertEqual([], completion_gate.unverified.named(["C1.1: unavailable"], ["C1"]))
