@@ -169,6 +169,132 @@ class AtomicDeliveryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed"):
             delivery.prepare(self.state, self.root, scope.snapshot(self.root, self.state))
 
+    def revised(self, **changes):
+        """The plan revised and approved again after delivery, with ``changes`` to its body."""
+        plan = copy.deepcopy(self.state["goal_contract"]["body"])
+        plan.update(changes)
+        contract = {"task_id": "task", "revision": 2, "body": plan}
+        contract["hash"] = util.digest(contract)
+        event = {"kind": "goal_approval", "actor": "user_cli", "token": identity.token(contract)}
+        contract.update(approval_status="approved", approval_event=event, origin="revise_plan")
+        self.state["goal_contract"] = contract
+        self.state["user_events"].append(event)
+
+    def test_a_revision_keeping_the_delivery_rebinds_the_committed_receipt_without_another_commit(self):
+        # A live run revised only its verification commands after delivery; the receipt's plan hash no longer
+        # matched, nothing reconciled it, and every resume paused at the completion gate again.
+        self.assertTrue(delivery.prepare(self.state, self.root, self.current))
+        after = scope.snapshot(self.root, self.state)
+        first = util.read(self.run / "git-delivery.json")
+        criteria = copy.deepcopy(self.state["goal_contract"]["body"]["acceptance_criteria"])
+        criteria[0]["verification_method"] = "TZ=UTC " + criteria[0]["verification_method"]
+        self.revised(acceptance_criteria=criteria)
+        self.assertFalse(delivery.ready(self.state, after))
+        self.assertTrue(delivery.prepare(self.state, self.root, after))
+        receipt = util.read(self.run / "git-delivery.json")
+        self.assertEqual(self.state["goal_contract"]["hash"], receipt["contract_hash"])
+        self.assertEqual(first["commit"], receipt["commit"])
+        self.assertEqual([first["contract_hash"]], receipt["rebound_from"])
+        self.assertEqual("1", self.git("rev-list", "--count", self.parent + "..HEAD"))
+        self.assertTrue(delivery.ready(self.state, after))
+
+    def test_a_revision_changing_the_delivery_or_a_source_changed_after_it_still_refuses(self):
+        self.assertTrue(delivery.prepare(self.state, self.root, self.current))
+        after = scope.snapshot(self.root, self.state)
+        original = copy.deepcopy(self.state)
+        self.revised(git_delivery={"kind": "atomic_commit", "message": "Another message"})
+        with self.assertRaisesRegex(ValueError, "plan changed"):
+            delivery.prepare(self.state, self.root, after)
+        self.state = original
+        self.revised(scope_exclusions=["Nothing else"])
+        (self.root / "app.py").write_text("changed after delivery\n")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            delivery.prepare(self.state, self.root, scope.snapshot(self.root, self.state))
+        self.assertEqual("1", self.git("rev-list", "--count", self.parent + "..HEAD"))
+
+    def test_an_approved_scope_revision_rebinds_when_delivered_source_and_diff_stay_within_scope(self):
+        # Adding an unchanged tracked file changes source_paths without changing HEAD, file hashes, revision
+        # or commit tree: keep the commit, record the revised snapshot and old hash, and require fresh validation.
+        # Removing a delivered file, changing bytes, staging a change or changing the spec each prevents reuse.
+        (self.root / "app.py").write_text("old\n")
+        (self.root / "test_app.py").unlink()
+        (self.root / "README.md").write_text("unchanged\n")
+        self.git("add", "README.md", "app.py")
+        self.git("commit", "-qm", "track readme")
+        self.parent = self.git("rev-parse", "HEAD")
+        self.state["base_commit"] = self.parent
+        (self.root / "app.py").write_text("new\n")
+        (self.root / "test_app.py").write_text("tests\n")
+        self.current = scope.snapshot(self.root, self.state)
+
+        self.assertTrue(delivery.prepare(self.state, self.root, self.current))
+        after = scope.snapshot(self.root, self.state)
+        first = util.read(self.run / "git-delivery.json")
+        self.state["validation"] = {"source_revision": after["revision"], "contract_hash": first["contract_hash"]}
+        saved_state = copy.deepcopy(self.state)
+
+        milestones = copy.deepcopy(self.state["goal_contract"]["body"]["milestones"])
+        milestones[0]["affected_paths"] = ["README.md", "app.py", "test_app.py"]
+        self.revised(milestones=milestones)
+        widened = scope.snapshot(self.root, self.state)
+        self.assertNotEqual(first["delivered_source"]["source_paths"], widened["source_paths"])
+        self.assertFalse(delivery.ready(self.state, widened))
+        self.assertTrue(delivery.prepare(self.state, self.root, widened))
+        rebound = util.read(self.run / "git-delivery.json")
+        self.assertEqual(first["commit"], rebound["commit"])
+        self.assertEqual(widened, rebound["delivered_source"])
+        self.assertEqual(self.state["goal_contract"]["hash"], rebound["contract_hash"])
+        self.assertEqual([first["contract_hash"]], rebound["rebound_from"])
+        self.assertEqual("1", self.git("rev-list", "--count", self.parent + "..HEAD"))
+        self.assertTrue(delivery.ready(self.state, widened))
+        # Validation from the old revision does not satisfy the rebound plan until revalidated.
+        self.assertTrue(delivery.prepare(self.state, self.root, widened))
+        self.state["validation"] = {
+            "source_revision": widened["revision"],
+            "contract_hash": self.state["goal_contract"]["hash"],
+        }
+        self.assertFalse(delivery.prepare(self.state, self.root, widened))
+
+        def reset_to_initial_delivery():
+            self.state = copy.deepcopy(saved_state)
+            util.atomic_json(self.run / "git-delivery.json", first)
+            self.git("restore", "--staged", "--worktree", ".")
+
+        # 1) Removing a delivered file from scope prevents reuse.
+        reset_to_initial_delivery()
+        narrow = copy.deepcopy(self.state["goal_contract"]["body"]["milestones"])
+        narrow[0]["affected_paths"] = ["app.py"]
+        self.revised(milestones=narrow)
+        narrowed = scope.snapshot(self.root, self.state)
+        self.assertEqual(first["delivered_source"]["revision"], narrowed["revision"])
+        with self.assertRaisesRegex(ValueError, "plan changed"):
+            delivery.prepare(self.state, self.root, narrowed)
+
+        # 2) Changing a file's bytes prevents reuse.
+        reset_to_initial_delivery()
+        self.revised(milestones=copy.deepcopy(milestones))
+        (self.root / "README.md").write_text("edited\n")
+        with self.assertRaisesRegex(ValueError, "plan changed"):
+            delivery.prepare(self.state, self.root, scope.snapshot(self.root, self.state))
+
+        # 3) Staging a change (even while restoring worktree bytes) prevents reuse.
+        reset_to_initial_delivery()
+        self.revised(milestones=copy.deepcopy(milestones))
+        (self.root / "README.md").write_text("staged\n")
+        self.git("add", "README.md")
+        (self.root / "README.md").write_text("unchanged\n")
+        with self.assertRaisesRegex(ValueError, "plan changed"):
+            delivery.prepare(self.state, self.root, scope.snapshot(self.root, self.state))
+
+        # 4) Changing the delivery spec prevents reuse.
+        reset_to_initial_delivery()
+        self.revised(
+            milestones=copy.deepcopy(milestones),
+            git_delivery={"kind": "atomic_commit", "message": "Changed commit message"},
+        )
+        with self.assertRaisesRegex(ValueError, "plan changed"):
+            delivery.prepare(self.state, self.root, scope.snapshot(self.root, self.state))
+
     def test_the_bugfix_workflow_delivers_like_the_ordinary_build_workflow(self):
         self.state["workflow"] = {"kind": "bugfix"}
         self.assertTrue(delivery.prepare(self.state, self.root, self.current))

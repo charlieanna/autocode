@@ -42,7 +42,13 @@ class HumanReviewFlowTests(unittest.TestCase):
 
     def test_automated_pass_rows_allow_both_observed_human_pending_report_shapes_without_mutation(self):
         for verdict in ("PASS", "BLOCKED"):
-            for unverified in ([], ["C1: automated behavior passes; separate human acceptance remains"]):
+            for unverified in (
+                [],
+                ["C1"],
+                ["C1: awaits acceptance"],
+                ["Still waiting for C1"],
+                ["C1: automated behavior passes; separate human acceptance remains"],
+            ):
                 with self.subTest(verdict=verdict, unverified=unverified):
                     report = copy.deepcopy(self.validation)
                     report.update(verdict=verdict, unverified_criteria=unverified)

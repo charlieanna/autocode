@@ -584,8 +584,8 @@
     "sha256": "bd5942502ab1780ece0f7d0c314f13f2527a3c9d3d3964b0470983731c9190cf"
   },
   "resolver/resolve": {
-    "bytes": 21825,
-    "sha256": "0660de17d92e82651c3f22725b1d74bae1809f09e867407116be626112fe7763"
+    "bytes": 21939,
+    "sha256": "424c23f61f219ecbb5c51d0c10ef32930994059c31a220a8f5d9d081f1e85c04"
   },
   "review/review_checkpoint": {
     "bytes": 11385,

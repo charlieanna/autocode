@@ -313,6 +313,138 @@ class ContractCasesTests(unittest.TestCase):
         )
         self.assertIsNone(test_cases.declared_test_name("test_c1_<what it checks>"))
 
+    def test_a_plan_names_a_test_exactly_as_its_runner_reports_it(self):
+        # Go keeps every printable character of a subtest name but whitespace (#4556), and pytest names a
+        # parametrized case by its id. Each binds only its own test, never a near sibling.
+        for framework, declared, runner_id, sibling in (
+            (
+                "go",
+                "TestUnlock/removes_lock,_then_hold",
+                "m/rule::TestUnlock/removes_lock,_then_hold",
+                "m/rule::TestUnlock/removes_lock",
+            ),
+            ("go", "TestParse/#00", "m/p::TestParse/#00", "m/p::TestParse/#01"),
+            ("go", "TestParse/size=10", "m/p::TestParse/size=10", "m/p::TestParse/size=1"),
+            ("go", "TestParse/case_(empty)", "m/p::TestParse/case_(empty)", "m/p::TestParse/case_"),
+            ("go", "TestParse/key:value", "m/p::TestParse/key:value", "m/p::TestParse/key"),
+            ("go", "TestParse/it's_ok", "m/p::TestParse/it's_ok", "m/p::TestParse/it"),
+            ("go", "TestParse/a+b/nested", "m/p::TestParse/a+b/nested", "m/p::TestParse/a+b"),
+            ("go", "TestParse/naïve", "m/p::TestParse/naïve", "m/p::TestParse/na"),
+            ("go", "TestParser/valid?", "m/p::TestParser/valid?", "m/p::TestParser/valid"),
+            ("go", "TestParser/price<0", "m/p::TestParser/price<0", "m/p::TestParser/price<=0"),
+            ("pytest", "test_add[1-2]", "tests/test_m.py::test_add[1-2]", "tests/test_m.py::test_add[3-4]"),
+            ("pytest", "test_add[a,b]", "tests/test_m.py::Calc::test_add[a,b]", "tests/test_m.py::test_add[a]"),
+            (
+                "pytest",
+                "test_total[empty cart]",
+                "tests/test_m.py::test_total[empty cart]",
+                "tests/test_m.py::test_total[empty]",
+            ),
+            (
+                "pytest",
+                "test_single_item_guard[plain]",
+                "tests/test_m.py::WorkerTests::test_single_item_guard[plain]",
+                "tests/test_m.py::WorkerTests::test_single_item_guard[plain_2]",
+            ),
+            (
+                "pytest",
+                "test_add[hello world (v2)]",
+                "tests/test_m.py::Calc::test_add[hello world (v2)]",
+                "tests/test_m.py::Calc::test_add[hello world]",
+            ),
+        ):
+            for mark in ("test", "guard"):
+                with self.subTest(declared=declared, mark=mark):
+                    row = {"id": "AC1", "criterion": "x", "verification_method": f"{mark}: {declared} (existing test)"}
+                    cases = test_cases.plan_cases({"acceptance_criteria": [row]})
+                    self.assertEqual(declared, cases[0].get("test_name"))
+                    self.assertEqual(
+                        {"AC1": [runner_id]}, test_cases.match_cases(cases, [runner_id, sibling], framework=framework)
+                    )
+                    if mark == "guard":
+                        self.assertEqual([declared], test_cases.guard_names(cases, framework))
+
+    def test_a_name_followed_by_punctuation_and_an_explanation_is_the_declared_name(self):
+        # A live plan wrote "test: TestX_Success; in the new ES test fixture capture ..." and the correctly named
+        # test was refused (#4556). A list of names, or "name: ...", keeps the deliberate fallback.
+        for text, name in (
+            ("TestDomainRemove_Success; in the new fixture capture the fourth argument", "TestDomainRemove_Success"),
+            ("TestParse/a,_b; covers the comma case", "TestParse/a,_b"),
+            ("test_add[1-2]; parametrized case", "test_add[1-2]"),
+            ("test_add[two words]; parametrized case", "test_add[two words]"),
+            ("test_adds_two; test_adds_zero", None),
+            ("test_add[1], test_add[2]", None),
+            ("test_adds_two: the focused regression", None),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(name, test_cases.declared_test_name(text))
+
+    def test_prose_placeholders_and_sentence_punctuation_are_no_declared_name(self):
+        for text in (
+            "test_c1_<what_it_checks>",
+            "TestParse/<case>",
+            "test_add[<params>]",
+            "test_add[<two words>]",
+            "test_add[]",
+            "test_add[two words].",
+            "test_add[two words] covers it",
+            "test_adds_two.",
+            "TestParse/a,",
+            "the existing pager tests",
+            "tests::exact_multiple",
+            "TestParse/a,_b covers it",
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(test_cases.declared_test_name(text))
+
+    def test_explicit_selector_binding_matches_runner_ids_unambiguously(self):
+        for framework, method, ambiguous_ids in (
+            (
+                "pytest",
+                "test: test_total[empty cart]",
+                ["tests/test_a.py::test_total[empty cart]", "tests/test_b.py::test_total[empty cart]"],
+            ),
+            (
+                "go",
+                "test: TestParser/valid?",
+                ["m/a::TestParser/valid?", "m/b::TestParser/valid?"],
+            ),
+        ):
+            with self.subTest(method=method):
+                cases = test_cases.plan_cases({"acceptance_criteria": [{"id": "AC1", "verification_method": method}]})
+                self.assertEqual({"AC1": []}, test_cases.match_cases(cases, ambiguous_ids, framework=framework))
+        # A retained selector not pre-bound before execution still binds once the runner reports a unique match,
+        # and refuses to bind when two distinct runner tests match it.
+        retained = test_cases.plan_cases(
+            {
+                "acceptance_criteria": [
+                    {"id": "AC1", "verification_method": "guard: WorkerTests::test_single_item_guard[plain]"}
+                ]
+            }
+        )
+        self.assertEqual(
+            {"AC1": ["tests/test_worker.py::WorkerTests::test_single_item_guard[plain]"]},
+            test_cases.match_cases(
+                retained,
+                [
+                    "tests/test_worker.py::WorkerTests::test_single_item_guard[plain]",
+                    "tests/test_worker.py::WorkerTests::test_single_item_guard[other]",
+                ],
+                framework="pytest",
+            ),
+        )
+        self.assertEqual(
+            {"AC1": []},
+            test_cases.match_cases(
+                retained,
+                [
+                    "tests/test_a.py::WorkerTests::test_single_item_guard[plain]",
+                    "tests/test_b.py::WorkerTests::test_single_item_guard[plain]",
+                ],
+                framework="pytest",
+            ),
+        )
+
     def test_approved_test_name_can_prove_two_criteria_with_one_focused_test(self):
         criteria = [
             {"id": "AC1", "criterion": "add returns five", "verification_method": "test: test_adds_two_integers"},
@@ -729,6 +861,9 @@ class JavaScriptTestNameTests(unittest.TestCase):
             ("src/pager.test.tsx::suite > test_c2_renders", "test_c2_renders"),
             # Every other runner's id is read as before.
             ("tests/test_pager.py::TestPager::test_counts[a b]", "test_counts"),
+            ("test_counts[two words]", "test_counts"),
+            ("TestUnlock/test_locks", "TestUnlock"),
+            ("m/test_pkg::TestUnlock/test_locks", "TestUnlock"),
             ("tests.test_pager.PagerTests.test_counts", "test_counts"),
             ("tests/pages.rs::exact_multiple", "exact_multiple"),
         ):

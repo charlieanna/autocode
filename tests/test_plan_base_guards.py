@@ -7,8 +7,10 @@ the Planner as a plan correction, before approval.
 """
 
 import copy
+import importlib.util
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -94,6 +96,110 @@ class ObserveTests(WorkspaceCase):
         self.assertTrue(output.is_file())
         self.addCleanup(shutil.rmtree, output.parent, True)
         self.assertTrue(list((output.parent / "command-supervision").glob("*/supervision.json")))
+
+    def test_a_parametrized_guard_looks_up_its_defining_function_and_checks_its_own_case(self):
+        (self.root / "pyproject.toml").write_text("[tool.pytest.ini_options]\n")
+        (self.root / "tests" / "test_calc.py").write_text(
+            "import pytest\nfrom calc import sub\n\n\n"
+            "@pytest.mark.parametrize(('a', 'b', 'expected'), [\n"
+            "    pytest.param(3, 0, 3, id='empty cart'),\n"
+            "    pytest.param(3, 1, 2, id='plain'),\n"
+            "    pytest.param(3, 1, 2, id='positive subtrahend'),\n"
+            "    pytest.param(3, 1, 2, id='price<0'),\n"
+            "    pytest.param(3, 1, 2, id='price<x>'),\n"
+            "])\n"
+            "def test_total(a, b, expected):\n"
+            "    assert sub(a, b) == expected\n"
+        )
+        git = ["git", "-C", str(self.root), "-c", "user.email=a@example.com", "-c", "user.name=a"]
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-qm", "parametrized"], check=True)
+        state = {
+            **self.state(),
+            "base_commit": "HEAD",
+            "settings": {"protected_tests": {"command": f"{sys.executable} -m pytest"}},
+        }
+        fake_output = self.root / "pytest-output.txt"
+        fake_output.write_text("pytest simulated output\n")
+        fake_run = {
+            "framework": "pytest",
+            "command": "pytest -q tests/test_calc.py",
+            "results": {
+                "complete": True,
+                "passed": ["tests/test_calc.py::test_total[empty cart]"],
+                "failed": [
+                    "tests/test_calc.py::test_total[plain]",
+                    "tests/test_calc.py::test_total[positive subtrahend]",
+                    "tests/test_calc.py::test_total[price<0]",
+                    "tests/test_calc.py::test_total[price<x>]",
+                ],
+                "skipped": [],
+            },
+            "output": str(fake_output),
+        }
+        has_pytest = importlib.util.find_spec("pytest") is not None
+        for bad_guard, bad_name in (
+            ("guard: test_total[plain]", "test_total[plain]"),
+            ("guard: test_total[positive subtrahend]", "test_total[positive subtrahend]"),
+            ("guard: test_total[price<0]", "test_total[price<0]"),
+            ("guard: test_total[price<x>]", "test_total[price<x>]"),
+        ):
+            with self.subTest(bad_guard=bad_guard):
+                base_guards.clear()
+                if has_pytest:
+                    found = base_guards.observe(state, plan("guard: test_total[empty cart]", bad_guard))
+                    output = Path(found[0]["detail"].rsplit("(output ", 1)[1].rstrip(")"))
+                    self.addCleanup(shutil.rmtree, output.parent, True)
+                else:
+                    with patch.object(base_guards, "_run", return_value=fake_run) as mocked:
+                        found = base_guards.observe(state, plan("guard: test_total[empty cart]", bad_guard))
+                    self.assertEqual(["tests/test_calc.py"], mocked.call_args.args[3])
+                self.assertEqual([(row["id"], row["test"]) for row in found], [("C2", bad_name)])
+
+    @unittest.skipIf(shutil.which("go") is None, "requires Go")
+    def test_go_subtest_guards_with_punctuation_check_only_their_own_subtest(self):
+        go_root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, go_root, True)
+        (go_root / "go.mod").write_text("module example.com/parser\n\ngo 1.21\n")
+        (go_root / "parser_test.go").write_text(
+            'package parser\n\nimport "testing"\n\n'
+            "func TestParser(t *testing.T) {\n"
+            '\tt.Run("valid", func(t *testing.T) {})\n'
+            '\tt.Run("valid?", func(t *testing.T) { t.Fatal("broken") })\n'
+            '\tt.Run("price<=0", func(t *testing.T) {})\n'
+            '\tt.Run("price<0", func(t *testing.T) { t.Fatal("broken") })\n'
+            '\tt.Run("price<x>", func(t *testing.T) { t.Fatal("broken") })\n'
+            '\tt.Run("nested::leaf", func(t *testing.T) { t.Fatal("broken") })\n'
+            "}\n"
+        )
+        git = ["git", "-C", str(go_root), "-c", "user.email=a@example.com", "-c", "user.name=a"]
+        subprocess.run(["git", "init", "-q", str(go_root)], check=True)
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-qm", "base"], check=True)
+        state = {**self.state(), "workspace": str(go_root), "base_commit": "HEAD"}
+        found = base_guards.observe(
+            state,
+            plan(
+                "guard: TestParser/valid",
+                "guard: TestParser/valid?",
+                "guard: TestParser/price<=0",
+                "guard: TestParser/price<0",
+                "guard: TestParser/price<x>",
+                "guard: TestParser/nested::leaf",
+            ),
+        )
+        self.assertEqual(
+            [
+                ("C2", "TestParser/valid?"),
+                ("C4", "TestParser/price<0"),
+                ("C5", "TestParser/price<x>"),
+                ("C6", "TestParser/nested::leaf"),
+            ],
+            [(row["id"], row["test"]) for row in found],
+        )
+        for row in found:
+            output = Path(row["detail"].rsplit("(output ", 1)[1].rstrip(")"))
+            self.addCleanup(shutil.rmtree, output.parent, True)
 
     def test_a_guard_whose_existing_test_this_host_skips_is_found(self):
         # #4459: a test that needs a Linux systemd and SSH host skips on a Mac, so no proof can pass there.

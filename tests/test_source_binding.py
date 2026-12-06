@@ -19,6 +19,7 @@ import autocode_command_guards as command_guards
 import autocode_companion_suites as companion_suites
 import autocode_first_suite as first_suite
 import autocode_follow_up_proof as follow_up_proof
+import autocode_linked_inputs as linked_inputs
 import autocode_proof_stability as proof_stability
 import autocode_scratch_suites as scratch_suites
 import autocode_source_binding as source_binding
@@ -46,7 +47,7 @@ class SourceBindingTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
 
-    def probe(self, framework, command, *, env=None):
+    def probe(self, framework, command, *, env=None, timeout=90):
         request = self.base / "request.json"
         capture = self.base / "capture.json"
         request.write_text(
@@ -72,7 +73,7 @@ class SourceBindingTests(unittest.TestCase):
             env=environment,
             capture_output=True,
             text=True,
-            timeout=90,
+            timeout=timeout,
         )
         self.assertEqual(0, completed.returncode, completed.stderr)
         result = json.loads(capture.read_text())
@@ -218,6 +219,296 @@ class SourceBindingTests(unittest.TestCase):
         unsafe = self.probe("go", "go test ./...", env={"GOFLAGS": "-overlay=/tmp/overlay"})
         self.assertEqual(source_binding.UNOBSERVED, unsafe["status"], unsafe)
         self.assertIn("GOFLAGS", unsafe["reason"])
+
+    @unittest.skipUnless(shutil.which("go"), "Go is not installed")
+    def test_a_large_go_module_is_observed_whole_and_a_late_escape_is_still_seen(self):
+        # A Go service of 1,400 files and 19 MB failed every proof on the probe's size bound (#4560).
+        files = {"go.mod": "module example.test/fixture\n\ngo 1.21\n"}
+        for package in range(12):
+            for index in range(100):
+                files[f"p{package:02d}/f{index:03d}.go"] = f"package p{package:02d}\n\nconst C{index} = {index}\n"
+        files["p11/zz_generated.go"] = "package p11\n\nconst Big = `" + "x" * (3 * 1024 * 1024) + "`\n"
+        files["p11/app_test.go"] = "package p11\n"
+        self.write(self.tree, files)
+        large = self.probe("go", "go test ./...")
+        self.assertEqual("established", large["status"], large.get("reason"))
+        self.write(self.tree, {"p11/zz_late_test.go": f"package p11\n\nconst live = {str(self.workspace)!r}\n"})
+        leaked = self.probe("go", "go test ./...")
+        self.assertEqual("unverified", leaked["status"], leaked.get("reason"))
+        self.assertIn("live workspace", leaked["reason"])
+
+    @unittest.skipUnless(shutil.which("node"), "Node is not installed")
+    def test_a_node_project_with_more_than_a_thousand_test_files_is_observed(self):
+        files = {"package.json": json.dumps({"name": "fixture"}), "index.js": "module.exports = 1;\n"}
+        for index in range(1100):
+            files[f"test/t{index:04d}.test.js"] = "const test = require('node:test');\nrequire('../index.js');\n"
+        self.write(self.tree, files)
+        result = self.probe("node", "node --test")
+        self.assertEqual("established", result["status"], result.get("reason"))
+
+    @unittest.skipUnless(shutil.which("node"), "Node is not installed")
+    def test_a_node_project_past_the_command_line_argument_limit_is_observed(self):
+        prefix = (
+            "packages/workspace-member-verification-suite-alpha-component/"
+            "subpackage-core-verification-service/tests/unit"
+        )
+        files = {"package.json": json.dumps({"name": "fixture"}), "index.js": "module.exports = 1;\n"}
+        for index in range(7000):
+            files[f"{prefix}/t{index:04d}.test.js"] = "const test = require('node:test');\n"
+        self.write(self.tree, files)
+        self.assertGreater(len(json.dumps(source_probe._node_files(self.tree, []))), 1_120_000)
+        result = self.probe("node", "node --test")
+        self.assertEqual("established", result["status"], result.get("reason"))
+        self.write(self.tree, {f"{prefix}/zz_late.test.js": f"const live = {str(self.workspace)!r};\n"})
+        leaked = self.probe("node", "node --test")
+        self.assertEqual("unverified", leaked["status"], leaked.get("reason"))
+        self.assertIn("live workspace", leaked["reason"])
+
+    def test_a_python_project_with_more_than_a_thousand_test_modules_is_observed(self):
+        files = {"app.py": "VALUE = 1\n"}
+        for index in range(1100):
+            files[f"tests/test_m{index:04d}.py"] = "import unittest\nimport app\n"
+        self.write(self.tree, files)
+        result = self.probe("unittest", f"{sys.executable} -m unittest discover -s tests -t . -v")
+        self.assertEqual("established", result["status"], result.get("reason"))
+
+    def test_a_test_module_that_edits_sys_path_and_is_imported_back_is_observed_once(self):
+        # Without the old file bound, each pass through the cycle repeated the module's own insert, so the
+        # observer never saw the same context again and ran until the probe's time limit.
+        insert = "import os\nimport sys\nsys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))\n"
+        self.write(
+            self.tree,
+            {
+                "tests/test_cycle.py": insert + "import helper\nimport unittest\n",
+                "tests/helper.py": "import test_cycle\n",
+            },
+        )
+        result = self.probe("unittest", f"{sys.executable} -m unittest discover -s tests -t . -v", timeout=20)
+        self.assertEqual("established", result["status"], result.get("reason"))
+        self.assertIn(str(self.tree / "tests/helper.py"), {row["path"] for row in result["observations"]})
+
+    def test_a_capture_larger_than_the_old_bound_is_kept_whole(self):
+        capture = self.base / "large-capture.json"
+        rows = [
+            {"kind": "go_package", "path": str(self.tree / f"pkg{index}"), "role": "source"} for index in range(40000)
+        ]
+        source_probe._write(capture, {"observations": rows, "errors": []})
+        value, _ = source_binding._capture(capture)
+        self.assertEqual([], value["errors"])
+        self.assertEqual(len(rows), len(value["observations"]))
+
+    @unittest.skipUnless(shutil.which("go"), "Go is not installed")
+    def test_a_completed_linked_producer_is_admitted_by_run_and_rechecked_before_reuse(self):
+        # Two change sets and an unrelated run in one checkout (#4561): each consumer sees only its own
+        # producer, records only the producer actually used, and editing one producer expires only its
+        # dependent proof while membership, completion and checkout revision are all rechecked on reuse.
+        import autocode_changeset_store as changeset_store
+        import autocode_regression as regression
+
+        def init_git(root):
+            for args in (
+                ("init", "-q"),
+                ("add", "-A"),
+                ("-c", "user.name=T", "-c", "user.email=t@e.test", "commit", "--allow-empty", "-qm", "base"),
+            ):
+                subprocess.run(["git", "-C", str(root), *args], check=True)
+            (root / ".git" / "info" / "exclude").write_text(".autocode/\n")
+            return subprocess.run(
+                ["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+
+        producer_one = self.base / "producer-one"
+        unused_peer = self.base / "producer-unused"
+        producer_two = self.base / "producer-two"
+        for root, module in (
+            (producer_one, "example.test/producer1"),
+            (unused_peer, "example.test/unused"),
+            (producer_two, "example.test/producer2"),
+        ):
+            self.write(
+                root,
+                {
+                    "go.mod": f"module {module}\n\ngo 1.21\n",
+                    "value.go": "package producer\n\nconst Value = 1\n",
+                },
+            )
+            init_git(root)
+        self.write(
+            self.workspace,
+            {
+                "go.mod": "module example.test/fixture\n\ngo 1.21\n",
+                "app.go": "package fixture\n\nfunc Value() int { return 0 }\n",
+                "existing_test.go": 'package fixture\n\nimport "testing"\n\nfunc TestExisting(t *testing.T) {}\n',
+            },
+        )
+        base_commit = init_git(self.workspace)
+
+        def write_candidate(module, target_dir):
+            self.write(
+                self.workspace,
+                {
+                    "go.mod": (
+                        "module example.test/fixture\n\ngo 1.21\n\n"
+                        f"require {module} v0.0.0\n\nreplace {module} => {target_dir}\n"
+                    ),
+                    "app.go": f'package fixture\n\nimport "{module}"\n\nfunc Value() int {{ return producer.Value }}\n',
+                    "app_test.go": (
+                        'package fixture\n\nimport "testing"\n\n'
+                        "func TestUsesProducer(t *testing.T) { if Value() != 1 { t.Fatal(Value()) } }\n"
+                    ),
+                },
+            )
+            return verify.util.snapshot(self.workspace)["revision"]
+
+        run_one = self.workspace / ".autocode" / "runs" / "consumer-run-1"
+        run_two = self.workspace / ".autocode" / "runs" / "consumer-run-2"
+        unrelated_run = self.workspace / ".autocode" / "runs" / "unrelated-run"
+        prod_one_run = producer_one / ".autocode" / "runs" / "producer-1"
+        unused_run = unused_peer / ".autocode" / "runs" / "producer-unused"
+        prod_two_run = producer_two / ".autocode" / "runs" / "producer-2"
+        for directory in (run_one, run_two, unrelated_run, prod_one_run, unused_run, prod_two_run):
+            directory.mkdir(parents=True)
+
+        rev_one = verify.util.snapshot(producer_one)["revision"]
+        rev_unused = verify.util.snapshot(unused_peer)["revision"]
+        rev_two = verify.util.snapshot(producer_two)["revision"]
+        views = {
+            str(prod_one_run): {"status": "TASK_COMPLETE", "verification": {"source_revision": rev_one}},
+            str(unused_run): {"status": "TASK_COMPLETE", "verification": {"source_revision": rev_unused}},
+            str(prod_two_run): {"status": "TASK_COMPLETE", "verification": {"source_revision": rev_two}},
+        }
+
+        def run_state():
+            return {
+                "base_commit": base_commit,
+                "settings": {},
+                "iteration": 1,
+                "stages": [],
+                "history": [],
+                "goal_contract": {
+                    "body": {
+                        "task_kind": "build",
+                        "acceptance_criteria": [
+                            {
+                                "id": "AC1",
+                                "criterion": "Consumer reads producer value",
+                                "verification_method": "test: TestUsesProducer — Go test",
+                            }
+                        ],
+                        "milestones": [{"id": "M1"}],
+                    }
+                },
+            }
+
+        with (
+            mock.patch.dict(os.environ, {"AUTOCODE_HOME": str(self.base / "home")}),
+            mock.patch.object(linked_inputs, "status_view", lambda _ws, r: views.get(str(r))),
+        ):
+            set_one = changeset_store.reserve(
+                source_workspace=self.workspace,
+                source_run_dir=run_one,
+                target="example.test/producer1",
+                workspace=producer_one,
+                brief="producer one",
+            )
+            changeset_store.bind(set_one["id"], "example.test/producer1", prod_one_run)
+            changeset_store.reserve(
+                source_workspace=self.workspace,
+                source_run_dir=run_one,
+                target="example.test/unused",
+                workspace=unused_peer,
+                brief="unused peer",
+            )
+            changeset_store.bind(set_one["id"], "example.test/unused", unused_run)
+            set_two = changeset_store.reserve(
+                source_workspace=self.workspace,
+                source_run_dir=run_two,
+                target="example.test/producer2",
+                workspace=producer_two,
+                brief="producer two",
+            )
+            changeset_store.bind(set_two["id"], "example.test/producer2", prod_two_run)
+
+            consumer_rev_one = write_candidate("example.test/producer1", producer_one)
+
+            # Neither the unrelated run nor the second change set's consumer trusts producer_one.
+            self.assertEqual("UNVERIFIED", regression.prove(run_state(), self.workspace, unrelated_run)["verdict"])
+            self.assertEqual("UNVERIFIED", regression.prove(run_state(), self.workspace, run_two)["verdict"])
+
+            # Consumer 1 admits producer_one and records only producer_one (not unused_peer).
+            state_one = run_state()
+            proof_one = regression.prove(state_one, self.workspace, run_one)
+            state_one["regression_proof"] = proof_one
+            self.assertEqual("PASS", proof_one["verdict"], proof_one)
+            self.assertTrue(regression.complete(state_one, consumer_rev_one, require_changed_code=False))
+            saved_one = verify.util.read(proof_one["path"])
+            receipt_one = saved_one["checks"]["regression_on_candidate"]
+            self.assertEqual(str(run_one), receipt_one["source_binding"].get("run_dir"))
+            self.assertEqual(
+                [
+                    {
+                        "target": "example.test/producer1",
+                        "workspace": str(producer_one),
+                        "run_dir": str(prod_one_run),
+                        "source_revision": rev_one,
+                    }
+                ],
+                receipt_one["source_binding"].get("linked"),
+            )
+            # Editing the unused peer does not expire consumer 1's proof, and reuse succeeds.
+            (unused_peer / "value.go").write_text("package producer\n\nconst Value = 99\n")
+            self.assertEqual(proof_one["path"], regression.prove(state_one, self.workspace, run_one)["path"])
+
+            # Consumer 2 verifies against its own producer_two.
+            consumer_rev_two = write_candidate("example.test/producer2", producer_two)
+            state_two = run_state()
+            proof_two = regression.prove(state_two, self.workspace, run_two)
+            state_two["regression_proof"] = proof_two
+            self.assertEqual("PASS", proof_two["verdict"], proof_two)
+            saved_two = verify.util.read(proof_two["path"])
+            receipt_two = saved_two["checks"]["regression_on_candidate"]
+            evidence_one, evidence_two = Path(proof_one["path"]).parent, Path(proof_two["path"]).parent
+
+            # Editing producer_one expires ONLY consumer 1's dependent proof; consumer 2's stays valid.
+            (producer_one / "value.go").write_text("package producer\n\nconst Value = 2\n")
+            self.assertFalse(intact(receipt_one, root=evidence_one))
+            self.assertFalse(proof_intact(saved_one["checks"], root=evidence_one))
+            self.assertFalse(regression.complete(state_one, consumer_rev_one, require_changed_code=False))
+            self.assertTrue(intact(receipt_two, root=evidence_two))
+            self.assertTrue(proof_intact(saved_two["checks"], root=evidence_two))
+            self.assertTrue(regression.complete(state_two, consumer_rev_two, require_changed_code=False))
+
+            # Completion or membership changes on producer_two invalidate consumer 2's proof too.
+            views[str(prod_two_run)]["status"] = "RUNNING"
+            self.assertFalse(intact(receipt_two, root=evidence_two))
+            self.assertFalse(regression.complete(state_two, consumer_rev_two, require_changed_code=False))
+            views[str(prod_two_run)]["status"] = "TASK_COMPLETE"
+            self.assertTrue(intact(receipt_two, root=evidence_two))
+            changeset_store.path().unlink()
+            self.assertFalse(intact(receipt_two, root=evidence_two))
+            self.assertFalse(regression.complete(state_two, consumer_rev_two, require_changed_code=False))
+
+    def test_a_linked_checkout_admits_its_source_but_never_a_test_or_root(self):
+        producer = self.base / "producer"
+        row = {"target": "producer", "workspace": str(producer), "run_dir": "r", "source_revision": "x"}
+        for kind, role, expected in (
+            ("go_package", "source", "established"),
+            ("python_test", "test", "unverified"),
+            ("go_module", "root", "unverified"),
+        ):
+            with self.subTest(kind=kind):
+                result = {
+                    "observations": [
+                        {"kind": "go_root", "path": str(self.tree), "role": "root"},
+                        {"kind": "go_package", "path": str(self.tree), "role": "source"},
+                        {"kind": kind, "path": str(producer / "pkg"), "role": role},
+                    ],
+                    "errors": [],
+                }
+                self.assertEqual(
+                    expected, source_binding.assess(result, self.tree, self.workspace, linked=[row])["status"]
+                )
+                self.assertEqual("unverified", source_binding.assess(result, self.tree, self.workspace)["status"])
 
     @unittest.skipUnless(shutil.which("go"), "Go is not installed")
     def test_gowork_off_names_no_workspace_root(self):

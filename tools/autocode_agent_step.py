@@ -198,7 +198,9 @@ class AgentStep:
             raise StepError(f"A run is still working in {self.workspace} ({busy[0]}); read its status, then start")
         # A review the agent asks for (its own change, judged) is the Review only mode, which changes nothing
         # but its findings; the core keeps such a run in the folder, where an uncommitted change under review is.
-        mode_args = self._mode_args(mode, reviews=workflow == "review" and mode is None)
+        mode_args = self._mode_args(mode, reviews=workflow == "review")
+        if issue is None and REVIEW_ONLY_FLAG in mode_args:
+            brief = taskrun.linked_issues.resolve_review_refs(self.workspace, brief)
         place_flags = ("--in-place", "--build-in-worktree")
         has_place = any(opt in place_flags for opt in (*mode_args, *self.options))
         start_args = [*mode_args, *([] if has_place else self._place_args())]
@@ -372,18 +374,29 @@ class AgentStep:
         """The start flags of the run mode ``mode`` names, or of the core's default mode, unchanged.
 
         ``reviews`` takes the listed mode that reviews (its start flags hold ``REVIEW_ONLY_FLAG``) instead
-        of the default."""
+        of the default, and refuses any other ``mode``."""
         listed = self._list(["modes", "list", "--json"], "the run modes")
         rows = [row for row in listed.get("modes") or [] if isinstance(row, dict) and isinstance(row.get("id"), str)]
-        chosen = mode if mode is not None else listed.get("default")
-        if reviews:
-            listed_review = [row for row in rows if REVIEW_ONLY_FLAG in (row.get("start_args") or [])]
-            chosen = listed_review[0]["id"] if listed_review else chosen
+        review_row = next((row for row in rows if REVIEW_ONLY_FLAG in (row.get("start_args") or [])), None)
+        chosen = (
+            review_row["id"]
+            if reviews and mode is None and review_row
+            else (mode if mode is not None else listed.get("default"))
+        )
         row = next((row for row in rows if row["id"] == chosen), None)
         if row is None:
             ids = ", ".join(f"{row['id']} ({row.get('label') or row['id']})" for row in rows)
             raise StepError(f"mode must be one of {ids}, not {chosen!r}")
-        return _flags(row.get("start_args"), f"run mode {chosen}")
+        flags = _flags(row.get("start_args"), f"run mode {chosen}")
+        if reviews and REVIEW_ONLY_FLAG not in flags:
+            review_name = (
+                f"{review_row['id']} ({review_row.get('label') or review_row['id']})" if review_row else "review"
+            )
+            raise StepError(
+                f"workflow 'review' runs in mode {review_name}, which changes nothing but its findings; "
+                f"it cannot be combined with mode {chosen!r} ({row.get('label') or chosen})"
+            )
+        return flags
 
     def _place_args(self) -> list[str]:
         """The start flags of where a new chat in the workspace works: ``worktrees list``'s default place.
@@ -1008,9 +1021,17 @@ def drive(request_path: Path) -> int:
     try:
         if request.get("operation") == "start":
             workflow = request.get("workflow")
+            start_args = tuple(request.get("start_args") or ())
+            reviews = workflow == "review" or REVIEW_ONLY_FLAG in start_args
             brief = request["brief"]
             if issue := request.get("issue"):
-                brief = taskrun.issue_brief(workspace, issue, brief)
+                brief = (
+                    taskrun.issue_brief(workspace, issue, brief, review=True)
+                    if reviews
+                    else taskrun.issue_brief(workspace, issue, brief)
+                )
+            elif reviews:
+                brief = taskrun.linked_issues.resolve_review_refs(workspace, brief)
             run = TaskRun.start(
                 workspace,
                 brief,

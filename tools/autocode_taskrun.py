@@ -82,8 +82,8 @@ def _default_place(options=(), start_options=()) -> tuple[str, ...]:
     return ("--in-place",)
 
 
-def issue_brief(workspace: Path, issue: str, brief: str) -> str:
-    """Load an issue in the workspace origin as the task request."""
+def issue_brief(workspace: Path, issue: str, brief: str, *, review: bool = False) -> str:
+    """Load an issue in the workspace origin as the task request (or link its canonical URL on a review)."""
     origin = linked_issues.origin_repo(workspace)
     if origin is None:
         raise TaskRunError("The workspace origin is not a configured GitHub repository")
@@ -104,7 +104,16 @@ def issue_brief(workspace: Path, issue: str, brief: str) -> str:
         ):
             raise TaskRunError("The issue must belong to the workspace origin repository")
         ref = github.IssueRef(owner, repo, link["number"])
-    return linked_issues.brief(ref, linked_issues._client().issue(ref), note=brief)
+    data = linked_issues._client().issue(ref)
+    if review:
+        authority = host if port == 443 else f"{host}:{port}"
+        url = data.get("html_url") or f"https://{authority}/{owner}/{repo}/issues/{ref.number}"
+        resolved = linked_issues.resolve_review_refs(workspace, brief)
+        if any(link["number"] == ref.number for link in linked_issues.extract_links(resolved)):
+            return resolved
+        first, *rest = resolved.split("\n", 1)
+        return f"{first.rstrip()} ({url})" + (f"\n{rest[0]}" if rest else "")
+    return linked_issues.brief(ref, data, note=brief)
 
 
 def stage_refusal() -> str | None:
@@ -133,10 +142,12 @@ def validate_start_options(
     import io
 
     try:
-        from . import autocode_args, autocode_configure, autocode_verbose
+        from . import autocode_args, autocode_configure, autocode_plan_only, autocode_review_only, autocode_verbose
     except ImportError:
         import autocode_args
         import autocode_configure
+        import autocode_plan_only
+        import autocode_review_only
         import autocode_verbose
 
     safe_brief = brief if isinstance(brief, str) and brief.strip() and brief != "-" else "task"
@@ -156,10 +167,15 @@ def validate_start_options(
     err, out = io.StringIO(), io.StringIO()
     try:
         with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
-            autocode_args.parse(None, argv, autocode_configure.DEFAULT_ROLE_MODELS)
+            parsed, _ = autocode_args.parse(None, argv, autocode_configure.DEFAULT_ROLE_MODELS)
+        joint = bool(getattr(parsed, "joint_planning", False))
+        autocode_plan_only.new_run_setting(parsed, joint)
+        autocode_review_only.new_run_setting(parsed, joint)
     except SystemExit as exit_error:
         detail = (err.getvalue() or out.getvalue()).strip() or f"invalid start options (exit {exit_error.code})"
         raise TaskRunError(detail) from None
+    except ValueError as error:
+        raise TaskRunError(str(error)) from None
     finally:
         if had_verbose and saved_verbose is not None:
             os.environ[autocode_verbose.ENV] = saved_verbose

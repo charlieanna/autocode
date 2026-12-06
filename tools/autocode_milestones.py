@@ -35,6 +35,7 @@ try:
     from . import autocode_review_gate as review_gate
     from . import autocode_run_status as run_status
     from . import autocode_status
+    from . import autocode_unverified as unverified
     from . import autocode_util as s
     from . import autocode_visual_checkpoint as visual_checkpoint
     from .autocode_milestone_scope import fresh_validation, key, scope  # noqa: F401 (re-exported)
@@ -46,6 +47,7 @@ except ImportError:
     import autocode_review_gate as review_gate
     import autocode_run_status as run_status
     import autocode_status
+    import autocode_unverified as unverified
     import autocode_util as s
     import autocode_visual_checkpoint as visual_checkpoint
     from autocode_milestone_scope import fresh_validation, key, scope  # noqa: F401 (re-exported)
@@ -358,7 +360,7 @@ def _functional_evidence_ready(state: RunState, current):
         and all(c["exit_code"] == 0 for c in val["checks"])
         and not any(f.get("blocking", True) or f["severity"] in ("critical", "high") for f in val.get("findings", []))
         and not ledger_blocking
-        and (not required.intersection(val.get("unverified_criteria", [])) or human_only_gap)
+        and (not unverified.ids(val, sorted(required)) or human_only_gap)
         and all(
             (results.get(cid, {}).get("status") == "PASS" or (human_only_gap and cid == human_ids[0]))
             and results[cid].get("evidence_refs")

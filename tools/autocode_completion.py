@@ -22,6 +22,7 @@ try:
     from . import autocode_risk_evidence as risk_evidence
     from . import autocode_risk_findings as risk_findings
     from . import autocode_source_scope as source_scope
+    from . import autocode_unverified as unverified
     from .autocode_progressive_completion import ready as progressive_ready
     from .autocode_util import Paused, criteria_definition, file_hash
 except ImportError:
@@ -34,6 +35,7 @@ except ImportError:
     import autocode_risk_evidence as risk_evidence
     import autocode_risk_findings as risk_findings
     import autocode_source_scope as source_scope
+    import autocode_unverified as unverified
     from autocode_progressive_completion import ready as progressive_ready
     from autocode_util import Paused, criteria_definition, file_hash
 
@@ -116,7 +118,8 @@ def rejection(state: RunState) -> str:
                 "member, revise the plan through the normal approval gate while retaining that joint obligation. "
                 "Local criteria alone cannot discharge the approved flow."
             )
-        return REFUSED
+        causes = _validation_causes(state, validation)
+        return f"{REFUSED}. " + " ".join(causes) if causes else REFUSED
     return (
         f"{REFUSED}. The latest validation has no passing result for {', '.join(gaps)}; completion needs one "
         "validation that passes every criterion on the current source with nonempty evidence_refs for each PASS. "
@@ -124,6 +127,35 @@ def rejection(state: RunState) -> str:
         "kind=validate that lists every criterion (in a milestone run, on the current milestone: a validate "
         "task may recheck accepted milestones' criteria)."
     )
+
+
+def _validation_causes(state: RunState, validation) -> list[str]:
+    """What still blocks completion in a validation that passes every criterion, in words (#4557): the
+    bare refusal left the Completion Owner, and then the person, unable to tell what to fix."""
+    causes = []
+    ids = unverified.ids(validation, [row["id"] for row in state.get("acceptance_criteria", [])])
+    if ids:
+        causes.append(
+            f"The latest validation lists {', '.join(ids)} as unverified although it passes them; request "
+            "CONTINUE with a next_task of kind=validate that checks them again."
+        )
+    failed = [
+        f"{' '.join(str(row.get('command') or 'a check').split())[:80]} exited {row.get('exit_code')}"
+        for row in validation.get("checks") or []
+        if isinstance(row, dict) and row.get("exit_code") != 0
+    ]
+    if failed:
+        causes.append("Its checks did not all pass: " + "; ".join(failed[:5]) + ".")
+    modern = state.get("version", 2) >= 3
+    severe = [
+        f"{row.get('severity')} finding: {row.get('finding') or row.get('title') or ''}".strip()
+        for row in validation.get("findings") or []
+        if isinstance(row, dict)
+        and (row.get("severity") in ("critical", "high") or (modern and row.get("blocking", True)))
+    ]
+    if severe:
+        causes.append("It reports a blocking " + "; ".join(severe[:5]) + ".")
+    return causes
 
 
 def stale_validation(state: RunState, current):
@@ -278,7 +310,9 @@ def logical_completion_ready(
         return False
     if not human_only_gap and any(r["status"] != "PASS" or not r["evidence_refs"] for r in outcomes):
         return False
-    if any(c["exit_code"] != 0 for c in sol["checks"]) or (sol.get("unverified_criteria") and not human_only_gap):
+    if any(c["exit_code"] != 0 for c in sol["checks"]) or (
+        unverified.ids(sol, [c["id"] for c in criteria]) and not human_only_gap
+    ):
         return False
     return not any(f["severity"] in ("critical", "high") for f in sol.get("findings", []))
 

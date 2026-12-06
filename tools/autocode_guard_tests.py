@@ -8,7 +8,6 @@ deleting or altering an existing unsuperseded ``guard:`` function or method is r
 from __future__ import annotations
 
 import ast
-import re
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
@@ -27,8 +26,6 @@ except ImportError:
     import autocode_protected_store as protected_store
     import autocode_superseded_tests as superseded_tests
     import autocode_test_cases as test_cases
-
-_ANNOTATION_SPLIT = re.compile(r"\s+(?:[—–-]\s+|\()")
 
 
 def _node_slice(lines: list[str], node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
@@ -63,36 +60,24 @@ def _python_defs(source: str) -> dict[str, tuple[str, str, str]] | None:
 
 
 def _matches_guard_case(case: dict, rel_path: str, qualname: str, func_name: str) -> bool:
-    declarations = [
-        decl.strip()
-        for decl in (case.get("test_name"), case.get("native_name"), case.get("title"))
-        if isinstance(decl, str) and decl.strip()
-    ]
-    for raw in declarations:
-        cleaned = _ANNOTATION_SPLIT.split(raw, maxsplit=1)[0].strip().strip("`'\"")
-        if not cleaned:
-            continue
-        if "::" in cleaned and cleaned.split("::", 1)[0].endswith(".py"):
-            file_hint, selector = cleaned.split("::", 1)
-            norm_hint = file_hint.lstrip("./")
-            if rel_path != norm_hint and not rel_path.endswith("/" + norm_hint):
-                continue
-        else:
-            selector = cleaned
-        dotted = selector.replace("::", ".")
-        if dotted in (func_name, qualname):
+    file_hint, dotted, target_func = test_cases.source_target(case)
+    if file_hint and rel_path != file_hint and not rel_path.endswith("/" + file_hint):
+        return False
+    if dotted:
+        if dotted == qualname:
             return True
-        if "." in dotted:
-            if qualname != func_name and dotted.endswith("." + qualname):
-                return True
-            if qualname == func_name and dotted.endswith("." + func_name):
-                mod = dotted[: -len(func_name) - 1].rsplit(".", 1)[-1]
-                if mod == PurePosixPath(rel_path).stem:
-                    return True
-    if not declarations:
-        candidate_id = f"{rel_path}::{qualname.replace('.', '::')}"
-        return bool(test_cases.match_cases([case], [candidate_id]).get(case["id"]))
-    return False
+        if qualname != func_name and dotted.endswith("." + qualname):
+            return True
+        if qualname == func_name and dotted.endswith("." + func_name):
+            mod = dotted[: -len(func_name) - 1].rsplit(".", 1)[-1]
+            return mod == PurePosixPath(rel_path).stem
+        return False
+    if target_func:
+        return target_func == func_name
+    if any(isinstance(case.get(k), str) and case[k].strip() for k in ("test_name", "native_name", "title")):
+        return False
+    candidate_id = f"{rel_path}::{qualname.replace('.', '::')}"
+    return bool(test_cases.match_cases([case], [candidate_id]).get(case["id"]))
 
 
 def _is_superseded(entries: list[dict], rel_path: str, qualname: str, func_name: str) -> bool:

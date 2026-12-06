@@ -273,6 +273,12 @@ class ProtocolTests(unittest.TestCase):
         self.assertIn("do not revise it yourself", mcp.INSTRUCTIONS)
         self.assertIn("Start a run, or a check, only when the person asks for AutoCode", mcp.INSTRUCTIONS)
         self.assertIn("do not suggest AutoCode for it", mcp.INSTRUCTIONS)
+        # 2026-12-04: a review the person asked for was started without the review job and planned as a build.
+        self.assertIn("When the person asks AutoCode to review something", mcp.INSTRUCTIONS)
+        self.assertIn("pass workflow review with mode omitted (or review)", mcp.INSTRUCTIONS)
+        self.assertIn("refuses any other mode", mcp.INSTRUCTIONS)
+        self.assertIn("Name an issue to review in brief, not as issue", mcp.INSTRUCTIONS)
+        self.assertIn("resolve origin and include its full GitHub URL", mcp.INSTRUCTIONS)
         self.assertIn("investigation context", mcp.TOOLS[0]["inputSchema"]["properties"]["context"]["description"])
 
     def test_a_waiting_call_sends_progress_only_to_a_client_that_asked_for_it(self):

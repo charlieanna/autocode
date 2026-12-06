@@ -194,6 +194,8 @@ def build(view, *, run_identity, completed_at, provenance, binding, kind="task",
             unverified.append(
                 "Check fails identically on the base revision, attributed to the base: " + str(check["command"])
             )
+        elif attribution.get("kind") == "fail_first":
+            pass  # Its declared failure on the original code is the regression proof's observation (#4559).
         elif check["timed_out"] or (check["exit_code"] != 0 and mapping(check["results"]).get("ok") is not True):
             unverified.append("Check failed or unavailable: " + str(check["command"]))
     proof = mapping(evidence.get("regression_proof"))

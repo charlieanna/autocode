@@ -307,6 +307,7 @@ def validation_summary(validation: dict) -> list[str]:
         ran += ", each exited 0" if all(code == 0 for code in exits) else f", exit codes {exits}"
     findings = [row for row in validation.get("findings") or []]
     unverified = [str(item) for item in validation.get("unverified_criteria") or []]
+    extra_notes = [str(item) for item in validation.get("notes") or [] if str(item) not in unverified]
     lines = [f"Validation: {validation.get('verdict') or 'no verdict'}; {ran}; {len(findings)} finding(s)."]
     for row in findings[:10]:
         if isinstance(row, dict):
@@ -319,6 +320,8 @@ def validation_summary(validation: dict) -> list[str]:
         lines.append(f"  ... and {len(findings) - 10} more")
     if unverified:
         lines.append(f"  Not verified by the check: {', '.join(unverified)}")
+    if extra_notes:
+        lines.append(f"  Notes: {', '.join(extra_notes)}")
     if validation.get("output"):
         lines.append(f"  Full record: {validation['output']}")
     return lines

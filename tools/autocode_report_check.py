@@ -80,6 +80,7 @@ try:
     from . import autocode_superseded_tests as superseded_tests
     from . import autocode_test_cases as test_cases
     from . import autocode_tester_probes as tester_probes
+    from . import autocode_unverified as unverified
     from . import (
         autocode_util as util,
     )
@@ -120,6 +121,7 @@ except ImportError:
     import autocode_superseded_tests as superseded_tests
     import autocode_test_cases as test_cases
     import autocode_tester_probes as tester_probes
+    import autocode_unverified as unverified
     import autocode_util as util
     import autocode_verification_plan as verification_plan
 
@@ -197,6 +199,13 @@ def build_spec(
             spec["approved_commands"] = verification_plan.approved_commands(state, progressive_context=context)
         except ValueError:
             spec["approved_commands"] = []
+        contract_criteria = ((state.get("goal_contract") or {}).get("body") or {}).get("acceptance_criteria") or []
+        spec["validator_criterion_ids"] = [
+            c["id"] for c in state.get("acceptance_criteria") or [] if isinstance(c, dict) and c.get("id")
+        ]
+        spec["human_criterion_ids"] = [
+            c["id"] for c in contract_criteria if isinstance(c, dict) and c.get("human_review")
+        ]
     if stage in criteria_wording.STAGES and state.get("acceptance_criteria"):
         # The approved wording each criterion a decision repeats must keep, as the runner requires.
         spec["approved_criteria"] = util.criteria_definition(state["acceptance_criteria"])
@@ -899,6 +908,14 @@ def check_report(raw_text: str, *, spec: dict[str, Any]) -> list[str]:
         if stage in ("tester", "review_checkpoint") and testing is not None:
             _check_tester_probes(testing, spec, workspace, errors)
             _check_current_proof(testing, spec, errors)
+            if spec.get("validator_criterion_ids"):
+                errors.extend(
+                    unverified.conflicts(
+                        testing,
+                        spec["validator_criterion_ids"],
+                        set(spec.get("human_criterion_ids") or ()),
+                    )
+                )
             # The runner's shape rule for each changed-line decision (autocode_changed_code_review.bind, #4318).
             errors.extend(changed_code_review.decision_problems(testing.get(changed_code_review.FIELD)))
     elif stage == "investigate_stuck":

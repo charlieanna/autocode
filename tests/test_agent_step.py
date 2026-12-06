@@ -934,11 +934,157 @@ class AgentStepTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.assertEqual((*modes[mode], "--build-in-worktree"), self.started_with(mode=mode))
         self.assertEqual((*modes["review"], "--build-in-worktree"), self.started_with(mode="review"))
+        self.assertEqual(
+            (*modes["review"], "--build-in-worktree", "--workflow", "review"),
+            self.started_with(workflow="review", mode="review"),
+        )
         with mock.patch.object(agent_step.AgentStep, "_list", side_effect=self.listed):
             with self.assertRaisesRegex(
                 agent_step.StepError, r"mode must be one of auto \(Auto\), full \(Slow lane\), fast"
             ):
                 self.step.start("Add a --json flag", mode="fastest")
+
+    def test_review_enforces_findings_only_modes_and_resolves_bare_issue_numbers_across_cli_and_mcp(self):
+        import autocode_mcp as mcp
+        import autocode_review_only as review_only
+        import autocode_run_modes as run_modes
+        import autocode_source_log as source_log
+        from units import autoplanner
+
+        from tests.test_linked_issues import _init_origin_repo, _serve_github
+
+        server_http, _ = _serve_github(
+            {
+                "/repos/acme/widget/issues/4549": (
+                    200,
+                    {
+                        "number": 4549,
+                        "title": "Shrink tools/ to a 20k-line core",
+                        "html_url": "https://github.com/acme/widget/issues/4549",
+                        "body": "Keep the core below 20,000 lines while retaining full mutation verification.",
+                        "comments": 0,
+                    },
+                )
+            }
+        )
+        self.addCleanup(server_http.server_close)
+        self.addCleanup(server_http.shutdown)
+        _init_origin_repo(self.workspace, "https://github.com/acme/widget.git")
+        review_flags = tuple(next(row["start_args"] for row in run_modes.view()["modes"] if row["id"] == "review"))
+
+        def call_cli(*argv: str) -> tuple[int, str, str]:
+            step = agent_step.AgentStep(self.workspace, spawn=agent_step.in_process)
+            out, err = io.StringIO(), io.StringIO()
+            with (
+                mock.patch.object(agent_step.AgentStep, "_list", side_effect=self.listed),
+                contextlib.redirect_stdout(out),
+                contextlib.redirect_stderr(err),
+            ):
+                code = agent_step.main(list(argv), step_type=lambda *_, **__: step)
+            return code, out.getvalue(), err.getvalue()
+
+        def call_mcp(**arguments) -> dict:
+            step = agent_step.AgentStep(self.workspace, caller="mcp", spawn=agent_step.in_process)
+            mcp_server = mcp.Server(step, "test")
+            with mock.patch.object(agent_step.AgentStep, "_list", side_effect=self.listed):
+                reply = mcp_server.handle(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": "autocode_start", "arguments": arguments},
+                    }
+                )
+            assert reply is not None
+            return reply["result"]
+
+        # 1. Conflicting explicit modes (and --fast-lane) are rejected synchronously before launching any worker.
+        with (
+            mock.patch.object(background, "launch") as launch,
+            mock.patch.object(taskrun.TaskRun, "start") as start,
+        ):
+            for bad_mode in ("fast", "full", "auto", "plan"):
+                with self.subTest(entry="cli", mode=bad_mode):
+                    code, _, err = call_cli("start", "Review issue #4549", "--workflow", "review", "--mode", bad_mode)
+                    self.assertEqual(1, code)
+                    self.assertIn(bad_mode, err)
+                with self.subTest(entry="mcp", mode=bad_mode):
+                    result = call_mcp(brief="Review issue #4549", workflow="review", mode=bad_mode)
+                    self.assertTrue(result["isError"], result)
+                    self.assertIn(bad_mode, result["content"][0]["text"])
+            step_fast = agent_step.AgentStep(self.workspace, ("--fast-lane",), spawn=agent_step.in_process)
+            with (
+                mock.patch.object(agent_step.AgentStep, "_list", side_effect=self.listed),
+                self.assertRaisesRegex(agent_step.StepError, "--review-only"),
+            ):
+                step_fast.start("Review issue #4549", workflow="review")
+            launch.assert_not_called()
+            start.assert_not_called()
+            self.assertEqual([self.run_dir], sorted((self.workspace / ".autocode" / "runs").iterdir()))
+
+        # 2. Bare issue numbers and full URLs across CLI and MCP enforce --review-only and deliver identical issue text.
+        delivered_prompts: list[tuple[str, str]] = []
+
+        def capture_start(workspace, brief, *, start_options=(), run_dir, **_):
+            self.assertIn(review_only.FLAG, start_options)
+            self.assertEqual((*review_flags, "--build-in-worktree", "--workflow", "review"), tuple(start_options))
+            self.assertFalse(brief.startswith("Resolve GitHub issue"))
+            run_dir.mkdir(parents=True, exist_ok=True)
+            state = {
+                "workspace": str(workspace),
+                "task": brief,
+                "settings": {
+                    "joint_planning": True,
+                    "review_only": True,
+                    "roles": {"planner": {"model": "test", "engine": "codex"}},
+                },
+                "planning": {"reports": {}, "history": []},
+                "answers": {},
+                "brief_feedback": [],
+                "user_events": [],
+                "stages": [],
+            }
+            source_log.seed(state)
+            state_path = run_dir / "state.json"
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+            req = autoplanner.prepare(state, "requirements_gather", str(state_path), run_dir)
+            linked = [row for row in state["source_log"] if row.get("kind") == "linked issue"]
+            self.assertEqual(["issue:acme:widget:4549"], [row["id"] for row in linked])
+            delivered_prompts.append((linked[0]["text"], req.prompt))
+            return taskrun.TaskRun(workspace, run_dir)
+
+        url_brief = "Review https://github.com/acme/widget/issues/4549"
+        with (
+            mock.patch.dict(os.environ, {"AUTOCODE_GITHUB_API": f"http://127.0.0.1:{server_http.server_port}"}),
+            mock.patch.object(taskrun.TaskRun, "start", side_effect=capture_start),
+            mock.patch.object(taskrun.TaskRun, "advance_until_input", return_value={"status": "TASK_COMPLETE"}),
+            mock.patch.object(taskrun.TaskRun, "status", return_value={"status": "TASK_COMPLETE", "done": True}),
+        ):
+            for brief_arg, mode_args in (
+                ("Review issue #4549", ()),
+                ("Review issue 4549", ("--mode", "review")),
+                (url_brief, ()),
+            ):
+                code, out, err = call_cli("start", brief_arg, "--workflow", "review", *mode_args)
+                self.assertEqual(0, code, err)
+                self.assertEqual("stopped", json.loads(out)["background"]["state"])
+            for mcp_kwargs in (
+                {"brief": "Review issue #4549", "workflow": "review"},
+                {"brief": "Review #4549", "workflow": "review", "mode": "review"},
+                {"brief": url_brief, "workflow": "review"},
+                {"brief": "Review this proposal", "issue": "4549", "workflow": "review"},
+            ):
+                result = call_mcp(**mcp_kwargs)
+                self.assertFalse(result["isError"], result)
+                self.assertEqual("stopped", result["structuredContent"]["background"]["state"])
+
+        self.assertEqual(7, len(delivered_prompts))
+        expected_issue_text = delivered_prompts[0][0]
+        self.assertIn("Keep the core below 20,000 lines", expected_issue_text)
+        for issue_text, prompt in delivered_prompts:
+            self.assertEqual(expected_issue_text, issue_text)
+            self.assertIn("Keep the core below 20,000 lines", prompt)
+            self.assertIn("REVIEW ONLY RUN", prompt)
 
     def test_the_conversation_before_a_start_reaches_requirements_as_it_happened(self):
         # Owner decision 2026-12-01: the agent passes the discussion as is instead of its own summary, which
@@ -2483,6 +2629,22 @@ class SkillFileTests(unittest.TestCase):
         text = " ".join(SKILL.read_text(encoding="utf-8").split())
         self.assertIn("After a step that timed out, failed or was interrupted", text)
         self.assertIn("one call waits at most 50 seconds", text)
+
+    def test_the_skill_starts_a_review_the_person_asks_for_as_the_review_job(self):
+        # 2026-12-04: asked to "use autocode to review" issue #4549, an agent started a default run. Requirements
+        # named the review job, but the run was planned as a build and no stage read the Review only rule.
+        text = " ".join(SKILL.read_text(encoding="utf-8").split())
+        self.assertIn(
+            "When the person asks AutoCode to review something (a change, a pull request, a branch, an issue or a "
+            "design document), add `--workflow review`",
+            text,
+        )
+        self.assertIn("with `--mode` left out (or `--mode review`)", text)
+        self.assertIn("any other `--mode` (`auto`, `full`, `fast` or `plan`) is refused", text)
+        # `--issue` makes the brief "Resolve GitHub issue ...": an issue under review is named in the request,
+        # resolving a bare issue number against `origin` so `linked_issues` receives its URL.
+        self.assertIn("Name an issue to review in the request itself, not with `--issue`", text)
+        self.assertIn("resolve the repository's `origin`", text)
 
     def test_the_skill_says_to_write_the_step_out_in_each_command(self):
         # Codex runs each command in a new shell: it wrote `export AUTOCODE_RESOLVER_TOKEN=... undefinedanswer`

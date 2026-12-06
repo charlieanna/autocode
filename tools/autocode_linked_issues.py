@@ -34,6 +34,19 @@ _URL_CANDIDATE = re.compile(r"https?://[^\s<>()\"'`]+")
 _PATH_REF = re.compile(r"^/(?P<owner>[\w.-]+)/(?P<repo>[\w.-]+)/(?P<route>issues|pull)/(?P<number>[1-9][0-9]*)/?$")
 _SCP_REMOTE = re.compile(r"^(?:[^@/\s]+@)?(?P<host>[A-Za-z0-9._-]+):(?P<owner>[\w.-]+)/(?P<repo>[\w.-]+?)(?:\.git)?/?$")
 _TRAILING_PUNCT = ".,;:!?)]}>\"'"
+_REVIEW_REF = re.compile(
+    r"```.*?(?:```|$)"
+    r"|`[^`\n]+`"
+    r"|https?://[^\s<>()\"'`]+"
+    r"|(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+)#(?P<repo_num>[1-9]\d*)(?!\w)"
+    r"|\b(?P<kind>issue|pull request|pr|gh)[- ]?#?(?P<kind_num>[1-9]\d*)(?!\w)"
+    r"|(?<![/\w.-])#(?P<hash_num>[1-9]\d*)(?!\w)",
+    re.I | re.S,
+)
+_NON_ISSUE_HASH = re.compile(
+    r"\b(?:section|step|item|part|line|rule|phase|milestone|task|attempt|round|turn)s?\s+$",
+    re.I,
+)
 
 
 def _quote(text: str, limit: int) -> str:
@@ -150,6 +163,53 @@ def extract_links(text: str) -> list[dict]:
         if len(links) >= MAX_LINKS_PER_MESSAGE:
             break
     return links
+
+
+def resolve_review_refs(workspace: str | Path | None, text: str, *, api: str | None = None) -> str:
+    """Attach canonical ``origin`` GitHub URLs to short issue/PR references in a review brief."""
+    if not isinstance(text, str) or not workspace:
+        return text
+    if text.lstrip().startswith(
+        ("Resolve GitHub issue ", "Resolve GitHub pull request ", "Make this change to GitHub ")
+    ):
+        return text
+    if not any(m.group("repo_num") or m.group("kind_num") or m.group("hash_num") for m in _REVIEW_REF.finditer(text)):
+        return text
+    origin = origin_repo(workspace, api=api)
+    if origin is None:
+        return text
+    host, port, origin_owner, origin_repo_name = origin
+    authority = host if port == 443 else f"{host}:{port}"
+    seen = {
+        link["number"]
+        for link in extract_links(text)
+        if (link["host"], link["port"], link["owner"].lower(), link["repo"].lower())
+        == (host, port, origin_owner.lower(), origin_repo_name.lower())
+    }
+
+    def replace(match: re.Match[str]) -> str:
+        if match.group("repo_num"):
+            if (match.group("owner").lower(), match.group("repo").lower()) != (
+                origin_owner.lower(),
+                origin_repo_name.lower(),
+            ):
+                return match.group(0)
+            route, number = "issues", int(match.group("repo_num"))
+        elif match.group("kind_num"):
+            route = "pull" if match.group("kind").lower().startswith(("pull", "pr")) else "issues"
+            number = int(match.group("kind_num"))
+        elif match.group("hash_num"):
+            if _NON_ISSUE_HASH.search(text[: match.start()]):
+                return match.group(0)
+            route, number = "issues", int(match.group("hash_num"))
+        else:
+            return match.group(0)
+        if number in seen or len(seen) >= MAX_LINKS_PER_MESSAGE:
+            return match.group(0)
+        seen.add(number)
+        return f"{match.group(0)} (https://{authority}/{origin_owner}/{origin_repo_name}/{route}/{number})"
+
+    return _REVIEW_REF.sub(replace, text)
 
 
 def _remote_authority_and_repo(remote_url: str) -> tuple[str, int, str, str] | None:

@@ -84,7 +84,8 @@ MODES = (
         "id": "review",
         "label": "Review only",
         "description": (
-            "Reviews a pull request, branch, patch or uncommitted change and changes nothing in the project. The same "
+            "Reviews a pull request, branch, patch or uncommitted change, or a proposal such as an issue, and changes "
+            "nothing in the project. The same "
             "Requirements conversation and a reviewed plan you approve, then the review is written as findings by file "
             "and line, and a Tester confirms each blocking finding before you see it."
         ),

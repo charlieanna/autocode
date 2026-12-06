@@ -97,7 +97,16 @@ class MilestoneCheckpointTests(unittest.TestCase):
                 self.run,
             )
 
-    def validate(self, statuses=None, verdict=None, flow_status=None, reported=(), dispositions=(), **record_extra):
+    def validate(
+        self,
+        statuses=None,
+        verdict=None,
+        flow_status=None,
+        reported=(),
+        dispositions=(),
+        unverified=None,
+        **record_extra,
+    ):
         statuses = statuses or {"C1": "PASS", "C2": "PASS", "C3": "NOT_VERIFIED"}
         criterion_ids = m.scope(self.state)["acceptance_criteria"]
         passed = all(statuses.get(cid) == "PASS" for cid in criterion_ids)
@@ -152,6 +161,8 @@ class MilestoneCheckpointTests(unittest.TestCase):
                 },
                 pending_human_criteria=human,
             )
+        if unverified is not None:
+            value["unverified_criteria"] = list(unverified)
         for member in m.scope(self.state).get("members", []):
             value.setdefault("milestone_results", []).append(
                 {
@@ -249,6 +260,139 @@ class MilestoneCheckpointTests(unittest.TestCase):
         self.assertEqual("builder", self.state["next_stage"])
         self.assertTrue(self.state["milestone_progress"][old_key]["accepted"])
         self.assertEqual("tester", self.state["milestone_progress"][old_key]["accepted_validation"]["reviewer_role"])
+
+    def test_an_unverified_entry_names_its_milestone_criterion_by_id_and_a_note_names_none(self):
+        # The milestone, completion and human-review gates read one normalized unverified ID set (#4557).
+        self.start()
+        with self.assertRaisesRegex(ValueError, "C1"):
+            self.validate(flow_status="NOT_VERIFIED", unverified=["C1: no device on this host"])
+        for entry in ("C1: no device on this host", "Could not verify C1."):
+            with self.subTest(blocking=entry):
+                self.validate(
+                    statuses={"C1": "NOT_VERIFIED", "C2": "PASS", "C3": "NOT_VERIFIED"},
+                    verdict="BLOCKED",
+                    flow_status="NOT_VERIFIED",
+                    unverified=[entry],
+                )
+                self.assertFalse(m.evidence_ready(self.state, s.snapshot(self.root)))
+        for entry in (
+            "Browser checks could not run on this host",
+            "C10: later milestone",
+            "C1-extra: later milestone",
+            "C1.1: unavailable",
+        ):
+            with self.subTest(nonblocking=entry):
+                self.validate(flow_status="NOT_VERIFIED", unverified=[entry])
+                self.assertTrue(m.evidence_ready(self.state, s.snapshot(self.root)))
+
+    def test_one_report_across_milestones_completion_and_human_review_gates(self):
+        import autocode_completion as completion_gate
+        import autocode_goals as g
+        import autocode_human_review_flow as review_flow
+        from goal_fixtures import body
+
+        draft = body(human=True)
+        draft["acceptance_criteria"] = [
+            {**draft["acceptance_criteria"][0], "id": "C1", "human_review": True},
+            {**draft["acceptance_criteria"][0], "id": "C1.1", "human_review": False},
+            {**draft["acceptance_criteria"][0], "id": "C1-extra", "human_review": False},
+        ]
+        draft["milestones"] = [
+            {"id": "M1", "objective": "First", "acceptance_criteria": ["C1"], "depends_on": []},
+            {"id": "M2", "objective": "Rest", "acceptance_criteria": ["C1.1", "C1-extra"], "depends_on": ["M1"]},
+        ]
+        lifecycle.install_draft(self.state, draft, origin="test")
+        lifecycle.human.evaluate(self.state)
+        lifecycle.present(self.state)
+        lifecycle.approve(self.state, self.state["displayed_goal"])
+        self.state["settings"]["milestone_checkpoints"] = copy.deepcopy(m.DEFAULTS)
+        decision = self.decision("M1")
+        decision["next_task"]["acceptance_criteria"] = ["C1"]
+        out = self.run / "astra-0.json"
+        out.write_text(json.dumps(decision))
+        runner.apply_result(
+            self.state,
+            "review_completion",
+            decision,
+            {"output": str(out), "source_revision": s.snapshot(self.root)["revision"]},
+            self.root,
+            self.run,
+        )
+        contract_criteria = self.state["goal_contract"]["body"]["acceptance_criteria"]
+
+        # 1. Conflicting arrival report (non-human C1.1 PASS while listed in unverified_criteria) is rejected.
+        with self.assertRaisesRegex(ValueError, "C1.1"):
+            self.validate(
+                statuses={"C1": "PASS", "C1.1": "PASS", "C1-extra": "PASS"},
+                unverified=["Still waiting for C1", "C1.1: missing"],
+            )
+
+        # 2. Rewording a tool note leaves milestones, completion, and human_review_flow unchanged.
+        decisions = []
+        for note in ("Integration linker warning on this host.", "Optional cgo binary unavailable here."):
+            self.state["human_reviews"] = {}
+            self.validate(
+                statuses={"C1": "PASS", "C1.1": "PASS", "C1-extra": "PASS"},
+                unverified=["Still waiting for C1", note],
+            )
+            current = s.snapshot(self.root)
+            human_ok = review_flow.human_only_pending_validation(contract_criteria, self.state["validation"], "C1")
+            lifecycle.wait_for_user(
+                self.state,
+                {
+                    "kind": "human_review",
+                    "criteria": ["C1"],
+                    "decision_needed": "Review C1",
+                    "impact": "Needs review",
+                    "options": ["Approve", "Reject"],
+                    "proposed_delta": "",
+                },
+            )
+            lifecycle.human.evaluate(self.state)
+            lifecycle.present(self.state)
+            g.approve_review(self.state, "C1", g.review_token(self.state), current)
+            milestone_ok = m.evidence_ready(self.state, current)
+            complete_dec = {
+                **self.decision("M1", status="COMPLETE"),
+                "acceptance_criteria": [
+                    {**c, "status": "verified", "evidence": self.state["validation"]["output"]}
+                    for c in self.state["acceptance_criteria"]
+                ],
+                "next_task": {
+                    "kind": "none",
+                    "milestone_id": "M1",
+                    "requirements": [],
+                    "acceptance_criteria": [],
+                    "validation_plan": [],
+                },
+            }
+            completion_ok = completion_gate.completion_ready(self.state, complete_dec, current)
+            decisions.append((human_ok, milestone_ok, completion_ok))
+        self.assertEqual([(True, True, True), (True, True, True)], decisions)
+
+        # 3. Marking C1.1 unverified identifies ONLY C1.1, lets M1 (C1 only) pass after human review, and blocks completion naming C1.1.
+        self.state["human_reviews"] = {}
+        self.validate(
+            statuses={"C1": "PASS", "C1.1": "NOT_VERIFIED", "C1-extra": "PASS"},
+            unverified=["C1.1: missing"],
+        )
+        current = s.snapshot(self.root)
+        self.assertEqual(["C1.1"], completion_gate.unverified.ids(self.state["validation"], ["C1", "C1.1", "C1-extra"]))
+        self.assertFalse(review_flow.human_only_pending_validation(contract_criteria, self.state["validation"], "C1"))
+        self.state["human_reviews"] = {
+            "C1": {
+                "criterion": "C1",
+                "contract_hash": self.state["goal_contract"]["hash"],
+                "source_revision": current["revision"],
+                "validation_output": self.state["validation"]["output"],
+            }
+        }
+        self.assertTrue(m.evidence_ready(self.state, current))
+        self.assertFalse(completion_gate.completion_ready(self.state, complete_dec, current))
+        refusal = completion_gate.rejection(self.state)
+        self.assertIn("C1.1", refusal)
+        self.assertNotIn("C1-extra", refusal)
+        self.assertNotIn("for C1,", refusal)
 
     def test_later_milestone_finding_does_not_deadlock_passing_prerequisite(self):
         self.start(dependent=True)

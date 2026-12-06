@@ -421,6 +421,13 @@ and its pinned evidence on the current source revision. Completion prints each c
 with its evidence and any agreed limitations. Unknown, skipped and untested results cannot pass. Green tests
 cannot substitute for missing criterion results.
 
+The Tester's `criterion_results` records the status of each approved criterion. A criterion marked
+`NOT_VERIFIED` still needs evidence at its milestone and at completion. The Tester lists explanatory
+caveats under `notes`, even when a note mentions a criterion ID. The runner checks that any IDs in
+`unverified_criteria` agree with the structured results. Saved reports without `notes` retain the
+legacy interpretation of `unverified_criteria` (`tools/autocode_unverified.py`, #4557). A refusal
+names the missing criterion evidence, nonzero checks or blocking findings it finds.
+
 <a id="the-runner-re-runs-the-validators-checks"></a>
 
 ### The runner re-runs the Tester's checks
@@ -493,6 +500,15 @@ before a PASS is accepted, the runner requires its own current execution of each
   are judged by name by the regression proof and preservation. A check a Tester
   reported itself, progressive verification and native checks are not compared
   either. AutoCode makes this decision itself; nobody is asked.
+- **Checks tied to a revision.** Write a step such as
+  `[baseline exit 1]` followed by a backtick-quoted command. Use
+  `[candidate exit 0]` in a separate step to require the same command to pass
+  on the change. Each step records its phase and expected exit in the approved
+  plan text. Baseline replay runs in a clean copy of the original code with the
+  current regression proof's changed test files, when available. Its receipt
+  records the observed exit under `baseline_checks`. A different exit,
+  collection failure or unverified execution fails that expectation. Saved
+  baseline-only steps that already declare an exit still work (#4559).
 - **Record.** The result is saved with the validation, bound to its source
   revision, under `<run>/check-replay/`, and shown in the status view as
   `evidence.check_replay`. Each invocation gets a fresh directory, including

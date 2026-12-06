@@ -26,8 +26,13 @@ except ImportError:
     import autocode_python_tests as python_tests
 
 MAX_FILES = 1000
-MAX_SCAN_BYTES = 8 * 1024 * 1024
 MAX_CAPTURE_BYTES = 2 * 1024 * 1024
+# The observers read every source and test file the command loads, as its runner does. The probe's own time limit
+# (autocode_source_binding runs it for 90 seconds) bounds what that costs. A cap on how many files or bytes a project
+# may have turned its size into a failed proof: a Go service of 1,400 files and 19 MB never established one (#4560).
+# MAX_FILES and MAX_CAPTURE_BYTES still bound the interpreter's startup files and single configuration files.
+# The capture holds one row per observed file; this bound guards against a corrupt capture, not a large project.
+MAX_RESULT_BYTES = 64 * 1024 * 1024
 APPORT_STARTUP = (
     "# install the apport exception handler if available\n"
     "try:\n"
@@ -143,15 +148,15 @@ def _write(path, result):
     path = Path(path)
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     data = json.dumps(result, sort_keys=True).encode()
-    if len(data) > MAX_CAPTURE_BYTES:
+    if len(data) > MAX_RESULT_BYTES:
         data = json.dumps({"observations": [], "errors": ["source-resolution capture is too large"]}).encode()
     temporary.write_bytes(data)
     os.replace(temporary, path)
 
 
-def _run(command, cwd):
+def _run(command, cwd, *, input=None):
     try:
-        completed = subprocess.run(command, cwd=cwd, capture_output=True, text=True, timeout=45)
+        completed = subprocess.run(command, cwd=cwd, input=input, capture_output=True, text=True, timeout=45)
     except (OSError, subprocess.TimeoutExpired) as error:
         return None, "", str(error)
     return completed.returncode, completed.stdout, completed.stderr
@@ -266,19 +271,9 @@ def _go(request):
         observations.append({"kind": kind, "path": str(path), "role": "dependency" if dependency else "source"})
         if not dependency:
             sources.append(path)
-    scanned, scanned_bytes = 0, 0
     for directory in sources:
         for source in sorted(Path(directory).glob("*.go")):
-            if scanned >= MAX_FILES or scanned_bytes >= MAX_SCAN_BYTES:
-                errors.append("Go source observation exceeded its file bound")
-                return observations, errors
-            scanned += 1
             try:
-                size = source.stat().st_size
-                if size > MAX_CAPTURE_BYTES or scanned_bytes + size > MAX_SCAN_BYTES:
-                    errors.append(f"Go test source exceeds the observation bound: {source}")
-                    continue
-                scanned_bytes += size
                 text = source.read_text()
                 if request.get("workspace") and request["workspace"] in text:
                     errors.append(f"Go source names the live workspace directly: {source}")
@@ -318,8 +313,6 @@ def _node_files(root, files):
             if "node_modules" in source.parts or source.suffix not in suffixes or not source.is_file():
                 continue
             found.append(str(source.resolve()))
-            if len(found) > MAX_FILES:
-                raise ValueError("Node source observation exceeded its file bound")
     return list(dict.fromkeys(found))
 
 
@@ -473,7 +466,7 @@ import path from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {createRequire} from 'node:module';
 import {fileURLToPath, pathToFileURL} from 'node:url';
-const request = JSON.parse(process.argv[1]);
+const request = JSON.parse(fs.readFileSync(0, 'utf8'));
 const root = path.resolve(request.root);
 let rootPrefix = root + path.sep;
 try { rootPrefix = fs.realpathSync(root) + path.sep; } catch (error) { /* keep the unresolved prefix */ }
@@ -487,7 +480,6 @@ if (request.name && request.exports) {
     observations.push({kind: 'node_self', path: resolved, role: 'source'});
   } catch (error) { observations.push({kind: 'node_self', name: request.name, path: null, role: 'source'}); }
 }
-let observedBytes = 0;
 const queue = [...request.files, ...request.preloads];
 const seen = new Set();
 const resolvedBare = new Map();
@@ -500,13 +492,9 @@ const recordImport = (specifier, resolved) => {
 for (let index = 0; index < queue.length; index++) {
   const file = queue[index];
   if (seen.has(file)) continue;
-  if (seen.size >= 1000) { errors.push('Node source observation exceeded its file bound'); break; }
   seen.add(file);
   let text;
   try {
-    const size = fs.statSync(file).size;
-    if (size > 2097152 || observedBytes + size > 8388608) throw new Error('test source exceeds the observation bound');
-    observedBytes += size;
     text = fs.readFileSync(file, 'utf8');
   }
   catch (error) { errors.push(`test file could not be read: ${file}: ${error.message}`); continue; }
@@ -587,7 +575,7 @@ process.stdout.write(JSON.stringify({observations, errors}));
             "npm_test": request.get("npm_test") is True,
         }
     )
-    code, stdout, stderr = _run([*prefix, executable, "--input-type=module", "-e", script, payload], root)
+    code, stdout, stderr = _run([*prefix, executable, "--input-type=module", "-e", script], root, input=payload)
     if code != 0:
         return [], ["Node source-resolution probe failed: " + _tail(stderr or stdout)]
     try:
@@ -644,8 +632,6 @@ def _python_targets(words, kind, root, *, script=False):
         for path in root.rglob("*.py")
         if python_tests.TEST_MODULE.match(path.name) and path.relative_to(root).as_posix() not in ignored
     )
-    if len(files) > MAX_FILES:
-        raise ValueError("Python test observation exceeded its file bound")
     return [(importable_name(path), path) for path in files]
 
 
@@ -1125,8 +1111,6 @@ def _python_test_files(start, excluded=(), *, namespace=False):
             parents.append(parents[-1] / part)
         if namespace or all((parent / "__init__.py").is_file() for parent in parents[1:]):
             files.append(path.resolve())
-            if len(files) > MAX_FILES:
-                raise ValueError("component test observation exceeded its file bound")
     return files
 
 
@@ -1267,7 +1251,6 @@ def _python(request):
     )
     observations.extend(startup_observations)
     queue, seen = [], set()
-    scan_budget = [0, 0]
     observed_contexts = set()
     context_targets = {}
     context_mutations = {}
@@ -1337,19 +1320,18 @@ def _python(request):
 
     def observe_file(path, role, inherited=(), search_paths=()):
         path = path.resolve()
-        context = (path, inherited, tuple(search_paths))
+        # A file reached again through its own import repeats its sys.path insert. Imports resolve from the first
+        # entry for each directory, so the context is that path, not the list of edits that built it.
+        effective = sys.path[:]
+        for method, index, directory in inherited:
+            if method == "insert":
+                effective.insert(index, str(directory))
+            else:
+                effective.append(str(directory))
+        context = (path, tuple(dict.fromkeys(effective)), tuple(search_paths))
         if context in observed_contexts:
             return
-        if scan_budget[1] >= MAX_FILES:
-            errors.append("Python source observation exceeded its file bound")
-            return
         try:
-            size = path.stat().st_size
-            if size > MAX_CAPTURE_BYTES or scan_budget[0] + size > MAX_SCAN_BYTES:
-                errors.append(f"Python source observation exceeded its file bound: {path}")
-                return
-            scan_budget[0] += size
-            scan_budget[1] += 1
             observed_contexts.add(context)
             data = path.read_bytes()
             try:
@@ -1546,9 +1528,6 @@ def _python(request):
     while queue:
         entry = queue.pop(0)
         resolve(*entry)
-        if len(seen) >= MAX_FILES:
-            errors.append("Python import observation exceeded its file bound")
-            break
     return observations, errors
 
 

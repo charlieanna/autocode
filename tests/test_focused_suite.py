@@ -648,6 +648,39 @@ class BoundedScopeTests(unittest.TestCase):
         )
         self.assertFalse(any("tests/test_guarded.py" in tier["tests"] for tier in draft))
 
+    def test_a_parametrized_or_subtest_name_selects_the_file_defining_its_function(self):
+        # A plan names a test as its runner reports it (#4556); the source spells only its function.
+        sources = {
+            "pkg/leaf.py": "def val(): return 1\n",
+            "tests/test_leaf.py": "import pkg.leaf\ndef test_x(): pass\n",
+            "tests/test_guarded.py": "import pytest\n@pytest.mark.parametrize('a', ['two words'])\n"
+            "def test_still_works(a): pass\n"
+            "def TestStillWorks(): pass\n",
+            "tests/test_other.py": "def test_unrelated(): pass\n",
+        }
+        project = Project(sources)
+        self.addCleanup(project.close)
+        project.write({"pkg/leaf.py": "def val(): return 2\n"})
+        changes = {"pkg/leaf.py": "modified"}
+        roles = role_inventory.from_git(project.root, project.base, verify.is_test_path, changes=changes)
+        framework = verify.Framework("pytest", "python -m pytest -q", python="python")
+        for guard in (
+            "guard: test_still_works[1]",
+            "guard: test_still_works[two words]",
+            "guard: TestStillWorks/valid?",
+            "guard: TestStillWorks/price<0",
+        ):
+            with self.subTest(guard=guard):
+                methods = ["test: test_ac1_new_value", guard]
+                tiers = focused_suite.candidates_from_git(
+                    framework, project.root, project.base, changes, roles, goal_contract=self.approved_contract(methods)
+                )
+                self.assertTrue(tiers)
+                for tier in tiers:
+                    with self.subTest(scope=tier["selection_scope"]):
+                        self.assertIn("tests/test_guarded.py", tier["tests"])
+                        self.assertNotIn("tests/test_other.py", tier["tests"])
+
     def test_timed_out_approved_tier_steps_down_once_to_changed_and_named_and_caches_timeouts(self):
         project = Project(
             {

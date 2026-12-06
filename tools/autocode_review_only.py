@@ -1,7 +1,8 @@
 """A review-only run (`--review-only`, the "Review only" run mode): judge a change and change nothing else.
 
 Owner decision 2026-11-27: alongside the slow lane, the fast lane and Plan only, the person may start a chat
-that reviews a pull request, a branch, a patch or an uncommitted change. It takes the same path as every task
+that reviews a pull request, a branch, a patch or an uncommitted change (or, since 2026-12-04, a proposal: an
+issue or a design document). It takes the same path as every task
 (#3010): Requirements, the Planner, the Plan Reviewer, the exact-plan approval, the Builder, the Tester and the
 Completion Reviewer. No retired stage comes back. What the mode adds:
 
@@ -69,7 +70,8 @@ def add_argument(parser) -> None:
         FLAG,
         action="store_true",
         default=None,
-        help="New run: review a pull request, branch, patch or uncommitted change and change nothing else. "
+        help="New run: review a pull request, branch, patch or uncommitted change, or a proposal (an issue or design "
+        "document), and change nothing else. "
         f"Runs as --workflow {WORKFLOW}; the only file written is {REPORT}. Needs joint planning",
     )
 
@@ -86,6 +88,11 @@ def new_run_setting(args, joint: bool) -> bool:
         raise ValueError(f"{FLAG} cannot be combined with --plan-only: a plan-only run never writes the review")
     if getattr(args, "skip_to_build", False):
         raise ValueError(f"{FLAG} cannot be combined with --skip-to-build: the review plan still needs approval")
+    if getattr(args, "fast_lane", None) or getattr(args, "review_routing", None) == "combined":
+        raise ValueError(
+            f"{FLAG} needs the Plan Reviewer and a separate Tester to confirm blocking findings; "
+            "it cannot run on the fast lane or with --review-routing combined"
+        )
     return True
 
 

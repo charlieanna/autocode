@@ -37,25 +37,38 @@ def run(
     dependencies_from=None,
     ignored_inputs=None,
     python=None,
+    test_overlay=(),
+    source_run_dir=None,
 ) -> dict:
     """``command``'s receipt from a clean copy of ``base``, naming that copy as ``tree`` so its output and
     per-test ``results`` can be compared with the candidate's (autocode_base_attribution.judge,
     autocode_protected_oracles). ``python`` is the run's recorded interpreter, used only where the check
     detects the project's runner, as scratch_run uses it."""
     workspace, run_dir = Path(workspace), Path(run_dir)
+    overlay = (
+        {
+            path: change
+            for path, change in verify.changed_files(workspace, base, source_paths=test_overlay).items()
+            if path in test_overlay
+        }
+        if test_overlay
+        else {}
+    )
     tree = verify.make_tree(
         workspace,
         base,
         scratch_location.scratch_root(run_dir) / "base",
         workspace,
-        {},
+        overlay,
         dependencies_from=dependencies_from or workspace,
         patch=base_patch,
         ignored_inputs=ignored_inputs,
     )
     try:
         joint_inputs.copy(workspace, tree)
-        receipt = verify.check_in_tree(workspace, tree, run_dir, command, timeout=timeout, python=python)
+        receipt = verify.check_in_tree(
+            workspace, tree, run_dir, command, timeout=timeout, python=python, source_run_dir=source_run_dir
+        )
     finally:
         verify.remove_tree(workspace, tree)
     return {**receipt, "error": receipt.get("error") or "", "tree": str(tree)}

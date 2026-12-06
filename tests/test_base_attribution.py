@@ -110,6 +110,7 @@ class ReportTests(unittest.TestCase):
                     "checks": [
                         {"command": "ruff check .", "exit_code": 1, "base_attribution": {"kind": "base"}},
                         {"command": "make lint", "exit_code": 1, "base_attribution": {"kind": "change"}},
+                        {"command": "sh -c x", "exit_code": 1, "base_attribution": {"kind": "fail_first"}},
                     ]
                 }
             }
@@ -120,6 +121,7 @@ class ReportTests(unittest.TestCase):
         self.assertIn("Check fails identically on the base revision, attributed to the base: ruff check .", unverified)
         self.assertIn("Check failed or unavailable: make lint", unverified)
         self.assertNotIn("Check failed or unavailable: ruff check .", unverified)
+        self.assertFalse([line for line in unverified if "sh -c x" in line], "a fail-first step is proven, not failed")
 
 
 if __name__ == "__main__":

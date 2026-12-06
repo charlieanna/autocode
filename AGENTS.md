@@ -614,7 +614,8 @@ a plan approval, so that a first check of existing work takes seconds. Do not gr
 
 **Four run modes, and Review only, owner decision 2026-11-27.** The run modes are the Slow lane, the Fast lane,
 Plan only and **Review only** (`--review-only`, `tools/autocode_review_only.py`), which reviews a pull request,
-branch, patch or uncommitted change and writes nothing but `review/findings.json`. It is the review job on the
+branch, patch or uncommitted change, or a proposal such as an issue or design document (owner request 2026-12-04),
+and writes nothing but `review/findings.json`. It is the review job on the
 path above, not the retired Code Reviewer: every stage reads its one rule, the runner saves the workspace before
 the Builder and puts back any other file a Builder changes, and completion is refused while one stays changed.
 The owner chose four modes over a bug-fix-only mode (the bug-fix job and its fail-then-pass proof are already

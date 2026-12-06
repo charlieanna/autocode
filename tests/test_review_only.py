@@ -40,6 +40,8 @@ class NewRunTests(unittest.TestCase):
             (args(workflow="build"), True),
             (args(plan_only=True), True),
             (args(skip_to_build=True), True),
+            (args(fast_lane=True), True),
+            (args(review_routing="combined"), True),
         ):
             with self.subTest(refused=refused, joint=joint), self.assertRaises(ValueError):
                 review_only.new_run_setting(refused, joint)
@@ -324,6 +326,28 @@ class TaskKindGuardTests(unittest.TestCase):
         self.assertEqual("bugfix", goals.task_kind(build_state))
         self.assertTrue(test_cases.bugfix(build_state))
         self.assertTrue(regression.required(build_state))
+
+
+class RuleTests(unittest.TestCase):
+    def test_every_stage_is_told_how_to_review_a_proposal_as_well_as_a_change(self):
+        # Seen 2026-12-04 reviewing issue #4549, an architecture proposal: blocking meant "fixed before merge", and a
+        # proposal has nothing to merge, so all nine findings were advisory and unranked. The plan listed the issue's
+        # headings as topics to cover, and its ~20k-line target went unmeasured though one import count settles it.
+        rule = " ".join(review_only.instruction({"settings": {"review_only": True}}).split())
+        self.assertIn("an issue, a design document or a plan", rule)
+        self.assertIn("A blocking finding on a proposal must be settled before anyone builds it", rule)
+        self.assertIn("Order the findings most consequential first", rule)
+        self.assertIn("measure it in a scratch copy", rule)
+        self.assertIn("never a list of topics the review must mention", rule)
+        # The rerun read the earlier review, posted on the issue, as the proposal's own answer to its concerns, and
+        # still left the target unmeasured: a goal is a claim, and a comment that names a concern settles nothing.
+        self.assertIn("check whether its steps reach the targets it states", rule)
+        self.assertIn("a comment that names a concern does not settle it", rule)
+        # The third run went deep on seven points and silently skipped whole sections of the proposal (its CLI cut,
+        # the stages it removes, the clients it archives): every part a proposal commits to gets a judgment.
+        self.assertIn("one row for every part it commits to", rule)
+        self.assertIn('"judgment": "holds", "needs change" or "blocks"', rule)
+        self.assertEqual("", review_only.instruction({"settings": {}}))
 
 
 class ResultTests(unittest.TestCase):

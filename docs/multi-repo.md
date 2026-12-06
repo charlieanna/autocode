@@ -148,6 +148,19 @@ the existing participant gates still govern continuation.
   run's plan and one set token, and `autocode changeset approve` approves them all at
   once. A plan that changes in any run withdraws the token
   ([Approving the set](task-run.md#approving-the-set)).
+- **A consumer may build against its linked producer.** Until the producer is released, the
+  consumer's plan may point at the producer's checkout (a Go `replace`, an npm `file:` dependency,
+  an editable install). The consumer's proof then loads that checkout, outside the copy it checks.
+  It is admitted when the producer's run is `TASK_COMPLETE` and its checkout still holds exactly the
+  source its own checks passed on (the status view's `verification.source_revision`); the proof
+  records the producer, its run and that revision (`tools/autocode_linked_inputs.py`, #4561). Any
+  other source outside the copy, and any test or root in the producer's checkout, is still held.
+  Finish the producer's run before the consumer's proof runs.
+- **Each linked run's stages know the others.** Every stage of a run in a manual change set is
+  given the set's other runs: what each owns, its checkout and whether it is complete and unchanged
+  since its own checks (`changeset_member`, `tools/autocode_changeset_context.py`). They plan only
+  their own part against the shared contract and do not ask you which version supplies a peer's
+  part or whether to wait for it (#4561).
 - **You can check the linked runs together.** Name an integration command, such as the
   consumer's tests against the producer's checkout, with `autocode changeset check-command`.
   `autocode changeset verify` runs it once every run is complete. Its evidence identifies the

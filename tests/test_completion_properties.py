@@ -91,6 +91,118 @@ class CompletionGateProperties(unittest.TestCase):
     def test_the_unmutated_state_completes(self):
         self.assertTrue(self.ready())
 
+    def test_a_note_naming_no_criterion_does_not_refuse_a_passing_validation(self):
+        # A Tester records a tool it could not run in unverified_criteria (#4557); every criterion still passed.
+        for entry in (
+            "Integration tests could not run here: the toolchain fails to link, as on the parent commit.",
+            "Linker flag -C1, C1-debug, sub-C1, pkg.C1 or C1.json could not run on this host.",
+        ):
+            with self.subTest(entry=entry):
+                self.state["validation"]["unverified_criteria"] = [entry]
+                self.assertTrue(self.ready())
+
+    def test_an_unverified_entry_naming_a_criterion_refuses_and_the_reason_names_it(self):
+        for entry in (
+            "C1",
+            "C1: the device was unavailable",
+            "Could not run C1 on this host",
+            "Could not run C1.",
+            "(C1) device unavailable",
+        ):
+            with self.subTest(entry=entry):
+                self.state["validation"]["unverified_criteria"] = [entry]
+                self.assertFalse(self.ready())
+                reason = completion_gate.rejection(self.state)
+                self.assertIn("lists C1 as unverified", reason)
+                self.assertIn("kind=validate", reason)
+
+    def test_structured_criterion_status_sets_the_gate_and_notes_remain_prose(self):
+        validation = self.state["validation"]
+        validation["notes"] = ["C1 passed but the optional C1.1 / C1-extra diagnostics could not run"]
+        admitted = completion_gate.unverified.admit(self.state, validation)
+        self.state["validation"] = admitted
+        self.assertTrue(self.ready())
+        self.assertEqual([], completion_gate.unverified.ids(admitted, ["C1"]))
+        self.assertEqual(validation["notes"], completion_gate.unverified.notes(admitted))
+        with self.assertRaisesRegex(ValueError, "only exact IDs marked NOT_VERIFIED"):
+            completion_gate.unverified.admit(self.state, {**validation, "unverified_criteria": ["C1"]})
+
+        validation["criterion_results"][0]["status"] = "NOT_VERIFIED"
+        admitted = completion_gate.unverified.admit(self.state, validation)
+        self.state["validation"] = admitted
+        self.assertEqual(["C1"], admitted["unverified_criteria"])
+        self.assertFalse(self.ready())
+
+    def test_a_retained_legacy_note_cache_does_not_reclassify_saved_results(self):
+        self.state["validation"].update(
+            notes=[],
+            unverified_criteria=["C1"],
+            unverified_source=["C1"],
+            unverified_ids=["C1"],
+            unverified_scope=["C1"],
+            unverified_verdict="PASS",
+        )
+        self.assertFalse(self.ready())
+
+    def test_unnamed_entries_on_a_non_passing_report_stay_unknown_gaps_not_caveat_notes(self):
+        legacy = {
+            **self.state["validation"],
+            "verdict": "BLOCKED",
+            "unverified_criteria": ["C1", "another gap"],
+        }
+        self.assertEqual(["C1"], completion_gate.unverified.ids(legacy, ["C1"]))
+        self.assertEqual(["C1", "another gap"], completion_gate.unverified.ids(legacy, ["C1"], include_unknown=True))
+        self.assertEqual([], completion_gate.unverified.notes(legacy, ["C1"]))
+        structured = {
+            **legacy,
+            "notes": [],
+            "criterion_results": [{"id": "C1", "status": "NOT_VERIFIED", "evidence_refs": [str(self.evidence)]}],
+        }
+        self.assertEqual(["C1"], completion_gate.unverified.ids(structured, ["C1"]))
+        self.assertEqual(
+            ["C1", "another gap"], completion_gate.unverified.ids(structured, ["C1"], include_unknown=True)
+        )
+
+    def test_unverified_matching_binds_only_the_complete_criterion_id(self):
+        self.assertEqual([], completion_gate.unverified.named(["C1.1: unavailable"], ["C1"]))
+        self.assertEqual([], completion_gate.unverified.named(["C1-extra: unavailable"], ["C1"]))
+        ids = ("C1", "C1-extra", "C1.1", "C1.1.2", "AC1", "AC10", "AC-1", "AC-10", "AC-1-retry")
+        criteria = [
+            {"id": cid, "criterion": f"Holds for {cid}", "status": "verified", "evidence": str(self.evidence)}
+            for cid in ids
+        ]
+        self.state["acceptance_criteria"] = criteria
+        self.state["criteria_revision"] = s.digest(s.criteria_definition(criteria))
+        self.state["validation"]["criteria_revision"] = self.state["criteria_revision"]
+        self.state["validation"]["criterion_results"] = [
+            {"id": cid, "status": "PASS", "evidence_refs": [str(self.evidence)]} for cid in ids
+        ]
+        self.decision["acceptance_criteria"] = copy.deepcopy(criteria)
+        for entry, expected in (
+            ("C1.1: unavailable", "C1.1"),
+            ("C1-extra: unavailable", "C1-extra"),
+            ("AC10: device unavailable", "AC10"),
+            ("AC-10: device unavailable", "AC-10"),
+            ("AC-1-retry: device unavailable", "AC-1-retry"),
+            ("Could not verify AC-1.", "AC-1"),
+            ("C1.1.2: device unavailable", "C1.1.2"),
+            ("Could not verify C1.1.", "C1.1"),
+        ):
+            with self.subTest(entry=entry):
+                self.state["validation"]["unverified_criteria"] = [entry]
+                self.assertFalse(self.ready())
+                self.assertIn(f"lists {expected} as unverified", completion_gate.rejection(self.state))
+
+    def test_a_refusal_names_failed_checks_and_severe_findings(self):
+        self.state["validation"]["checks"] = [{"command": "make test", "exit_code": 2}]
+        self.state["validation"]["findings"] = [
+            {"severity": "high", "finding": "The parser drops the last record", "evidence": "log"}
+        ]
+        self.assertFalse(self.ready())
+        reason = completion_gate.rejection(self.state)
+        self.assertIn("make test exited 2", reason)
+        self.assertIn("high finding: The parser drops the last record", reason)
+
     def test_a_retained_pass_without_evidence_names_the_criterion_and_validation_action(self):
         self.state["validation"]["criterion_results"][0]["evidence_refs"] = []
         self.assertFalse(self.ready())

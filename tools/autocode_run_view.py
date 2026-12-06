@@ -1086,7 +1086,7 @@ def evidence(state: RunState) -> dict:
     check_replay      the current validation's checks as the runner itself re-ran them in a clean copy
                       (autocode_check_replay): verdict, source_revision and one row per command, else None.
                       A planned check's row carries base_attribution when its failure was compared with
-                      the base revision (autocode_base_attribution): kind base or change and the reason
+                      the base revision (autocode_base_attribution): kind base, change or fail_first and the reason
     proof_stability   the proving tests' repeats (autocode_proof_stability): repeats, unstable (test, side,
                       kind, runs), unrepeated, next_step when one is unstable, note; else None
     diff_coverage     the proving tests' line coverage of changed product hunks (autocode_diff_coverage):

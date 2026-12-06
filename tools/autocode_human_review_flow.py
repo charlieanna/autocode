@@ -4,6 +4,11 @@ These checks classify a schema-validated report; callers still enforce current
 contract/source evidence and the user's separate, artifact-bound review receipt.
 """
 
+try:
+    from . import autocode_unverified as unverified
+except ImportError:
+    import autocode_unverified as unverified
+
 
 class IncompleteHumanProof(ValueError):
     """A technically passing report cannot prove that only human acceptance remains.
@@ -52,7 +57,7 @@ def require_human_pending_proof(criteria, validation, human_pending, review_miss
     ):
         return
     technical = flow.get("technical_result") or {}
-    pending = {entry.split(":", 1)[0].split(" ", 1)[0] for entry in validation.get("unverified_criteria", [])}
+    pending = set(unverified.ids(validation, [row["id"] for row in criteria], include_unknown=True))
     gaps = []
     if flow.get("status") != "NOT_VERIFIED":
         gaps.append("end_to_end_result must stay NOT_VERIFIED until the person records acceptance")
@@ -92,8 +97,9 @@ def human_only_pending_validation(criteria, validation, criterion):
     human = {row["id"] for row in criteria if row["human_review"]}
     rows = validation.get("criterion_results", [])
     results = {row["id"]: row for row in rows}
-    criteria_ids = {row["id"] for row in criteria}
-    pending_ids = {entry.split(":", 1)[0].split(" ", 1)[0] for entry in validation.get("unverified_criteria", [])}
+    criteria_list = [row["id"] for row in criteria]
+    criteria_ids = set(criteria_list)
+    pending_ids = set(unverified.ids(validation, criteria_list, include_unknown=True))
     flow = validation.get("end_to_end_result", {})
     if (
         criterion not in human

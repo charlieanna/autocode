@@ -187,8 +187,13 @@ class GuardTestsPreservationTests(unittest.TestCase):
     def test_modifying_existing_unsuperseded_guard_fails_both_acceptance_tests_and_protected_oracles(self):
         for method in (
             "guard: test_single_item_guard",
+            "guard: test_single_item_guard[plain]",
+            "guard: test_single_item_guard[empty cart]",
+            "guard: test_single_item_guard[1 - 2]",
             "guard: WorkerTests.test_single_item_guard",
             "guard: WorkerTests::test_single_item_guard",
+            "guard: WorkerTests::test_single_item_guard[plain]",
+            "guard: tests/test_worker.py::WorkerTests::test_single_item_guard[plain]",
         ):
             with self.subTest(method=method):
                 pasted = self.ORIGINAL_TEST.replace(

@@ -123,9 +123,18 @@ agent you talk with may not tell your decisions from its own suggestions). Sayin
 questions with their recommended answers, which the agent names for you, and stops at
 the plan: the plan, and any question without a recommended answer, stay yours (owner
 decision 2026-12-01).
-A review (`--workflow review` or the `review` mode) runs in the Review only mode and
+A review (`--workflow review` with `--mode` omitted or `review`, or the `review` mode;
+`--workflow review` refuses any other `--mode`) runs in the Review only mode and
 works in the folder itself (the core keeps a Review only run there): it judges the
-folder as it is, uncommitted changes included, and writes only its findings.
+folder as it is, uncommitted changes included, and writes only its findings. When you
+ask AutoCode to review something (a change, a pull request, a branch, an issue or a design
+document), the skill and the MCP instructions have the agent pass `--workflow review` (MCP
+`workflow`) with no conflicting mode, and resolve a bare issue number (`#N`, `issue N` or
+`OWNER/REPO#N`) against `origin` into its full GitHub URL in the request (`AgentStep.start`
+resolves short `origin` issue/PR references too, keeping the request framed as a review so
+`linked_issues` carries the issue text): without `--workflow review` Requirements may still
+name a review, but the run is planned as a build and no stage reads the review's rule (seen
+reviewing issue #4549, 2026-12-04).
 
 A refused call changes nothing. Engine, model and budget flags are set when a run
 starts (the skill's `start -- FLAGS`, the MCP server's own command line); later

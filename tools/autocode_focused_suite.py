@@ -23,7 +23,6 @@ and the caller never replaces it. This module only selects and describes; it run
 from __future__ import annotations
 
 import copy
-import re
 from pathlib import PurePosixPath
 
 try:
@@ -158,12 +157,9 @@ def _plan_named_tests(base_files, roles, goal_contract, read) -> set[str]:
     no changed product file was named after, and its proof failed four guards that way."""
     if not isinstance(goal_contract, dict) or goal_contract.get("approval_status") != "approved":
         return set()  # only an approved plan's names are trusted, as for its commands
-    names = sorted(
-        {case["test_name"] for case in test_cases.plan_cases(goal_contract.get("body")) if case.get("test_name")}
-    )
-    if not names or read is None:
+    cases = [c for c in test_cases.plan_cases(goal_contract.get("body")) if test_cases.source_target(c)[2]]
+    if not cases or read is None:
         return set()
-    pattern = re.compile(r"(?<![\w])(?:" + "|".join(map(re.escape, names)) + r")(?![\w])")
     found = set()
     for path in base_files:
         if not roles.test_member(path):
@@ -172,7 +168,7 @@ def _plan_named_tests(base_files, roles, goal_contract, read) -> set[str]:
             text = read(path)
         except (OSError, ValueError, KeyError):
             continue
-        if isinstance(text, str) and pattern.search(text):
+        if isinstance(text, str) and any(test_cases.file_defines_case(c, path, text) for c in cases):
             found.add(path)
     return found
 

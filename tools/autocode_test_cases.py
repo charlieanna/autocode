@@ -109,6 +109,21 @@ def design_only(state: RunState) -> bool:
     return (state.get("workflow") or {}).get("kind") == "design"
 
 
+# A test as its runner reports it (#4556): keep the declared selector intact rather than guessing a character
+# whitelist, stripping only a clear trailing explanation ("; <explanation>", " — <note>" or "(<note>)") and
+# leaving angle-bracket placeholders ("<case>"), prose, lists of names, and "name: ..." to the criterion-ID
+# fallback (autocode_native_test_names). Retained selectors not bound before execution also bind through
+# titled() once the runner collects or reports its actual test IDs.
+_PLACEHOLDER = re.compile(r"<[A-Za-z_][^>\r\n]*>")
+_ANNOTATION_TAIL = r"(?:;\s+(?!test_|Test[A-Z0-9_]).+|\s+(?:[—–-]\s+.+|\(.+\)))"
+_SELECTOR_SPLIT = re.compile(_ANNOTATION_TAIL, re.DOTALL)
+_DECLARED = re.compile(
+    r"(test_[A-Za-z0-9_]+(?:\[[^\r\n\]]+\])?|Test[A-Z0-9_][A-Za-z0-9_]*(?:/[^\s/]+)*)" + _ANNOTATION_TAIL + r"?",
+    re.DOTALL,
+)
+_GO_SUBTEST_ID = re.compile(r"^(?:(?P<package>[^:]+)::)?(?P<function>Test[A-Z0-9_][A-Za-z0-9_]*)/")
+
+
 def declared_test_name(text: str) -> str | None:
     """Keep a declared identifier when an annotation follows a clear separator.
 
@@ -116,13 +131,10 @@ def declared_test_name(text: str) -> str | None:
     with the criterion ID. Placeholders and free-form methods keep the existing
     ID-based convention. Native Go names are valid explicit identifiers too.
     """
-    match = re.fullmatch(
-        r"(test_[A-Za-z0-9_]+|Test[A-Z0-9_][A-Za-z0-9_]*(?:/[A-Za-z0-9_.-]+)*)"
-        r"(?:\s+(?:[—–-]\s+.+|\(.+\)))?",
-        text,
-        re.DOTALL,
-    )
-    return match[1] if match else None
+    match = _DECLARED.fullmatch(text)
+    if not match or _PLACEHOLDER.search(match[1]):
+        return None
+    return match[1] if match[1][-1] not in ".,;:" else None
 
 
 # The runners whose tests need no test_ prefix. A Rust test is any function, so a plan names one the
@@ -219,18 +231,71 @@ def title_in(declared: str, text: str) -> bool:
     return any(spelling and spelling in text for spelling in spellings)
 
 
+def _function_owner(test_id: str) -> str:
+    if go := _GO_SUBTEST_ID.match(test_id):
+        package = go["package"]
+        return f"{package}::{go['function']}" if package else go["function"]
+    return project_kinds.strip_test_parameters(test_id)
+
+
+def _runner_selectors(test_id: str) -> tuple[str, ...]:
+    if _JS_ID.match(test_id) or _RUBY_ID.match(test_id):
+        return ()
+    fn = _test_function(test_id)
+    if not (fn.startswith("test_") or re.match(r"Test[A-Z0-9_]", fn)):
+        return ()
+    if go := _GO_SUBTEST_ID.match(test_id):
+        leaf = test_id[go.start("function") :]
+        return (test_id, leaf) if leaf != test_id else (test_id,)
+    owner = _function_owner(test_id)
+    suffix = test_id[len(owner) :]
+    parts = owner.split("::")
+    return (
+        tuple(dict.fromkeys((test_id, "::".join(parts[1:]) + suffix, parts[-1] + suffix)))
+        if len(parts) > 1
+        else (test_id,)
+    )
+
+
+def _declares_selector(declared: str, selector: str) -> bool:
+    return declared == selector or (
+        declared.startswith(selector) and _SELECTOR_SPLIT.fullmatch(declared[len(selector) :]) is not None
+    )
+
+
 def titled(cases: list[dict], framework, test_ids) -> list[dict]:
-    """``cases`` with a declared title bound as the ``test_name`` where ``framework`` names tests by title
-    (TITLE_RUNNERS) and one of ``test_ids`` has exactly that title: the longest such title. A declaration
-    that is no test's title is prose, and its case keeps the criterion-id convention."""
-    if framework not in TITLE_RUNNERS:
+    """``cases`` with a retained declaration bound against the IDs ``framework``'s runner actually reports.
+
+    On ``TITLE_RUNNERS``, binds free-text titles as before; on identifier runners, binds a retained selector
+    when ``test_ids`` contains an unambiguous matching test. Prose and ambiguous declarations keep their
+    existing fallback.
+    """
+    if framework in TITLE_RUNNERS:
+        known = {title for test in test_ids for title in _titles(test)}
+        result = []
+        for case in cases:
+            declared = case.get("title")
+            found = [] if case.get("test_name") or not declared else [t for t in known if _declares(declared, t)]
+            result.append({**case, "test_name": max(found, key=len)} if found else case)
+        return result
+    if not test_ids:
         return list(cases)
-    known = {title for test in test_ids for title in _titles(test)}
+    indexed = [(test, sel) for test in test_ids for sel in _runner_selectors(test)]
+    if not indexed:
+        return list(cases)
     result = []
     for case in cases:
         declared = case.get("title")
-        found = [] if case.get("test_name") or not declared else [t for t in known if _declares(declared, t)]
-        result.append({**case, "test_name": max(found, key=len)} if found else case)
+        if case.get("test_name") or not isinstance(declared, str) or not declared or declared[:1] in ('"', "'", "`"):
+            result.append(case)
+            continue
+        hits = [(test, sel) for test, sel in indexed if _declares_selector(declared, sel)]
+        owners = {_function_owner(test) for test, _ in hits}
+        if hits and len(owners) == 1:
+            best = max((sel for _, sel in hits), key=len)
+            result.append({**case, "test_name": best})
+        else:
+            result.append(case)
     return result
 
 
@@ -246,7 +311,9 @@ def guard_names(cases: list[dict], framework) -> list[str]:
             name
             for case in bound(cases, framework)
             if case.get("kind") == "preserve"
-            for name in (case.get("test_name") or (framework in TITLE_RUNNERS and case.get("title")),)
+            for name in (
+                case.get("test_name") or ((framework in TITLE_RUNNERS or source_target(case)[2]) and case.get("title")),
+            )
             if name
         }
     )
@@ -479,7 +546,10 @@ def _test_function(test_id: str) -> str:
             return title
         named = re.findall(r"(?<![A-Za-z0-9_])[Tt]est_[A-Za-z0-9_]+", title)
         return named[-1] if named else title
-    names = re.findall(_NAME, project_kinds.strip_test_parameters(test_id))
+    if go := _GO_SUBTEST_ID.match(test_id):
+        return go["function"]
+    cleaned = _function_owner(test_id)
+    names = re.findall(_NAME, cleaned)
     tests = [name for name in names if name.lower().startswith("test")]
     return tests[-1] if tests else (names[-1] if names else "")
 
@@ -502,27 +572,72 @@ def named_in(test_id: str, text: str) -> bool:
     return re.search(rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])", text) is not None
 
 
+def source_target(case: dict) -> tuple[str | None, str | None, str]:
+    """``(file_hint, qualname, function_name)`` of the source function ``case`` declares, or ``(None, None, '')``."""
+    if case.get("test_name"):
+        raw = str(case["test_name"]).strip()
+    elif case.get("native_name"):
+        return None, None, function_name(str(case["native_name"]))
+    elif isinstance(case.get("title"), str) and case["title"].strip():
+        title = case["title"].strip().strip("`'\"")
+        match = _DECLARED.fullmatch(title)
+        raw = match[1] if match else _SELECTOR_SPLIT.split(title, maxsplit=1)[0].strip()
+    else:
+        return None, None, ""
+    file_hint = None
+    if "::" in raw and raw.split("::", 1)[0].endswith(".py"):
+        file_hint, selector = raw.split("::", 1)
+        file_hint = file_hint.lstrip("./")
+    else:
+        selector = raw
+    stripped = _function_owner(selector)
+    dotted = stripped.replace("::", ".")
+    parts = dotted.split(".")
+    if not parts or not all(re.fullmatch(_NAME, part) for part in parts):
+        return None, None, ""
+    leaf = parts[-1]
+    if not case.get("test_name") and not (leaf.startswith("test_") or re.match(r"Test[A-Z0-9_]", leaf)):
+        return None, None, ""
+    return file_hint, (dotted if len(parts) > 1 else None), leaf
+
+
+def file_defines_case(case: dict, path: str, text: str) -> bool:
+    """Whether ``path`` (with source ``text``) defines the test function ``case`` declares."""
+    file_hint, _qualname, func = source_target(case)
+    if not func:
+        return False
+    if file_hint and path != file_hint and not path.endswith("/" + file_hint):
+        return False
+    return named_in(func, text)
+
+
 def match_cases(cases: list[dict], test_ids: list[str], *, framework=None) -> dict[str, list[str]]:
     """Match an approved exact test name, or a diagnosis case's id-based test name."""
     matched = {}
     for case in titled(bound(cases, framework), framework, test_ids):
         if case.get("test_name"):
-            matched[case["id"]] = [
+            name = case["test_name"]
+            hits = [
                 test
                 for test in test_ids
                 if (
-                    _test_function(test) == case["test_name"]
-                    or test.rsplit("::", 1)[-1] == case["test_name"]
-                    or (framework in NATIVE_RUNNERS and test.endswith("::" + case["test_name"]))
-                    or (framework in TITLE_RUNNERS and case["test_name"] in _titles(test))
+                    (re.fullmatch(_NAME, name) and _test_function(test) == name)
+                    or test == name
+                    or name in _runner_selectors(test)
+                    or (framework in TITLE_RUNNERS and test.rsplit("::", 1)[-1] == name)
+                    or (framework in NATIVE_RUNNERS and test.endswith("::" + name))
+                    or (framework in TITLE_RUNNERS and name in _titles(test))
                     or (
                         framework == "go"
-                        and case["test_name"].startswith("test_")
+                        and name.startswith("test_")
                         and re.match(r"^Test[A-Z0-9_]", _test_function(test))
-                        and _go_words(_test_function(test)) == _go_words(case["test_name"])
+                        and _go_words(_test_function(test)) == _go_words(name)
                     )
                 )
             ]
+            if framework not in TITLE_RUNNERS and len({_function_owner(test) for test in hits}) > 1:
+                hits = []
+            matched[case["id"]] = hits
         else:
             # The documented lowercase spelling keeps M1A as m1a. Retain the
             # CamelCase spelling too, without accepting prefixes of either form.

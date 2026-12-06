@@ -110,6 +110,8 @@ def new_steps(state: RunState, task, revision) -> list[tuple[str, str]]:
     known = _approved(state) | _passed(state, revision)
     found: dict[str, str] = {}
     for step in task.get("validation_plan") or []:
+        if (spec := verification_plan.phase_check(step)) and spec[0] == "baseline":
+            continue  # This candidate-only preflight cannot witness an approved baseline check.
         for command in _commands(step):
             if command not in known:
                 found.setdefault(command, str(step))
