@@ -127,8 +127,8 @@ def context_packet(state: RunState, stage, state_path, *, response_schema=None):
     coordinated = coordination_context.context(state)
     if coordinated:
         base["coordinated_member"] = coordinated
-    elif linked := changeset_context.context(state):
-        base["changeset_member"] = linked
+    elif peers := changeset_context.context(state):
+        base["changeset_member"] = peers
     if not coordinated and stage in ("requirements_gather", "requirements"):
         try:
             from . import autocode_catalog_context as source_catalog
