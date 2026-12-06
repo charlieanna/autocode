@@ -88,6 +88,9 @@ def project(state: RunState, view: dict) -> list[dict]:
     # The creation default names no chosen stage: marking it put Planner ahead of Requirements (#2904).
     unchosen = progress_view.unchosen(state)
     following = None if done or active or unchosen else _job(state.get("next_stage"), state)
+    # A stage the run chose and prepared but has not launched is still ahead: its job is not read as skipped
+    # while the run goes on (the Tester's recorded skip waits on a checkpoint that may yet request it).
+    chosen = None if done else _job(active.get("stage"), state)
     pipeline = []
     for job in roles.PIPELINE:
         route = _mapping(routes.get(roles.route_for_job(job, routes) or ""))
@@ -98,7 +101,7 @@ def project(state: RunState, view: dict) -> list[dict]:
             where = "next"
         elif job in ran:
             where = "ran"
-        elif job in skipped:
+        elif job in skipped and job != chosen:
             where = "skipped"
         else:
             where = "not_run" if done else "pending"

@@ -302,3 +302,142 @@ class RetainedTestWriterTests(unittest.TestCase):
         with patch.object(autopilot.source_scope, "snapshot", return_value={"revision": "written"}):
             with self.assertRaisesRegex(util.Paused, "evidence changed"):
                 autopilot.recover_retained_candidate(state, self.workspace, bound_only=True)
+
+    def test_ac3_every_exit_to_the_checkpoint_records_the_same_single_skip(self):
+        import autocode_workflow as workflow
+
+        expected_skip = [
+            {
+                "stage": "tester",
+                "after": "builder",
+                "reason": "combined review: review_checkpoint does the Tester job in one call, so no separate Tester launch",
+                "covered_by": ["review_checkpoint", "runner:regression_proof"],
+            }
+        ]
+
+        def enable_operator_combined(state):
+            state.setdefault("settings", {})
+            state["status"] = "PAUSED_REQUESTED"
+            workflow.activate(state, approval_source="operator workflow approval")
+            state["status"] = "RUNNING"
+            self.assertNotIn("review_routing", state["settings"])
+
+        def no_edit_events(builder):
+            events = self.root / "builder.jsonl"
+            events.write_text("")
+            builder["events"] = str(events)
+
+        # (a) fresh candidate from an earlier test-writer
+        state_a, builder_a, _ = self.fixture()
+        enable_operator_combined(state_a)
+        no_edit_events(builder_a)
+        value_a = {"changed_files": [], "evidence_refs": ["tests/test_value.py"], "summary": "Checks pass"}
+        with (
+            patch.object(autopilot.source_scope, "snapshot", return_value={"revision": "written"}),
+            patch.object(autopilot, "route_builder_failure") as route,
+        ):
+            autopilot.apply_build_result(None, state_a, value_a, builder_a, self.workspace, self.root)
+            route.assert_not_called()
+        self.assertEqual("review_checkpoint", state_a["next_stage"])
+        self.assertEqual(expected_skip, state_a.get("stage_skips"))
+
+        # (b) earlier independent pass validates the kept work
+        state_b, builder_b, _ = self.fixture()
+        enable_operator_combined(state_b)
+        no_edit_events(builder_b)
+        state_b["validation_archive"] = [
+            {
+                "reason": "prior pass",
+                "validation": {
+                    "verdict": "PASS",
+                    "source_revision": "written",
+                    "output": "sol-old.json",
+                    "criterion_results": [{"id": "C1", "status": "PASS"}],
+                },
+            }
+        ]
+        value_b = {
+            "changed_files": ["src/value.py"],
+            "commands_run": ["true"],
+            "evidence_refs": ["tests/test_value.py"],
+            "summary": "Checks pass",
+        }
+        with (
+            patch.object(autopilot.source_scope, "snapshot", return_value={"revision": "written"}),
+            patch.object(autopilot, "route_builder_failure") as route,
+        ):
+            autopilot.apply_build_result(None, state_b, value_b, builder_b, self.workspace, self.root)
+            route.assert_not_called()
+        self.assertEqual("review_checkpoint", state_b["next_stage"])
+        self.assertEqual(expected_skip, state_b.get("stage_skips"))
+
+        # (c) saved no-progress report with a held or queued failure
+        for held in (False, True):
+            with self.subTest(held=held):
+                state_c, _ = self.no_progress(held=held)
+                enable_operator_combined(state_c)
+                with patch.object(autopilot.source_scope, "snapshot", return_value={"revision": "written"}):
+                    self.assertTrue(autopilot.recover_retained_candidate(state_c, self.workspace, bound_only=True))
+                self.assertEqual("review_checkpoint", state_c["next_stage"])
+                self.assertEqual(expected_skip, state_c.get("stage_skips"))
+
+        # (d) implement task with no kept candidate sends Builder back and records no skip
+        state_d, builder_d, _ = self.fixture()
+        enable_operator_combined(state_d)
+        no_edit_events(builder_d)
+        state_d["acceptance_tests"]["receipts"] = {}
+        with (
+            patch.object(autopilot.source_scope, "snapshot", return_value={"revision": "written"}),
+            patch.object(autopilot, "route_builder_failure") as route,
+        ):
+            autopilot.apply_build_result(None, state_d, value_a, builder_d, self.workspace, self.root)
+            route.assert_called_once()
+        self.assertEqual("builder", state_d["next_stage"])
+        self.assertNotIn("stage_skips", state_d)
+
+    def test_work_an_earlier_pass_validated_records_the_tester_skip_at_its_own_handoff(self):
+        import autocode_workflow as workflow
+
+        state, builder, _ = self.fixture()
+        state["current_task"]["source_revision"] = "written"
+        state.setdefault("settings", {})
+        workflow.activate(state, approval_source="operator workflow approval")
+        events = self.root / "builder.jsonl"
+        events.write_text("")
+        builder["events"] = str(events)
+        state["validation_archive"] = [
+            {
+                "validation": {
+                    "verdict": "PASS",
+                    "source_revision": "written",
+                    "output": "sol-old.json",
+                    "criterion_results": [{"id": "C1", "status": "PASS"}],
+                },
+            }
+        ]
+        value = {
+            "changed_files": ["src/value.py"],
+            "commands_run": ["true"],
+            "evidence_refs": ["tests/test_value.py"],
+            "summary": "Checks pass",
+        }
+        with (
+            patch.object(autopilot.source_scope, "snapshot", return_value={"revision": "written"}),
+            patch.object(autopilot, "route_builder_failure") as route,
+        ):
+            autopilot.apply_build_result(None, state, value, builder, self.workspace, self.root)
+            route.assert_not_called()
+        self.assertEqual("review_checkpoint", state["next_stage"])
+        handoff = state["retained_candidate_handoffs"][-1]
+        self.assertEqual(("sol-old.json", ["C1"]), (handoff.get("validation_output"), handoff.get("criteria")))
+        self.assertEqual(
+            [
+                {
+                    "stage": "tester",
+                    "after": "builder",
+                    "reason": "combined review: review_checkpoint does the Tester job in one call, so no separate Tester launch",
+                    "covered_by": ["review_checkpoint", "runner:regression_proof"],
+                }
+            ],
+            state.get("stage_skips"),
+        )

@@ -193,6 +193,113 @@ class StatusViewTests(unittest.TestCase):
         self.assertEqual(stage_decisions.view(state), run_view.view(state)["stage_decisions"])
         self.assertEqual([], run_view.view({"status": "RUNNING"})["stage_decisions"])
 
+    def test_ac1_combined_review_status_view_carries_the_tester_skip_row(self):
+        reason = "combined review: review_checkpoint does the Tester job in one call, so no separate Tester launch"
+        covered = ["review_checkpoint", "runner:regression_proof"]
+        state = {
+            "status": "TASK_COMPLETE",
+            "settings": {
+                "review_routing": "combined",
+                "workflow": {"mode": "glm_first_v1", "approval_basis": "goal", "approval_event": {}},
+            },
+            "stages": launched("requirements_gather", "draft_plan", "review_plan", "builder", "review_checkpoint"),
+            "stage_skips": [{"stage": "tester", "after": "builder", "reason": reason, "covered_by": covered}],
+        }
+        shown = run_view.view(state)
+        decisions = shown["stage_decisions"]
+        self.assertEqual(
+            [
+                ("requirements_gather", "run"),
+                ("draft_plan", "run"),
+                ("review_plan", "run"),
+                ("builder", "run"),
+                ("tester", "skip"),
+                ("review_checkpoint", "run"),
+            ],
+            [(row["stage"], row["decision"]) for row in decisions],
+        )
+        self.assertEqual(
+            {
+                "stage": "tester",
+                "job": "tester",
+                "label": "Tester",
+                "decision": "skip",
+                "reason": reason,
+                "covered_by": covered,
+                "launches": 0,
+                "effort_choice": None,
+            },
+            decisions[4],
+        )
+        pipeline = shown["pipeline"]
+        self.assertEqual(
+            ["Requirements", "Planner", "Plan Reviewer", "Builder", "Tester", "Completion Reviewer"],
+            [row["label"] for row in pipeline],
+        )
+        tester_row = next(row for row in pipeline if row["job"] == "tester")
+        self.assertEqual("ran", tester_row["state"])
+        self.assertIsNone(tester_row["reason"])
+
+    def test_ac6_a_recorded_skip_of_a_reconstructed_stage_is_shown_once_with_its_own_reason(self):
+        import autocode_fast_lane as fast_lane
+
+        state = {
+            "stages": launched("requirements_gather", "draft_plan"),
+            "planning": {"adaptive": {"approved_at": "draft_plan#fast_lane", "challenges": 0}},
+            "stage_skips": [
+                {
+                    "stage": "review_plan",
+                    "after": "draft_plan",
+                    "reason": "recorded by the runner",
+                    "covered_by": ["draft_plan"],
+                }
+            ],
+        }
+        shown = stage_decisions.view(state)
+        self.assertEqual(
+            [
+                ("requirements_gather", "run"),
+                ("draft_plan", "run"),
+                ("review_plan", "skip"),
+                ("revise_plan", "skip"),
+                ("finalize_plan", "skip"),
+            ],
+            [(row["stage"], row["decision"]) for row in shown],
+        )
+        review_rows = [row for row in shown if row["stage"] == "review_plan"]
+        self.assertEqual(1, len(review_rows))
+        self.assertEqual("recorded by the runner", review_rows[0]["reason"])
+        self.assertEqual(["draft_plan"], review_rows[0]["covered_by"])
+        for row in shown[3:]:
+            self.assertEqual(fast_lane.SKIP_TEXT, row["reason"])
+            self.assertEqual(["draft_plan", "person:approve_goal"], row["covered_by"])
+
+    def test_ac22_a_malformed_or_absent_recorded_skip_record_reads_as_no_record(self):
+        base = {
+            "stages": launched("requirements_gather", "draft_plan", "review_plan"),
+            "planning": {"adaptive": {"approved_at": "review_plan#1", "challenges": 1}},
+        }
+        expected = stage_decisions.view(base)
+        self.assertEqual(
+            [
+                ("requirements_gather", "run"),
+                ("draft_plan", "run"),
+                ("review_plan", "run"),
+                ("revise_plan", "skip"),
+                ("finalize_plan", "skip"),
+            ],
+            [(row["stage"], row["decision"]) for row in expected],
+        )
+        for malformed in (
+            "tester",
+            [{"reason": "recorded by the runner"}],
+            ["tester"],
+            [{"stage": 7}],
+            [None, 7],
+        ):
+            with self.subTest(stage_skips=malformed):
+                self.assertEqual(expected, stage_decisions.view({**base, "stage_skips": malformed}))
+
 
 if __name__ == "__main__":
     unittest.main()

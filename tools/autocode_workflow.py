@@ -148,6 +148,24 @@ def review_stage(state: RunState):
     return "review_checkpoint" if enabled(state) else "tester"
 
 
+def builder_review_stage(state: RunState):
+    """The stage the Builder's exit hands its work to: ``review_stage``, and where that is ``review_checkpoint``
+    the Tester's skip saved in ``stage_skips``, once per stage. The checkpoint does the Tester's job in its one
+    call; a ``tester`` launch that follows (a targeted consultation) is shown over the record."""
+    stage = review_stage(state)
+    if stage == "review_checkpoint":
+        state["stage_skips"] = [
+            *(entry for entry in state.get("stage_skips") or [] if entry["stage"] != "tester"),
+            {
+                "stage": "tester",
+                "after": "builder",
+                "reason": "combined review: review_checkpoint does the Tester job in one call, so no separate Tester launch",
+                "covered_by": ["review_checkpoint", "runner:regression_proof"],
+            },
+        ]
+    return stage
+
+
 def activate_final(state: RunState, *, approval_source):
     if state.get("settings", {}).get("milestone_checkpoints", {}).get("enabled"):
         raise ValueError("Enforced milestone checkpoints cannot use final-only review routing")

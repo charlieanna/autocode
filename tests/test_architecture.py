@@ -93,11 +93,13 @@ TANGLED: frozenset[str] = frozenset()
 # 2026-11-30: how a scratch check runs its command (the runner instrumented to name its tests) moved out of
 # scratch_run into verify.check_in_tree, so the base copy's run (autocode_base_command) is the same run and
 # the protected-test replay can compare the base with both halves test by test: autocode_verify.py +30.
+# 2026-12-05: the exit of the Builder records the Tester's skip on a combined-review run (#4552, PR 1): the one
+# call apply_build_result makes at its tail raised autopilot.py by 1 line, to 1393.
 MAX_LINES = {
     "autocode.py": 1836,
     "autocode_goals.py": 1404,
     "autocode_support.py": 620,
-    "autopilot.py": 1392,
+    "autopilot.py": 1393,
     "autocode_run_actions.py": 366,
     "autocode_args.py": 1038,
     "autocode_verify.py": 2611,

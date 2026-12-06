@@ -187,6 +187,17 @@ class FinalWorkflowTests(unittest.TestCase):
         self.apply(report)
         self.assertEqual("builder", self.state["next_stage"])
 
+    def test_ac8_final_only_builder_exits_record_no_tester_skip(self):
+        self.enable()
+        self.implement(self.implementation("CONTINUE"))
+        self.assertEqual("builder", self.state["next_stage"])
+        self.assertNotIn("stage_skips", self.state)
+        self.setUp()
+        self.enable()
+        self.implement(self.implementation("REQUEST_FINAL_AUDIT"))
+        self.assertEqual("review_checkpoint", self.state["next_stage"])
+        self.assertNotIn("stage_skips", self.state)
+
 
 class FinalSubprocessTests(test_workflow.WorkflowSubprocessTests):
     def prepare(self, mode):

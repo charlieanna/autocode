@@ -2705,13 +2705,22 @@ passed over, placed after the stage that decided it:
 | `launches` | How many times the stage launched; a report repair is not a launch of its own. `0` for a skipped stage |
 | `effort_choice` | The latest launch's reasoning-level decision (lowered for a small, clear task, raised for a hard plan), as the stage record saved it; `null` when no rule applied or the stage was skipped |
 
-The skips recorded today are:
+The skips shown today are:
 
 - the Planner's revision (`revise_plan`) and the final plan review (`finalize_plan`), when the Plan
   Reviewer approved the draft at a first-style review (`planning_depth.approved_early`);
 - every stage after Requirements, when Requirements answered a discussion itself and the run finished
   on that answer;
-- the Planner's draft (`draft_plan`) on a saved compact bug-fix run (`stage_policy`).
+- the Planner's draft (`draft_plan`) on a saved compact bug-fix run (`stage_policy`);
+- the Tester (`tester`) on a combined-review run (`--review-routing combined`): as the Builder hands its
+  work to `review_checkpoint`, which does the Tester's job in one call, the runner saves this skip in the
+  run's `stage_skips` record, covered by `review_checkpoint` and `runner:regression_proof`. The row is
+  left out once a real `tester` launch followed, as after the checkpoint asked for a targeted consultation.
+
+The first three are read back from other saved records. The last is the one the runner recorded as a
+skip itself: `stage_skips` is read first, so a run saved by an earlier version keeps its planning skips and
+gains the Tester's skip when its Builder hands off under the current version, and a stage named by both is
+shown once, from the record.
 
 A stage that launched is never shown as skipped. Whole stages are not reused, so no row says
 `reuse`: reused evidence inside a stage, such as a regression baseline or a report repair's
@@ -2734,6 +2743,9 @@ of its own (`tools/autocode_stage_pipeline.py`). It is always present. Each row 
 | `spent_usd` | Its accounted spend from `run_metrics.by_job`, or `null` when none of its stages has reported cost. The job metric's zero floor is not a reported zero; `cost.breakdown.by_stage` distinguishes them |
 | `spent_complete` | Whether every stage's accounted cost is known. When false, a numeric `spent_usd` is a floor, displayed as `$X+`, not a whole amount |
 | `reason` | Why a skipped job was skipped, from `stage_decisions`; `null` otherwise |
+
+On a combined-review run the Tester job reads `next` while the checkpoint is the next stage and `pending`
+while its slot is prepared, never `skipped`, and `ran` once the checkpoint launched.
 
 `ran` says the job launched, never that its work was accepted. The record grants nothing; the VS
 Code chat shows it as the strip at the top of a chat.
