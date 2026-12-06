@@ -154,9 +154,9 @@ def _write(path, result):
     os.replace(temporary, path)
 
 
-def _run(command, cwd):
+def _run(command, cwd, *, input=None):
     try:
-        completed = subprocess.run(command, cwd=cwd, capture_output=True, text=True, timeout=45)
+        completed = subprocess.run(command, cwd=cwd, input=input, capture_output=True, text=True, timeout=45)
     except (OSError, subprocess.TimeoutExpired) as error:
         return None, "", str(error)
     return completed.returncode, completed.stdout, completed.stderr
@@ -466,7 +466,7 @@ import path from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {createRequire} from 'node:module';
 import {fileURLToPath, pathToFileURL} from 'node:url';
-const request = JSON.parse(process.argv[1]);
+const request = JSON.parse(fs.readFileSync(0, 'utf8'));
 const root = path.resolve(request.root);
 let rootPrefix = root + path.sep;
 try { rootPrefix = fs.realpathSync(root) + path.sep; } catch (error) { /* keep the unresolved prefix */ }
@@ -575,7 +575,7 @@ process.stdout.write(JSON.stringify({observations, errors}));
             "npm_test": request.get("npm_test") is True,
         }
     )
-    code, stdout, stderr = _run([*prefix, executable, "--input-type=module", "-e", script, payload], root)
+    code, stdout, stderr = _run([*prefix, executable, "--input-type=module", "-e", script], root, input=payload)
     if code != 0:
         return [], ["Node source-resolution probe failed: " + _tail(stderr or stdout)]
     try:

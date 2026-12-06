@@ -245,6 +245,24 @@ class SourceBindingTests(unittest.TestCase):
         result = self.probe("node", "node --test")
         self.assertEqual("established", result["status"], result.get("reason"))
 
+    @unittest.skipUnless(shutil.which("node"), "Node is not installed")
+    def test_a_node_project_past_the_command_line_argument_limit_is_observed(self):
+        prefix = (
+            "packages/workspace-member-verification-suite-alpha-component/"
+            "subpackage-core-verification-service/tests/unit"
+        )
+        files = {"package.json": json.dumps({"name": "fixture"}), "index.js": "module.exports = 1;\n"}
+        for index in range(7000):
+            files[f"{prefix}/t{index:04d}.test.js"] = "const test = require('node:test');\n"
+        self.write(self.tree, files)
+        self.assertGreater(len(json.dumps(source_probe._node_files(self.tree, []))), 1_120_000)
+        result = self.probe("node", "node --test")
+        self.assertEqual("established", result["status"], result.get("reason"))
+        self.write(self.tree, {f"{prefix}/zz_late.test.js": f"const live = {str(self.workspace)!r};\n"})
+        leaked = self.probe("node", "node --test")
+        self.assertEqual("unverified", leaked["status"], leaked.get("reason"))
+        self.assertIn("live workspace", leaked["reason"])
+
     def test_a_python_project_with_more_than_a_thousand_test_modules_is_observed(self):
         files = {"app.py": "VALUE = 1\n"}
         for index in range(1100):
