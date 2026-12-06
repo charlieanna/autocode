@@ -1079,6 +1079,7 @@ def _execute_report_repair(state: RunState, run_dir, workspace, *, native=None):
         rejected_source,
         receipt_repair_context.prompt_parts(pending),
         schema=repair_schema,
+        executed_checks=original_executed_checks(original["events"], stage=original["stage"]),
     )
     prompt = (
         prompts.get("fragments/autocode/execute-report-repair-15.md")
@@ -1157,7 +1158,7 @@ def _execute_report_repair(state: RunState, run_dir, workspace, *, native=None):
                     "contract_revision": (state.get("goal_contract") or {}).get("revision"),
                     "task_id": (state.get("current_task") or {}).get("id", ""),
                 },
-                "original_executed_checks": original_executed_checks(original["events"], stage=original["stage"]),
+                "original_executed_checks": context_handoff["executed_checks"],
                 "finding_identity_policy": prompts.get("fragments/autocode/execute-report-repair-06.md"),
                 "state_file": str(run_dir / "state.json"),
                 **jobs.repair_context(original["stage"], state),

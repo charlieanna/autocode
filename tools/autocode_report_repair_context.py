@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .autocode_run_state import RunState
@@ -16,7 +16,9 @@ except ImportError:
 
 
 import copy
+import difflib
 import json
+import re
 
 try:
     from . import autocode_changeset_context as changeset_context
@@ -276,8 +278,181 @@ def protected_list_differences(protected, latest) -> list[dict]:
     return differences
 
 
+def _canon_json(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def _contains_same_as(value: object) -> bool:
+    if isinstance(value, dict):
+        return set(value) == {"same_as"} or any(_contains_same_as(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_contains_same_as(item) for item in value)
+    return False
+
+
+def _dedup_against(target: Any, base: Any, pointer: str) -> tuple[Any, bool]:
+    """Replace repeated subtrees with 1-hop inline `#/...` pointers when byte savings exceed overhead."""
+    if _contains_same_as(base):
+        if isinstance(target, dict) and isinstance(base, dict):
+            changed = False
+            out_d: dict = {}
+            for key, val in target.items():
+                if key == "same_as" or "/" in key or "~" in key or key not in base:
+                    out_d[key] = val
+                else:
+                    out_d[key], sub_changed = _dedup_against(val, base[key], f"{pointer}/{key}")
+                    changed = changed or sub_changed
+            return out_d, changed
+        if isinstance(target, list) and isinstance(base, list) and target and base:
+            verbatim_by_canon: dict[str, int] = {}
+            for idx, item in enumerate(base):
+                if not _contains_same_as(item):
+                    verbatim_by_canon.setdefault(_canon_json(item), idx)
+            changed = False
+            out_l = []
+            for item in target:
+                if isinstance(item, dict) and set(item) == {"same_as"}:
+                    out_l.append(item)
+                    continue
+                canon = _canon_json(item)
+                if canon in verbatim_by_canon:
+                    ref = {"same_as": f"{pointer}/{verbatim_by_canon[canon]}"}
+                    if len(canon.encode("utf-8")) > len(_canon_json(ref).encode("utf-8")) + 32:
+                        out_l.append(ref)
+                        changed = True
+                        continue
+                out_l.append(item)
+            return out_l, changed
+        return target, False
+    if type(target) is type(base) and target == base:
+        ref = {"same_as": pointer}
+        if len(_canon_json(target).encode("utf-8")) > len(_canon_json(ref).encode("utf-8")) + 32:
+            return ref, True
+        return target, False
+    if isinstance(target, dict) and isinstance(base, dict):
+        changed = False
+        out_dict: dict = {}
+        for key, val in target.items():
+            if key == "same_as" or "/" in key or "~" in key:
+                out_dict[key] = val
+            elif key in base:
+                out_dict[key], sub_changed = _dedup_against(val, base[key], f"{pointer}/{key}")
+                changed = changed or sub_changed
+            else:
+                out_dict[key] = val
+        return out_dict, changed
+    if isinstance(target, list) and isinstance(base, list) and target and base:
+        index_by_canon: dict[str, int] = {}
+        for idx, item in enumerate(base):
+            index_by_canon.setdefault(_canon_json(item), idx)
+        changed = False
+        out_list: list[Any] = []
+        for idx, item in enumerate(target):
+            if isinstance(item, dict) and set(item) == {"same_as"}:
+                out_list.append(item)
+                continue
+            canon = _canon_json(item)
+            if canon in index_by_canon:
+                ref = {"same_as": f"{pointer}/{index_by_canon[canon]}"}
+                if len(canon.encode("utf-8")) > len(_canon_json(ref).encode("utf-8")) + 32:
+                    out_list.append(ref)
+                    changed = True
+                    continue
+            if idx < len(base) and type(item) is type(base[idx]) and isinstance(item, (dict, list)):
+                new_val, sub_changed = _dedup_against(item, base[idx], f"{pointer}/{idx}")
+                out_list.append(new_val)
+                changed = changed or sub_changed
+            else:
+                out_list.append(item)
+        return out_list, changed
+    return target, False
+
+
+def _split_command_units(command: str, mode: str) -> list[str]:
+    return command.splitlines(keepends=True) if mode == "lines" else re.findall(r"\S+|\s+", command)
+
+
+def _compact_executed_checks(checks: list[dict] | None, latest: dict) -> tuple[list[dict], bool]:
+    """Losslessly compact repeated multi-line or long probe commands in large check transcripts."""
+    if not checks:
+        return [] if checks is not None else [], False
+    if len(json.dumps(checks, separators=(",", ":")).encode("utf-8")) <= 32_768:
+        return checks, False
+    bases: list[tuple[str, str]] = []
+    if latest.get("format") == "json" and not latest.get("truncated") and isinstance(latest.get("content"), dict):
+        for idx, row in enumerate(latest["content"].get("checks") or []):
+            cmd = row.get("command") if isinstance(row, dict) else None
+            if isinstance(cmd, str) and len(cmd) >= 512:
+                bases.append((f"#/rejected_report/content/checks/{idx}/command", cmd))
+    out: list[dict] = []
+    changed = False
+    for idx, row in enumerate(checks):
+        cmd = row.get("command")
+        if not isinstance(cmd, str) or len(cmd) < 512:
+            out.append(row)
+            continue
+        raw_bytes = len(json.dumps(row, separators=(",", ":")).encode("utf-8"))
+        mode = "lines" if cmd.count("\n") >= 4 else "tokens"
+        units = _split_command_units(cmd, mode)
+        best: dict | None = None
+        best_saved = 256
+        for ptr, base_cmd in bases[-8:]:
+            if cmd == base_cmd:
+                cand = {k: v for k, v in row.items() if k != "command"} | {"command_ref": ptr}
+            else:
+                base_units = _split_command_units(base_cmd, mode)
+                parts = [
+                    [i1, i2] if tag == "equal" else "".join(units[j1:j2])
+                    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(
+                        None, base_units, units, autojunk=False
+                    ).get_opcodes()
+                    if tag == "equal" or j1 < j2
+                ]
+                cand = {k: v for k, v in row.items() if k != "command"} | {
+                    "command_delta": {"base": ptr, "mode": mode, "parts": parts}
+                }
+            saved = raw_bytes - len(json.dumps(cand, separators=(",", ":")).encode("utf-8"))
+            if saved > best_saved:
+                best_saved = saved
+                best = cand
+        if best is not None:
+            out.append(best)
+            changed = True
+        else:
+            out.append(row)
+            bases.append((f"#/original_executed_checks/{idx}/command", cmd))
+    return out, changed
+
+
+def reconstruct_check_command(row: dict, handoff: dict) -> str:
+    """Reconstruct the exact command text of an `original_executed_checks` entry from `handoff`."""
+    if "command" in row:
+        return str(row["command"])
+
+    def _resolve(pointer: str) -> str:
+        cur: object = handoff
+        for part in pointer.removeprefix("#/").split("/"):
+            cur = cur[int(part)] if isinstance(cur, list) else cur[part]  # type: ignore[index]
+        return str(cur)
+
+    if "command_ref" in row:
+        return _resolve(row["command_ref"])
+    delta = row["command_delta"]
+    base_units = _split_command_units(_resolve(delta["base"]), delta["mode"])
+    return "".join(
+        "".join(base_units[part[0] : part[1]]) if isinstance(part, list) else part for part in delta["parts"]
+    )
+
+
 def prompt_parts(
-    state: RunState, pending: dict, original: dict, latest: dict, receipt_parts: tuple, *, schema: dict | None = None
+    state: RunState,
+    pending: dict,
+    original: dict,
+    latest: dict,
+    receipt_parts: tuple,
+    *,
+    schema: dict | None = None,
+    executed_checks: list[dict] | None = None,
 ) -> tuple[str, dict]:
     """Assemble bounded planning context while keeping receipt policy with its caller."""
     stage = pending["original"]["stage"]
@@ -324,21 +499,108 @@ def prompt_parts(
         else ""
     )
     review_instruction = prompts.get("fragments/report-repair-context/revision-review.md") if review else ""
+    latest_content = (
+        latest["content"]
+        if latest.get("format") == "json" and not latest.get("truncated") and isinstance(latest.get("content"), dict)
+        else None
+    )
+    dedup_used = False
+    if (
+        stage in goals.PLANNER_ORIGINS
+        and isinstance(protected, dict)
+        and isinstance(latest_content, dict)
+        and isinstance(latest_content.get("contract"), dict)
+        and len(_canon_json(latest_content).encode("utf-8")) + len(_canon_json(protected).encode("utf-8")) > 140_000
+    ):
+        for field in list(protected):
+            if field in latest_content["contract"]:
+                protected[field], sub_changed = _dedup_against(
+                    protected[field],
+                    latest_content["contract"][field],
+                    f"#/rejected_report/content/contract/{field}",
+                )
+                dedup_used = dedup_used or sub_changed
+    if review and isinstance(latest_content, dict):
+        rev_report = review["planning_exchange"]["review_plan"].get("report")
+        if isinstance(rev_report, dict):
+            rev_report, sub_changed = _dedup_against(rev_report, latest_content, "#/rejected_report/content")
+            review["planning_exchange"]["review_plan"]["report"] = rev_report
+            dedup_used = dedup_used or sub_changed
     finalize_clarification = {}
     if stage == "finalize_plan":
         compact_clarification = copy.deepcopy(clarification)
-        if isinstance(protected, dict):
-            for entry in (compact_clarification.get("planning_exchange") or {}).values():
+        req_handoff = compact_clarification.get("requirements_handoff")
+        if isinstance(req_handoff, dict) and isinstance(req_handoff.get("report"), dict):
+            compact_clarification["requirements_handoff"] = {
+                **{key: value for key, value in req_handoff.items() if key != "report"},
+                "report": {
+                    key: value
+                    for key, value in req_handoff["report"].items()
+                    if key in ("requirements", "conflicts", "open_questions", "ignored_requirements")
+                },
+            }
+        exchange = compact_clarification.get("planning_exchange")
+        if isinstance(exchange, dict):
+            for entry in exchange.values():
                 report = entry.get("report") if isinstance(entry, dict) else None
-                if isinstance(report, dict):
-                    contract = report.get("contract")
-                    if isinstance(contract, dict):
-                        for field, saved in protected.items():
-                            if field in contract and contract[field] == saved:
-                                del contract[field]
-                        if not contract:
-                            del report["contract"]
+                if not isinstance(report, dict):
+                    continue
+                contract = report.get("contract")
+                if isinstance(contract, dict) and isinstance(protected, dict):
+                    for field, saved in protected.items():
+                        if not _contains_same_as(saved) and field in contract and contract[field] == saved:
+                            del contract[field]
+                    if (
+                        contract
+                        and isinstance(latest_content, dict)
+                        and isinstance(latest_content.get("contract"), dict)
+                    ):
+                        contract, sub_changed = _dedup_against(
+                            contract, latest_content["contract"], "#/rejected_report/content/contract"
+                        )
+                        dedup_used = dedup_used or sub_changed
+                    if contract:
+                        contract, sub_changed = _dedup_against(contract, protected, "#/protected_contract")
+                        dedup_used = dedup_used or sub_changed
+                    if contract:
+                        report["contract"] = contract
+                    else:
+                        del report["contract"]
+                if isinstance(latest_content, dict):
+                    report, sub_changed = _dedup_against(report, latest_content, "#/rejected_report/content")
+                    dedup_used = dedup_used or sub_changed
+                    if isinstance(report.get("contract"), dict) and isinstance(
+                        latest_content.get("source_trace"), dict
+                    ):
+                        report["contract"], sub_changed = _dedup_against(
+                            report["contract"],
+                            {"source_trace": latest_content["source_trace"]},
+                            "#/rejected_report/content",
+                        )
+                        dedup_used = dedup_used or sub_changed
+                    entry["report"] = report
+            if "draft_plan" in exchange and "revise_plan" in exchange:
+                exchange["draft_plan"], sub_changed = _dedup_against(
+                    exchange["draft_plan"],
+                    exchange["revise_plan"],
+                    "#/clarification_context/planning_exchange/revise_plan",
+                )
+                dedup_used = dedup_used or sub_changed
         finalize_clarification = {"clarification_context": compact_clarification}
+    compacted_checks, checks_dedup_used = _compact_executed_checks(executed_checks, latest)
+    dedup_instruction = (
+        'DEDUPLICATED GROUNDING REFERENCES. Objects of the form {"same_as": "#/<path>"} stand for the exact '
+        "JSON value at that slash-separated path in CURRENT HANDOFF DATA; nothing was omitted.\n"
+        if dedup_used
+        else ""
+    ) + (
+        "COMPACTED EXECUTED CHECKS. Each original_executed_checks entry keeps its exact exit_code and "
+        "evidence_ref inline; command_ref points to an identical command string in CURRENT HANDOFF DATA and "
+        "command_delta reconstructs the exact command from its base string's lines or whitespace-delimited "
+        "tokens by concatenating [start, end] slices and literal strings in parts.\n"
+        if checks_dedup_used
+        else ""
+    )
     return (
         receipt_instruction
         + retention_instruction
@@ -410,6 +672,7 @@ def prompt_parts(
             if latest.get("unchanged_repair")
             else ""
         )
+        + dedup_instruction
         + report_edits.instruction(stage, latest),
         {
             "header": {
@@ -432,6 +695,7 @@ def prompt_parts(
             "original_report": historical_source,
             "protected_contract": protected,
             "clarification": finalize_clarification,
+            "executed_checks": compacted_checks,
         },
     )
 
