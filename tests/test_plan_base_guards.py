@@ -10,6 +10,7 @@ import copy
 import importlib.util
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -113,7 +114,11 @@ class ObserveTests(WorkspaceCase):
         git = ["git", "-C", str(self.root), "-c", "user.email=a@example.com", "-c", "user.name=a"]
         subprocess.run([*git, "add", "-A"], check=True)
         subprocess.run([*git, "commit", "-qm", "parametrized"], check=True)
-        state = {**self.state(), "base_commit": "HEAD"}
+        state = {
+            **self.state(),
+            "base_commit": "HEAD",
+            "settings": {"protected_tests": {"command": f"{sys.executable} -m pytest"}},
+        }
         fake_output = self.root / "pytest-output.txt"
         fake_output.write_text("pytest simulated output\n")
         fake_run = {
