@@ -257,6 +257,7 @@ def _window(
             evidence_dir=out / "mutation-check",
             deadline=deadline,
             progress=progress,
+            run_dir=run_dir,
         )
         refresh_failure = None
         if problem := mutation_checkpoint.replacement_error(previous["mutation_check"], measured):

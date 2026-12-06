@@ -541,6 +541,7 @@ def suite_on_candidate(run, trees, run_suite):
             "suite-on-candidate",
             timeout=run.timeout,
             source_workspace=run.workspace,
+            source_run_dir=run.source_run_dir,
         )
     return checks["suite_on_candidate"]
 

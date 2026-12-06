@@ -93,6 +93,7 @@ def collect(
     evidence_dir=None,
     deadline=None,
     progress=None,
+    run_dir=None,
 ):
     """Measure one exact candidate; keep gaps when a tool or attribution is absent."""
     source_revision = proof["source_revision"]
@@ -188,7 +189,16 @@ def collect(
     def run(command, label, limit):
         if package:
             command = package_scope.command(package, command)
-        receipt = verify.run_suite(framework, command, tree, evidence, label, timeout=limit, source_workspace=workspace)
+        receipt = verify.run_suite(
+            framework,
+            command,
+            tree,
+            evidence,
+            label,
+            timeout=limit,
+            source_workspace=workspace,
+            source_run_dir=run_dir,
+        )
         # Ownership uncertainty must retain the scratch tree and stop normal
         # cleanup. A truncated/missing capture is never a killed mutant.
         if not measurement.known_capture(receipt, root=out):

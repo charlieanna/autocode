@@ -1131,12 +1131,23 @@ def _base_suite_definition(workspace, base, suite_command, *, base_patch=None, c
 # --- verification -----------------------------------------------------------
 
 
-def run_suite(framework, command, tree, evidence_dir, label, *, timeout, native_execution=None, source_workspace=None):
+def run_suite(
+    framework,
+    command,
+    tree,
+    evidence_dir,
+    label,
+    *,
+    timeout,
+    native_execution=None,
+    source_workspace=None,
+    source_run_dir=None,
+):
     if framework is not None and framework.name == "junit":
         if native_execution is not None:
             raise util.Paused("PAUSED_VISUAL_EVIDENCE", "Native JUnit report capture is not admitted")
         Path(evidence_dir).mkdir(parents=True, exist_ok=True)
-        receipt = junit_tests.run_suite(
+        return junit_tests.run_suite(
             framework,
             command,
             tree,
@@ -1146,8 +1157,8 @@ def run_suite(framework, command, tree, evidence_dir, label, *, timeout, native_
             execute=run_command,
             is_tracked=lambda path: bool(_read_git(tree, "--literal-pathspecs", "ls-files", "-z", "--", path)),
             source_workspace=source_workspace,
+            source_run_dir=source_run_dir,
         )
-        return receipt
     package, command = package_scope.split(framework, command)  # a package's suite runs from its directory
     root = Path(tree) / package if package else tree
     workspace = source_workspace if source_workspace is not None else tree
@@ -1195,6 +1206,7 @@ def run_suite(framework, command, tree, evidence_dir, label, *, timeout, native_
         timeout=timeout,
         classification=source_plan,
         native=native_execution is not None,
+        run_dir=source_run_dir,
     )
     schedule.record_result_capture(receipt, xml, actual, retain=native_execution is None)
     test_results.retain_report(receipt, xml, extension, command=actual, retain_node=native_execution is None)
@@ -1521,6 +1533,7 @@ def scratch_run(
     protected_test_snapshot_links=False,
     protected_data_links=(),
     check_kind="command",
+    source_run_dir=None,
 ) -> dict:
     """Execute in a copy of HEAD plus current changes and an optional reviewed patch.
     File/link overlays preserve cited inputs. Review mutation returns a typed
@@ -1603,7 +1616,7 @@ def scratch_run(
                     workspace, run_dir, **{**parameters, "patch": captured}, _before_patch=before
                 ),
                 detect=lambda tree: detect_framework(tree, python=python or python_for(workspace)),
-                execute=source_binding.runner(run_suite, workspace),
+                execute=source_binding.runner(run_suite, workspace, run_dir=source_run_dir or run_dir),
                 remove=remove_tree,
                 is_test=is_test_path,
             )
@@ -1617,7 +1630,7 @@ def scratch_run(
     try:
         review_snapshot = source_snapshot.snapshot(tree, paths=source_paths) if review_source else None
         review_locations = review_proof.source_locations(tree, review_source) if review_source else None
-        suite = source_binding.runner(run_suite, workspace)
+        suite = source_binding.runner(run_suite, workspace, run_dir=source_run_dir or run_dir)
         if command is None:
             python = python or python_for(workspace)
             framework = detect_framework(tree, python=python)
@@ -1647,6 +1660,7 @@ def scratch_run(
                 check_kind=check_kind,
                 acceptance_preflight=acceptance_preflight,
                 native_execution=native_execution,
+                source_run_dir=source_run_dir or run_dir,
             )
         return {
             **receipt,
@@ -1680,12 +1694,13 @@ def check_in_tree(
     check_kind="command",
     acceptance_preflight=False,
     native_execution=None,
+    source_run_dir=None,
 ) -> dict:
     """``command``'s receipt in the prepared copy ``tree``, run as every scratch check runs it: a recognized
     runner instrumented to name its tests. A base copy's run (autocode_base_command) is this same run, so
     its receipt names the tests the candidate's does and the two can be compared test by test."""
     workspace, run_dir = Path(workspace), Path(run_dir)
-    suite = source_binding.runner(run_suite, workspace)
+    suite = source_binding.runner(run_suite, workspace, run_dir=source_run_dir or run_dir)
     # A command naming the workspace's absolute path runs against the copy, never the workspace.
     command = external_venv.tree_command(command, workspace, tree)
     framework = command_framework(command) or package_scope.recognize(command, command_framework)
@@ -1731,6 +1746,7 @@ def baseline(
     generated_record=None,
     generated_unrecorded=False,
     ignored_inputs=None,
+    source_run_dir=None,
 ) -> dict:
     """Run the suite once on the pristine base revision, with ``base_patch`` applied (cached by the caller)."""
     evidence = Path(run_dir) / "baseline"
@@ -1747,7 +1763,7 @@ def baseline(
         ignored_inputs=ignored_inputs,
     )
     try:
-        receipt = source_binding.runner(run_suite, workspace)(
+        receipt = source_binding.runner(run_suite, workspace, run_dir=source_run_dir or run_dir)(
             framework, suite_command, tree, evidence, "suite-on-base", timeout=timeout
         )
     finally:
@@ -1773,6 +1789,7 @@ def _run_suite_base_definition(
     keep_tests=False,
     sourced=False,
     listing=(),
+    source_run_dir=None,
 ):
     """Execute the base suite definition over the candidate's product code (#587).
 
@@ -1848,7 +1865,7 @@ def _run_suite_base_definition(
                     staged.write_text(text)
                     staged_manifests[path] = staged
                 scratch_overlay.apply(tree, staged_manifests, None)
-                receipt = source_binding.runner(run_suite, workspace)(
+                receipt = source_binding.runner(run_suite, workspace, run_dir=source_run_dir)(
                     framework, suite_command, tree, run_dir, "suite-base-definition", timeout=timeout
                 )
             finally:
@@ -1873,7 +1890,7 @@ def _prove_regression(run: _Run, trees, test_changes, *, no_go_project, no_junit
     base_suite, new_behavior, preserve, fail = run.base_suite, run.new_behavior, run.preserve, run.fail
     unverified, notes, review_reasons, checks = run.unverified, run.notes, run.review_reasons, run.checks
     proof, reg_fw, on_base = run.proof, _reg_fw(framework, commands, package_scope.recognize), None
-    suite = source_binding.runner(run_suite, workspace)
+    suite = source_binding.runner(run_suite, workspace, run_dir=run.source_run_dir)
     on_candidate, took = base_bound.timed(
         lambda: suite(
             reg_fw, commands["regression"], trees["candidate"], run_dir, "regression-on-candidate", timeout=timeout
@@ -1978,13 +1995,12 @@ def _preserve_suite(run: _Run, trees, *, no_go_project, no_junit_project) -> lis
     """
     workspace, base, run_dir, framework, commands = run.workspace, run.base, run.run_dir, run.framework, run.commands
     changes, timeout, base_suite, base_patch = run.changes, run.timeout, run.base_suite, run.base_patch
-    dependencies_from = run.dependencies_from
+    dependencies_from, test_root, guards = run.dependencies_from, run.test_root, run.guards
     generated_record, generated_unrecorded = run.generated_record, run.generated_unrecorded
     ignored_inputs, new_behavior, preserve = run.ignored_inputs, run.new_behavior, run.preserve
-    test_root, guards = run.test_root, run.guards
     existing_failures, fail, unverified, notes = run.existing_failures, run.fail, run.unverified, run.notes
     checks, proof, existing_guards = run.checks, run.proof, run.existing_guards
-    suite = source_binding.runner(run_suite, workspace)
+    suite = source_binding.runner(run_suite, workspace, run_dir=run.source_run_dir)
     on_candidate = first_suite.suite_on_candidate(run, trees, suite)
     comparable = base_suite if base_suite and base_suite.get("command") == commands["suite"] else None
     if source_reasons := source_binding.reasons(
@@ -2053,6 +2069,7 @@ def _preserve_suite(run: _Run, trees, *, no_go_project, no_junit_project) -> lis
             keep_tests=not untyped,
             sourced=run.existing_exit,
             listing=run.test_side,
+            source_run_dir=run.source_run_dir,
         )
     elif exit_zero and untyped and (comparable or {}).get("health") != "passing":
         # G1 (#652): a base suite that is not green cannot anchor preservation.
@@ -2096,8 +2113,7 @@ def _preserve_suite(run: _Run, trees, *, no_go_project, no_junit_project) -> lis
         and schedule.complete_results(on_candidate)
     ):
         receipt = (comparable or {}).get("receipt") or {}
-        results = receipt.get("results")
-        collector = schedule.collection_kind(commands["suite"])
+        results, collector = receipt.get("results"), schedule.collection_kind(commands["suite"])
         typed = (
             schedule.complete_results(receipt)
             and bool((results or {}).get("passed"))
@@ -2135,6 +2151,7 @@ def _preserve_suite(run: _Run, trees, *, no_go_project, no_junit_project) -> lis
             generated_record=generated_record,
             generated_unrecorded=generated_unrecorded,
             ignored_inputs=ignored_inputs,
+            source_run_dir=run.source_run_dir,
         )
         junit_proof.judge_definition(retained, comparable, fail, unverified, notes, judge=_judge_suite)
     _judge_suite(
@@ -2234,6 +2251,7 @@ def verify(
     support_from=None,
     progress=None,
     note_unshown=False,
+    source_run_dir=None,
 ) -> dict:
     """Verify the candidate in ``workspace`` against ``base``; see module docstring.
 
@@ -2405,13 +2423,14 @@ def verify(
         test_side=test_side,
         progress=progress,
         note_unshown=note_unshown,
+        source_run_dir=source_run_dir or run_dir,
     )
     if not runnable_tests and not (existing_guards or existing_failures or existing_exit) and not ambiguous:
         (unverified if allow_no_test else run.unshown).append(
             "No regression test was added or changed, so the bug is not shown to be reproduced"
         )
     trees, hidden = {}, []
-    suite = source_binding.runner(run_suite, workspace)
+    suite = source_binding.runner(run_suite, workspace, run_dir=run.source_run_dir)
     baseline_timed_out = bool(base_suite and (base_suite.get("receipt") or {}).get("timed_out") is True)
     # Retain the timeout receipt without spending command budget on an unprovable attempt.
     if baseline_timed_out:
@@ -2591,7 +2610,7 @@ def _pre_existing(run: _Run, on_candidate):
         ignored_inputs=run.ignored_inputs,
     )
     try:
-        receipt = source_binding.runner(run_suite, run.workspace)(
+        receipt = source_binding.runner(run_suite, run.workspace, run_dir=run.source_run_dir)(
             framework, command, tree, run.run_dir, "regression-files-on-base", timeout=run.timeout
         )
     finally:
