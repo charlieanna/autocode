@@ -269,12 +269,45 @@ def executable(text):
     return name in RUNNERS
 
 
+_PHASE_CHECK = re.compile(r"^\[(baseline|candidate) exit (-?\d+)\]\s+`([^`]+)`$", re.IGNORECASE)
+_LEGACY_BASELINE = re.compile(
+    r"\b(?:before|prior to)\s+(?:applying\s+|making\s+)?(?:any\s+|the\s+)?"
+    r"(?:(?:production|source|code)\s+)?(?:edits?|changes?|fix|implementation|fixing)\b"
+    r"|\bon\s+(?:the\s+)?(?:baseline|(?:base|original|unchanged|unmodified)\s+(?:code|source|revision|commit|tree))\b",
+    re.IGNORECASE,
+)
+_LEGACY_CANDIDATE = re.compile(r"\b(?:after|before and after|candidate|finished code|with the fix)\b", re.IGNORECASE)
+
+
+def phase_check(method, *, runs=None):
+    """Return the phase, raw command and exit of an explicit or saved baseline check."""
+    text = str(method).strip()
+    accepts = runs or executable
+    if tagged := _PHASE_CHECK.fullmatch(text):
+        phase, code, command = tagged.groups()
+        command = command.strip()
+        if not accepts(command):
+            raise ValueError(f"Unrecognized {phase} check command: {command!r}")
+        return phase.lower(), command, int(code)
+    prose = re.sub(r"`[^`]*`", "", text)
+    if _LEGACY_BASELINE.search(prose) and not _LEGACY_CANDIDATE.search(prose):
+        raw = _commands(text, accepts)
+        if len(raw) == 1 and (check := expectations.unwrapped(raw[0])):
+            return "baseline", *check
+    return None
+
+
 def commands(method, *, runs=None):
     """The commands a verification method asks to be run. ``runs`` says which text is a command, in place of
     ``executable``: a caller that only looks for a command to try (autocode_plan_command_roles) asks the
     machine instead of the list of runners."""
-    runs = runs or executable
-    text = str(method).strip()
+    if check := phase_check(method, runs=runs):
+        phase, command, code = check
+        return [command] if phase == "baseline" else expectations.wrapped([command], [code])
+    return _commands(str(method).strip(), runs or executable)
+
+
+def _commands(text, runs):
     snippets = list(re.finditer(r"`([^`]+)`", text))
     if snippets:
         result, previous = [], 0
@@ -295,7 +328,7 @@ def commands(method, *, runs=None):
     return [text] if runs(text) and not any(p.search(bare) for p in (PROSE, SENTENCE, NOTE)) else []
 
 
-def approved_commands(state: RunState, *, progressive_context=None):
+def _approved_methods(state: RunState, progressive_context):
     """Select ordinary checks or the authoritative, normalized cumulative checklist.
 
     The caller supplies progressive_state.context(state); proposals and tentative
@@ -315,19 +348,55 @@ def approved_commands(state: RunState, *, progressive_context=None):
                 raise ValueError(f"Progressive required check has no executable command: {check!r}")
             methods.append(check["method"])
         methods += [check["method"] for check in product_checks(body, required)]
-        return list(dict.fromkeys(command for method in methods for command in commands(method)))
+        return methods
     methods += toolchain_requirements.initial_validation(state)
     methods += [
         row.get("verification_method", "")
         for row in body.get("acceptance_criteria") or []
         if not row.get("human_review") and (not ids or row.get("id") in ids)
     ]
-    return list(dict.fromkeys(command for method in methods for command in commands(method)))
+    return methods
+
+
+def approved_commands(state: RunState, *, progressive_context=None):
+    return list(
+        dict.fromkeys(
+            command
+            for method in _approved_methods(state, progressive_context)
+            if not ((spec := phase_check(method)) and spec[0] == "baseline")
+            for command in commands(method)
+        )
+    )
+
+
+def baseline_checks(state: RunState, *, progressive_context=None):
+    return list(
+        dict.fromkeys(
+            (spec[1], spec[2])
+            for method in _approved_methods(state, progressive_context)
+            if (spec := phase_check(method)) and spec[0] == "baseline"
+        )
+    )
+
+
+def candidate_assertions(state: RunState, *, progressive_context=None):
+    explicit = {
+        command
+        for method in _approved_methods(state, progressive_context)
+        if (spec := phase_check(method)) and spec[0] == "candidate"
+        for command in expectations.wrapped([spec[1]], [spec[2]])
+    }
+    return explicit | {
+        command
+        for command in approved_commands(state, progressive_context=progressive_context)
+        if expectations.unwrapped(command)
+    }
 
 
 def launch_commands(state: RunState, *, progressive_context=None):
     """All declared commands whose tools must work before a contained stage."""
     result = approved_commands(state, progressive_context=progressive_context)
+    result.extend(command for command, _exit in baseline_checks(state, progressive_context=progressive_context))
     regression = state.get("settings", {}).get("regression") or {}
     result.extend(regression[key] for key in ("test_command", "regression_command") if regression.get(key))
     return list(dict.fromkeys(result))

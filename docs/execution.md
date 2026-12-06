@@ -493,21 +493,15 @@ before a PASS is accepted, the runner requires its own current execution of each
   are judged by name by the regression proof and preservation. A check a Tester
   reported itself, progressive verification and native checks are not compared
   either. AutoCode makes this decision itself; nobody is asked.
-- **When a planned step declares a test's failure on the original code.** A step
-  such as "Before production edits, run `go test ./pkg -run X` and assert exit 1"
-  is a fail-first observation: the change's tests fail on the original code. On the
-  change it can only fail, and the base revision alone lacks those tests. So when a
-  planned check declares a nonzero exit of a test runner the runner recognizes and
-  fails, the runner runs its test command once on the change instead of comparing
-  with the base. The failure is the step's own observation, not the change's, when
-  that run passes with its source established, names its passing tests, and the
-  regression proof, passed on the same source, saw at least one of them fail on the
-  original code with the change's tests. The row records `base_attribution` of kind
-  `fail_first` with the tests it proved and the run's output. Anything else keeps the
-  failure the change's, with the reason. A negative check such as `grep` is not a test
-  runner and is compared with the base as before. This reads what the runner
-  observed, not the step's wording, so any phrasing of the same step is treated
-  alike (#4559). AutoCode makes this decision itself; nobody is asked.
+- **Checks tied to a revision.** Write a step such as
+  `[baseline exit 1]` followed by a backtick-quoted command. Use
+  `[candidate exit 0]` in a separate step to require the same command to pass
+  on the change. Each step records its phase and expected exit in the approved
+  plan text. Baseline replay runs in a clean copy of the original code with the
+  current regression proof's changed test files, when available. Its receipt
+  records the observed exit under `baseline_checks`. A different exit,
+  collection failure or unverified execution fails that expectation. Saved
+  baseline-only steps that already declare an exit still work (#4559).
 - **Record.** The result is saved with the validation, bound to its source
   revision, under `<run>/check-replay/`, and shown in the status view as
   `evidence.check_replay`. Each invocation gets a fresh directory, including

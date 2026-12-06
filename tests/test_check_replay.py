@@ -895,10 +895,14 @@ class FailFirstStepTests(unittest.TestCase):
             "    def test_double(self):\n        self.assertEqual(4, app.double(2))\n"
         )
 
-    def replay(self, proved):
+    def replay(self, *steps, overlay=True):
         state = {
-            "current_task": {"validation_plan": [self.STEP]},
-            "regression_proof": {"verdict": "PASS", "source_revision": "r", "fail_to_pass": proved},
+            "current_task": {"validation_plan": steps or (self.STEP,)},
+            "regression_proof": {
+                "verdict": "PASS",
+                "source_revision": "r",
+                "test_files": ["test_app.py"] if overlay else [],
+            },
         }
         return check_replay.replay(
             [],
@@ -911,21 +915,40 @@ class FailFirstStepTests(unittest.TestCase):
             base_run=functools.partial(base_command.run, base=self.base),
         )
 
-    def test_a_step_whose_tests_the_proof_saw_fail_on_the_original_code_is_not_the_changes_failure(self):
-        result = self.replay(["test_app.T.test_double"])
-        self.assertEqual("PASS", result["verdict"])
-        [row] = result["checks"]
-        self.assertEqual(1, row["exit_code"], "on the change the declared exit 1 cannot hold")
-        attribution = row["base_attribution"]
-        self.assertEqual(("fail_first", ["test_app.T.test_double"]), (attribution["kind"], attribution["proved"]))
-        self.assertEqual(
-            attribution["step_output_sha256"], check_replay.evidence_pins(result)[attribution["step_output"]]
-        )
+    def test_baseline_exit_is_observed_in_the_base_copy_with_new_tests(self):
+        candidate = "[candidate exit 0] `python3 -m unittest test_app`"
+        for baseline in (self.STEP, "[baseline exit 1] `python3 -m unittest test_app`"):
+            with self.subTest(baseline=baseline):
+                result = self.replay(baseline, candidate)
+                self.assertEqual("PASS", result["verdict"])
+                [row] = result["baseline_checks"]
+                self.assertEqual(1, row["exit_code"])
+                self.assertEqual(["test_app.T.test_double"], row["results"]["failed"])
+                self.assertEqual(row["output_sha256"], check_replay.evidence_pins(result)[row["output"]])
+                self.assertEqual([0], [row["exit_code"] for row in result["checks"]])
 
-    def test_a_step_the_proof_does_not_cover_stays_the_changes_failure(self):
+    def test_an_approved_baseline_exit_cannot_be_satisfied_by_a_different_exit_code(self):
         with self.assertRaises(check_replay.PlannedCheckFailure) as rejected:
-            self.replay(["test_app.T.test_other"])
-        self.assertIn("none of the tests", str(rejected.exception))
+            self.replay("[baseline exit 2] `python3 -m unittest test_app`")
+        self.assertIn("expected exit 2", str(rejected.exception))
+        self.assertIn("observed exit 1", str(rejected.exception))
+
+    def test_a_candidate_failure_cannot_satisfy_the_baseline_or_a_candidate_pass_check(self):
+        (self.workspace / "app.py").write_text("def double(x):\n    return x\n")
+        with self.assertRaisesRegex(check_replay.PlannedCheckFailure, "expected exit 2"):
+            self.replay("[baseline exit 2] `python3 -m unittest test_app`")
+        with self.assertRaises(check_replay.PlannedCheckFailure):
+            self.replay(self.STEP, "[candidate exit 0] `python3 -m unittest test_app`")
+
+    def test_candidate_nonzero_expectation_is_a_candidate_check(self):
+        with self.assertRaises(check_replay.PlannedCheckFailure):
+            self.replay("[candidate exit 1] `python3 -m unittest test_app`")
+        with self.assertRaises(check_replay.PlannedCheckFailure):
+            self.replay("On the finished code, run `python3 -m unittest test_app` and assert exit 1")
+
+    def test_collection_error_cannot_satisfy_a_baseline_assertion(self):
+        with self.assertRaisesRegex(check_replay.PlannedCheckFailure, "expected exit 1"):
+            self.replay(overlay=False)
 
 
 class CliTests(unittest.TestCase):

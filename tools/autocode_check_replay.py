@@ -116,7 +116,7 @@ def evidence_pins(result):
     if (result or {}).get("simulated"):
         return {}  # Archival observations never become current completion pins.
     pins = {}
-    for row in (result or {}).get("checks", []):
+    for row in [*(result or {}).get("checks", []), *(result or {}).get("baseline_checks", [])]:
         pins.update(command_receipt.pins(row))
         pins.update(row.get("native_check_pins") or {})
         if row.get("output") and row.get("output_sha256"):
@@ -415,10 +415,15 @@ def replay(
         base_run=base_run,
     )
     checks, prescribed = executable_checks(checks, approved_state, required_commands, progressive_context)
+    candidate_assertions = verification_plan.candidate_assertions(state, progressive_context=progressive_context)
     if isinstance(approved_state, dict):
         run_status.clear_missing_prerequisites(state)
-    test_quality.require_behavioral_tests(workspace, [check["command"] for check in checks])
+    baseline_specs = verification_plan.baseline_checks(state, progressive_context=progressive_context)
+    test_quality.require_behavioral_tests(
+        workspace, [check["command"] for check in checks] + [command for command, _ in baseline_specs]
+    )
     rows: list[Any] = []
+    baseline_rows: list[dict] = []
     failed: list[Any] = []
     undetermined: list[Any] = []
     prereq_entries: list[dict] = []
@@ -429,7 +434,49 @@ def replay(
         for row in (((state.get("goal_contract") or {}).get("body") or {}).get("acceptance_criteria") or [])
         if isinstance(row, dict) and row.get("id")
     ]
-    for check in checks:
+    proof = state.get("regression_proof") or {}
+    overlay = (
+        tuple(proof.get("test_files") or ())
+        if proof.get("verdict") == PASS and proof.get("source_revision") == record.get("source_revision")
+        else ()
+    )
+    for command, expected in baseline_specs:
+        if base_run is None:
+            raise PlannedCheckFailure(f"Baseline check `{command}` requires a pinned base revision and clean runner.")
+        if WORKTREE_STATE.search(command):
+            raise ValueError(f"Check `{command}` runs git status." + WORKTREE_STATE_HINT)
+        receipt = base_run(
+            workspace,
+            out / f"baseline-{len(baseline_rows) + 1:02d}",
+            command=command,
+            timeout=timeout,
+            **({"test_overlay": overlay} if overlay else {}),
+        )
+        source_errors = (
+            source_binding.reasons({"baseline": receipt}) if source_binding.admission_required(command) else []
+        )
+        row = {
+            **receipt,
+            "command": command,
+            "phase": "baseline",
+            "expected_exit": expected,
+            "evidence_ref": "approved-baseline",
+            "tail": (receipt.get("tail") or "")[-TAIL_CHARS:],
+            "source_uncertain": "; ".join(source_errors),
+        }
+        baseline_rows.append(row)
+        results = receipt.get("results") or {}
+        if (
+            not command_receipt.completed(receipt)
+            or receipt.get("error")
+            or receipt.get("timed_out")
+            or receipt.get("exit_code") != expected
+            or source_errors
+            or results.get("collection_errors")
+        ):
+            failed.append(row)
+            break
+    for check in () if failed else checks:
         command = check["command"]
         kind = verification_plan.command_kind(state, command, progressive_context=progressive_context)
         intent = {"check_kind": kind} if kind != "command" else {}
@@ -534,18 +581,7 @@ def replay(
         compared = (
             _failed_check(rows[-1]) and base_run is not None and command in prescribed and not progressive_context
         )
-        if compared and (step := base_attribution.fail_first_step(command)):
-            # The base alone lacks the change's tests, so the step's own observation decides (#4559).
-            run = scratch_run(workspace, out / f"fail-first-{len(rows):02d}", command=step[0], timeout=timeout)
-            unproven = (
-                "; ".join(source_binding.reasons({"check": run})) if source_binding.admission_required(step[0]) else ""
-            )
-            rows[-1]["base_attribution"] = base_attribution.judge_fail_first(
-                {**run, "command": step[0]}, state.get("regression_proof"), record.get("source_revision"), unproven
-            )
-            if rows[-1]["base_attribution"]["kind"] == base_attribution.FAIL_FIRST:
-                continue
-        elif compared and base_attribution.eligible(command):
+        if compared and command not in candidate_assertions and base_attribution.eligible(command):
             rows[-1]["base_attribution"] = _attribute(rows[-1], on_base, base_run, workspace, out, timeout)
             if rows[-1]["base_attribution"]["kind"] == base_attribution.BASE:
                 continue  # the base's failure, recorded on the row; not the change's
@@ -558,6 +594,7 @@ def replay(
         result = {
             "verdict": "NOT_VERIFIED",
             "checks": rows,
+            **({"baseline_checks": baseline_rows} if baseline_rows else {}),
             "source_revision": record.get("source_revision"),
             "protected_tests": protected,
             "brief_acceptance": None,
@@ -609,6 +646,7 @@ def replay(
     result = {
         "verdict": FAIL if failed or refuted else PASS,
         "checks": rows,
+        **({"baseline_checks": baseline_rows} if baseline_rows else {}),
         "source_revision": record.get("source_revision"),
         "protected_tests": protected,
         "brief_acceptance": brief,
@@ -643,6 +681,16 @@ def replay(
     (out / "replay.json").write_text(json.dumps(result, indent=2) + "\n")
     if failed:
         row = failed[0]
+        if row.get("phase") == "baseline":
+            detail = row.get("source_uncertain") or row.get("error") or row.get("tail")
+            failure = PlannedCheckFailure(
+                f"Approved baseline check `{row['command']}` expected exit {row['expected_exit']}. "
+                f"The runner observed exit {row.get('exit_code')} without establishing that expectation. "
+                + (f"{detail}\n" if detail else "")
+                + f"Replay summary: {out / 'replay.json'}."
+            )
+            failure.command, failure.tail = row["command"], row["tail"]
+            raise failure
         what = _outcome(row, timeout)
         planned = row.get("evidence_ref") in ("approved-plan", "approved-repeat")
         error_type = PlannedCheckFailure if planned else ReportedCheckFailure
