@@ -32,6 +32,7 @@ from __future__ import annotations
 import datetime as dt
 import html
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -176,22 +177,225 @@ def _title(report: dict, subject: str, run_dir) -> str:
     return title or f"AutoCode run {Path(run_dir).name}"
 
 
+_UNESCAPED_PIPE = re.compile(r"(?<!\\)\|")
+_TRAILING_ENTITY = re.compile(r"&[A-Za-z0-9#]*$")
+_LEADING_ENTITY = re.compile(r"^[A-Za-z0-9#]*;")
+_ARTIFACT_HASH = re.compile(r"\([0-9a-f]{64}\)\s*$")
+_LINE_HASH_PREFIX = re.compile(r"^([^:]+:\d+\s+\([0-9a-f]{64}\)):\s*(.*)$")
+
+
+def _safe_head(text: str, limit: int) -> str:
+    chunk = text[: max(0, limit)]
+    chunk = _TRAILING_ENTITY.sub("", chunk)
+    while chunk.endswith("\\"):
+        chunk = chunk[:-1]
+    return chunk.rstrip()
+
+
+def _safe_tail(text: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
+    chunk = text[-limit:]
+    chunk = _LEADING_ENTITY.sub("", chunk)
+    if chunk.startswith("|"):
+        chunk = chunk[1:]
+    return chunk.lstrip()
+
+
+def _compact_cell(cell: str, limit: int, *, keep_tail: int = 0) -> str:
+    value = cell.strip()
+    if "<br>" in value:
+        parts = [part.strip() for part in value.split("<br>") if part.strip()]
+        first = parts[0] if parts else ""
+        extra = value.count("<br>")
+        value = f"{first} ... (+{extra} lines)" if extra else first
+    if len(value) <= limit:
+        return value
+    if _ARTIFACT_HASH.search(value):
+        return value
+    matched = _LINE_HASH_PREFIX.match(value)
+    if matched:
+        prefix, code_line = matched.groups()
+        room = limit - len(prefix) - 6
+        return f"{prefix}: {_safe_head(code_line, room)}..." if room > 12 else prefix
+    if keep_tail and limit > keep_tail + 20:
+        head_len = limit - keep_tail - 5
+        return f"{_safe_head(value, head_len)} ... {_safe_tail(value, keep_tail)}"
+    return f"{_safe_head(value, limit - 3)}..."
+
+
+def _compact_table_line(line: str, section: str, limit: int) -> str:
+    stripped = line.strip()
+    if not (stripped.startswith("|") and stripped.endswith("|")):
+        return line
+    raw_cells = _UNESCAPED_PIPE.split(stripped)[1:-1]
+    if not raw_cells or all(set(c.strip()) <= {"-", ":"} and "-" in c for c in raw_cells):
+        return line
+    cells = [c.strip() for c in raw_cells]
+    if section.startswith("## Acceptance criteria") and len(cells) >= 4:
+        if cells[0] == "ID" and cells[2] == "Result":
+            return line
+        cells[1] = _compact_cell(cells[1], limit)
+        cells[3] = _compact_cell(cells[3], limit, keep_tail=48)
+    elif section.startswith("## Independent checks") and len(cells) >= 6:
+        if cells[0] == "Command" and cells[1] == "Exit":
+            return line
+        cells[0] = _compact_cell(cells[0], limit)
+        cells[5] = _compact_cell(cells[5], min(limit, 180), keep_tail=36)
+    else:
+        header_first = {"Gap", "When", "Child", "Milestone", "Case", "Job"}
+        if cells[0] in header_first:
+            return line
+        cells = [_compact_cell(c, limit, keep_tail=36) for c in cells]
+    return "| " + " | ".join(cells) + " |"
+
+
+def _split_sections(markdown: str) -> list[tuple[str, list[str]]]:
+    sections: list[tuple[str, list[str]]] = []
+    heading = ""
+    current: list[str] = []
+    for line in markdown.splitlines():
+        if line.startswith("## ") or line.startswith("### "):
+            if heading or current:
+                sections.append((heading, current))
+            heading = line.strip()
+            current = [line]
+        else:
+            current.append(line)
+    if heading or current:
+        sections.append((heading, current))
+    return sections
+
+
+def _join_sections(sections: list[tuple[str, list[str]]]) -> str:
+    return "\n".join(line for _, block in sections for line in block).rstrip("\n")
+
+
+def _compact_markdown(markdown: str, budget: int, run_name: str) -> str:
+    note = (
+        f"_Note: Compacted to fit GitHub's pull-request body limit; the full verbatim report is in `evidence.md` "
+        f"for run `{run_name}` (`autocode --status --inspect-evidence`)._"
+    )
+    sections = _split_sections(markdown.rstrip("\n"))
+    if sections and sections[0][0] == "## AutoCode evidence":
+        sections[0] = (sections[0][0], [sections[0][1][0], "", note, *sections[0][1][1:]])
+    else:
+        sections.insert(0, ("", [note, ""]))
+
+    def _apply_cell_limit(source: list[tuple[str, list[str]]], cell_limit: int) -> list[tuple[str, list[str]]]:
+        return [(sec, [_compact_table_line(ln, sec, cell_limit) for ln in blk]) for sec, blk in source]
+
+    compacted = _apply_cell_limit(sections, 260)
+    rendered = _join_sections(compacted)
+    if len(rendered) <= budget:
+        return rendered
+
+    omitted_line = (
+        f"_Omitted from pull-request body for length; see `evidence.md` in run `{run_name}` "
+        f"(`autocode --status --inspect-evidence`)._"
+    )
+    for idx, (sec, blk) in enumerate(compacted):
+        if len(_join_sections(compacted)) <= budget:
+            break
+        if sec == "### Recorded changed-code repair decisions":
+            compacted[idx] = (sec, [blk[0], "", omitted_line, ""])
+    for idx, (sec, blk) in enumerate(compacted):
+        if len(_join_sections(compacted)) <= budget:
+            break
+        if sec == "## Changed-code evidence gate":
+            kept = [ln for ln in blk if not ln.lstrip().startswith("|")]
+            row_count = max(0, sum(1 for ln in blk if ln.lstrip().startswith("|")) - 2)
+            compacted[idx] = (
+                sec,
+                [*kept, f"_{row_count} changed-line obligation rows omitted for length; see `evidence.md`._", ""],
+            )
+    for idx, (sec, blk) in enumerate(compacted):
+        if len(_join_sections(compacted)) <= budget:
+            break
+        if sec == "## Roles and models":
+            table_idx = [i for i, ln in enumerate(blk) if ln.lstrip().startswith("|")]
+            if len(table_idx) > 14:
+                head_rows = table_idx[:7]
+                tail_rows = table_idx[-5:]
+                dropped = len(table_idx) - len(head_rows) - len(tail_rows)
+                new_blk = [
+                    *blk[: head_rows[-1] + 1],
+                    *blk[tail_rows[0] : tail_rows[-1] + 1],
+                    "",
+                    f"_{dropped} intermediate stage attempts omitted for length; see `evidence.md`._",
+                    "",
+                ]
+                compacted[idx] = (sec, new_blk)
+    for target in ("## Regression tests in plain English", "## Review test mutation check", "## Review findings"):
+        if len(_join_sections(compacted)) <= budget:
+            break
+        for idx, (sec, blk) in enumerate(compacted):
+            if sec == target and len(blk) > 16:
+                compacted[idx] = (sec, [*blk[:12], "", omitted_line, ""])
+    for idx, (sec, blk) in enumerate(compacted):
+        if len(_join_sections(compacted)) <= budget:
+            break
+        if sec == "## Regression proof" and len(blk) > 18:
+            compacted[idx] = (sec, [*blk[:14], "- _Additional proof rows omitted; see `evidence.md`._", ""])
+
+    rendered = _join_sections(compacted)
+    if len(rendered) <= budget:
+        return rendered
+
+    compacted = _apply_cell_limit(compacted, 100)
+    rendered = _join_sections(compacted)
+    if len(rendered) <= budget:
+        return rendered
+
+    marker = (
+        f"\n\n... [middle of report omitted to fit GitHub's pull-request body limit; "
+        f"see `evidence.md` in run `{run_name}` (`autocode --status --inspect-evidence`)] ...\n\n"
+    )
+    avail = max(0, budget - len(marker))
+    tail_budget = min(avail // 4, 4_000)
+    head_budget = avail - tail_budget
+    return _safe_head(rendered, head_budget) + marker + _safe_tail(rendered, tail_budget)
+
+
+def _compact_diffstat(diffstat: str, limit: int = 8_000) -> str:
+    escaped = html.escape(diffstat.strip() or "(none)")
+    if len(escaped) <= limit:
+        return escaped
+    lines = escaped.splitlines()
+    if len(lines) <= 4:
+        return _safe_head(escaped, limit - 3) + "..."
+    summary = lines[-1]
+    kept: list[str] = []
+    budget = limit - len(summary) - 60
+    used = 0
+    for ln in lines[:-1]:
+        if used + len(ln) + 1 > budget:
+            break
+        kept.append(ln)
+        used += len(ln) + 1
+    omitted = len(lines) - 1 - len(kept)
+    return "\n".join([*kept, f" ... ({omitted} files omitted)", summary])
+
+
 def body(markdown: object, diffstat: str, run_dir, base_commit: str) -> str:
     """The pull request's body: the exact canonical evidence report, then what changed."""
     if not isinstance(markdown, str) or not markdown:
         raise PullRequestError("the run's evidence report is missing; complete or revalidate the run first")
-    text = (
-        markdown.rstrip("\n")
-        + "\n\n## Changes\n\n<pre>"
-        + html.escape(diffstat.strip() or "(none)")
-        + "</pre>\n\n"
-        + f"Opened by AutoCode from run `{Path(run_dir).name}`, base commit `{base_commit[:12]}`. "
+    run_name = Path(run_dir).name
+    footer_tail = (
+        f"</pre>\n\nOpened by AutoCode from run `{run_name}`, base commit `{base_commit[:12]}`. "
         "No model ran to open it, and nothing has been merged.\n"
     )
+    full_footer = "\n\n## Changes\n\n<pre>" + html.escape(diffstat.strip() or "(none)") + footer_tail
+    text = markdown.rstrip("\n") + full_footer
     if util.redact(text) != text:
         raise PullRequestError("the evidence report holds text that is unsafe to publish")
-    if len(text) > MAX_BODY:
-        raise PullRequestError("the evidence report exceeds GitHub's pull-request body limit")
+    if len(text) <= MAX_BODY:
+        return text
+    footer = "\n\n## Changes\n\n<pre>" + _compact_diffstat(diffstat) + footer_tail
+    text = _compact_markdown(markdown, MAX_BODY - len(footer), run_name) + footer
+    if util.redact(text) != text:
+        raise PullRequestError("the evidence report holds text that is unsafe to publish")
     return text
 
 

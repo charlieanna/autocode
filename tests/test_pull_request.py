@@ -193,6 +193,226 @@ class PublishTurnTests(unittest.TestCase):
         self.assertEqual([], saved)
 
 
+class BodyCompactionTests(unittest.TestCase):
+    """Issue #4576: oversized evidence.md compacts deterministically under MAX_BODY while keeping verbatim disk copy and redaction guard."""
+
+    RUN_DIR = Path("/ws/.autocode/runs/20261205-115443-agent-7b568b")
+    BASE = "5d1b7029f5aabbccddeeff001122334455667788"
+
+    def _live_shaped_markdown(self, *, criteria_count: int = 23, obligation_rows: int = 37) -> tuple[str, list[str]]:
+        check_hashes = [f"{idx:064x}" for idx in range(1, 10)]
+        passed_names = [
+            f"tests.test_suite_{i}.CaseTests.test_behavior_under_combined_routing_{i}" for i in range(1, 130)
+        ]
+        results_json = json.dumps(
+            {
+                "collection_errors": [],
+                "complete": True,
+                "failed": [],
+                "passed": passed_names,
+                "skipped": [],
+                "total": len(passed_names),
+            }
+        )
+        inline_probe = (
+            "/private/tmp/run/.venv/bin/python -c '<br>"
+            + "<br>".join(
+                f"assert stage_decisions.view(state_{line})['decision'] == 'skip'  # verify invariant {line}"
+                for line in range(1, 165)
+            )
+            + '<br>print("ALL_PROBES_OK")<br>\''
+        )
+        lines = [
+            "## AutoCode evidence",
+            "",
+            "Run **20261205-115443-agent-7b568b**: TASK_COMPLETE (build).",
+            "Provider evidence: **live**; configured CLI sessions. Verified.",
+            "This record reports what was checked. Review the diff; completion is evidence, not proof of correctness.",
+            "",
+            "## Intended outcome",
+            "",
+            "Record deterministic tester skip rows on combined-review runs without altering stage routing.",
+            "",
+            "Agreed plan: r12:" + ("a" * 64) + ". Completed: 2026-12-06T12:00:00+00:00.",
+            "Plan goal hash: "
+            + ("b" * 64)
+            + " (what `autocode plan --check FILE` prints for a file holding exactly this plan).",
+            "Elapsed wall time (including input waits): 4200.5 seconds.",
+            "Checked source snapshot: " + ("c" * 64) + "; base commit: " + self.BASE + ".",
+            "Content snapshot checked before delivery; a later delivery commit is not a tested Git SHA",
+            "",
+            "## Approvals",
+            "",
+            "Who approved the plan and each review, edited the plan or resumed the run from a pause, oldest first.",
+            "",
+            "| When | Decision | Git identity | Host | Command | Name given with --as |",
+            "| --- | --- | --- | --- | --- | --- |",
+            "| 2026-12-06T09:00:00+00:00 | Plan r12 approved | Dev <dev@example.test> | host | autocode approve | agent-review |",
+            "",
+            "## First interaction",
+            "",
+            "| Milestone | First observed at | Seconds from launch |",
+            "| --- | --- | ---: |",
+            "| Plan shown for approval | 2026-12-05T12:15:00+00:00 | 120.0 |",
+            "",
+            "## Acceptance criteria",
+            "",
+            "| ID | Criterion | Result | Evidence |",
+            "| --- | --- | --- | --- |",
+        ]
+        for idx in range(1, criteria_count + 1):
+            crit_text = (
+                f'Combined-review skip behavior {idx}. Given a saved run with `settings.review_routing == "combined"` '
+                + ("and deterministic pipeline projection across saved and resumed states, " * 14)
+            )
+            ev_text = (
+                f"Verified by `tests.test_stage_decisions.test_ac{idx}` (exit 0), check-replay check[0] (exit 0), "
+                + ("and validator-05.json check citations with clean replay. " * 6)
+            )
+            lines.append(f"| AC{idx} | {crit_text} | PASS, validator: PASS | {ev_text} |")
+
+        lines += [
+            "",
+            "## Independent checks",
+            "",
+            "Artifact references below are local files, not publicly hosted evidence.",
+            "",
+            "| Command | Exit | Timed out | Seconds | Artifact (SHA-256) | Results |",
+            "| --- | --- | --- | --- | --- | --- |",
+            f"| python -m unittest discover | 0 | False | 182.06 | /run/check-replay/scratch-01.log ({check_hashes[0]}) | {results_json} |",
+            f"| env AUTOCODE_CALLER= python -m unittest tests.test_workflow | 0 | False | 181.1 | /run/check-replay/scratch-02.log ({check_hashes[1]}) | {results_json} |",
+            f"| ruff check tools/ tests/ | 0 | False | 0.39 | /run/check-replay/scratch-03.log ({check_hashes[2]}) | not recorded |",
+            f"| ruff format --check tools/ tests/ | 0 | False | 0.40 | /run/check-replay/scratch-04.log ({check_hashes[3]}) | not recorded |",
+            f"| mypy tools/ | 0 | False | 2.18 | /run/check-replay/scratch-05.log ({check_hashes[4]}) | not recorded |",
+            f"| {inline_probe} | 0 | False | 47.84 | /run/check-replay/scratch-06.log ({check_hashes[5]}) | not recorded |",
+            f"| {inline_probe} | 0 | False | 1.85 | /run/check-replay/scratch-07.log ({check_hashes[6]}) | not recorded |",
+            f"| {inline_probe} | 0 | False | 4.86 | /run/check-replay/scratch-08.log ({check_hashes[7]}) | not recorded |",
+            f"| {inline_probe} | 0 | False | 0.23 | /run/check-replay/scratch-09.log ({check_hashes[8]}) | not recorded |",
+            "",
+            "## Regression proof",
+            "",
+            "Runner verdict: PASS.",
+            "Fail-before/pass-after tests: tests.test_stage_decisions.StatusViewTests.test_ac1_combined_review_status_view_carries_the_tester_skip_row",
+            "- focused command: python -m unittest tests.test_stage_decisions",
+            "",
+            "## Changed-code evidence gate",
+            "",
+            "Runner gate: **PASS**. Every changed product line is covered by a mutation-sensitive test or accepted reason.",
+            "Source: " + ("c" * 64) + ". Proof context: " + ("d" * 64) + ".",
+            "Deterministic fallback: none.",
+            "",
+            "| Gap | File:line (SHA-256) | Status | Execution / mutation | Fallback | Reason / evidence |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ]
+        for idx in range(1, obligation_rows + 1):
+            lines.append(
+                f"| changed-code:{idx:064x} | tools/autocode_workflow.py:{150 + idx} ({'e' * 64}): state['stage_skips'].append(entry) | "
+                f"excepted | executed=True; mutation demonstrated=False; survived | none | "
+                + ("Independently accepted Tester reason citing probe trace and unit suite; " * 10)
+                + " |"
+            )
+        lines += [
+            "",
+            "### Recorded changed-code repair decisions",
+            "",
+            "These historical decisions retain their own source and proof context; they do not satisfy current gaps.",
+            "- 2026-12-06T05:49:27+00:00: Completion Reviewer; " + ("unresolved gap history " * 180),
+            "",
+            "## Review findings",
+            "",
+            "- F-101 [closed, major]: Clean-copy check replay environment variable fixed and re-verified.",
+            "",
+            "## Roles and models",
+            "",
+            "| Job | Backend | Model | Prompt set (SHA-256) | Seconds | Result |",
+            "| --- | --- | --- | --- | --- | --- |",
+            *[f"| Builder | kilocode | glm-5.4 | {'f' * 64} | 42.1 | exit 0 |" for _ in range(80)],
+            "",
+            "## Reported usage",
+            "",
+            "Total requests: 80.",
+            "",
+            "## Not verified",
+            "",
+            "- Agreed limitation: live third-party GUI rendering was not exercised in headless CI.",
+            "",
+        ]
+        return "\n".join(lines), check_hashes
+
+    def test_within_limit_body_stays_exact_verbatim(self):
+        md = "## AutoCode evidence\n\nSmall report.\n\n## Not verified\n\nNone.\n"
+        out = pull_request.body(md, " tools/a.py | 2 +-", self.RUN_DIR, self.BASE)
+        self.assertEqual(1, out.count(md.rstrip("\n")))
+        self.assertLessEqual(len(out), pull_request.MAX_BODY)
+
+    def test_unsafe_secret_is_caught_before_compaction_can_drop_it(self):
+        canary = "ghp_CANARY0123456789abcdef0123456789ab"
+        md, _ = self._live_shaped_markdown()
+        self.assertGreater(len(md), pull_request.MAX_BODY)
+        # Place secret inside both an oversized <br> command cell and a repair-decisions line that compaction elides.
+        for injected in (
+            md.replace("ALL_PROBES_OK", canary, 1),
+            md.replace("unresolved gap history ", f"secret {canary} ", 1),
+        ):
+            with (
+                self.subTest(where=injected[:40]),
+                self.assertRaisesRegex(pull_request.PullRequestError, "unsafe to publish"),
+            ):
+                pull_request.body(injected, " tools/a.py | 2 +-", self.RUN_DIR, self.BASE)
+
+    def test_live_shaped_oversized_evidence_compacts_under_limit_and_preserves_spine(self):
+        import autocode_util as util
+
+        for obl_rows in (0, 37):
+            with self.subTest(obligation_rows=obl_rows):
+                md, check_hashes = self._live_shaped_markdown(criteria_count=23, obligation_rows=obl_rows)
+                self.assertGreater(len(md), pull_request.MAX_BODY)
+                diffstat = " tools/autocode_workflow.py | 18 +++++++++++++-----\n 1 file changed, 13 insertions(+), 5 deletions(-)"
+                out = pull_request.body(md, diffstat, self.RUN_DIR, self.BASE)
+                self.assertLessEqual(len(out), pull_request.MAX_BODY)
+                self.assertEqual(out, util.redact(out))
+                self.assertIn("evidence.md", out)
+                self.assertIn("--inspect-evidence", out)
+                for required in (
+                    "## AutoCode evidence",
+                    "## Intended outcome",
+                    "Record deterministic tester skip rows on combined-review runs",
+                    "## Approvals",
+                    "Plan r12 approved",
+                    "## Acceptance criteria",
+                    "## Independent checks",
+                    "## Regression proof",
+                    "Runner verdict: PASS.",
+                    "## Not verified",
+                    "Agreed limitation: live third-party GUI rendering",
+                    "## Changes",
+                    "tools/autocode_workflow.py | 18",
+                    f"Opened by AutoCode from run `{self.RUN_DIR.name}`, base commit `{self.BASE[:12]}`.",
+                ):
+                    self.assertIn(required, out)
+                for idx in range(1, 24):
+                    self.assertIn(f"| AC{idx} |", out)
+                self.assertGreaterEqual(out.count("PASS, validator: PASS"), 23)
+                for idx, digest in enumerate(check_hashes, start=1):
+                    self.assertIn(f"/run/check-replay/scratch-{idx:02d}.log ({digest})", out)
+
+    def test_synthetic_unstructured_oversized_markdown_fits_within_limit(self):
+        import autocode_util as util
+
+        md = (
+            "## AutoCode evidence\n\n"
+            + ("Synthetic evidence line without tables. " * 2500)
+            + "\n## Not verified\n\n- Caveat Z.\n"
+        )
+        self.assertGreater(len(md), 95_000)
+        out = pull_request.body(md, " app.py | 1 +", self.RUN_DIR, self.BASE)
+        self.assertLessEqual(len(out), pull_request.MAX_BODY)
+        self.assertEqual(out, util.redact(out))
+        self.assertIn("evidence.md", out)
+        self.assertIn("## Changes", out)
+        self.assertIn("app.py | 1 +", out)
+
+
 class PullRequestCliTests(unittest.TestCase):
     """A run builds in its own worktree, completes, and its pull request opens with no model call."""
 
@@ -336,6 +556,26 @@ class PullRequestCliTests(unittest.TestCase):
         self.assertEqual(["requirements_gather"], [row["stage"] for row in state["stages"][stages_before:]])
         self.assertEqual("opened", state[publish_turn.KEY]["outcome"]["kind"])
         self.assertIn("Opened pull request https://github.example/acme/widgets/pull/1", chat_history.response(state))
+
+    def test_open_pull_request_compacts_oversized_report_without_touching_evidence_md_on_disk(self):
+        import autocode_github as github
+
+        run = self.build()
+        evidence_file = Path(run.run_dir) / "evidence.md"
+        original_disk_bytes = evidence_file.read_bytes()
+        oversized_md, check_hashes = BodyCompactionTests()._live_shaped_markdown(criteria_count=23, obligation_rows=37)
+        view = run.status()
+        report = {**run.evidence_report(), "markdown": oversized_md}
+        client = github.Client(token="t", api=self.env["AUTOCODE_GITHUB_API"])
+        opened = pull_request.open_pull_request(
+            view, report, workspace=run.workspace, run_dir=run.run_dir, client=client
+        )
+        self.assertTrue(opened["opened"])
+        self.assertEqual("https://github.example/acme/widgets/pull/1", opened["url"])
+        self.assertEqual(original_disk_bytes, evidence_file.read_bytes())
+        (pull,) = _FakeGitHub.pulls
+        self.assertLessEqual(len(pull["body"]), pull_request.MAX_BODY)
+        self.assertIn(f"/run/check-replay/scratch-01.log ({check_hashes[0]})", pull["body"])
 
 
 if __name__ == "__main__":

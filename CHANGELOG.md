@@ -214,6 +214,7 @@ PR template asks for an entry here; a change without one is incomplete.
   finished Plan Reviewer's answer set aside and two with no recovery that worked. When only a tool's version
   changed, the run now records the update under `settings.tool_updates` and continues; any other identity change
   still pauses, and its explanation now names the recovery the CLI accepts.
+- **`autocode pr` compacts oversized evidence reports to fit GitHub's pull-request body limit while keeping `evidence.md` verbatim (#4576).** When a completed run's canonical `evidence.md` plus `## Changes` diffstat exceeds `MAX_BODY` (`60,000` characters), `autocode_pull_request.body` still runs the full uncompacted secret check (`util.redact`) first and then deterministically compacts multi-line `<br>` commands and oversized table cells before eliding verbose supporting sections with a note pointing to `evidence.md` (`autocode --status --inspect-evidence`), preserving intended outcome, approvals, acceptance-criteria verdicts, check log paths and SHA-256 digests, regression proof summary, unverified caveats, `## Changes`, and verbatim `evidence.md` on disk while leaving within-limit bodies byte-for-byte unchanged.
 - **A stopped stage recovers instead of asking the person (#4421, #4422, #4465, #4466, #4424).** Resuming a run
   paused at process cleanup no longer crashes the controller when the stopped job's recovery authorized its own
   retry. A stage stopped on a signal after running its whole hard limit is recognized as a deadline stop, so it
