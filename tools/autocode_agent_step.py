@@ -302,7 +302,11 @@ class AgentStep:
                 f"Another AutoCode process is working on this run ({run.run_dir}); read its status "
                 "(with wait) until it stops, then act on that stop"
             )
-        refusal = _not_now(view, action)
+        refusal = _not_now(
+            view,
+            action,
+            has_time_extension=max_seconds is not None or max_milestone_seconds is not None,
+        )
         if refusal:
             raise StepError(refusal)
         if action == "approve_plan":
@@ -358,7 +362,12 @@ class AgentStep:
         elif action == "resume":
             expected_token = (view.get("recovery") or {}).get("token")
             expected_token = expected_token if isinstance(expected_token, str) and expected_token else None
-            if (budget_pause := _time_budget_pause(view)) is not None:
+            operator_blocked = (
+                _operator_blocked_time_pause(view)
+                if (max_seconds is not None or max_milestone_seconds is not None) and _time_budget_pause(view) is None
+                else None
+            )
+            if (budget_pause := _time_budget_pause(view) or operator_blocked) is not None:
                 field_name, flag_name = budget_pause
                 other_value = max_milestone_seconds if field_name == "max_seconds" else max_seconds
                 chosen = max_seconds if field_name == "max_seconds" else max_milestone_seconds
@@ -371,6 +380,18 @@ class AgentStep:
                 rows = (view.get("needs") or {}).get("command_inputs") or ()
                 row = rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else {}
                 minimum, maximum = row.get("minimum"), row.get("maximum")
+                if minimum is None and operator_blocked is not None:
+                    saved_limit = (((view.get("related_profile") or {}).get("settings") or {}).get("limits") or {}).get(
+                        "max_seconds"
+                    )
+                    elapsed = (view.get("delivery_timing") or {}).get("active_seconds")
+                    bound = max(
+                        saved_limit
+                        if isinstance(saved_limit, (int, float)) and not isinstance(saved_limit, bool)
+                        else 0,
+                        elapsed if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool) else 0,
+                    )
+                    minimum = int(bound) + 1
                 if type(minimum) is int and chosen < minimum:
                     raise StepError(f"{flag_name} must be at least {minimum} seconds, not {chosen}")
                 if type(maximum) is int and chosen > maximum:
@@ -984,6 +1005,21 @@ def _time_budget_pause(view: dict) -> tuple[str, str] | None:
     return TIME_BUDGET_FLAGS.get(pause) if isinstance(pause, str) else None
 
 
+def _operator_blocked_time_pause(view: dict) -> tuple[str, str] | None:
+    """``("max_seconds", "--max-seconds")`` when an exhausted default ``PAUSED_TIME_LIMIT`` holds a recovery token."""
+    recovery = view.get("recovery") or {}
+    if (
+        view.get("done")
+        or view.get("needs")
+        or view.get("status") != "PAUSED_TIME_LIMIT"
+        or recovery.get("category") != "blocked"
+        or not isinstance(recovery.get("token"), str)
+        or not recovery.get("token")
+    ):
+        return None
+    return TIME_BUDGET_FLAGS["PAUSED_TIME_LIMIT"]
+
+
 def _resumable_command(view: dict) -> dict[str, Any] | None:
     """Resume kwargs when ``view`` is a resumable requested, intervention or invalid-output pause, else None."""
     need = view.get("needs") or {}
@@ -1086,7 +1122,7 @@ def _stop_hint(view: dict) -> str:
     return "Show them the status" + (f" and the command they run: {command}" if command else ".")
 
 
-def _not_now(view: dict, action: str) -> str | None:
+def _not_now(view: dict, action: str, *, has_time_extension: bool = False) -> str | None:
     """Why ``action`` is not this stop's, or None when it is."""
     need = view.get("needs") or {}
     kind = need.get("kind")
@@ -1095,6 +1131,8 @@ def _not_now(view: dict, action: str) -> str | None:
             return None  # the step itself says why it offers none (not on its own branch, no GitHub remote)
         return f"The run has finished ({view.get('status')}); read its evidence, or send a follow_up."
     if action == "revise_plan" and _revises_plan(view):
+        return None
+    if action == "resume" and has_time_extension and _operator_blocked_time_pause(view) is not None:
         return None
     explanation = (view.get("explanation") or {}).get("explanation")
     if not need and explanation:

@@ -1645,7 +1645,7 @@ class AgentStepTests(unittest.TestCase):
             "settings": {
                 "limits": {"max_seconds": 43200, "max_cost_usd": 0},
                 "milestone_checkpoints": {"enabled": True, "max_seconds": 5400},
-                "budget_origins": {"max_seconds": "runner_default", "milestone_max_seconds": "runner_default"},
+                "budget_origins": {"max_seconds": "user_explicit", "milestone_max_seconds": "runner_default"},
             },
             "active_seconds": 43200.5,
         }
@@ -1704,6 +1704,41 @@ class AgentStepTests(unittest.TestCase):
                     self.assertEqual(0, code)
                     resume.assert_called_once_with(**{kwarg: chosen, "expected_recovery_token": summary["token"]})
                     advance.assert_called_once_with()
+
+        # Exhausted runner_default PAUSED_TIME_LIMIT keeps person-facing status machinery-free while
+        # permitting an explicit operator max_seconds extension bound to status --full recovery.token.
+        managed_state = json.loads(json.dumps(base_state))
+        managed_state["settings"]["budget_origins"]["max_seconds"] = "runner_default"
+        managed_state.update(status="PAUSED_TIME_LIMIT", stop_reason="PAUSED_TIME_LIMIT reached at stage boundary")
+        runtime.record_operational_exhaustion(
+            runner, managed_state, self.run_dir, support.Paused("PAUSED_TIME_LIMIT", managed_state["stop_reason"])
+        )
+        managed_view = run_view.view(managed_state, workspace=self.workspace, run_dir=self.run_dir)
+        settled = {"status": "RUNNING", "done": False, "needs": {"kind": "continue"}}
+        with mock.patch.object(taskrun.TaskRun, "status", return_value=managed_view):
+            managed_summary = self.step.status(full=True)
+        self.assertIsNone(managed_summary["needs"])
+        self.assertIsNone(managed_summary["next_command"])
+        self.assertIsNone(managed_summary["token"])
+        operator_token = managed_summary["view"]["recovery"]["token"]
+        self.assertTrue(operator_token)
+        with (
+            mock.patch.object(taskrun.TaskRun, "status", return_value=managed_view),
+            mock.patch.object(taskrun.TaskRun, "resume_paused") as resume,
+        ):
+            with self.assertRaisesRegex(agent_step.StepError, "The run reached its active-time limit"):
+                self.step.respond("resume")
+            with self.assertRaisesRegex(agent_step.StepError, "at least 43201"):
+                self.step.respond("resume", token=operator_token, max_seconds=43200)
+            resume.assert_not_called()
+        with (
+            mock.patch.object(taskrun.TaskRun, "status", side_effect=[managed_view, settled, settled]),
+            mock.patch.object(taskrun.TaskRun, "resume_paused", return_value=settled) as resume,
+            mock.patch.object(taskrun.TaskRun, "advance_until_input", return_value=settled) as advance,
+        ):
+            self.step.respond("resume", token=operator_token, max_seconds=86400)
+        resume.assert_called_once_with(max_seconds=86400, expected_recovery_token=operator_token)
+        advance.assert_called_once_with()
 
     def test_resumable_intervention_and_invalid_output_pauses_resume_while_unresumable_ones_refuse(self):
         settled = {"status": "RUNNING", "done": False, "needs": {"kind": "continue"}}

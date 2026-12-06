@@ -40,7 +40,7 @@ except ImportError:
 SCOPE = "operational_exhaustion"
 MESSAGE = "AutoCode could not safely continue its internal recovery. Saved work, attempts and evidence are kept."
 MANAGED = frozenset({"runner_default", "resolver_delegated"})
-LIMIT_PAUSES = (
+BOUNDARY_LIMIT_PAUSES = (
     "PAUSED_COST_LIMIT",
     "PAUSED_TIME_LIMIT",
     "PAUSED_ITERATION_LIMIT",
@@ -96,7 +96,7 @@ def cause(stage, status, rationale=None, state: RunState | None = None) -> str:
     if said is None:
         said = next((text for keys, text in CAUSES if any(key in str(status or "") for key in keys)), None)
     running = str(((state or {}).get("active_stage") or {}).get("stage") or "")
-    if said is not None and status in LIMIT_PAUSES and not running:
+    if said is not None and status in BOUNDARY_LIMIT_PAUSES and not running:
         return f"{said[:1].upper() + said[1:]}."
     if said is None and roles.base_stage(running) != running:
         # A wrapper status (the Resolver's own stop) names no cause; the attempt it stopped on does.
@@ -158,7 +158,12 @@ def classify(proposal):
         return "invalid"
     origin = proposal.get("origin") or {}
     status = origin.get("pause_status")
-    if status in LIMIT_PAUSES:
+    if status in (
+        "PAUSED_COST_LIMIT",
+        "PAUSED_PLANNING_CALL_LIMIT",
+        "PAUSED_MILESTONE_BUDGET",
+        "PAUSED_MILESTONE_TIME_LIMIT",
+    ):
         return "limit"
     bound = origin.get("budget") or {}
     kind = (
@@ -398,8 +403,6 @@ def _record_answer(state: RunState, row, *, _ledger=None):
             or any(not isinstance(question, dict) for question in questions)
         ):
             return {"kind": "invalid", "questions": []}
-        if facts.get("status") in LIMIT_PAUSES and kind == "machinery" and not questions:
-            kind = "limit"
         return {"kind": kind, "questions": copy.deepcopy(questions)}
     origin = {"pause_status": facts.get("status"), "stage": facts.get("stage"), "budget": facts.get("budget")}
     protected = classify({"scope": SCOPE, "origin": origin}) == "limit"
@@ -469,7 +472,9 @@ def incidents(state: RunState, *, _ledger=None):
             if original and all(evidence.get(key) == facts.get(key) for key in ("status", "stage", "budget")):
                 retired.add(evidence["recovered_receipt_id"])
         elif (
-            action in ("blocked", "hold") and record_disposition(state, row, _ledger=ledger) in ("machinery", "invalid")
+            action == "blocked"
+            or action == "hold"
+            and record_disposition(state, row, _ledger=ledger) in ("machinery", "invalid")
         ) and incident_identity(state, row, _ledger=ledger) not in retired:
             found.append(row)
     # Authenticate legacy publications (including consumed replies) before reading facts.
