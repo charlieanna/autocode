@@ -263,6 +263,35 @@ def _recorded_follow_up(state: RunState, workspace, receipt, current):
     return chain[1:] if witnessed == set(range(1, len(chain))) else None
 
 
+def _rebound(state: RunState, workspace, path, receipt, spec, current):
+    """The committed receipt bound to a plan revised after delivery, when the revision kept the delivery and
+    HEAD is still exactly the delivered, tested commit; else the refusal. A live run revised only its
+    verification commands after delivery, and every resume paused at the completion gate on the old hash."""
+    try:
+        same = (
+            receipt.get("phase") == "committed"
+            and receipt.get("spec") == spec
+            and receipt.get("workspace") == str(Path(workspace).resolve())
+            and receipt.get("delivered_source") == current
+            and receipt.get("commit") == current["head"]
+            and git(workspace, "rev-parse", "HEAD^", "HEAD^{tree}").decode().splitlines()
+            == [receipt["parent"], receipt["tree"]]
+            and trees.tree_files(workspace, current["head"]) == trees.content_files(current)
+            and not git(workspace, "diff", "--cached", "--name-only", "-z")
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        same = False
+    if not same:
+        raise ValueError("The Git delivery plan changed; reconcile the saved receipt")
+    rebound = {
+        **receipt,
+        "contract_hash": cast(dict, state["goal_contract"])["hash"],
+        "rebound_from": [*(receipt.get("rebound_from") or []), receipt.get("contract_hash")],
+    }
+    util.atomic_json(path, rebound)
+    return rebound
+
+
 def prepare(state: RunState, workspace, current):
     """Deliver once after passing evidence; True requests fresh independent validation."""
     body = (state.get("goal_contract") or {}).get("body") or {}
@@ -287,7 +316,7 @@ def prepare(state: RunState, workspace, current):
     if path.exists():
         receipt = util.read(path)
         if receipt.get("contract_hash") != cast(dict, state["goal_contract"])["hash"] or receipt.get("spec") != spec:
-            raise ValueError("The Git delivery plan changed; reconcile the saved receipt")
+            receipt = _rebound(state, workspace, path, receipt, spec, current)
         if receipt.get("phase") != "committed":
             raise ValueError("A prior Git delivery is uncertain; inspect its receipt and Git state before retrying")
         state["git_delivery"] = {"commit": receipt["commit"], "receipt_sha256": util.file_hash(path)}

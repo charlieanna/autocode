@@ -145,6 +145,7 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **A plan revised after delivery keeps its committed delivery (#4563).** A live run revised only its verification commands (to run its suite under `TZ=UTC`) after its atomic commit; the saved delivery receipt named the old plan hash, nothing reconciled it, and every resume paused at the completion gate with "The Git delivery plan changed; reconcile the saved receipt". When the revision keeps the delivery spec and HEAD is still exactly the delivered, tested commit, the receipt is now bound to the new plan (`rebound_from` records the old hash) and fresh validation follows; a changed delivery spec or source is still refused.
 - **A brief literal with adjacent capitalized words no longer hangs the runner.** Quoting SQL such as
   `CREATE INDEX IF NOT EXISTS charges_event_id ON charges (event_id)` made its five capitalized words adjacent
   placeholders, and checking that the plan's criteria kept the literal tried every way to split their words among

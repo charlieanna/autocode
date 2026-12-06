@@ -169,6 +169,49 @@ class AtomicDeliveryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed"):
             delivery.prepare(self.state, self.root, scope.snapshot(self.root, self.state))
 
+    def revised(self, **changes):
+        """The plan revised and approved again after delivery, with ``changes`` to its body."""
+        plan = copy.deepcopy(self.state["goal_contract"]["body"])
+        plan.update(changes)
+        contract = {"task_id": "task", "revision": 2, "body": plan}
+        contract["hash"] = util.digest(contract)
+        event = {"kind": "goal_approval", "actor": "user_cli", "token": identity.token(contract)}
+        contract.update(approval_status="approved", approval_event=event, origin="revise_plan")
+        self.state["goal_contract"] = contract
+        self.state["user_events"].append(event)
+
+    def test_a_revision_keeping_the_delivery_rebinds_the_committed_receipt_without_another_commit(self):
+        # A live run revised only its verification commands after delivery; the receipt's plan hash no longer
+        # matched, nothing reconciled it, and every resume paused at the completion gate again.
+        self.assertTrue(delivery.prepare(self.state, self.root, self.current))
+        after = scope.snapshot(self.root, self.state)
+        first = util.read(self.run / "git-delivery.json")
+        criteria = copy.deepcopy(self.state["goal_contract"]["body"]["acceptance_criteria"])
+        criteria[0]["verification_method"] = "TZ=UTC " + criteria[0]["verification_method"]
+        self.revised(acceptance_criteria=criteria)
+        self.assertFalse(delivery.ready(self.state, after))
+        self.assertTrue(delivery.prepare(self.state, self.root, after))
+        receipt = util.read(self.run / "git-delivery.json")
+        self.assertEqual(self.state["goal_contract"]["hash"], receipt["contract_hash"])
+        self.assertEqual(first["commit"], receipt["commit"])
+        self.assertEqual([first["contract_hash"]], receipt["rebound_from"])
+        self.assertEqual("1", self.git("rev-list", "--count", self.parent + "..HEAD"))
+        self.assertTrue(delivery.ready(self.state, after))
+
+    def test_a_revision_changing_the_delivery_or_a_source_changed_after_it_still_refuses(self):
+        self.assertTrue(delivery.prepare(self.state, self.root, self.current))
+        after = scope.snapshot(self.root, self.state)
+        original = copy.deepcopy(self.state)
+        self.revised(git_delivery={"kind": "atomic_commit", "message": "Another message"})
+        with self.assertRaisesRegex(ValueError, "plan changed"):
+            delivery.prepare(self.state, self.root, after)
+        self.state = original
+        self.revised(scope_exclusions=["Nothing else"])
+        (self.root / "app.py").write_text("changed after delivery\n")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            delivery.prepare(self.state, self.root, scope.snapshot(self.root, self.state))
+        self.assertEqual("1", self.git("rev-list", "--count", self.parent + "..HEAD"))
+
     def test_the_bugfix_workflow_delivers_like_the_ordinary_build_workflow(self):
         self.state["workflow"] = {"kind": "bugfix"}
         self.assertTrue(delivery.prepare(self.state, self.root, self.current))
