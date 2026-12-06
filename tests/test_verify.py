@@ -2583,12 +2583,21 @@ class VerifyCase(unittest.TestCase):
         real_run_suite = verify.run_suite
         definition_trees = []
 
-        def wrapped(framework, command, tree, evidence_dir, label, *, timeout, source_workspace=None):
+        def wrapped(
+            framework, command, tree, evidence_dir, label, *, timeout, source_workspace=None, source_run_dir=None
+        ):
             if Path(tree).name == "base-definition" and Path(tree).is_dir():
                 definition_trees.append(Path(tree))
                 return receipt
             return real_run_suite(
-                framework, command, tree, evidence_dir, label, timeout=timeout, source_workspace=source_workspace
+                framework,
+                command,
+                tree,
+                evidence_dir,
+                label,
+                timeout=timeout,
+                source_workspace=source_workspace,
+                source_run_dir=source_run_dir,
             )
 
         framework = verify.detect_framework(project.root)

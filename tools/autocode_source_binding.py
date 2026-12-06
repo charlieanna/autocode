@@ -145,6 +145,7 @@ def attach_observation(
     execute,
     timeout,
     classification,
+    run_dir=None,
 ):
     binding = observe(
         framework,
@@ -157,6 +158,7 @@ def attach_observation(
         execute=execute,
         timeout=timeout,
         classification=classification,
+        run_dir=run_dir,
     )
     return attach(receipt, binding)
 
@@ -175,6 +177,7 @@ def attach_execution(
     timeout,
     classification,
     native,
+    run_dir=None,
 ):
     if native:
         binding = unsupported(framework, command, tree, workspace) if selected(label) else None
@@ -191,6 +194,7 @@ def attach_execution(
         execute=execute,
         timeout=timeout,
         classification=classification,
+        run_dir=run_dir,
     )
 
 
@@ -273,10 +277,17 @@ def _inside(path, root):
     return root is not None and path.is_relative_to(root)
 
 
-def assess(result, tree, workspace):
-    """One pure answer shared by observation, judgment and receipt authentication."""
+def assess(result, tree, workspace, *, linked=(), run_dir=None):
+    """One pure answer shared by observation, judgment and receipt authentication. ``linked`` are the
+    change-set peers admitted for ``run_dir`` (``autocode_linked_inputs.admitted_for_run``)."""
     tree = Path(tree).resolve()
     workspace = Path(workspace).resolve() if workspace else None
+    candidates = [
+        (dict(row), Path(row["workspace"]).resolve())
+        for row in linked or ()
+        if isinstance(row, dict) and isinstance(row.get("workspace"), str)
+    ]
+    used: list[dict] = []
     errors, unseen, roots = [], [], []
     if not isinstance(result, dict):
         result = {}
@@ -342,6 +353,11 @@ def assess(result, tree, workspace):
             if role == "dependency" and _installed(path.relative_to(workspace)):
                 continue  # installed third-party code is dependency custody wherever it is installed
             (errors if role != "root" else roots).append(f"{kind} resolved into the live workspace: {path}")
+        elif role == "source" and (matched := [row for row, peer in candidates if _inside(path, peer)]):
+            for row in matched:
+                if row not in used:
+                    used.append(row)
+            continue  # a completed change-set peer's checked checkout (autocode_linked_inputs, #4561)
         elif role != "dependency":
             (errors if role != "root" else roots).append(f"{kind} resolved outside its owning copy: {path}")
     # A root outside the copy is an escape once the runner loaded a test or source under it. When it
@@ -356,6 +372,13 @@ def assess(result, tree, workspace):
         "tree": str(tree),
         "workspace": str(workspace) if workspace else None,
         "observations": observations,
+        **(
+            {"run_dir": str(Path(run_dir).resolve()), "linked": used}
+            if used and run_dir
+            else {"linked": used}
+            if used
+            else {}
+        ),
     }
 
 
@@ -375,9 +398,13 @@ def _capture(path, *, digest=None, root=None):
     return value, hashlib.sha256(data).hexdigest()
 
 
-def runner(run_suite, workspace):
-    """Bind every proof command in one workspace to its live-source exclusion boundary."""
-    return partial(run_suite, source_workspace=workspace)
+def runner(run_suite, workspace, *, run_dir=None):
+    """Bind every proof command in one workspace to its live-source exclusion boundary and owning run."""
+    return partial(
+        run_suite,
+        source_workspace=workspace,
+        **({"source_run_dir": run_dir} if run_dir is not None else {}),
+    )
 
 
 def _command_framework(command, root):
@@ -611,7 +638,36 @@ def plan(framework, command, tree, root, label, *, workspace, evidence_dir=None)
     return classification
 
 
-def observe(framework, command, tree, root, evidence_dir, label, *, workspace, execute, timeout, classification=None):
+def _with_linked(assessment, result, tree, workspace, run_dir):
+    """``assessment``, or the same capture judged with ``run_dir``'s completed change-set peers, when
+    only that admits it. The peers are read only for a held binding, so a run in no set pays nothing."""
+    if assessment["status"] != "unverified" or not run_dir:
+        return assessment
+    try:
+        from . import autocode_linked_inputs as linked_inputs
+    except ImportError:
+        import autocode_linked_inputs as linked_inputs
+    peers = linked_inputs.admitted_for_run(run_dir)
+    if not peers:
+        return assessment
+    admitted = assess(result, tree, workspace, linked=peers, run_dir=run_dir)
+    return admitted if admitted["status"] != "unverified" else assessment
+
+
+def observe(
+    framework,
+    command,
+    tree,
+    root,
+    evidence_dir,
+    label,
+    *,
+    workspace,
+    execute,
+    timeout,
+    classification=None,
+    run_dir=None,
+):
     """Retain one owned probe beside the test receipt and bind its exact capture."""
     classification = (
         plan(framework, command, tree, root, label, workspace=workspace, evidence_dir=evidence_dir)
@@ -676,7 +732,7 @@ def observe(framework, command, tree, root, evidence_dir, label, *, workspace, e
         result, digest = _capture(capture)
         if not command_receipt.completed(receipt) or receipt.get("timed_out") or receipt.get("exit_code") != 0:
             result["errors"] = [*result.get("errors", []), INCOMPLETE]
-        assessment = assess(result, tree, workspace)
+        assessment = _with_linked(assess(result, tree, workspace), result, tree, workspace, run_dir)
     except (OSError, ValueError, TypeError) as error:
         result = {"observations": [], "errors": [str(error)]}
         if not command_receipt.completed(receipt) or receipt.get("timed_out") or receipt.get("exit_code") != 0:
@@ -779,6 +835,14 @@ def intact(binding, *, root, receipt=None):
             return False
         output = Path(binding["probe"]["output"])
         command_receipt.pinned_bytes(str(output), binding["probe"]["output_sha256"], root, limit=MAX_CAPTURE_BYTES)
-        return assess(result, binding["tree"], binding.get("workspace"))["status"] == "established"
+        linked = binding.get("linked")
+        if linked is not None or "run_dir" in binding:
+            try:
+                from . import autocode_linked_inputs as linked_inputs
+            except ImportError:
+                import autocode_linked_inputs as linked_inputs
+            if not linked_inputs.intact(binding.get("run_dir"), linked):
+                return False
+        return assess(result, binding["tree"], binding.get("workspace"), linked=linked)["status"] == "established"
     except (OSError, KeyError, TypeError, ValueError):
         return False

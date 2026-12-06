@@ -39,6 +39,7 @@ import shlex
 from pathlib import Path
 
 try:
+    from . import autocode_changeset_context as changeset_context
     from . import autocode_coordination_context as coordination_context
     from . import autocode_design_manifest as design_manifest
     from . import autocode_implementation_discrepancy as implementation_discrepancy
@@ -55,6 +56,7 @@ try:
     from . import autocode_visual_evidence as visual
     from .autocode_util import criteria_definition
 except ImportError:
+    import autocode_changeset_context as changeset_context
     import autocode_coordination_context as coordination_context
     import autocode_design_manifest as design_manifest
     import autocode_implementation_discrepancy as implementation_discrepancy
@@ -125,7 +127,9 @@ def context_packet(state: RunState, stage, state_path, *, response_schema=None):
     coordinated = coordination_context.context(state)
     if coordinated:
         base["coordinated_member"] = coordinated
-    elif stage in ("requirements_gather", "requirements"):
+    elif peers := changeset_context.context(state):
+        base["changeset_member"] = peers
+    if not coordinated and stage in ("requirements_gather", "requirements"):
         try:
             from . import autocode_catalog_context as source_catalog
         except ImportError:
