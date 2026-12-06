@@ -19,6 +19,7 @@ import copy
 import json
 
 try:
+    from . import autocode_changeset_context as changeset_context
     from . import autocode_contract_revision as contract_revision
     from . import autocode_coordination_context as coordination_context
     from . import autocode_draft_failure_correction as failure_correction
@@ -31,6 +32,7 @@ try:
     from . import autocode_source_log as source_log
     from . import autocode_source_trace as source_trace
 except ImportError:
+    import autocode_changeset_context as changeset_context
     import autocode_contract_revision as contract_revision
     import autocode_coordination_context as coordination_context
     import autocode_draft_failure_correction as failure_correction
@@ -105,6 +107,7 @@ def clarification_context(state: RunState, stage: str) -> dict:
     )
     return {
         **({"coordinated_member": member} if (member := coordination_context.context(state)) else {}),
+        **({"changeset_member": linked} if not member and (linked := changeset_context.context(state)) else {}),
         **(
             {"retained_contract": retention.token(state), "retained_criteria": retention.inventory(state)}
             if retention.token(state)

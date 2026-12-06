@@ -598,7 +598,17 @@ def _on_the_change(state: RunState, workspace, run_dir, framework, command, labe
     own results (a scratch run reads a command it does not recognize by its exit code alone). None when
     the copy cannot be made."""
 
-    def scratch(workspace, folder, *, command, timeout, dependencies_from=None, ignored_inputs=None, python=None):
+    def scratch(
+        workspace,
+        folder,
+        *,
+        command,
+        timeout,
+        dependencies_from=None,
+        ignored_inputs=None,
+        python=None,
+        source_run_dir=None,
+    ):
         # ``command`` names its own interpreter; the run's recorded ``python`` changes nothing here.
         parameters = preparation.scratch_parameters(
             None, None, None, (), dependencies_from, None, False, ignored_inputs
@@ -608,7 +618,14 @@ def _on_the_change(state: RunState, workspace, run_dir, framework, command, labe
             # A command naming the workspace's absolute path runs against the copy, never the workspace.
             command = verify.external_venv.tree_command(command, workspace, tree)
             return verify.run_suite(
-                framework, command, tree, folder, label, timeout=timeout, source_workspace=workspace
+                framework,
+                command,
+                tree,
+                folder,
+                label,
+                timeout=timeout,
+                source_workspace=workspace,
+                source_run_dir=source_run_dir or run_dir,
             )
         finally:
             verify.remove_tree(workspace, tree)
@@ -793,6 +810,7 @@ def _baseline(
             timeout=effective_timeout,
             base_patch=base_patch,
             ignored_inputs=inputs,
+            source_run_dir=run_dir,
         )
         path = directory / "baseline.json"
         util.atomic_json(path, result)
@@ -1559,7 +1577,9 @@ def _prove(
                 verify.remove_tree(workspace, tree)
 
 
-def _protect_companions(proof, result, companions, workspace, base, out, kept, dependencies, patch, inputs, timeout):
+def _protect_companions(
+    proof, result, companions, workspace, base, out, kept, dependencies, patch, inputs, timeout, *, run_dir=None
+):
     """Run each other project's suite the change reaches on the original code and with it (#2889).
 
     ``companions`` is autocode_companion_suites.find's (suites, notes). The change's run uses the candidate
@@ -1583,6 +1603,7 @@ def _protect_companions(proof, result, companions, workspace, base, out, kept, d
             timeout=timeout,
             base_patch=patch,
             ignored_inputs=inputs,
+            source_run_dir=run_dir,
         )["receipt"]
         on_change = verify.run_suite(
             found,
@@ -1592,6 +1613,7 @@ def _protect_companions(proof, result, companions, workspace, base, out, kept, d
             "suite-on-candidate",
             timeout=timeout,
             source_workspace=workspace,
+            source_run_dir=run_dir,
         )
         result["checks"][f"companion_suite_on_base:{at}"] = on_base
         result["checks"][f"companion_suite_on_candidate:{at}"] = on_change
@@ -1605,7 +1627,9 @@ def _protect_companions(proof, result, companions, workspace, base, out, kept, d
     )
 
 
-def _listed_tests(looking, changes, roles, framework, workspace, base, out, dependencies, patch, inputs) -> dict:
+def _listed_tests(
+    looking, changes, roles, framework, workspace, base, out, dependencies, patch, inputs, *, run_dir=None
+) -> dict:
     """See which changed file lists the change's tests (autocode_listed_tests.find), by running ``command``
     on trees of the change with one file put back and the test files made unloadable.
 
@@ -1656,6 +1680,7 @@ def _listed_tests(looking, changes, roles, framework, workspace, base, out, depe
                 label,
                 timeout=listed_tests.RUN_SECONDS,
                 source_workspace=workspace,
+                source_run_dir=run_dir,
             )
         except (OSError, ValueError):
             return None
@@ -1671,7 +1696,7 @@ def _listed_tests(looking, changes, roles, framework, workspace, base, out, depe
 
 
 def _run_guard_commands(
-    proof, result, guards, framework, workspace, base, out, kept, dependencies, patch, inputs, timeout
+    proof, result, guards, framework, workspace, base, out, kept, dependencies, patch, inputs, timeout, *, run_dir=None
 ):
     """Run each guard that is a command (autocode_command_guards) on the original code and with the change.
 
@@ -1705,6 +1730,7 @@ def _run_guard_commands(
                     timeout=timeout,
                     base_patch=patch,
                     ignored_inputs=inputs,
+                    source_run_dir=run_dir,
                 )["receipt"]
                 on_change = verify.run_suite(
                     framework,
@@ -1714,6 +1740,7 @@ def _run_guard_commands(
                     "guard-on-candidate",
                     timeout=timeout,
                     source_workspace=workspace,
+                    source_run_dir=run_dir,
                 )
                 runs[command] = (on_base, on_change)
                 result["checks"][f"guard_command_on_base:{guard['id']}"] = on_base
@@ -1750,7 +1777,9 @@ def _guards_named(workspace, guards, titles=()):
     return names
 
 
-def _run_guard_suites(guard_suites, result, workspace, base, out, kept, dependencies, patch, inputs, timeout):
+def _run_guard_suites(
+    guard_suites, result, workspace, base, out, kept, dependencies, patch, inputs, timeout, *, run_dir=None
+):
     """Run each guard suite (autocode_companion_suites.guard_suites) on the original code and with the change.
 
     Returns, for check_cases, what each shows: its tests that passed in both runs, its failures with the
@@ -1773,9 +1802,17 @@ def _run_guard_suites(guard_suites, result, workspace, base, out, kept, dependen
             timeout=timeout,
             base_patch=patch,
             ignored_inputs=inputs,
+            source_run_dir=run_dir,
         )["receipt"]
         on_change = verify.run_suite(
-            framework, command, kept[-1], evidence, "guards-on-candidate", timeout=timeout, source_workspace=workspace
+            framework,
+            command,
+            kept[-1],
+            evidence,
+            "guards-on-candidate",
+            timeout=timeout,
+            source_workspace=workspace,
+            source_run_dir=run_dir,
         )
         result["checks"][f"companion_guards_on_base:{at}"] = on_base
         result["checks"][f"companion_guards_on_candidate:{at}"] = on_change
@@ -2124,6 +2161,7 @@ def _proving(
             test_side=test_side,
             support_from={"base_suite": base_suite, "planned": support_planned},
             progress=progress,
+            source_run_dir=run_dir,
             **rooted(options),
         )
         # Files of the change that a command of the plan showed to be tests, where no rule names them.
@@ -2145,6 +2183,7 @@ def _proving(
                 dependencies,
                 base_patch,
                 inputs,
+                run_dir=run_dir,
             )
             if listed["files"]:
                 result = proving_run((*seen_tests, *listed["files"]))
@@ -2181,9 +2220,20 @@ def _proving(
             base_patch,
             inputs,
             suite_timeout(state),
+            run_dir=run_dir,
         )
         others = _run_guard_suites(
-            guard_suites, result, workspace, base, out, kept, dependencies, base_patch, inputs, suite_timeout(state)
+            guard_suites,
+            result,
+            workspace,
+            base,
+            out,
+            kept,
+            dependencies,
+            base_patch,
+            inputs,
+            suite_timeout(state),
+            run_dir=run_dir,
         )
         # The change's tests in another project, proven with that project's own suite as the proof's are.
         others += companion_tests.prove(
@@ -2197,6 +2247,7 @@ def _proving(
                 "dependencies_from": dependencies["dependencies_from"],
                 "base_patch": base_patch,
                 "ignored_inputs": inputs,
+                "source_run_dir": run_dir,
             },
             arguments={
                 **dependencies,
@@ -2210,6 +2261,7 @@ def _proving(
                 "cases": due,
                 "withheld": ahead,
                 "replaced": superseded_tests.replaced(state),
+                "source_run_dir": run_dir,
             },
             timeout=suite_timeout(state),
         )
@@ -2226,6 +2278,7 @@ def _proving(
             base_patch,
             inputs,
             suite_timeout(state),
+            run_dir=run_dir,
         )
         if unseen := command_guards.unproven(
             guards_due, proving, guarded_tests, per_test=per_test, observed=guards_seen
@@ -2317,6 +2370,7 @@ def _proving(
                 dependencies=dependencies["dependencies_from"],
                 inputs=inputs,
                 timeout=suite_timeout(state),
+                run_dir=run_dir,
             )
             follow_up_proof.apply(proof, turn_baseline, receipt, result, refused=refused)
             if receipt.get("command"):
@@ -2369,6 +2423,7 @@ def _proving(
             previous=saved if family is not None and proof.get("verdict") == verify.PASS else None,
             evidence_dir=out / "mutation-check",
             progress=progress,
+            run_dir=run_dir,
         )
         if path and kept and kept[-1].is_dir()
         else mutation_check.final(None, proof["verdict"], proof.get("case_tests"))
