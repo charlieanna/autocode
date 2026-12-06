@@ -2491,6 +2491,9 @@ class CompletePlanningInputTests(unittest.TestCase):
     def test_existing_contained_bash_reads_complete_inputs_but_cannot_write(self):
         import autocode_tool_containment as containment
 
+        if problem := containment.sandbox_problem():
+            self.skipTest(problem)
+
         full = manifest.context(self.settings)
         projected = manifest.planning_context(self.settings, role="plan_reviewer")
         paths = [Path(projected[field]["path"]) for field in ("body", "catalog")]

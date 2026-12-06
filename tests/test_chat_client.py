@@ -20,7 +20,7 @@ import autocode_client_actions as actions
 import autocode_run_view as run_view
 
 import tests.test_acceptance_verification_retry as retained_retry
-from tests.terminal_screen import TerminalScreen, require_tmux
+from tests.terminal_screen import TerminalScreen, open_pty, require_tmux
 from tests.test_agent_step import ask_one_question_once, fixture_workspace
 from tests.test_taskrun import BRIEF, FIXTURE_OPTIONS
 
@@ -3014,7 +3014,24 @@ class TerminalChatTests(unittest.TestCase):
 
     def setUp(self):
         self.workspace, env = fixture_workspace(self)
-        self.env = {**os.environ, **env}
+        ambient = {
+            key: value
+            for key, value in os.environ.items()
+            if key
+            not in (
+                "AUTOCODE_STAGE",
+                "AUTOCODE_CALLER",
+                "AUTOCODE_CAPTURE_CONTEXT",
+                "AUTOCODE_VERIFICATION_COPY",
+                "AUTOCODE_VERIFICATION_COPY_SHA256",
+                "AUTOCODE_TOOL_CONTAINMENT",
+                "AUTOCODE_TOOL_CONTAINMENT_ID",
+                "AUTOCODE_OUTPUT_WORKSPACE",
+                "AUTOCODE_OUTPUT_ATTEMPT",
+                "AUTOCODE_OUTPUT_STORE",
+            )
+        }
+        self.env = {**ambient, **env}
 
     def chat(self, *args, replies="", options=FIXTURE_OPTIONS):
         argv = [sys.executable, str(AUTOCODE), "chat", "--workspace", str(self.workspace), *args]
@@ -3215,11 +3232,10 @@ class TerminalChatTests(unittest.TestCase):
 
     def spawn_terminal(self, *argv):
         import fcntl
-        import pty
         import struct
         import termios
 
-        leader, follower = pty.openpty()
+        leader, follower = open_pty(self)
         fcntl.ioctl(follower, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
         child = subprocess.Popen(
             [sys.executable, str(AUTOCODE), *argv],
@@ -3391,6 +3407,31 @@ class TerminalChatTests(unittest.TestCase):
         self.assertEqual(2, proc.returncode)
         self.assertIn("not both", proc.stderr)
         self.assertFalse((self.workspace / ".autocode").exists())
+
+    def test_ambient_stage_and_caller_markers_do_not_contaminate_terminal_chat_fixture(self):
+        with mock.patch.dict(
+            os.environ,
+            {
+                "AUTOCODE_STAGE": "1",
+                "AUTOCODE_CALLER": "agent-step",
+                "AUTOCODE_CAPTURE_CONTEXT": '{"attempt":"a","nonce":"n","source_revision":"r"}',
+                "AUTOCODE_VERIFICATION_COPY": "/outer/copy.json",
+                "AUTOCODE_VERIFICATION_COPY_SHA256": "deadbeef",
+            },
+        ):
+            case = TerminalChatTests("test_a_brief_and_a_run_are_not_both_named")
+            case.setUp()
+            try:
+                for key in (
+                    "AUTOCODE_STAGE",
+                    "AUTOCODE_CALLER",
+                    "AUTOCODE_CAPTURE_CONTEXT",
+                    "AUTOCODE_VERIFICATION_COPY",
+                    "AUTOCODE_VERIFICATION_COPY_SHA256",
+                ):
+                    self.assertNotIn(key, case.env)
+            finally:
+                case.doCleanups()
 
 
 if __name__ == "__main__":

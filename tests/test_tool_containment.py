@@ -1588,9 +1588,12 @@ class AvailabilityTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.bin = Path(directory.name).resolve()
-        # Simulated macOS anywhere (CI is Linux): any existing file stands in for sandbox-exec.
+        # Simulated macOS anywhere (CI is Linux): a stand-in script stands in for sandbox-exec.
         self.mac = SimpleNamespace(platform="darwin")
-        self.sandbox = patch.object(containment, "SANDBOX_EXEC", sys.executable)
+        standin = self.bin / "sandbox-exec"
+        standin.write_text("#!/bin/sh\nexit 0\n")
+        standin.chmod(0o755)
+        self.sandbox = patch.object(containment, "SANDBOX_EXEC", str(standin))
 
     def opencode(self, version, code=0):
         client = self.bin / "opencode"
@@ -1683,6 +1686,21 @@ class AvailabilityTests(unittest.TestCase):
             patch.object(containment, "SANDBOX_EXEC", str(self.bin / "no-sandbox-exec")),
         ):
             self.assertIn("sandbox-exec, which is missing", containment.unavailable(environment=self.opencode("x")))
+
+    def test_macos_nested_seatbelt_refusal_is_named_without_changing_host_presence(self):
+        nested = self.bin / "nested-sandbox-exec"
+        nested.write_text("#!/bin/sh\necho 'sandbox-exec: sandbox_apply: Operation not permitted' >&2\nexit 71\n")
+        nested.chmod(0o755)
+        with (
+            patch.object(containment, "sys", self.mac),
+            patch.object(containment, "SANDBOX_EXEC", str(nested)),
+        ):
+            self.assertTrue(containment.seatbelt_available())
+            reason = containment.unavailable(environment=self.opencode(containment.SUPPORTED_VERSION))
+        self.assertIn("cannot enter a Seatbelt sandbox", reason)
+        self.assertIn("this machine is darwin, where the probe exited 71", reason)
+        self.assertIn("sandbox_apply: Operation not permitted", reason)
+        self.assertIn("outer macOS Seatbelt sandbox", reason)
 
     def test_other_or_unreadable_opencode_version_is_named(self):
         with patch.object(containment, "sys", self.mac), self.sandbox:
@@ -3230,7 +3248,7 @@ class BubblewrapKernelTests(unittest.TestCase):
 
 
 @unittest.skipUnless(
-    sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file(), "requires real macOS Seatbelt enforcement"
+    NATIVE == containment.SEATBELT, f"requires real macOS Seatbelt enforcement: {NATIVE_PROBLEM or sys.platform}"
 )
 class LoopbackLimitTests(unittest.TestCase):
     setUp = KernelTests.setUp

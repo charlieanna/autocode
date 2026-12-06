@@ -17,7 +17,8 @@ import autocode_tool_containment as containment
 import autocode_util as util
 import autocode_verification_copy as copies
 
-SEATBELT = sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file()
+SEATBELT_PROBLEM = containment.sandbox_problem() if sys.platform == "darwin" else f"not macOS ({sys.platform})"
+SEATBELT = SEATBELT_PROBLEM is None
 
 
 class ClientPolicyTests(unittest.TestCase):
@@ -258,7 +259,7 @@ def committed_project(case):
     return root
 
 
-@unittest.skipUnless(SEATBELT, "requires real macOS Seatbelt enforcement")
+@unittest.skipUnless(SEATBELT, f"requires real macOS Seatbelt enforcement: {SEATBELT_PROBLEM}")
 class ClientPolicyKernelTests(unittest.TestCase):
     """What the kernel does under the client policy: Kilo's own Bash child runs under this profile alone."""
 

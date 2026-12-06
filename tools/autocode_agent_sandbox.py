@@ -188,6 +188,27 @@ def _bubblewrap_problem():
     return None
 
 
+@functools.lru_cache(maxsize=1)
+def _seatbelt_problem():
+    try:
+        probe = subprocess.run(
+            [SANDBOX_EXEC, "-p", READONLY_PROBE_PROFILE, "/bin/sh", "-c", ":"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env={"PATH": "/usr/bin:/bin"},
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        return f"the agent sandbox could not run {SANDBOX_EXEC}: {error}"
+    if probe.returncode:
+        detail = (probe.stderr.strip().splitlines() or ["no message"])[-1][:300]
+        return (
+            f"{SANDBOX_EXEC} cannot start the agent sandbox here (exit {probe.returncode}: {detail}); "
+            "this process may already run inside an outer macOS Seatbelt sandbox"
+        )
+    return None
+
+
 def problem(settings=None, *, platform=None, codex=None):
     """Why this host cannot sandbox the run's agents, or None.
 
@@ -195,6 +216,7 @@ def problem(settings=None, *, platform=None, codex=None):
     macOS Codex applies its own Seatbelt sandbox to every command, and macOS refuses a second
     Seatbelt sandbox inside the first, so a Codex stage cannot run inside this one there.
     """
+    live_host = platform is None
     platform = platform or sys.platform
     host = backend(platform)
     if host is None:
@@ -213,7 +235,7 @@ def problem(settings=None, *, platform=None, codex=None):
                 "the agent sandbox cannot contain Codex on macOS, which applies its own Seatbelt sandbox to each "
                 "command and cannot start one inside another; use Claude Code or OpenCode, or Linux"
             )
-        return None
+        return _seatbelt_problem() if live_host and platform == sys.platform else None
     return _bubblewrap_problem() if platform == sys.platform else None
 
 

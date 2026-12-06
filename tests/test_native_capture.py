@@ -13,6 +13,7 @@ from pathlib import Path
 
 import autocode_native_capture as capture
 import autocode_source_scope as source_scope
+import autocode_tool_containment as containment
 import autocode_util as util
 import autocode_visual_evidence as evidence
 import autocode_visual_profile as profile
@@ -26,6 +27,8 @@ class NativeCaptureTests(_ControlledNativeCheckFixture, unittest.TestCase):
             self.skipTest("Native Chromium containment requires a supported kernel backend")
         if sys.platform == "linux" and os.environ.get("AUTOCODE_NATIVE_LINUX_BOUNDARY_TEST") != "1":
             self.skipTest("Explicit supported Linux kernel qualification is required")
+        if sys.platform == "darwin" and (problem := containment.sandbox_problem()):
+            self.skipTest(problem)
         manifest = os.environ.get("AUTOCODE_NATIVE_CAPTURE_RUNTIME")
         if not manifest:
             self.skipTest("Explicit exact-file native Chromium runtime manifest is required")

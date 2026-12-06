@@ -616,6 +616,45 @@ class ModuleTimeoutTests(unittest.TestCase):
         if Path("/proc").is_dir():  # Linux: ended means gone, or a zombie no reaper has collected yet
             self.assertTrue(self.ended(child), f"process {child} was still alive after the module's tree was ended")
 
+    def test_a_timed_out_module_ends_detached_session_children(self):
+        import psutil
+
+        with tempfile.TemporaryDirectory(prefix="suite-detached-timeout-") as directory:
+            root = Path(directory)
+            (root / "test_detached_hangs.py").write_text(
+                "import subprocess, sys, time, unittest\n"
+                "class DetachedHangs(unittest.TestCase):\n"
+                "    def test_detached(self):\n"
+                "        child = subprocess.Popen(\n"
+                "            [sys.executable, '-c', 'import time; time.sleep(120)'],\n"
+                "            start_new_session=True,\n"
+                "        )\n"
+                "        print('detached', child.pid, flush=True)\n"
+                "        time.sleep(120)\n"
+            )
+            with mock.patch.object(run_suite, "REPO_ROOT", root):
+                result = run_suite.run_module("test_detached_hangs", 1, timeout=2)
+        self.assertEqual((False, True), (result["ok"], result["timed_out"]))
+        pid = int(re.search(r"^detached (\d+)$", result["output"], re.MULTILINE).group(1))
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                try:
+                    proc = psutil.Process(pid)
+                    if proc.status() == psutil.STATUS_ZOMBIE:
+                        break
+                except psutil.NoSuchProcess:
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail(f"detached session child {pid} survived module timeout cleanup")
+        finally:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                import os as _os
+                import signal as _signal
+
+                _os.kill(pid, _signal.SIGKILL)
+
     @staticmethod
     def ended(pid, within=10.0):
         """Whether `pid` is gone or a zombie. The kill is asynchronous: a process that has been sent SIGKILL can
@@ -801,6 +840,39 @@ class ModuleEnvironmentTests(unittest.TestCase):
             self.assertTrue(result["ok"], result["output"])
             self.assertEqual(result["tests"], 1)
             self.assertFalse((root / "__pycache__").exists())
+
+    def test_outer_stage_and_caller_markers_do_not_leak_into_module_workers(self):
+        with tempfile.TemporaryDirectory(prefix="suite-stage-env-") as directory:
+            root = Path(directory)
+            (root / "test_stage_env.py").write_text(
+                "import json, os, unittest\n"
+                "class StageEnvTests(unittest.TestCase):\n"
+                "    def test_clean_env(self):\n"
+                "        leaked = {k: v for k, v in os.environ.items() if k in (\n"
+                "            'AUTOCODE_STAGE', 'AUTOCODE_CALLER', 'AUTOCODE_CAPTURE_CONTEXT',\n"
+                "            'AUTOCODE_VERIFICATION_COPY', 'AUTOCODE_VERIFICATION_COPY_SHA256',\n"
+                "            'AUTOCODE_TOOL_CONTAINMENT', 'AUTOCODE_TOOL_CONTAINMENT_ID',\n"
+                "            'AUTOCODE_OUTPUT_WORKSPACE', 'AUTOCODE_OUTPUT_ATTEMPT', 'AUTOCODE_OUTPUT_STORE',\n"
+                "        )}\n"
+                "        self.assertEqual({}, leaked)\n"
+                "        self.assertEqual('retained', os.environ['SUITE_TEST_MARKER'])\n"
+            )
+            outer = {
+                "AUTOCODE_STAGE": "1",
+                "AUTOCODE_CALLER": "agent-step",
+                "AUTOCODE_CAPTURE_CONTEXT": '{"attempt":"a","nonce":"n","source_revision":"r"}',
+                "AUTOCODE_VERIFICATION_COPY": "/outer/copy.json",
+                "AUTOCODE_VERIFICATION_COPY_SHA256": "deadbeef",
+                "AUTOCODE_TOOL_CONTAINMENT": "{}",
+                "AUTOCODE_TOOL_CONTAINMENT_ID": "tool-containment-" + "0" * 32,
+                "AUTOCODE_OUTPUT_WORKSPACE": "/outer/ws",
+                "AUTOCODE_OUTPUT_ATTEMPT": "01",
+                "AUTOCODE_OUTPUT_STORE": "/outer/store",
+                "SUITE_TEST_MARKER": "retained",
+            }
+            with mock.patch.object(run_suite, "REPO_ROOT", root), mock.patch.dict("os.environ", outer):
+                result = run_suite.run_module("test_stage_env", 1, timeout=10)
+            self.assertTrue(result["ok"], result["output"])
 
     def test_a_cli_a_test_launches_reads_the_runtime_bytecode_instead_of_compiling_it(self):
         # #999: with bytecode writes off, every CLI process a test launched compiled tools/ from source, most

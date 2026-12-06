@@ -58,7 +58,7 @@ except ImportError:
 HIDE, SHOW = "hide", "show"
 # What follows the user namespace (autocode_userns), which keeps root's access to other users' files.
 _BWRAP = ("--die-with-parent", "--bind", "/", "/", "--dev-bind", "/dev", "/dev")
-_PROBE_PROFILE = "(version 1)(allow default)"
+_PROBE_PROFILE = agent_sandbox.READONLY_PROBE_PROFILE
 
 
 @functools.cache

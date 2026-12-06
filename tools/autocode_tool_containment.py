@@ -277,11 +277,54 @@ SEATBELT_LOOPBACK_NOTE = (
 SEATBELT_CODEX_LOOPBACK_NOTE = (
     "macOS Seatbelt blocks stage 127.0.0.1 loopback socket binds; local runner proofs permit them"
 )
+SEATBELT_PROBE_PROFILE = "(version 1)(allow default)(deny file-write*)"
+_REAL_SEATBELT_CACHE: dict[tuple[str, str], str | None] = {}
+
+
+def _seatbelt_problem():
+    """Why sandbox-exec cannot enter a Seatbelt sandbox in this process, or None.
+
+    A process already inside an outer macOS Seatbelt sandbox (Codex, --agent-sandbox,
+    or a contained tool shell) cannot call sandbox_apply again (exit 71: Operation not
+    permitted). The probe includes a deny rule because XNU accepts a nested empty
+    ``(allow default)`` profile while refusing any real Seatbelt profile.
+    """
+    if not Path(SANDBOX_EXEC).is_file():
+        return f"strict tool containment requires macOS sandbox-exec, which is missing at {SANDBOX_EXEC}"
+    real_host = SANDBOX_EXEC == "/usr/bin/sandbox-exec" and os.uname().sysname == "Darwin"
+    key = (sys.platform, SANDBOX_EXEC)
+    if real_host and key in _REAL_SEATBELT_CACHE:
+        return _REAL_SEATBELT_CACHE[key]
+    try:
+        probe = setup_check(
+            [SANDBOX_EXEC, "-p", SEATBELT_PROBE_PROFILE, "/bin/sh", "-c", "exit 0"],
+            what="Seatbelt's sandbox check",
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env={"PATH": "/usr/bin:/bin"},
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        problem = f"strict tool containment could not run {SANDBOX_EXEC}; this machine is {sys.platform}: {error}"
+    else:
+        if probe.returncode:
+            detail = (probe.stderr.strip().splitlines() or ["no message"])[-1][:300]
+            problem = (
+                f"strict tool containment found {SANDBOX_EXEC} but it cannot enter a Seatbelt sandbox; "
+                f"this machine is {sys.platform}, where the probe exited {probe.returncode}: {detail}. "
+                "This process may already run inside an outer macOS Seatbelt sandbox, which forbids "
+                "nested sandbox_apply; run outside the outer sandbox"
+            )
+        else:
+            problem = None
+    if real_host:
+        _REAL_SEATBELT_CACHE[key] = problem
+    return problem
 
 
 def seatbelt_available() -> bool:
     """True when this host uses macOS Seatbelt and sandbox-exec is available; launches no subprocess."""
-    return backend() == SEATBELT and sandbox_problem() is None
+    return backend() == SEATBELT and Path(SANDBOX_EXEC).is_file()
 
 
 loopback_bind_blocked = person_text.loopback_bind_blocked
@@ -291,18 +334,16 @@ seatbelt_loopback_diagnostic = person_text.seatbelt_loopback_diagnostic
 def sandbox_problem():
     """Why this host has no usable kernel sandbox for contained shells, or None.
 
-    Runs no OpenCode: on Linux it starts one bwrap probe, because an installed bwrap
-    can still be denied unprivileged user namespaces, or be unable to mount the fresh
-    /proc its launches need inside the new PID namespace (#2373).
+    Runs no OpenCode: probes sandbox-exec on macOS (to detect outer Seatbelt sandboxes
+    that refuse nested sandbox_apply) and bwrap on Linux (to detect disabled user
+    namespaces or masked /proc mounts, #2373).
     """
     host = backend()
     if host is None:
         return (
             f"strict tool containment requires macOS sandbox-exec or Linux bubblewrap; this machine is {sys.platform}"
         )
-    if host == SEATBELT and not Path(SANDBOX_EXEC).is_file():
-        return f"strict tool containment requires macOS sandbox-exec, which is missing at {SANDBOX_EXEC}"
-    return _bubblewrap_problem() if host == BUBBLEWRAP else None
+    return _seatbelt_problem() if host == SEATBELT else _bubblewrap_problem()
 
 
 def backend_version(name):

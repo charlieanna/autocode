@@ -90,6 +90,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import warnings
@@ -98,6 +99,7 @@ from pathlib import Path
 
 import ci_failure_signatures
 import ci_test_selection
+import psutil
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parent
@@ -111,6 +113,21 @@ DEFAULT_SLOW_PATH = TESTS_DIR / "suite_slow.json"
 # 1166 s; a module in suite_slow.json took at most 4613 s (master) and 3295 s (diff-coverage).
 FAST_MODULE_TIMEOUT = 3600.0
 SLOW_MODULE_TIMEOUT = 7200.0
+# Outer stage/caller ambient bindings belong to the enclosing AutoCode stage, never to suite workers (#4573).
+STAGE_ENV_VARS = (
+    "AUTOCODE_STAGE",
+    "AUTOCODE_CALLER",
+    "AUTOCODE_CAPTURE_CONTEXT",
+    "AUTOCODE_VERIFICATION_COPY",
+    "AUTOCODE_VERIFICATION_COPY_SHA256",
+    "AUTOCODE_TOOL_CONTAINMENT",
+    "AUTOCODE_TOOL_CONTAINMENT_ID",
+    "AUTOCODE_OUTPUT_WORKSPACE",
+    "AUTOCODE_OUTPUT_ATTEMPT",
+    "AUTOCODE_OUTPUT_STORE",
+)
+_ACTIVE_WORKERS: set[subprocess.Popen] = set()
+_WORKERS_LOCK = threading.Lock()
 
 
 def load_exclusions(path: Path) -> dict[str, str]:
@@ -485,7 +502,8 @@ def run_module(module: str, verbosity: int, timeout: float | None = None) -> dic
     # Parallel imports must not change the shared dependency tree while another
     # test is measuring it for verification. Propagate this to test subprocesses
     # as well; a -B flag on the suite controller alone does not reach them.
-    environment = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    environment = {key: value for key, value in os.environ.items() if key not in STAGE_ENV_VARS}
+    environment["PYTHONDONTWRITEBYTECODE"] = "1"
     # Fault-injection tests can retain uncertain metadata ownership. Each module
     # needs a private store, shared with its children but never with other modules
     # or the developer's own Core. Preserve every other environment setting.
@@ -531,25 +549,83 @@ def _run_bounded(command: list[str], environment: dict, timeout: float) -> tuple
             process = subprocess.Popen(
                 command, cwd=REPO_ROOT, env=environment, stdout=out, stderr=err, start_new_session=True
             )
+        with _WORKERS_LOCK:
+            _ACTIVE_WORKERS.add(process)
         try:
             returncode, timed_out = process.wait(timeout=timeout), False
         except subprocess.TimeoutExpired:
             _end_tree(process)
             returncode, timed_out = None, True
+        except BaseException:
+            _end_tree(process)
+            raise
+        finally:
+            with _WORKERS_LOCK:
+                _ACTIVE_WORKERS.discard(process)
         out.seek(0)
         err.seek(0)
         return returncode, out.read().decode(errors="replace"), err.read().decode(errors="replace"), timed_out
 
 
+def _descendant_pids(pid: int) -> set[tuple[int, int | None]]:
+    found: set[tuple[int, int | None]] = set()
+    with contextlib.suppress(psutil.Error, OSError):
+        for child in psutil.Process(pid).children(recursive=True):
+            pgid = None
+            with contextlib.suppress(OSError):
+                pgid = os.getpgid(child.pid)
+            found.add((child.pid, pgid))
+    return found
+
+
 def _end_tree(process: subprocess.Popen) -> None:
-    """End a timed-out module and everything it started, then reap it."""
+    """End a timed-out or interrupted module and everything it started, then reap it."""
     if sys.platform == "win32":
         subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], capture_output=True)
         process.kill()
     else:
-        with contextlib.suppress(ProcessLookupError):
+        descendants = _descendant_pids(process.pid)
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGTERM)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=0.5)
+        descendants |= _descendant_pids(process.pid)
+        own_pgid = os.getpgrp()
+        with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(process.pid, signal.SIGKILL)
+        for pid, pgid in descendants:
+            if pgid is not None and pgid > 1 and pgid != own_pgid:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(pgid, signal.SIGKILL)
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGKILL)
     process.wait()
+
+
+@contextlib.contextmanager
+def _worker_sigterm_guard():
+    if threading.current_thread() is not threading.main_thread() or not hasattr(signal, "SIGTERM"):
+        yield
+        return
+    previous = signal.getsignal(signal.SIGTERM)
+
+    def handle(signum, frame):
+        with _WORKERS_LOCK:
+            active = list(_ACTIVE_WORKERS)
+        for worker in active:
+            with contextlib.suppress(Exception):
+                _end_tree(worker)
+        if callable(previous):
+            previous(signum, frame)
+            return
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+
+    signal.signal(signal.SIGTERM, handle)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 # Where unittest's report of failures starts in a module's output: the separator above its first one.
@@ -606,7 +682,7 @@ def run_parallel(
         return [limit] if limit is not None else []
 
     unprivileged_prefix()  # once, before the workers race to compute it and each print its notice
-    with ThreadPoolExecutor(jobs) as pool:
+    with _worker_sigterm_guard(), ThreadPoolExecutor(jobs) as pool:
         for future in as_completed([pool.submit(run_module, module, verbosity, *bound(module)) for module in modules]):
             row = future.result()
             rows.append(row)
@@ -874,6 +950,8 @@ def main(argv: list[str] | None = None) -> int:
             else 1
         )
 
+    for name in STAGE_ENV_VARS:
+        os.environ.pop(name, None)
     options = {"durations": args.durations} if args.durations else {}
     runner = unittest.TextTestRunner(verbosity=args.verbosity, **options)
     result = runner.run(kept)

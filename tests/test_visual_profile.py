@@ -460,8 +460,12 @@ else:
                     self.assertEqual(wanted, effective, (command, rules))
 
     def test_real_production_worker_preserves_activity_and_image_order_at_dispatch(self):
+        import autocode_tool_containment as containment
+
         if os.uname().sysname != "Darwin" or not Path("/usr/bin/sandbox-exec").is_file():
             self.skipTest("Production read-only containment requires real macOS Seatbelt")
+        if problem := containment.sandbox_problem():
+            self.skipTest(problem)
         # The owned executable only implements version/debug and a launch probe.
         # The actual adapter, worker builder, kernel policy and visual authority
         # run unchanged. This is not native SDK or model/image acceptance proof.

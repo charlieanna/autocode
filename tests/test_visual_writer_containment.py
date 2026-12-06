@@ -459,8 +459,8 @@ class FootprintValidationTests(unittest.TestCase):
 
 
 @unittest.skipUnless(
-    sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file(),
-    "requires real macOS Seatbelt task-footprint enforcement",
+    sys.platform == "darwin" and containment.sandbox_problem() is None,
+    f"requires real macOS Seatbelt task-footprint enforcement: {containment.sandbox_problem() or sys.platform}",
 )
 class WriterFootprintKernelTests(unittest.TestCase):
     def setUp(self):

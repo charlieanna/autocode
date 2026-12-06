@@ -5,6 +5,7 @@ and the actual atomic approval sink. Its preceding planning publication is an
 explicit controlled fixture, not a native model or independent review receipt.
 """
 
+import functools
 import hashlib
 import json
 import os
@@ -30,6 +31,7 @@ import autocode_native_parent as parent
 import autocode_process as processes
 import autocode_source_scope as source_scope
 import autocode_supervision as supervision
+import autocode_tool_containment as containment
 import autocode_util as util
 import autocode_verification_copy as copies
 import autocode_verify as verify
@@ -81,10 +83,30 @@ NATIVE_CHECK_HOST = (
     and os.environ.get("AUTOCODE_NATIVE_LINUX_BOUNDARY_TEST") == "1"
     and Path("/usr/bin/bwrap").is_file()
 ) and Path(_FIXED_GIT).is_file()
-requires_native_check_host = unittest.skipUnless(
-    NATIVE_CHECK_HOST,
-    "requires fixed Git and native Seatbelt or explicitly qualified Linux bubblewrap",
-)
+
+
+def requires_native_check_host(target):
+    if not NATIVE_CHECK_HOST:
+        return unittest.skip("requires fixed Git and native Seatbelt or explicitly qualified Linux bubblewrap")(target)
+    if isinstance(target, type):
+        original_setup_class = target.setUpClass
+
+        @classmethod
+        def setUpClass(cls):
+            if sys.platform == "darwin" and (problem := containment.sandbox_problem()):
+                raise unittest.SkipTest(problem)
+            original_setup_class()
+
+        target.setUpClass = setUpClass
+        return target
+
+    @functools.wraps(target)
+    def wrapped(self, *args, **kwargs):
+        if sys.platform == "darwin" and (problem := containment.sandbox_problem()):
+            self.skipTest(problem)
+        return target(self, *args, **kwargs)
+
+    return wrapped
 
 
 def _failed_check_attempt(run, attempt):

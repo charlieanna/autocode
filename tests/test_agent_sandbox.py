@@ -62,7 +62,13 @@ class PolicyTests(unittest.TestCase):
         writable, denied = self.policy()
         for name in (".aws", ".ssh", ".netrc", ".config/gcloud", ".kube", ".docker/config.json", ".gnupg"):
             self.assertIn(self.home / name, denied, name)
-        for path in (self.workspace, self.run_dir, Path("/tmp"), self.home / ".claude", self.home / ".cache"):
+        for path in (
+            self.workspace,
+            self.run_dir,
+            Path("/tmp").resolve(),
+            self.home / ".claude",
+            self.home / ".cache",
+        ):
             self.assertIn(path, writable, path)
         self.assertNotIn(self.home, writable)
         self.assertNotIn(self.home / ".bashrc", writable)
@@ -127,6 +133,21 @@ class PolicyTests(unittest.TestCase):
             agent_sandbox.wrap(
                 ["true"], workspace=self.workspace, run_dir=self.run_dir, provider="claude", platform="win32"
             )
+
+    def test_nested_seatbelt_on_live_macos_host_is_reported_unavailable(self):
+        failed = subprocess.CompletedProcess(
+            ["/usr/bin/sandbox-exec"], 71, "", "sandbox-exec: sandbox_apply: Operation not permitted\n"
+        )
+        agent_sandbox._seatbelt_problem.cache_clear()
+        self.addCleanup(agent_sandbox._seatbelt_problem.cache_clear)
+        with (
+            mock.patch.object(agent_sandbox.sys, "platform", "darwin"),
+            mock.patch.object(Path, "is_file", return_value=True),
+            mock.patch.object(agent_sandbox.subprocess, "run", return_value=failed),
+        ):
+            reason = agent_sandbox.problem({"engine": "opencode", "provider": "claude"})
+        self.assertIn("sandbox_apply: Operation not permitted", reason)
+        self.assertIn("exit 71", reason)
 
     def test_configure_saves_the_request_once_and_refuses_it_where_it_cannot_exist(self):
         state, settings = {}, {"engine": "opencode", "provider": "claude"}
