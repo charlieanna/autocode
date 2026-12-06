@@ -133,6 +133,16 @@ class CompletionGateProperties(unittest.TestCase):
         self.assertEqual(["C1"], admitted["unverified_criteria"])
         self.assertFalse(self.ready())
 
+    def test_a_retained_legacy_note_cache_does_not_reclassify_saved_results(self):
+        self.state["validation"].update(
+            notes=[],
+            unverified_criteria=["C1"],
+            unverified_source=["C1"],
+            unverified_ids=["C1"],
+            unverified_scope=["C1"],
+        )
+        self.assertFalse(self.ready())
+
     def test_unverified_matching_binds_only_the_complete_criterion_id(self):
         self.assertEqual([], completion_gate.unverified.named(["C1.1: unavailable"], ["C1"]))
         self.assertEqual([], completion_gate.unverified.named(["C1-extra: unavailable"], ["C1"]))

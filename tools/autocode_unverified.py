@@ -46,11 +46,16 @@ def named(entries: Any, criterion_ids: Any) -> list[str]:
     return [cid for cid in criterion_ids if isinstance(cid, str) and any(_matches_id(text, cid) for text in texts)]
 
 
+def _structured(validation: dict[str, Any]) -> bool:
+    # Older retained records may already contain notes synthesized from the mixed field.
+    return isinstance(validation.get("notes"), list) and "unverified_source" not in validation
+
+
 def normalize(validation: dict[str, Any], criterion_ids: Any) -> dict[str, Any]:
     """Record criterion status and retain caveats for both current and saved reports."""
     ordered = [str(cid) for cid in criterion_ids or [] if isinstance(cid, str) and cid]
     known = set(ordered)
-    if isinstance(validation.get("notes"), list):
+    if _structured(validation):
         pending = ids(validation, ordered)
         return {**validation, "unverified_criteria": pending, "unverified_ids": pending}
     entries = [str(entry) for entry in validation.get("unverified_criteria") or []]
@@ -77,7 +82,7 @@ def ids(validation: dict[str, Any] | None, criterion_ids: Any, *, include_unknow
     if not isinstance(validation, dict):
         return []
     ordered = [str(cid) for cid in criterion_ids or [] if isinstance(cid, str) and cid]
-    if isinstance(validation.get("notes"), list):
+    if _structured(validation):
         pending = {
             row["id"]
             for row in validation.get("criterion_results") or []
@@ -109,7 +114,7 @@ def notes(validation: dict[str, Any] | None, criterion_ids: Any = ()) -> list[st
     """Normalized caveat notes from ``validation`` that name no criterion ID."""
     if not isinstance(validation, dict):
         return []
-    if isinstance(validation.get("notes"), list):
+    if _structured(validation):
         return [item for item in validation["notes"] if isinstance(item, str) and item.strip()]
     entries = [str(entry) for entry in validation.get("unverified_criteria") or []]
     if isinstance(validation.get("unverified_notes"), list) and validation.get("unverified_source") == entries:
@@ -129,7 +134,7 @@ def conflicts(
         for row in validation.get("criterion_results") or []
         if isinstance(row, dict) and isinstance(row.get("id"), str)
     }
-    if isinstance(validation.get("notes"), list):
+    if _structured(validation):
         listed = validation.get("unverified_criteria") or []
         pending = set(ids(validation, ordered))
         invalid = [cid for cid in listed if cid not in pending]
