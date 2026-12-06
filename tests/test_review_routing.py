@@ -216,6 +216,341 @@ class PlanApprovalTests(unittest.TestCase):
         disclosures = [c for c in normalized["constraints"] if c.startswith(routing.POLICY_PREFIX)]
         self.assertEqual([routing.POLICY], disclosures)
 
+    def _apply_builder_change(self, state, *, content="print('hello')\n", tag="b1"):
+        import json
+
+        import autocode as runner
+        import autopilot
+
+        before = support.snapshot(self.root)
+        before_ref = str(self.run / f"{tag}.before.json")
+        support.atomic_json(before_ref, before)
+        (self.root / "greet.py").write_text(content, encoding="utf-8")
+        after = support.snapshot(self.root)
+        after_ref = str(self.run / f"{tag}.after.json")
+        support.atomic_json(after_ref, after)
+        events = self.run / f"{tag}.jsonl"
+        events.write_text(
+            json.dumps(
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "type": "command_execution",
+                        "id": "cmd1",
+                        "command": "true",
+                        "exit_code": 0,
+                        "aggregated_output": "ok",
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        out = self.run / f"{tag}.json"
+        out.write_text("{}", encoding="utf-8")
+        contract = state["goal_contract"]
+        if not state.get("current_task"):
+            state["current_task"] = {
+                "id": "task-1",
+                "kind": "implement",
+                "milestone_id": "M1",
+                "affected_paths": ["greet.py", "test_greeting.py"],
+                "acceptance_criteria": ["C1"],
+                "contract_hash": contract["hash"],
+                "contract_revision": contract["revision"],
+                "source_revision": before["revision"],
+            }
+        record = {
+            "stage": "builder",
+            "role": "builder",
+            "iteration": 1,
+            "pid": 103,
+            "output": str(out),
+            "events": str(events),
+            "changed_files": ["greet.py"],
+            "before_ref": before_ref,
+            "after_ref": after_ref,
+            "source_revision": after["revision"],
+            "contract_hash": contract["hash"],
+            "contract_revision": contract["revision"],
+            "task_id": state["current_task"]["id"],
+            "exit_code": 0,
+            "accounted": True,
+        }
+        value = {
+            "summary": "Implemented greeting",
+            "changed_files": ["greet.py"],
+            "commands_run": ["true"],
+            "evidence_refs": ["event:cmd1"],
+            "addressed_requirements": ["C1"],
+            "untested_behavior": [],
+            "recommended_checks": [],
+            "contract_revision": contract["revision"],
+            "contract_hash": contract["hash"],
+            "task_id": state["current_task"]["id"],
+            "deferred_backlog": [],
+            "user_request": {
+                "kind": "none",
+                "discovered": "",
+                "impact": "",
+                "decision_needed": "",
+                "options": [],
+                "proposed_delta": "",
+            },
+        }
+        autopilot.apply_build_result(runner, state, value, record, self.root, self.run)
+        return record
+
+    def test_ac2_the_builder_exit_records_the_tester_skip_once_under_combined_review_only(self):
+        expected_skip = [
+            {
+                "stage": "tester",
+                "after": "builder",
+                "reason": "combined review: review_checkpoint does the Tester job in one call, so no separate Tester launch",
+                "covered_by": ["review_checkpoint", "runner:regression_proof"],
+            }
+        ]
+        # Approved combined-review run records the skip once, even across two Builder reports.
+        self.state["settings"]["review_routing"] = "combined"
+        token = self.draft()
+        self.assertIn(routing.POLICY, self.state["goal_contract"]["body"]["constraints"])
+        lifecycle.approve(self.state, token)
+        self._apply_builder_change(self.state, content="print('v1')\n", tag="b1")
+        self.assertEqual("review_checkpoint", self.state["next_stage"])
+        self.assertEqual(expected_skip, self.state.get("stage_skips"))
+        self._apply_builder_change(self.state, content="print('v2')\n", tag="b2")
+        self.assertEqual("review_checkpoint", self.state["next_stage"])
+        self.assertEqual(expected_skip, self.state.get("stage_skips"))
+
+        # Reopened combined run (unapproved replacement draft) stops at PAUSED_WORKFLOW_APPROVAL with no skip.
+        self.state.pop("stage_skips", None)
+        self.draft()
+        with self.assertRaises(support.Paused) as paused:
+            self._apply_builder_change(self.state, content="print('v3')\n", tag="b3")
+        self.assertEqual("PAUSED_WORKFLOW_APPROVAL", paused.exception.status)
+        self.assertNotIn("stage_skips", self.state)
+
+        # Approved separate-review run routes to tester and writes no stage_skips key.
+        self.setUp()
+        self.state["settings"]["review_routing"] = "separate"
+        sep_token = self.draft()
+        lifecycle.approve(self.state, sep_token)
+        self._apply_builder_change(self.state, content="print('sep')\n", tag="b_sep")
+        self.assertEqual("tester", self.state["next_stage"])
+        self.assertNotIn("stage_skips", self.state)
+
+    def test_ac4_a_real_tester_launch_supersedes_the_recorded_skip(self):
+        import json
+
+        import autocode as runner
+        import autocode_run_view as run_view
+        from goal_fixtures import envelope
+
+        expected_skip = [
+            {
+                "stage": "tester",
+                "after": "builder",
+                "reason": "combined review: review_checkpoint does the Tester job in one call, so no separate Tester launch",
+                "covered_by": ["review_checkpoint", "runner:regression_proof"],
+            }
+        ]
+        self.state["settings"]["review_routing"] = "combined"
+        token = self.draft()
+        lifecycle.approve(self.state, token)
+        self._apply_builder_change(self.state, content="print('hello')\n", tag="b1")
+        self.assertEqual(expected_skip, self.state.get("stage_skips"))
+
+        events = self.run / "checkpoint.jsonl"
+        events.write_text(
+            json.dumps(
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "type": "command_execution",
+                        "id": "check",
+                        "command": "true",
+                        "exit_code": 0,
+                        "aggregated_output": "passed",
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        checkpoint_record = {
+            "stage": "review_checkpoint",
+            "role": "task_planner",
+            "iteration": 1,
+            "pid": 103,
+            "events": str(events),
+            "source_revision": support.snapshot(self.root)["revision"],
+            "changed_files": [],
+            "output": str(self.run / "checkpoint.json"),
+        }
+        common = envelope(self.state)
+        report = {
+            "validation": {
+                **common,
+                "verdict": "PASS",
+                "findings": [],
+                "checks_run": ["true"],
+                "unverified_criteria": [],
+                "checks": [{"command": "true", "exit_code": 0, "evidence_ref": "event:check"}],
+                "end_to_end_result": {
+                    "status": "PASS",
+                    "summary": "Independent execution",
+                    "evidence_refs": ["event:check"],
+                },
+                "criterion_results": [{"id": "C1", "status": "PASS", "evidence_refs": ["event:check"]}],
+            },
+            "decision": {
+                **common,
+                "status": "CONTINUE",
+                "acceptance_criteria": [
+                    {**c, "status": "verified", "evidence": "Independent event:check"}
+                    for c in self.state["acceptance_criteria"]
+                ],
+                "evidence": ["event:check"],
+                "next_objective": "Consult Tester on boundary",
+                "blocker": "",
+                "plan": ["Consult Tester"],
+                "affected_paths": [],
+                "agreed_limitations": [],
+                "next_task": {
+                    "kind": "validate",
+                    "milestone_id": "M1",
+                    "requirements": ["Print Hello, NAME"],
+                    "acceptance_criteria": ["C1"],
+                    "validation_plan": ["Run true"],
+                },
+            },
+            "consult_sol": {
+                "requested": True,
+                "question": "Check edge case",
+                "reason": "Need standalone Tester check",
+            },
+        }
+        runner.apply_result(self.state, "review_checkpoint", report, checkpoint_record, self.root, self.run)
+        self.assertTrue(self.state.get("targeted_consultation"))
+        self.assertEqual("tester", self.state["next_stage"])
+
+        self.state["stages"].append({"stage": "tester", "iteration": 2, "pid": 103})
+        self.state["next_stage"] = "review_completion"
+        shown = run_view.view(self.state)
+        decisions = shown["stage_decisions"]
+        tester_rows = [row for row in decisions if row["stage"] == "tester"]
+        self.assertEqual(1, len(tester_rows))
+        self.assertEqual("run", tester_rows[0]["decision"])
+        self.assertEqual(1, tester_rows[0]["launches"])
+        self.assertFalse(any(row["decision"] == "skip" for row in decisions))
+        self.assertEqual(expected_skip, self.state["stage_skips"])
+        tester_pipe = next(row for row in shown["pipeline"] if row["job"] == "tester")
+        self.assertEqual("ran", tester_pipe["state"])
+        self.assertIsNone(tester_pipe["reason"])
+
+    def test_ac5_a_resumed_run_keeps_its_planning_skips_and_gains_the_tester_skip(self):
+        import autocode_fast_lane as fast_lane
+        import autocode_run_view as run_view
+
+        expected_reason = (
+            "combined review: review_checkpoint does the Tester job in one call, so no separate Tester launch"
+        )
+        self.state["settings"]["review_routing"] = "combined"
+        token = self.draft()
+        lifecycle.approve(self.state, token)
+        self.state.pop("stage_skips", None)
+        self.state["planning"] = {"adaptive": {"approved_at": "draft_plan#fast_lane", "challenges": 0}}
+        self.state["stages"] = [
+            {"stage": stage, "iteration": 1, "pid": 103} for stage in ("requirements_gather", "draft_plan", "builder")
+        ]
+        self._apply_builder_change(self.state, content="print('resumed')\n", tag="b_resumed")
+        self.state["stages"].append({"stage": "review_checkpoint", "iteration": 1, "pid": 103})
+        decisions = run_view.view(self.state)["stage_decisions"]
+        self.assertEqual(
+            [
+                ("requirements_gather", "run"),
+                ("draft_plan", "run"),
+                ("review_plan", "skip"),
+                ("revise_plan", "skip"),
+                ("finalize_plan", "skip"),
+                ("builder", "run"),
+                ("tester", "skip"),
+                ("review_checkpoint", "run"),
+            ],
+            [(row["stage"], row["decision"]) for row in decisions],
+        )
+        for row in decisions[2:5]:
+            self.assertEqual(fast_lane.SKIP_TEXT, row["reason"])
+            self.assertEqual(["draft_plan", "person:approve_goal"], row["covered_by"])
+        tester_row = decisions[6]
+        self.assertEqual(expected_reason, tester_row["reason"])
+        self.assertEqual(["review_checkpoint", "runner:regression_proof"], tester_row["covered_by"])
+
+    def test_ac20_a_combined_review_run_finishes_with_the_tester_skip_row_in_its_status_view(self):
+        import os
+        import shutil
+        import subprocess
+        import tempfile
+
+        import autocode_taskrun as taskrun
+        import autocode_util as util
+
+        from tests.test_taskrun import BRIEF, FIXTURE_OPTIONS, HERE
+
+        temp = tempfile.TemporaryDirectory(prefix="combined-review-e2e-")
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        workspace = root / "project"
+        workspace.mkdir()
+        git = ["git", "-C", str(workspace), "-c", "user.name=T", "-c", "user.email=t@example.test"]
+        subprocess.run(["git", "init", "-q", str(workspace)], check=True)
+        subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "base"], check=True)
+        bindir = root / "bin"
+        bindir.mkdir()
+        shutil.copy2(HERE / "live_fixture_provider.py", bindir / "codex")
+        (bindir / "codex").chmod(0o755)
+        env = {
+            "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}",
+            "AUTOCODE_HOME": str(root / "registry"),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        run = taskrun.TaskRun.start(
+            workspace, BRIEF, options=(*FIXTURE_OPTIONS, "--review-routing", "combined"), env=env, timeout=300
+        )
+        view = run.status()
+        need = view["needs"] or {}
+        self.assertEqual("approve_plan", need.get("kind"), view["stop_reason"])
+        run.approve_plan(need["token"])
+        done = run.advance_until_input()
+        self.assertEqual("TASK_COMPLETE", done["status"], done.get("stop_reason"))
+        decisions = done["stage_decisions"]
+        review_runs = [
+            row["stage"]
+            for row in decisions
+            if row["decision"] == "run" and row["stage"] in ("tester", "review_checkpoint", "review_completion")
+        ]
+        self.assertEqual(["review_checkpoint"], review_runs)
+        expected_tester = {
+            "stage": "tester",
+            "job": "tester",
+            "label": "Tester",
+            "decision": "skip",
+            "reason": "combined review: review_checkpoint does the Tester job in one call, so no separate Tester launch",
+            "covered_by": ["review_checkpoint", "runner:regression_proof"],
+            "launches": 0,
+            "effort_choice": None,
+        }
+        stages = [row["stage"] for row in decisions]
+        self.assertIn("tester", stages)
+        tester_idx = stages.index("tester")
+        self.assertEqual(expected_tester, decisions[tester_idx])
+        self.assertLess(stages.index("builder"), tester_idx)
+        self.assertLess(tester_idx, stages.index("review_checkpoint"))
+        tester_pipe = next(row for row in done["pipeline"] if row["job"] == "tester")
+        self.assertEqual("ran", tester_pipe["state"])
+        saved = util.read(Path(done["run_dir"]) / "state.json")
+        self.assertEqual("PASS", saved["validation"]["verdict"])
+
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "supervised fake-provider flow requires supported Linux")
 class PublicCombinedRoutingTests(unittest.TestCase):
@@ -225,6 +560,8 @@ class PublicCombinedRoutingTests(unittest.TestCase):
     new_run_engine_args = ("--engine", "codex")
 
     def test_cli_approves_and_completes_with_one_combined_review_without_private_state_edits(self):
+        import json
+
         self.env["AUTOCODE_FIXTURE_MODE"] = "no-human"
         started = self.launch(["Build greeting", "--review-routing", "combined", "--chat"], 2, answers="CLI\nno\n")
         self.assertNotIn("unrecognized arguments", started.stderr)
@@ -242,6 +579,27 @@ class PublicCombinedRoutingTests(unittest.TestCase):
         ]
         self.assertEqual(["review_checkpoint"], reviews)
         self.assertEqual("PASS", state["validation"]["verdict"])
+        status_view = json.loads(self.launch(["--run-dir", str(run), "--status"], 0).stdout)["view"]
+        tester_skips = [
+            row for row in status_view["stage_decisions"] if row["stage"] == "tester" and row["decision"] == "skip"
+        ]
+        self.assertEqual(
+            [
+                {
+                    "stage": "tester",
+                    "job": "tester",
+                    "label": "Tester",
+                    "decision": "skip",
+                    "reason": "combined review: review_checkpoint does the Tester job in one call, so no separate Tester launch",
+                    "covered_by": ["review_checkpoint", "runner:regression_proof"],
+                    "launches": 0,
+                    "effort_choice": None,
+                }
+            ],
+            tester_skips,
+        )
+        tester_pipe = next(row for row in status_view["pipeline"] if row["job"] == "tester")
+        self.assertEqual("ran", tester_pipe["state"])
 
 
 import autocode_approval_provenance as provenance

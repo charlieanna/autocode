@@ -13,6 +13,11 @@ discussion itself, so nothing is planned or built; a saved compact bug-fix run l
   words and what covers its job (``covered_by``, in autocode_stage_policy's terms), placed after the stage
   that decided it.
 
+A skip comes from one of two saved sources, read in this order: the record the runner wrote as it passed the
+stage over (``stage_skips``: the Tester on a combined-review run, whose job ``review_checkpoint`` does in one
+call), then the planning, question and plan-only decisions ``_skips`` reconstructs for a run saved before that
+record existed. A stage in both is shown once, from the record, and a stage that later launched is shown as run.
+
 A copy of saved decisions, never a recomputation and never a new one: it changes no stage, grants nothing, and
 a decision the run did not save is not shown. Whole stages are not reused today, so no row says ``reuse``;
 reused evidence inside a stage (a regression baseline, a report repair's execution) stays in that stage's own
@@ -133,7 +138,24 @@ def view(state: RunState, *, liveness=None) -> list[dict]:
             copy.deepcopy(record["effort_choice"]) if isinstance(record.get("effort_choice"), dict) else None
         )
     pending: list[tuple[str, dict]] = []
-    for after, stage, reason, covered in _skips(state):
+    # The runner's own record (stage_skips) is read first. A record that is not a list, or an entry that is
+    # not a dict naming a string stage, is passed over.
+    saved = state.get("stage_skips")
+    entries = saved if isinstance(saved, list) else []
+    skips = [
+        *(
+            (
+                str(entry.get("after") or ""),
+                entry["stage"],
+                str(entry.get("reason") or ""),
+                tuple(str(item) for item in entry.get("covered_by") or []),
+            )
+            for entry in entries
+            if isinstance(entry, dict) and isinstance(entry.get("stage"), str)
+        ),
+        *_skips(state),
+    ]
+    for after, stage, reason, covered in skips:
         # A stage that launched ran, whatever a decision said earlier; one skip row per stage.
         if not any(row["stage"] == stage for row in rows) and not any(row["stage"] == stage for _, row in pending):
             pending.append((after, _row(state, stage, SKIP, reason=reason, covered_by=covered)))

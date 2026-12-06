@@ -104,6 +104,15 @@ class PlanOnlyCliTests(unittest.TestCase):
         for name in ("greet.py", "test_greet.py", "README.md"):
             self.assertFalse((Path(again["workspace"]) / name).exists(), name)
 
+    def test_accepting_a_plan_only_run_writes_no_stage_skips(self):
+        run = self.start("--plan-only")
+        need = run.status()["needs"] or {}
+        self.assertEqual("approve_plan", need.get("kind"))
+        accepted = run.approve_plan(need["token"])
+        self.assertEqual("TASK_COMPLETE", accepted["status"])
+        state = util.read(Path(accepted["run_dir"]) / "state.json")
+        self.assertNotIn("stage_skips", state)
+
     def test_a_full_run_still_builds_after_approval(self):
         run = self.start()
         need = run.status()["needs"]

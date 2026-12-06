@@ -598,7 +598,9 @@ def pipeline_section(view: dict | None) -> Section | None:
                 mark, style = "●", "panel-now"
         elif job in ran_jobs:
             mark, style = "✓", "panel-good"
-        elif job in skipped_jobs:
+        elif job in skipped_jobs and standing.get(job) in (None, "skipped"):
+            # Skipped as the pipeline rows read it: no rows (a view without ``pipeline``) keeps today's reading,
+            # and a job they read ``pending``, ``next`` or ``working`` keeps its plain mark.
             mark, style, skipped = "–", "dim", True
         else:
             mark, style = "·", "dim"

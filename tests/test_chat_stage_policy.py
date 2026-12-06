@@ -374,6 +374,59 @@ class PipelineTests(unittest.TestCase):
         older["routes"] = ROUTES
         self.assertEqual({"·"}, {mark for mark, _ in self.marks(older)})
 
+    def test_ac7_the_tester_job_is_never_skipped_while_the_checkpoint_is_next(self):
+        import autocode_run_view as run_view
+
+        skip = {
+            "stage": "tester",
+            "after": "builder",
+            "reason": "combined review: review_checkpoint does the Tester job in one call, so no separate Tester launch",
+            "covered_by": ["review_checkpoint", "runner:regression_proof"],
+        }
+        launched = [
+            {"stage": stage, "iteration": 1, "pid": 103}
+            for stage in ("requirements_gather", "draft_plan", "review_plan", "builder")
+        ]
+        base = {
+            "status": "RUNNING",
+            "settings": {
+                "review_routing": "combined",
+                "workflow": {"mode": "glm_first_v1", "approval_basis": "goal", "approval_event": {}},
+            },
+            "stages": launched,
+            "stage_skips": [skip],
+        }
+
+        def check(state, expected_state, expected_mark):
+            shown = run_view.view(state)
+            tester_row = next(row for row in shown["pipeline"] if row["job"] == "tester")
+            self.assertEqual(expected_state, tester_row["state"])
+            self.assertNotEqual("skipped", tester_row["state"])
+            self.assertIsNone(tester_row["reason"])
+            shown_with_routes = {**shown, "routes": ROUTES}
+            marks = dict((text.split(" · ")[0], mark) for mark, text in self.marks(shown_with_routes))
+            self.assertEqual(expected_mark, marks["Tester"])
+            self.assertNotEqual("–", marks["Tester"])
+
+        # (a) next_stage review_checkpoint and no active_stage
+        check({**base, "next_stage": "review_checkpoint"}, "next", "●")
+        # (b) prepared active_stage slot (no pid)
+        check(
+            {**base, "next_stage": "review_checkpoint", "active_stage": {"stage": "review_checkpoint", "iteration": 1}},
+            "pending",
+            "·",
+        )
+        # (c) launched checkpoint
+        check(
+            {
+                **base,
+                "status": "TASK_COMPLETE",
+                "stages": [*launched, {"stage": "review_checkpoint", "iteration": 1, "pid": 103}],
+            },
+            "ran",
+            "✓",
+        )
+
 
 class DecisionDetailsTests(unittest.TestCase):
     def test_details_list_what_ran_and_what_was_skipped_with_why_and_what_covers_it(self):

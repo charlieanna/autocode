@@ -669,7 +669,7 @@ def retained_validated_candidate(state: RunState, value, record, workspace):
 def recover_retained_candidate(state: RunState, workspace, *, bound_only=False):
     """Compatibility entry point for saved candidate recovery."""
     return retained_recovery.recover(
-        state, workspace, bound_only=bound_only, snapshot=support.snapshot, review_stage=workflow.review_stage
+        state, workspace, bound_only=bound_only, snapshot=support.snapshot, review_stage=workflow.builder_review_stage
     )
 
 
@@ -709,7 +709,7 @@ def apply_build_result(runtime, state: RunState, value, record, workspace, run_d
                     **retained,
                 }
             )
-            state["next_stage"] = workflow.review_stage(state)
+            state["next_stage"] = workflow.builder_review_stage(state)
             return
         fresh = retained_work.fresh_candidate(
             state, record, source_scope.snapshot(workspace, state, base_snapshot=support.snapshot)["revision"]
@@ -731,7 +731,7 @@ def apply_build_result(runtime, state: RunState, value, record, workspace, run_d
                     **fresh,
                 }
             )
-            state["next_stage"] = workflow.review_stage(state)
+            state["next_stage"] = workflow.builder_review_stage(state)
             return
         state["no_progress_batches"] = state.get("no_progress_batches", 0) + 1
         if cast(dict, state.get("current_task", {})).get("kind") == "implement":
@@ -753,6 +753,7 @@ def apply_build_result(runtime, state: RunState, value, record, workspace, run_d
         )
     else:
         state["no_progress_batches"] = 0
+    workflow.builder_review_stage(state)
     if workflow.final_only(state):
         workflow.apply_implementation(runtime, state, value, record, workspace, run_dir)
 

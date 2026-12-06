@@ -11,6 +11,14 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Added
 
+- **A combined-review run says which call did the validation (#4552, PR 1).** With `--review-routing combined`, the
+  Builder's exit saves a `tester` skip in the run's `stage_skips` record as it hands the work to
+  `review_checkpoint`, so `stage_decisions` lists the Tester as skipped after the Builder and before the
+  checkpoint, naming `review_checkpoint` and the runner regression proof as what covers its job. The Tester job of
+  the `pipeline` strip still reads `ran` once the checkpoint launched, and is never read or drawn skipped while
+  the checkpoint is next. A real `tester` launch after a targeted consultation is shown as run over the skip, and
+  the recorded skips merge per stage with the ones reconstructed for a run saved by an earlier version. Which stage
+  runs next does not change.
 - **First-Go and ignored-generated-source verification in `autocode verify` and the proof engine (#4514, #4516, #4519).** First-Go baseline qualification now accepts regular executable (`100755`) tracked files and tracked `vendor/` directories in the base inventory, keeps other-language dependency directories (`node_modules`, `.venv`, `venv`) out of `base_with_tests` when the base has no Go project, detects and measures nested Go modules (`svc/go.mod`, including `go test -coverprofile` under `cd <pkg> && ...` and absent `<pkg>/` directories on base), credits `not_run_on_base` tests only when collected diff coverage executes changed product lines (checking multi-test first-Go packages per test), drops base collection/no-project `[build failed]` placeholders from `already_failing`, and keeps changed tests that fail to load on both copies because of omitted gitignored generated files (`_version.py`) under `unverified` (naming the omitted files) rather than counting them as defects.
 - **Stopped workflow jobs with a model route question (`needs.kind` `retry_job` with `needs.route`) are answered through `agent-step answer` and MCP `autocode_respond` (#4523).** When a workflow job such as the spec-first acceptance-test writer, Design Reviewer or stuck-stage Investigator pauses with `needs.route`, the summary now exposes `needs.job_retry_token` as `token` (`token_variable`: `AUTOCODE_JOB_RETRY_TOKEN`), `agent-step answer` accepts `--job-retry-token` (and `-` reads `AUTOCODE_JOB_RETRY_TOKEN`), and answering `route-ROLE` calls `TaskRun.assign_model` and retries the stopped job in the background under the rotated retry token while keeping unrouted `retry_job` stops person-owned.
 - A run AutoCode ended itself resumes with `--resume-paused` once the AutoCode code or the project's files
