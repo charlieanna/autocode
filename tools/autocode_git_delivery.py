@@ -67,6 +67,24 @@ def git(workspace, *args, env=None, data=None):
         return output.read()
 
 
+def _delivered_intact(workspace, receipt, spec, current) -> bool:
+    """Whether ``receipt`` is a committed delivery of ``spec`` in ``workspace`` whose commit, parent, tree,
+    clean index and source contents still match ``current`` (``source_paths`` is scope metadata)."""
+    delivered = receipt.get("delivered_source")
+    return bool(
+        isinstance(delivered, dict)
+        and receipt.get("phase") == "committed"
+        and receipt.get("workspace") == str(Path(workspace).resolve())
+        and receipt.get("spec") == spec
+        and all(delivered.get(key) == current.get(key) for key in ("head", "files", "revision"))
+        and receipt.get("commit") == current["head"]
+        and git(workspace, "rev-parse", "HEAD^", "HEAD^{tree}").decode().splitlines()
+        == [receipt["parent"], receipt["tree"]]
+        and trees.tree_files(workspace, current["head"]) == trees.content_files(current)
+        and not git(workspace, "diff", "--cached", "--name-only", "-z")
+    )
+
+
 def ready(state: RunState, current):
     """Completion needs the exact delivered commit, tree, plan and unchanged source."""
     try:
@@ -80,16 +98,9 @@ def ready(state: RunState, current):
         receipt = util.read(path)
         return bool(
             contracts.approved(state)
-            and receipt.get("phase") == "committed"
             and receipt.get("contract_hash") == cast(dict, state["goal_contract"])["hash"]
-            and receipt.get("workspace") == str(Path(state["workspace"]).resolve())
-            and receipt.get("spec") == spec
-            and receipt.get("delivered_source") == current
-            and saved.get("commit") == receipt.get("commit") == current["head"]
-            and git(state["workspace"], "rev-parse", "HEAD^", "HEAD^{tree}").decode().splitlines()
-            == [receipt["parent"], receipt["tree"]]
-            and trees.tree_files(state["workspace"], current["head"]) == trees.content_files(current)
-            and not git(state["workspace"], "diff", "--cached", "--name-only", "-z")
+            and saved.get("commit") == receipt.get("commit")
+            and _delivered_intact(state["workspace"], receipt, spec, current)
         )
     except (OSError, ValueError, KeyError, TypeError):
         return False
@@ -264,20 +275,13 @@ def _recorded_follow_up(state: RunState, workspace, receipt, current):
 
 
 def _rebound(state: RunState, workspace, path, receipt, spec, current):
-    """The committed receipt bound to a plan revised after delivery, when the revision kept the delivery and
-    HEAD is still exactly the delivered, tested commit; else the refusal. A live run revised only its
-    verification commands after delivery, and every resume paused at the completion gate on the old hash."""
+    """The committed receipt bound to a plan revised after delivery, when the revision kept the delivery,
+    the delivered diff stays within the revised scope, and HEAD is still the delivered commit; else refusal."""
     try:
-        same = (
-            receipt.get("phase") == "committed"
-            and receipt.get("spec") == spec
-            and receipt.get("workspace") == str(Path(workspace).resolve())
-            and receipt.get("delivered_source") == current
-            and receipt.get("commit") == current["head"]
-            and git(workspace, "rev-parse", "HEAD^", "HEAD^{tree}").decode().splitlines()
-            == [receipt["parent"], receipt["tree"]]
-            and trees.tree_files(workspace, current["head"]) == trees.content_files(current)
-            and not git(workspace, "diff", "--cached", "--name-only", "-z")
+        files = trees.content_files(current)
+        parents = {receipt["parent"], *([state["base_commit"]] if state.get("base_commit") else [])}
+        same = _delivered_intact(workspace, receipt, spec, current) and all(
+            _changed_in_scope(state, workspace, trees.tree_files(workspace, parent), files) for parent in parents
         )
     except (OSError, ValueError, KeyError, TypeError):
         same = False
@@ -286,6 +290,7 @@ def _rebound(state: RunState, workspace, path, receipt, spec, current):
     rebound = {
         **receipt,
         "contract_hash": cast(dict, state["goal_contract"])["hash"],
+        "delivered_source": current,
         "rebound_from": [*(receipt.get("rebound_from") or []), receipt.get("contract_hash")],
     }
     util.atomic_json(path, rebound)
@@ -315,13 +320,20 @@ def prepare(state: RunState, workspace, current):
         raise ValueError("Git delivery receipt must not be a symlink")
     if path.exists():
         receipt = util.read(path)
-        if receipt.get("contract_hash") != cast(dict, state["goal_contract"])["hash"] or receipt.get("spec") != spec:
+        contract_hash = cast(dict, state["goal_contract"])["hash"]
+        rebound_now = receipt.get("contract_hash") != contract_hash or receipt.get("spec") != spec
+        if rebound_now:
             receipt = _rebound(state, workspace, path, receipt, spec, current)
         if receipt.get("phase") != "committed":
             raise ValueError("A prior Git delivery is uncertain; inspect its receipt and Git state before retrying")
         state["git_delivery"] = {"commit": receipt["commit"], "receipt_sha256": util.file_hash(path)}
         if ready(state, current):
-            return (state.get("validation") or {}).get("source_revision") != current["revision"]
+            validation = state.get("validation") or {}
+            return (
+                rebound_now
+                or validation.get("source_revision") != current["revision"]
+                or validation.get("contract_hash", contract_hash) != contract_hash
+            )
         reconciled = _recorded_follow_up(state, workspace, receipt, current)
         if reconciled is None:
             raise ValueError("Source, index or Git HEAD changed after delivery; reconcile before completion")
