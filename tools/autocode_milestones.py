@@ -360,7 +360,7 @@ def _functional_evidence_ready(state: RunState, current):
         and all(c["exit_code"] == 0 for c in val["checks"])
         and not any(f.get("blocking", True) or f["severity"] in ("critical", "high") for f in val.get("findings", []))
         and not ledger_blocking
-        and (not unverified.named(val.get("unverified_criteria"), sorted(required)) or human_only_gap)
+        and (not unverified.ids(val, sorted(required)) or human_only_gap)
         and all(
             (results.get(cid, {}).get("status") == "PASS" or (human_only_gap and cid == human_ids[0]))
             and results[cid].get("evidence_refs")

@@ -810,6 +810,7 @@ def apply_review_result(runtime, state: RunState, stage, value, record, workspac
     known = {c["id"] for c in state["acceptance_criteria"]}
     if len(ids) != len(set(ids)) or not set(ids) <= known:
         raise ValueError("Validator criterion results must use unique approved IDs")
+    completion_gate.unverified.admit(state, value)
     for ref in refs:
         if ref.startswith("event:"):
             event_id = ref.split(":", 1)[1]
@@ -826,18 +827,11 @@ def apply_review_result(runtime, state: RunState, stage, value, record, workspac
     pins = support.evidence_hashes(refs, workspace, run_dir) if refs else {}
     if stage == "tester":
         rework_policy.require_owned(pins, state, record, workspace, run_dir)
-    validation = {
-        **value,
-        "evidence_hashes": pins,
-        "criteria_revision": state["criteria_revision"],
-        "source_revision": record["source_revision"],
-        "output": record["output"],
-        "reviewer_role": record.get("role", stage),
-    }
+    validation = completion_gate.unverified.admit(state, value, pins, record, stage)
     # A Builder self-check, or a saved run from before goal contracts, reviews without one.
     criteria = ((state.get("goal_contract") or {}).get("body") or {}).get("acceptance_criteria") or []
     human_pending = modern and any(
-        goals.human_only_pending_validation(state, value, c["id"]) for c in criteria if c["human_review"]
+        goals.human_only_pending_validation(state, validation, c["id"]) for c in criteria if c["human_review"]
     )
     progressive_pass = progressive_state.enabled(state) and any(
         row["status"] == "PASS" for row in value.get("criterion_results", [])
@@ -849,7 +843,7 @@ def apply_review_result(runtime, state: RunState, stage, value, record, workspac
         # Only a contract with human criteria has a review receipt to look up; the gate itself returns
         # when there are none, and missing_human_reviews reads a sealed contract.
         human_review_flow.require_human_pending_proof(
-            criteria, value, human_pending, bool(goals.missing_human_reviews(state))
+            criteria, validation, human_pending, bool(goals.missing_human_reviews(state))
         )
     native = getattr(runtime, "native_calls", None)
     native_execution = native.verification_execution(state, record) if native is not None else None

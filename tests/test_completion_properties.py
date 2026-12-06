@@ -93,19 +93,58 @@ class CompletionGateProperties(unittest.TestCase):
 
     def test_a_note_naming_no_criterion_does_not_refuse_a_passing_validation(self):
         # A Tester records a tool it could not run in unverified_criteria (#4557); every criterion still passed.
-        self.state["validation"]["unverified_criteria"] = [
-            "Integration tests could not run here: the toolchain fails to link, as on the parent commit."
-        ]
-        self.assertTrue(self.ready())
+        for entry in (
+            "Integration tests could not run here: the toolchain fails to link, as on the parent commit.",
+            "Linker flag -C1, C1-debug, sub-C1, pkg.C1 or C1.json could not run on this host.",
+        ):
+            with self.subTest(entry=entry):
+                self.state["validation"]["unverified_criteria"] = [entry]
+                self.assertTrue(self.ready())
 
     def test_an_unverified_entry_naming_a_criterion_refuses_and_the_reason_names_it(self):
-        for entry in ("C1", "C1: the device was unavailable", "Could not run C1 on this host"):
+        for entry in (
+            "C1",
+            "C1: the device was unavailable",
+            "Could not run C1 on this host",
+            "Could not run C1.",
+            "(C1) device unavailable",
+        ):
             with self.subTest(entry=entry):
                 self.state["validation"]["unverified_criteria"] = [entry]
                 self.assertFalse(self.ready())
                 reason = completion_gate.rejection(self.state)
                 self.assertIn("lists C1 as unverified", reason)
                 self.assertIn("kind=validate", reason)
+
+    def test_unverified_matching_binds_only_the_complete_criterion_id(self):
+        self.assertEqual([], completion_gate.unverified.named(["C1.1: unavailable"], ["C1"]))
+        self.assertEqual([], completion_gate.unverified.named(["C1-extra: unavailable"], ["C1"]))
+        ids = ("C1", "C1-extra", "C1.1", "C1.1.2", "AC1", "AC10", "AC-1", "AC-10", "AC-1-retry")
+        criteria = [
+            {"id": cid, "criterion": f"Holds for {cid}", "status": "verified", "evidence": str(self.evidence)}
+            for cid in ids
+        ]
+        self.state["acceptance_criteria"] = criteria
+        self.state["criteria_revision"] = s.digest(s.criteria_definition(criteria))
+        self.state["validation"]["criteria_revision"] = self.state["criteria_revision"]
+        self.state["validation"]["criterion_results"] = [
+            {"id": cid, "status": "PASS", "evidence_refs": [str(self.evidence)]} for cid in ids
+        ]
+        self.decision["acceptance_criteria"] = copy.deepcopy(criteria)
+        for entry, expected in (
+            ("C1.1: unavailable", "C1.1"),
+            ("C1-extra: unavailable", "C1-extra"),
+            ("AC10: device unavailable", "AC10"),
+            ("AC-10: device unavailable", "AC-10"),
+            ("AC-1-retry: device unavailable", "AC-1-retry"),
+            ("Could not verify AC-1.", "AC-1"),
+            ("C1.1.2: device unavailable", "C1.1.2"),
+            ("Could not verify C1.1.", "C1.1"),
+        ):
+            with self.subTest(entry=entry):
+                self.state["validation"]["unverified_criteria"] = [entry]
+                self.assertFalse(self.ready())
+                self.assertIn(f"lists {expected} as unverified", completion_gate.rejection(self.state))
 
     def test_a_refusal_names_failed_checks_and_severe_findings(self):
         self.state["validation"]["checks"] = [{"command": "make test", "exit_code": 2}]

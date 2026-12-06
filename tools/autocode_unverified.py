@@ -1,20 +1,146 @@
-"""Which approved criteria a validation's ``unverified_criteria`` names (#4557).
+"""Normalized unverified criterion IDs and caveat notes on a validation record (#4557).
 
-A Tester records there a criterion it could not verify ("C1", "C1: no device on this host") and also a
-tool it could not run that touches no criterion, as its prompt asks for a missing tool. The completion
-and milestone gates read this one answer: a criterion an entry names by its ID stays unverified and
-blocks; a note naming none is kept on the validation record, shown with it, and blocks nothing when
-every criterion passed with evidence.
+Gaps on approved criteria belong in ``criterion_results`` (``NOT_VERIFIED`` / ``UNVERIFIED``) and as exact
+approved IDs in ``unverified_criteria``; tool caveats that affect no criterion belong in ``notes``. Arriving
+reports are checked for contradictions so an unverified criterion cannot disappear behind a ``PASS``, and older
+mixed entries are normalized once using full criterion-ID boundaries (``[A-Za-z0-9_.-]``) for milestones,
+completion, refusal messages, and ``autocode_human_review_flow`` alike.
 """
 
+from __future__ import annotations
+
 import re
+from typing import Any
 
 
-def named(entries, criterion_ids) -> list[str]:
-    """The IDs in ``criterion_ids``, in that order, that any entry names as a whole word."""
+def _matches_id(text: str, cid: str) -> bool:
+    return bool(cid) and bool(
+        re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(cid)}(?![A-Za-z0-9_]|[.-]+[A-Za-z0-9_])", text)
+    )
+
+
+def _unknown_family_ids(texts: list[str], criterion_ids: list[str], known: set[str]) -> list[str]:
+    prefixes = sorted(
+        {m.group(0) for cid in criterion_ids if (m := re.match(r"[A-Za-z_]+", str(cid)))},
+        key=len,
+        reverse=True,
+    )
+    if not prefixes:
+        return []
+    pattern = re.compile(
+        r"(?<![A-Za-z0-9_.-])(?:"
+        + "|".join(map(re.escape, prefixes))
+        + r")\d+(?:[._-][A-Za-z0-9_]+)*(?![A-Za-z0-9_]|[.-]+[A-Za-z0-9_])"
+    )
+    found: list[str] = []
+    for text in texts:
+        for token in pattern.findall(text):
+            if token not in known and token not in found:
+                found.append(token)
+    return found
+
+
+def named(entries: Any, criterion_ids: Any) -> list[str]:
+    """The IDs in ``criterion_ids``, in that order, that any entry names as a complete criterion ID."""
     texts = [str(entry) for entry in entries or []]
-    return [
-        cid
-        for cid in criterion_ids
-        if any(re.search(rf"(?<![A-Za-z0-9_]){re.escape(cid)}(?![A-Za-z0-9_])", text) for text in texts)
+    return [cid for cid in criterion_ids if isinstance(cid, str) and any(_matches_id(text, cid) for text in texts)]
+
+
+def normalize(validation: dict[str, Any], criterion_ids: Any) -> dict[str, Any]:
+    """Return ``validation`` with ``unverified_ids`` and ``notes`` normalized once."""
+    ordered = [str(cid) for cid in criterion_ids or [] if isinstance(cid, str) and cid]
+    known = set(ordered)
+    entries = [str(entry) for entry in validation.get("unverified_criteria") or []]
+    matched = named(entries, ordered)
+    unknown = _unknown_family_ids(entries, ordered, known)
+    explicit_notes = [str(item) for item in validation.get("notes") or [] if str(item).strip()]
+    caveat_notes = [
+        entry
+        for entry in entries
+        if entry.strip()
+        and not any(_matches_id(entry, cid) for cid in ordered)
+        and not _unknown_family_ids([entry], ordered, known)
     ]
+    return {
+        **validation,
+        "unverified_ids": [*matched, *unknown],
+        "unverified_scope": ordered,
+        "notes": list(dict.fromkeys([*explicit_notes, *caveat_notes])),
+    }
+
+
+def ids(validation: dict[str, Any] | None, criterion_ids: Any, *, include_unknown: bool = False) -> list[str]:
+    """Normalized unverified criterion IDs for ``criterion_ids``."""
+    if not isinstance(validation, dict):
+        return []
+    ordered = [str(cid) for cid in criterion_ids or [] if isinstance(cid, str) and cid]
+    known = set(ordered)
+    saved_ids = validation.get("unverified_ids")
+    saved_scope = validation.get("unverified_scope")
+    if isinstance(saved_ids, list) and isinstance(saved_scope, list) and known <= set(saved_scope):
+        pool = [str(cid) for cid in saved_ids]
+        scope_set = set(saved_scope)
+    else:
+        pool = normalize(validation, ordered)["unverified_ids"]
+        scope_set = known
+    approved = [cid for cid in ordered if cid in set(pool)]
+    if not include_unknown:
+        return approved
+    return [*approved, *(cid for cid in pool if cid not in scope_set)]
+
+
+def notes(validation: dict[str, Any] | None, criterion_ids: Any = ()) -> list[str]:
+    """Normalized caveat notes from ``validation`` that name no criterion ID."""
+    if not isinstance(validation, dict):
+        return []
+    if isinstance(validation.get("notes"), list) and isinstance(validation.get("unverified_ids"), list):
+        return [str(item) for item in validation["notes"] if str(item).strip()]
+    return normalize(validation, criterion_ids)["notes"]
+
+
+def conflicts(
+    validation: dict[str, Any],
+    criterion_ids: Any,
+    human_ids: set[str] | frozenset[str] = frozenset(),
+) -> list[str]:
+    """Contradictions in an arriving report where a PASS criterion is also listed as unverified."""
+    ordered = [str(cid) for cid in criterion_ids or [] if isinstance(cid, str) and cid]
+    results = {
+        str(row["id"]): row.get("status")
+        for row in validation.get("criterion_results") or []
+        if isinstance(row, dict) and isinstance(row.get("id"), str)
+    }
+    listed = named(validation.get("unverified_criteria"), ordered)
+    masked = [cid for cid in listed if cid not in human_ids and results.get(cid) == "PASS"]
+    if not masked:
+        return []
+    return [
+        f"Validation marks {', '.join(masked)} PASS in criterion_results while listing them in "
+        "unverified_criteria; report unverified criteria as NOT_VERIFIED in criterion_results and put tool "
+        "caveats that affect no criterion in notes"
+    ]
+
+
+def admit(
+    state: Any,
+    validation: dict[str, Any],
+    pins: dict[str, Any] | None = None,
+    record: dict[str, Any] | None = None,
+    stage: str | None = None,
+) -> dict[str, Any]:
+    """Validate arriving ``validation`` against ``state``'s criteria and normalize it once."""
+    ordered = [c["id"] for c in state.get("acceptance_criteria") or []]
+    criteria = ((state.get("goal_contract") or {}).get("body") or {}).get("acceptance_criteria") or []
+    human = {c["id"] for c in criteria if isinstance(c, dict) and c.get("human_review")}
+    if found := conflicts(validation, ordered, human):
+        raise ValueError("; ".join(found))
+    if record is not None:
+        validation = {
+            **validation,
+            "evidence_hashes": pins or {},
+            "criteria_revision": state["criteria_revision"],
+            "source_revision": record["source_revision"],
+            "output": record["output"],
+            "reviewer_role": record.get("role", stage),
+        }
+    return normalize(validation, ordered)

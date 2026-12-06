@@ -133,9 +133,7 @@ def _validation_causes(state: RunState, validation) -> list[str]:
     """What still blocks completion in a validation that passes every criterion, in words (#4557): the
     bare refusal left the Completion Owner, and then the person, unable to tell what to fix."""
     causes = []
-    ids = unverified.named(
-        validation.get("unverified_criteria"), [row["id"] for row in state.get("acceptance_criteria", [])]
-    )
+    ids = unverified.ids(validation, [row["id"] for row in state.get("acceptance_criteria", [])])
     if ids:
         causes.append(
             f"The latest validation lists {', '.join(ids)} as unverified although it passes them; request "
@@ -313,7 +311,7 @@ def logical_completion_ready(
     if not human_only_gap and any(r["status"] != "PASS" or not r["evidence_refs"] for r in outcomes):
         return False
     if any(c["exit_code"] != 0 for c in sol["checks"]) or (
-        unverified.named(sol.get("unverified_criteria"), [c["id"] for c in criteria]) and not human_only_gap
+        unverified.ids(sol, [c["id"] for c in criteria]) and not human_only_gap
     ):
         return False
     return not any(f["severity"] in ("critical", "high") for f in sol.get("findings", []))
