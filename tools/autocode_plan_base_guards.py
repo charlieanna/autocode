@@ -26,7 +26,6 @@ nothing, and the regression proof decides as before.
 
 from __future__ import annotations
 
-import re
 import shutil
 import subprocess
 import tempfile
@@ -64,13 +63,13 @@ ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError, Unicode
 _ANSWERS: dict[tuple, list[dict]] = {}
 
 
-def _defines(text: str, name: str) -> bool:
-    return re.search(rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])", text) is not None
-
-
 def guards(body) -> list[dict]:
-    """The plan's guards that name one exact test (not a command, not a title)."""
-    return [case for case in test_cases.plan_cases(body) if case.get("kind") == "preserve" and case.get("test_name")]
+    """The plan's guards that name an explicit test selector (not a command, not a free-text title)."""
+    return [
+        case
+        for case in test_cases.plan_cases(body)
+        if case.get("kind") == "preserve" and test_cases.source_target(case)[2]
+    ]
 
 
 def original_test_files(workspace, base, names=None) -> dict[str, str]:
@@ -151,7 +150,7 @@ def observe(state: RunState, body) -> list[dict]:
     if not base:
         return []
     base = str(base)
-    key = (str(workspace), base, tuple((case["id"], case["test_name"]) for case in cases))
+    key = (str(workspace), base, tuple((case["id"], case.get("test_name") or case.get("title")) for case in cases))
     if key not in _ANSWERS:
         runner_check.report_progress("Checking planned guard tests on base", phase="plan_base_guards")
         try:
@@ -162,10 +161,10 @@ def observe(state: RunState, body) -> list[dict]:
 
 
 def _observe(state: RunState, workspace: Path, base: str, cases: list[dict]) -> list[dict]:
-    texts = original_test_files(workspace, base, names=[case["test_name"] for case in cases])
+    texts = original_test_files(workspace, base, names=[test_cases.source_target(case)[2] for case in cases])
     defined = {}
     for case in cases:
-        files = sorted(path for path, text in texts.items() if _defines(text, case["test_name"]))
+        files = sorted(path for path, text in texts.items() if test_cases.file_defines_case(case, path, text))
         if files:
             defined[case["id"]] = files
     if not defined:
@@ -182,12 +181,13 @@ def _observe(state: RunState, workspace: Path, base: str, cases: list[dict]) -> 
     found = []
     for case in named:
         cid = case["id"]
+        label = str(case.get("test_name") or case.get("title") or "")
         if skipped[cid] and not passed[cid] and not failed[cid]:
             # #4459: a test this host skips (no systemd, no SSH server, another OS) can never pass here.
             found.append(
                 {
                     "id": cid,
-                    "test": case["test_name"],
+                    "test": label,
                     "skipped": skipped[cid],
                     "detail": f"`{run['command']}` on this host skips {', '.join(skipped[cid])} (output {run['output']})",
                 }
@@ -196,7 +196,7 @@ def _observe(state: RunState, workspace: Path, base: str, cases: list[dict]) -> 
             found.append(
                 {
                     "id": cid,
-                    "test": case["test_name"],
+                    "test": label,
                     "failed": failed[cid],
                     "detail": (
                         f"`{run['command']}` on the original code ({base[:12]}) fails {', '.join(failed[cid])} "
