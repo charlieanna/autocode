@@ -173,14 +173,11 @@ class BoundaryTests(unittest.TestCase):
             self.assertIn("write_denied", proc.stdout)
             self.assertFalse(probe_write.exists())
 
-    def test_gitignore_aware_ruff_succeeds_in_contained_task_worktree_check_replay(self):
+    def test_ancestor_walking_check_succeeds_in_contained_task_worktree_check_replay(self):
         import shutil
 
         import autocode_check_replay as check_replay
 
-        ruff_bin = shutil.which("ruff") or str(Path(sys.executable).with_name("ruff"))
-        if not Path(ruff_bin).is_file():
-            self.skipTest("ruff not installed in test environment")
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         project = Path(temporary.name).resolve() / "project"
@@ -203,7 +200,15 @@ class BoundaryTests(unittest.TestCase):
         rev = git("rev-parse", "HEAD", cwd=worktree)
         run_dir = worktree / ".autocode" / "runs" / "r1"
         run_dir.mkdir(parents=True)
-        command = f"{shlex.quote(ruff_bin)} check pkg/ tests/"
+        walker = (
+            "from pathlib import Path; "
+            "parents = [Path.cwd(), *Path.cwd().parents]; "
+            "seen = [p / name for p in parents for name in ('.git', '.gitignore', 'pyproject.toml') "
+            "if (p / name).exists()]; "
+            f"assert all(not p.is_relative_to(Path({str(project)!r})) for p in parents), parents; "
+            "assert not any(p.name == 'pyproject.toml' for p in seen), seen"
+        )
+        command = f"{shlex.quote(sys.executable)} -c {shlex.quote(walker)}"
         checks = [{"command": command, "exit_code": 0, "evidence_ref": "event:1"}]
         record = {"output": str(run_dir / "tester-01.json"), "source_revision": rev}
         result = check_replay.replay(checks, worktree, run_dir, record, verify.scratch_run)
