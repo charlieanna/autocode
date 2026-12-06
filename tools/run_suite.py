@@ -99,7 +99,6 @@ from pathlib import Path
 
 import ci_failure_signatures
 import ci_test_selection
-import psutil
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parent
@@ -569,12 +568,21 @@ def _run_bounded(command: list[str], environment: dict, timeout: float) -> tuple
 
 def _descendant_pids(pid: int) -> set[tuple[int, int | None]]:
     found: set[tuple[int, int | None]] = set()
-    with contextlib.suppress(psutil.Error, OSError):
-        for child in psutil.Process(pid).children(recursive=True):
-            pgid = None
-            with contextlib.suppress(OSError):
-                pgid = os.getpgid(child.pid)
-            found.add((child.pid, pgid))
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        table = subprocess.run(["ps", "-eo", "pid=,ppid=,pgid="], capture_output=True, text=True, timeout=5).stdout
+        children: dict[int, list[tuple[int, int | None]]] = {}
+        for line in table.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+                cpid, ppid = int(parts[0]), int(parts[1])
+                pgid = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else None
+                children.setdefault(ppid, []).append((cpid, pgid))
+        queue = [pid]
+        while queue:
+            for cpid, pgid in children.get(queue.pop(), ()):
+                if (cpid, pgid) not in found:
+                    found.add((cpid, pgid))
+                    queue.append(cpid)
     return found
 
 
