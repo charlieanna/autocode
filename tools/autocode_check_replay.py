@@ -683,14 +683,14 @@ def replay(
         row = failed[0]
         if row.get("phase") == "baseline":
             detail = row.get("source_uncertain") or row.get("error") or row.get("tail")
-            failure = PlannedCheckFailure(
+            baseline_failure = PlannedCheckFailure(
                 f"Approved baseline check `{row['command']}` expected exit {row['expected_exit']}. "
                 f"The runner observed exit {row.get('exit_code')} without establishing that expectation. "
                 + (f"{detail}\n" if detail else "")
                 + f"Replay summary: {out / 'replay.json'}."
             )
-            failure.command, failure.tail = row["command"], row["tail"]
-            raise failure
+            baseline_failure.command, baseline_failure.tail = row["command"], row["tail"]
+            raise baseline_failure
         what = _outcome(row, timeout)
         planned = row.get("evidence_ref") in ("approved-plan", "approved-repeat")
         error_type = PlannedCheckFailure if planned else ReportedCheckFailure
