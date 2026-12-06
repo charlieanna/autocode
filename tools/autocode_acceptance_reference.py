@@ -181,6 +181,7 @@ def collect(state: RunState, workspace, run_dir, out, selected, files, command=N
             "original-reference",
             timeout=verify.DEFAULT_TIMEOUT,
             source_workspace=workspace,
+            source_run_dir=run_dir,
         )
         after_inputs = launch_inputs.guard(state, workspace, run_dir)
         if before != source_scope.snapshot(workspace, state) or (inputs.identity if inputs else None) != (

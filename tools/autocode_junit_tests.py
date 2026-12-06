@@ -67,7 +67,19 @@ def _unexecuted(command, log, error):
     }
 
 
-def run_suite(framework, command, tree, evidence_dir, label, *, timeout, execute, is_tracked, source_workspace=None):
+def run_suite(
+    framework,
+    command,
+    tree,
+    evidence_dir,
+    label,
+    *,
+    timeout,
+    execute,
+    is_tracked,
+    source_workspace=None,
+    source_run_dir=None,
+):
     """Prepare, execute and capture without altering the trusted command.
 
     ``execute(command, tree, log_path, *, timeout)`` returns its owned command
@@ -125,6 +137,7 @@ def run_suite(framework, command, tree, evidence_dir, label, *, timeout, execute
             execute=execute,
             timeout=timeout,
             classification=source_plan,
+            run_dir=source_run_dir,
         ),
     )
     return receipt

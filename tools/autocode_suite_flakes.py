@@ -481,7 +481,14 @@ def for_proof(run, trees, on_candidate, comparable, helpers) -> list[str]:
             )
         tree = trees["candidate"] if side == "candidate" else base_tree[0]
         run.checks[label] = run_suite(
-            framework, command, tree, run.run_dir, label, timeout=run.timeout, source_workspace=run.workspace
+            framework,
+            command,
+            tree,
+            run.run_dir,
+            label,
+            timeout=run.timeout,
+            source_workspace=run.workspace,
+            source_run_dir=run.source_run_dir,
         )
         return run.checks[label]
 
