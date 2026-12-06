@@ -145,7 +145,7 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
-- **A plan names a test the way its runner reports it (#4556).** `autocode_test_cases.declared_test_name` kept a Go subtest only when every character was in `[A-Za-z0-9_.-]`, so a real subtest name with a comma, `#`, `=`, `:`, `'`, `+`, parentheses or a non-ASCII letter, and a parametrized pytest case (`test_add[1-2]`), silently fell back to the `test_<case id>_...` convention. The acceptance-test stage then refused the correctly reported name, and a live bug-fix run had to revise its plan into duplicate copies of two existing subtests. A Go subtest segment is now anything but whitespace and `/` (Go replaces only whitespace), and a bare `test_` name may carry its parameter id. The focused suite finds a named test's file by the function its source defines rather than the whole runner name. An explanation may also follow the name after `; ` (a live plan wrote `test: TestX_Success; in the new fixture ...`); a list of names and `name: ...` keep the fallback.
+- **A plan names a test the way its runner reports it (#4556).** Go subtests and parameterized pytest tests now bind to the runner’s reported identity, including characters in IDs that resemble placeholders or selector delimiters. Focused tests and guards use the same defining function when locating the source. A declaration with no matching runner ID keeps the criterion-name fallback.
 - **A brief literal with adjacent capitalized words no longer hangs the runner.** Quoting SQL such as
   `CREATE INDEX IF NOT EXISTS charges_event_id ON charges (event_id)` made its five capitalized words adjacent
   placeholders, and checking that the plan's criteria kept the literal tried every way to split their words among

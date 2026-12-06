@@ -121,6 +121,7 @@ _DECLARED = re.compile(
     r"(test_[A-Za-z0-9_]+(?:\[[^\r\n\]]+\])?|Test[A-Z0-9_][A-Za-z0-9_]*(?:/[^\s/]+)*)" + _ANNOTATION_TAIL + r"?",
     re.DOTALL,
 )
+_GO_SUBTEST_ID = re.compile(r"^(?:(?P<package>[^:]+)::)?(?P<function>Test[A-Z0-9_][A-Za-z0-9_]*)/")
 
 
 def declared_test_name(text: str) -> str | None:
@@ -231,11 +232,10 @@ def title_in(declared: str, text: str) -> bool:
 
 
 def _function_owner(test_id: str) -> str:
-    cleaned = project_kinds.strip_test_parameters(test_id)
-    prefix, sep, leaf = cleaned.rpartition("::")
-    if re.match(r"Test[A-Z0-9_]", leaf):
-        cleaned = prefix + sep + leaf.split("/", 1)[0]
-    return cleaned
+    if go := _GO_SUBTEST_ID.match(test_id):
+        package = go["package"]
+        return f"{package}::{go['function']}" if package else go["function"]
+    return project_kinds.strip_test_parameters(test_id)
 
 
 def _runner_selectors(test_id: str) -> tuple[str, ...]:
@@ -244,11 +244,17 @@ def _runner_selectors(test_id: str) -> tuple[str, ...]:
     fn = _test_function(test_id)
     if not (fn.startswith("test_") or re.match(r"Test[A-Z0-9_]", fn)):
         return ()
-    leaf = test_id.rsplit("::", 1)[-1]
-    candidates = [leaf, test_id]
-    if "::" in test_id:
-        candidates.append(test_id.split("::", 1)[1])
-    return tuple(dict.fromkeys(candidates))
+    if go := _GO_SUBTEST_ID.match(test_id):
+        leaf = test_id[go.start("function") :]
+        return (test_id, leaf) if leaf != test_id else (test_id,)
+    owner = _function_owner(test_id)
+    suffix = test_id[len(owner) :]
+    parts = owner.split("::")
+    return (
+        tuple(dict.fromkeys((test_id, "::".join(parts[1:]) + suffix, parts[-1] + suffix)))
+        if len(parts) > 1
+        else (test_id,)
+    )
 
 
 def _declares_selector(declared: str, selector: str) -> bool:
@@ -280,13 +286,7 @@ def titled(cases: list[dict], framework, test_ids) -> list[dict]:
     result = []
     for case in cases:
         declared = case.get("title")
-        if (
-            case.get("test_name")
-            or not isinstance(declared, str)
-            or not declared
-            or declared[:1] in ('"', "'", "`")
-            or _PLACEHOLDER.search(declared)
-        ):
+        if case.get("test_name") or not isinstance(declared, str) or not declared or declared[:1] in ('"', "'", "`"):
             result.append(case)
             continue
         hits = [(test, sel) for test, sel in indexed if _declares_selector(declared, sel)]
@@ -311,7 +311,9 @@ def guard_names(cases: list[dict], framework) -> list[str]:
             name
             for case in bound(cases, framework)
             if case.get("kind") == "preserve"
-            for name in (case.get("test_name") or (framework in TITLE_RUNNERS and case.get("title")),)
+            for name in (
+                case.get("test_name") or ((framework in TITLE_RUNNERS or source_target(case)[2]) and case.get("title")),
+            )
             if name
         }
     )
@@ -544,10 +546,9 @@ def _test_function(test_id: str) -> str:
             return title
         named = re.findall(r"(?<![A-Za-z0-9_])[Tt]est_[A-Za-z0-9_]+", title)
         return named[-1] if named else title
-    cleaned = project_kinds.strip_test_parameters(test_id)
-    prefix, sep, leaf = cleaned.rpartition("::")
-    if re.match(r"Test[A-Z0-9_]", leaf):
-        cleaned = prefix + sep + leaf.split("/", 1)[0]
+    if go := _GO_SUBTEST_ID.match(test_id):
+        return go["function"]
+    cleaned = _function_owner(test_id)
     names = re.findall(_NAME, cleaned)
     tests = [name for name in names if name.lower().startswith("test")]
     return tests[-1] if tests else (names[-1] if names else "")
@@ -578,9 +579,9 @@ def source_target(case: dict) -> tuple[str | None, str | None, str]:
     elif case.get("native_name"):
         return None, None, function_name(str(case["native_name"]))
     elif isinstance(case.get("title"), str) and case["title"].strip():
-        raw = _SELECTOR_SPLIT.split(case["title"].strip(), maxsplit=1)[0].strip().strip("`'\"")
-        if _PLACEHOLDER.search(raw):
-            return None, None, ""
+        title = case["title"].strip().strip("`'\"")
+        match = _DECLARED.fullmatch(title)
+        raw = match[1] if match else _SELECTOR_SPLIT.split(title, maxsplit=1)[0].strip()
     else:
         return None, None, ""
     file_hint = None
@@ -622,8 +623,8 @@ def match_cases(cases: list[dict], test_ids: list[str], *, framework=None) -> di
                 if (
                     (re.fullmatch(_NAME, name) and _test_function(test) == name)
                     or test == name
-                    or test.rsplit("::", 1)[-1] == name
-                    or ("::" in test and test.split("::", 1)[1] == name)
+                    or name in _runner_selectors(test)
+                    or (framework in TITLE_RUNNERS and test.rsplit("::", 1)[-1] == name)
                     or (framework in NATIVE_RUNNERS and test.endswith("::" + name))
                     or (framework in TITLE_RUNNERS and name in _titles(test))
                     or (

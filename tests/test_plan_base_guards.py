@@ -105,6 +105,7 @@ class ObserveTests(WorkspaceCase):
             "    pytest.param(3, 1, 2, id='plain'),\n"
             "    pytest.param(3, 1, 2, id='positive subtrahend'),\n"
             "    pytest.param(3, 1, 2, id='price<0'),\n"
+            "    pytest.param(3, 1, 2, id='price<x>'),\n"
             "])\n"
             "def test_total(a, b, expected):\n"
             "    assert sub(a, b) == expected\n"
@@ -125,6 +126,7 @@ class ObserveTests(WorkspaceCase):
                     "tests/test_calc.py::test_total[plain]",
                     "tests/test_calc.py::test_total[positive subtrahend]",
                     "tests/test_calc.py::test_total[price<0]",
+                    "tests/test_calc.py::test_total[price<x>]",
                 ],
                 "skipped": [],
             },
@@ -135,6 +137,7 @@ class ObserveTests(WorkspaceCase):
             ("guard: test_total[plain]", "test_total[plain]"),
             ("guard: test_total[positive subtrahend]", "test_total[positive subtrahend]"),
             ("guard: test_total[price<0]", "test_total[price<0]"),
+            ("guard: test_total[price<x>]", "test_total[price<x>]"),
         ):
             with self.subTest(bad_guard=bad_guard):
                 base_guards.clear()
@@ -160,6 +163,8 @@ class ObserveTests(WorkspaceCase):
             '\tt.Run("valid?", func(t *testing.T) { t.Fatal("broken") })\n'
             '\tt.Run("price<=0", func(t *testing.T) {})\n'
             '\tt.Run("price<0", func(t *testing.T) { t.Fatal("broken") })\n'
+            '\tt.Run("price<x>", func(t *testing.T) { t.Fatal("broken") })\n'
+            '\tt.Run("nested::leaf", func(t *testing.T) { t.Fatal("broken") })\n'
             "}\n"
         )
         git = ["git", "-C", str(go_root), "-c", "user.email=a@example.com", "-c", "user.name=a"]
@@ -174,10 +179,17 @@ class ObserveTests(WorkspaceCase):
                 "guard: TestParser/valid?",
                 "guard: TestParser/price<=0",
                 "guard: TestParser/price<0",
+                "guard: TestParser/price<x>",
+                "guard: TestParser/nested::leaf",
             ),
         )
         self.assertEqual(
-            [("C2", "TestParser/valid?"), ("C4", "TestParser/price<0")],
+            [
+                ("C2", "TestParser/valid?"),
+                ("C4", "TestParser/price<0"),
+                ("C5", "TestParser/price<x>"),
+                ("C6", "TestParser/nested::leaf"),
+            ],
             [(row["id"], row["test"]) for row in found],
         )
         for row in found:
