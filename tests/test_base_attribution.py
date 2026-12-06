@@ -11,6 +11,8 @@ import autocode_evidence_document as document
 import autocode_evidence_provenance as provenance
 import autocode_regression as regression
 import autocode_run_view as run_view
+import autocode_verification_expectations as expectations
+import autocode_verification_plan as plan
 
 
 class JudgeTests(unittest.TestCase):
@@ -67,6 +69,52 @@ class JudgeTests(unittest.TestCase):
                 self.assertFalse(attribution.eligible(command))
 
 
+class FailFirstTests(unittest.TestCase):
+    """#4559: a step the plan scopes to the original code ("before production edits, run X and assert exit 1")
+    fails there with the change's tests, which the regression proof observes, and passes with the change."""
+
+    STEP = "Before production edits, run `python3 -m unittest test_app` and assert exit 1"
+    PROOF = {"verdict": "PASS", "source_revision": "r", "fail_to_pass": ["test_app.T.test_double"]}
+
+    def step_run(self, **extra):
+        results = {"passed": ["test_app.T.test_double"], "failed": [], "collection_errors": [], "complete": True}
+        receipt = {"command": "python3 -m unittest test_app", "exit_code": 0, "timed_out": False, "error": ""}
+        return {**receipt, "output": "/runs/step.log", "results": results, **extra}
+
+    def test_only_a_declared_nonzero_exit_of_a_test_runner_is_a_fail_first_step(self):
+        [command] = plan.commands(self.STEP)
+        self.assertEqual(("python3 -m unittest test_app", 1), attribution.fail_first_step(command))
+        # A negative check (`grep` finds no TODO) keeps its exit declaration; a plain test run declares none.
+        for command in (
+            expectations.wrapped(["grep -q TODO app.py"], [1])[0],
+            "python3 -m unittest test_app",
+            "make lint",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(attribution.fail_first_step(command))
+
+    def test_the_proofs_failing_tests_passing_with_the_change_make_it_a_fail_first_step(self):
+        result = attribution.judge_fail_first(self.step_run(), self.PROOF, "r")
+        self.assertEqual(("fail_first", ["test_app.T.test_double"]), (result["kind"], result["proved"]))
+        self.assertIn("fail on the original code", result["reason"])
+        self.assertEqual(("python3 -m unittest test_app", 0), (result["step_command"], result["step_exit_code"]))
+
+    def test_anything_short_of_that_is_the_changes(self):
+        for step, proof, revision, source, reason in (
+            ({"timed_out": True}, {}, "r", "", "did not complete with the change"),
+            ({"exit_code": 1}, {}, "r", "", "exits 1 with the change"),
+            ({}, {}, "r", "unknown source", "unknown source"),
+            ({"results": {"passed": [], "failed": [], "complete": True}}, {}, "r", "", "names no passing test"),
+            ({"results": {"passed": ["test_app.T.test_double"]}}, {}, "r", "", "names no passing test"),
+            ({}, {"verdict": "FAIL"}, "r", "", "regression proof has not passed"),
+            ({}, {}, "s", "", "regression proof has not passed"),
+            ({}, {"fail_to_pass": ["test_app.T.test_other"]}, "r", "", "none of the tests"),
+        ):
+            with self.subTest(reason=reason):
+                result = attribution.judge_fail_first(self.step_run(**step), {**self.PROOF, **proof}, revision, source)
+                self.assertEqual(("change", True), (result["kind"], reason in result["reason"]))
+
+
 class BaseRunnerTests(unittest.TestCase):
     def test_the_runner_runs_on_the_proofs_original_code_under_the_launch_input_guard(self):
         calls = []
@@ -110,6 +158,7 @@ class ReportTests(unittest.TestCase):
                     "checks": [
                         {"command": "ruff check .", "exit_code": 1, "base_attribution": {"kind": "base"}},
                         {"command": "make lint", "exit_code": 1, "base_attribution": {"kind": "change"}},
+                        {"command": "sh -c x", "exit_code": 1, "base_attribution": {"kind": "fail_first"}},
                     ]
                 }
             }
@@ -120,6 +169,7 @@ class ReportTests(unittest.TestCase):
         self.assertIn("Check fails identically on the base revision, attributed to the base: ruff check .", unverified)
         self.assertIn("Check failed or unavailable: make lint", unverified)
         self.assertNotIn("Check failed or unavailable: ruff check .", unverified)
+        self.assertFalse([line for line in unverified if "sh -c x" in line], "a fail-first step is proven, not failed")
 
 
 if __name__ == "__main__":

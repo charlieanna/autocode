@@ -127,6 +127,8 @@ def evidence_pins(result):
         on_base = row.get("base_attribution") or {}  # the base run a failure was compared with (#3160)
         if on_base.get("base_output") and on_base.get("base_output_sha256"):
             pins[on_base["base_output"]] = on_base["base_output_sha256"]
+        if on_base.get("step_output") and on_base.get("step_output_sha256"):  # a fail-first step's run (#4559)
+            pins[on_base["step_output"]] = on_base["step_output_sha256"]
     protected = (result or {}).get("protected_tests") or {}
     for name in protected_oracles.ATTEMPTS:
         row = protected.get(name) or {}
@@ -529,13 +531,21 @@ def replay(
             )
             prereq_entries.append(seen[key]["_prereq_entry"])
             break
-        if (
-            _failed_check(rows[-1])
-            and base_run is not None
-            and command in prescribed
-            and not progressive_context
-            and base_attribution.eligible(command)
-        ):
+        compared = (
+            _failed_check(rows[-1]) and base_run is not None and command in prescribed and not progressive_context
+        )
+        if compared and (step := base_attribution.fail_first_step(command)):
+            # The base alone lacks the change's tests, so the step's own observation decides (#4559).
+            run = scratch_run(workspace, out / f"fail-first-{len(rows):02d}", command=step[0], timeout=timeout)
+            unproven = (
+                "; ".join(source_binding.reasons({"check": run})) if source_binding.admission_required(step[0]) else ""
+            )
+            rows[-1]["base_attribution"] = base_attribution.judge_fail_first(
+                {**run, "command": step[0]}, state.get("regression_proof"), record.get("source_revision"), unproven
+            )
+            if rows[-1]["base_attribution"]["kind"] == base_attribution.FAIL_FIRST:
+                continue
+        elif compared and base_attribution.eligible(command):
             rows[-1]["base_attribution"] = _attribute(rows[-1], on_base, base_run, workspace, out, timeout)
             if rows[-1]["base_attribution"]["kind"] == base_attribution.BASE:
                 continue  # the base's failure, recorded on the row; not the change's

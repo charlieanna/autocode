@@ -145,6 +145,7 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
+- **A planned fail-first step no longer fails a correct change (#4559).** A step such as "Before production edits, run `go test ./pkg -run X` and assert exit 1" was replayed on the change, where it can only fail, and compared with a base revision that lacks the change's tests; a live run ended after 19 attempts on one. When such a step (a test runner the runner recognizes, with a declared nonzero exit) fails, its test command now runs once on the change, and the failure is the step's own observation when that run passes and the regression proof saw at least one of its tests fail on the original code. It reads what ran, not the step's words, so every phrasing is treated alike; a negative check such as `grep` keeps the base comparison.
 - **A brief literal with adjacent capitalized words no longer hangs the runner.** Quoting SQL such as
   `CREATE INDEX IF NOT EXISTS charges_event_id ON charges (event_id)` made its five capitalized words adjacent
   placeholders, and checking that the plan's criteria kept the literal tried every way to split their words among

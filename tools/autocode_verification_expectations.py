@@ -64,6 +64,18 @@ def wrapped(commands: list[str], codes: list[int]) -> list[str]:
     ]
 
 
+def unwrapped(command) -> tuple[str, int] | None:
+    """``(command, code)`` for a check ``wrapped`` made, else None."""
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return None
+    if len(words) != 3 or words[:2] != ["sh", "-c"]:
+        return None
+    found = re.fullmatch(r'\((.*)\); autocode_plan_exit=\$\?; test "\$autocode_plan_exit" -eq (-?\d+)', words[2], re.S)
+    return (found[1], int(found[2])) if found else None
+
+
 def assertion_commands(method: str, commands: list[str]) -> list[str]:
     """Preserve every command, wrapping nonzero expectations in shell assertions."""
     if not commands:

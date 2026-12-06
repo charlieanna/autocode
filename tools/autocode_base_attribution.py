@@ -17,6 +17,14 @@ change's, as before:
 - their whole output is the same once each copy's own directory is replaced by one placeholder.
   A change that moves the failure at all (another message, another line, another file) is the change's.
 
+A planned step that declares a test runner's nonzero exit ("Before production edits, run `go test ./pkg -run
+X` and assert exit 1") states a fail-first observation: the change's tests fail on the original code. On the
+change it can only fail, and the base revision alone lacks those tests, so comparing outputs says nothing
+(#4559). ``judge_fail_first`` takes it instead: the step's own test command, run once on the change, passes
+with its source established, and the regression proof, passed on the same source, saw at least one of the
+tests it ran fail on the original code with the change's tests and pass with the change. That is the
+observation the step declared, and it is recorded as ``fail_first``; anything short of it is the change's.
+
 The decision and its reason are recorded on the check's replay row (``base_attribution``), which is
 shown with the replay's evidence and in the evidence report. It is AutoCode's own decision; a person is
 never asked (AGENTS.md "What a person is asked"). The caller supplies the base runner, so this module
@@ -32,12 +40,14 @@ try:
     from . import autocode_command_receipt as command_receipt
     from . import autocode_scratch_location as scratch_location
     from . import autocode_verification_commands as verification_commands
+    from . import autocode_verification_expectations as verification_expectations
 except ImportError:
     import autocode_command_receipt as command_receipt
     import autocode_scratch_location as scratch_location
     import autocode_verification_commands as verification_commands
+    import autocode_verification_expectations as verification_expectations
 
-BASE, CHANGE = "base", "change"
+BASE, CHANGE, FAIL_FIRST = "base", "change", "fail_first"
 PLACEHOLDER = b"<clean-copy>"
 
 
@@ -125,6 +135,59 @@ def judge(candidate, base, *, normalize=None):
         "reason": f"The check fails identically on the base revision (exit {base.get('exit_code')}, the same "
         "output): the failure was already there before this change, so it is attributed to the base and "
         "not counted as the change's.",
+    }
+
+
+def fail_first_step(command):
+    """``(test command, declared exit)`` when a planned check declares a nonzero exit of a test runner the
+    runner recognizes (verification_expectations.wrapped), else None."""
+    declared = verification_expectations.unwrapped(command)
+    if declared and declared[1] != 0 and verification_commands.command_framework(declared[0]) is not None:
+        return declared
+    return None
+
+
+def judge_fail_first(step, proof, source_revision, source_reason=""):
+    """Whether a failed fail-first step (``fail_first_step``) is the observation it declared, not the change's
+    failure. ``step`` is its test command's receipt on the change, ``proof`` the run's regression proof and
+    ``source_reason`` why the step run's source could not be established, if it could not."""
+    results = step.get("results") if isinstance(step.get("results"), dict) else {}
+    passed = [name for name in results.get("passed") or [] if isinstance(name, str)]
+    proof = proof if isinstance(proof, dict) else {}
+    proved = sorted(set(passed) & set(proof.get("fail_to_pass") or []))
+    record = {
+        "kind": CHANGE,
+        "step_command": step.get("command"),
+        "step_exit_code": step.get("exit_code"),
+        "step_output": step.get("output"),
+        "step_output_sha256": step.get("output_sha256"),
+        "proved": proved,
+    }
+    if step.get("error") or step.get("timed_out") or not command_receipt.completed(step):
+        return {**record, "reason": "The step's test command did not complete with the change."}
+    if source_reason:
+        return {**record, "reason": f"The step's test command ran source that is not established: {source_reason}"}
+    if step.get("exit_code") != 0:
+        return {**record, "reason": f"The step's test command exits {step.get('exit_code')} with the change."}
+    if not passed or results.get("failed") or results.get("collection_errors") or results.get("complete") is not True:
+        return {**record, "reason": "The step's test command names no passing test with the change."}
+    if proof.get("verdict") != "PASS" or not source_revision or proof.get("source_revision") != source_revision:
+        return {
+            **record,
+            "reason": "The regression proof has not passed on this source, so nothing shows the "
+            "step's tests failing on the original code.",
+        }
+    if not proved:
+        return {
+            **record,
+            "reason": "The regression proof saw none of the tests the step runs fail on the original code.",
+        }
+    return {
+        **record,
+        "kind": FAIL_FIRST,
+        "reason": f"A fail-first step: its tests ({', '.join(proved[:3])}{', ...' if len(proved) > 3 else ''}) "
+        "fail on the original code with the change's tests, as the regression proof observed, and pass with "
+        "the change, so it is not the change's failure.",
     }
 
 

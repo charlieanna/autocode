@@ -865,6 +865,69 @@ class BaseAttributionTests(unittest.TestCase):
             self.replay(base_run=paused)
 
 
+class FailFirstStepTests(unittest.TestCase):
+    """#4559: the approved plan's fail-first step, replayed on the change, is proven by the regression proof.
+
+    A live run ended after 19 attempts on "Before production edits, run `go test ... -run '^TestX$'` and assert
+    exit 1": its tests fail on the original code and pass with the change, so on the change it could only fail."""
+
+    STEP = "Before production edits, run `python3 -m unittest test_app` and assert exit 1"
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.workspace = Path(temp.name).resolve() / "project"
+        self.workspace.mkdir()
+        self.run_dir = Path(temp.name) / "run"
+        (self.workspace / "app.py").write_text("def double(x):\n    return x\n")
+        for args in (
+            ("init", "-q"),
+            ("add", "."),
+            ("-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-qm", "base"),
+        ):
+            subprocess.run(["git", "-C", str(self.workspace), *args], check=True, capture_output=True)
+        self.base = subprocess.run(
+            ["git", "-C", str(self.workspace), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+        ).stdout.strip()
+        (self.workspace / "app.py").write_text("def double(x):\n    return 2 * x\n")
+        (self.workspace / "test_app.py").write_text(
+            "import unittest\nimport app\nclass T(unittest.TestCase):\n"
+            "    def test_double(self):\n        self.assertEqual(4, app.double(2))\n"
+        )
+
+    def replay(self, proved):
+        state = {
+            "current_task": {"validation_plan": [self.STEP]},
+            "regression_proof": {"verdict": "PASS", "source_revision": "r", "fail_to_pass": proved},
+        }
+        return check_replay.replay(
+            [],
+            self.workspace,
+            self.run_dir,
+            {"output": "sol-01.json", "source_revision": "r"},
+            verify.scratch_run,
+            timeout=60,
+            approved_state=state,
+            base_run=functools.partial(base_command.run, base=self.base),
+        )
+
+    def test_a_step_whose_tests_the_proof_saw_fail_on_the_original_code_is_not_the_changes_failure(self):
+        result = self.replay(["test_app.T.test_double"])
+        self.assertEqual("PASS", result["verdict"])
+        [row] = result["checks"]
+        self.assertEqual(1, row["exit_code"], "on the change the declared exit 1 cannot hold")
+        attribution = row["base_attribution"]
+        self.assertEqual(("fail_first", ["test_app.T.test_double"]), (attribution["kind"], attribution["proved"]))
+        self.assertEqual(
+            attribution["step_output_sha256"], check_replay.evidence_pins(result)[attribution["step_output"]]
+        )
+
+    def test_a_step_the_proof_does_not_cover_stays_the_changes_failure(self):
+        with self.assertRaises(check_replay.PlannedCheckFailure) as rejected:
+            self.replay(["test_app.T.test_other"])
+        self.assertIn("none of the tests", str(rejected.exception))
+
+
 class CliTests(unittest.TestCase):
     setUp = test_subprocess.SubprocessFlow.setUp
     launch = test_subprocess.SubprocessFlow.launch
