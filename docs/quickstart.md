@@ -33,7 +33,7 @@ level each stage runs. Every task uses that choice; change it later with
 `autocode stages choose`. If Claude Code or Codex is already signed in, setup reuses it.
 See [Providers](providers.md) and [Models](models.md).
 
-Setup then lists the coding agents it finds (Claude Code, Codex, Cursor) and asks before
+Setup then lists the coding agents it finds (Claude Code, Codex, Antigravity, Cursor) and asks before
 adding AutoCode's skill and MCP server to them, so you can ask for AutoCode by name there
 ([what it adds](agent-step.md#add-autocode-to-your-agents-with-setup)).
 

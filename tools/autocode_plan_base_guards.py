@@ -119,8 +119,7 @@ def _run(state: RunState, workspace: Path, base: str, files: list[str]) -> dict 
     try:
         dependencies = state.get("project_workspace") or str(workspace)
         verify.make_tree(workspace, base, tree, workspace, {}, dependencies_from=dependencies)
-        for root in dict.fromkeys((str(workspace.resolve()), str(workspace))):
-            command = command.replace(root, str(tree))
+        command = verify.external_venv.tree_command(command, workspace, tree)
         receipt = source_binding.runner(verify.run_suite, workspace)(
             framework, command, tree, evidence, "plan-guards", timeout=TIMEOUT
         )

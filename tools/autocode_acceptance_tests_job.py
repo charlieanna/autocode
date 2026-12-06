@@ -515,6 +515,14 @@ def _verdicts(
     state: RunState, cases: list[dict], value: dict, workspace, run: dict, *, inherited=(), retained=()
 ) -> dict[str, str]:
     """Per case, how the runner saw its test on today's code; raises ValueError naming what is wrong."""
+    if run.get("results") is None:
+        outcome = check_outcome.classify(run)
+        if outcome["reason"] == check_outcome.RUNNER_NOT_STARTED:
+            raise RunnerDidNotStart(
+                check_outcome.describe("The acceptance test command", outcome),
+                run,
+                criteria=[case["id"] for case in cases],
+            )
     if reasons := source_binding.reasons({"acceptance candidate": run}):
         raise ReferenceEvidenceRequired(
             "Acceptance evidence requires established runner source resolution — " + "; ".join(reasons)
@@ -527,13 +535,6 @@ def _verdicts(
         )
     results = run.get("results")
     if results is None:
-        outcome = check_outcome.classify(run)
-        if outcome["reason"] == check_outcome.RUNNER_NOT_STARTED:
-            raise RunnerDidNotStart(
-                check_outcome.describe("The acceptance test command", outcome),
-                run,
-                criteria=[case["id"] for case in cases],
-            )
         if run.get("exit_code") not in (0, None):
             # A failed command that printed no events is a command failure, not missing tests (#3091).
             excerpt = _output_excerpt(run)

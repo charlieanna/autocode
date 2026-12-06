@@ -606,8 +606,7 @@ def _on_the_change(state: RunState, workspace, run_dir, framework, command, labe
         tree = verify.prepare_scratch_tree(workspace, folder, **parameters)
         try:
             # A command naming the workspace's absolute path runs against the copy, never the workspace.
-            for root in dict.fromkeys((str(Path(workspace).resolve()), str(workspace))):
-                command = command.replace(root, str(tree))
+            command = verify.external_venv.tree_command(command, workspace, tree)
             return verify.run_suite(
                 framework, command, tree, folder, label, timeout=timeout, source_workspace=workspace
             )

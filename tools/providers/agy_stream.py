@@ -90,8 +90,17 @@ DISPLAY_KEYS = (
     ("description", "description"),
 )
 UNKNOWN_EXIT = "Antigravity CLI did not report a completed exit code for this command"
+_TRUNCATED_OUTPUT = re.compile(
+    r"\AThe tool's output was truncated due to being too long\."
+    r" You can find the full output in a file at file://[^\r\n]+\r?\n\r?\n"
+    r"Here is a preview with the middle of the output truncated:\r?\n"
+)
 _CMD_HEADER = re.compile(
-    r"\ACreated At: [^\r\n]*\r?\nCompleted At: [^\r\n]*\r?\nCommand exited with code (\d+)\.\r?\n"
+    r"\A(?:The tool's output was truncated due to being too long\."
+    r" You can find the full output in a file at file://[^\r\n]+\r?\n\r?\n"
+    r"Here is a preview with the middle of the output truncated:\r?\n)?"
+    r"(?:Created At: [^\r\n]*\r?\nCompleted At: [^\r\n]*\r?\n)?"
+    r"Command exited with code (\d+)\.\r?\n"
     r"(?:\r?\n(?:Command output:\r?\n|No output from the command\.?\r?\n?))?"
 )
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -557,6 +566,23 @@ class Translator:
             if tool["type"] == "command_execution":
                 given_out = info.get("output")
                 raw_out: str = given_out if isinstance(given_out, str) else ""
+                if not failed and type(step_index) is int and step_index >= 0 and _TRUNCATED_OUTPUT.match(raw_out):
+                    logs_dir = self._transcript_dir()
+                    if logs_dir is not None:
+                        step_file = logs_dir.parent / "steps" / str(step_index) / "output.txt"
+                        with contextlib.suppress(OSError):
+                            if not step_file.is_symlink() and step_file.is_file():
+                                size = step_file.stat().st_size
+                                if size <= 4 * OUTPUT_LIMIT:
+                                    raw_out = step_file.read_text(encoding="utf-8", errors="replace")
+                                else:
+                                    with step_file.open("rb") as handle:
+                                        head_b = handle.read(2 * OUTPUT_LIMIT)
+                                        handle.seek(max(0, size - 2 * OUTPUT_LIMIT))
+                                        tail_b = handle.read(2 * OUTPUT_LIMIT)
+                                    raw_out = (
+                                        head_b.decode("utf-8", "replace") + "\n" + tail_b.decode("utf-8", "replace")
+                                    )
                 exit_code, clean_out, unknown = parse_command_output(raw_out, failed=failed, error_message=error_text)
                 item: dict[str, Any] = {
                     **tool,

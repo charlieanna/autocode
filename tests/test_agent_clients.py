@@ -1,5 +1,5 @@
 """AutoCode in the coding agents a person already uses (#4299): `autocode setup` offers, after asking, to add
-the skill and MCP server to Claude Code, Codex and Cursor; `autocode doctor` reports whether they have it."""
+the skill and MCP server to Claude Code, Codex, Antigravity and Cursor; `autocode doctor` reports whether they have it."""
 
 import contextlib
 import io
@@ -201,6 +201,80 @@ class AgentClientTests(unittest.TestCase):
             [line.split(" (")[0] for line in agents.apply([odd])],
         )
         self.assertEqual('{"permissions": {"allow": "everything"}}', settings.read_text())
+
+    def test_antigravity_cli_adds_its_skill_and_runs_agy_mcp_add_even_over_an_empty_stub(self):
+        # Antigravity initializes ~/.gemini/config/mcp_config.json as a 0-byte file; setup treats it as empty, not broken.
+        mcp = self.home / ".gemini" / "config" / "mcp_config.json"
+        mcp.parent.mkdir(parents=True)
+        mcp.write_text("", encoding="utf-8")
+        which = on_path("agy", "autocode")
+        changes = self.plan(which=which)
+        self.assertEqual(
+            [
+                ("Antigravity", "skill", str(self.home / ".gemini/config/skills/autocode/SKILL.md"), ()),
+                (
+                    "Antigravity",
+                    "mcp",
+                    str(mcp),
+                    ("agy", "mcp", "add", "autocode", "--", "/usr/bin/autocode", "mcp"),
+                ),
+            ],
+            [(change.client, change.kind, change.path, change.command) for change in changes],
+        )
+        self.assertTrue(all(change.state == agents.MISSING for change in changes))
+        ran = []
+
+        def run(argv):
+            ran.append(tuple(argv))
+            mcp.write_text(json.dumps({"mcpServers": {"autocode": {"command": "/usr/bin/autocode", "args": ["mcp"]}}}))
+            return 0, ""
+
+        self.assertEqual(
+            ["✔ Antigravity: added the AutoCode skill", "✔ Antigravity: added the AutoCode MCP server"],
+            agents.apply(changes, which=which, run=run),
+        )
+        self.assertEqual([("agy", "mcp", "add", "autocode", "--", "/usr/bin/autocode", "mcp")], ran)
+        self.assertEqual(
+            agents.SKILL.read_bytes(), (self.home / ".gemini/config/skills/autocode/SKILL.md").read_bytes()
+        )
+        self.assertTrue(all(change.state == agents.PRESENT for change in self.plan(which=which)))
+
+    def test_antigravity_desktop_without_agy_merges_mcp_config_and_ignores_plain_gemini_cli(self):
+        # Standalone Gemini CLI writes ~/.gemini/settings.json only; Antigravity uses ~/.gemini/antigravity* and config/.
+        (self.home / ".gemini").mkdir()
+        (self.home / ".gemini" / "settings.json").write_text("{}", encoding="utf-8")
+        self.assertEqual([], self.plan(which=on_path("autocode")))
+
+        (self.home / ".gemini" / "antigravity").mkdir()
+        mcp = self.home / ".gemini" / "config" / "mcp_config.json"
+        mcp.parent.mkdir(parents=True)
+        mcp.write_text(json.dumps({"mcpServers": {"other": {"command": "x"}}}), encoding="utf-8")
+        which = on_path("autocode")
+        changes = self.plan(which=which)
+        self.assertEqual([(), ()], [change.command for change in changes])
+        agents.apply(changes, which=which)
+        self.assertEqual(
+            {
+                "mcpServers": {
+                    "other": {"command": "x"},
+                    "autocode": {"command": "/usr/bin/autocode", "args": ["mcp"]},
+                }
+            },
+            json.loads(mcp.read_text(encoding="utf-8")),
+        )
+
+        # An installed Antigravity autocode plugin already provides the skill; an unreadable mcp_config.json is left alone.
+        plugin_skill = self.home / ".gemini/config/plugins/autocode/skills/autocode/SKILL.md"
+        plugin_skill.parent.mkdir(parents=True)
+        plugin_skill.write_text("plugin copy\n", encoding="utf-8")
+        mcp.write_text("{ broken", encoding="utf-8")
+        by_kind = {change.kind: change for change in self.plan(which=which)}
+        self.assertEqual(
+            (agents.PRESENT, "from the autocode plugin"), (by_kind["skill"].state, by_kind["skill"].detail)
+        )
+        self.assertEqual((agents.UNREADABLE, "not a JSON object"), (by_kind["mcp"].state, by_kind["mcp"].detail))
+        self.assertEqual([], agents.apply(list(by_kind.values()), which=which))
+        self.assertEqual("{ broken", mcp.read_text(encoding="utf-8"))
 
 
 class SetupAndDoctorTests(unittest.TestCase):

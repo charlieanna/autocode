@@ -1,13 +1,16 @@
 """Add AutoCode to the coding agents a person already works in: its skill and its MCP server (#4299).
 
-Claude Code, Codex and Cursor know about AutoCode only once its skill is in a skills folder they read
-or its MCP server is in their configuration. ``plan`` looks at this machine, read-only, and lists
+Claude Code, Codex, Antigravity and Cursor know about AutoCode only once its skill is in a skills folder
+they read or its MCP server is in their configuration. ``plan`` looks at this machine, read-only, and lists
 each change that would add AutoCode to a detected agent, with its state:
 
 - Claude Code: the skill in ``~/.claude/skills/autocode`` (``$CLAUDE_CONFIG_DIR/skills`` when set),
   and the MCP server at user scope, added by ``claude mcp add``;
 - Codex: the skill in ``~/.agents/skills/autocode``, the user skills folder Codex and other agents
   read, and the MCP server, added by ``codex mcp add``;
+- Antigravity: the skill in ``~/.gemini/config/skills/autocode``, and the MCP server in
+  ``~/.gemini/config/mcp_config.json``, added by ``agy mcp add`` when ``agy`` is on ``PATH`` or merged
+  directly otherwise;
 - Cursor: the MCP server in ``~/.cursor/mcp.json``.
 
 Claude Code also gets two permission rules in its user ``settings.json`` (#4359): ``Bash(autocode
@@ -102,12 +105,18 @@ def _skill_state(path: Path, shipped: bytes) -> str:
 
 
 def _json_object(path: Path) -> dict | None:
-    """The JSON object in ``path``; {} when there is no file; None when it cannot be read as one."""
+    """The JSON object in ``path``; {} when there is no file or an empty one; None when it cannot be read as one."""
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError):
+    except OSError:
+        return None
+    if not raw.strip():
+        return {}
+    try:
+        value = json.loads(raw)
+    except ValueError:
         return None
     return value if isinstance(value, dict) else None
 
@@ -172,6 +181,27 @@ def plan(*, home: Path | None = None, environ=None, which=shutil.which, skill: P
             add = ("codex", "mcp", "add", NAME, "--", server, "mcp")
             changes.append(Change("Codex", "mcp", str(codex_config), state, add))
 
+    gemini_dir = home / ".gemini"
+    agy_config = gemini_dir / "config"
+    if which("agy") or any(
+        (gemini_dir / name).is_dir() for name in ("antigravity", "antigravity-ide", "antigravity-cli", "config")
+    ):
+        target = agy_config / "skills" / NAME / "SKILL.md"
+        if (agy_config / "plugins" / NAME / "skills" / NAME / "SKILL.md").is_file():
+            changes.append(Change("Antigravity", "skill", str(target), PRESENT, detail="from the autocode plugin"))
+        else:
+            changes.append(Change("Antigravity", "skill", str(target), _skill_state(target, shipped)))
+        config = agy_config / "mcp_config.json"
+        found = _json_object(config)
+        if which("agy"):
+            state = UNREADABLE if found is None else _servers_state(found.get("mcpServers"))
+            add = ("agy", "mcp", "add", NAME, "--", server, "mcp")
+            changes.append(Change("Antigravity", "mcp", str(config), state, add))
+        elif found is None:
+            changes.append(Change("Antigravity", "mcp", str(config), UNREADABLE, detail="not a JSON object"))
+        else:
+            changes.append(Change("Antigravity", "mcp", str(config), _servers_state(found.get("mcpServers"))))
+
     cursor_dir = home / ".cursor"
     if cursor_dir.is_dir() or which("cursor") or which("cursor-agent"):
         config = cursor_dir / "mcp.json"
@@ -202,7 +232,7 @@ def _write_rules(path: Path) -> None:
     util.replace_text(path, json.dumps(found, indent=2) + "\n")
 
 
-def _write_cursor(path: Path, server: str) -> None:
+def _write_mcp_servers(path: Path, server: str) -> None:
     found = _json_object(path)
     if found is None:
         raise ValueError(f"{_short(str(path))} is not a JSON object; it was left as it is")
@@ -245,7 +275,7 @@ def apply(changes, *, which=shutil.which, run=_run, skill: Path = SKILL) -> list
                     lines.append(f"✘ {change.client}: could not {name} (exit {code}): {said}")
                     continue
             else:
-                _write_cursor(Path(change.path), command(which))
+                _write_mcp_servers(Path(change.path), command(which))
         except (OSError, ValueError) as error:
             lines.append(f"✘ {change.client}: could not {name}: {error}")
             continue

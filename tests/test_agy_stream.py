@@ -314,6 +314,61 @@ class TranslatorTests(unittest.TestCase):
         [read_item] = self.items(events, "tool_call")
         self.assertEqual(full_path, read_item["display_input"]["file_path"])
 
+    def test_agy_1_5_24_timestamp_free_and_truncated_command_headers_parse_exit_codes(self):
+        cid = "eea77a70-16f5-4577-a32a-becd239a7ca3"
+        agy_home = self.root / "agy-1524-home"
+        step_file = agy_home / "brain" / cid / ".system_generated" / "steps" / "46" / "output.txt"
+        step_file.parent.mkdir(parents=True)
+        step_file.write_text(
+            "Command exited with code 1.\n\nCommand output:\nHEAD_LINE\nMIDDLE_ONLY_IN_STEP_FILE\nTAIL_LINE\n",
+            encoding="utf-8",
+        )
+        translator = agy_stream.Translator(agy_home=agy_home)
+        translator.feed({"event": "init", "conversation_id": cid})
+        rows = []
+        for idx, (cmd, out) in enumerate(
+            (
+                ("true", "Command exited with code 0.\n\nNo output from the command.\n"),
+                ("echo ok", "Command exited with code 0.\n\nCommand output:\nok\r\n"),
+                (
+                    "python -m unittest -v",
+                    f"The tool's output was truncated due to being too long. You can find the full output in a file "
+                    f"at {step_file.as_uri()}.\n\nHere is a preview with the middle of the output truncated:\n"
+                    "Command exited with code 1.\n\nCommand output:\nHEAD_LINE\n...\nTAIL_LINE\n",
+                ),
+                (
+                    "python -m unittest missing-step-file",
+                    "The tool's output was truncated due to being too long. You can find the full output in a file "
+                    "at file:///nonexistent/.system_generated/steps/99/output.txt.\n\n"
+                    "Here is a preview with the middle of the output truncated:\n"
+                    "Command exited with code 2.\n\nCommand output:\npreview-body\n",
+                ),
+                ("unheaded", "plain output\nCommand exited with code 0.\n"),
+            ),
+            start=44,
+        ):
+            rows += translator.feed(
+                {
+                    "event": "step_update",
+                    "step_update": {
+                        "conversation_id": cid,
+                        "step_index": idx,
+                        "state": "DONE",
+                        "step_type": "tool",
+                        "tool_name": "run_command",
+                        "tool_info": {"name": "run_command", "parameters": {"CommandLine": cmd}, "output": out},
+                    },
+                }
+            )
+        items = [row["item"] for row in rows if row["type"] == "item.completed"]
+        self.assertEqual([0, 0, 1, 2, None], [item["exit_code"] for item in items])
+        self.assertEqual(["completed", "completed", "failed", "failed", "failed"], [item["status"] for item in items])
+        self.assertEqual("", items[0]["aggregated_output"])
+        self.assertEqual("ok\r\n", items[1]["aggregated_output"])
+        self.assertIn("MIDDLE_ONLY_IN_STEP_FILE", items[2]["aggregated_output"])
+        self.assertEqual("preview-body\n", items[3]["aggregated_output"])
+        self.assertIn("exit_code_unknown", items[4])
+
     def test_delayed_transcript_flush_and_shifted_step_index_recover_on_completion(self):
         cid = "abc12345-def6-7890-abcd-ef1234567890"
         agy_home = self.root / "agy-home"

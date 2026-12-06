@@ -172,8 +172,7 @@ def collect(state: RunState, workspace, run_dir, out, selected, files, command=N
             patch=patch,
         )
         joint_inputs.copy(workspace, tree)
-        for root in dict.fromkeys((str(workspace.resolve()), str(workspace))):
-            narrowed = narrowed.replace(root, str(tree))
+        narrowed = verify.external_venv.tree_command(narrowed, workspace, tree)
         receipt = verify.run_suite(
             framework,
             narrowed,

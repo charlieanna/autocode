@@ -68,7 +68,7 @@ autocode setup --json
   default stage models), `second_vendor` (a checking stage another vendor's
   signed-in tool takes) or `chosen` (a choice the person saved). `routes.second_vendor`
   names that tool, and `routes.stop` says why saved choices could not be read.
-- `agents`: whether Claude Code, Codex and Cursor already have AutoCode's skill and MCP
+- `agents`: whether Claude Code, Codex, Antigravity and Cursor already have AutoCode's skill and MCP
   server. You are already running from this skill, so nothing there is needed for the
   person's task. When an entry is `missing` or `outdated`, say in one line that running
   `autocode setup` in their own terminal adds it after asking them once. Do not run the
