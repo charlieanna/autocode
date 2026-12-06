@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import collections
 import io
+import os
 import re
 import shlex
 import shutil
@@ -36,6 +37,7 @@ try:
     from . import autocode_scratch_overlay as scratch_overlay
     from . import autocode_source_snapshot as source_snapshot
     from . import autocode_util as util
+    from .autocode_control_tokens import without_caller_env
 except ImportError:
     import autocode_captured_process as captured_process
     import autocode_protected_paths as protected_paths
@@ -44,6 +46,7 @@ except ImportError:
     import autocode_scratch_overlay as scratch_overlay
     import autocode_source_snapshot as source_snapshot
     import autocode_util as util
+    from autocode_control_tokens import without_caller_env
 
 KIND = "diagnostics_comparison"
 COMPARISON_TIMEOUT = 900
@@ -99,7 +102,13 @@ def _run(command: list[str], cwd: Path, log: Path, deadline: float) -> int:
         raise subprocess.TimeoutExpired(command, COMPARISON_TIMEOUT)
     with log.open("x+b") as output:
         result = captured_process.run_metadata(
-            command, cwd=cwd, timeout=remaining, text=False, output_stream=output, merge_output=True
+            command,
+            cwd=cwd,
+            env=without_caller_env(os.environ),
+            timeout=remaining,
+            text=False,
+            output_stream=output,
+            merge_output=True,
         )
     return result.returncode
 

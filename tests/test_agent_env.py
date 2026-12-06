@@ -163,6 +163,64 @@ class ScrubTests(unittest.TestCase):
         )
         self.assertEqual("", provider_env.withheld_hint(list(util.GIT_REPOSITORY_VARIABLES)))
 
+    def test_outer_caller_marker_is_withheld_without_secret_redaction_or_auth_hint(self):
+        import autocode_provider_env as provider_env
+
+        for name in ("AUTOCODE_CALLER", "autocode_caller"):
+            with self.subTest(spelling=name):
+                env = {"PATH": "/usr/bin", name: "agent-step", agent_env.PASS_VARIABLE: name}
+                self.assertFalse(agent_env.is_secret(name, env[name]))
+                self.assertEqual([name], agent_env.withheld(env))
+                self.assertEqual({"PATH": "/usr/bin", agent_env.PASS_VARIABLE: name}, agent_env.scrubbed(env))
+                self.assertEqual("", provider_env.withheld_hint([name]))
+
+    def test_scratch_replay_strips_outer_caller_and_tokens_while_keeping_explicit_command_override(self):
+        import os
+        import shlex
+        import subprocess
+        import tempfile
+
+        import autocode_check_replay as check_replay
+
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp) / "repo"
+            workspace.mkdir()
+            (workspace / "test_ok.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n"
+            )
+            subprocess.run(["git", "init", "-q", str(workspace)], check=True)
+            subprocess.run(["git", "-C", str(workspace), "add", "test_ok.py"], check=True)
+            subprocess.run(
+                ["git", "-C", str(workspace), "-c", "user.name=T", "-c", "user.email=t@e", "commit", "-qm", "init"],
+                check=True,
+            )
+            rev = subprocess.run(
+                ["git", "-C", str(workspace), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+            run_dir = workspace / ".autocode" / "runs" / "r1"
+            run_dir.mkdir(parents=True)
+            py = shlex.quote(sys.executable)
+            unset_check = (
+                f'{py} -c \'import os, sys; sys.exit(0 if os.environ.get("AUTOCODE_CALLER") is None '
+                'and os.environ.get("AUTOCODE_EXPECTED_RECOVERY_TOKEN") is None else 1)\''
+            )
+            override_check = (
+                f"AUTOCODE_CALLER=custom {py} -c 'import os, sys; "
+                'sys.exit(0 if os.environ.get("AUTOCODE_CALLER") == "custom" '
+                'and os.environ.get("AUTOCODE_EXPECTED_RECOVERY_TOKEN") is None else 1)\''
+            )
+            checks = [
+                {"command": unset_check, "exit_code": 0, "evidence_ref": "event:1"},
+                {"command": override_check, "exit_code": 0, "evidence_ref": "event:2"},
+            ]
+            record = {"output": str(run_dir / "tester-01.json"), "source_revision": rev}
+            with mock.patch.dict(
+                os.environ,
+                {"AUTOCODE_CALLER": "agent-step", "AUTOCODE_EXPECTED_RECOVERY_TOKEN": "tok-outer"},
+            ):
+                result = check_replay.replay(checks, workspace, run_dir, record, verify.scratch_run)
+            self.assertEqual("PASS", result["verdict"])
+
 
 class ProviderEnvironmentTests(unittest.TestCase):
     """A real CLI run: the provider process never receives the withheld variables."""
@@ -212,6 +270,25 @@ class ProviderEnvironmentTests(unittest.TestCase):
         stage = next(row for row in state["stages"] if row.get("stage") == "builder")
         self.assertIn("GITHUB_TOKEN", stage["withheld_env"])
         self.assertNotIn("FIXTURE_API_KEY", stage["withheld_env"])
+
+    def test_supervised_stage_strips_outer_caller_and_tokens_while_keeping_stage_marker(self):
+        log = self.record_provider_environment()
+        self.env.update(
+            {
+                "AUTOCODE_FIXTURE_MODE": "no-human",
+                "AUTOCODE_CALLER": "agent-step",
+                "AUTOCODE_EXPECTED_RECOVERY_TOKEN": "tok-outer",
+            }
+        )
+        self.launch(["Build greeting", "--chat"], 0, answers="CLI\nyes\n")
+        _, state = self.saved()
+        self.assertEqual("TASK_COMPLETE", state["status"])
+        launches = [set(json.loads(line)) for line in log.read_text().splitlines()]
+        self.assertTrue(launches)
+        for names in launches:
+            self.assertIn("AUTOCODE_STAGE", names)
+            self.assertNotIn("AUTOCODE_CALLER", names)
+            self.assertNotIn("AUTOCODE_EXPECTED_RECOVERY_TOKEN", names)
 
 
 if __name__ == "__main__":

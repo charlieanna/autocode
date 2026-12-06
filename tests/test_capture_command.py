@@ -335,6 +335,53 @@ class CaptureRunIdentityTests(unittest.TestCase):
                 saved = json.loads(output.read_text())
                 self.assertEqual(0, saved["exit_code"])
 
+    def test_capture_and_compare_base_strip_outer_caller_and_tokens_while_keeping_stage_marker(self):
+        (self.project / "README.md").write_text("seed\n")
+        subprocess.run(["git", "-C", str(self.project), "add", "README.md"], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(self.project),
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@example.test",
+                "commit",
+                "-qm",
+                "f",
+            ],
+            check=True,
+        )
+        probe = [
+            sys.executable,
+            "-c",
+            "import json, os; print(json.dumps({"
+            "'caller': os.environ.get('AUTOCODE_CALLER'), "
+            "'token': os.environ.get('AUTOCODE_EXPECTED_RECOVERY_TOKEN'), "
+            "'stage': os.environ.get('AUTOCODE_STAGE')}))",
+        ]
+        outer = {
+            **os.environ,
+            "AUTOCODE_CALLER": "agent-step",
+            "AUTOCODE_EXPECTED_RECOVERY_TOKEN": "tok-outer",
+            "AUTOCODE_STAGE": "1",
+        }
+        outer.pop("AUTOCODE_CAPTURE_CONTEXT", None)
+        direct_out = self.project / ".autocode" / "evidence" / "env-direct.json"
+        compare_out = self.project / ".autocode" / "evidence" / "env-compare.json"
+        with (
+            unittest.mock.patch.dict(os.environ, outer, clear=True),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(0, capture.cli(["--output", str(direct_out), "--", *probe]))
+            self.assertEqual(0, capture.cli(["--output", str(compare_out), "--compare-base", "HEAD", "--", *probe]))
+        for receipt_path in (direct_out, compare_out):
+            receipt = json.loads(receipt_path.read_text())
+            observed = json.loads(Path(receipt["full_output"]).read_text().strip())
+            self.assertEqual({"caller": None, "token": None, "stage": "1"}, observed)
+
     def test_ac13_capture_owner_requires_a_matching_move_record(self):
         # No run is saved in the project itself, so the owner can only come from a worktree record.
         (self.real / "state.json").unlink()

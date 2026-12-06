@@ -24,6 +24,7 @@ import difflib
 import hashlib
 import io
 import json
+import os
 import re
 import shlex
 import shutil
@@ -34,8 +35,10 @@ from pathlib import Path
 
 try:
     from . import autocode_draft_examples as examples
+    from .autocode_control_tokens import without_caller_env
 except ImportError:
     import autocode_draft_examples as examples
+    from autocode_control_tokens import without_caller_env
 
 WHEN_COMMAND = re.compile(r"\bwhen\s+`([^`\n]+)`\s+runs\b")
 EXACT_STDOUT = re.compile(r"\bwrites exactly\s+`([^`\n]+)`\s+to stdout")
@@ -86,7 +89,9 @@ def base_output(root: Path, command: str):
     """(exit code, stdout) of the command on the base copy; (None, '') when it cannot run."""
     try:
         argv = shlex.split(command)
-        done = subprocess.run(argv, cwd=root, capture_output=True, text=True, timeout=TIMEOUT_SECONDS)
+        done = subprocess.run(
+            argv, cwd=root, env=without_caller_env(os.environ), capture_output=True, text=True, timeout=TIMEOUT_SECONDS
+        )
     except (OSError, ValueError, subprocess.SubprocessError):
         return None, ""
     return done.returncode, done.stdout

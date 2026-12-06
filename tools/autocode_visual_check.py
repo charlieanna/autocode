@@ -26,10 +26,12 @@ try:
     from . import autocode_util as util
     from . import autocode_visual_diff as visual_diff
     from . import autocode_visual_policy as policy
+    from .autocode_control_tokens import without_caller_env
 except ImportError:
     import autocode_util as util
     import autocode_visual_diff as visual_diff
     import autocode_visual_policy as policy
+    from autocode_control_tokens import without_caller_env
 
 
 def _capture_worker():
@@ -72,7 +74,7 @@ def _capture_worker():
 
 def _capture(command, workspace, output, manifest, timeout):
     env = {
-        **os.environ,
+        **without_caller_env(os.environ),
         "AUTOCODE_VISUAL_OUTPUT": str(output / "captures"),
         "AUTOCODE_VISUAL_MANIFEST": str(manifest),
         "PYTHONDONTWRITEBYTECODE": "1",

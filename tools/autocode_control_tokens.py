@@ -21,6 +21,13 @@ CHECKPOINT_TOKEN_ENV_VARS = {"expected_token": "AUTOCODE_CHECKPOINT_EXPECTED_TOK
 CONTROL_TOKEN_ENV_VARS = frozenset(
     (*TOKEN_ENV_VARS.values(), *CHECKPOINT_TOKEN_ENV_VARS.values(), "AUTOCODE_COORDINATION_TOKEN")
 )
+CALLER_ENV_VAR = "AUTOCODE_CALLER"
+OUTER_CALLER_ENV_VARS = CONTROL_TOKEN_ENV_VARS | {CALLER_ENV_VAR}
+
+
+def without_caller_env(environ: Mapping[str, str]) -> dict[str, str]:
+    """Return a copy without outer caller metadata or private controller tokens."""
+    return {name: value for name, value in environ.items() if name.upper() not in OUTER_CALLER_ENV_VARS}
 
 
 def resolve_placeholders(args, parser, environ: Mapping[str, str], *, fields=TOKEN_ENV_VARS) -> None:

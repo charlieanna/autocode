@@ -19,6 +19,7 @@ try:
     from . import autocode_receipts as receipts
     from . import autocode_reference_diagnostics as reference_diagnostics
     from . import autocode_run_identity as run_identity
+    from .autocode_control_tokens import without_caller_env
     from .autocode_output import representation
     from .autocode_util import atomic_json
 except ImportError:
@@ -30,6 +31,7 @@ except ImportError:
     import autocode_receipts as receipts
     import autocode_reference_diagnostics as reference_diagnostics
     import autocode_run_identity as run_identity
+    from autocode_control_tokens import without_caller_env
     from autocode_output import representation
     from autocode_util import atomic_json
 
@@ -159,7 +161,9 @@ def cli(argv=None, *, formatter=filters.compact_output):
     started = time.monotonic()
     with raw.open("xb") as handle:
         watch = capped.Watch(handle.fileno())
-        child = subprocess.Popen(command, cwd=execution_cwd, stdout=handle, stderr=subprocess.STDOUT)
+        child = subprocess.Popen(
+            command, cwd=execution_cwd, env=without_caller_env(os.environ), stdout=handle, stderr=subprocess.STDOUT
+        )
         while True:
             try:
                 returncode = child.wait(timeout=capped.INTERVAL)

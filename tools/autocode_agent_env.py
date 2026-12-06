@@ -24,18 +24,21 @@ import re
 from collections.abc import Mapping
 
 try:
-    from .autocode_control_tokens import CONTROL_TOKEN_ENV_VARS
+    from .autocode_control_tokens import CALLER_ENV_VAR, CONTROL_TOKEN_ENV_VARS
     from .autocode_util import GIT_REPOSITORY_VARIABLES
 except ImportError:
-    from autocode_control_tokens import CONTROL_TOKEN_ENV_VARS
+    from autocode_control_tokens import CALLER_ENV_VAR, CONTROL_TOKEN_ENV_VARS
     from autocode_util import GIT_REPOSITORY_VARIABLES
 
 PASS_VARIABLE = "AUTOCODE_PASS_ENV"
-# Runner-only daemon toggles and inherited Git repository redirects: an agent or test
-# subprocess inheriting AUTOCODE_SOURCE_HOST=1 can spawn a 30-minute snapshot host inside the
-# stage's ProcessTree, keeping process_fallback active after tools exit and killing the client's
-# warm host on stage cleanup; it must also never inherit an outer hook/bisect GIT_DIR redirection.
-RUNNER_ONLY_ENV_VARS = frozenset({"AUTOCODE_SOURCE_HOST", "AUTOCODE_CAPTURE_FAMILY", *GIT_REPOSITORY_VARIABLES})
+# Runner-only daemon toggles, outer caller metadata and inherited Git repository redirects: an agent or
+# test subprocess inheriting AUTOCODE_SOURCE_HOST=1 can spawn a 30-minute snapshot host inside the
+# stage's ProcessTree, keeping process_fallback active after tools exit and killing the client's warm
+# host on stage cleanup; inheriting AUTOCODE_CALLER leaks the outer client's confirmation policy into
+# nested CLI tests; and it must never inherit an outer hook/bisect GIT_DIR redirection.
+RUNNER_ONLY_ENV_VARS = frozenset(
+    {CALLER_ENV_VAR, "AUTOCODE_SOURCE_HOST", "AUTOCODE_CAPTURE_FAMILY", *GIT_REPOSITORY_VARIABLES}
+)
 # A whole underscore-separated word of the name, e.g. SSH_AUTH_SOCK or OPENAI_API_KEY.
 SECRET_WORDS = {"KEY", "AUTH", "PAT", "PRIVATE", "COOKIE"}
 # The end of a word, e.g. GH_TOKEN, AZURE_CLIENT_SECRET, GOOGLE_APPLICATION_CREDENTIALS, MYAPIKEY.
