@@ -116,6 +116,23 @@ class CompletionGateProperties(unittest.TestCase):
                 self.assertIn("lists C1 as unverified", reason)
                 self.assertIn("kind=validate", reason)
 
+    def test_structured_criterion_status_sets_the_gate_and_notes_remain_prose(self):
+        validation = self.state["validation"]
+        validation["notes"] = ["C1 passed but the optional C1.1 / C1-extra diagnostics could not run"]
+        admitted = completion_gate.unverified.admit(self.state, validation)
+        self.state["validation"] = admitted
+        self.assertTrue(self.ready())
+        self.assertEqual([], completion_gate.unverified.ids(admitted, ["C1"]))
+        self.assertEqual(validation["notes"], completion_gate.unverified.notes(admitted))
+        with self.assertRaisesRegex(ValueError, "only exact IDs marked NOT_VERIFIED"):
+            completion_gate.unverified.admit(self.state, {**validation, "unverified_criteria": ["C1"]})
+
+        validation["criterion_results"][0]["status"] = "NOT_VERIFIED"
+        admitted = completion_gate.unverified.admit(self.state, validation)
+        self.state["validation"] = admitted
+        self.assertEqual(["C1"], admitted["unverified_criteria"])
+        self.assertFalse(self.ready())
+
     def test_unverified_matching_binds_only_the_complete_criterion_id(self):
         self.assertEqual([], completion_gate.unverified.named(["C1.1: unavailable"], ["C1"]))
         self.assertEqual([], completion_gate.unverified.named(["C1-extra: unavailable"], ["C1"]))

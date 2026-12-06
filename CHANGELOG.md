@@ -145,7 +145,7 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
-- **A Tester's note about a tool it could not run no longer pauses a passing run at the completion gate (#4557).** `autocode_completion.logical_completion_ready` refused on any entry in `unverified_criteria`, while the milestone gate read the same field as criterion IDs. A Review-only run whose Tester passed all four criteria, and noted that the project's tests could not link on that machine, stopped at `PAUSED_COMPLETION_GATE` with the bare "missing, stale, failed or unverified independent evidence" and asked the person to accept or resume. Both gates now read one answer (`autocode_unverified.named`): an entry naming a criterion by its ID blocks, a note naming none does not when every criterion passed with evidence. A refusal now names the unverified criteria, failed checks and blocking findings instead of the bare reason.
+- **A Tester’s tool caveat no longer pauses a passing run (#4557).** New Tester reports record verification status in `criterion_results` and caveats separately in `notes`, which may mention any criterion without changing its status. Completion, milestone and human-review gates share the normalized criterion status. Saved reports retain their original format, and a refusal names the missing evidence, failed check or blocking finding.
 - **A brief literal with adjacent capitalized words no longer hangs the runner.** Quoting SQL such as
   `CREATE INDEX IF NOT EXISTS charges_event_id ON charges (event_id)` made its five capitalized words adjacent
   placeholders, and checking that the plan's criteria kept the literal tried every way to split their words among

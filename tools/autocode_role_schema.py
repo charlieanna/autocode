@@ -89,6 +89,8 @@ def role_schema(legacy, role, *, progressive=False):
             schema["properties"][key] = STRINGS
             schema["required"].append(key)
     if role == "tester":
+        # Optional for saved reports written before caveats had their own field.
+        schema["properties"]["notes"] = STRINGS
         schema["properties"][changed_code_review.FIELD] = copy.deepcopy(changed_code_review.SCHEMA)
         findings = schema["properties"]["findings"]["items"]
         findings["properties"]["id"] = STRING

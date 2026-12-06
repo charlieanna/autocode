@@ -47,13 +47,15 @@ def named(entries: Any, criterion_ids: Any) -> list[str]:
 
 
 def normalize(validation: dict[str, Any], criterion_ids: Any) -> dict[str, Any]:
-    """Return ``validation`` with ``unverified_ids`` and ``notes`` normalized once."""
+    """Record criterion status and retain caveats for both current and saved reports."""
     ordered = [str(cid) for cid in criterion_ids or [] if isinstance(cid, str) and cid]
     known = set(ordered)
+    if isinstance(validation.get("notes"), list):
+        pending = ids(validation, ordered)
+        return {**validation, "unverified_criteria": pending, "unverified_ids": pending}
     entries = [str(entry) for entry in validation.get("unverified_criteria") or []]
     matched = named(entries, ordered)
     unknown = _unknown_family_ids(entries, ordered, known)
-    explicit_notes = [str(item) for item in validation.get("notes") or [] if str(item).strip()]
     caveat_notes = [
         entry
         for entry in entries
@@ -66,7 +68,7 @@ def normalize(validation: dict[str, Any], criterion_ids: Any) -> dict[str, Any]:
         "unverified_ids": [*matched, *unknown],
         "unverified_scope": ordered,
         "unverified_source": entries,
-        "notes": list(dict.fromkeys([*explicit_notes, *caveat_notes])),
+        "unverified_notes": list(dict.fromkeys(caveat_notes)),
     }
 
 
@@ -75,6 +77,13 @@ def ids(validation: dict[str, Any] | None, criterion_ids: Any, *, include_unknow
     if not isinstance(validation, dict):
         return []
     ordered = [str(cid) for cid in criterion_ids or [] if isinstance(cid, str) and cid]
+    if isinstance(validation.get("notes"), list):
+        pending = {
+            row["id"]
+            for row in validation.get("criterion_results") or []
+            if row.get("status") in ("NOT_VERIFIED", "UNVERIFIED")
+        }
+        return [cid for cid in ordered if cid in pending]
     known = set(ordered)
     entries = [str(entry) for entry in validation.get("unverified_criteria") or []]
     saved_ids = validation.get("unverified_ids")
@@ -100,14 +109,12 @@ def notes(validation: dict[str, Any] | None, criterion_ids: Any = ()) -> list[st
     """Normalized caveat notes from ``validation`` that name no criterion ID."""
     if not isinstance(validation, dict):
         return []
+    if isinstance(validation.get("notes"), list):
+        return [item for item in validation["notes"] if isinstance(item, str) and item.strip()]
     entries = [str(entry) for entry in validation.get("unverified_criteria") or []]
-    if (
-        isinstance(validation.get("notes"), list)
-        and isinstance(validation.get("unverified_ids"), list)
-        and validation.get("unverified_source") == entries
-    ):
-        return [str(item) for item in validation["notes"] if str(item).strip()]
-    return normalize(validation, criterion_ids)["notes"]
+    if isinstance(validation.get("unverified_notes"), list) and validation.get("unverified_source") == entries:
+        return validation["unverified_notes"]
+    return normalize(validation, criterion_ids)["unverified_notes"]
 
 
 def conflicts(
@@ -122,6 +129,17 @@ def conflicts(
         for row in validation.get("criterion_results") or []
         if isinstance(row, dict) and isinstance(row.get("id"), str)
     }
+    if isinstance(validation.get("notes"), list):
+        listed = validation.get("unverified_criteria") or []
+        pending = set(ids(validation, ordered))
+        invalid = [cid for cid in listed if cid not in pending]
+        if invalid:
+            return [
+                "unverified_criteria must list only exact IDs marked NOT_VERIFIED in criterion_results: "
+                + ", ".join(invalid)
+                + ". Put explanations and tool caveats in notes."
+            ]
+        return []
     listed = named(validation.get("unverified_criteria"), ordered)
     masked = [cid for cid in listed if cid not in human_ids and results.get(cid) == "PASS"]
     if not masked:
