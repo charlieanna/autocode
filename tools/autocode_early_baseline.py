@@ -291,6 +291,7 @@ def maybe_start(
                     dependencies_from=dependencies.get("dependencies_from"),
                     base_patch=base_patch,
                     ignored_inputs=inputs,
+                    source_run_dir=run_dir,
                 )
                 path = directory / "baseline.json"
                 util.atomic_json(path, result)

@@ -145,21 +145,8 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Fixed
 
-- **Review only reviews a proposal, and agents start a requested review in it.** Reviewing architecture issue
-  #4549, a run was started without `--workflow review`, so it was planned as a build; and the Review only rule
-  knew only a change to merge, so a proposal had nothing a finding could block. All nine findings came out
-  advisory and unranked, the plan listed the issue's headings as topics to cover, and its ~20k-line target went
-  unmeasured. The rule now takes a proposal (an issue, a design document or a plan) as its target, judged by what
-  it commits to (a comment naming a concern settles nothing, and an earlier review's verdict decides nothing),
-  defines a blocking finding as one to settle before anyone builds it, has each claim a command can settle
-  measured in a scratch copy (a proposal's targets by measuring the parts its steps keep or reuse), orders
-  findings most consequential first, keeps the plan's criteria on what the review concludes, and has a
-  proposal's report judge every part it commits to in `parts` (`holds`, `needs change` or `blocks`), so no
-  section is skipped silently. `AgentStep.start` (shared by the agent skill and MCP) runs `workflow` `review` in
-  `Review only`, refuses conflicting explicit modes (`auto`, `full`, `fast`, `plan`) before launch so a review
-  cannot lose its findings-only write guard, and resolves short `origin` issue/PR references (`#N`, `issue N`,
-  `OWNER/REPO#N`) to their canonical GitHub URLs so `linked_issues` carries the proposal text while keeping the
-  request framed as a review; the skill and MCP instructions match.
+- **A change set's consumer can be proven against its completed linked producer (#4561).** A consumer whose plan points at its producer's unreleased checkout (a Go `replace`) loads source outside its proof copy, and the source binding held that as an escape: a live two-repository run with passing code waited on a question about runner internals, and the set's joint check never ran. The proof now admits source from a linked peer whose run is `TASK_COMPLETE` and whose checkout still matches the source revision its own checks passed on, and records it in the binding (`autocode_linked_inputs`). Any other outside source, and any test or root there, is still held.
+- **A linked run's stages are told about the other runs of its change set (#4561).** Nothing told a linked run's stages about its peers: a live consumer run asked the person which producer version would supply the new code, then whether to wait for it, while the linked producer run was building it. Every stage of a manual change set's run now receives `changeset_member`: what each peer owns, its checkout, and whether it is complete and unchanged since its own checks, with the rule that it plans only its own part and does not ask about a peer's.
 - **A brief literal with adjacent capitalized words no longer hangs the runner.** Quoting SQL such as
   `CREATE INDEX IF NOT EXISTS charges_event_id ON charges (event_id)` made its five capitalized words adjacent
   placeholders, and checking that the plan's criteria kept the literal tried every way to split their words among
@@ -248,6 +235,21 @@ PR template asks for an entry here; a change without one is incomplete.
   is listed as Ready to continue, not working, so it no longer refuses a new start in its checkout. A start
   refused over another process now names the run it works on, and a process whose listing could not confirm it
   is judged by its own arguments once it settles, so an agent's status poll no longer refuses a start.
+- **Review only reviews a proposal, and agents start a requested review in it.** Reviewing architecture issue
+  #4549, a run was started without `--workflow review`, so it was planned as a build; and the Review only rule
+  knew only a change to merge, so a proposal had nothing a finding could block. All nine findings came out
+  advisory and unranked, the plan listed the issue's headings as topics to cover, and its ~20k-line target went
+  unmeasured. The rule now takes a proposal (an issue, a design document or a plan) as its target, judged by what
+  it commits to (a comment naming a concern settles nothing, and an earlier review's verdict decides nothing),
+  defines a blocking finding as one to settle before anyone builds it, has each claim a command can settle
+  measured in a scratch copy (a proposal's targets by measuring the parts its steps keep or reuse), orders
+  findings most consequential first, keeps the plan's criteria on what the review concludes, and has a
+  proposal's report judge every part it commits to in `parts` (`holds`, `needs change` or `blocks`), so no
+  section is skipped silently. `AgentStep.start` (shared by the agent skill and MCP) runs `workflow` `review` in
+  `Review only`, refuses conflicting explicit modes (`auto`, `full`, `fast`, `plan`) before launch so a review
+  cannot lose its findings-only write guard, and resolves short `origin` issue/PR references (`#N`, `issue N`,
+  `OWNER/REPO#N`) to their canonical GitHub URLs so `linked_issues` carries the proposal text while keeping the
+  request framed as a review; the skill and MCP instructions match.
 - **Plan check commands and `run_python` in linked worktrees bind editable main-checkout virtualenvs to the worktree (#4529).** `autocode_test_environment.resolved_project_python`, `run_python`, and `resolved_command_programs` now search the run's own `workspace` before `project_workspace`, materialize a worktree-owned virtualenv view (`autocode_external_venv.python_in_tree`) whenever an inherited or recorded virtualenv links into another checkout's source, rewrite foreign-checkout `.venv/bin/<prog>` commands in `autocode_plan_interpreter`, and include `dependency_dirs.built_from` virtualenv backing roots in `autocode_toolchain.discover`.
 - **Progressive slices and check timeouts no longer stop for the person (#4428, #4438).** A progressive run's
   first slice starts with its whole stage-time and review allowance: planning before approval counts toward the

@@ -666,7 +666,14 @@ def runners(state: RunState, workspace, run_dir, scratch_run, execution_identity
 
     def run(*args, **kwargs):
         inputs = current()
-        receipt = scratch_run(*args, **interpreter, **kwargs, dependencies_from=dependencies, ignored_inputs=inputs)
+        receipt = scratch_run(
+            *args,
+            **interpreter,
+            **({"source_run_dir": run_dir} if "source_run_dir" not in kwargs else {}),
+            **kwargs,
+            dependencies_from=dependencies,
+            ignored_inputs=inputs,
+        )
         after = current()
         if (inputs.identity if inputs else None) != (after.identity if after else None):
             raise ValueError("Ignored launch inputs changed during clean execution")

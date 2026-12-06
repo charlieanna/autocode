@@ -83,6 +83,7 @@ class RunInputs:
     # For a check of a change nobody planned (`autocode verify`, owner decision 2026-11-30), where a change
     # no test shows is a note and not a failure (#4386).
     note_unshown: Any = False
+    source_run_dir: Any = None
 
     @property
     def unshown(self):
