@@ -54,29 +54,81 @@ class AdmittedTests(unittest.TestCase):
             str(self.producer_run): {"status": "TASK_COMPLETE", "verification": {"source_revision": self.revision}}
         }
 
-    def admitted(self, workspace=None):
-        def status(_workspace, run_dir):
-            return self.views.get(str(run_dir))
+    def admitted(self, run_dir=None):
+        def status(_workspace, peer_run_dir):
+            return self.views.get(str(peer_run_dir))
 
         with mock.patch.object(linked_inputs, "status_view", status):
-            return linked_inputs.admitted(workspace or self.consumer)
+            return linked_inputs.admitted_for_run(self.consumer_run if run_dir is None else run_dir)
+
+    def intact(self, run_dir, linked):
+        def status(_workspace, peer_run_dir):
+            return self.views.get(str(peer_run_dir))
+
+        with mock.patch.object(linked_inputs, "status_view", status):
+            return linked_inputs.intact(str(run_dir), linked)
 
     def test_a_completed_peer_still_at_its_checked_source_is_admitted(self):
-        self.assertEqual(
-            [
-                {
-                    "target": "example.test/producer",
-                    "workspace": str(self.producer),
-                    "run_dir": str(self.producer_run),
-                    "source_revision": self.revision,
-                }
-            ],
-            self.admitted(),
-        )
+        self.assertFalse(hasattr(linked_inputs, "_run_in"))
+        expected = [
+            {
+                "target": "example.test/producer",
+                "workspace": str(self.producer),
+                "run_dir": str(self.producer_run),
+                "source_revision": self.revision,
+            }
+        ]
+        self.assertEqual(expected, self.admitted())
+        self.assertTrue(self.intact(self.consumer_run, expected))
 
-    def test_a_peer_whose_checkout_changed_after_its_checks_is_not_admitted(self):
+    def test_two_change_sets_and_an_unrelated_run_in_one_checkout_are_isolated(self):
+        second_consumer_run = self.consumer / ".autocode" / "runs" / "consumer-run-2"
+        second_producer = self.root / "producer-2"
+        second_producer_run = second_producer / ".autocode" / "runs" / "producer-run-2"
+        unrelated_run = self.consumer / ".autocode" / "runs" / "unrelated-run"
+        git_repo(second_producer, {"go.mod": "module example.test/producer2\n"})
+        second_consumer_run.mkdir(parents=True)
+        second_producer_run.mkdir(parents=True)
+        unrelated_run.mkdir(parents=True)
+        second = store.reserve(
+            source_workspace=self.consumer,
+            source_run_dir=second_consumer_run,
+            target="example.test/producer2",
+            workspace=second_producer,
+            brief="second producer's part",
+        )
+        store.bind(second["id"], "example.test/producer2", second_producer_run)
+        second_revision = util.snapshot(second_producer)["revision"]
+        self.views[str(second_producer_run)] = {
+            "status": "TASK_COMPLETE",
+            "verification": {"source_revision": second_revision},
+        }
+        self.assertEqual(["example.test/producer"], [row["target"] for row in self.admitted(self.consumer_run)])
+        self.assertEqual(["example.test/producer2"], [row["target"] for row in self.admitted(second_consumer_run)])
+        self.assertEqual([], self.admitted(unrelated_run))
+
+    def test_reuse_checks_membership_completion_and_checkout_revision(self):
+        saved = self.admitted()
+        self.assertTrue(self.intact(self.consumer_run, saved))
+
+        # 1) Checkout revision changed.
         (self.producer / "tree.go").write_text("package producer\n\nconst Changed = 1\n")
         self.assertEqual([], self.admitted())
+        self.assertFalse(self.intact(self.consumer_run, saved))
+        (self.producer / "tree.go").write_text("package producer\n")
+        self.assertTrue(self.intact(self.consumer_run, saved))
+
+        # 2) Producer completion changed.
+        self.views[str(self.producer_run)]["status"] = "RUNNING"
+        self.assertFalse(self.intact(self.consumer_run, saved))
+        self.views[str(self.producer_run)]["status"] = "TASK_COMPLETE"
+        self.assertTrue(self.intact(self.consumer_run, saved))
+
+        # 3) Membership changed (unrelated run or deleted change set).
+        self.assertFalse(self.intact(self.consumer / ".autocode" / "runs" / "other", saved))
+        store.path().unlink()
+        self.assertFalse(self.intact(self.consumer_run, saved))
+        self.assertFalse(self.intact(self.consumer_run, []))
 
     def test_a_peer_that_is_not_complete_or_has_no_readable_status_is_not_admitted(self):
         self.views[str(self.producer_run)]["status"] = "RUNNING"

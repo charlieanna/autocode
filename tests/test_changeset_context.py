@@ -111,7 +111,14 @@ class ChangesetContextTests(unittest.TestCase):
         self.assertIsNone(self.context())
 
     def test_planning_and_build_stages_receive_the_change_set_context(self):
-        with patch.object(linked_inputs, "admitted_for_run", return_value=[]):
+        import autocode_report_repair_context as repair_context
+        import autocode_source_log as source_log
+
+        issues = [{"id": "issue:4561", "title": "Consumer proof", "body": "Link producer"}]
+        with (
+            patch.object(linked_inputs, "admitted_for_run", return_value=[]),
+            patch.object(source_log, "linked_issue_records", return_value=issues),
+        ):
             for stage in ("requirements_gather", "draft_plan", "review_plan"):
                 with self.subTest(stage=stage):
                     prompt, _ = autoplanner.context(self.state, stage, self.run / "state.json")
@@ -119,9 +126,16 @@ class ChangesetContextTests(unittest.TestCase):
                     self.assertEqual(
                         ["example.test/producer"], [p["target"] for p in packet["changeset_member"]["peers"]]
                     )
+                    if stage == "requirements_gather":
+                        self.assertEqual(issues, packet["linked_issues"])
+            prompt, _ = runtime.context_packet(self.state, "requirements_gather", self.run / "state.json")
+            packet = json.loads(prompt.split("\nCURRENT HANDOFF DATA\n", 1)[1])
+            self.assertIn("changeset_member", packet)
+            self.assertEqual(issues, packet["linked_issues"])
             prompt, _ = runtime.context_packet(self.state, "builder", self.run / "state.json")
             packet = json.loads(prompt.split("\nCURRENT HANDOFF DATA\n", 1)[1])
             self.assertIn("changeset_member", packet)
+            self.assertIn("changeset_member", repair_context.clarification_context(self.state, "draft_plan"))
 
 
 if __name__ == "__main__":

@@ -67,7 +67,14 @@ def runner(run, trees, framework, run_suite, timeout):
             )
         tree = trees["candidate" if side == "candidate" else "base_with_tests"]
         run.checks[label] = run_suite(
-            framework, command, tree, run.run_dir, label, timeout=timeout, source_workspace=run.workspace
+            framework,
+            command,
+            tree,
+            run.run_dir,
+            label,
+            timeout=timeout,
+            source_workspace=run.workspace,
+            source_run_dir=run.source_run_dir,
         )
         return run.checks[label]
 

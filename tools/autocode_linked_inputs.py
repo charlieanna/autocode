@@ -32,13 +32,6 @@ AUTOCODE = (sys.executable, str(Path(__file__).resolve().parent / "autocode.py")
 STATUS_TIMEOUT_SECONDS = 60
 
 
-def _run_in(workspace: Path) -> str | None:
-    """The one change-set run kept in ``workspace``, or None when it keeps none or several."""
-    runs = workspace / ".autocode" / "runs"
-    found = [run_dir for run_dir in store.memberships() if Path(run_dir).parent == runs]
-    return found[0] if len(found) == 1 else None
-
-
 def status_view(workspace, run_dir) -> dict | None:
     """A peer run's public status view, or None when it cannot be read."""
     command = [*AUTOCODE, "--status", "--workspace", str(workspace), "--run-dir", str(run_dir)]
@@ -80,17 +73,16 @@ def admitted_for_run(run_dir) -> list[dict]:
                 {
                     "target": row["target"],
                     "workspace": str(Path(row["workspace"]).resolve()),
-                    "run_dir": row["run_dir"],
+                    "run_dir": str(Path(row["run_dir"]).resolve()),
                     "source_revision": revision,
                 }
             )
     return result
 
 
-def admitted(workspace) -> list[dict]:
-    """``admitted_for_run`` for the one change-set run kept in ``workspace``; [] when it keeps none or several."""
-    try:
-        run_dir = _run_in(Path(workspace).resolve())
-    except (store.ChangesetError, OSError):
-        return []
-    return admitted_for_run(run_dir) if run_dir else []
+def intact(run_dir, linked) -> bool:
+    """Whether ``run_dir``'s change set still admits every recorded producer at its verified revision."""
+    if not isinstance(run_dir, str) or not run_dir or not isinstance(linked, list) or not linked:
+        return False
+    current = admitted_for_run(run_dir)
+    return all(isinstance(row, dict) and row in current for row in linked)

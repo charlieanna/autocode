@@ -83,7 +83,7 @@ def context(state: RunState, workspace, run_dir, cases):
     return result
 
 
-def collect(context, workspace, out, result, framework, *, verify, dependencies, inputs, timeout):
+def collect(context, workspace, out, result, framework, *, verify, dependencies, inputs, timeout, run_dir=None):
     """Run today's tests on prior delivered source; unrelated new tests may fail."""
     if context.get("error"):
         return {"error": context["error"]}
@@ -106,7 +106,14 @@ def collect(context, workspace, out, result, framework, *, verify, dependencies,
             ignored_inputs=inputs,
         )
         return verify.run_suite(
-            framework, command, tree, out, "follow-up-baseline", timeout=timeout, source_workspace=workspace
+            framework,
+            command,
+            tree,
+            out,
+            "follow-up-baseline",
+            timeout=timeout,
+            source_workspace=workspace,
+            source_run_dir=run_dir,
         )
     except command_receipt.OwnershipUncertain:
         ownership_uncertain = True
