@@ -7,6 +7,7 @@ the Planner as a plan correction, before approval.
 """
 
 import copy
+import importlib.util
 import shutil
 import subprocess
 import tempfile
@@ -112,6 +113,24 @@ class ObserveTests(WorkspaceCase):
         subprocess.run([*git, "add", "-A"], check=True)
         subprocess.run([*git, "commit", "-qm", "parametrized"], check=True)
         state = {**self.state(), "base_commit": "HEAD"}
+        fake_output = self.root / "pytest-output.txt"
+        fake_output.write_text("pytest simulated output\n")
+        fake_run = {
+            "framework": "pytest",
+            "command": "pytest -q tests/test_calc.py",
+            "results": {
+                "complete": True,
+                "passed": ["tests/test_calc.py::test_total[empty cart]"],
+                "failed": [
+                    "tests/test_calc.py::test_total[plain]",
+                    "tests/test_calc.py::test_total[positive subtrahend]",
+                    "tests/test_calc.py::test_total[price<0]",
+                ],
+                "skipped": [],
+            },
+            "output": str(fake_output),
+        }
+        has_pytest = importlib.util.find_spec("pytest") is not None
         for bad_guard, bad_name in (
             ("guard: test_total[plain]", "test_total[plain]"),
             ("guard: test_total[positive subtrahend]", "test_total[positive subtrahend]"),
@@ -119,16 +138,15 @@ class ObserveTests(WorkspaceCase):
         ):
             with self.subTest(bad_guard=bad_guard):
                 base_guards.clear()
-                found = base_guards.observe(
-                    state,
-                    plan(
-                        "guard: test_total[empty cart]",
-                        bad_guard,
-                    ),
-                )
+                if has_pytest:
+                    found = base_guards.observe(state, plan("guard: test_total[empty cart]", bad_guard))
+                    output = Path(found[0]["detail"].rsplit("(output ", 1)[1].rstrip(")"))
+                    self.addCleanup(shutil.rmtree, output.parent, True)
+                else:
+                    with patch.object(base_guards, "_run", return_value=fake_run) as mocked:
+                        found = base_guards.observe(state, plan("guard: test_total[empty cart]", bad_guard))
+                    self.assertEqual(["tests/test_calc.py"], mocked.call_args.args[3])
                 self.assertEqual([(row["id"], row["test"]) for row in found], [("C2", bad_name)])
-                output = Path(found[0]["detail"].rsplit("(output ", 1)[1].rstrip(")"))
-                self.addCleanup(shutil.rmtree, output.parent, True)
 
     @unittest.skipIf(shutil.which("go") is None, "requires Go")
     def test_go_subtest_guards_with_punctuation_check_only_their_own_subtest(self):
