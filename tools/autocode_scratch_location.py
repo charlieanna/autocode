@@ -8,10 +8,12 @@ base observation then reads the candidate, so it is not an independent base fail
 Every run-owned proof copy is therefore mirrored to a sibling of the workspace,
 ``workspace.parent / "<workspace.name>.autocode-scratch" / <path relative to workspace>``.
 A workspace AutoCode itself keeps in a store directory (a task worktree at
-``project/.autocode/worktrees/<name>``, a private project at ``.autocode/projects/<id>``)
-mirrors to ``project/.autocode/worktrees.autocode-scratch/<name>`` instead, so the
-store directory keeps holding only what it lists: a mirror beside the worktree read as
-another worktree, and a run directory inside it as another run.
+``project/.autocode/worktrees/<name>``, a private project at ``folder/.autocode/projects/<id>``)
+mirrors outside ``project`` / ``folder`` too — to
+``project.parent / "<project.name>.autocode-scratch" / ".autocode" / <kind> / <name>`` when
+``project.parent`` is writable, falling back to ``<store>/<kind>.autocode-scratch/<name>``
+under non-writable roots such as ``/Users`` or ``/home`` — so neither the workspace, the
+store listing nor a parent checkout is an ancestor of any scratch copy (#4572).
 No ancestor of the mirror is the workspace, so ancestor lookup cannot reach candidate
 source. The mirror is deterministic from the run-owned path alone — the ``.autocode``
 store location the registry binds every run to (``workspace/.autocode/runs/<run>``) — so
@@ -26,6 +28,7 @@ not denied here, which a kernel read boundary would do.
 
 import os
 import shutil
+import stat
 from pathlib import Path
 
 SUFFIX = ".autocode-scratch"
@@ -45,17 +48,61 @@ def workspace_of(path):
     return None
 
 
-def external_root(workspace):
-    """The scratch mirror root: never inside the workspace, and never in a store's listing.
+def _writable_dir(directory: Path) -> bool:
+    """Whether ``directory``'s filesystem mode grants write and search to this user.
 
-    ``<store>/<kind>/<name>`` (a task worktree or private project AutoCode created) mirrors to
-    ``<store>/<kind>.autocode-scratch/<name>``; any other workspace to its sibling
-    ``<name>.autocode-scratch``.
+    Checked from ``stat`` rather than ``os.access(..., W_OK)`` so a read-only
+    sandbox boundary derives the same mirror path as the runner that prepared it.
+    """
+    try:
+        info = directory.stat()
+    except OSError:
+        return False
+    if not stat.S_ISDIR(info.st_mode):
+        return False
+    if hasattr(os, "ST_RDONLY"):
+        try:
+            if os.statvfs(directory).f_flag & os.ST_RDONLY:
+                return False
+        except OSError:
+            pass
+    if not hasattr(os, "geteuid"):
+        return os.access(directory, os.W_OK | os.X_OK)
+    uid = os.geteuid()
+    if uid == 0:
+        return True
+    mode = stat.S_IMODE(info.st_mode)
+    if info.st_uid == uid:
+        return (mode & 0o300) == 0o300
+    if info.st_gid in {os.getegid(), *os.getgroups()}:
+        return (mode & 0o030) == 0o030
+    return (mode & 0o003) == 0o003
+
+
+def external_root(workspace):
+    """The scratch mirror root: never inside the workspace or its parent checkout, and never in a store's listing.
+
+    ``<outer>/.autocode/<kind>/<name>`` (a task worktree or private project AutoCode created) mirrors to
+    ``<outer.parent>/<outer.name>.autocode-scratch/.autocode/<kind>/<name>`` when ``<outer.parent>`` is
+    writable, falling back to ``<store>/<kind>.autocode-scratch/<name>`` under non-writable roots such as
+    ``/Users`` or ``/home``; any other workspace mirrors to its sibling ``<name>.autocode-scratch``.
     """
     workspace = Path(workspace)
     kind = workspace.parent
-    if kind.parent.name == STORE and kind.name and not kind.name.endswith(SUFFIX):
-        return kind.parent / (kind.name + SUFFIX) / workspace.name
+    store = kind.parent
+    if store.name == STORE and kind.name and not kind.name.endswith(SUFFIX):
+        outer = store.parent
+        nested_store = (
+            outer.parent.parent.name == STORE and outer.parent.name and not outer.parent.name.endswith(SUFFIX)
+        )
+        if nested_store or (
+            outer.parent.name != STORE
+            and outer.name
+            and not outer.name.endswith(SUFFIX)
+            and _writable_dir(outer.parent)
+        ):
+            return external_root(outer) / STORE / kind.name / workspace.name
+        return store / (kind.name + SUFFIX) / workspace.name
     return workspace.parent / (workspace.name + SUFFIX)
 
 

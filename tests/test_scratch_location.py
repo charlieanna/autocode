@@ -54,20 +54,22 @@ class ScratchLocationTests(unittest.TestCase):
                 root.parent / "regression" / "proof" / "scratch",
             )
 
-    def test_a_store_kept_workspace_mirrors_outside_the_store_listing(self):
-        # A task worktree (.autocode/worktrees/<name>) and a private project (.autocode/projects/<id>)
-        # are listed by their store directory. Their mirror goes beside that directory, so the
-        # listing holds only worktrees and projects (#4118 put it inside, read as one more of each).
+    def test_a_store_kept_workspace_mirrors_outside_both_the_store_listing_and_parent_checkout(self):
+        # A task worktree (<project>/.autocode/worktrees/<name>) and a private project (<folder>/.autocode/projects/<id>)
+        # mirror outside <project> too (#4572), so neither the workspace, the store listing nor <project> is an ancestor
+        # of any scratch copy when <project.parent> is writable.
         with tempfile.TemporaryDirectory() as temporary:
-            project = Path(temporary).resolve() / "project"
+            base = Path(temporary).resolve()
+            project = base / "project"
             for kind in ("worktrees", "projects", "issues"):
                 workspace = project / ".autocode" / kind / "task-1"
                 run = workspace / ".autocode" / "runs" / "r"
                 root = scratch_location.scratch_root(run)
                 self.assertFalse(root.is_relative_to(workspace))
                 self.assertFalse(root.is_relative_to(project / ".autocode" / kind))
+                self.assertFalse(root.is_relative_to(project))
                 self.assertEqual(
-                    project / ".autocode" / f"{kind}.autocode-scratch" / "task-1" / ".autocode" / "runs" / "r",
+                    base / "project.autocode-scratch" / ".autocode" / kind / "task-1" / ".autocode" / "runs" / "r",
                     root.parent,
                 )
                 self.assertEqual(scratch_location.source_base(root), run)
@@ -75,6 +77,44 @@ class ScratchLocationTests(unittest.TestCase):
                     scratch_location.source_base(scratch_location.scratch_root(run / "regression" / "proof")),
                     run / "regression" / "proof",
                 )
+                leaf = root / "tree"
+                leaf.mkdir(parents=True)
+                scratch_location.remove_dir(leaf)
+                self.assertFalse((base / "project.autocode-scratch").exists())
+            nested_ws = project / ".autocode" / "projects" / "p1" / ".autocode" / "worktrees" / "task-1"
+            nested_run = nested_ws / ".autocode" / "runs" / "r"
+            nested_root = scratch_location.scratch_root(nested_run)
+            self.assertFalse(nested_root.is_relative_to(project))
+            self.assertEqual(nested_run, scratch_location.source_base(nested_root))
+
+    def test_store_kept_workspace_falls_back_inside_store_when_outer_parent_is_not_writable(self):
+        # When <outer> sits under a non-writable parent such as /Users or /home (~/.autocode/projects/<id>),
+        # external_root falls back to <outer>/.autocode/<kind>.autocode-scratch/<name> without PermissionError.
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as temporary:
+            home_parent = Path(temporary).resolve() / "Users"
+            home = home_parent / "alice"
+            home.mkdir(parents=True)
+            workspace = home / ".autocode" / "projects" / "p1"
+            run = workspace / ".autocode" / "runs" / "r"
+            home_parent.chmod(0o555)
+            try:
+                with mock.patch("os.geteuid", return_value=1000, create=True):
+                    root = scratch_location.scratch_root(run)
+                self.assertFalse(root.is_relative_to(workspace))
+                self.assertFalse(root.is_relative_to(home / ".autocode" / "projects"))
+                self.assertEqual(
+                    home / ".autocode" / "projects.autocode-scratch" / "p1" / ".autocode" / "runs" / "r",
+                    root.parent,
+                )
+                self.assertEqual(scratch_location.source_base(root), run)
+                leaf = root / "tree"
+                leaf.mkdir(parents=True)
+                scratch_location.remove_dir(leaf)
+                self.assertFalse((home / ".autocode" / "projects.autocode-scratch").exists())
+            finally:
+                home_parent.chmod(0o755)
 
     def test_external_or_non_store_base_is_left_in_place(self):
         with tempfile.TemporaryDirectory() as temporary:

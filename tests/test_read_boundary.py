@@ -173,6 +173,42 @@ class BoundaryTests(unittest.TestCase):
             self.assertIn("write_denied", proc.stdout)
             self.assertFalse(probe_write.exists())
 
+    def test_gitignore_aware_ruff_succeeds_in_contained_task_worktree_check_replay(self):
+        import shutil
+
+        import autocode_check_replay as check_replay
+
+        ruff_bin = shutil.which("ruff") or str(Path(sys.executable).with_name("ruff"))
+        if not Path(ruff_bin).is_file():
+            self.skipTest("ruff not installed in test environment")
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        project = Path(temporary.name).resolve() / "project"
+        project.mkdir()
+        (project / ".gitignore").write_text(".autocode/\n")
+        (project / "pkg").mkdir()
+        (project / "pkg" / "mod.py").write_text("VALUE = 1\n")
+        (project / "tests").mkdir()
+        (project / "tests" / "test_mod.py").write_text(
+            "import unittest\n\nfrom pkg.mod import VALUE\n\n\n"
+            "class T(unittest.TestCase):\n    def test_v(self):\n        self.assertEqual(1, VALUE)\n"
+        )
+        git("init", "-q", cwd=project)
+        git("add", "-A", cwd=project)
+        git("-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-qm", "base", cwd=project)
+        worktree = project / ".autocode" / "worktrees" / "task-1"
+        git("worktree", "add", "-q", "-b", "task-1", str(worktree), "HEAD", cwd=project)
+        (project / "pyproject.toml").write_text("invalid === toml\n")
+        self.addCleanup(shutil.rmtree, scratch_location.external_root(project), ignore_errors=True)
+        rev = git("rev-parse", "HEAD", cwd=worktree)
+        run_dir = worktree / ".autocode" / "runs" / "r1"
+        run_dir.mkdir(parents=True)
+        command = f"{shlex.quote(ruff_bin)} check pkg/ tests/"
+        checks = [{"command": command, "exit_code": 0, "evidence_ref": "event:1"}]
+        record = {"output": str(run_dir / "tester-01.json"), "source_revision": rev}
+        result = check_replay.replay(checks, worktree, run_dir, record, verify.scratch_run)
+        self.assertEqual("PASS", result["verdict"])
+
 
 if __name__ == "__main__":
     unittest.main()
