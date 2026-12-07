@@ -13,7 +13,7 @@ if __name__ == "__main__":
     _sys.dont_write_bytecode = True
     import importlib as _imp
 
-    _imp.import_module((f"{__package__}." if __package__ else "") + "autocode_source_host").exit_if_served()
+    _imp.import_module((f"{__package__}." if __package__ else "") + "autocode_entry").exit_if_fast_path()
 
 import copy
 import json

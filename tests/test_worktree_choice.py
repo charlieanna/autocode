@@ -514,6 +514,35 @@ class GitDiscoveryFailureTests(unittest.TestCase):
         self.assertIn("Cannot inspect Git", errors.getvalue())
         self.assertNotIn("git config", errors.getvalue())
 
+    def test_active_summary_cache_reuses_unchanged_state_and_invalidates_on_change(self):
+        root = checkout(self)
+        first_run = chat(root, "20261207-000001-agent-aaa111", "First task")
+        second_run = chat(root, "20261207-000002-agent-bbb222", "Second task")
+        cache_dir = tempfile.TemporaryDirectory(prefix="worktree-cache-")
+        self.addCleanup(cache_dir.cleanup)
+        cache_file = Path(cache_dir.name) / "worktree-active-v1.json"
+        with (
+            mock.patch.object(choice, "_active_cache_path", return_value=cache_file),
+            mock.patch.object(choice, "_summarize_run_state", wraps=choice._summarize_run_state) as spy,
+        ):
+            first = choice.options(root)
+            self.assertEqual(2, spy.call_count)
+            self.assertEqual(2, len(first["active"]))
+            second = choice.options(root)
+            self.assertEqual(2, spy.call_count, "unchanged state.json files should hit the stat-keyed cache")
+            self.assertEqual(first["active"], second["active"])
+            # Updating state.json changes its stat signature and invalidates only that run.
+            util.atomic_json(
+                first_run / "state.json",
+                {"task": "First task", "workspace": str(root), "status": "TASK_COMPLETE"},
+            )
+            third = choice.options(root)
+            self.assertEqual(3, spy.call_count, "only the modified state.json should be re-parsed")
+            self.assertEqual([str(second_run)], [row["run_dir"] for row in third["active"]])
+        # Cache stays outside the project workspace and .autocode.
+        self.assertTrue(cache_file.is_file())
+        self.assertFalse(any("worktree-active" in p.name for p in (root / ".autocode").iterdir()))
+
 
 if __name__ == "__main__":
     unittest.main()

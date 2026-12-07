@@ -348,6 +348,62 @@ class PreflightReuseTests(unittest.TestCase):
             sorted(calls_file.read_text().splitlines()),
         )
 
+    def test_nested_reuse_checks_preserves_in_run_state_and_wraps_select_provider(self):
+        import json
+        from types import SimpleNamespace
+
+        import autocode_native_invocation as native_invocation
+
+        run_dir = self.root / ".autocode" / "runs" / "r-nested"
+        run_dir.mkdir(parents=True)
+        ran = []
+        with env_prep.reuse_checks(run_dir):
+            self.assertTrue(env_prep.once_in_run("token-a", lambda: ran.append("outer")))
+            with env_prep.reuse_checks(run_dir):
+                self.assertFalse(env_prep.once_in_run("token-a", lambda: ran.append("inner")))
+            self.assertFalse(
+                env_prep.once_in_run("token-a", lambda: ran.append("after-inner")),
+                "exiting a nested reuse_checks must not clear the outer run's once_in_run state",
+            )
+        self.assertEqual(["outer"], ran)
+
+        seen_reuse = []
+        workspace = self.root / "ws"
+        workspace.mkdir()
+        (run_dir / "state.json").write_text(json.dumps({"workspace": str(workspace), "task": "Fix bug"}))
+        args = SimpleNamespace(
+            run_dir=None,
+            reconcile_only=None,
+            _local_requirements_only=False,
+            _native_intent=None,
+            task="Fix bug",
+            worker_receipt=None,
+        )
+        base = SimpleNamespace(
+            json_output=SimpleNamespace(
+                loaded=lambda *_a, **_kw: (
+                    workspace,
+                    run_dir,
+                    run_dir / "state.json",
+                    {"workspace": str(workspace), "task": "Fix bug"},
+                )
+            ),
+            support=SimpleNamespace(
+                assert_no_legacy_process=lambda *_a, **_kw: None,
+                run_lock=lambda *_a, **_kw: contextmanager(lambda: (yield None))(),
+            ),
+            task_workspaces=SimpleNamespace(keep_out_of_git=lambda *_a, **_kw: None),
+            run_setup=SimpleNamespace(run_locked=lambda *_a, **_kw: 0),
+        )
+
+        def fake_select(*_args, **_kwargs):
+            seen_reuse.append(env_prep._reuse)
+
+        with mock.patch.object(native_invocation, "select_provider", side_effect=fake_select):
+            code = native_invocation.run(base, args, mock.MagicMock(), None)
+        self.assertEqual(0, code)
+        self.assertEqual([env_prep.reuse_folder(run_dir)], seen_reuse)
+
 
 class PreflightCaptureContractTests(unittest.TestCase):
     @contextmanager

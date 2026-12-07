@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
+import json
 import os
+import secrets
 import subprocess
+import tempfile
 import tokenize
 from functools import cache
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 try:
     from . import autocode_project_kinds as project_kinds
@@ -84,7 +88,100 @@ def matches(roles, workspace, changes):
     return sources == roles.candidate_sources and links == roles.candidate_links
 
 
-def from_entries(workspace, original, read, hint, *, changes=None):
+_IMPORT_CACHE_LIMIT = 25_000
+_HEX = frozenset("0123456789abcdef")
+
+
+def _is_hex_digest(value: object, length: int) -> bool:
+    return isinstance(value, str) and len(value) == length and all(char in _HEX for char in value)
+
+
+def _import_cache_path() -> Path:
+    uid = getattr(os, "getuid", lambda: 0)()
+    return Path(tempfile.gettempdir()) / f"autocode-{uid}" / f"python-role-imports-v{policy.VERSION}.json"
+
+
+def _load_import_cache(path: Path) -> tuple[dict[str, list], dict[str, bool]]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}, {}
+    if not isinstance(raw, dict) or raw.get("version") != policy.VERSION:
+        return {}, {}
+    entries = raw.get("entries")
+    declares = raw.get("declares")
+    return (
+        dict(entries) if isinstance(entries, dict) else {},
+        {k: v for k, v in declares.items() if isinstance(k, str) and isinstance(v, bool)}
+        if isinstance(declares, dict)
+        else {},
+    )
+
+
+def _save_import_cache(path: Path, entries: dict[str, list], declares: dict[str, bool]) -> None:
+    if len(entries) > _IMPORT_CACHE_LIMIT:
+        entries = dict(list(entries.items())[-_IMPORT_CACHE_LIMIT:])
+    if len(declares) > _IMPORT_CACHE_LIMIT:
+        declares = dict(list(declares.items())[-_IMPORT_CACHE_LIMIT:])
+    with contextlib.suppress(OSError):
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        temp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}")
+        try:
+            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump({"version": policy.VERSION, "entries": entries, "declares": declares}, handle)
+            os.replace(temp, path)
+        finally:
+            with contextlib.suppress(OSError):
+                temp.unlink()
+
+
+def _seed_caches(digests: dict[str, tuple[str, str]]):
+    """Load content-addressed cached imports and test declarations for files whose exact digest is known."""
+    if not digests:
+        return None, None, None, {}, {}
+    cache_path = _import_cache_path()
+    disk_imports, disk_declares = _load_import_cache(cache_path)
+    seeded_imports: dict[str, tuple[set[str], bool]] = {}
+    seeded_declares: dict[str, bool] = {}
+    for name, (import_key, content_key) in digests.items():
+        cached = disk_imports.get(import_key)
+        if (
+            isinstance(cached, list)
+            and len(cached) == 2
+            and isinstance(cached[0], list)
+            and isinstance(cached[1], bool)
+        ):
+            seeded_imports[name] = (set(cached[0]), cached[1])
+        if content_key in disk_declares:
+            seeded_declares[name] = disk_declares[content_key]
+    return cache_path, disk_imports, disk_declares, seeded_imports, seeded_declares
+
+
+def _persist_caches(
+    cache_path: Path | None,
+    disk_imports: dict[str, list] | None,
+    disk_declares: dict[str, bool] | None,
+    digests: dict[str, tuple[str, str]],
+    computed_imports: dict,
+    computed_declares: dict,
+):
+    if cache_path is None or disk_imports is None or disk_declares is None or not digests:
+        return
+    dirty = False
+    for name, (import_key, content_key) in digests.items():
+        if import_key not in disk_imports and name in computed_imports:
+            modules, uncertain = computed_imports[name]
+            disk_imports[import_key] = [sorted(modules), bool(uncertain)]
+            dirty = True
+        if content_key not in disk_declares and name in computed_declares:
+            disk_declares[content_key] = bool(computed_declares[name])
+            dirty = True
+    if dirty:
+        _save_import_cache(cache_path, disk_imports, disk_declares)
+
+
+def from_entries(workspace, original, read, hint, *, changes=None, imports_cache=None, declares_cache=None):
     """Freeze facts while the caller's pinned original reader is still open.
 
     Existing original-tree providers use mode as their first tuple member.
@@ -93,21 +190,58 @@ def from_entries(workspace, original, read, hint, *, changes=None):
     """
     links = {name: read(name) for name, value in original.items() if value[0] == "120000"}
     candidates, candidate_links = _candidate(workspace, changes)
-    return policy.build(original, read, hint, candidates=candidates, links=links, candidate_links=candidate_links)
+    return policy.build(
+        original,
+        read,
+        hint,
+        candidates=candidates,
+        links=links,
+        candidate_links=candidate_links,
+        imports_cache=imports_cache,
+        declares_cache=declares_cache,
+    )
 
 
 def from_git(workspace, base, hint, *, changes=None):
     original = entries(workspace, base)
-
+    digests = {
+        name: (f"{PurePosixPath(name).parent}\0git:{value[2]}", f"git:{value[2]}")
+        for name, value in original.items()
+        if name.endswith(".py") and value[0] != "120000" and _is_hex_digest(value[2], 40)
+    }
+    cache_path, disk_imports, disk_declares, imports_cache, declares_cache = _seed_caches(digests)
     blobs = {name: (value[0], value[2]) for name, value in original.items()}
     with definition_inputs.blob_reader(workspace, blobs, None) as read:
-        return from_entries(workspace, original, read, hint, changes=changes)
+        result = from_entries(
+            workspace,
+            original,
+            read,
+            hint,
+            changes=changes,
+            imports_cache=imports_cache,
+            declares_cache=declares_cache,
+        )
+    _persist_caches(cache_path, disk_imports, disk_declares, digests, imports_cache, declares_cache)
+    return result
+
+
+def _snapshot_sha256(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    digest = value.removeprefix("executable:")
+    return digest if _is_hex_digest(digest, 64) else None
 
 
 def from_workspace(workspace, hint, *, snapshot=None):
     snapshot = snapshot or util.snapshot(workspace)["files"]
     names = {name: value for name, value in snapshot.items() if value != "deleted"}
     links = {name: os.readlink(Path(workspace) / name) for name in names if (Path(workspace) / name).is_symlink()}
+    digests = {
+        name: (f"{PurePosixPath(name).parent}\0sha256:{digest}", f"sha256:{digest}")
+        for name, value in names.items()
+        if name.endswith(".py") and name not in links and (digest := _snapshot_sha256(value)) is not None
+    }
+    cache_path, disk_imports, disk_declares, imports_cache, declares_cache = _seed_caches(digests)
 
     @cache
     def read(name):
@@ -115,4 +249,6 @@ def from_workspace(workspace, hint, *, snapshot=None):
             return links[name]
         return _text(name, (Path(workspace) / name).read_bytes())
 
-    return policy.build(names, read, hint, links=links)
+    result = policy.build(names, read, hint, links=links, imports_cache=imports_cache, declares_cache=declares_cache)
+    _persist_caches(cache_path, disk_imports, disk_declares, digests, imports_cache, declares_cache)
+    return result

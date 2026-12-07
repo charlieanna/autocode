@@ -27,6 +27,7 @@ try:
     from . import autocode_stage_guard as stage_guard
     from . import autocode_visual_profile as native_profile
     from . import autocode_worker_binding as worker_binding
+    from .providers import env_prep
 except ImportError:
     import autocode_capability_startup as capability_startup
     import autocode_connected_engine as connected_engine
@@ -43,6 +44,7 @@ except ImportError:
     import autocode_stage_guard as stage_guard
     import autocode_visual_profile as native_profile
     import autocode_worker_binding as worker_binding
+    from providers import env_prep
 
 
 def main(base, unit=None):
@@ -188,13 +190,14 @@ def run(base, args, parser, resolved, *, failure_routing=True):
         except ValueError as error:
             parser.error(str(error))
         if intent is None:
-            if getattr(args, "reconcile_only", None) is None:
-                if args.run_dir:
-                    controller_owner.reconcile(state, run_dir, workspace, base.write_json)
-                select_provider(base, args, parser, state, workspace)
-            return base.run_setup.run_locked(
-                base, args, parser, state, state_path, run_dir, workspace, failure_routing=failure_routing
-            )
+            with env_prep.reuse_checks(run_dir):
+                if getattr(args, "reconcile_only", None) is None:
+                    if args.run_dir:
+                        controller_owner.reconcile(state, run_dir, workspace, base.write_json)
+                    select_provider(base, args, parser, state, workspace)
+                return base.run_setup.run_locked(
+                    base, args, parser, state, state_path, run_dir, workspace, failure_routing=failure_routing
+                )
         # The existing loop receives the same checkout, not a second lock/tree.
         with base.checkout_lock.exclusive(workspace, run_dir) as checkout_handle:
             current = base.source_scope.snapshot(workspace, state, base_snapshot=base.support.snapshot)
@@ -225,19 +228,20 @@ def run(base, args, parser, resolved, *, failure_routing=True):
             if args.run_dir:
                 controller_owner.reconcile(state, run_dir, workspace, calls.sink.write, checkout_locked=True)
                 calls.require_supported_action(args, state)
-            select_provider(base, args, parser, state, workspace)
-            return base.run_setup.run_locked(
-                runner_view(base, calls),
-                args,
-                parser,
-                state,
-                state_path,
-                run_dir,
-                workspace,
-                native=calls,
-                checkout_owned=True,
-                failure_routing=failure_routing,
-            )
+            with env_prep.reuse_checks(run_dir):
+                select_provider(base, args, parser, state, workspace)
+                return base.run_setup.run_locked(
+                    runner_view(base, calls),
+                    args,
+                    parser,
+                    state,
+                    state_path,
+                    run_dir,
+                    workspace,
+                    native=calls,
+                    checkout_owned=True,
+                    failure_routing=failure_routing,
+                )
 
 
 def select_provider(base, args, parser, state: "RunState", workspace):

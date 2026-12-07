@@ -226,8 +226,9 @@ def reuse_checks(run_dir):
         yield
     finally:
         _reuse = previous
-        _timed_out.clear()
-        _done_in_run.clear()
+        if previous is None:
+            _timed_out.clear()
+            _done_in_run.clear()
 
 
 def once_in_run(token, step) -> bool:

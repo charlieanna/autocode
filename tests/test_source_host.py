@@ -621,6 +621,34 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         self.assertEqual(0, proc3.returncode)
         self.assertFalse(sock.exists())
 
+    def test_subcommand_fast_path_dispatches_without_importing_full_runner(self):
+        script = (
+            "import contextlib, io, json, sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import autocode_entry\n"
+            "out = io.StringIO()\n"
+            "with contextlib.redirect_stdout(out):\n"
+            "    code = autocode_entry.subcommand_fast_path(['modes', 'list', '--json'])\n"
+            "assert code == 0, code\n"
+            "payload = json.loads(out.getvalue())\n"
+            "assert 'modes' in payload and payload.get('default'), payload\n"
+            "assert 'autocode' not in sys.modules, 'autocode was imported'\n"
+            "assert 'autopilot' not in sys.modules, 'autopilot was imported'\n"
+        )
+        env = self._env(warm=False)
+        proc = subprocess.run(
+            [sys.executable, "-c", script, str(TOOLS)],
+            cwd=str(self.workspace),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr or proc.stdout)
+        direct = self._run_cli("modes", "list", "--json", warm=False)
+        self.assertEqual(0, direct.returncode, direct.stderr)
+        self.assertIn("modes", json.loads(direct.stdout))
+
 
 if __name__ == "__main__":
     unittest.main()

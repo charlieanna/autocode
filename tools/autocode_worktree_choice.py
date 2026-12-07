@@ -25,8 +25,12 @@ Lower layer: files, Git and the run registry; never ``autocode`` or ``autopilot`
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import os
+import secrets
 import sys
+import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -372,6 +376,56 @@ def _checked_out(folder: Path) -> dict[str, Path]:
     return result
 
 
+_ACTIVE_CACHE_VERSION = 1
+_ACTIVE_CACHE_LIMIT = 2000
+_SUMMARY_KEYS = ("status", "task", "workspace", "task_branch", "project_workspace", KEY, "workspace_bootstrap")
+
+
+def _active_cache_path() -> Path:
+    uid = getattr(os, "getuid", lambda: 0)()
+    return Path(tempfile.gettempdir()) / f"autocode-{uid}" / f"worktree-active-v{_ACTIVE_CACHE_VERSION}.json"
+
+
+def _load_active_cache(path: Path) -> dict[str, dict]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict) or raw.get("version") != _ACTIVE_CACHE_VERSION:
+        return {}
+    entries = raw.get("entries")
+    return dict(entries) if isinstance(entries, dict) else {}
+
+
+def _save_active_cache(path: Path, entries: dict[str, dict]) -> None:
+    if len(entries) > _ACTIVE_CACHE_LIMIT:
+        entries = dict(list(entries.items())[-_ACTIVE_CACHE_LIMIT:])
+    with contextlib.suppress(OSError):
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        temp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}")
+        try:
+            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump({"version": _ACTIVE_CACHE_VERSION, "entries": entries}, handle)
+            os.replace(temp, path)
+        finally:
+            with contextlib.suppress(OSError):
+                temp.unlink()
+
+
+def _summarize_run_state(path: Path) -> dict | None:
+    try:
+        loaded = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(loaded, dict) or loaded.get("status") in COMPLETE:
+        return None
+    record = loaded.get(KEY)
+    if isinstance(record, dict) and record.get("state") == "moved":
+        return None  # its row is the run in its own worktree
+    return {key: loaded[key] for key in _SUMMARY_KEYS if key in loaded}
+
+
 def _active(folder: Path) -> list[dict]:
     """The chats working in this folder or its task worktrees: not finished, not archived, not moved."""
     try:
@@ -385,6 +439,9 @@ def _active(folder: Path) -> list[dict]:
     except (OSError, registry.RegistryError):
         archived = set()
     chats = []
+    cache_path = _active_cache_path()
+    cache: dict[str, dict] | None = None
+    dirty = False
     for checkout in (folder, *run_finder.task_worktrees(folder)):
         root = checkout / ".autocode" / "runs"
         try:
@@ -396,15 +453,23 @@ def _active(folder: Path) -> list[dict]:
             if run_dir.is_symlink() or path.is_symlink() or not path.is_file() or str(run_dir) in archived:
                 continue
             try:
-                loaded = json.loads(path.read_text())
-            except (OSError, ValueError):
+                info = path.stat()
+            except OSError:
                 continue
-            if not isinstance(loaded, dict) or loaded.get("status") in COMPLETE:
+            if cache is None:
+                cache = _load_active_cache(cache_path)
+            sig = [info.st_mtime_ns, info.st_size, info.st_ino]
+            key = str(path)
+            cached = cache.get(key)
+            if isinstance(cached, dict) and cached.get("sig") == sig:
+                loaded = cached.get("summary")
+            else:
+                loaded = _summarize_run_state(path)
+                cache[key] = {"sig": sig, "summary": loaded}
+                dirty = True
+            if not isinstance(loaded, dict):
                 continue
             state = cast("RunState", loaded)
-            record = loaded.get(KEY)
-            if isinstance(record, dict) and record.get("state") == "moved":
-                continue  # its row is the run in its own worktree
             place = where(state, checkout) or {}
             chats.append(
                 {
@@ -417,6 +482,8 @@ def _active(folder: Path) -> list[dict]:
                     "status": state.get("status"),
                 }
             )
+    if dirty and cache is not None:
+        _save_active_cache(cache_path, cache)
     return chats
 
 

@@ -86,44 +86,60 @@ _TYPE_PARAM_NODES = tuple(
 _NAMED_BINDERS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, *_TYPE_PARAM_NODES)
 
 
-def _bound_names(tree):
-    """Count every static binding or rebinding of each identifier in ``tree``."""
+def _bound_names(tree, targets=None):
+    """Count every static binding or rebinding of each identifier in ``tree`` (or only ``targets``)."""
     counts = Counter()
     for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            counts[node.id] += 1
-        elif isinstance(node, _NAMED_BINDERS):
-            counts[node.name] += 1
-        elif isinstance(node, ast.arg):
-            counts[node.arg] += 1
-        elif isinstance(node, ast.ExceptHandler) and node.name:
-            counts[node.name] += 1
-        elif isinstance(node, (ast.Global, ast.Nonlocal)):
-            counts.update(node.names)
-        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
-            counts[node.name] += 1
-        elif isinstance(node, ast.MatchMapping) and node.rest:
-            counts[node.rest] += 1
-        elif isinstance(node, ast.Import):
+        node_type = type(node)
+        if node_type is ast.Name:
+            if isinstance(node.ctx, (ast.Store, ast.Del)) and (targets is None or node.id in targets):
+                counts[node.id] += 1
+        elif node_type in _NAMED_BINDERS:
+            if targets is None or node.name in targets:
+                counts[node.name] += 1
+        elif node_type is ast.arg:
+            if targets is None or node.arg in targets:
+                counts[node.arg] += 1
+        elif node_type is ast.ExceptHandler and node.name:
+            if targets is None or node.name in targets:
+                counts[node.name] += 1
+        elif node_type in (ast.Global, ast.Nonlocal):
+            for name in node.names:
+                if targets is None or name in targets:
+                    counts[name] += 1
+        elif node_type in (ast.MatchAs, ast.MatchStar) and node.name:
+            if targets is None or node.name in targets:
+                counts[node.name] += 1
+        elif node_type is ast.MatchMapping and node.rest:
+            if targets is None or node.rest in targets:
+                counts[node.rest] += 1
+        elif node_type is ast.Import:
             for alias in node.names:
-                counts[alias.asname or alias.name.split(".")[0]] += 1
-        elif isinstance(node, ast.ImportFrom):
+                name = alias.asname or alias.name.split(".")[0]
+                if targets is None or name in targets:
+                    counts[name] += 1
+        elif node_type is ast.ImportFrom:
             for alias in node.names:
                 if alias.name != "*":
-                    counts[alias.asname or alias.name] += 1
+                    name = alias.asname or alias.name
+                    if targets is None or name in targets:
+                        counts[name] += 1
         elif (
-            isinstance(node, ast.Attribute)
+            node_type is ast.Attribute
             and node.attr == "TYPE_CHECKING"
-            and isinstance(node.value, ast.Name)
+            and type(node.value) is ast.Name
             and isinstance(node.ctx, (ast.Store, ast.Del))
+            and (targets is None or node.value.id in targets)
         ):
             # Rebinding ``typing.TYPE_CHECKING = True`` invalidates trusting that module name.
             counts[node.value.id] += 1
     return counts
 
 
-def _type_checking_guards(tree):
+def _type_checking_guards(tree, source=None):
     """Module-top-level unshadowed bindings for ``TYPE_CHECKING`` and ``typing`` modules."""
+    if source is not None and source.isascii() and "TYPE_CHECKING" not in source:
+        return set(), set()
     candidate_names, candidate_modules = set(), set()
     for statement in tree.body:
         if isinstance(statement, ast.Import):
@@ -136,7 +152,7 @@ def _type_checking_guards(tree):
                     candidate_names.add(alias.asname or alias.name)
     if not candidate_names and not candidate_modules:
         return set(), set()
-    counts = _bound_names(tree)
+    counts = _bound_names(tree, candidate_names | candidate_modules)
     return (
         {name for name in candidate_names if counts[name] == 1},
         {name for name in candidate_modules if counts[name] == 1},
@@ -173,19 +189,73 @@ def _runtime_nodes(tree, type_checking_names, typing_modules):
             stack.extend(reversed(list(ast.iter_child_nodes(node))))
 
 
+_SIMPLE_BLOCK_STMTS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.With, ast.AsyncWith)
+_LOOP_STMTS = (ast.For, ast.AsyncFor, ast.While)
+_TRY_STMTS = tuple(cls for cls in (ast.Try, getattr(ast, "TryStar", None)) if cls is not None)
+_MATCH_STMT = getattr(ast, "Match", None)
+
+
+def _statement_nodes(tree, type_checking_names, typing_modules):
+    """Yield statement AST nodes outside unshadowed ``if TYPE_CHECKING:`` bodies without walking expressions."""
+    has_guards = bool(type_checking_names or typing_modules)
+    stack = list(reversed(tree.body))
+    while stack:
+        node = stack.pop()
+        yield node
+        node_type = type(node)
+        if node_type is ast.If:
+            if node.orelse:
+                stack.extend(reversed(node.orelse))
+            if node.body and not (
+                has_guards and _is_type_checking_test(node.test, type_checking_names, typing_modules)
+            ):
+                stack.extend(reversed(node.body))
+        elif node_type in _SIMPLE_BLOCK_STMTS:
+            if node.body:
+                stack.extend(reversed(node.body))
+        elif node_type in _LOOP_STMTS:
+            if node.orelse:
+                stack.extend(reversed(node.orelse))
+            if node.body:
+                stack.extend(reversed(node.body))
+        elif node_type in _TRY_STMTS:
+            if node.finalbody:
+                stack.extend(reversed(node.finalbody))
+            if node.orelse:
+                stack.extend(reversed(node.orelse))
+            for handler in reversed(node.handlers):
+                if handler.body:
+                    stack.extend(reversed(handler.body))
+            if node.body:
+                stack.extend(reversed(node.body))
+        elif _MATCH_STMT is not None and node_type is _MATCH_STMT:
+            for case in reversed(node.cases):
+                if case.body:
+                    stack.extend(reversed(case.body))
+
+
 def _imports(path, source):
     """Literal ordinary imports only; computed imports do not prove exclusion."""
+    if source.isascii() and "import" not in source:
+        return set(), False
     try:
         tree = ast.parse(source)
     except (SyntaxError, TypeError, ValueError):
         return set(), True
     modules, uncertain = set(), False
     parent = list(PurePosixPath(path).parent.parts)
-    type_checking_names, typing_modules = _type_checking_guards(tree)
-    for node in _runtime_nodes(tree, type_checking_names, typing_modules):
-        if isinstance(node, ast.Import):
+    type_checking_names, typing_modules = _type_checking_guards(tree, source)
+    need_expressions = not source.isascii() or "__import__" in source or "import_module" in source
+    nodes = (
+        _runtime_nodes(tree, type_checking_names, typing_modules)
+        if need_expressions
+        else _statement_nodes(tree, type_checking_names, typing_modules)
+    )
+    for node in nodes:
+        node_type = type(node)
+        if node_type is ast.Import:
             modules.update(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom):
+        elif node_type is ast.ImportFrom:
             if node.level > len(parent):
                 uncertain = True
                 continue
@@ -195,11 +265,15 @@ def _imports(path, source):
             if module:
                 modules.add(module)
             modules.update(".".join([*prefix, alias.name]) for alias in node.names if alias.name != "*")
-        elif isinstance(node, ast.Call) and (
-            isinstance(node.func, ast.Name)
-            and node.func.id in ("__import__", "import_module")
-            or isinstance(node.func, ast.Attribute)
-            and node.func.attr == "import_module"
+        elif (
+            need_expressions
+            and node_type is ast.Call
+            and (
+                isinstance(node.func, ast.Name)
+                and node.func.id in ("__import__", "import_module")
+                or isinstance(node.func, ast.Attribute)
+                and node.func.attr == "import_module"
+            )
         ):
             if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
                 modules.add(node.args[0].value)
@@ -208,7 +282,25 @@ def _imports(path, source):
     return modules, uncertain
 
 
-def _runtime_reach(paths, read, hint, ownership, potential):
+def _cached_declares(path, read_fn, declares_cache):
+    if declares_cache is not None and path in declares_cache:
+        return declares_cache[path]
+    result = _declares(read_fn(path))
+    if declares_cache is not None:
+        declares_cache[path] = result
+    return result
+
+
+def _cached_imports(path, source_fn, imports_cache):
+    if imports_cache is not None and path in imports_cache:
+        return imports_cache[path]
+    result = _imports(path, source_fn(path))
+    if imports_cache is not None:
+        imports_cache[path] = result
+    return result
+
+
+def _runtime_reach(paths, read, hint, ownership, potential, *, imports_cache=None):
     if not potential:
         return set(), False
     aliases = {}
@@ -229,7 +321,7 @@ def _runtime_reach(paths, read, hint, ownership, potential):
         if path in seen:
             continue
         seen.add(path)
-        modules, dynamic = _imports(path, read(path))
+        modules, dynamic = _cached_imports(path, read, imports_cache)
         uncertain |= dynamic
         for module in modules:
             targets = aliases.get(module, set())
@@ -336,10 +428,25 @@ def _endpoint(path, paths, links):
     return path
 
 
-def _classify(paths, read, hint, ownership, links, *, original_tests=None, roots=frozenset()):
+def _classify(
+    paths,
+    read,
+    hint,
+    ownership,
+    links,
+    *,
+    original_tests=None,
+    roots=frozenset(),
+    imports_cache=None,
+    declares_cache=None,
+):
     def source(path):
         endpoint = _endpoint(path, paths, links)
         return read(endpoint) if endpoint is not None else ""
+
+    def declared_at(path):
+        endpoint = _endpoint(path, paths, links)
+        return _cached_declares(endpoint, read, declares_cache) if endpoint is not None else False
 
     packages = _packages(paths)
 
@@ -347,7 +454,7 @@ def _classify(paths, read, hint, ownership, links, *, original_tests=None, roots
         return _test_tree(path, packages) or test_roots.under(path, roots)
 
     potential = {p for p in paths if p.endswith(".py") and hint(p) and not tree(p) and not ownership.contains(p)}
-    reached, dynamic = _runtime_reach(paths, source, hint, ownership, potential)
+    reached, dynamic = _runtime_reach(paths, source, hint, ownership, potential, imports_cache=imports_cache)
     runtime_targets = {_endpoint(path, paths, links) for path in paths if ownership.contains(path) or path in reached}
     oracle_targets = {
         endpoint
@@ -357,7 +464,7 @@ def _classify(paths, read, hint, ownership, links, *, original_tests=None, roots
         and endpoint not in runtime_targets
         and not dynamic
         and (original_tests is None or endpoint in original_tests)
-        and _declares(source(endpoint))
+        and _cached_declares(endpoint, read, declares_cache)
     }
     result = {}
     for path in paths:
@@ -368,7 +475,7 @@ def _classify(paths, read, hint, ownership, links, *, original_tests=None, roots
         if test_root and not (ownership.contains(path) or path in reached):
             result[path] = TEST
             continue
-        declared = _declares(source(path))
+        declared = declared_at(path)
         if path in reached and PurePosixPath(path).name == "tests.py" and not ownership.contains(path):
             # "tests" is also a product noun: jinja2/tests.py holds the template tests, as functions named
             # test_odd, and the package imports it. An application's own tests are imported by nothing.
@@ -389,7 +496,7 @@ def _classify(paths, read, hint, ownership, links, *, original_tests=None, roots
         elif endpoint in oracle_targets:
             result[path] = result[endpoint] = TEST
         elif result.get(endpoint) == PRODUCT:
-            declared = _declares(source(endpoint))
+            declared = _cached_declares(endpoint, read, declares_cache)
             if declared or PurePosixPath(path).name == "conftest.py":
                 result[path] = result[endpoint] = AMBIGUOUS
             else:
@@ -424,7 +531,7 @@ def _module_names(path):
     return {name for name in names if name and name.split(".")[0] not in sys.stdlib_module_names}
 
 
-def _test_roots(paths, read, ownership, links):
+def _test_roots(paths, read, ownership, links, *, imports_cache=None):
     """The directories the original tree's pytest configuration names as its test paths
     (autocode_python_test_roots), where nothing ships from them and no code outside them imports them.
 
@@ -440,7 +547,7 @@ def _test_roots(paths, read, ownership, links):
         endpoint = _endpoint(path, paths, links)
         return read(endpoint) if endpoint is not None else ""
 
-    imports = {}
+    imports = {} if imports_cache is None else imports_cache
     kept = set()
     for root in sorted(declared.directories):
         inside = {path for path in paths if test_roots.under(path, {root})}
@@ -448,12 +555,22 @@ def _test_roots(paths, read, ownership, links):
             continue
         names = set().union(*(_module_names(path) for path in inside if path.endswith(".py")))
         outside = (path for path in paths if path.endswith(".py") and path not in inside)
-        if not any(names & imports.setdefault(path, _imports(path, source(path))[0]) for path in outside):
+        if not any(names & _cached_imports(path, source, imports)[0] for path in outside):
             kept.add(root)
     return frozenset(kept), declared.configs
 
 
-def build(paths, read, hint, *, candidates=None, links=None, candidate_links=None):
+def build(
+    paths,
+    read,
+    hint,
+    *,
+    candidates=None,
+    links=None,
+    candidate_links=None,
+    imports_cache=None,
+    declares_cache=None,
+):
     """Freeze original roles before overlaying only added/changed test definitions.
 
     ``read`` reads the pinned original tree. Candidate metadata cannot relax
@@ -469,11 +586,22 @@ def build(paths, read, hint, *, candidates=None, links=None, candidate_links=Non
         if "setup.py" in paths or "setup.cfg" in paths
         else packaging.declared(manifest)
     )
-    roots, configs = _test_roots(paths, read, ownership, links)
+    original_imports = {} if imports_cache is None else imports_cache
+    original_declares = {} if declares_cache is None else declares_cache
+    roots, configs = _test_roots(paths, read, ownership, links, imports_cache=original_imports)
     if roots:
         named = hint
         hint = lambda path: named(path) or test_roots.under(path, roots)  # noqa: E731
-    roles, runtime = _classify(paths, read, hint, ownership, links, roots=roots)
+    roles, runtime = _classify(
+        paths,
+        read,
+        hint,
+        ownership,
+        links,
+        roots=roots,
+        imports_cache=original_imports,
+        declares_cache=original_declares,
+    )
     # Code links whose bytes the original tree does not hold (absolute, or leading out of it): ambiguous only
     # because nothing could be read, so they carry no claim about the original's tests (_classify).
     unread = {
@@ -498,6 +626,16 @@ def build(paths, read, hint, *, candidates=None, links=None, candidate_links=Non
         if target is not None and path in current_paths
     }
     if candidates:
+        candidate_imports = {
+            path: value
+            for path, value in original_imports.items()
+            if path not in candidates and path not in links and path not in current_links
+        }
+        candidate_declares = {
+            path: value
+            for path, value in original_declares.items()
+            if path not in candidates and path not in links and path not in current_links
+        }
         current, runtime = _classify(
             current_paths,
             lambda p: candidates.get(p, read(p) if p in paths else ""),
@@ -506,6 +644,8 @@ def build(paths, read, hint, *, candidates=None, links=None, candidate_links=Non
             current_links,
             original_tests={path for path, role in roles.items() if role == TEST},
             roots=roots,
+            imports_cache=candidate_imports,
+            declares_cache=candidate_declares,
         )
         for path, role in current.items():
             old = roles.get(path)

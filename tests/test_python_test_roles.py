@@ -1264,3 +1264,66 @@ class TypeCheckingImportTests(unittest.TestCase):
         modules, uncertain = role_policy._imports("pkg/mod.py", type_only_dynamic)
         self.assertEqual({"importlib", "typing", "typing.TYPE_CHECKING"}, modules)
         self.assertFalse(uncertain)
+
+    def test_imports_are_shared_across_test_roots_and_runtime_reach_and_cached_by_content(self):
+        tree = {
+            "pyproject.toml": '[tool.pytest.ini_options]\ntestpaths = ["specs"]\n',
+            "pkg/__init__.py": "",
+            "pkg/app.py": "import os\nfrom . import helper\n",
+            "pkg/helper.py": "VALUE = 1\n",
+            "pkg/check_tests.py": self.CASE,
+            "specs/check_spec.py": self.CASE,
+        }
+        with mock.patch.object(role_policy, "_imports", wraps=role_policy._imports) as spy:
+            roles = role_policy.build(tree, tree.__getitem__, verify.is_test_path)
+        self.assertEqual(role_policy.TEST, roles.role("specs/check_spec.py"))
+        self.assertEqual(role_policy.TEST, roles.role("pkg/check_tests.py"))
+        parsed_paths = [call.args[0] for call in spy.call_args_list]
+        self.assertEqual(len(parsed_paths), len(set(parsed_paths)), f"duplicate _imports calls: {parsed_paths}")
+
+        with tempfile.TemporaryDirectory(prefix="role-cache-") as tmp:
+            root = Path(tmp) / "repo"
+            root.mkdir()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(root),
+                    "-c",
+                    "user.name=T",
+                    "-c",
+                    "user.email=t@e",
+                    "commit",
+                    "--allow-empty",
+                    "-qm",
+                    "s",
+                ],
+                check=True,
+            )
+            for rel, content in tree.items():
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding="utf-8")
+            cache_file = Path(tmp) / "python-role-imports.json"
+            with (
+                mock.patch.object(role_inventory, "_import_cache_path", return_value=cache_file),
+                mock.patch.object(role_policy, "_imports", wraps=role_policy._imports) as spy,
+                mock.patch.object(role_policy, "_declares", wraps=role_policy._declares) as declares_spy,
+            ):
+                first = role_inventory.from_workspace(root, verify.is_test_path)
+                first_calls = spy.call_count
+                first_declares = declares_spy.call_count
+                self.assertGreater(first_calls, 0)
+                self.assertGreater(first_declares, 0)
+                second = role_inventory.from_workspace(root, verify.is_test_path)
+                self.assertEqual(first_calls, spy.call_count, "unchanged files should hit the content-addressed cache")
+                self.assertEqual(
+                    first_declares, declares_spy.call_count, "unchanged test declarations should hit the digest cache"
+                )
+                self.assertEqual(first.roles, second.roles)
+                # Editing pkg/app.py to import pkg.check_tests invalidates only that file's digest.
+                (root / "pkg" / "app.py").write_text("from . import check_tests\n", encoding="utf-8")
+                third = role_inventory.from_workspace(root, verify.is_test_path)
+                self.assertEqual(first_calls + 1, spy.call_count)
+                self.assertEqual(role_policy.AMBIGUOUS, third.role("pkg/check_tests.py"))
