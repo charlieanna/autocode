@@ -326,6 +326,7 @@ class TaskRun:
         before a provider launch; stage identities are never rebound by renaming.
         """
         workspace = Path(workspace).resolve()
+        requested = Path(run_dir).resolve() if run_dir is not None else None
         before = set(_runs(workspace))
         run = cls(workspace, Path(), tuple(command), tuple(options), env, timeout, _path(cwd))
         try:
@@ -337,23 +338,30 @@ class TaskRun:
                 *run.options,
                 *start_options,
                 *((f"--agent-context={agent_context}",) if agent_context is not None else ()),
-                *(("--new-run-dir", str(Path(run_dir).absolute())) if run_dir is not None else ()),
+                *(("--new-run-dir", str(requested)) if requested is not None else ()),
                 advancing=True,
                 with_run_dir=False,
             )
         except TaskRunError as error:
-            created = set(_runs(workspace)) - before
-            if len(created) == 1:  # the start saved its run before it failed
-                error.run_dir = created.pop()
+            if requested is not None:
+                if requested in _runs(workspace):
+                    error.run_dir = requested
+            else:
+                created = set(_runs(workspace)) - before
+                if len(created) == 1:  # the start saved its run before it failed
+                    error.run_dir = created.pop()
             raise
+        if requested is not None:
+            if requested not in _runs(workspace):
+                raise TaskRunError("start did not create the requested fresh run destination", proc)
+            run.run_dir = requested
+            return run
         created = set(_runs(workspace)) - before
         if not created:
             raise TaskRunError(f"start exited {proc.returncode} without creating a run: {_detail(proc)}", proc)
         if len(created) != 1:
             raise TaskRunError(f"expected one new run in {workspace}, found {sorted(map(str, created))}", proc)
         run.run_dir = created.pop()
-        if run_dir is not None and run.run_dir != Path(run_dir).absolute():
-            raise TaskRunError("start did not create the requested fresh run destination", proc, run.run_dir)
         return run
 
     @classmethod
@@ -1264,7 +1272,7 @@ class TaskRun:
         # A privileged Linux host's CLI first notes its capability drop on stderr; that is neither
         # argparse's usage line nor a refusal, though it starts with "autocode:".
         stderr = _without_notice(proc.stderr)
-        usage_error = proc.returncode == 2 and stderr.startswith("usage:")
+        usage_error = proc.returncode == 2 and any(line.startswith("usage:") for line in stderr.splitlines())
         rejected_input = proc.returncode == 2 and any(
             line.startswith(REFUSALS) for message in (proc.stdout, stderr) for line in message.splitlines()
         )

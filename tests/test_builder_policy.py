@@ -1523,3 +1523,21 @@ class PolicyBlackbox(unittest.TestCase):
         self.assertEqual(["gpt-6-luna", "gpt-6-luna", "gpt-6-sol"], [r["model"] for r in self.events()])
         self.assertNotIn("implementation", self.state())
         self.assertNotIn("autocode", self.state().get("unit_handoffs", {}))
+
+
+class StrongEffortFitTests(unittest.TestCase):
+    def test_agy_strong_builder_uses_supported_high_effort(self):
+        from providers import agy
+
+        config = policy.configured(provider=agy)
+        self.assertEqual("gemini-4-carbon", config["strong_model"])
+        self.assertEqual("high", config["strong_reasoning_effort"])
+
+    def test_configured_clamps_strong_effort_to_provider_declared_levels(self):
+        class FakeProvider:
+            NAME = "fake"
+            DEFAULT_LEVELS = {"capped-model": ["low", "medium", "high"]}
+            BUILDER_RETRY = {"strong_model": "capped-model", "checker_model": "other-model"}
+
+        config = policy.configured(provider=FakeProvider)
+        self.assertEqual("high", config["strong_reasoning_effort"])

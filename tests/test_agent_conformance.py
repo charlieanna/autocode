@@ -764,7 +764,6 @@ class FakeAutoCodeTests(unittest.TestCase):
             set(started),
         )
         self.assertIn("still working in the background", self.step("approve", "x", code=1))
-        self.assertIn("still working", self.step("start", "again", code=1))
         while (stop := self.step("status", "--wait", "0"))["working"]:
             pass
         self.assertEqual("approve_plan", stop["needs"]["kind"])
@@ -783,7 +782,6 @@ class FakeAutoCodeTests(unittest.TestCase):
             [
                 ("start", False),
                 ("respond:approve_plan", True),
-                ("start", True),
                 ("status", False),
                 ("status", False),
                 ("respond:approve_plan", True),

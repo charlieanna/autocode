@@ -97,7 +97,7 @@ DEFAULT_MODELS = {
     "task_planner": NEON,
 }
 DEFAULT_REASONING_EFFORTS = {role: "medium" for role in DEFAULT_MODELS}
-BUILDER_RETRY = {"strong_model": CARBON, "checker_model": NEON}
+BUILDER_RETRY = {"strong_model": CARBON, "strong_effort": "high", "checker_model": NEON}
 CHECKING_ROLES = ("plan_reviewer", "tester", "completion")
 # Multi-model routers/orchestrators switch models within one turn, so verifier independence cannot verify them.
 _EXCLUDED_PREFIXES = ("gemini-pro-orchestrator", "auto")

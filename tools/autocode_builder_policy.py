@@ -11,6 +11,7 @@ if TYPE_CHECKING:
 try:
     from . import autocode_climb_cap as climb_cap
     from . import autocode_evidence_ledger as evidence_ledger
+    from . import autocode_route_fit as route_fit
     from . import autocode_route_ladder as route_ladder
     from . import autocode_route_permission as permission
     from . import autocode_run_status as run_status
@@ -21,6 +22,7 @@ try:
 except ImportError:
     import autocode_climb_cap as climb_cap
     import autocode_evidence_ledger as evidence_ledger
+    import autocode_route_fit as route_fit
     import autocode_route_ladder as route_ladder
     import autocode_route_permission as permission
     import autocode_run_status as run_status
@@ -133,6 +135,10 @@ def configured(strong_model=None, provider=None, single_model=None):
                 f"--builder-strong-model {strong_model} is not a {provider.NAME} model: {', '.join(offered)}"
             )
         config["strong_model"] = None
+    if config["strong_model"]:
+        declared_levels = (getattr(provider, "DEFAULT_LEVELS", None) or {}).get(config["strong_model"])
+        if declared_levels and config["strong_reasoning_effort"] not in declared_levels:
+            config["strong_reasoning_effort"] = route_fit.nearest(config["strong_reasoning_effort"], declared_levels) or config["strong_reasoning_effort"]
     if (
         not single_model
         and config["strong_model"]

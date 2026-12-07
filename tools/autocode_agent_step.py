@@ -193,9 +193,6 @@ class AgentStep:
             raise StepError("mode must be a run mode's id")
         context = _context(context)
         wait = _wait(wait)
-        busy = background.working(self.workspace) or self._working_workspace_runs()
-        if busy:  # TaskRun.start: one start per workspace at a time
-            raise StepError(f"A run is still working in {self.workspace} ({busy[0]}); read its status, then start")
         # A review the agent asks for (its own change, judged) is the Review only mode, which changes nothing
         # but its findings; the core keeps such a run in the folder, where an uncommitted change under review is.
         mode_args = self._mode_args(mode, reviews=workflow == "review")
@@ -565,40 +562,6 @@ class AgentStep:
             detail = (proc.stderr or proc.stdout or "").strip().splitlines()[-1:] or ["no listing was printed"]
             raise StepError(f"could not list the runs: {detail[0]}")
         return listed
-
-    def _working_workspace_runs(self) -> list[Path]:
-        """Runs in this workspace or its task/issue worktrees whose controller is currently working.
-
-        ``background.working`` only sees launches started through ``.autocode/agent-step/`` in this
-        folder; once a run moves into its own task worktree or is resumed by another controller,
-        ``autocode runs --workspace`` observes the live controller across the workspace and its lanes.
-        """
-        has_lanes = any((self.workspace / ".autocode" / name).is_dir() for name in ("worktrees", "issues")) or bool(
-            TaskRun.runs_in(self.workspace)
-        )
-        if not has_lanes:
-            return []
-        try:
-            proc = taskrun.run_process(
-                [*taskrun.AUTOCODE, "runs", "--workspace", str(self.workspace), "--json"],
-                env={**os.environ, **self._env()},
-                cwd=self.workspace,
-                timeout=LIST_TIMEOUT_SECONDS,
-            )
-            listed = json.loads(proc.stdout) if proc.returncode == 0 else None
-        except (OSError, subprocess.TimeoutExpired, ValueError):
-            return []
-        if not isinstance(listed, dict) or not isinstance(listed.get("runs"), list):
-            return []
-        return [
-            Path(row["run_dir"])
-            for row in listed["runs"]
-            if isinstance(row, dict)
-            and row.get("bucket") == "working"
-            and not row.get("ready_to_continue")
-            and isinstance(row.get("run_dir"), str)
-            and row["run_dir"]
-        ]
 
     def _named(self, run_dir: str | Path | None) -> Path:
         """The run a call means: a saved run, or one this step is still starting in the background.

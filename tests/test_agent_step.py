@@ -348,8 +348,8 @@ class SkillCommandLineTests(StepCommandLine):
         waited = self.summary_within(30, "status", "--wait", "1")
         self.assertEqual((started["run_dir"], True), (waited["run_dir"], waited["working"]), waited)
 
-        # While it works, nothing advances it again or starts another run in the workspace.
-        for args in (("continue",), ("approve", "a-token"), ("evidence",), ("start", "Another request")):
+        # While it works, nothing advances it again.
+        for args in (("continue",), ("approve", "a-token"), ("evidence",)):
             with self.subTest(step=args[0]):
                 self.assertIn("still working", self.step(*args, code=1, timeout=30).stderr)
 
@@ -2247,16 +2247,52 @@ class AgentStepTests(unittest.TestCase):
         self.assertFalse((self.workspace / background.RECORDS).exists())
         self.assertEqual([self.run_dir], taskrun.TaskRun.runs_in(self.workspace))
 
-    def test_start_refuses_when_another_run_is_working_in_a_worktree(self):
-        # A run that moved into its task worktree no longer lives in .autocode/agent-step/ of the root
-        # folder; start checks `autocode runs --workspace --json` so a second concurrent run is refused.
+    def test_start_allows_parallel_runs_when_another_run_is_working_in_a_worktree(self):
+        # Multiple runs in the same repository run in their own worktrees and must be allowed to start in parallel.
         worktree_run = self.workspace / ".autocode" / "worktrees" / "wt-1" / ".autocode" / "runs" / "r1"
         worktree_run.mkdir(parents=True)
-        listed = {"runs": [{"run_dir": str(worktree_run), "bucket": "working", "ready_to_continue": False}]}
-        ran = subprocess.CompletedProcess([], 0, stdout=json.dumps(listed), stderr="")
-        with mock.patch.object(taskrun, "run_process", return_value=ran):
-            with self.assertRaisesRegex(agent_step.StepError, r"A run is still working.*r1"):
-                self.step.start("Second concurrent task")
+        with (
+            mock.patch.object(agent_step.AgentStep, "_list", side_effect=self.listed),
+            mock.patch.object(taskrun, "validate_start_options"),
+            mock.patch.object(agent_step.AgentStep, "_launch") as launched,
+            mock.patch.object(agent_step.AgentStep, "_settled", return_value={"working": True, "run_dir": "x"}),
+        ):
+            started = self.step.start("Second concurrent task")
+        self.assertTrue(started["working"])
+        self.assertEqual(1, launched.call_count)
+
+    def test_taskrun_start_with_explicit_run_dir_ignores_concurrent_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp).resolve()
+            requested = workspace / ".autocode" / "runs" / "run-a"
+            concurrent = workspace / ".autocode" / "runs" / "run-b"
+
+            def fake_invoke(self_run, *args, **kwargs):
+                (requested / "state.json").parent.mkdir(parents=True, exist_ok=True)
+                (requested / "state.json").write_text("{}", encoding="utf-8")
+                (concurrent / "state.json").parent.mkdir(parents=True, exist_ok=True)
+                (concurrent / "state.json").write_text("{}", encoding="utf-8")
+                return subprocess.CompletedProcess([], 0, stdout="", stderr="")
+
+            with mock.patch.object(taskrun.TaskRun, "_invoke", fake_invoke):
+                started = taskrun.TaskRun.start(workspace, "Task A", run_dir=requested)
+            self.assertEqual(requested, started.run_dir)
+
+    def test_taskrun_invoke_reports_usage_error_after_project_settings_notice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp).resolve()
+            proc = subprocess.CompletedProcess(
+                ["autocode"],
+                2,
+                stdout="",
+                stderr="Project settings from /tmp/p/.autocode/project.json: test-command\n"
+                "usage: autocode [TASK]\n"
+                "autocode: error: Unsafe AutoCode self-build\n",
+            )
+            run = taskrun.TaskRun(workspace, workspace / ".autocode" / "runs" / "r1")
+            with mock.patch.object(taskrun, "run_process", return_value=proc):
+                with self.assertRaisesRegex(taskrun.TaskRunError, "Unsafe AutoCode self-build"):
+                    run._invoke("start", "Task A", advancing=True, with_run_dir=False)
 
     def test_token_dash_falls_back_to_stdin_when_env_is_unset(self):
         with mock.patch.dict(os.environ, {}, clear=False):

@@ -332,10 +332,6 @@ class ScriptedStep(agent_step.AgentStep):
     ) -> dict:
         def call(place: dict, _extra: dict) -> dict:
             agent_step.with_conversation(brief, conversation, context)  # the real step's refusals
-            if place["stop"] >= 0 and place["reads_left"] > 0:
-                raise agent_step.StepError(
-                    f"A run is still working in {self._project()} ({self._run_dir()}); read its status, then start"
-                )
             if place["stop"] >= 0:
                 raise agent_step.StepError(
                     f"{self._project()} already has a run ({self._run_dir()}): act on its current stop "
