@@ -138,7 +138,10 @@ def configured(strong_model=None, provider=None, single_model=None):
     if config["strong_model"]:
         declared_levels = (getattr(provider, "DEFAULT_LEVELS", None) or {}).get(config["strong_model"])
         if declared_levels and config["strong_reasoning_effort"] not in declared_levels:
-            config["strong_reasoning_effort"] = route_fit.nearest(config["strong_reasoning_effort"], declared_levels) or config["strong_reasoning_effort"]
+            config["strong_reasoning_effort"] = (
+                route_fit.nearest(config["strong_reasoning_effort"], declared_levels)
+                or config["strong_reasoning_effort"]
+            )
     if (
         not single_model
         and config["strong_model"]

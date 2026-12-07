@@ -1005,7 +1005,7 @@ class NetworkRetryCliTests(unittest.TestCase):
         self.command = (sys.executable, str(cli), str(source / "tools/autocode.py"))
         self.env.update(NETWORK_FIXTURE_ROOT=str(self.root), NETWORK_FIXTURE_MODE="once")
         # This fixture tests stage retries and does not implement access probes.
-        self.options = ("--engine", "opencode", "--no-auto-select", "--workflow", "build", "--unit", "autoplanner")
+        self.options = ("--engine", "opencode", "--no-auto-select", "--unit", "autoplanner")
 
     def start(self):
         return TaskRun.start(
@@ -1013,6 +1013,7 @@ class NetworkRetryCliTests(unittest.TestCase):
             "Build a greeting CLI",
             command=self.command,
             options=self.options,
+            start_options=("--workflow", "build"),
             env=self.env,
             cwd=self.root,
             timeout=60,
@@ -1062,16 +1063,19 @@ class NetworkRetryCliTests(unittest.TestCase):
                 if not row["runner_owned"]
             ],
         )
-        # Abandonment cannot renew the chain's automatic allowance; a plain
-        # resume still launches no new provider.
-        attached.abandon_stage(attempts[-1]["attempt_id"])
-        view = attached.resume_paused()
+        # Abandonment pauses without launching a provider, and an explicit
+        # resume cannot renew the chain's automatic allowance: the resumed
+        # attempt fails once and stops without another automatic retry.
+        view = attached.abandon_stage(attempts[-1]["attempt_id"])
         self.assertEqual("PAUSED_STAGE_ABANDONED", view["status"])
         self.assertEqual(2, len(self.calls()))
+        view = attached.resume_paused()
+        assert_view_blocked(self, view, "PAUSED_PROVIDER_UNCERTAIN")
+        self.assertEqual(3, len(self.calls()))
         retained = [row for row in view["usage"]["accounting"]["attempts"] if not row["runner_owned"]]
-        self.assertEqual(before, [Path(row["events"]).read_bytes() for row in retained])
+        self.assertEqual(before, [Path(row["events"]).read_bytes() for row in retained[:2]])
         attached.resume_paused()
-        self.assertEqual(2, len(self.calls()))
+        self.assertEqual(3, len(self.calls()))
 
     def test_observed_tool_and_source_effect_hold_with_one_call(self):
         self.env["NETWORK_FIXTURE_MODE"] = "effect"
