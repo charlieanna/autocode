@@ -98,19 +98,89 @@ def preflight(state: RunState, validation, record, *, passing_claim):
 def accept(state: RunState, validation, record, workspace=None, *, pin):
     """Bind explicitly offered decisions after checks have their actual receipts."""
     require_tester_decisions(state, validation, record)
-    decisions = validation.get(review.FIELD)
-    if not decisions:
-        return
     proof = state.get("regression_proof") or {}
-    verified, pins = _references(state, validation, record, workspace, pin=pin)
-    validation["evidence_hashes"].update(pins)
-    validation["changed_code_decisions"] = review.bind(
-        proof.get("changed_code_evidence"),
-        decisions,
-        record,
-        offered_schema=util.read(record["schema"]),
-        verified_refs=verified,
-    )
+    assessment = proof.get("changed_code_evidence") or {}
+    decisions = validation.get(review.FIELD)
+    bound = []
+    if decisions:
+        verified, pins = _references(state, validation, record, workspace, pin=pin)
+        validation["evidence_hashes"].update(pins)
+        bound = review.bind(
+            assessment,
+            decisions,
+            record,
+            offered_schema=util.read(record["schema"]),
+            verified_refs=verified,
+        )
+    stage = str(record.get("original_stage") or record.get("stage") or "").removesuffix("_report_repair")
+    source_revision = assessment.get("source_revision")
+    proof_context = assessment.get("proof_context")
+    retained = []
+    retained_pins = {}
+    if (
+        (stage, record.get("role")) in (("tester", "tester"), ("review_checkpoint", "task_planner"))
+        and record.get("changed_files") == []
+        and isinstance(source_revision, str)
+        and source_revision
+        and source_revision == record.get("source_revision")
+        and isinstance(proof_context, str)
+        and proof_context
+    ):
+        allowed_roles = (
+            ("tester",)
+            if ((state.get("settings") or {}).get("milestone_checkpoints") or {}).get("enabled")
+            else ("tester", "task_planner")
+        )
+        seen = {row["gap_id"] for row in bound if isinstance(row, dict) and isinstance(row.get("gap_id"), str)}
+        priors = [
+            state.get("validation"),
+            *(
+                entry.get("validation")
+                for entry in reversed(state.get("validation_archive") or [])
+                if isinstance(entry, dict) and entry.get("reason") == "Superseded by another independent validation"
+            ),
+        ]
+        existing_hashes = validation.get("evidence_hashes") or {}
+        for prior in priors:
+            prior_pins = prior.get("evidence_hashes") if isinstance(prior, dict) else None
+            if (
+                not isinstance(prior, dict)
+                or prior.get("source_revision") != source_revision
+                or prior.get("reviewer_role") not in allowed_roles
+                or not isinstance(prior_pins, dict)
+                or not prior_pins
+                or any(
+                    not isinstance(p, str)
+                    or not isinstance(h, str)
+                    or existing_hashes.get(p, h) != h
+                    or not Path(p).is_file()
+                    or util.file_hash(p) != h
+                    for p, h in prior_pins.items()
+                )
+            ):
+                continue
+            kept = False
+            for row in prior.get("changed_code_decisions") or ():
+                if (
+                    isinstance(row, dict)
+                    and row.get("accepted") is True
+                    and row.get("source_revision") == source_revision
+                    and row.get("proof_context") == proof_context
+                    and isinstance(row.get("gap_id"), str)
+                    and row["gap_id"]
+                    and row["gap_id"] not in seen
+                    and isinstance(row.get("evidence"), list)
+                    and row["evidence"]
+                ):
+                    seen.add(row["gap_id"])
+                    retained.append(row)
+                    kept = True
+            if kept:
+                retained_pins.update(prior_pins)
+    combined = [*bound, *retained]
+    if combined:
+        validation["evidence_hashes"].update(retained_pins)
+        validation["changed_code_decisions"] = combined
 
 
 def _cited(validation):

@@ -651,6 +651,190 @@ class TesterOnlyGapTests(unittest.TestCase):
             [row["evidence"] for row in report["changed_code_decisions"]],
         )
 
+    def test_follow_up_same_source_validation_retains_accepted_changed_code_decisions(self):
+        """After Review #1 accepts changed_code_exceptions and route() marks them excepted, a follow-up
+        same-source validation receives maxItems=0 (#4589); accept() must retain the still-pinned accepted
+        decisions so completion's unreviewed disk proof check passes, while refusing stale or tampered ones."""
+        import autocode_changed_code_proof as proof_policy
+        import autocode_changed_code_review_application as application
+        import autocode_support as support
+
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        workspace = Path(folder.name) / "project"
+        run_dir = workspace / ".autocode/runs/run-1"
+        proof_file = run_dir / "regression/proof-01-abc/verification.json"
+        out_one = run_dir / "iterations/001/completion-checkpoint-01.json"
+        out_two = run_dir / "iterations/002/completion-checkpoint-01.json"
+        src = workspace / "calc.py"
+        for target in (proof_file, out_one, out_two, src):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text("{}\n")
+
+        raw_inputs = {
+            "inventory": [{"path": "calc.py", "sha256": "a" * 64, "lines": [2, 3]}],
+            "coverage": None,
+            "mutation": {
+                "source_revision": "source-one",
+                "proof_context": "proof-one",
+                "files": [
+                    {
+                        "path": "calc.py",
+                        "sha256": "a" * 64,
+                        "mutants": [{"line": 2, "outcome": "survived", "operator": "swap_bound", "tests": []}],
+                    }
+                ],
+            },
+            "command_outputs": [],
+        }
+        out_one.write_text("ok\n")
+        raw_receipts = []
+        disk_result = {
+            "source_revision": "source-one",
+            "changed_code_inputs": raw_inputs,
+            "changed_code_receipts": raw_receipts,
+            "changed_code_evidence": copy.deepcopy(self.assessment),
+        }
+        proof_file.write_text(json.dumps(disk_result))
+        state = {
+            "workspace": str(workspace),
+            "regression_proof": {
+                "verdict": "PASS",
+                "source_revision": "source-one",
+                "path": str(proof_file),
+                "receipt_sha256": support.file_hash(proof_file),
+                "changed_code_inputs": copy.deepcopy(raw_inputs),
+                "changed_code_receipts": copy.deepcopy(raw_receipts),
+                "changed_code_evidence": copy.deepcopy(self.assessment),
+            },
+        }
+        schema_one = run_dir / "checkpoint-1.schema.json"
+        schema_one.write_text(json.dumps(wire(stage="review_checkpoint", state=state)))
+        record_one = {
+            "stage": "review_checkpoint",
+            "role": "task_planner",
+            "source_revision": "source-one",
+            "changed_files": [],
+            "schema": str(schema_one),
+            "output": str(out_one),
+        }
+        report_one = {
+            "verdict": "FAIL",
+            "source_revision": "source-one",
+            "reviewer_role": "task_planner",
+            "checks": [{"command": "python -m unittest", "exit_code": 0, "evidence_ref": str(out_one)}],
+            "evidence_hashes": support.evidence_hashes([str(out_one)], workspace, run_dir),
+            "changed_code_exceptions": [
+                {
+                    "gap_id": gap["handle"],
+                    "source_line": "",
+                    "decision": "accept",
+                    "reason_kind": "equivalent_mutant" if gap is self.survivor else "defensive_unreachable",
+                    "reason": "Covered by behavioral invariant.",
+                    "evidence_refs": ["proof:current"],
+                }
+                for gap in (self.survivor, self.no_site)
+            ],
+        }
+        pin = lambda refs: support.evidence_hashes(refs, workspace, run_dir)
+        application.accept(state, report_one, record_one, workspace=workspace, pin=pin)
+        state["validation"] = report_one
+        self.assertFalse(application.route(state, report_one, record_one, investigation_enabled=False))
+
+        # Review #2 on the exact same source_revision sees maxItems == 0 because route() settled both gaps.
+        offered_two = wire(stage="review_checkpoint", state=state)
+        self.assertEqual(0, offered_two["properties"]["validation"]["properties"][review.FIELD]["maxItems"])
+        schema_two = run_dir / "checkpoint-2.schema.json"
+        schema_two.write_text(json.dumps(offered_two))
+        record_two = {
+            "stage": "review_checkpoint",
+            "role": "task_planner",
+            "source_revision": "source-one",
+            "changed_files": [],
+            "schema": str(schema_two),
+            "output": str(out_two),
+        }
+        report_two = {
+            "verdict": "PASS",
+            "source_revision": "source-one",
+            "reviewer_role": "task_planner",
+            "checks": [{"command": "python -m unittest", "exit_code": 0, "evidence_ref": str(out_two)}],
+            "evidence_hashes": support.evidence_hashes([str(out_two)], workspace, run_dir),
+            "changed_code_exceptions": [],
+        }
+        application.preflight(state, report_two, record_two, passing_claim=True)
+        application.accept(state, report_two, record_two, workspace=workspace, pin=pin)
+        self.assertEqual(2, len(report_two.get("changed_code_decisions") or []))
+        self.assertTrue(proof_policy.ready(state["regression_proof"], disk_result, report_two))
+
+        # Archived superseded validation also retains across another same-source validation, while rollback,
+        # Builder self-check, changed proof_context/source_revision, and tampered pinned files do not.
+        state["validation_archive"] = [
+            {"reason": "Superseded by another independent validation", "validation": report_one}
+        ]
+        state["validation"] = {
+            "source_revision": "source-one",
+            "reviewer_role": "task_planner",
+            "evidence_hashes": support.evidence_hashes([str(out_two)], workspace, run_dir),
+        }
+        report_three = {
+            "verdict": "PASS",
+            "source_revision": "source-one",
+            "reviewer_role": "task_planner",
+            "checks": [{"command": "python -m unittest", "exit_code": 0, "evidence_ref": str(out_two)}],
+            "evidence_hashes": support.evidence_hashes([str(out_two)], workspace, run_dir),
+            "changed_code_exceptions": None,
+        }
+        application.accept(state, report_three, record_two, workspace=workspace, pin=pin)
+        self.assertEqual(2, len(report_three.get("changed_code_decisions") or []))
+
+        for bad_state, bad_record in (
+            (
+                {
+                    **state,
+                    "validation": None,
+                    "validation_archive": [
+                        {"reason": "Routing rollback requires Validator revalidation", "validation": report_one}
+                    ],
+                },
+                record_two,
+            ),
+            (state, {**record_two, "stage": "self_check", "role": "builder"}),
+            (
+                {
+                    **state,
+                    "regression_proof": {
+                        **state["regression_proof"],
+                        "changed_code_evidence": {
+                            **state["regression_proof"]["changed_code_evidence"],
+                            "proof_context": "proof-two",
+                        },
+                    },
+                },
+                record_two,
+            ),
+        ):
+            fresh = {
+                "verdict": "PASS",
+                "source_revision": bad_record["source_revision"],
+                "checks": [],
+                "evidence_hashes": support.evidence_hashes([str(out_two)], workspace, run_dir),
+                "changed_code_exceptions": [],
+            }
+            application.accept(bad_state, fresh, bad_record, workspace=workspace, pin=pin)
+            self.assertNotIn("changed_code_decisions", fresh)
+
+        proof_file.write_text(proof_file.read_text() + "\n")
+        tampered = {
+            "verdict": "PASS",
+            "source_revision": "source-one",
+            "checks": [],
+            "evidence_hashes": support.evidence_hashes([str(out_two)], workspace, run_dir),
+            "changed_code_exceptions": [],
+        }
+        application.accept(state, tampered, record_two, workspace=workspace, pin=pin)
+        self.assertNotIn("changed_code_decisions", tampered)
+
     def test_the_builder_receives_the_testers_rejected_reason(self):
         import autocode_changed_code_rework as rework
 
