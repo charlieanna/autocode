@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import shlex
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -13,6 +15,7 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
 import autocode_affected_tests as affected_tests  # noqa: E402
+import autocode_mutation_results as mutation_results  # noqa: E402
 
 
 class AffectedTestsSelectionTests(unittest.TestCase):
@@ -539,6 +542,297 @@ class AffectedTestsSelectionTests(unittest.TestCase):
         self.assertEqual("unsupported_runner", unsup_sel["fallback"])
         _, summary_go = affected_tests.plan_for_mutants(unsup_sel, [("calc.py", 2)])
         self.assertEqual("unsupported_runner", summary_go["fallback"])
+
+    def _ac1_tree(self) -> Path:
+        return self._tree(
+            {
+                "target.py": """\
+                    def shortened(text):
+                        return text[:3]
+                    """,
+                "tests/__init__.py": "",
+                "tests/test_issue.py": """\
+                    import subprocess
+                    import unittest
+
+
+                    class IssueCliTests(unittest.TestCase):
+                        def test_issue_cli(self):
+                            self.assertTrue(True)
+                    """,
+                "tests/test_pull_request.py": """\
+                    import subprocess
+                    import unittest
+                    from target import shortened
+
+
+                    class PullRequestCliTests(unittest.TestCase):
+                        def test_a_finished_run(self):
+                            self.assertIsNotNone(subprocess.run)
+
+
+                    class ShortenedPullRequestBodyTests(unittest.TestCase):
+                        def test_c1_short(self):
+                            self.assertEqual("abc", shortened("abcdef"))
+                    """,
+            }
+        )
+
+    def test_ac1_rule_all_command_orders_symbol_then_import_then_opaque(self):
+        root = self._ac1_tree()
+        tests = [
+            "tests.test_issue.IssueCliTests.test_issue_cli",
+            "tests.test_pull_request.PullRequestCliTests.test_a_finished_run",
+            "tests.test_pull_request.ShortenedPullRequestBodyTests.test_c1_short",
+        ]
+        sel = affected_tests.select("unittest", f"{sys.executable} -m unittest -v", tests, root, ["target.py"])
+        by_site, summary = affected_tests.plan_for_mutants(sel, [("target.py", 2)])
+        entry = by_site[("target.py", 2)]
+        self.assertEqual(tests, entry["tests"])
+        self.assertEqual(affected_tests.RULE_ALL, entry["rule"])
+        self.assertEqual(1, summary["full_selection_mutants"])
+        self.assertEqual(0, summary["narrowed_mutants"])
+        self.assertEqual(0, summary["unobserved_mutants"])
+        self.assertIsNotNone(entry["command"])
+        words = shlex.split(entry["command"])
+        self.assertEqual(["-m", "unittest", "-v"], words[:-3][-3:])
+        self.assertEqual(
+            [
+                "tests.test_pull_request.ShortenedPullRequestBodyTests.test_c1_short",
+                "tests.test_pull_request.PullRequestCliTests.test_a_finished_run",
+                "tests.test_issue.IssueCliTests.test_issue_cli",
+            ],
+            words[-3:],
+        )
+
+    def test_ac2_rule_import_command_orders_file_importing_before_opaque(self):
+        root = self._tree(
+            {
+                "target.py": """\
+                    import subprocess
+
+
+                    def shortened(text):
+                        return text[:3]
+                    """,
+                "tests/__init__.py": "",
+                "tests/test_a_cli.py": """\
+                    import subprocess
+                    import unittest
+
+
+                    class ACliTests(unittest.TestCase):
+                        def test_cli(self):
+                            self.assertTrue(True)
+                    """,
+                "tests/test_m_body.py": """\
+                    import unittest
+                    from target import shortened
+
+
+                    class BodyTests(unittest.TestCase):
+                        def test_body(self):
+                            self.assertEqual("abc", shortened("abcdef"))
+                    """,
+                "tests/test_z_other.py": """\
+                    import unittest
+
+
+                    class OtherTests(unittest.TestCase):
+                        def test_other(self):
+                            self.assertEqual(4, 2 + 2)
+                    """,
+            }
+        )
+        tests = [
+            "tests.test_a_cli.ACliTests.test_cli",
+            "tests.test_m_body.BodyTests.test_body",
+            "tests.test_z_other.OtherTests.test_other",
+        ]
+        sel = affected_tests.select("unittest", f"{sys.executable} -m unittest -v", tests, root, ["target.py"])
+        by_site, summary = affected_tests.plan_for_mutants(sel, [("target.py", 5)])
+        entry = by_site[("target.py", 5)]
+        self.assertEqual(
+            [
+                "tests.test_a_cli.ACliTests.test_cli",
+                "tests.test_m_body.BodyTests.test_body",
+            ],
+            entry["tests"],
+        )
+        self.assertEqual(affected_tests.RULE_IMPORT, entry["rule"])
+        self.assertEqual(1, summary["narrowed_mutants"])
+        self.assertIsNotNone(entry["command"])
+        words = shlex.split(entry["command"])
+        self.assertEqual(
+            [
+                "tests.test_m_body.BodyTests.test_body",
+                "tests.test_a_cli.ACliTests.test_cli",
+            ],
+            words[-2:],
+        )
+
+    def test_ac3_narrowed_symbol_command_orders_tiers(self):
+        root = self._tree(
+            {
+                "target.py": """\
+                    def shortened(text):
+                        return text[:3]
+
+
+                    def body(text):
+                        return text.upper()
+                    """,
+                "tests/__init__.py": "",
+                "tests/helpers.py": """\
+                    from target import shortened
+
+
+                    def short_title(text):
+                        return shortened(text)
+                    """,
+                "tests/test_a_cli.py": """\
+                    import subprocess
+                    import unittest
+
+
+                    class ACliTests(unittest.TestCase):
+                        def test_cli(self):
+                            self.assertTrue(True)
+                    """,
+                "tests/test_m_helper.py": """\
+                    import unittest
+                    from tests.helpers import short_title
+
+
+                    class HelperTests(unittest.TestCase):
+                        def test_title(self):
+                            self.assertEqual("abc", short_title("abcdef"))
+                    """,
+                "tests/test_s_short.py": """\
+                    import unittest
+                    from target import shortened
+
+
+                    class ShortTests(unittest.TestCase):
+                        def test_short(self):
+                            self.assertEqual("abc", shortened("abcdef"))
+                    """,
+                "tests/test_z_body.py": """\
+                    import unittest
+                    from target import body
+
+
+                    class BodyTests(unittest.TestCase):
+                        def test_body(self):
+                            self.assertEqual("AB", body("ab"))
+                    """,
+            }
+        )
+        tests = [
+            "tests.test_a_cli.ACliTests.test_cli",
+            "tests.test_m_helper.HelperTests.test_title",
+            "tests.test_s_short.ShortTests.test_short",
+            "tests.test_z_body.BodyTests.test_body",
+        ]
+        sel = affected_tests.select("unittest", f"{sys.executable} -m unittest -v", tests, root, ["target.py"])
+        by_site, summary = affected_tests.plan_for_mutants(sel, [("target.py", 2)])
+        entry = by_site[("target.py", 2)]
+        self.assertEqual(
+            [
+                "tests.test_a_cli.ACliTests.test_cli",
+                "tests.test_m_helper.HelperTests.test_title",
+                "tests.test_s_short.ShortTests.test_short",
+            ],
+            entry["tests"],
+        )
+        self.assertEqual(affected_tests.RULE_SYMBOL, entry["rule"])
+        self.assertEqual(1, summary["narrowed_mutants"])
+        self.assertIsNotNone(entry["command"])
+        words = shlex.split(entry["command"])
+        self.assertEqual(
+            [
+                "tests.test_s_short.ShortTests.test_short",
+                "tests.test_m_helper.HelperTests.test_title",
+                "tests.test_a_cli.ACliTests.test_cli",
+            ],
+            words[-3:],
+        )
+
+    def test_ac4_fail_fast_command_stops_at_proving_test_and_survivor_runs_all(self):
+        root = self._ac1_tree()
+        tests = [
+            "tests.test_issue.IssueCliTests.test_issue_cli",
+            "tests.test_pull_request.PullRequestCliTests.test_a_finished_run",
+            "tests.test_pull_request.ShortenedPullRequestBodyTests.test_c1_short",
+        ]
+        sel = affected_tests.select("unittest", f"{sys.executable} -m unittest -v", tests, root, ["target.py"])
+        by_site, _ = affected_tests.plan_for_mutants(sel, [("target.py", 2)])
+        command = by_site[("target.py", 2)]["command"]
+        self.assertIsNotNone(command)
+        fail_fast = shlex.split(mutation_results.stop_command(command))
+
+        (root / "target.py").write_text("def shortened(text):\n    return text[:4]\n", encoding="utf-8")
+        killed = subprocess.run(fail_fast, cwd=root, capture_output=True, text=True, timeout=120)
+        killed_output = killed.stdout + killed.stderr
+        self.assertNotEqual(0, killed.returncode)
+        self.assertIn("Ran 1 test", killed_output)
+        self.assertIn("FAIL:", killed_output)
+        self.assertIn("test_c1_short", killed_output)
+        self.assertNotIn("test_a_finished_run", killed_output)
+        self.assertNotIn("test_issue_cli", killed_output)
+
+        (root / "target.py").write_text("def shortened(text):\n    return text[0:3]\n", encoding="utf-8")
+        survived = subprocess.run(fail_fast, cwd=root, capture_output=True, text=True, timeout=120)
+        survived_output = survived.stdout + survived.stderr
+        self.assertEqual(0, survived.returncode)
+        self.assertIn("Ran 3 tests", survived_output)
+        self.assertIn("test_c1_short", survived_output)
+        self.assertIn("test_a_finished_run", survived_output)
+        self.assertIn("test_issue_cli", survived_output)
+
+    def test_ac5_discover_and_pytest_full_selection_keep_command_none(self):
+        root = self._ac1_tree()
+        runners = [
+            (
+                "unittest",
+                f"{sys.executable} -m unittest discover -v",
+                [
+                    "tests.test_issue.IssueCliTests.test_issue_cli",
+                    "tests.test_pull_request.PullRequestCliTests.test_a_finished_run",
+                    "tests.test_pull_request.ShortenedPullRequestBodyTests.test_c1_short",
+                ],
+            ),
+            (
+                "pytest",
+                f"{sys.executable} -m pytest",
+                [
+                    "tests/test_issue.py::IssueCliTests::test_issue_cli",
+                    "tests/test_pull_request.py::PullRequestCliTests::test_a_finished_run",
+                    "tests/test_pull_request.py::ShortenedPullRequestBodyTests::test_c1_short",
+                ],
+            ),
+        ]
+        for framework, cmd, ids in runners:
+            with self.subTest(framework=framework, command=cmd):
+                sel = affected_tests.select(framework, cmd, ids, root, ["target.py"])
+                by_site, _ = affected_tests.plan_for_mutants(sel, [("target.py", 2)])
+                entry = by_site[("target.py", 2)]
+                self.assertEqual(sorted(ids), entry["tests"])
+                self.assertEqual(affected_tests.RULE_ALL, entry["rule"])
+                self.assertIsNone(entry["command"])
+
+    def test_ac6_unaddressable_subtest_ids_keep_command_none(self):
+        root = self._ac1_tree()
+        tests = [
+            "tests.test_pull_request.PullRequestCliTests.test_a_finished_run",
+            "tests.test_pull_request.ShortenedPullRequestBodyTests.test_c1_short (case=1)",
+        ]
+        sel = affected_tests.select("unittest", f"{sys.executable} -m unittest -v", tests, root, ["target.py"])
+        by_site, _ = affected_tests.plan_for_mutants(sel, [("target.py", 2)])
+        entry = by_site[("target.py", 2)]
+        self.assertEqual(tests, entry["tests"])
+        self.assertEqual(affected_tests.RULE_ALL, entry["rule"])
+        self.assertIsNone(entry["command"])
 
 
 if __name__ == "__main__":

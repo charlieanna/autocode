@@ -784,15 +784,25 @@ def select(
 
     narrow_cache: dict[tuple[str, ...], str | None] = {}
 
-    def make_command(subset: list[str]) -> tuple[list[str], str | None]:
+    in_order = parsed.kind == "unittest" and not parsed.discovers
+
+    def make_command(
+        subset: list[str], path: str | None = None, tier1: frozenset[str] = frozenset()
+    ) -> tuple[list[str], str | None]:
         if not subset:
             return [], None
-        closed = _selector_close(framework_name, command, subset, tests)
-        if len(closed) >= len(tests):
+        closed = sorted(_selector_close(framework_name, command, subset, tests))
+        ordered = closed
+        if in_order and path is not None and not any(" (" in test for test in closed):
+            ordered = sorted(
+                closed,
+                key=lambda test: (0 if test in tier1 else 1 if path in test_closures[test][0] else 2, test),
+            )
+        if len(closed) >= len(tests) and ordered == closed:
             return list(tests), None
-        key = tuple(closed)
+        key = tuple(ordered)
         if key not in narrow_cache:
-            narrowed = proof_stability.narrow(framework_name, command, closed, directory=package_dir)
+            narrowed = proof_stability.narrow(framework_name, command, ordered, directory=package_dir)
             narrow_cache[key] = (
                 narrowed
                 if narrowed
@@ -817,57 +827,58 @@ def select(
             return [], RULE_IMPORT, None
         info = infos.get(path)
         if info is None or info.tree is None or info.opaque or info.dynamic_attr:
-            final_tests, cmd = make_command(file_tests)
+            final_tests, cmd = make_command(file_tests, path)
             rule = RULE_IMPORT if len(final_tests) < len(tests) else RULE_ALL
             return final_tests, rule, cmd
 
         root_sym, unsafe = _enclosing_target_symbol(info.tree, line)
         if unsafe or root_sym is None:
-            final_tests, cmd = make_command(file_tests)
+            final_tests, cmd = make_command(file_tests, path)
             rule = RULE_IMPORT if len(final_tests) < len(tests) else RULE_ALL
             return final_tests, rule, cmd
 
         symbols, runs_on_import = _module_symbol_closure(info.tree, root_sym)
         if runs_on_import:
-            final_tests, cmd = make_command(file_tests)
+            final_tests, cmd = make_command(file_tests, path)
             rule = RULE_IMPORT if len(final_tests) < len(tests) else RULE_ALL
             return final_tests, rule, cmd
 
         # Narrow within file_tests using symbol references in helper modules and test bodies
         symbol_tests: list[str] = []
+        tier1: set[str] = set()
         for test_id in file_tests:
             reachable, opaque, dynamic, star, item = test_closures[test_id]
+            uses = False
+            missing = False
+            if not (item.unmapped or dynamic or star):
+                for t_path in item.paths:
+                    t_info = infos.get(t_path)
+                    if t_info is None or t_info.tree is None:
+                        missing = True
+                        break
+                    if _test_file_uses_symbols(t_info.tree, item.class_name, item.func_name, symbols):
+                        uses = True
+                        break
+                if uses and path in reachable:
+                    tier1.add(test_id)
             if item.unmapped or opaque or dynamic or star:
                 symbol_tests.append(test_id)
                 continue
             # Check non-test, non-target reachable helper/conftest/__init__ modules
             helpers = reachable - item.paths - {path}
-            if any((infos[h].names & symbols) for h in helpers if h in infos):
-                symbol_tests.append(test_id)
-                continue
-            # Check within the test file(s)
-            needed = False
-            for t_path in item.paths:
-                t_info = infos.get(t_path)
-                if t_info is None or t_info.tree is None:
-                    needed = True
-                    break
-                if _test_file_uses_symbols(t_info.tree, item.class_name, item.func_name, symbols):
-                    needed = True
-                    break
-            if needed:
+            if any((infos[h].names & symbols) for h in helpers if h in infos) or uses or missing:
                 symbol_tests.append(test_id)
 
-        final_tests, cmd = make_command(symbol_tests)
+        final_tests, cmd = make_command(symbol_tests, path, frozenset(tier1))
         if not final_tests:
             # No test names the definition, yet one may still run it: a decorator, a base class or a registry
             # can hand it to an object the tests do use (a FastAPI ``@app.post`` handler reached only through
             # ``TestClient(app)``). Only the import closure is a proof, so the site keeps the tests that load it.
-            final_tests, cmd = make_command(file_tests)
+            final_tests, cmd = make_command(file_tests, path)
             return final_tests, RULE_IMPORT if len(final_tests) < len(tests) else RULE_ALL, cmd
         if len(final_tests) < len(tests):
             return final_tests, RULE_SYMBOL, cmd
-        return final_tests, RULE_ALL, None
+        return final_tests, RULE_ALL, cmd
 
     return {
         "tests": tests,
