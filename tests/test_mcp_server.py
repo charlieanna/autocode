@@ -482,6 +482,7 @@ class ProtocolTests(unittest.TestCase):
             "without exploring or reading the repository first",
             "a preliminary fix",
             "inspects the repository itself",
+            "Do not call autocode_runs, run autocode setup or fetch a GitHub issue before autocode_start",
         )
         for phrase in phrases:
             with self.subTest(source="INSTRUCTIONS", phrase=phrase):

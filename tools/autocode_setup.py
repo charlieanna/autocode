@@ -34,6 +34,9 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 
 try:
     from . import autocode_agent_clients as agent_clients
@@ -45,6 +48,7 @@ try:
     from . import autocode_stage_choices as stage_choices
     from . import autocode_stages_cli as stages_cli
     from . import autocode_tool_containment as containment
+    from .providers import env_prep
 except ImportError:
     import autocode_agent_clients as agent_clients
     import autocode_captured_process as captured
@@ -55,6 +59,7 @@ except ImportError:
     import autocode_stage_choices as stage_choices
     import autocode_stages_cli as stages_cli
     import autocode_tool_containment as containment
+    from providers import env_prep
 
 # The Kilo release setup installs: the first one qualified for this host's sandbox (Linux's where none is).
 KILO = (containment.kilo_versions() or containment.KILO_VERSIONS[containment.BUBBLEWRAP])[0]
@@ -92,15 +97,27 @@ def parser():
     return result
 
 
+def _checked_row(name: str, install: str, read) -> dict:
+    row = dict(read(name, check=True))
+    if row.get("connection_status") == "unavailable" and "not on PATH" in str(row.get("detail")):
+        row["install_command"] = install
+    return row
+
+
 def rows(view=None):
     """Each backend's connection row, checked with its own login listing, plus its install command."""
-    found = []
-    for name, install in BACKENDS:
-        row = dict((view or connections.connection_view)(name, check=True))
-        if row.get("connection_status") == "unavailable" and "not on PATH" in str(row.get("detail")):
-            row["install_command"] = install
-        found.append(row)
-    return found
+    if view is not None or len(BACKENDS) < 2:
+        read = view or connections.connection_view
+        return [_checked_row(name, install, read) for name, install in BACKENDS]
+    if env_prep._reuse is not None:
+        shutil.rmtree(env_prep._reuse, ignore_errors=True)
+    allowance = len(BACKENDS) * connected_engine.CHECK_TIMEOUT + captured.HELPER_RESERVE
+    with captured.custody.group(timeout=allowance), ThreadPoolExecutor(max_workers=len(BACKENDS)) as pool:
+        pending = [
+            pool.submit(copy_context().run, _checked_row, name, install, connections.connection_view)
+            for name, install in BACKENDS
+        ]
+        return [future.result() for future in pending]
 
 
 def new_runs_use(found, workspace=".", *, choose=None) -> dict | None:
@@ -540,6 +557,11 @@ def _interactive() -> bool:
 
 def cli(argv=None) -> int:
     args = parser().parse_args(argv)
+    with tempfile.TemporaryDirectory() as reuse_dir, env_prep.reuse_checks(reuse_dir):
+        return _cli(args)
+
+
+def _cli(args) -> int:
     found = rows()
     if args.json or not _interactive():
         notes = sys.stderr if args.json else sys.stdout

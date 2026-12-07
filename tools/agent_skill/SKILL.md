@@ -43,48 +43,6 @@ earlier run, a step without it is refused. For a run of an earlier conversation,
 the listed row's `run_dir` and `workspace` instead (see "A task from an earlier
 conversation").
 
-## Set up AutoCode and its models
-
-Setting AutoCode up and choosing each stage's model is yours, not the person's: they
-should not have to answer a question about tools or models, and AutoCode asks none. Do it
-when the person asks you to set AutoCode up, before their first run, or when a start is
-refused because nothing is connected. One command reads everything; it asks nothing,
-launches no model and changes nothing:
-
-```sh
-autocode setup --json
-```
-
-- `backends`: each tool (Claude Code, Codex, Antigravity CLI `agy`, Gemini CLI, OpenCode,
-  Kilo). `connection_status` `credentials_present` means signed in. A tool that is not
-  installed has an `install_command`; a signed-out one has a `login` action whose
-  `next_command` follows `autocode`. Signing in to an account is the person's to do: give
-  them that command to run in their own terminal (it opens a browser or the tool's own
-  sign-in), and install a missing tool only when they ask you to.
-- `new_runs_use`: the tool a new run takes (a signed-in Claude Code first, then Codex,
-  then the others). `null`, or an `id` of `null` with a `reason`, means no run can start
-  yet (the command then exits 1): tell the person which one sign-in fixes it.
-- `routes.stages`: each stage's `tool`, `model`, `effort` and `source`: `default` (the
-  default stage models), `second_vendor` (a checking stage another vendor's
-  signed-in tool takes) or `chosen` (a choice the person saved). `routes.second_vendor`
-  names that tool, and `routes.stop` says why saved choices could not be read.
-- `agents`: whether Claude Code, Codex, Antigravity and Cursor already have AutoCode's skill and MCP
-  server. You are already running from this skill, so nothing there is needed for the
-  person's task. When an entry is `missing` or `outdated`, say in one line that running
-  `autocode setup` in their own terminal adds it after asking them once. Do not run the
-  `command` it lists or edit an agent's configuration yourself.
-
-Keep the defaults; they are AutoCode's own choice and need no flag: Opus 5.5 runs
-Requirements and the Planner, Sonnet 5.5 the Builder, and GPT-6.2 Sol on Codex the
-Plan Reviewer, Tester and Completion Reviewer, so another vendor checks the Builder's
-work. Without a Codex (ChatGPT) sign-in the checks go to Gemini 4 Neon on a signed-in
-`agy`, then Gemini CLI; with Claude Code alone, Fable 5.2 reviews the plan and Opus
-tests and completes. When `routes.second_vendor` is `null` and Codex or `agy` is
-installed but signed out, say that signing in to one of them has another vendor check
-the work. Change a stage only when the person names a model for it, with the
-`set.next_command` that `autocode stages list --json` shows for that stage. Then tell the
-person in one or two lines which tool runs which stages, and that they can start.
-
 ## Start
 
 Start only when the person asked for AutoCode: a run takes minutes and uses their
@@ -96,13 +54,22 @@ For a GitHub issue handoff, pass the issue number or URL as `--issue`, alongside
 
 Add no flags other than `--issue` for an issue handoff (and `--workflow review` for a review, below): AutoCode uses the routes `autocode setup --json` reports (AutoCode's
 defaults, or the person's saved choices). Add engine or model flags after `--` only when the person
-names them (for example `-- --engine codex`, `-- --engine agy`, or `-- --provider kilocode`).
+names them (for example `-- --engine codex`, `-- --engine agy`, or `-- --provider kilocode`):
+per-stage `--<stage>-model MODEL` and `--<stage>-reasoning-effort LEVEL` (`<stage>` in
+`requirements`, `planner`, `plan-reviewer`, `resolver`, `task-planner`, `builder`, `tester`,
+`completion`, `investigator`), and `--role-transport <role>=<provider>` paired with
+`--<stage>-model` (`<role>` uses underscores, such as `--role-transport tester=agy --tester-model gemini-4-neon`).
+Only when the person names a model whose exact slug you do not know, list that one backend's slugs with
+`autocode stages list --backend BACKEND --json`.
 
 When the person asks to delegate a task to AutoCode, dispatch straight to
 `autocode agent-step start` with their request, the earlier conversation (below) and the
 terminal output or stack trace already visible, without
 exploring or reading the repository first or attempting a preliminary fix
-beforehand: AutoCode's Requirements stage inspects the repository itself.
+beforehand: AutoCode's Requirements stage inspects the repository itself. Do not run
+`autocode setup --json`, `autocode stages list`, `autocode agent-step runs`, `gh issue view`
+or `--help` before `autocode agent-step start`: `start` creates its own worktree, reads
+`--issue` in the background and checks sign-in itself (exiting 1 if nothing is connected, below).
 
 When the person states the task directly, pass their request in their own words.
 When earlier turns of your conversation discussed the task, also pass that
@@ -154,7 +121,7 @@ approach forks, the run advances straight into planning and stops at `approve_pl
 while keeping spec-first protected acceptance tests.
 
 If the start is refused because no tool is signed in, read `autocode setup --json`
-([above](#set-up-autocode-and-its-models)) and tell the person the one sign-in that fixes it.
+([below](#set-up-autocode-and-its-models)) and tell the person the one sign-in that fixes it.
 For any other refusal, show the person the reason and suggest `autocode doctor`, which
 names the fix for each problem.
 
@@ -200,6 +167,48 @@ works while the run works too; `--working` shows what the running Builder has ch
 ```sh
 autocode agent-step changes
 ```
+
+## Set up AutoCode and its models
+
+Setting AutoCode up and choosing each stage's model is yours, not the person's: they
+should not have to answer a question about tools or models, and AutoCode asks none. Do it
+only when the person asks you to set AutoCode up or inspect its models, or when a start is
+refused because nothing is connected — never before starting a task. One command reads
+everything; it asks nothing, launches no model and changes nothing:
+
+```sh
+autocode setup --json
+```
+
+- `backends`: each tool (Claude Code, Codex, Antigravity CLI `agy`, Gemini CLI, OpenCode,
+  Kilo). `connection_status` `credentials_present` means signed in. A tool that is not
+  installed has an `install_command`; a signed-out one has a `login` action whose
+  `next_command` follows `autocode`. Signing in to an account is the person's to do: give
+  them that command to run in their own terminal (it opens a browser or the tool's own
+  sign-in), and install a missing tool only when they ask you to.
+- `new_runs_use`: the tool a new run takes (a signed-in Claude Code first, then Codex,
+  then the others). `null`, or an `id` of `null` with a `reason`, means no run can start
+  yet (the command then exits 1): tell the person which one sign-in fixes it.
+- `routes.stages`: each stage's `tool`, `model`, `effort` and `source`: `default` (the
+  default stage models), `second_vendor` (a checking stage another vendor's
+  signed-in tool takes) or `chosen` (a choice the person saved). `routes.second_vendor`
+  names that tool, and `routes.stop` says why saved choices could not be read.
+- `agents`: whether Claude Code, Codex, Antigravity and Cursor already have AutoCode's skill and MCP
+  server. You are already running from this skill, so nothing there is needed for the
+  person's task. When an entry is `missing` or `outdated`, say in one line that running
+  `autocode setup` in their own terminal adds it after asking them once. Do not run the
+  `command` it lists or edit an agent's configuration yourself.
+
+Keep the defaults; they are AutoCode's own choice and need no flag: Opus 5.5 runs
+Requirements and the Planner, Sonnet 5.5 the Builder, and GPT-6.2 Sol on Codex the
+Plan Reviewer, Tester and Completion Reviewer, so another vendor checks the Builder's
+work. Without a Codex (ChatGPT) sign-in the checks go to Gemini 4 Neon on a signed-in
+`agy`, then Gemini CLI; with Claude Code alone, Fable 5.2 reviews the plan and Opus
+tests and completes. When `routes.second_vendor` is `null` and Codex or `agy` is
+installed but signed out, say that signing in to one of them has another vendor check
+the work. Change a stage only when the person names a model for it, with the
+`set.next_command` that `autocode stages list --json` shows for that stage. Then tell the
+person in one or two lines which tool runs which stages, and that they can start.
 
 ## A task from an earlier conversation
 

@@ -2991,10 +2991,22 @@ class SkillFileTests(unittest.TestCase):
         self.assertEqual("skills", SKILL.parent.parent.name)
 
     def test_ac1_skill_dispatches_straight_to_start_without_exploring(self):
-        text = " ".join(SKILL.read_text(encoding="utf-8").split())
+        raw = SKILL.read_text(encoding="utf-8")
+        text = " ".join(raw.split())
+        self.assertLess(raw.index("\n## Start\n"), raw.index("\n## Set up AutoCode and its models\n"))
+        self.assertNotIn("before their first run", text)
+        self.assertIn("never before starting a task", text)
         self.assertIn("without exploring or reading the repository first", text)
         self.assertIn("a preliminary fix", text)
         self.assertIn("inspects the repository itself", text)
+        self.assertIn(
+            "Do not run `autocode setup --json`, `autocode stages list`, `autocode agent-step runs`, `gh issue view` "
+            "or `--help` before `autocode agent-step start`",
+            text,
+        )
+        for flag in ("--<stage>-model", "--<stage>-reasoning-effort", "--role-transport <role>=<provider>"):
+            with self.subTest(flag=flag):
+                self.assertIn(flag, text)
 
     def test_ac3_doc_describes_fast_dispatch_and_the_default_reply(self):
         text = " ".join((ROOT / "docs" / "agent-step.md").read_text(encoding="utf-8").split())

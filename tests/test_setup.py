@@ -76,6 +76,52 @@ class SetupTests(unittest.TestCase):
         self.assertIsNone(install["claude"])
         self.assertIsNone(install["codex"])
 
+    def test_rows_checks_backends_concurrently_and_cli_reuses_within_pass(self):
+        import threading
+
+        barrier = threading.Barrier(len(setup.BACKENDS), timeout=2.0)
+        views = {
+            "claude": CLAUDE_IN,
+            "codex": CODEX_OUT,
+            "agy": AGY_MISSING,
+            "gemini": GEMINI_MISSING,
+            "opencode": OPENCODE_MISSING,
+            "kilocode": KILO_MISSING,
+        }
+
+        def concurrent_view(name, *, check):
+            self.assertTrue(check)
+            barrier.wait()
+            return views[name]
+
+        with (
+            tempfile.TemporaryDirectory() as reuse_dir,
+            setup.env_prep.reuse_checks(reuse_dir),
+            mock.patch.object(setup.connections, "connection_view", side_effect=concurrent_view),
+        ):
+            stale = setup.env_prep.reuse_folder(reuse_dir) / "stale.json"
+            stale.parent.mkdir(parents=True, exist_ok=True)
+            stale.write_text("{}")
+            found = setup.rows()
+            self.assertFalse(stale.exists())
+        self.assertEqual([name for name, _ in setup.BACKENDS], [item["id"] for item in found])
+        self.assertEqual("npm install -g opencode-ai@1.18.33", found[2]["install_command"])
+
+        reuse_states = []
+        output = io.StringIO()
+        with (
+            mock.patch.object(
+                setup,
+                "rows",
+                side_effect=lambda: reuse_states.append(setup.env_prep._reuse is not None) or [CLAUDE_IN],
+            ),
+            mock.patch.object(setup.connected_engine, "choose", return_value=CLAUDE_CHOSEN),
+            contextlib.redirect_stdout(output),
+        ):
+            self.assertEqual(0, setup.cli(["--json"]))
+        self.assertEqual([True], reuse_states)
+        self.assertIsNone(setup.env_prep._reuse)
+
     def test_new_runs_use_the_backend_the_runner_takes_and_opencode_only_when_it_keeps_it(self):
         """#4440: setup put a signed-in OpenCode first while the runner and `connections list --new-runs` take a
         signed-in Claude Code, then Codex, before it (connected_engine.choose), so setup named the wrong backend."""

@@ -997,6 +997,16 @@ class MetadataCustodyTests(unittest.TestCase):
             self.assertIsNone(custody.status())
         self.assertEqual([], list(self.home.iterdir()))
 
+    def test_status_inside_active_group_avoids_self_lock_contention_and_reports_failure(self):
+        with custody.group(timeout=5) as owner:
+            self.assertIsNone(custody.status())
+            worker = contextvars.copy_context()
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                self.assertIsNone(pool.submit(worker.run, custody.status).result(timeout=5))
+            owner.closed = True
+            self.assertEqual(custody.BLOCKED, custody.status())
+            owner.closed = False
+
     @unittest.skipUnless(os.name == "posix", "private POSIX descriptors")
     def test_guard_descriptors_do_not_reopen_closed_standard_streams(self):
         program = f"""
