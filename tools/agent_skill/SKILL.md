@@ -11,6 +11,18 @@ part: start it when the person asks, show them clearly where it stands at every
 stop, pass on their decisions exactly, and report its evidence. AutoCode's
 decisions are the person's, never yours.
 
+**Turn-1 fast start:** When the person invokes `/autocode` or asks AutoCode to handle a
+coding task in a fresh conversation (no earlier turns to pass in `--conversation` or
+`--context`), run `autocode agent-step start "THE PERSON'S REQUEST"` directly in your shell
+tool on your **first turn** (add `--issue NUMBER_OR_URL` for a GitHub issue handoff,
+`--workflow review` for a review, or `-- --engine agy` / `-- --<stage>-model MODEL` when
+they named a tool or model). Do **not** wrap the command in an `AUTOCODE_PYTHON` shell
+conditional, do **not** read the rest of a truncated `SKILL.md`, MCP schema files
+(`autocode_start.json`) or repository files before calling `start`, and do **not** run
+`autocode setup`, `autocode stages`, `autocode agent-step runs`, `gh issue view` or
+`--help` first: `start` returns in under a second while Requirements starts in the
+background.
+
 Every step is one `autocode agent-step` command. Each of your commands may run
 in a new shell, and shells such as `zsh` do not word-split variables, so never
 store the command in a shell variable — write it out in every command
@@ -18,8 +30,9 @@ store the command in a shell variable — write it out in every command
 below, so every step starts with `autocode agent-step` and one permission rule covers
 them all (`autocode setup` offers to add it to Claude Code).
 
-If `AUTOCODE_PYTHON` is set, run `"$AUTOCODE_PYTHON" -m autocode_cli.autocode_agent_step`
-in place of `autocode agent-step`. If `autocode` is not found, tell the person to install it once
+Only when the person or environment explicitly gave you `AUTOCODE_PYTHON` (or `autocode` is
+not on `PATH` and `AUTOCODE_PYTHON` is set), run `"$AUTOCODE_PYTHON" -m autocode_cli.autocode_agent_step`
+in place of `autocode agent-step`; otherwise run `autocode agent-step` directly with no `if` wrapper. If `autocode` is not found, tell the person to install it once
 (`pipx install autocode-supervisor`, then `autocode setup`) and stop. If
 `autocode agent-step` is refused with "unrecognized arguments" or "invalid choice", their
 AutoCode is older than this skill, which follows AutoCode's main branch: ask them to install

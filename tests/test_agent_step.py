@@ -2993,6 +2993,8 @@ class SkillFileTests(unittest.TestCase):
     def test_ac1_skill_dispatches_straight_to_start_without_exploring(self):
         raw = SKILL.read_text(encoding="utf-8")
         text = " ".join(raw.split())
+        # Slash-command `<SKILL>` injection truncates long skills after ~1.5 KB; keep the Turn-1 start rule above it.
+        self.assertIn('autocode agent-step start "THE PERSON\'S REQUEST"', raw[:1500])
         self.assertLess(raw.index("\n## Start\n"), raw.index("\n## Set up AutoCode and its models\n"))
         self.assertNotIn("before their first run", text)
         self.assertIn("never before starting a task", text)
