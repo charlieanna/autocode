@@ -130,10 +130,30 @@ def _compact_omission(state: RunState) -> dict | None:
 
 
 def _approval_dispatch(state: RunState) -> dict | None:
-    if not contract_identity.approved(state) or not _mapping(state.get("settings")).get("joint_planning"):
+    if (
+        not contract_identity.approved(state)
+        or not _mapping(state.get("settings")).get("joint_planning")
+        or state.get("checkpoint_continuation")
+        or state.get("phase") not in ("READY_TO_EXECUTE", None)
+    ):
         return None
-    info = _mapping(state.get("goal_contract")).get("approval_dispatch")
-    return info if isinstance(info, dict) else None
+    contract = _mapping(state.get("goal_contract"))
+    info = contract.get("approval_dispatch")
+    if not isinstance(info, dict):
+        return None
+    if info.get("mode") == "carried_milestone":
+        if state.get("current_task"):
+            return None
+        contract_hash = contract.get("hash")
+        if any(
+            isinstance(row, dict)
+            and row.get("stage") in ("plan_task", "builder", "tester", "review_checkpoint", "review_completion")
+            and row.get("contract_hash") == contract_hash
+            for row in state.get("stages") or []
+        ):
+            return None
+        return info
+    return info if state.get("current_task") else None
 
 
 def _active_consultation(state: RunState) -> bool:
@@ -356,7 +376,12 @@ def drain(
     previous = after if after is not None else _default_predecessor(current)
     seen: set[str] = set()
     while state.get("status") == "RUNNING" and isinstance(current, str) and current and current not in seen:
-        if current == "plan_task" and state.get("goal_contract") and not contract_identity.approved(state):
+        if (
+            current == "plan_task"
+            and ((after in PLANNING_SKIP_STAGES) or (changed and previous in PLANNING_SKIP_STAGES))
+            and state.get("goal_contract")
+            and not contract_identity.approved(state)
+        ):
             if queue_approval is not None:
                 queue_approval(state, record)
                 return True

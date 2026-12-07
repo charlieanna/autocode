@@ -518,6 +518,21 @@ class ApprovalAssignmentAndPreflightInvariantTests(unittest.TestCase):
         self.assertTrue(stage_gate.drain(restarted, after="finalize_plan"))
         self.assertEqual("review_completion", restarted["next_stage"])
 
+        # Once review_completion runs (entering EXECUTING) or a checkpoint continuation restores to plan_task,
+        # approval_dispatch no longer skips later plan_task / builder / tester turns.
+        after_first_review = copy.deepcopy(self.state)
+        after_first_review.update(phase="EXECUTING", next_stage="plan_task")
+        after_first_review["stages"].append(
+            {"stage": "review_completion", "contract_hash": after_first_review["goal_contract"]["hash"], "exit_code": 0}
+        )
+        self.assertEqual(stage_gate.RUN, stage_gate.enter(after_first_review, "plan_task"))
+        self.assertFalse(stage_gate.drain(after_first_review))
+
+        restored_branch = copy.deepcopy(self.state)
+        restored_branch.update(next_stage="plan_task", checkpoint_continuation={"version": 1})
+        self.assertEqual(stage_gate.RUN, stage_gate.enter(restored_branch, "plan_task"))
+        self.assertFalse(stage_gate.drain(restored_branch))
+
         # 2. Validation-first joint assignment goes straight to tester and skips plan_task and builder.
         self.setUp()
         val_token = self._prepare_joint_approval(body(), kind="validate", paths=[])
@@ -536,6 +551,23 @@ class ApprovalAssignmentAndPreflightInvariantTests(unittest.TestCase):
         restarted_val["next_stage"] = "plan_task"
         self.assertTrue(stage_gate.drain(restarted_val, after="finalize_plan"))
         self.assertEqual("tester", restarted_val["next_stage"])
+
+        between_milestones = copy.deepcopy(self.state)
+        between_milestones.pop("current_task", None)
+        between_milestones.update(phase="EXECUTING", next_stage="plan_task")
+        self.assertEqual(stage_gate.RUN, stage_gate.enter(between_milestones, "plan_task"))
+        self.assertFalse(stage_gate.drain(between_milestones))
+
+        # 3. A state already positioned at plan_task with an unapproved draft (not crossing out of planning)
+        # neither queues goal_approval nor alters next_stage, leaving deferred preflight and execution_guard intact.
+        unapproved_at_plan_task = copy.deepcopy(self.state)
+        unapproved_at_plan_task["goal_contract"]["approval_status"] = "draft"
+        unapproved_at_plan_task["goal_contract"]["approval_event"] = None
+        unapproved_at_plan_task.update(status="RUNNING", phase="EXECUTING", next_stage="plan_task")
+        queued: list[bool] = []
+        self.assertFalse(stage_gate.drain(unapproved_at_plan_task, queue_approval=lambda *_a: queued.append(True)))
+        self.assertEqual([], queued)
+        self.assertEqual("plan_task", unapproved_at_plan_task["next_stage"])
 
     def test_build_loop_drains_entry_skips_before_checkout_lock_model_preflight_or_iteration_increment(self):
         # Hard Invariant #1: an un-drained fast-lane state entering build_loop.run drains 3..5 -> AWAITING_GOAL_APPROVAL
