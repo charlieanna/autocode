@@ -1429,6 +1429,129 @@ class SourceBindingTests(unittest.TestCase):
         self.assertIn("changed before observation", receipt["source_binding"]["reason"])
         self.assertFalse(intact(receipt, root=evidence))
 
+    def test_retained_observer_runtime_does_not_shadow_or_leak_probe_module_names(self):
+        # The retained observer runs from <evidence>/<label>.source-runtime inside <workspace>/.autocode/runs/...
+        # and imports PROBE_FILES at startup (#4587). Neither its script sys.path[0] nor its pre-imported modules
+        # may answer for the project's own imports of those module names.
+        command = f"{sys.executable} -m unittest -v tests.test_app"
+        framework = test_framework.Framework("unittest", command, python=sys.executable)
+
+        self.write(
+            self.tree,
+            {
+                "tools/autocode_python_tests.py": "VALUE = 'tree-python-tests'\n",
+                "tools/autocode_source_probe.py": "PROBE = 'tree-source-probe'\n",
+                "tests/__init__.py": "",
+                "tests/test_app.py": (
+                    "import sys\nimport unittest\nfrom pathlib import Path\n"
+                    "sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))\n"
+                    "import autocode_python_tests\n"
+                    "import autocode_source_probe\n\n"
+                    "class App(unittest.TestCase):\n"
+                    "    def test_values(self):\n"
+                    "        self.assertEqual('tree-python-tests', autocode_python_tests.VALUE)\n"
+                    "        self.assertEqual('tree-source-probe', autocode_source_probe.PROBE)\n"
+                ),
+            },
+        )
+        evidence_one = self.workspace / ".autocode/runs/run-1/acceptance-proof"
+        with mock.patch.dict(os.environ, {"PYTHONPATH": ""}):
+            observed = verify.run_suite(
+                framework,
+                command,
+                self.tree,
+                evidence_one,
+                "scratch-tests",
+                timeout=60,
+                source_workspace=self.workspace,
+            )
+        self.assertEqual(0, observed["exit_code"], observed["tail"])
+        self.assertEqual("established", observed["source_binding"]["status"], observed["source_binding"])
+        module_paths = {
+            row.get("name"): row.get("path")
+            for row in observed["source_binding"]["observations"]
+            if row.get("kind") == "python_module"
+        }
+        self.assertEqual(str(self.tree / "tools/autocode_python_tests.py"), module_paths.get("autocode_python_tests"))
+        self.assertEqual(str(self.tree / "tools/autocode_source_probe.py"), module_paths.get("autocode_source_probe"))
+
+        self.write(
+            self.tree,
+            {
+                "tests/__init__.py": "",
+                "tests/test_app.py": (
+                    "import sys\nimport unittest\nfrom pathlib import Path\n"
+                    "TOOLS = str(Path(__file__).resolve().parents[1] / 'tools')\n"
+                    "if TOOLS not in sys.path:\n"
+                    "    sys.path.insert(0, TOOLS)\n"
+                    "import autocode_python_tests\n"
+                    "import autocode_source_probe\n\n"
+                    "class App(unittest.TestCase):\n"
+                    "    def test_values(self):\n"
+                    "        self.assertEqual('tree-python-tests', autocode_python_tests.VALUE)\n"
+                    "        self.assertEqual('tree-source-probe', autocode_source_probe.PROBE)\n"
+                ),
+            },
+        )
+        evidence_two = self.workspace / ".autocode/runs/run-2/acceptance-proof"
+        with mock.patch.dict(os.environ, {"PYTHONPATH": ""}):
+            unobserved = verify.run_suite(
+                framework,
+                command,
+                self.tree,
+                evidence_two,
+                "scratch-tests",
+                timeout=60,
+                source_workspace=self.workspace,
+            )
+        self.assertEqual(0, unobserved["exit_code"], unobserved["tail"])
+        self.assertEqual(
+            source_binding.UNOBSERVED, unobserved["source_binding"]["status"], unobserved["source_binding"]
+        )
+        self.assertEqual([], source_binding.reasons({"candidate": unobserved}))
+        self.assertFalse(
+            any(
+                ".source-runtime" in str(row.get("path") or "") for row in unobserved["source_binding"]["observations"]
+            ),
+            unobserved["source_binding"],
+        )
+
+        shutil.rmtree(self.tree / "tools")
+        self.write(
+            self.workspace,
+            {
+                "autocode_python_tests.py": "VALUE = 'live-python-tests'\n",
+                "autocode_source_probe.py": "PROBE = 'live-source-probe'\n",
+            },
+        )
+        self.write(
+            self.tree,
+            {
+                "tests/__init__.py": "",
+                "tests/test_app.py": (
+                    "import unittest\n"
+                    "import autocode_python_tests\n\n"
+                    "class App(unittest.TestCase):\n"
+                    "    def test_live(self):\n"
+                    "        self.assertEqual('live-python-tests', autocode_python_tests.VALUE)\n"
+                ),
+            },
+        )
+        evidence_three = self.workspace / ".autocode/runs/run-3/acceptance-proof"
+        with mock.patch.dict(os.environ, {"PYTHONPATH": str(self.workspace)}):
+            leaked = verify.run_suite(
+                framework,
+                command,
+                self.tree,
+                evidence_three,
+                "scratch-tests",
+                timeout=60,
+                source_workspace=self.workspace,
+            )
+        self.assertEqual(0, leaked["exit_code"], leaked["tail"])
+        self.assertEqual("unverified", leaked["source_binding"]["status"], leaked["source_binding"])
+        self.assertIn(str(self.workspace / "autocode_python_tests.py"), leaked["source_binding"]["reason"])
+
     def test_direct_live_workspace_reference_is_unverified(self):
         self.write(
             self.tree,

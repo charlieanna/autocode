@@ -1250,6 +1250,19 @@ def _python(request):
         dependencies, request.get("observer_root"), workspace=request.get("workspace")
     )
     observations.extend(startup_observations)
+    # Launching the probe by script path prepends its own directory (such as <label>.source-runtime) at
+    # sys.path[0] and pre-imports PROBE_FILES into sys.modules (#4587). Strip both before simulating the target.
+    probe_dir = Path(__file__).resolve().parent
+    if not sys.flags.safe_path and sys.path and Path(sys.path[0]).resolve() == probe_dir:
+        sys.path.pop(0)
+    for loaded_name, loaded_module in list(sys.modules.items()):
+        loaded_file = getattr(loaded_module, "__file__", None)
+        if (
+            loaded_name != "__main__"
+            and isinstance(loaded_file, str)
+            and Path(loaded_file).resolve().parent == probe_dir
+        ):
+            del sys.modules[loaded_name]
     queue, seen = [], set()
     observed_contexts = set()
     context_targets = {}
