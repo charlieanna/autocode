@@ -9,6 +9,17 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ## [Unreleased]
 
+### Changed
+
+- **9-stage spine with deterministic boundary-persisted skip checks (#4552).** Forward stage transitions now
+  advance through one 9-stage spine (`tools/autocode_stage_gate.py`), recording `stage_skips` and queuing
+  exact-token goal approval at the Stage 5 -> Stage 6 boundary before `state.json` is persisted so clients
+  never observe an intermediate skipped `next_stage`. Preserves guarded combined/final-only routing and
+  targeted Tester consultations, keeps direct Q&A and `--plan-only` terminal completion while recording
+  remaining spine skips with accurate provenance, preserves joint-approval assignments (including carried
+  milestones and validation-first tasks) across restarts, and drains entry skips in `autocode_build_loop`
+  before worktree moves, checkout locks, and model route probes.
+
 ### Added
 
 - **A combined-review run says which call did the validation (#4552, PR 1).** With `--review-routing combined`, the

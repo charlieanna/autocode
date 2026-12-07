@@ -87,6 +87,7 @@ try:
     from .. import autocode_scope_question as scope_question
     from .. import autocode_source_trace as source_trace
     from .. import autocode_stage_context as stage_context
+    from .. import autocode_stage_gate as stage_gate
     from .. import autocode_stuck_job as stuck_job
     from .. import autocode_support as s
     from .. import autocode_task_authority as task_authority
@@ -131,6 +132,7 @@ except ImportError:
     import autocode_scope_question as scope_question
     import autocode_source_trace as source_trace
     import autocode_stage_context as stage_context
+    import autocode_stage_gate as stage_gate
     import autocode_stuck_job as stuck_job
     import autocode_support as s
     import autocode_task_authority as task_authority
@@ -2147,7 +2149,7 @@ def after_challenge(state: RunState, value, record):
             record,
             changes=value.get("risk_observation_changes") or [],
         )
-        lifecycle.install_draft(state, body, origin="adaptive_review_approval", record=record)
+        lifecycle.install_draft(state, body, origin="adaptive_review_approval", record=record, defer_approval=True)
     except brief_acceptance.ObservationProposalError:
         # The Reviewer owns these proposals. Let the ordinary bounded report-repair path correct them;
         # sending this to the Planner repeats work without giving it authority to fix the review.
@@ -2165,11 +2167,29 @@ def after_challenge(state: RunState, value, record):
             return
         state["next_stage"] = "revise_plan"
         return
+    if not ((state.get("status") == "RUNNING" and state.get("next_stage") == "revise_plan") or goals.approved(state)):
+        return
     planning = state["planning"]
-    planning["final_token"] = goals.token(state["goal_contract"])
     planning["adaptive"].update(
         approved_at=f"review_plan#{planning['adaptive']['challenges']}", final_stage="review_plan"
     )
+    if goals.approved(state):
+        for prev, skipped_stage in (("review_plan", "revise_plan"), ("revise_plan", "finalize_plan")):
+            dec = stage_gate.enter(state, skipped_stage)
+            if dec.kind == "skip":
+                stage_gate.record_skip(
+                    state, stage=skipped_stage, after=prev, reason=dec.reason or "", covered_by=dec.covered_by
+                )
+    else:
+        stage_gate.drain(
+            state,
+            after="review_plan",
+            record=record,
+            queue_approval=lambda current, rec: lifecycle.queue_goal_approval(
+                current, rec, origin="adaptive_review_approval"
+            ),
+        )
+    planning["final_token"] = goals.token(state["goal_contract"])
 
 
 def escalate_planner(state: RunState, value):

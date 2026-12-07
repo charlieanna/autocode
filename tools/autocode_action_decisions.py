@@ -51,6 +51,7 @@ try:
     from . import autocode_run_finder as run_finder
     from . import autocode_run_records as records
     from . import autocode_source_scope as source_scope
+    from . import autocode_stage_gate as stage_gate
     from . import autocode_support as support
     from . import autopilot
     from .autocode_action_resolver import OPERATIONAL_NOT_ANSWER
@@ -82,6 +83,7 @@ except ImportError:
     import autocode_run_finder as run_finder
     import autocode_run_records as records
     import autocode_source_scope as source_scope
+    import autocode_stage_gate as stage_gate
     import autocode_support as support
     import autopilot
     from autocode_action_resolver import OPERATIONAL_NOT_ANSWER
@@ -450,6 +452,8 @@ def apply_user_action(runner, args, parser, state: RunState, state_path, run_dir
                 getattr(runner, "approve_goal", lifecycle.approve)(candidate, args.approve_goal)
             changeset_barrier.approve(candidate, args.approve_goal, getattr(args, "changeset_token", None))
             plan_only.accept(candidate)  # a plan-only run ends at the plan it accepted; nothing is built
+            if plan_only.owns(candidate):
+                stage_gate.record_terminal_skips(candidate, from_stage="plan_task")
         for criterion in args.approve_review:
             goals.approve_review(
                 candidate,

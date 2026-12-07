@@ -22,10 +22,12 @@ try:
     from . import autocode_plan_defects as plan_defects
     from . import autocode_plan_revision_scope as revision_scope
     from . import autocode_roles as role_names
+    from . import autocode_stage_gate as stage_gate
 except ImportError:
     import autocode_plan_defects as plan_defects
     import autocode_plan_revision_scope as revision_scope
     import autocode_roles as role_names
+    import autocode_stage_gate as stage_gate
 
 
 def planning_inputs(state: RunState):
@@ -202,6 +204,7 @@ def new_cycle(state: RunState, *, new_turn=False):
     archived = state.get("planning")
     if archived:
         state.setdefault("planning_history", []).append(copy.deepcopy(archived))
+    stage_gate.drop_skips(state, stage_gate.PLANNING_SKIP_STAGES)
     state["planning"] = {"plan_review_calls": 0, "reports": {}, "final_token": None}
     settings = state.get("settings") or {}
     if (

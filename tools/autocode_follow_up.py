@@ -214,6 +214,7 @@ def accept(state: RunState, text: str, workspace, now: str, *, outer_context: st
     task_archive.archive_current(state)
     # A completed human turn has its own default review allowance. Historical
     # charges remain archived; explicit run-wide limits and cumulative usage stay.
+    state.pop("stage_skips", None)
     planning_cycle.new_cycle(state, new_turn=True)
     if workflows.requirements_first(state):
         # Every turn starts at Requirements, which names the next job from the new message and the

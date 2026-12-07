@@ -34,6 +34,7 @@ try:
     from . import autocode_review_routing as review_routing
     from . import autocode_roles as roles
     from . import autocode_run_status as run_status
+    from . import autocode_stage_gate as stage_gate
     from . import autocode_support as support
 except ImportError:
     import autocode_acceptance_test_repair as acceptance_test_repair
@@ -48,6 +49,7 @@ except ImportError:
     import autocode_review_routing as review_routing
     import autocode_roles as roles
     import autocode_run_status as run_status
+    import autocode_stage_gate as stage_gate
     import autocode_support as support
 
 MODE = "glm_first_v1"
@@ -149,21 +151,24 @@ def review_stage(state: RunState):
 
 
 def builder_review_stage(state: RunState):
-    """The stage the Builder's exit hands its work to: ``review_stage``, and where that is ``review_checkpoint``
-    the Tester's skip saved in ``stage_skips``, once per stage. The checkpoint does the Tester's job in its one
-    call; a ``tester`` launch that follows (a targeted consultation) is shown over the record."""
+    """The stage the Builder's exit hands its work to: ``tester`` drained through ``stage_gate`` (#4552)."""
     stage = review_stage(state)
-    if stage == "review_checkpoint":
-        state["stage_skips"] = [
-            *(entry for entry in state.get("stage_skips") or [] if entry["stage"] != "tester"),
-            {
-                "stage": "tester",
-                "after": "builder",
-                "reason": "combined review: review_checkpoint does the Tester job in one call, so no separate Tester launch",
-                "covered_by": ["review_checkpoint", "runner:regression_proof"],
-            },
-        ]
-    return stage
+    if stage == "builder":
+        return stage
+    prev_status = state.get("status")
+    state["next_stage"] = "tester"
+    if prev_status == "RUNNING":
+        stage_gate.drain(state, after="builder", review_stage=lambda _: stage, from_builder=True)
+    elif stage == "review_checkpoint":
+        stage_gate.record_skip(
+            state,
+            stage="tester",
+            after="builder",
+            reason=stage_gate.COMBINED_TESTER_REASON,
+            covered_by=("review_checkpoint", "runner:regression_proof"),
+        )
+        state["next_stage"] = "review_checkpoint"
+    return state["next_stage"]
 
 
 def activate_final(state: RunState, *, approval_source):
@@ -403,6 +408,7 @@ def rollback(state: RunState):
     if not enabled(state):
         return
     old = state["settings"].pop("workflow")
+    stage_gate.drop_skips(state, ("tester",))
     state.setdefault("configuration_changes", []).append(
         {"at": support.now(), "reason": "Explicit rollback to legacy Validator routing", "previous_workflow": old}
     )

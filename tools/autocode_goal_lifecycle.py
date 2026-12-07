@@ -28,6 +28,7 @@ try:
     from . import autocode_review_only as review_only
     from . import autocode_roles as roles
     from . import autocode_source_scope as source_scope
+    from . import autocode_stage_gate as stage_gate
     from . import autocode_stop_kinds as stop_kinds
     from . import autocode_task_archive as task_archive
     from . import autocode_technical_questions as technical_questions
@@ -46,6 +47,7 @@ except ImportError:
     import autocode_review_only as review_only
     import autocode_roles as roles
     import autocode_source_scope as source_scope
+    import autocode_stage_gate as stage_gate
     import autocode_stop_kinds as stop_kinds
     import autocode_task_archive as task_archive
     import autocode_technical_questions as technical_questions
@@ -517,7 +519,65 @@ def run_requirements(state: RunState) -> list[dict]:
     return [row for row in [*handoff, *adaptive.feedback_requirements(state)] if isinstance(row, dict)]
 
 
-def install_draft(state: RunState, body, *, origin, allow_legacy=False, changes=None, record=None, queue_human=True):
+def queue_goal_approval(
+    state: RunState,
+    record: dict | None = None,
+    *,
+    origin: str = "",
+    questions: list | None = None,
+) -> None:
+    """Queue clarification or exact-token plan approval at the planning-to-execution boundary (#4552)."""
+    record = record or {}
+    if questions is None:
+        questions = list(((state.get("goal_contract") or {}).get("body") or {}).get("open_blocking_questions") or [])
+    if (
+        not questions
+        and isinstance(state.get("planning"), dict)
+        and isinstance(state.get("goal_contract"), dict)
+        and ((state["planning"].get("adaptive") or {}).get("approved_at"))
+    ):
+        state["planning"]["final_token"] = token(state["goal_contract"])
+    proposed_by = {
+        "stage": record.get("stage") or origin,
+        **{key: record[key] for key in ("output", "source_revision", "task_id") if key in record},
+    }
+    output = record.get("output")
+    evidence = {"hashes": {output: s.file_hash(Path(output))} if output and Path(output).is_file() else {}}
+    human.queue(
+        state,
+        "clarification" if questions else "goal_approval",
+        proposed_by,
+        questions=questions,
+        evidence=evidence,
+        status="WAITING_FOR_USER" if questions else "AWAITING_GOAL_APPROVAL",
+        phase="DISCOVERING" if questions else "AWAITING_GOAL_APPROVAL",
+        next_stage=("requirements" if roles.planning_flow(state) == "v2" else "draft_plan")
+        if questions
+        else "plan_task",
+    )
+
+
+def drain_planning(state: RunState, stage: str, record: dict | None = None) -> bool:
+    """Drain skipped planning spine stages and queue goal approval at the Stage 5 -> Stage 6 gate."""
+    return stage_gate.drain(
+        state,
+        after=stage,
+        record=record,
+        queue_approval=lambda current, rec: queue_goal_approval(current, rec, origin=stage),
+    )
+
+
+def install_draft(
+    state: RunState,
+    body,
+    *,
+    origin,
+    allow_legacy=False,
+    changes=None,
+    record=None,
+    queue_human=True,
+    defer_approval=False,
+):
     # On the auto lane the Planner's first complete draft picks the lane; a fast one discloses the combined review.
     # A first task listing a criterion by the plan's own wording lists it by its id.
     body, _ = criteria_wording.name_initial_task(body)
@@ -691,25 +751,11 @@ def install_draft(state: RunState, body, *, origin, allow_legacy=False, changes=
         return
     if not questions and _retain_equivalent_approval(state, origin, record):
         return
-    record = record or {}
-    proposed_by = {
-        "stage": record.get("stage") or origin,
-        **{key: record[key] for key in ("output", "source_revision", "task_id") if key in record},
-    }
-    output = record.get("output")
-    evidence = {"hashes": {output: s.file_hash(Path(output))} if output and Path(output).is_file() else {}}
-    human.queue(
-        state,
-        "clarification" if questions else "goal_approval",
-        proposed_by,
-        questions=questions,
-        evidence=evidence,
-        status="WAITING_FOR_USER" if questions else "AWAITING_GOAL_APPROVAL",
-        phase="DISCOVERING" if questions else "AWAITING_GOAL_APPROVAL",
-        next_stage=("requirements" if roles.planning_flow(state) == "v2" else "draft_plan")
-        if questions
-        else "plan_task",
-    )
+    if not questions and defer_approval and origin in ("adaptive_review_approval", "finalize_plan"):
+        next_stage = "revise_plan" if origin == "adaptive_review_approval" else "plan_task"
+        state.update({"status": "RUNNING", "phase": "PLANNING", "next_stage": next_stage, "pending_questions": []})
+        return
+    queue_goal_approval(state, record, origin=origin, questions=questions)
 
 
 def apply_resolver_recommendation(state: RunState, *, run_dir=None):
@@ -1381,12 +1427,9 @@ def _seal_and_assign_approved_goal(
         carried = checkpoints.carryforward.carry(state, current)
     if joint:
         if contract["body"]["initial_task"]["milestone_id"] in carried:
-            state.update(
-                {
-                    "next_stage": "review_completion",
-                    "next_action": "Preserve carried milestones; assign unfinished work or final integration validation",
-                }
-            )
+            contract["approval_dispatch"] = {"target_stage": "review_completion", "mode": "carried_milestone"}
+            state["next_action"] = "Preserve carried milestones; assign unfinished work or final integration validation"
+            stage_gate.drain(state, after="finalize_plan")
             recovery_context.revision_approved(state)
             return
         decision = initial_decision(contract["body"])
@@ -1396,16 +1439,19 @@ def _seal_and_assign_approved_goal(
             from . import autocode_dispatch as dispatch
         except ImportError:
             import autocode_dispatch as dispatch
-        state.update(
-            {
-                "next_action": decision["next_objective"],
-                "next_stage": "tester"
-                if kind == "validate"
-                else "builder"
-                if progressive_state.enabled(state)
-                else dispatch.build_stage(state),
-            }
+        target = (
+            "tester"
+            if kind == "validate"
+            else "builder"
+            if progressive_state.enabled(state)
+            else dispatch.build_stage(state)
         )
+        contract["approval_dispatch"] = {
+            "target_stage": target,
+            "mode": "validate" if kind == "validate" else "implement",
+        }
+        state["next_action"] = decision["next_objective"]
+        stage_gate.drain(state, after="finalize_plan")
         record_decision(state, decision)
     recovery_context.revision_approved(state)
 

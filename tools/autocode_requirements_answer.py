@@ -29,10 +29,12 @@ try:
     from . import autocode_discussion_answer as discussion_answer
     from . import autocode_discussion_scope as discussion_scope
     from . import autocode_run_status as run_status
+    from . import autocode_stage_gate as stage_gate
 except ImportError:
     import autocode_discussion_answer as discussion_answer
     import autocode_discussion_scope as discussion_scope
     import autocode_run_status as run_status
+    import autocode_stage_gate as stage_gate
 
 STAGE = "requirements_gather"
 
@@ -195,6 +197,7 @@ def answer_from_requirements(state: RunState, report: dict, record: dict) -> Non
         "answered_by": STAGE,
     }
     run_status.complete(state, completed_at=dt.datetime.now(dt.UTC).isoformat())
+    stage_gate.record_terminal_skips(state, from_stage="draft_plan")
 
 
 def owns(state: RunState) -> bool:

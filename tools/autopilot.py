@@ -429,7 +429,10 @@ def _bind_plan(state: RunState, value, origin, record):
             sealed,
             changes=value.get("risk_observation_changes") or [],
         )
-    lifecycle.install_draft(state, body, origin=origin, changes=value.get("contract_changes") or [], record=record)
+    changes = value.get("contract_changes") or []
+    lifecycle.install_draft(
+        state, body, origin=origin, changes=changes, record=record, defer_approval=(origin == "finalize_plan")
+    )
 
 
 def apply_planning(state: RunState, stage, value, record, *, run_dir=None):
@@ -619,6 +622,7 @@ def apply_planning(state: RunState, stage, value, record, *, run_dir=None):
         if not value["contract"]["open_blocking_questions"] and "initial_task" not in value["contract"]:
             raise ValueError("Final plan needs an initial_task so approval does not spend another Plan Reviewer call")
         _bind_plan(state, value, stage, record)
+        lifecycle.drain_planning(state, stage, record)
         planning_unit.stamp_final_token(state, unresolved)
     # Adaptive approval can replace the planning record with its validated candidate.
     state["planning"]["reports"][stage] = {"report": copy.deepcopy(value), "output": record["output"]}
@@ -629,8 +633,8 @@ def apply_planning_result(state: RunState, stage, value, record, *, run_dir=None
     if planning_unit.is_planning(state, stage):
         apply_planning(state, stage, value, record, run_dir=run_dir)
         requirements_observations.seal_plan(state, record)
-        # A small, clear first draft on the fast lane goes to the person without a Plan Reviewer call.
-        fast_lane.after_draft(state, stage, record, queue=human.queue)
+        fast_lane.evaluate_draft(state, stage)
+        lifecycle.drain_planning(state, stage, record)
         return
     schema = support.read(Path(record["schema"])) if record.get("schema") else goals.DISCOVERY_SCHEMA
     support.validate_schema(value, schema)
@@ -688,12 +692,13 @@ def apply_build_result(runtime, state: RunState, value, record, workspace, run_d
     support.evidence_hashes(
         support.implementation_evidence_paths(value["evidence_refs"], record["events"]), workspace, run_dir
     )
+    workflow.guard(state)
     state.update(
         {
             "implementation": {**value, "source_revision": record.get("source_revision"), "workspace": str(workspace)},
             "changed_files": record["changed_files"],
             "source_snapshot": record["after_ref"],
-            "next_stage": workflow.review_stage(state),
+            "next_stage": "tester",
             "diff_ref": record.get("diff_ref"),
         }
     )
@@ -753,7 +758,7 @@ def apply_build_result(runtime, state: RunState, value, record, workspace, run_d
         )
     else:
         state["no_progress_batches"] = 0
-    workflow.builder_review_stage(state)
+    state["next_stage"] = workflow.builder_review_stage(state)
     if workflow.final_only(state):
         workflow.apply_implementation(runtime, state, value, record, workspace, run_dir)
 

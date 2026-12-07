@@ -2707,20 +2707,24 @@ passed over, placed after the stage that decided it:
 
 The skips shown today are:
 
-- the Planner's revision (`revise_plan`) and the final plan review (`finalize_plan`), when the Plan
-  Reviewer approved the draft at a first-style review (`planning_depth.approved_early`);
-- every stage after Requirements, when Requirements answered a discussion itself and the run finished
-  on that answer;
+- the Plan Reviewer (`review_plan`), the Planner's revision (`revise_plan`) and the final plan review
+  (`finalize_plan`) on a qualifying fast-lane or auto-lane first draft, or `revise_plan` and `finalize_plan`
+  when the Plan Reviewer approved the draft at a first-style review (`planning_depth.approved_early`);
+- every remaining spine stage (`draft_plan` through `review_completion`) when Requirements answered a
+  discussion itself and the run finished on that answer, credited to `requirements_gather`;
+- `plan_task` through `review_completion` when a `--plan-only` run ended at the accepted plan, credited to
+  `person:approve_goal`, or `plan_task` (plus `builder` on a validation-first task, and `builder` and `tester`
+  when the initial milestone was carried forward) when joint-plan approval assigned execution directly;
 - the Planner's draft (`draft_plan`) on a saved compact bug-fix run (`stage_policy`);
 - the Tester (`tester`) on a combined-review run (`--review-routing combined`): as the Builder hands its
   work to `review_checkpoint`, which does the Tester's job in one call, the runner saves this skip in the
   run's `stage_skips` record, covered by `review_checkpoint` and `runner:regression_proof`. The row is
   left out once a real `tester` launch followed, as after the checkpoint asked for a targeted consultation.
 
-The first three are read back from other saved records. The last is the one the runner recorded as a
-skip itself: `stage_skips` is read first, so a run saved by an earlier version keeps its planning skips and
-gains the Tester's skip when its Builder hands off under the current version, and a stage named by both is
-shown once, from the record.
+Current runs record each passed-over spine stage in `stage_skips` (`tools/autocode_stage_gate.py`) at the
+boundary transition that advances past it; `stage_decisions` reads `stage_skips` first and merges per stage
+with the fallback reconstruction for runs saved by earlier versions, showing each stage at most once and
+never showing a stage that launched as skipped.
 
 A stage that launched is never shown as skipped. Whole stages are not reused, so no row says
 `reuse`: reused evidence inside a stage, such as a regression baseline or a report repair's

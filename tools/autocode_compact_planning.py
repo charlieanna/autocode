@@ -26,12 +26,14 @@ try:
     from . import autocode_adaptive_planning as adaptive
     from . import autocode_prompts as prompts
     from . import autocode_run_status as run_status
+    from . import autocode_stage_gate as stage_gate
     from . import autocode_stage_policy as stage_policy
     from . import autocode_workflows as workflows
 except ImportError:
     import autocode_adaptive_planning as adaptive
     import autocode_prompts as prompts
     import autocode_run_status as run_status
+    import autocode_stage_gate as stage_gate
     import autocode_stage_policy as stage_policy
     import autocode_workflows as workflows
 
@@ -109,4 +111,5 @@ def fall_back(state: RunState, reason: str) -> None:
         planning["plan_review_calls"] -= 1
         refunded = True
     stage_policy.fall_back(state, stage="review_plan", reason=reason, review_call_refunded=refunded)
+    stage_gate.drop_skips(state, ("draft_plan",))
     run_status.running(state, "PLANNING", next_stage=workflows.planner_stage(state))

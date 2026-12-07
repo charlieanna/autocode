@@ -14,9 +14,9 @@ discussion itself, so nothing is planned or built; a saved compact bug-fix run l
   that decided it.
 
 A skip comes from one of two saved sources, read in this order: the record the runner wrote as it passed the
-stage over (``stage_skips``: the Tester on a combined-review run, whose job ``review_checkpoint`` does in one
-call), then the planning, question and plan-only decisions ``_skips`` reconstructs for a run saved before that
-record existed. A stage in both is shown once, from the record, and a stage that later launched is shown as run.
+stage over on the 9-stage spine (``stage_skips``, written by ``autocode_stage_gate``), then the planning,
+question and plan-only decisions ``_skips`` reconstructs for a run saved before that record existed. A stage in
+both is shown once, from the record, and a stage that later launched is shown as run.
 
 A copy of saved decisions, never a recomputation and never a new one: it changes no stage, grants nothing, and
 a decision the run did not save is not shown. Whole stages are not reused today, so no row says ``reuse``;

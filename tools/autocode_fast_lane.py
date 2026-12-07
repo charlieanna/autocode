@@ -48,6 +48,7 @@ try:
     from . import autocode_risk_obligations as risk_obligations
     from . import autocode_roles as role_names
     from . import autocode_source_trace as source_trace
+    from . import autocode_stage_gate as stage_gate
     from . import autocode_util as util
 except ImportError:
     import autocode_adaptive_planning as adaptive
@@ -59,6 +60,7 @@ except ImportError:
     import autocode_risk_obligations as risk_obligations
     import autocode_roles as role_names
     import autocode_source_trace as source_trace
+    import autocode_stage_gate as stage_gate
     import autocode_util as util
 
 FLAG = "--fast-lane"
@@ -174,11 +176,11 @@ def decide(state: RunState, body: dict) -> dict:
     return decision
 
 
-def after_draft(state: RunState, stage, record, *, queue) -> dict | None:
-    """After the Planner's draft is installed: send a qualifying draft to the person, and record the decision.
+def evaluate_draft(state: RunState, stage) -> dict | None:
+    """Evaluate first-draft fast-lane eligibility and record the pure planning decision (#4552).
 
-    ``queue`` is autocode_resolver_human.queue. Returns the decision, or None when the fast lane does not apply
-    (another stage, a run without the lane, a draft that waits on questions or is not headed for review).
+    Leaves ``next_stage`` at ``review_plan`` so ``stage_gate.drain`` advances ``review_plan -> revise_plan ->
+    finalize_plan`` and queues ``AWAITING_GOAL_APPROVAL`` at the single Stage 5 -> Stage 6 boundary.
     """
     chosen = enabled(state)
     if stage != STAGE or not (chosen or auto_lane.lane(state) == auto_lane.FAST):
@@ -226,22 +228,38 @@ def after_draft(state: RunState, stage, record, *, queue) -> dict | None:
         "review_limit": planning.get("review_call_limit"),
     }
     planning["final_token"] = goals.token(contract)
-    output = record.get("output")
-    evidence = {"hashes": {output: util.file_hash(Path(output))} if output and Path(output).is_file() else {}}
-    proposed_by = {
-        "stage": record.get("stage") or STAGE,
-        **{key: record[key] for key in ("output", "source_revision", "task_id") if key in record},
-    }
-    queue(
-        state,
-        "goal_approval",
-        proposed_by,
-        questions=[],
-        evidence=evidence,
-        status="AWAITING_GOAL_APPROVAL",
-        phase="AWAITING_GOAL_APPROVAL",
-        next_stage="plan_task",
-    )
+    return decision
+
+
+def after_draft(state: RunState, stage, record, *, queue) -> dict | None:
+    """After the Planner's draft is installed: evaluate fast-lane eligibility and drain Stages 3..5 to approval."""
+    decision = evaluate_draft(state, stage)
+    if not decision or not decision["skip_plan_review"]:
+        return decision
+
+    def _queue_approval(current: RunState, rec: dict | None) -> None:
+        rec = rec or {}
+        output = rec.get("output")
+        evidence = {"hashes": {output: util.file_hash(Path(output))} if output and Path(output).is_file() else {}}
+        proposed_by = {
+            "stage": rec.get("stage") or STAGE,
+            **{key: rec[key] for key in ("output", "source_revision", "task_id") if key in rec},
+        }
+        queue(
+            current,
+            "goal_approval",
+            proposed_by,
+            questions=[],
+            evidence=evidence,
+            status="AWAITING_GOAL_APPROVAL",
+            phase="AWAITING_GOAL_APPROVAL",
+            next_stage="plan_task",
+        )
+
+    if state.get("status") == "RUNNING":
+        stage_gate.drain(state, after=STAGE, record=record, queue_approval=_queue_approval)
+    else:
+        _queue_approval(state, record)
     return decision
 
 

@@ -398,9 +398,8 @@ class RunState(TypedDict, total=False):
     # provider_launch freezes optional execution_identity per attempt; usage exposes
     # the bounded facts and qualify_routes records them without legacy backfill.
     stages: list  # runner's saved dict records; optional data metadata: StageObservationMetadata
-    # Stages the runner itself passed over, one {stage, after, reason, covered_by} each: written only where the
-    # Builder's exit hands its work to review_checkpoint (autocode_workflow.builder_review_stage), read only by
-    # autocode_stage_decisions.view beside the skips it reconstructs. A run saved before it existed has none.
+    # Stages the runner passed over across the 9-stage spine, one {stage, after, reason, covered_by} each:
+    # written by autocode_stage_gate, read only by autocode_stage_decisions.view beside reconstructed legacy skips.
     stage_skips: list[dict]
     active_stage: dict | None  # the in-flight stage record
     # configure writes settings.allowed_models_by_backend: dict[str, list[str] | None],

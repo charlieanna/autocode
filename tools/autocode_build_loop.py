@@ -34,6 +34,7 @@ try:
     from . import autocode_dispatch as dispatch
     from . import autocode_early_baseline as early_baseline
     from . import autocode_efficiency as efficiency
+    from . import autocode_goal_lifecycle as lifecycle
     from . import autocode_interventions as interventions
     from . import autocode_launch_inputs as launch_inputs
     from . import autocode_milestones as milestones
@@ -51,6 +52,7 @@ try:
     from . import autocode_runner_readiness as runner_readiness
     from . import autocode_setup_check_retry as setup_check_retry
     from . import autocode_skip_requirements as skip_requirements
+    from . import autocode_stage_gate as stage_gate
     from . import autocode_storage_budget as storage_budget
     from . import autocode_support as support
     from . import autocode_tool_admission as tool_admission
@@ -76,6 +78,7 @@ except ImportError:
     import autocode_dispatch as dispatch
     import autocode_early_baseline as early_baseline
     import autocode_efficiency as efficiency
+    import autocode_goal_lifecycle as lifecycle
     import autocode_interventions as interventions
     import autocode_launch_inputs as launch_inputs
     import autocode_milestones as milestones
@@ -93,6 +96,7 @@ except ImportError:
     import autocode_runner_readiness as runner_readiness
     import autocode_setup_check_retry as setup_check_retry
     import autocode_skip_requirements as skip_requirements
+    import autocode_stage_gate as stage_gate
     import autocode_storage_budget as storage_budget
     import autocode_support as support
     import autocode_tool_admission as tool_admission
@@ -244,7 +248,59 @@ def run(runner, args, state: RunState, state_path, run_dir, workspace, *, checko
         if reason := storage_budget.dispatch_refusal(workspace, run_dir):
             raise support.Paused("PAUSED_TASK_PREFLIGHT", reason)
 
+    def after_code_stage(current, stage, _record):
+        if current.get("status") in ("PAUSED_MILESTONE_BUDGET", "PAUSED_MILESTONE_TIME_LIMIT"):
+            autopilot.decision_routes.resume_extended_continue(runner, current, run_dir, workspace)
+        print(
+            f"{stage}: saved; next={current['next_stage']}; status={current['status']}",
+            flush=True,
+        )
+        autopilot.publish_handoffs(current, run_dir)
+        if milestones.enabled(current):
+            print(milestones.status_line(current), flush=True)
+        consume_boundary(current)
+        resolver_runtime.boundary(runner, current, run_dir, workspace)
+        if skip_requirements.settle(runner, current, run_dir, native=getattr(runner, "native_calls", None)):
+            runner.write_json(state_path, current)  # an unattended worker's defaults or approval (#1731)
+        if args.chat and current["status"] in ("WAITING_FOR_USER", "AWAITING_GOAL_APPROVAL"):
+            if not runner.chat_checkpoint(current, run_dir):
+                runner.write_json(state_path, current)
+                raise runner.orchestrator.LoopExit(2)
+            runner.write_json(state_path, current)
+        if args.pause_after_stage and current["status"] == "RUNNING":
+            raise support.Paused("PAUSED_REQUESTED", "--pause-after-stage checkpoint reached")
+
+    def drain_spine(current) -> bool:
+        previous_stage = current.get("next_stage")
+        last_record = next(
+            (
+                row
+                for row in reversed(current.get("stages") or [])
+                if isinstance(row, dict) and not row.get("runner_owned") and not row.get("rejected")
+            ),
+            None,
+        )
+        origin = str((last_record or {}).get("stage") or previous_stage or "")
+        if not stage_gate.drain(
+            current,
+            record=last_record,
+            queue_approval=lambda s, rec: lifecycle.queue_goal_approval(s, rec, origin=origin),
+            review_stage=workflow.review_stage,
+        ):
+            return False
+        autopilot.publish_handoffs(current, run_dir)
+        runner.write_json(state_path, current)
+        if current.get("status") != "RUNNING":
+            after_code_stage(current, str(previous_stage or "stage_gate"), None)
+        return True
+
     guard_local(state)
+    try:
+        drained = drain_spine(state)
+    except runner.orchestrator.LoopExit as stopped:
+        return stopped.code
+    if drained and state.get("status") != "RUNNING":
+        return None
     if local_requirements:
         consume_boundary(state)
         if (run_dir / "pause-requested").exists():
@@ -552,28 +608,6 @@ def run(runner, args, state: RunState, state_path, run_dir, workspace, *, checko
             raise
         return record
 
-    def after_code_stage(current, stage, _record):
-        if current.get("status") in ("PAUSED_MILESTONE_BUDGET", "PAUSED_MILESTONE_TIME_LIMIT"):
-            autopilot.decision_routes.resume_extended_continue(runner, current, run_dir, workspace)
-        print(
-            f"{stage}: saved; next={current['next_stage']}; status={current['status']}",
-            flush=True,
-        )
-        autopilot.publish_handoffs(current, run_dir)
-        if milestones.enabled(current):
-            print(milestones.status_line(current), flush=True)
-        consume_boundary(current)
-        resolver_runtime.boundary(runner, current, run_dir, workspace)
-        if skip_requirements.settle(runner, current, run_dir, native=getattr(runner, "native_calls", None)):
-            runner.write_json(state_path, current)  # an unattended worker's defaults or approval (#1731)
-        if args.chat and current["status"] in ("WAITING_FOR_USER", "AWAITING_GOAL_APPROVAL"):
-            if not runner.chat_checkpoint(current, run_dir):
-                runner.write_json(state_path, current)
-                raise runner.orchestrator.LoopExit(2)
-            runner.write_json(state_path, current)
-        if args.pause_after_stage and current["status"] == "RUNNING":
-            raise support.Paused("PAUSED_REQUESTED", "--pause-after-stage checkpoint reached")
-
     # A conversation creates no workspace copies. Defer their storage estimate
     # until planning starts, including a transition within this same invocation.
     if not check_storage(state):
@@ -612,6 +646,8 @@ def run(runner, args, state: RunState, state_path, run_dir, workspace, *, checko
 
     def before_stage(current):
         guard_local(current)
+        if drain_spine(current) and current.get("status") != "RUNNING":
+            return runner.orchestrator.SKIP
         if build_worktree.due(current):
             # Requirements talked with the person in their checkout; the plan is made, reviewed and built in
             # a worktree of its own, so this folder is never written to. The run continues there on its next command.
