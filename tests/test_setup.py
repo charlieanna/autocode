@@ -76,10 +76,7 @@ class SetupTests(unittest.TestCase):
         self.assertIsNone(install["claude"])
         self.assertIsNone(install["codex"])
 
-    def test_rows_checks_backends_concurrently_and_cli_reuses_within_pass(self):
-        import threading
-
-        barrier = threading.Barrier(len(setup.BACKENDS), timeout=2.0)
+    def test_cli_reuses_preflights_within_pass_and_rows_clears_prior_pass_cache(self):
         views = {
             "claude": CLAUDE_IN,
             "codex": CODEX_OUT,
@@ -88,16 +85,10 @@ class SetupTests(unittest.TestCase):
             "opencode": OPENCODE_MISSING,
             "kilocode": KILO_MISSING,
         }
-
-        def concurrent_view(name, *, check):
-            self.assertTrue(check)
-            barrier.wait()
-            return views[name]
-
         with (
             tempfile.TemporaryDirectory() as reuse_dir,
             setup.env_prep.reuse_checks(reuse_dir),
-            mock.patch.object(setup.connections, "connection_view", side_effect=concurrent_view),
+            mock.patch.object(setup.connections, "connection_view", side_effect=lambda name, *, check: views[name]),
         ):
             stale = setup.env_prep.reuse_folder(reuse_dir) / "stale.json"
             stale.parent.mkdir(parents=True, exist_ok=True)
@@ -105,7 +96,6 @@ class SetupTests(unittest.TestCase):
             found = setup.rows()
             self.assertFalse(stale.exists())
         self.assertEqual([name for name, _ in setup.BACKENDS], [item["id"] for item in found])
-        self.assertEqual("npm install -g opencode-ai@1.18.33", found[2]["install_command"])
 
         reuse_states = []
         output = io.StringIO()

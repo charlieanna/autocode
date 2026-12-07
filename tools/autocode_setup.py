@@ -35,8 +35,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
-from contextvars import copy_context
 
 try:
     from . import autocode_agent_clients as agent_clients
@@ -97,27 +95,17 @@ def parser():
     return result
 
 
-def _checked_row(name: str, install: str, read) -> dict:
-    row = dict(read(name, check=True))
-    if row.get("connection_status") == "unavailable" and "not on PATH" in str(row.get("detail")):
-        row["install_command"] = install
-    return row
-
-
 def rows(view=None):
     """Each backend's connection row, checked with its own login listing, plus its install command."""
-    if view is not None or len(BACKENDS) < 2:
-        read = view or connections.connection_view
-        return [_checked_row(name, install, read) for name, install in BACKENDS]
-    if env_prep._reuse is not None:
+    if view is None and env_prep._reuse is not None:
         shutil.rmtree(env_prep._reuse, ignore_errors=True)
-    allowance = len(BACKENDS) * connected_engine.CHECK_TIMEOUT + captured.HELPER_RESERVE
-    with captured.custody.group(timeout=allowance), ThreadPoolExecutor(max_workers=len(BACKENDS)) as pool:
-        pending = [
-            pool.submit(copy_context().run, _checked_row, name, install, connections.connection_view)
-            for name, install in BACKENDS
-        ]
-        return [future.result() for future in pending]
+    found = []
+    for name, install in BACKENDS:
+        row = dict((view or connections.connection_view)(name, check=True))
+        if row.get("connection_status") == "unavailable" and "not on PATH" in str(row.get("detail")):
+            row["install_command"] = install
+        found.append(row)
+    return found
 
 
 def new_runs_use(found, workspace=".", *, choose=None) -> dict | None:

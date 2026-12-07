@@ -691,10 +691,6 @@ def status(env=None):
     handle = None
     try:
         root = _root(env)
-        owner = _GROUP.get()
-        if owner is not None and owner.root == root and current() is None:
-            with owner.mutex:
-                return BLOCKED if owner.failed or owner.closed else None
         if not _private_root(root, create=False):
             return None
         try:
