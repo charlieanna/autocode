@@ -28,6 +28,8 @@ if TYPE_CHECKING:
     from .autocode_run_state import RunState
 
 import argparse
+import contextlib
+import difflib
 import hashlib
 from pathlib import Path
 
@@ -35,6 +37,7 @@ try:
     from . import autocode_acceptance_evidence_repair as evidence_repair
     from . import autocode_acceptance_test_repair as test_repair
     from . import autocode_project_kinds as project_kinds
+    from . import autocode_protected_store as protected_store
     from . import autocode_test_cases as test_cases
     from . import autocode_util as util
     from .autocode_stray_writes import StrayWrites
@@ -42,6 +45,7 @@ except ImportError:
     import autocode_acceptance_evidence_repair as evidence_repair
     import autocode_acceptance_test_repair as test_repair
     import autocode_project_kinds as project_kinds
+    import autocode_protected_store as protected_store
     import autocode_test_cases as test_cases
     import autocode_util as util
     from autocode_stray_writes import StrayWrites
@@ -587,9 +591,39 @@ def kept(archived: bytes, current: bytes | None) -> bool:
     return all(any(line == other for other in lines) for line in archived.splitlines())
 
 
+def _written(state: RunState, workspace) -> dict[str, bytes | None]:
+    """The lines of each protected Tester file the Tester wrote, {path: lines}, without a file it left as it was;
+    None for a file the project did not have, all of whose lines are the Tester's.
+
+    A ``guard:`` case may name a test the project already has, and its receipt then archives the project's own
+    file (#4607). Its original lines are not the Tester's: the original-test gate and the regression proof hold
+    them (autocode_protected_oracles), and a plan may remove or rename one of them (autocode_superseded_tests).
+    Only what the Tester added to, or changed in, the original file is fixed for the Builder.
+    """
+    files = protected(state)
+    record = (state.get("settings") or {}).get("protected_tests") or {}
+    originals = {
+        path
+        for path, value in (record.get("files") or {}).items()
+        if path in files and isinstance(value, dict) and "symlink" not in value
+    }
+    found: dict[str, bytes | None] = {}
+    with protected_store.opened(record, workspace) if originals else contextlib.nullcontext(Path(".")) as root:
+        for path, entry in files.items():
+            if path not in originals or Path(path).name in project_kinds.ALL_TEST_PREREQUISITES:
+                found[path] = None
+                continue
+            old, new = (root / path).read_bytes().splitlines(), Path(entry["archive"]).read_bytes().splitlines()
+            opcodes = difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes()
+            lines = [line for tag, _, _, j1, j2 in opcodes if tag in ("insert", "replace") for line in new[j1:j2]]
+            if lines:
+                found[path] = b"\n".join(lines)
+    return found
+
+
 def edited(state: RunState, patch: bytes) -> list[str]:
     """The Tester's files a parallel batch's patch changes other than by adding lines, sorted."""
-    files, touched = set(protected(state)), set()
+    files, touched = set(_written(state, state.get("workspace") or ".")), set()
     current = None
     for line in (patch or b"").splitlines():
         if line.startswith(b"diff --git "):
@@ -620,13 +654,16 @@ def check_untouched(state: RunState, workspace) -> bool:
     Returns True when the Builder goes again at once (its product work kept, the restored files named in
     its next prompt); after DIRECT_RETRIES such attempts under one contract it rejects the attempt
     (StrayWrites). False when nothing was touched."""
-    changed = []
+    changed, written = [], _written(state, workspace)
     for path, entry in sorted(protected(state).items()):
-        target = Path(workspace) / path
-        archived = Path(entry["archive"]).read_bytes()
-        if sha256(target) == entry["sha256"] or (
-            Path(path).name not in project_kinds.ALL_TEST_PREREQUISITES
-            and kept(archived, target.read_bytes() if target.is_file() else None)
+        target, archived = Path(workspace) / path, Path(entry["archive"]).read_bytes()
+        if (
+            path not in written
+            or sha256(target) == entry["sha256"]
+            or (
+                Path(path).name not in project_kinds.ALL_TEST_PREREQUISITES
+                and kept(written[path] or archived, target.read_bytes() if target.is_file() else None)
+            )
         ):
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -654,7 +691,7 @@ def check_untouched(state: RunState, workspace) -> bool:
 
 def builder_note(state: RunState) -> str:
     """The Builder's prompt line naming the fixed test files; "" when there are none."""
-    files = sorted(protected(state))
+    files = sorted(_written(state, state.get("workspace") or "."))
     if not files:
         return ""
     edits = (state.get(KEY) or {}).get("builder_edits") or []
