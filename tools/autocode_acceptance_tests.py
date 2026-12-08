@@ -31,6 +31,9 @@ import argparse
 import contextlib
 import difflib
 import hashlib
+import shutil
+import subprocess
+import tempfile
 from pathlib import Path
 
 try:
@@ -622,25 +625,44 @@ def _written(state: RunState, workspace) -> dict[str, bytes | None]:
 
 
 def edited(state: RunState, patch: bytes) -> list[str]:
-    """The Tester's files a parallel batch's patch changes other than by adding lines, sorted."""
-    files, touched = set(_written(state, state.get("workspace") or ".")), set()
+    """The Tester's files a parallel batch's patch would change other than by adding lines, sorted.
+
+    Each such file is checked as ``check_untouched`` checks it, on a copy of the workspace's file with the
+    patch applied: a test the patch removes beside the Tester's lines is the project's, not the Tester's. A
+    test prerequisite (Go metadata) is fixed byte for byte, so any line the patch changes in one counts.
+    """
+    workspace = Path(state.get("workspace") or ".")
+    written, files, touched, refused = _written(state, workspace), protected(state), set(), set()
     current = None
     for line in (patch or b"").splitlines():
-        if line.startswith(b"diff --git "):
-            current = line.split(b" b/", 1)[-1].decode(errors="replace")
+        if line.startswith(b"diff --git a/"):
+            old, new = line[len(b"diff --git a/") :].decode(errors="replace").split(" b/", 1)
+            touched |= {path for path in (old, new) if path in written}
+            current = new
         elif (
-            current in files
-            and line.startswith(b"-")
-            and not line.startswith(b"---")
-            or current in files
-            and line.startswith((b"deleted file", b"rename from"))
-            or current in files
+            current in written
             and Path(current).name in project_kinds.ALL_TEST_PREREQUISITES
-            and line.startswith(b"+")
-            and not line.startswith(b"+++")
+            and line.startswith((b"+", b"-"))
+            and not line.startswith((b"+++", b"---"))
         ):
-            touched.add(current)
-    return sorted(touched)
+            refused.add(current)
+    for path in sorted(touched - refused):
+        with tempfile.TemporaryDirectory() as scratch:
+            target = Path(scratch) / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if (workspace / path).is_file():
+                shutil.copyfile(workspace / path, target)
+            applied = subprocess.run(
+                ["git", "apply", "--binary", f"--include={path}", "-"], cwd=scratch, input=patch, capture_output=True
+            )
+            after = target.read_bytes() if applied.returncode == 0 and target.is_file() else None
+        archived = Path(files[path]["archive"]).read_bytes()
+        if Path(path).name in project_kinds.ALL_TEST_PREREQUISITES:
+            if after != archived:
+                refused.add(path)
+        elif not kept(written[path] or archived, after):
+            refused.add(path)
+    return sorted(refused)
 
 
 # Builder attempts that changed a Tester's file and were sent straight back, per contract, before the

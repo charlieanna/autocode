@@ -14,7 +14,6 @@ from unittest import mock
 import autocode_approval_view as approval_view
 import autocode_contract_identity as contracts
 import autocode_pause_category as pause_category
-import autocode_plan_test_suite as plan_test_suite
 import autocode_planning_faults as planning_faults
 import autocode_protected_oracles as guard
 import autocode_regression as regression
@@ -499,26 +498,30 @@ class Retired(unittest.TestCase):
         )
         self.assertIn("Criterion AC2 lists supersedes without a test: verification_method", errors)
 
-    def test_removing_a_test_from_a_file_is_not_removing_the_file(self):
-        # #4604: the live #4601 rerun's Planner was refused three times for this verification sentence.
-        name = "tests/test_shipping.py"
-        for clause in (
-            f"Validator compares {name} with the base commit to confirm only lines 7-8 of {name} were removed.",
-            f"Remove test_large_order_ships_free from `{name}`.",
-            f"{name} keeps test_small_order_pays_fee; test_large_order_ships_free in {name} is deleted.",
-        ):
-            body = {"acceptance_criteria": [{"id": "AC1", "criterion": clause, "verification_method": KEEP}]}
-            with self.subTest(clause=clause):
-                self.assertIsNone(plan_test_suite._deleted_test_problem(self.state, self.project, body))
-        body = {"deliverables": [f"Delete {name}"], "acceptance_criteria": [{"id": "AC1", "verification_method": KEEP}]}
-        refused = plan_test_suite._deleted_test_problem(self.state, self.project, body)
-        self.assertIn(f"removes or moves existing test file {name}", refused)
-        self.assertIn("list them on the criterion that removes or moves the file", refused)
-        body["acceptance_criteria"][0]["supersedes"] = [
-            {"file": name, "test": test}
-            for test in ("test_fifty_dollar_order_pays_standard_fee", "test_small_order_pays_fee", LARGE["test"])
-        ]
-        self.assertIsNone(plan_test_suite._deleted_test_problem(self.state, self.project, body))
+    def test_a_removed_test_the_plan_did_not_list_is_drafted_for_plan_review(self):
+        # The live #4601 rerun's Planner removed the duplicate without listing it; the proof sees it gone.
+        base = subprocess.run(["git", "-C", str(self.project), "rev-parse", "HEAD"], capture_output=True, text=True)
+        self.state.update(base_commit=base.stdout.strip())
+        self.state["settings"]["regression"] = {}
+        self.approve(None, method="guard: test_fifty_dollar_order_pays_standard_fee")
+        skipped = ORIGINAL.replace(
+            "    def test_large_order_ships_free(self):\n",
+            "    @unittest.skip('later')\n    def test_large_order_ships_free(self):\n",
+        )
+        for name, test, drafted in (("removed", TRIMMED, True), ("skipped", skipped, False)):
+            with self.subTest(name):
+                (self.project / "tests" / "test_shipping.py").write_text(test)
+                with mock.patch.object(verify.diff_coverage, "collect", return_value=None):
+                    proof = regression.prove(self.state, self.project, self.run_dir / f"proof-{name}")
+                self.assertEqual(verify.FAIL, proof["verdict"], proof)
+                self.state["regression_proof"] = proof
+                found = correction._removed_tests_proposal(self.state)
+                if not drafted:
+                    self.assertIsNone(found, "a skipped test is still there; its failure stays")
+                    continue
+                self.assertEqual([{"criterion": "AC1", **LARGE}], found["tests"])
+                self.assertEqual([LARGE], found["body"]["acceptance_criteria"][0]["supersedes"])
+                self.assertIn("the change removed this original test", found["changes"][0]["replacement"])
 
     def test_the_regression_proof_does_not_count_the_removed_test_as_lost(self):
         project = Project({"shipping.py": SHIPPING, "tests/__init__.py": "", "tests/test_shipping.py": ORIGINAL})

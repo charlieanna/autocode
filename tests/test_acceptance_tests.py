@@ -1440,6 +1440,7 @@ class RouteTests(unittest.TestCase):
     def test_a_guard_on_an_existing_test_fixes_only_the_testers_own_lines(self):
         # #4607: a guard on TestTable bound the project's whole fee_test.go, so the Builder could not delete
         # the duplicate TestDup beside it; its deletion was put back and the run stopped.
+        import difflib
         from types import SimpleNamespace
 
         import autocode_protected_oracles as protected_oracles
@@ -1467,10 +1468,16 @@ class RouteTests(unittest.TestCase):
                 is_test_path=verify.is_test_path,
                 discover_command=lambda: "go test ./...",
             )
-            removal = (
-                b"diff --git a/fee/fee_test.go b/fee/fee_test.go\n--- a/fee/fee_test.go\n+++ b/fee/fee_test.go\n"
-                b"@@ -3,4 +3,1 @@\n func TestTable(t *testing.T) {}\n-\n-// dup\n-func TestDup(t *testing.T) {}\n"
-            )
+
+            def patch(before, after):
+                lines = difflib.unified_diff(
+                    before.decode().splitlines(True),
+                    after.decode().splitlines(True),
+                    "a/fee/fee_test.go",
+                    "b/fee/fee_test.go",
+                )
+                return b"diff --git a/fee/fee_test.go b/fee/fee_test.go\n" + "".join(lines).encode()
+
             for name, archived in (("guard only", original), ("tester added a test", original + added)):
                 with self.subTest(name):
                     archive = Path(root) / name
@@ -1481,12 +1488,14 @@ class RouteTests(unittest.TestCase):
                     target.write_bytes(trimmed + archived[len(original) :])
                     self.assertFalse(acceptance.check_untouched(state, workspace))
                     self.assertEqual(trimmed + archived[len(original) :], target.read_bytes(), "the deletion stays")
-                    # A parallel batch's patch shows removed lines, not whose they were: only a file the Tester
-                    # left as it was is free there.
-                    self.assertEqual(
-                        [] if archived == original else ["fee/fee_test.go"], acceptance.edited(state, removal)
-                    )
+                    target.write_bytes(archived)  # a parallel batch's patch applies to the integration baseline
+                    removal = patch(archived, trimmed + archived[len(original) :])
+                    self.assertEqual([], acceptance.edited(state, removal), "a parallel batch may remove it too")
+                    target.write_bytes(trimmed + archived[len(original) :])
                     self.assertEqual(archived != original, "fee/fee_test.go" in acceptance.builder_note(state))
+            target.write_bytes(original + added)
+            weakened = patch(original + added, original + added.replace(b"t.Fail()", b""))
+            self.assertEqual(["fee/fee_test.go"], acceptance.edited(state, weakened))
             target.write_bytes(trimmed + added.replace(b"t.Fail()", b""))
             self.assertTrue(acceptance.check_untouched(state, workspace))
             self.assertEqual(original + added, target.read_bytes(), "a changed Tester line is put back")
@@ -1512,8 +1521,10 @@ class RouteTests(unittest.TestCase):
             )
             changed = added_only.replace(b" def test_c1():\n", b"-def test_c1():\n+def test_c1_weakened():\n")
             patch.write_bytes(changed)
-            state = approved()
+            state = approved(workspace=root)
             (Path(root) / "archive").write_bytes(b"def test_c1():\n    assert False\n")
+            (Path(root) / "tests").mkdir()
+            (Path(root) / "tests" / "test_stock.py").write_bytes(b"def test_c1():\n    assert False\n")
             entry = {"sha256": "0" * 64, "archive": str(Path(root) / "archive")}
             acceptance.record_receipt(
                 state, acceptance.due(state), {"contract_hash": "h1", "files": {"tests/test_stock.py": entry}}

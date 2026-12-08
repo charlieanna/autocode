@@ -134,6 +134,16 @@ Each such criterion becomes `test:` and gains the original test in its
 test. A guard on a test the change adds, a proof with any other failure and a
 second refusal of the same test keep the existing route.
 
+The proof also sees an original test the change removed without the plan listing
+it: a deleted or moved test file, or one test taken out of a file that stays.
+AutoCode does not guess this from the plan's wording. When the proof failed for
+nothing but such tests, and each one is defined by exactly one original file
+that no longer defines it, AutoCode adds them to the plan's `supersedes` and
+sends the draft to plan review and approval as above, once per test. They go on
+the first `test:` criterion, or on the first criterion of a plan with none. A
+test that is still defined but skipped or deselected is not removed, and its
+failure stays.
+
 A failed original gate names the failing original tests. Its pause counts as
 AutoCode's gate conflict, not as a model or provider failure.
 

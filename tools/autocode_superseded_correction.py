@@ -322,14 +322,20 @@ def guard_proposal(state: RunState) -> dict | None:
 
 
 _DELETED_PREFIX = "Existing test files were deleted: "
+_REMOVED_PREFIX = "Existing tests were removed: "
 _DISAPPEARED_PREFIX = (
     "Tests that pass on base did not pass on the candidate (skipped, deselected, renamed or missing): "
 )
 _PRESERVE_CASE_RE = re.compile(r"^Preserve case ([A-Za-z0-9_-]+):")
 
 
-def _deleted_file_proposal(state: RunState) -> dict | None:
-    """Build a ``supersedes`` draft when a proof failed only because deleted/moved test files lacked ``supersedes``."""
+def _removed_tests_proposal(state: RunState) -> dict | None:
+    """Build a ``supersedes`` draft when a proof failed only because the change removed original tests the plan
+    does not list: a deleted or moved test file, or a test taken out of a file that stays (#4601).
+
+    A test counts as removed only when the one original file that defined it no longer defines it, or is gone;
+    a test still defined there but skipped or deselected keeps the proof's failure.
+    """
     proof = state.get("regression_proof") or {}
     failures = [str(f) for f in (proof.get("failures") or [])]
     if proof.get("verdict") != "FAIL" or proof.get("unverified") or not failures:
@@ -346,17 +352,20 @@ def _deleted_file_proposal(state: RunState) -> dict | None:
         return None
     deleted_paths: list[str] = []
     disappeared: list[str] = []
+    removed: list[str] = []
     relabel_ids: list[str] = []
     for failure in failures:
         if failure.startswith(_DELETED_PREFIX):
             deleted_paths.extend(p.strip() for p in failure[len(_DELETED_PREFIX) :].split(",") if p.strip())
+        elif failure.startswith(_REMOVED_PREFIX):
+            removed.extend(t.strip() for t in failure[len(_REMOVED_PREFIX) :].split(",") if t.strip())
         elif failure.startswith(_DISAPPEARED_PREFIX):
             disappeared.extend(t.strip() for t in failure[len(_DISAPPEARED_PREFIX) :].split(",") if t.strip())
         elif m := _PRESERVE_CASE_RE.match(failure):
             relabel_ids.append(m.group(1))
         else:
             return None
-    if not deleted_paths or any(
+    if not (deleted_paths or disappeared) or any(
         p not in files or "symlink" in files[p] or (workspace / p).exists() for p in deleted_paths
     ):
         return None
@@ -371,10 +380,11 @@ def _deleted_file_proposal(state: RunState) -> dict | None:
             return None
         row["verification_method"] = test_cases.MARK + method[len(test_cases.GUARD_MARK) :]
     target_cases = [case for case in test_cases.plan_cases(body) if case.get("kind") != "preserve"]
-    if not target_cases:
+    # A plan with no test: criterion changes no behavior; its first criterion takes the entries (may_supersede).
+    target_id = target_cases[0]["id"] if target_cases else next(iter(rows), None)
+    if target_id is None:
         return None
-    target_id = target_cases[0]["id"]
-    listed, sent, tests = superseded_tests.approved(state), _sent(state), []
+    listed, sent, tests = superseded_tests.approved(state, retired=True), _sent(state), []
     try:
         for path in deleted_paths:
             evidence = (proof.get("deleted_test_ids") or {}).get(path) or {}
@@ -392,8 +402,25 @@ def _deleted_file_proposal(state: RunState) -> dict | None:
                 if entry not in rows[target_id].setdefault(superseded_tests.KEY, []):
                     rows[target_id][superseded_tests.KEY].append(dict(entry))
                     tests.append({"criterion": target_id, **entry})
-        all_entries = [*listed, *[{"file": r["file"], "test": r["test"]} for r in tests]]
-        if any(not any(superseded_tests.matches(entry, tid) for entry in all_entries) for tid in disappeared):
+
+        def explained(test_id):
+            return any(superseded_tests.matches(entry, test_id) for entry in [*listed, *tests])
+
+        if unexplained := [tid for tid in disappeared if not explained(tid)]:
+            with store.opened(record, workspace) as root:
+                for test_id in unexplained:
+                    original = _original(test_id, files, root)
+                    if original is None or (original["file"], original["test"]) in sent:
+                        return None
+                    current = workspace / original["file"]
+                    if current.is_file() and original["test"] in superseded_tests.declared_names(
+                        original["file"], current.read_text(errors="replace")
+                    ):
+                        return None  # still defined: skipped or deselected, not removed
+                    if not explained(test_id):
+                        rows[target_id].setdefault(superseded_tests.KEY, []).append(dict(original))
+                        tests.append({"criterion": target_id, **original})
+        if any(not explained(test_id) for test_id in [*disappeared, *removed]):
             return None
         superseded_tests.validate(state, body.get("acceptance_criteria"))
     except (ValueError, OSError):
@@ -416,8 +443,8 @@ def _deleted_file_proposal(state: RunState) -> dict | None:
             "basis": "runner_proof",
             "answer_id": "",
             "replacement": (
-                f"supersedes {row['file']}::{row['test']} (the change removed or moved {row['file']}; review whether "
-                "this criterion replaces that original test)"
+                f"supersedes {row['file']}::{row['test']} (the change removed this original test, or moved or "
+                f"deleted {row['file']}; review whether this criterion replaces that original test)"
             ),
         }
         for row in tests
@@ -440,7 +467,7 @@ def relabel_guards(state: RunState, stage, revision) -> bool:
     except ImportError:
         import autocode_goal_lifecycle as lifecycle
         import autocode_planning_cycle as planning_cycle
-    found = guard_proposal(state) or _deleted_file_proposal(state)
+    found = guard_proposal(state) or _removed_tests_proposal(state)
     if found is None or (state.get("regression_proof") or {}).get("source_revision") != revision():
         return False
     candidate = copy.deepcopy(state)
