@@ -14,6 +14,7 @@ from unittest import mock
 import autocode_approval_view as approval_view
 import autocode_contract_identity as contracts
 import autocode_pause_category as pause_category
+import autocode_planning_faults as planning_faults
 import autocode_protected_oracles as guard
 import autocode_regression as regression
 import autocode_run_records as run_records
@@ -327,8 +328,10 @@ class Gate(unittest.TestCase):
         valid = {"id": "AC1", "verification_method": "test: test_fifty_dollar_order_pays_standard_fee"}
         superseded.validate(self.state, [{**valid, "supersedes": [ENTRY]}])
         superseded.validate(self.state, [{**valid, "supersedes": []}])
+        guard_row = {"id": "AC2", "verification_method": "guard: test_x", "supersedes": [ENTRY]}
+        with self.assertRaisesRegex(ValueError, "not proven by a test:.*onto `test:` criterion AC1"):
+            superseded.validate(self.state, [{**valid, "supersedes": []}, guard_row])
         refused = {
-            "guard criterion": ({**valid, "verification_method": "guard: test_x"}, [ENTRY], "not proven by a test:"),
             "unknown file": (valid, [{**ENTRY, "file": "tests/test_missing.py"}], "not an original test file"),
             "undefined test": (valid, [{**ENTRY, "test": "test_never_written"}], "does not define"),
             "blank name": (valid, [{**ENTRY, "test": " "}], "single-line"),
@@ -455,6 +458,92 @@ class Renamed(unittest.TestCase):
         proof = self.prove(skipped, [ENTRY])
         self.assertEqual(verify.FAIL, proof["verdict"], proof)
         self.assertIn("renamed or missing): tests.test_shipping.Shipping.test_fifty", " ".join(proof["failures"]))
+
+
+LARGE = {"file": "tests/test_shipping.py", "test": "test_large_order_ships_free"}
+TRIMMED = ORIGINAL.replace(
+    "    def test_large_order_ships_free(self):\n        self.assertEqual(shipping_fee(9000), 0)\n", ""
+)
+KEEP = "guard: test_small_order_pays_fee"
+
+
+class Retired(unittest.TestCase):
+    """A plan that changes no behavior may remove a test the person agreed to drop (#4601).
+
+    A live run asked to trim a pull request deleted a duplicate unit test the person had confirmed removing.
+    Its plan had no test: criterion, the only kind that could list the test, so the proof counted it as lost
+    and the Resolver asked the person to record a retirement the plan validation itself refused.
+    """
+
+    setUp, approve, fix, replay = Gate.setUp, Gate.approve, Gate.fix, Gate.replay
+
+    def test_a_plan_without_a_test_criterion_may_list_the_test_it_removes(self):
+        superseded.validate(self.state, [{"id": "AC1", "verification_method": KEEP, "supersedes": [LARGE]}])
+        superseded.validate(self.state, [{"id": "AC1", "verification_method": "Diff review", "supersedes": [LARGE]}])
+        errors = []
+        planning_faults._check_body_structure(
+            {"acceptance_criteria": [{"id": "AC1", "verification_method": KEEP, "supersedes": [LARGE]}]}, {}, errors
+        )
+        self.assertNotIn("without a test: verification_method", " ".join(errors))
+        errors = []
+        planning_faults._check_body_structure(
+            {
+                "acceptance_criteria": [
+                    {"id": "AC1", "verification_method": "test: test_new"},
+                    {"id": "AC2", "verification_method": KEEP, "supersedes": [LARGE]},
+                ]
+            },
+            {},
+            errors,
+        )
+        self.assertIn("Criterion AC2 lists supersedes without a test: verification_method", errors)
+
+    def test_the_regression_proof_does_not_count_the_removed_test_as_lost(self):
+        project = Project({"shipping.py": SHIPPING, "tests/__init__.py": "", "tests/test_shipping.py": ORIGINAL})
+        self.addCleanup(project.close)
+        project.write({"tests/test_shipping.py": TRIMMED})
+        state = {"workspace": str(project.root), "base_commit": project.base, "settings": {"regression": {}}}
+        for supersedes, verdict in (([LARGE], verify.PASS), (None, verify.FAIL)):
+            state["user_events"] = []
+            self.approve(supersedes, method=KEEP, state=state)
+            with mock.patch.object(verify.diff_coverage, "collect", return_value=None):
+                proof = regression.prove(state, project.root, project.evidence / f"proof-{verdict}")
+            self.assertEqual(verdict, proof["verdict"], proof)
+
+    def test_the_removed_test_must_still_pass_against_the_change(self):
+        self.approve([LARGE], method=KEEP)
+        (self.project / "tests" / "test_shipping.py").write_text(TRIMMED)
+        self.assertEqual("PASS", self.replay()["verdict"])
+        # Listing a test to remove does not let the change break it, as a test: criterion's entry may.
+        self.approve([ENTRY], method=KEEP)
+        self.fix()
+        with self.assertRaisesRegex(ValueError, "test_fifty_dollar_order_pays_standard_fee"):
+            self.replay()
+
+    def test_a_deleted_file_of_removed_tests_is_still_replayed(self):
+        name = "tests/test_rounding.py"
+        record = self.state["settings"]["protected_tests"]
+        (self.project / name).unlink()
+        proof = {
+            "verdict": "PASS",
+            "source_revision": guard.source_scope.snapshot(self.project, self.state)["revision"],
+            "deleted_test_ids": {
+                name: {
+                    "sha256": record["files"][name]["sha256"],
+                    "tests": ["tests.test_rounding.R.test_small_order_pays_fee"],
+                }
+            },
+        }
+        entry = {"file": name, "test": "test_small_order_pays_fee"}
+        for method, skipped in (
+            ("test: test_fifty_dollar_order_pays_standard_fee", [name]),
+            ("guard: test_large_order_ships_free", None),
+        ):
+            self.approve([entry], method=method)
+            self.state["regression_proof"] = proof
+            result = self.replay()
+            self.assertEqual("PASS", result["verdict"], result)
+            self.assertEqual(skipped, (result.get("superseded") or {}).get("deleted_files"))
 
 
 JS_FEE = "exports.shippingFee = (cents) => (cents > 5000 ? 0 : 499);\n"

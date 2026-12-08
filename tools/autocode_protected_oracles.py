@@ -516,7 +516,7 @@ def replay(state: RunState, workspace, out, scratch_run, *, timeout, run_check=N
         # the original tests' own assertions run on the repaired fixture or helper.
         support = [name for name in test_support.proven(state.get("regression_proof"), revision) if name in changed]
         proven_tests = test_support.proven_tests(state.get("regression_proof"), revision)
-        replaced_fn = superseded_tests.replaced(state)
+        replaced_fn = superseded_tests.replaced(state, retired=False)
         proof = state.get("regression_proof") or {}
         superseded_deleted = {
             name
