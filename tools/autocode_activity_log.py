@@ -8,7 +8,8 @@ approvals. It records activity, never content: no prompts, plans, answers,
 feedback, code, diffs, file names, findings text or model output. Flag values
 are dropped because they can carry answers and feedback.
 
-Unlike progress_messages in state.json, nothing is trimmed. Logging is
+The same events are also written as plain sentences to RUN/run.log
+(autocode_run_log) for a person to read. Unlike progress_messages in state.json, nothing is trimmed. Logging is
 best-effort: a failure to append never fails the checkpoint or the run.
 """
 
@@ -23,9 +24,11 @@ from typing import TYPE_CHECKING
 
 try:
     from . import autocode_attempt_ledger as attempt_ledger
+    from . import autocode_run_log as run_log
     from . import autocode_stage_backend as stage_backend
 except ImportError:
     import autocode_attempt_ledger as attempt_ledger
+    import autocode_run_log as run_log
     import autocode_stage_backend as stage_backend
 
 if TYPE_CHECKING:
@@ -74,6 +77,7 @@ def _stage_finished(attempt: attempt_ledger.JournalAttempt, *, default_provider:
     own_model = record.get("model")  # a runner-owned probe names its model instead of a command
     return {
         "event": "stage_finished",
+        "report": record.get("output"),  # for run.log only; the journal records no file names
         "stage": record.get("stage"),
         "role": record.get("role"),
         "route_role": record.get("route_role"),
@@ -246,9 +250,10 @@ def record(state_path, state: RunState) -> None:
         if not found:
             return
         at, pid = _now(), os.getpid()
-        lines = [{"at": at, "pid": pid, **entry} for entry in found]
+        lines = [{"at": at, "pid": pid, **{k: v for k, v in entry.items() if k != "report"}} for entry in found]
         lines[-1]["snapshot"] = current
         with path.open("a") as stream:
             stream.write("".join(json.dumps(line, sort_keys=True) + "\n" for line in lines))
+        run_log.append(path.parent, at, found, state)
     except Exception:  # the activity log must never break a checkpoint
         pass

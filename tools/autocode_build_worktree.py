@@ -314,10 +314,11 @@ def move(state: RunState, workspace, run_dir, persist) -> dict:
 
 
 def _carry_activity(source: Path, destination: Path) -> None:
-    """The run's activity log so far, so a client's live log carries on in the new run."""
-    old = source / activity_log.LOG_NAME
-    if old.is_file() and not old.is_symlink():
-        (destination / activity_log.LOG_NAME).write_bytes(old.read_bytes())
+    """The run's activity logs so far, so a client's live log and the person's log carry on in the new run."""
+    for name in (activity_log.LOG_NAME, activity_log.run_log.LOG_NAME):
+        old = source / name
+        if old.is_file() and not old.is_symlink():
+            (destination / name).write_bytes(old.read_bytes())
 
 
 def notice(state: RunState) -> str | None:
