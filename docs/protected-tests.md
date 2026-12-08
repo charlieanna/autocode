@@ -72,6 +72,11 @@ the person:
   regular file of the original binding whose original bytes define that test. A
   name that another original file in the same directory also defines is refused,
   because Go reports a package, not a file.
+- A plan with no `test:` criterion changes no behavior, so any of its criteria may
+  list a test it removes or renames, such as a duplicate the person agreed to drop
+  (#4601). The regression proof does not count that test as lost, but its original
+  still runs against the change and must pass: the failures accepted below are only
+  those of tests listed on a `test:` criterion.
 - The criterion's named test must still pass the [regression proof](named-test-proof.md):
   it fails on the original code and passes with the change.
 - The original suite still runs as above. Its failure is accepted only when the

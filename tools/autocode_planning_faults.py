@@ -265,8 +265,7 @@ def _check_body_structure(contract: dict[str, Any], ctx: dict[str, Any], errors:
         supersedes = row.get("supersedes") or []
         if not supersedes:
             continue
-        method = str(row.get("verification_method") or "")
-        if not re.match(r"^\s*test\s*:", method, re.IGNORECASE):
+        if not superseded_tests.may_supersede(row, criteria):
             errors.append(f"Criterion {row.get('id', '?')} lists supersedes without a test: verification_method")
             continue
         if check_protected and not protected_files:

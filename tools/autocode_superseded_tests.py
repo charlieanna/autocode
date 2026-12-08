@@ -8,7 +8,8 @@ An approved criterion may now name the original tests it replaces in ``supersede
 protected test file and the test's own name (``{"file": "tests/test_shipping.py", "test":
 "test_fifty_dollar_order_pays_standard_fee"}``). The plan approval covers that list, the approval screen shows
 it, and only a ``test:`` criterion may carry one, so the regression proof still requires its new test to fail
-on the original code and pass on the fix. The changed original tests still all run: the result is accepted only when
+on the original code and pass on the fix; a plan with no ``test:`` criterion may list tests it only removes or
+renames (``may_supersede``). The changed original tests still all run: the result is accepted only when
 the run reported complete per-test results and every failure is one of the listed tests in a file the change
 edited, or beside a golden file or snapshot it rewrote (``edited``). Any other failing original test, a crash, a
 timeout or an unattributed runner keeps the gate closed.
@@ -39,11 +40,25 @@ except ImportError:
 KEY = "supersedes"
 
 
-def _entries(body) -> list[dict]:
+def _proven_by_test(row) -> bool:
+    return isinstance(row, dict) and test_cases.mark(row.get("verification_method")) == test_cases.MARK
+
+
+def may_supersede(row, criteria) -> bool:
+    """Whether a criterion may list original tests in ``supersedes``.
+
+    A ``test:`` criterion may: its new test fails on the original code and passes with the change. So may any
+    criterion of a plan with no ``test:`` criterion (#4601): that plan changes no behavior, so a test it lists
+    is only removed or renamed, and its original still has to pass against the change (``approved``).
+    """
+    return _proven_by_test(row) or not any(_proven_by_test(other) for other in criteria or [])
+
+
+def _entries(body, retired=True) -> list[dict]:
     rows = body.get("acceptance_criteria") if isinstance(body, dict) else None
     found = []
     for row in rows or []:
-        if not isinstance(row, dict):
+        if not isinstance(row, dict) or not (retired or _proven_by_test(row)):
             continue
         for entry in row.get(KEY) or []:
             if isinstance(entry, dict):
@@ -51,11 +66,15 @@ def _entries(body) -> list[dict]:
     return found
 
 
-def approved(state: RunState) -> list[dict]:
-    """The superseded original tests of the approved plan; none before approval."""
+def approved(state: RunState, *, retired: bool = False) -> list[dict]:
+    """The superseded original tests of the approved plan; none before approval.
+
+    These are the tests on ``test:`` criteria, whose assertions the change may alter, so the original-test
+    gate may see them fail. ``retired`` adds the tests a plan without one only removes or renames.
+    """
     if not contracts.approved(state):
         return []
-    return _entries((state.get("goal_contract") or {}).get("body"))
+    return _entries((state.get("goal_contract") or {}).get("body"), retired)
 
 
 def _defines(text: str, name: str) -> bool:
@@ -148,23 +167,13 @@ def validate(state: RunState, criteria) -> None:
     seen = set()
     wanted = []
     for row in rows:
-        if test_cases.mark(row.get("verification_method")) != test_cases.MARK:
-            test_ids = [
-                str(other.get("id"))
-                for other in (criteria or [])
-                if isinstance(other, dict)
-                and other.get("id")
-                and test_cases.mark(other.get("verification_method")) == test_cases.MARK
-            ]
-            hint = (
-                f"; move its `supersedes` entries onto `test:` criterion {', '.join(test_ids)} and leave "
-                f"`supersedes: []` on {row.get('id')}"
-                if test_ids
-                else ""
-            )
+        if not may_supersede(row, criteria):
+            test_ids = [str(other["id"]) for other in criteria if _proven_by_test(other) and other.get("id")]
             raise ValueError(
                 f"Criterion {row.get('id')} supersedes an original test but is not proven by a test: criterion; "
-                f"only a new test that fails on the original code and passes with the change may replace one{hint}"
+                "only a new test that fails on the original code and passes with the change may replace one; "
+                f"move its `supersedes` entries onto `test:` criterion {', '.join(test_ids)} and leave "
+                f"`supersedes: []` on {row.get('id')}"
             )
         for entry in row[KEY]:
             name, test = str(entry.get("file") or ""), str(entry.get("test") or "")
@@ -254,17 +263,17 @@ def matches(entry: dict, test_id: str) -> bool:
     return project_kinds.python_module_matches(test_id[: -len(test) - 1], name)
 
 
-def replaced(state: RunState):
+def replaced(state: RunState, *, retired: bool = True):
     """Whether a runner's test id is a test the approved plan replaces, as a function of the id; None when
     the plan replaces none.
 
     Such a test may be renamed or removed with the change (owner decision, 2026-11-13): the regression proof
     does not count it among the tests that disappeared (autocode_verify_judgment.judge_suite). Every other
     original test must still be there and pass, and the original tests still run against the change, where
-    only these may fail (``excused``).
+    only the tests of ``approved`` may fail (``excused``). Without ``retired``, only those.
     """
     try:
-        entries = approved(state)
+        entries = approved(state, retired=retired)
     except (KeyError, TypeError):
         return None  # a contract that was never sealed approves nothing
 
