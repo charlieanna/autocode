@@ -409,17 +409,17 @@ def _removed_tests_proposal(state: RunState) -> dict | None:
         if unexplained := [tid for tid in disappeared if not explained(tid)]:
             with store.opened(record, workspace) as root:
                 for test_id in unexplained:
-                    entry = _original(test_id, files, root)
-                    if entry is None or (entry["file"], entry["test"]) in sent:
+                    original = _original(test_id, files, root)
+                    if original is None or (original["file"], original["test"]) in sent:
                         return None
-                    current = workspace / entry["file"]
-                    if current.is_file() and entry["test"] in superseded_tests.declared_names(
-                        entry["file"], current.read_text(errors="replace")
+                    current = workspace / original["file"]
+                    if current.is_file() and original["test"] in superseded_tests.declared_names(
+                        original["file"], current.read_text(errors="replace")
                     ):
                         return None  # still defined: skipped or deselected, not removed
                     if not explained(test_id):
-                        rows[target_id].setdefault(superseded_tests.KEY, []).append(dict(entry))
-                        tests.append({"criterion": target_id, **entry})
+                        rows[target_id].setdefault(superseded_tests.KEY, []).append(dict(original))
+                        tests.append({"criterion": target_id, **original})
         if any(not explained(test_id) for test_id in [*disappeared, *removed]):
             return None
         superseded_tests.validate(state, body.get("acceptance_criteria"))
