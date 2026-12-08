@@ -176,6 +176,58 @@ class GoInvocationTests(unittest.TestCase):
                     self.assertFalse(schedule.complete_results(receipt))
 
 
+class GoBuildTagTests(unittest.TestCase):
+    """A test file behind a //go:build tag runs only with that tag (#4597)."""
+
+    def _project(self, root):
+        (root / "go.mod").write_text("module example.test/tagged\n\ngo 1.21\n")
+        (root / "store").mkdir()
+        (root / "store" / "store_test.go").write_text(
+            'package store\n\nimport "testing"\n\nfunc TestUnit(t *testing.T) {}\n'
+        )
+        (root / "store" / "db_integration_test.go").write_text(
+            "//go:build integration && !windows\n\n"
+            'package store\n\nimport "testing"\n\nfunc TestAgainstDB(t *testing.T) {}\n'
+        )
+
+    def test_targeted_command_adds_the_tags_a_test_file_requires(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self._project(root)
+            framework = verify.toolchain_suite.detect(root, ["go.mod"], verify.is_test_path)
+            self.assertEqual("go test -tags=integration ./store", framework.targeted(["store/db_integration_test.go"]))
+            self.assertEqual("go test ./store", framework.targeted(["store/store_test.go"]))
+
+    def test_targeted_command_keeps_the_suite_tags(self):
+        framework = verify.command_framework("go test -tags=e2e,slow -count=1 ./...")
+        self.assertEqual("go test -tags=e2e,slow ./store", framework.targeted(["store/store_test.go"]))
+
+    def test_build_tags_ignore_negated_toolchain_and_release_tags(self):
+        for line, tags in (
+            ("//go:build integration", {"integration"}),
+            ("//go:build integration || e2e", {"e2e", "integration"}),
+            ("//go:build !integration", set()),
+            ("//go:build linux && amd64 && cgo", set()),
+            ("//go:build go1.21 && smoke", {"smoke"}),
+            ("//go:build ignore", set()),
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(tags, go_tests.build_tags(f"// Copyright\n\n{line}\n\npackage store\n"))
+        self.assertEqual(set(), go_tests.build_tags("package store\n\n//go:build integration\n"))
+
+    @unittest.skipUnless(shutil.which("go"), "Go is required to run a tagged test")
+    def test_the_targeted_command_runs_a_tagged_test(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self._project(root)
+            framework = verify.toolchain_suite.detect(root, ["go.mod"], verify.is_test_path)
+            command = go_tests.parse(framework.targeted(["store/db_integration_test.go"])).instrument()
+            process = subprocess.run(shlex.split(command), cwd=root, capture_output=True, text=True, timeout=120)
+            result = go_tests.results(process.stdout)
+        self.assertEqual(0, process.returncode, process.stdout + process.stderr)
+        self.assertIn("example.test/tagged/store::TestAgainstDB", result["passed"])
+
+
 class GoResultConsumerTests(unittest.TestCase):
     def test_an_interrupted_repeat_does_not_reuse_the_previous_completion(self):
         events = [{"Action": action, "Package": "repeat", "Test": "TestRepeat"} for action in ("run", "pass", "run")]
