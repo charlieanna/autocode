@@ -581,7 +581,13 @@ def replay(
         compared = (
             _failed_check(rows[-1]) and base_run is not None and command in prescribed and not progressive_context
         )
-        if compared and command not in candidate_assertions and base_attribution.eligible(command):
+        # A plain command is compared by its output; a runner that names every outcome by
+        # those names, as the regression proof judges them (#4599).
+        if (
+            compared
+            and command not in candidate_assertions
+            and (base_attribution.eligible(command) or base_attribution.named_results(rows[-1]))
+        ):
             rows[-1]["base_attribution"] = _attribute(rows[-1], on_base, base_run, workspace, out, timeout)
             if rows[-1]["base_attribution"]["kind"] == base_attribution.BASE:
                 continue  # the base's failure, recorded on the row; not the change's

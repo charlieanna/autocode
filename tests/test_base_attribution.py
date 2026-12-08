@@ -62,9 +62,61 @@ class JudgeTests(unittest.TestCase):
 
     def test_only_a_plain_command_is_eligible(self):
         self.assertTrue(attribution.eligible(".venv/bin/ruff check tools/ tests/ scenarios/"))
-        for command in ("python3 -m unittest tests.test_x", "python -m pytest -q", "go test ./...", "", None):
+        for command in (
+            "python3 -m unittest tests.test_x",
+            "python -m pytest -q",
+            "go test ./...",
+            # A literal NAME=value prefix without `env` is the same runner (#4599).
+            "AWS_X=1 go test ./...",
+            "MODE=1 python3 -m pytest -q",
+            "TEST_X=1 node --test x.test.js",
+            "",
+            None,
+        ):
             with self.subTest(command=command):
                 self.assertFalse(attribution.eligible(command))
+
+    def _named(self, failed, passed=()):
+        names = [*failed, *passed]
+        return {
+            "passed": sorted(passed),
+            "failed": sorted(failed),
+            "skipped": [],
+            "collection_errors": [],
+            "uncollected": [],
+            "total": len(names),
+            "complete": True,
+        }
+
+    def test_the_same_named_failures_on_the_base_are_the_bases_even_when_wording_differs(self):
+        # A toolchain version rewords the failure message; the tests it names are the same (#4599).
+        result = attribution.judge(
+            self.run_in(
+                "candidate", "FAIL: TestOld (this toolchain's wording)\n", results=self._named(["pkg::TestOld"])
+            ),
+            self.run_in("base", "FAIL: TestOld (older wording)\n", results=self._named(["pkg::TestOld"])),
+        )
+        self.assertEqual("base", result["kind"])
+        self.assertIn("same tests", result["reason"])
+        self.assertIn("TestOld", result["reason"])
+
+    def test_a_named_failure_only_on_the_change_is_the_changes(self):
+        result = attribution.judge(
+            self.run_in("candidate", "x\n", results=self._named(["pkg::TestOld", "pkg::TestNew"])),
+            self.run_in("base", "x\n", results=self._named(["pkg::TestOld"])),
+        )
+        self.assertEqual("change", result["kind"])
+        self.assertIn("TestNew", result["reason"])
+        self.assertNotIn("TestOld", result["reason"].split("only on the change")[-1])
+
+    def test_incomplete_named_results_fall_back_to_the_output(self):
+        incomplete = {**self._named(["pkg::TestOld"]), "complete": False}
+        result = attribution.judge(
+            self.run_in("candidate", "candidate wording\n", results=incomplete),
+            self.run_in("base", "base wording\n", results=self._named(["pkg::TestOld"])),
+        )
+        self.assertEqual("change", result["kind"])
+        self.assertIn("output differs", result["reason"])
 
 
 class BaseRunnerTests(unittest.TestCase):

@@ -236,6 +236,12 @@ class PythonTestCommandTests(unittest.TestCase):
         invocation = parse("env CONFIG=proof python3 -m unittest discover -v")
         self.assertEqual("env CONFIG=proof python3 -m unittest -v test_new.py", invocation.targeted(["test_new.py"]))
 
+    def test_bare_assignment_prefix_keeps_literal_environment(self):
+        # The same literal prefix without `env` is the same invocation (#4599).
+        invocation = parse("MODE=proof python3 -m unittest discover -v")
+        self.assertEqual("MODE=proof python3 -m unittest -v test_new.py", invocation.targeted(["test_new.py"]))
+        self.assertEqual("pytest", collection_kind("MODE=proof python3 -m pytest -q tests/"))
+
     def test_shell_programs_and_env_options_are_not_exact_collectors(self):
         for command in (
             "env -i python3 -m pytest",

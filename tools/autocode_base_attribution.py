@@ -10,12 +10,13 @@ The failure is attributed to the base only when every one of these holds; anythi
 change's, as before:
 
 - the command is one the approved plan names, never one a Validator reported (the replay decides that);
-- it is not a test runner the runner recognizes (autocode_verification_commands.command_framework).
-  Tests are judged by name: the regression proof needs the change's own tests to fail on the base and
-  pass on the candidate, and preservation compares every named outcome with the base;
 - both runs completed, without a runner error or a time limit, and exited with the same nonzero code;
-- their whole output is the same once each copy's own directory is replaced by one placeholder.
-  A change that moves the failure at all (another message, another line, another file) is the change's.
+- what failed is the same. A plain command's whole output must match once each copy's own directory
+  is replaced by one placeholder. A test runner that names every outcome is judged by those names
+  instead, the answer the regression proof reads: its output can never repeat (timings, and a
+  toolchain version's wording of the same failure), so comparing it kept a base failure the change's
+  (#4599). A test that fails only on the change, or a failure that moves at all in a plain command's
+  output, is the change's.
 
 The decision and its reason are recorded on the check's replay row (``base_attribution``), which is
 shown with the replay's evidence and in the evidence report. It is AutoCode's own decision; a person is
@@ -32,10 +33,12 @@ try:
     from . import autocode_command_receipt as command_receipt
     from . import autocode_scratch_location as scratch_location
     from . import autocode_verification_commands as verification_commands
+    from . import autocode_verification_schedule as schedule
 except ImportError:
     import autocode_command_receipt as command_receipt
     import autocode_scratch_location as scratch_location
     import autocode_verification_commands as verification_commands
+    import autocode_verification_schedule as schedule
 
 BASE, CHANGE = "base", "change"
 PLACEHOLDER = b"<clean-copy>"
@@ -74,6 +77,31 @@ def _failed(row):
     return bool(row.get("error") or row.get("timed_out") or row.get("exit_code") != 0)
 
 
+def named_results(row) -> bool:
+    """Whether ``row``'s per-test results name every outcome a by-name judgment reads.
+
+    The one completeness answer, shared with the protected-test replay
+    (autocode_protected_oracles): every uncollected name is among the failed, and the
+    runner's own completeness check passes with them read as failures."""
+    results = (row or {}).get("results")
+    if not isinstance(results, dict):
+        return False
+    uncollected = results.get("uncollected", results.get("collection_errors")) or []
+    failed = results.get("failed")
+    if not isinstance(uncollected, list) or not isinstance(failed, list):
+        return False
+    if not all(isinstance(name, str) for name in (*uncollected, *failed)) or not set(uncollected) <= set(failed):
+        return False
+    named = {**results, "uncollected": []}
+    named.pop("collection_errors", None)
+    return schedule.complete_results({**(row or {}), "results": named})
+
+
+def _shown(names) -> str:
+    shown = ", ".join(names[:5])
+    return shown + (f" and {len(names) - 5} more" if len(names) > 5 else "")
+
+
 def judge(candidate, base, *, normalize=None):
     """Attribute ``candidate`` (the failed replay row) to the base revision or to the change.
 
@@ -84,7 +112,11 @@ def judge(candidate, base, *, normalize=None):
     ``normalize`` optionally rewrites both outputs after each copy's directory is replaced, before they
     are compared. The protected-test replay (#3944) uses it to erase a test runner's own timing summary
     (``Ran N tests in 0.001s``), which varies between runs but is not a failure detail; it never touches
-    failure-message content, so a changed assertion, value or exception still moves the output."""
+    failure-message content, so a changed assertion, value or exception still moves the output.
+
+    When both runs name every test outcome (``named_results``), the failing tests are compared
+    instead: a test that fails on both is the base's however its message is worded, and one that
+    fails only on the change is the change's, named in the reason."""
     record = {
         "kind": CHANGE,
         "base_exit_code": base.get("exit_code"),
@@ -106,6 +138,23 @@ def judge(candidate, base, *, normalize=None):
             "reason": f"The check exits {base.get('exit_code')} on the base revision, not "
             f"{candidate.get('exit_code')}, so the change altered how it fails.",
         }
+    if named_results(candidate) and named_results(base):
+        candidate_failed = set(candidate["results"]["failed"])
+        if candidate_failed:
+            only_on_change = sorted(candidate_failed - set(base["results"]["failed"]))
+            if only_on_change:
+                return {
+                    **record,
+                    "reason": "The check fails on the base revision too, but these tests fail "
+                    f"only on the change: {_shown(only_on_change)}.",
+                }
+            return {
+                **record,
+                "kind": BASE,
+                "reason": f"The check fails on the base revision in the same tests "
+                f"({_shown(sorted(candidate_failed))}): those failures were already there "
+                "before this change, so they are attributed to the base and not counted as the change's.",
+            }
     before = _output(base.get("output"), base.get("tree"))
     after = _output(candidate.get("output"), candidate_root(candidate))
     if before is None or after is None:

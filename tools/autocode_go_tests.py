@@ -6,6 +6,11 @@ import shlex
 from dataclasses import dataclass
 from pathlib import Path
 
+try:
+    from . import autocode_shell_syntax as shell_syntax
+except ImportError:
+    import autocode_shell_syntax as shell_syntax
+
 
 def _words(command):
     if not isinstance(command, str) or any(c in command for c in "\x00\n\r"):
@@ -174,7 +179,7 @@ def build_tags(text):
 
 
 def parse(command):
-    """Accept Go directly or behind env with literal NAME=value assignments.
+    """Accept Go directly or behind literal NAME=value assignments, with or without ``env``.
 
     Quotes may protect literal regex characters; expansions, shell operators,
     globbing and shell wrappers never become a test collection claim.
@@ -182,11 +187,7 @@ def parse(command):
     words = _words(command)
     if not words:
         return None
-    offset = 0
-    if words[0] in ("env", "/usr/bin/env", "/bin/env"):
-        offset = 1
-        while offset < len(words) and re.match(r"^[A-Za-z_][A-Za-z_0-9]*=", words[offset]):
-            offset += 1
+    offset = shell_syntax.literal_prefix(words)
     tail = words[offset:]
     if len(tail) < 2 or Path(tail[0]).name not in ("go", "go.exe") or tail[1] != "test":
         return None

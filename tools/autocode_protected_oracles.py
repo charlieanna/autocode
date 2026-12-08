@@ -879,18 +879,7 @@ def _per_test(original, candidate, base, *, superseded_failed=(), edited_entries
 
 def _named_results(row) -> bool:
     """Whether ``row`` names every outcome the per-test comparison reads (#4326)."""
-    results = (row or {}).get("results")
-    if not isinstance(results, dict):
-        return False
-    uncollected = results.get("uncollected", results.get("collection_errors")) or []
-    failed = results.get("failed")
-    if not isinstance(uncollected, list) or not isinstance(failed, list):
-        return False
-    if not all(isinstance(name, str) for name in (*uncollected, *failed)) or not set(uncollected) <= set(failed):
-        return False
-    named = {**results, "uncollected": []}
-    named.pop("collection_errors", None)
-    return schedule.complete_results({**row, "results": named})
+    return base_attribution.named_results(row)
 
 
 def _base_explains(original, candidate, base, *, superseded_failed=(), edited_entries=()):

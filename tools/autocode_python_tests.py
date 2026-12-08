@@ -421,18 +421,14 @@ def parse(command, *, include_owned=False, owned_directory=None):
     File discovery, widening and rewrite consumers retain their module-only contract.
     Recognizing a script for named selection does not give it those capabilities.
     """
-    """Accept Python directly or behind env with literal NAME=value assignments."""
+    """Accept Python directly or behind literal NAME=value assignments, with or without ``env``."""
     if not isinstance(command, str) or shell_syntax.outside_quotes(command, PYTHON_SHELL_SYNTAX):
         return None
     try:
         words = shlex.split(command)
     except ValueError:
         return None
-    offset = 0
-    if words and words[0] in ("env", "/usr/bin/env", "/bin/env"):
-        offset = 1
-        while offset < len(words) and re.match(r"^[A-Za-z_][A-Za-z_0-9]*=", words[offset]):
-            offset += 1
+    offset = shell_syntax.literal_prefix(words)
     tail = words[offset:]
     if (
         include_owned
@@ -469,11 +465,7 @@ def verbose_unittest(command):
         words = shlex.split(command)
     except ValueError:
         return command
-    offset = 0
-    if words and words[0] in ("env", "/usr/bin/env", "/bin/env"):
-        offset = 1
-        while offset < len(words) and re.match(r"^[A-Za-z_][A-Za-z_0-9]*=", words[offset]):
-            offset += 1
+    offset = shell_syntax.literal_prefix(words)
     tail = words[offset:]
     if (
         len(tail) < 3
