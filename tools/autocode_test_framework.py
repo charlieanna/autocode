@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import contextlib
 import re
 import shlex
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 try:
     from . import autocode_command_environment as command_environment
+    from . import autocode_go_tests as go_tests
     from . import autocode_project_kinds as project_kinds
     from . import autocode_python_tests as python_tests
 except ImportError:
     import autocode_command_environment as command_environment
+    import autocode_go_tests as go_tests
     import autocode_project_kinds as project_kinds
     import autocode_python_tests as python_tests
 
@@ -45,8 +48,11 @@ class Framework:
         invocation=None,
         test_root=None,
         setup=None,
+        root=None,
     ):
         self.name, self.suite, self.python, self.runner, self.note = name, suite, python, runner, note
+        # The project directory its test paths are relative to, where a targeted command reads them (Go build tags).
+        self.root = root
         # The project's own build steps a targeted test command needs first (autocode_node_tests.script_steps);
         # run_suite runs them before it, never before the whole suite, whose own command builds.
         self.setup = setup
@@ -91,18 +97,22 @@ class Framework:
             scripts = [p for p in files if p in self.node_files]
             return "node --test " + " ".join(map(shlex.quote, scripts)) if scripts else None
         if self.name == "go":
+            go_files = [p for p in files if GO_TEST.match(PurePosixPath(p).name)]
             packages = sorted(
-                {
-                    "./" + str(PurePosixPath(p).parent) if str(PurePosixPath(p).parent) != "." else "."
-                    for p in files
-                    if GO_TEST.match(PurePosixPath(p).name)
-                }
+                {"./" + str(PurePosixPath(p).parent) if str(PurePosixPath(p).parent) != "." else "." for p in go_files}
             )
             if not packages:
                 return None
-            # Keep the approved command's env prefix (#3091); parse() reads it, no second parser.
+            # Keep the approved command's env prefix (#3091) and build tags; parse() reads them, no second parser.
             prefix = list(self.invocation.prefix) if self.invocation else []
-            return shlex.join([*prefix, "go", "test", *packages])
+            tags = set(self.invocation.tags) if self.invocation else set()
+            if self.root is not None:
+                # A file behind a //go:build tag compiles only with that tag; without it its tests never run (#4597).
+                for path in go_files:
+                    with contextlib.suppress(OSError):  # a deleted test file has no constraint to read
+                        tags |= go_tests.build_tags(Path(self.root, path).read_text(errors="replace"))
+            flags = ["-tags=" + ",".join(sorted(tags))] if tags else []
+            return shlex.join([*prefix, "go", "test", *flags, *packages])
         if self.invocation:
             modules = [p for p in files if PYTHON_TEST_MODULE.match(PurePosixPath(p).name)]
             return self.invocation.targeted(modules) if modules else None

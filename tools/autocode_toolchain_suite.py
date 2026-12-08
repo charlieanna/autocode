@@ -141,9 +141,9 @@ def detect(root, files, is_test_path) -> Framework | None:
     """
     root = Path(root)
     if "go.mod" in files:
-        return Framework("go", "go test ./...")
+        return Framework("go", "go test ./...", root=root)
     if modules := go_workspace(root, files):
-        return Framework("go", "go test " + " ".join(modules))
+        return Framework("go", "go test " + " ".join(modules), root=root)
     test_candidates = [p for p in files if is_test_path(p)]
     js_test_files = [
         p for p in test_candidates if PurePosixPath(p).suffix in (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts")

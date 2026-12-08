@@ -119,6 +119,22 @@ class Invocation:
             for word in self.json_flags
         )
 
+    @property
+    def tags(self):
+        """The build tags its ``-tags`` flags set."""
+        found, index = set(), 0
+        while index < len(self.arguments):
+            word = self.arguments[index]
+            if word in ("-args", "--"):
+                break
+            if word in ("-tags", "--tags") and index + 1 < len(self.arguments):
+                index += 1
+                found |= set(re.split(r"[,\s]+", self.arguments[index]))
+            elif word.startswith(("-tags=", "--tags=")):
+                found |= set(re.split(r"[,\s]+", word.partition("=")[2]))
+            index += 1
+        return found - {""}
+
     def instrument(self):
         # The leading flag is unambiguous. A later -json token could instead
         # be another flag's value; it must not prevent native JSON collection.
@@ -128,6 +144,33 @@ class Invocation:
         ):
             return self.command
         return shlex.join([*self.prefix, self.executable, "test", "-json", *self.arguments])
+
+
+# The tags the go command sets itself (go/build syslist): naming one in -tags would build another platform's files.
+_TOOLCHAIN_TAGS = frozenset(
+    "aix android darwin dragonfly freebsd hurd illumos ios js linux nacl netbsd openbsd plan9 solaris wasip1 "  # noqa: SIM905
+    "windows zos amd64 amd64p32 arm armbe arm64 arm64be loong64 mips mipsle mips64 mips64le mips64p32 mips64p32le "
+    "ppc ppc64 ppc64le riscv riscv64 s390 s390x sparc sparc64 wasm unix cgo gc gccgo ignore".split()
+)
+
+
+def build_tags(text):
+    """The project's own tags a Go file's ``//go:build`` line needs to compile it (#4597).
+
+    Plain ``go test`` leaves such a file out without a word, so a test in it never runs. Negated tags,
+    release tags and the ones the go command sets itself are not added."""
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if line.startswith("//go:build "):
+            named = re.findall(r"(?<![!\w.])[A-Za-z_][\w.]*", line.removeprefix("//go:build "))
+            return {
+                tag
+                for tag in named
+                if tag not in _TOOLCHAIN_TAGS and not re.fullmatch(r"go1\.\d+|goexperiment\..+", tag)
+            }
+        if line and not line.startswith("//"):
+            break  # the constraint must come before the package clause
+    return set()
 
 
 def parse(command):
