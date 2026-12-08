@@ -226,6 +226,102 @@ class PersistTests(unittest.TestCase):
         build_worktree._carry_activity(source, destination)
         self.assertEqual((destination / run_log.LOG_NAME).read_text(), "2026-12-07 18:00:00  Planning the work.\n")
 
+    def test_finished_stage_precedes_its_transition_and_events_carry_no_report_paths(self):
+        report = Path(self.tmp.name) / "completion-01.json"
+        report.write_text('{"status": "COMPLETE", "summary": "All criteria verified."}')
+        completion = {
+            "stage": "review_completion",
+            "role": "completion",
+            "iteration": 1,
+            "exit_code": 0,
+            "duration_seconds": 3720,
+            "output": str(report),
+        }
+        base = {"status": "RUNNING", "phase": "EXECUTING", "iteration": 1, "stages": [], "findings_ledger": []}
+        done = {**base, "status": "TASK_COMPLETE", "stages": [completion]}
+        # Public activity_log.events() must remain free of file paths.
+        public_events = activity_log.events(activity_log.snapshot(base), activity_log.snapshot(done), done)
+        self.assertTrue(all("report" not in item for item in public_events), public_events)
+        autocode_status.persist(self.path, base)
+        autocode_status.persist(self.path, done)
+        lines = [
+            line.split("  ", 1)[1].strip() for line in (self.path.parent / run_log.LOG_NAME).read_text().splitlines()
+        ]
+        self.assertEqual(
+            lines[-4:],
+            [
+                "Completion Reviewer finished in 1h 02m.",
+                "All criteria verified.",
+                "Decision: complete",
+                "Finished: the task is complete.",
+            ],
+        )
+
+    def test_model_preflight_worktree_move_substage_narration_and_sanitization(self):
+        # model_preflight probes are machinery and omitted.
+        self.assertIsNone(run_log.line({"event": "stage_started", "stage": "model_preflight"}, {}))
+        self.assertIsNone(run_log.line({"event": "stage_finished", "stage": "model_preflight", "outcome": "ready"}, {}))
+        # Sub-stages narrate their real work.
+        self.assertEqual(
+            run_log.line({"event": "stage_started", "stage": "write_acceptance_tests"}, {}),
+            "Tester started: writing acceptance tests.",
+        )
+        self.assertEqual(
+            run_log.line({"event": "stage_started", "stage": "tester_report_repair"}, {}),
+            "Tester started: repairing its report.",
+        )
+        # Non-PAUSED stopped statuses and worktree moves format cleanly without paths or machinery.
+        stopped = {"event": "transition", "status": "FAILED", "changed": ["status"], "stop_reason": "Disk full."}
+        stopped_plain = {"event": "transition", "status": "ABORTED", "changed": ["status"]}
+        moved = {
+            "event": "transition",
+            "status": "PAUSED_MOVED",
+            "changed": ["status"],
+            "stop_reason": "Moved to its own worktree to build: /tmp/ws/.autocode/worktrees/t/.autocode/runs/r1",
+        }
+        self.assertEqual(run_log.line(stopped, {}), "Stopped: Disk full.")
+        self.assertEqual(run_log.line(stopped_plain, {}), "Stopped (aborted).")
+        self.assertEqual(run_log.line(moved, {}), "Moved to its own worktree to continue.")
+        # Draft/empty plan_approval is skipped; other non-approved statuses format cleanly.
+        self.assertIsNone(run_log.line({"event": "plan_approval", "status": "draft"}, {}))
+        self.assertIsNone(run_log.line({"event": "plan_approval", "status": None}, {}))
+        self.assertEqual(run_log.line({"event": "plan_approval", "status": "revoked"}, {}), "Plan is revoked.")
+        # Long stop_reasons and report summaries strip .autocode/runs paths and stay bounded.
+        long_reason = "reconcile /tmp/ws/.autocode/runs/r1/iterations/001/builder-01.json " + ("a" * 400)
+        bounded = run_log.line(
+            {"event": "transition", "status": "PAUSED_INTERVENTION", "changed": ["status"], "stop_reason": long_reason},
+            {},
+        )
+        self.assertIsNotNone(bounded)
+        assert bounded is not None
+        self.assertNotIn(".autocode/runs/", bounded)
+        self.assertLessEqual(len(bounded), len("Paused: ") + run_log.TEXT_LIMIT)
+        # Duplicate Plan approved + Plan approved, ready to build collapses to one line.
+        with tempfile.TemporaryDirectory() as td:
+            run_log.append(
+                Path(td),
+                "2026-12-07T18:00:00+00:00",
+                [
+                    {"event": "transition", "status": "RUNNING", "phase": "READY_TO_EXECUTE", "changed": ["phase"]},
+                    {"event": "plan_approval", "status": "approved"},
+                ],
+                {},
+            )
+            self.assertEqual(
+                [line.split("  ", 1)[1] for line in (Path(td) / run_log.LOG_NAME).read_text().splitlines()],
+                ["Plan approved, ready to build."],
+            )
+
+    def test_report_reader_refuses_symlinks_and_paths_outside_run_dir(self):
+        with tempfile.TemporaryDirectory() as other:
+            outside = Path(other) / "secret.json"
+            outside.write_text('{"summary": "OUTSIDE-SECRET"}')
+            link = self.path.parent / "link.json"
+            link.symlink_to(outside)
+            for bad in (str(outside), str(link)):
+                entry = {"event": "stage_finished", "stage": "tester", "outcome": "completed"}
+                self.assertEqual(run_log._report(entry, self.path.parent, bad), [])
+
 
 if __name__ == "__main__":
     unittest.main()

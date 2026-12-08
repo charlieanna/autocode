@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,22 @@ except ImportError:
 LOG_NAME = "run.log"
 TEXT_LIMIT = 300
 LIST_LIMIT = 5
+MAX_REPORT_BYTES = 2 * 1024 * 1024
+
+# Runner-owned preflight probes are machinery, not person-facing stages.
+SKIP_STAGES = frozenset({"model_preflight"})
+# Within one checkpoint save, log what finished before the transition or next stage it triggered.
+_EVENT_ORDER = {
+    "stage_finished": 0,
+    "plan_revision": 1,
+    "findings": 2,
+    "plan_approval": 3,
+    "human_review": 4,
+    "builders": 5,
+    "transition": 6,
+    "stage_started": 7,
+}
+_RUN_PATH = re.compile(r"\S*\.autocode/(?:runs|worktrees)/\S+")
 
 PHASES = {
     "DISCOVERING": "Gathering requirements.",
@@ -68,33 +85,48 @@ STATUSES = {
 }
 
 
-def _flat(text) -> str:
-    text = " ".join(str(text).split())
-    return text if len(text) <= TEXT_LIMIT else text[: TEXT_LIMIT - 1] + "…"
+def _flat(text: object) -> str:
+    collapsed = " ".join(str(text).split())
+    return collapsed if len(collapsed) <= TEXT_LIMIT else collapsed[: TEXT_LIMIT - 1] + "…"
 
 
-def _words(code) -> str:
+def _clean(text: object) -> str:
+    plain = person_text.for_person(text)
+    if not plain:
+        return ""
+    stripped = _RUN_PATH.sub("", plain)
+    stripped = re.sub(r"\s+([.,;:])", r"\1", stripped).strip(" ;:")
+    return _flat(stripped) if stripped else ""
+
+
+def _words(code: object) -> str:
     return str(code or "").replace("_", " ").lower()
 
 
-def _duration(seconds) -> str:
-    seconds = round(seconds)
-    if seconds < 60:
-        return f"{seconds}s"
-    minutes, seconds = divmod(seconds, 60)
+def _duration(seconds: int | float) -> str:
+    total = round(seconds)
+    if total < 60:
+        return f"{total}s"
+    minutes, rem = divmod(total, 60)
     if minutes < 60:
-        return f"{minutes}m {seconds:02d}s"
+        return f"{minutes}m {rem:02d}s"
     hours, minutes = divmod(minutes, 60)
     return f"{hours}h {minutes:02d}m"
 
 
-def _transition(entry: Mapping[str, Any]) -> str | None:
+def _transition(entry: Mapping[str, Any], state: Mapping[str, Any]) -> str | None:
     changed = entry.get("changed") or []
     status = entry.get("status")
     if "status" in changed and status != "RUNNING":
         if status in STATUSES:
             return STATUSES[status]
-        reason = person_text.for_person(entry.get("stop_reason"))
+        raw_reason = str(entry.get("stop_reason") or "")
+        worktree = state.get("build_worktree")
+        if (isinstance(worktree, Mapping) and worktree.get("state") == "moved") or raw_reason.startswith(
+            "Moved to its own worktree"
+        ):
+            return "Moved to its own worktree to continue."
+        reason = _clean(raw_reason)
         if str(status).startswith("PAUSED"):
             return f"Paused: {reason}" if reason else f"Paused ({_words(status).removeprefix('paused ')})."
         return f"Stopped: {reason}" if reason else f"Stopped ({_words(status)})."
@@ -105,19 +137,38 @@ def _transition(entry: Mapping[str, Any]) -> str | None:
     return None
 
 
-def _started(entry: Mapping[str, Any], state: Mapping[str, Any]) -> str:
-    text = f"{roles.screen_name(entry.get('stage') or entry.get('role'), state)} started"
+def _stage_key(entry: Mapping[str, Any]) -> str:
+    return str(entry.get("stage") or entry.get("role") or "")
+
+
+def _doing(stage_key: str, state: Mapping[str, Any]) -> str | None:
+    if stage_key.endswith("_report_repair"):
+        return "repairing its report"
+    if stage_key == "write_acceptance_tests":
+        return "writing acceptance tests"
+    job = roles.job_for_stage(stage_key, state)
+    return DOING.get(job) if job is not None else None
+
+
+def _started(entry: Mapping[str, Any], state: Mapping[str, Any]) -> str | None:
+    stage_key = _stage_key(entry)
+    if stage_key in SKIP_STAGES:
+        return None
+    text = f"{roles.screen_name(stage_key, state)} started"
     if entry.get("task_id"):
         text += f" on task {entry['task_id']}"
     tool = ", ".join(str(part) for part in (entry.get("backend"), entry.get("model")) if part)
     if tool:
         text += f" ({tool})"
-    doing = DOING.get(roles.job_for_stage(entry.get("stage") or entry.get("role") or "", state))
+    doing = _doing(stage_key, state)
     return f"{text}: {doing}." if doing else f"{text}."
 
 
-def _finished(entry: Mapping[str, Any], state: Mapping[str, Any]) -> str:
-    name = roles.screen_name(entry.get("stage") or entry.get("role"), state)
+def _finished(entry: Mapping[str, Any], state: Mapping[str, Any]) -> str | None:
+    stage_key = _stage_key(entry)
+    if stage_key in SKIP_STAGES:
+        return None
+    name = roles.screen_name(stage_key, state)
     if entry.get("timed_out"):
         return f"{name} ran out of time."
     seconds = entry.get("duration_seconds")
@@ -127,20 +178,20 @@ def _finished(entry: Mapping[str, Any], state: Mapping[str, Any]) -> str:
         return f"{name} finished{took}, but its report was not accepted."
     if outcome != "completed":
         return f"{name} ended{took} without a usable result."
-    details = [f"{name} finished{took}"]
+    parts = [f"{name} finished{took}"]
     files = entry.get("changed_files")
     if files:
-        details.append(f"changed {files} file{'s' if files != 1 else ''}")
+        parts.append(f"changed {files} file{'s' if files != 1 else ''}")
     if isinstance(entry.get("cost_usd"), int | float) and entry["cost_usd"] > 0:
-        details.append(f"cost ${entry['cost_usd']:.2f}")
-    return ", ".join(details) + "."
+        parts.append(f"cost ${entry['cost_usd']:.2f}")
+    return ", ".join(parts) + "."
 
 
 def line(entry: Mapping[str, Any], state: Mapping[str, Any]) -> str | None:
     """One activity-log entry as a sentence for a person, or None when it is only machinery."""
     event = entry.get("event")
     if event == "transition":
-        return _transition(entry)
+        return _transition(entry, state)
     if event == "stage_started":
         return _started(entry, state)
     if event == "stage_finished":
@@ -151,7 +202,12 @@ def line(entry: Mapping[str, Any], state: Mapping[str, Any]) -> str | None:
     if event == "plan_revision":
         return f"Plan revision {entry.get('revision')} written."
     if event == "plan_approval":
-        return "Plan approved." if entry.get("status") == "approved" else f"Plan is {_words(entry.get('status'))}."
+        approval = entry.get("status")
+        if approval == "approved":
+            return "Plan approved."
+        if approval in (None, "", "draft"):
+            return None
+        return f"Plan is {_words(approval)}."
     if event == "human_review":
         return f"Your review of {entry.get('criterion')} was recorded."
     if event == "builders" and entry.get("workers"):
@@ -161,51 +217,81 @@ def line(entry: Mapping[str, Any], state: Mapping[str, Any]) -> str | None:
 
 def details(report: Mapping[str, Any]) -> list[str]:
     """What a stage's report concluded and found, one short line each."""
-    found = []
+    found: list[str] = []
     for key, label in TEXTS:
-        if isinstance(report.get(key), str) and report[key].strip():
-            found.append(label + _flat(report[key] if label != "Decision: " else _words(report[key])))
+        value = report.get(key)
+        if isinstance(value, str) and value.strip():
+            cleaned = _words(value) if label == "Decision: " else _clean(value)
+            if cleaned:
+                found.append(label + cleaned)
     for key, label in LISTS:
-        items = report.get(key) if isinstance(report.get(key), list) else []
+        raw = report.get(key)
+        items = raw if isinstance(raw, list) else []
         texts = [
             item if isinstance(item, str) else next((item[k] for k in ITEM_TEXT if item.get(k)), "")
             for item in items
             if isinstance(item, str | dict)
         ]
-        texts = [text for text in texts if isinstance(text, str) and text.strip()]
-        found += [label + _flat(text) for text in texts[:LIST_LIMIT]]
-        if len(texts) > LIST_LIMIT:
-            found.append(f"…and {len(texts) - LIST_LIMIT} more.")
+        cleaned_items = [cleaned for text in texts if isinstance(text, str) and (cleaned := _clean(text))]
+        found += [label + text for text in cleaned_items[:LIST_LIMIT]]
+        if len(cleaned_items) > LIST_LIMIT:
+            found.append(f"…and {len(cleaned_items) - LIST_LIMIT} more.")
     for key, label in AFTER:
-        if isinstance(report.get(key), str) and report[key].strip():
-            found.append(label + _flat(report[key]))
+        value = report.get(key)
+        if isinstance(value, str) and value.strip():
+            cleaned = _clean(value)
+            if cleaned:
+                found.append(label + cleaned)
     return found
 
 
-def _report(entry: Mapping[str, Any]) -> list[str]:
-    if entry.get("event") != "stage_finished" or entry.get("outcome") != "completed" or not entry.get("report"):
+def _report(entry: Mapping[str, Any], run_dir: Path, report_path: str | None) -> list[str]:
+    if entry.get("event") != "stage_finished" or entry.get("outcome") != "completed" or not report_path:
         return []
     try:
-        report = json.loads(Path(entry["report"]).read_text(encoding="utf-8"))
+        path = Path(report_path)
+        if path.is_symlink() or not path.is_file():
+            return []
+        if not path.resolve().is_relative_to(Path(run_dir).resolve()):
+            return []
+        if path.stat().st_size > MAX_REPORT_BYTES:
+            return []
+        report = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return []
     return details(report) if isinstance(report, dict) else []
 
 
-def append(run_dir: Path, at: str, entries: list[dict], state: Mapping[str, Any]) -> None:
+def append(
+    run_dir: Path,
+    at: str,
+    entries: list[dict[str, Any]],
+    state: Mapping[str, Any],
+    *,
+    reports: Mapping[int, str] | None = None,
+) -> None:
     """Append ``entries`` (activity-log events saved at ``at``) to the run's log as sentences.
 
-    A finished stage's entry may name its report file as ``report``; its conclusions follow
-    the stage's line, indented under the sentence.
+    A finished stage's report path may be passed in ``reports`` keyed by ``id(entry)``;
+    its conclusions follow the stage's line, indented under the sentence.
     """
     stamp = dt.datetime.fromisoformat(at).astimezone().strftime("%Y-%m-%d %H:%M:%S")
     indent = " " * (len(stamp) + 4)
-    lines = []
-    for entry in entries:
+    ordered = sorted(entries, key=lambda item: _EVENT_ORDER.get(str(item.get("event") or ""), 6))
+    rendered: list[tuple[str, list[str]]] = []
+    for entry in ordered:
         text = line(entry, state)
-        if text:
-            lines.append(f"{stamp}  {' '.join(text.split())}\n")
-            lines += [f"{indent}{detail}\n" for detail in _report(entry)]
+        if not text:
+            continue
+        report_path = reports.get(id(entry)) if reports is not None else entry.get("report")
+        rendered.append((text, _report(entry, run_dir, report_path if isinstance(report_path, str) else None)))
+    has_ready_to_build = any(text == PHASES["READY_TO_EXECUTE"] for text, _ in rendered)
+    lines: list[str] = []
+    for text, extra in rendered:
+        if has_ready_to_build and text == "Plan approved.":
+            continue
+        lines.append(f"{stamp}  {' '.join(text.split())}\n")
+        lines += [f"{indent}{detail}\n" for detail in extra]
     if lines:
         with (Path(run_dir) / LOG_NAME).open("a", encoding="utf-8") as stream:
             stream.write("".join(lines))
