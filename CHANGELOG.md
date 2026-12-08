@@ -22,6 +22,7 @@ PR template asks for an entry here; a change without one is incomplete.
 
 ### Added
 
+- **Human-readable run log.** Each run writes timestamped stage narration and bounded report summaries, verdicts, decisions and findings to `run.log`, without exposing commands or internal stage codes.
 - **A combined-review run says which call did the validation (#4552, PR 1).** With `--review-routing combined`, the
   Builder's exit saves a `tester` skip in the run's `stage_skips` record as it hands the work to
   `review_checkpoint`, so `stage_decisions` lists the Tester as skipped after the Builder and before the

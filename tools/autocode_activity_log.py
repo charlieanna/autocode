@@ -8,7 +8,8 @@ approvals. It records activity, never content: no prompts, plans, answers,
 feedback, code, diffs, file names, findings text or model output. Flag values
 are dropped because they can carry answers and feedback.
 
-Unlike progress_messages in state.json, nothing is trimmed. Logging is
+The same events are also written as plain sentences to RUN/run.log
+(autocode_run_log) for a person to read. Unlike progress_messages in state.json, nothing is trimmed. Logging is
 best-effort: a failure to append never fails the checkpoint or the run.
 """
 
@@ -23,9 +24,11 @@ from typing import TYPE_CHECKING
 
 try:
     from . import autocode_attempt_ledger as attempt_ledger
+    from . import autocode_run_log as run_log
     from . import autocode_stage_backend as stage_backend
 except ImportError:
     import autocode_attempt_ledger as attempt_ledger
+    import autocode_run_log as run_log
     import autocode_stage_backend as stage_backend
 
 if TYPE_CHECKING:
@@ -149,7 +152,7 @@ def _last_snapshot(path: Path) -> dict | None:
     return None
 
 
-def _finished(before: dict, current: dict, state: RunState) -> list[dict]:
+def _finished(before: dict, current: dict, state: RunState, *, reports: dict[int, str] | None = None) -> list[dict]:
     """One stage_finished per attempt identity, when the attempt ledger first knows its outcome.
 
     The snapshot keeps the stage count plus two short digest lists (never paths): saved rows
@@ -168,7 +171,10 @@ def _finished(before: dict, current: dict, state: RunState) -> list[dict]:
     for attempt in attempt_ledger.journal(state):
         if attempt.position is None:
             if attempt.outcome is not None and attempt.digest not in retained:
-                found.append(_stage_finished(attempt, default_provider=default_provider))
+                entry = _stage_finished(attempt, default_provider=default_provider)
+                if reports is not None and isinstance(attempt.record.get("output"), str):
+                    reports[id(entry)] = attempt.record["output"]
+                found.append(entry)
                 retained.append(attempt.digest)
             continue
         if attempt.position < logged and attempt.digest not in unsettled:
@@ -180,12 +186,17 @@ def _finished(before: dict, current: dict, state: RunState) -> list[dict]:
             # Announced while it was retained: its saved row (archived or not) is that same attempt.
             retained = [digest for digest in retained if digest not in announced]
         else:
-            found.append(_stage_finished(attempt, default_provider=default_provider))
+            entry = _stage_finished(attempt, default_provider=default_provider)
+            if reports is not None and isinstance(attempt.record.get("output"), str):
+                reports[id(entry)] = attempt.record["output"]
+            found.append(entry)
     current.update(unsettled=pending, retained=retained)
     return found
 
 
-def events(previous: dict | None, current: dict, state: RunState) -> list[dict]:
+def events(
+    previous: dict | None, current: dict, state: RunState, *, reports: dict[int, str] | None = None
+) -> list[dict]:
     found = []
     before = previous or {}
     transition = {
@@ -209,7 +220,7 @@ def events(previous: dict | None, current: dict, state: RunState) -> list[dict]:
                 default_provider=(state.get("settings") or {}).get("provider"),
             )
         )
-    found += _finished(before, current, state)
+    found += _finished(before, current, state, reports=reports)
     if previous is not None and current["findings"] != before.get("findings"):
         found.append({"event": "findings", "counts": current["findings"]})
     if current["contract_revision"] != before.get("contract_revision") and current["contract_revision"] is not None:
@@ -242,7 +253,8 @@ def record(state_path, state: RunState) -> None:
                 }
             )
         current = snapshot(state)
-        found += events(_last_snapshot(path), current, state)
+        reports: dict[int, str] = {}
+        found += events(_last_snapshot(path), current, state, reports=reports)
         if not found:
             return
         at, pid = _now(), os.getpid()
@@ -250,5 +262,6 @@ def record(state_path, state: RunState) -> None:
         lines[-1]["snapshot"] = current
         with path.open("a") as stream:
             stream.write("".join(json.dumps(line, sort_keys=True) + "\n" for line in lines))
+        run_log.append(path.parent, at, found, state, reports=reports)
     except Exception:  # the activity log must never break a checkpoint
         pass

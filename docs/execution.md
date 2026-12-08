@@ -1332,6 +1332,40 @@ by their file paths.
 operator decisions) and `--out` copies it. Runs saved before this log existed have
 no `activity.jsonl`; their log starts with the next save.
 
+### Readable run log
+
+The same events are also written to `run.log`, next to `activity.jsonl`, as one
+timestamped sentence each, so a person can follow a run with
+`tail -f .autocode/runs/RUN/run.log` without reading JSON. Each stage says what it is
+about to do when it starts. When it finishes, the conclusions of its report follow,
+indented: its summary, verdict or decision, and what it found (findings, plan
+concerns, open questions, remaining risks, criteria it could not verify), at most five
+of each:
+
+```text
+2026-12-07 18:52:04  Planner started (Claude Code, claude-opus-5.5): writing the plan.
+2026-12-07 18:54:11  Planner finished in 2m 07s, cost $0.41.
+                       Sum invoice lines in cents and round once, with a refund test.
+2026-12-07 18:54:12  Plan Reviewer started (Codex, gpt-6.2-astra): checking the plan.
+2026-12-07 18:55:30  Plan Reviewer finished in 1m 18s.
+                       One gap in the plan.
+                       Concern: No acceptance test covers partial refunds.
+2026-12-07 18:58:40  Plan approved.
+2026-12-07 18:58:41  Builder started on task M1 (Claude Code, claude-sonnet-5.5): making the change.
+2026-12-07 19:03:02  Builder finished in 4m 21s, changed 3 files.
+                       Summed in cents in billing/money.py and added tests/test_cent_drift.py.
+2026-12-07 19:03:05  Tester started on task M1 (Codex, gpt-6.2-sol): testing the change independently.
+2026-12-07 19:06:40  Tester finished in 3m 35s.
+                       Verdict: FAIL
+                       Found: Refunds still round each line before summing.
+```
+
+It leaves out the machinery: invocations, flags, commands run, process IDs and
+internal stage codes; a stop reason keeps only its sentences meant for a person, and
+every entry stays on one line. Times are local, and a failure to append never fails
+the checkpoint (`tools/autocode_run_log.py`). `activity.jsonl` still names no report
+files.
+
 ## Pause, recovery, and abandonment
 
 ### Usage accounting
