@@ -404,6 +404,8 @@ def _removes_or_moves_path(clause: str, path: str) -> bool:
     if path not in clause or _NEGATED_REMOVAL.search(clause):
         return False
     escaped = re.escape(path)
+    # "lines 12-18 of PATH were removed", "remove TestX from PATH": the file holds what is removed (#4604).
+    clause = re.sub(rf"\b(?:of|from|in|inside|within)\s+[`'\"]?{escaped}(?![\w./:-])[`'\"]?", " ", clause, flags=re.I)
     before = re.compile(
         rf"\b(?:delet(?:e|es|ed|ing)|remov(?:e|es|ed|ing)|relocat(?:e|es|ed|ing)|mov(?:e|es|ed|ing))"
         rf"(?:\s+[\w`'\"./()-]+){{0,6}}\s+[`'\"]?{escaped}(?![\w./:-])",
@@ -470,15 +472,16 @@ def _deleted_test_problem(state: RunState, workspace, body) -> str | None:
                 and test_cases.mark(row.get("verification_method")) == test_cases.MARK
             ]
             where = (
-                f"attach those `supersedes` entries to a behavioral `test:` criterion ({', '.join(test_ids)})"
+                f"attach those `supersedes` entries to a behavioral `test:` criterion ({', '.join(test_ids)}), keeping "
+                "any file-absence criterion on an ordinary Validator inspection `verification_method` with `supersedes: []`"
                 if test_ids
-                else "attach those `supersedes` entries to a behavioral `test:` criterion whose new test fails (or does not exist yet) on the original code and passes with the change"
+                else "this plan has no `test:` criterion, so list them on the criterion that removes or moves the file"
             )
             return (
                 f"This plan removes or moves existing test file {path}, which defines {len(names)} original test(s), "
                 f"without listing them in supersedes: {sample}{more}. An existing test file may be removed or moved "
-                f'only when a `test:` criterion lists each of its original tests in `supersedes` (`{{"file": {path!r}, "test": "<name>"}}`): '
-                f"{where}, keeping any file-absence criterion on an ordinary Validator inspection `verification_method` with `supersedes: []`"
+                f'only when the plan lists each of its original tests in `supersedes` (`{{"file": {path!r}, "test": "<name>"}}`): '
+                f"{where}"
             )
     return None
 
