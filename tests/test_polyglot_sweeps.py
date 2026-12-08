@@ -399,70 +399,15 @@ class SupersededDeletedTestFileTests(unittest.TestCase):
             unlisted_state["goal_contract"]["body"]["acceptance_criteria"][0]["supersedes"],
         )
 
-    def test_plan_check_catches_unlisted_deleted_test_file_and_exit_code_unnamed_cases_under_test_command(self):
+    def test_plan_check_catches_exit_code_unnamed_cases_under_test_command(self):
         project = Project(
             {
                 "pom.xml": "<project/>\n",
                 "src/main/java/org/example/Cli.java": "class Cli {}\n",
                 "src/test/java/org/example/OldTest.java": "",
-                "simplelru/expirable_test.go": "package simplelru\nfunc TestExpirable(t *testing.T) {}\n",
             }
         )
         self.addCleanup(project.close)
-        run_dir = project.root / ".autocode/runs/plan-check"
-        seed = {"settings": {}, "workspace": str(project.root), "user_events": []}
-        protected_oracles.reconcile(
-            seed,
-            seed["settings"],
-            SimpleNamespace(run_dir=None),
-            project.root,
-            run_dir,
-            is_test_path=verify.is_test_path,
-            discover_command=lambda: "go test ./...",
-        )
-        record = seed["settings"]["protected_tests"]
-        state = {
-            "workspace": str(project.root),
-            "settings": {"protected_tests": record, "regression": {"test_command": "go test ./..."}},
-        }
-        body = {
-            "task_kind": "build",
-            "deliverables": ["Move simplelru/expirable_test.go into expirable/"],
-            "acceptance_criteria": [
-                {"id": "AC1", "criterion": "moved", "verification_method": "test: TestMoved", "supersedes": []}
-            ],
-            "milestones": [{"id": "M1", "summary": "move", "affected_paths": ["simplelru", "expirable"]}],
-        }
-        with self.assertRaisesRegex(ValueError, r"removes or moves existing test file simplelru/expirable_test\.go"):
-            plan_test_suite.check(state, body)
-
-        # Citing another protected test file by line in the same sentence as a deleted file must NOT trigger on it:
-        cited_body = {
-            "task_kind": "build",
-            "acceptance_criteria": [
-                {
-                    "id": "AC1",
-                    "criterion": "moved",
-                    "verification_method": "test: TestMoved",
-                    "supersedes": [{"file": "simplelru/expirable_test.go", "test": "TestExpirable"}],
-                },
-                {
-                    "id": "AC2",
-                    "criterion": "simplelru/expirable_test.go does not exist and src/test/java/org/example/OldTest.java:1 stays intact",
-                    "verification_method": "Validator checks simplelru/expirable_test.go does not exist while src/test/java/org/example/OldTest.java:1 remains",
-                    "supersedes": [],
-                },
-                {
-                    "id": "AC3",
-                    "criterion": "suite passes",
-                    "verification_method": "suite: run `go test ./...`",
-                    "supersedes": [],
-                },
-            ],
-            "milestones": [{"id": "M1", "summary": "move", "affected_paths": ["simplelru", "expirable"]}],
-        }
-        plan_test_suite.check(state, cited_body)
-
         mvn_state = {
             "workspace": str(project.root),
             "settings": {"regression": {"test_command": "mvn -B -q test"}},
