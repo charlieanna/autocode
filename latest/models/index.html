@@ -2340,7 +2340,7 @@
 
 
 <h1 id="models-roles-and-escalation">Models, roles, and escalation<a class="headerlink" href="#models-roles-and-escalation" title="Permanent link">&para;</a></h1>
-<p><a href="https://github.com/charlieanna/autocode/blob/028ea2d028105d2e1941b900f4f5d4f5095ccced/README.md">← Back to README</a></p>
+<p><a href="https://github.com/charlieanna/autocode/blob/316684b8b8d446b593b63a9f6a678007e5a7e05e/README.md">← Back to README</a></p>
 <h2 id="roles">Roles<a class="headerlink" href="#roles" title="Permanent link">&para;</a></h2>
 <p>Every stage of a run has a <strong>role</strong>. Role names describe responsibilities, not
 mandatory models — each role can select any provider/model from <code>opencode models</code>
@@ -2510,7 +2510,7 @@ with trigger <code>plan_sent_back</code>, the Planner's session is rotated, and 
 for the rest of the run, so a run climbs at most once. If the stronger revision is still blocked,
 the diff-locked final review returns any open user decisions as blocking questions.</p>
 <p>Two scripted scenarios check these rows end to end, through <code>autocode --status --json</code>
-(<a href="https://github.com/charlieanna/autocode/blob/028ea2d028105d2e1941b900f4f5d4f5095ccced/scenarios/README.md#catalog">catalog</a>). In <code>escalation-converts</code> the Builder's stronger
+(<a href="https://github.com/charlieanna/autocode/blob/316684b8b8d446b593b63a9f6a678007e5a7e05e/scenarios/README.md#catalog">catalog</a>). In <code>escalation-converts</code> the Builder's stronger
 attempt fixes what its ordinary attempts could not: one row, from the Builder's route to GPT-6
 Sol XHigh, one attempt with its cost, <code>passed</code>, and the run completes; <code>escalation_outcomes</code>
 stamps that attempt and the ordinary retry before it <code>passed</code> too. In <code>escalation-ladder-end</code>
@@ -2848,7 +2848,7 @@ own backend, and each stage's record says what ran, what would be suggested and 
 turns it back on, and <code>AUTOCODE_AUTO_CHOICE=off|shadow</code> wins over the saved switch. A ledger that cannot be
 read is recorded as unavailable and never stops a launch.</p>
 <p>On 208 saved runs the rules held, and nothing was suggested: every run had used one route per stage, so
-there was no second route to compare (<a href="https://github.com/charlieanna/autocode/blob/028ea2d028105d2e1941b900f4f5d4f5095ccced/docs/bugs/2026-11-28-route-suggestion-backtest.md">the replay</a>,
+there was no second route to compare (<a href="https://github.com/charlieanna/autocode/blob/316684b8b8d446b593b63a9f6a678007e5a7e05e/docs/bugs/2026-11-28-route-suggestion-backtest.md">the replay</a>,
 <code>tools/autocode_route_backtest.py</code>).</p>
 <h3 id="ranking-your-own-models-by-measurement">Ranking your own models by measurement<a class="headerlink" href="#ranking-your-own-models-by-measurement" title="Permanent link">&para;</a></h3>
 <p>Automatic selection ranks only the models it has evidence for. Until now that was the shipped
