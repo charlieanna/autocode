@@ -2128,7 +2128,7 @@
 
 
 <h1 id="execution-and-completion">Execution and completion<a class="headerlink" href="#execution-and-completion" title="Permanent link">&para;</a></h1>
-<p><a href="https://github.com/charlieanna/autocode/blob/254679fca8826d54c96dfde585ff635066658556/README.md">← Back to README</a></p>
+<p><a href="https://github.com/charlieanna/autocode/blob/32285f99bdd0c61547685be8a9cdcc290b14ea94/README.md">← Back to README</a></p>
 <p>This page covers independent milestone Builders, milestone checkpoints and acceptance,
 open findings, timeouts and recovery, and the completion gate.</p>
 <h2 id="the-projects-own-tests-as-examples">The project's own tests as examples<a class="headerlink" href="#the-projects-own-tests-as-examples" title="Permanent link">&para;</a></h2>
@@ -2521,17 +2521,17 @@ before a PASS is accepted, the runner requires its own current execution of each
 <li><strong>What is refused.</strong> A check that runs <code>git status</code> is refused before anything
   runs: it reads the working tree's state, not the product, and once the work is
   committed and merged it lists nothing
-  (<a href="https://github.com/charlieanna/autocode/blob/254679fca8826d54c96dfde585ff635066658556/docs/bugs/2026-10-06-replay-uncommitted-git-state.md">bug note</a>). So a new plan
+  (<a href="https://github.com/charlieanna/autocode/blob/32285f99bdd0c61547685be8a9cdcc290b14ea94/docs/bugs/2026-10-06-replay-uncommitted-git-state.md">bug note</a>). So a new plan
   that names <code>git status</code> is refused when its author hands it in: a criterion's
   verification method, a task's validation plan or requirements, a progressive
   slice's check, a user's <code>--edit-goal</code> or <code>--goal-file</code>. The Planner, Plan Reviewer, Completion
   Reviewer or Resolver gets its report back for repair, with every such row named.
-  A contract approved before this rule is not checked again (<a href="https://github.com/charlieanna/autocode/blob/254679fca8826d54c96dfde585ff635066658556/docs/bugs/2026-10-07-plan-names-git-status.md">bug note</a>).
+  A contract approved before this rule is not checked again (<a href="https://github.com/charlieanna/autocode/blob/32285f99bdd0c61547685be8a9cdcc290b14ea94/docs/bugs/2026-10-07-plan-names-git-status.md">bug note</a>).
   A new plan with a command that <code>/bin/sh</code> cannot parse is refused at the same
   points, in the same repair. The replay runs each planned command with
   <code>/bin/sh -c</code>, so the runner asks that shell to read the command with <code>sh -n</code>,
   which runs nothing. A live step with backticks inside double quotes could
-  never run (<a href="https://github.com/charlieanna/autocode/blob/254679fca8826d54c96dfde585ff635066658556/docs/bugs/2026-10-07-plan-check-shell-syntax.md">bug note</a>).</li>
+  never run (<a href="https://github.com/charlieanna/autocode/blob/32285f99bdd0c61547685be8a9cdcc290b14ea94/docs/bugs/2026-10-07-plan-check-shell-syntax.md">bug note</a>).</li>
 <li><strong>A validate task's new steps are run when it is written.</strong> A Completion
   Reviewer or Resolver that finds a criterion without evidence hands the Tester a
   validate task, with steps of its own. Such a step must exit 0 in this replay,
@@ -2544,7 +2544,7 @@ before a PASS is accepted, the runner requires its own current execution of each
   the last accepted validation passed on this same source, is not run again here,
   and a failure the base revision has identically is the base's, as below. An
   implement task's steps are not run: they may fail until the Builder works
-  (<a href="https://github.com/charlieanna/autocode/blob/254679fca8826d54c96dfde585ff635066658556/docs/bugs/2026-11-13-task-kind-survey.md">task-kind survey</a>, section 36).</li>
+  (<a href="https://github.com/charlieanna/autocode/blob/32285f99bdd0c61547685be8a9cdcc290b14ea94/docs/bugs/2026-11-13-task-kind-survey.md">task-kind survey</a>, section 36).</li>
 <li><strong>When one does not reproduce.</strong> The Tester's report is rejected with the
   command, the runner's exit code and the end of its output. The Tester then runs
   again on the same source, once, and is told the command, how its replay ended
@@ -2954,7 +2954,7 @@ plan and review approval the harness gave a run must also be listed among that r
 and so must each budget pause the scenario's person acknowledged, as the resume that names it.
 In a components scenario each such gate names the task run it was given to, so an
 approval listed only in another component's run fails
-(<a href="https://github.com/charlieanna/autocode/blob/254679fca8826d54c96dfde585ff635066658556/scenarios/README.md">scenarios/README.md</a>).</p>
+(<a href="https://github.com/charlieanna/autocode/blob/32285f99bdd0c61547685be8a9cdcc290b14ea94/scenarios/README.md">scenarios/README.md</a>).</p>
 <h4 id="required-approver">Required approver<a class="headerlink" href="#required-approver" title="Permanent link">&para;</a></h4>
 <p>A team that wants only named people to approve can list their Git email addresses as
 <code>require-approver</code> in its <a href="../cli/#project-settings">project settings</a>:</p>
@@ -3386,6 +3386,35 @@ by their file paths.</p>
 <p><code>autocode unattended --analyze</code> summarizes the log (calls by caller, stages, stops,
 operator decisions) and <code>--out</code> copies it. Runs saved before this log existed have
 no <code>activity.jsonl</code>; their log starts with the next save.</p>
+<h3 id="readable-run-log">Readable run log<a class="headerlink" href="#readable-run-log" title="Permanent link">&para;</a></h3>
+<p>The same events are also written to <code>run.log</code>, next to <code>activity.jsonl</code>, as one
+timestamped sentence each, so a person can follow a run with
+<code>tail -f .autocode/runs/RUN/run.log</code> without reading JSON. Each stage says what it is
+about to do when it starts. When it finishes, the conclusions of its report follow,
+indented: its summary, verdict or decision, and what it found (findings, plan
+concerns, open questions, remaining risks, criteria it could not verify), at most five
+of each:</p>
+<pre><code class="language-text">2026-12-07 18:52:04  Planner started (Claude Code, claude-opus-5.5): writing the plan.
+2026-12-07 18:54:11  Planner finished in 2m 07s, cost $0.41.
+                       Sum invoice lines in cents and round once, with a refund test.
+2026-12-07 18:54:12  Plan Reviewer started (Codex, gpt-6.2-astra): checking the plan.
+2026-12-07 18:55:30  Plan Reviewer finished in 1m 18s.
+                       One gap in the plan.
+                       Concern: No acceptance test covers partial refunds.
+2026-12-07 18:58:40  Plan approved.
+2026-12-07 18:58:41  Builder started on task M1 (Claude Code, claude-sonnet-5.5): making the change.
+2026-12-07 19:03:02  Builder finished in 4m 21s, changed 3 files.
+                       Summed in cents in billing/money.py and added tests/test_cent_drift.py.
+2026-12-07 19:03:05  Tester started on task M1 (Codex, gpt-6.2-sol): testing the change independently.
+2026-12-07 19:06:40  Tester finished in 3m 35s.
+                       Verdict: FAIL
+                       Found: Refunds still round each line before summing.
+</code></pre>
+<p>It leaves out the machinery: invocations, flags, commands run, process IDs and
+internal stage codes; a stop reason keeps only its sentences meant for a person, and
+every entry stays on one line. Times are local, and a failure to append never fails
+the checkpoint (<code>tools/autocode_run_log.py</code>). <code>activity.jsonl</code> still names no report
+files.</p>
 <h2 id="pause-recovery-and-abandonment">Pause, recovery, and abandonment<a class="headerlink" href="#pause-recovery-and-abandonment" title="Permanent link">&para;</a></h2>
 <h3 id="usage-accounting">Usage accounting<a class="headerlink" href="#usage-accounting" title="Permanent link">&para;</a></h3>
 <p>Token usage and provider-reported cost are recorded for accounting. Cumulative
