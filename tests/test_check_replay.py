@@ -819,7 +819,7 @@ class BaseAttributionTests(unittest.TestCase):
             self.replay(base=base)
         self.assertIn("exits 1 on the base revision, not 3", str(rejected.exception))
 
-    def test_only_a_planned_plain_command_is_compared_with_the_base(self):
+    def test_only_a_planned_check_is_compared_with_the_base(self):
         base = self.base("TODO: old\n")
         calls = []
 
@@ -833,17 +833,44 @@ class BaseAttributionTests(unittest.TestCase):
                 [{"command": self.COMMAND, "exit_code": 0, "evidence_ref": "event:a"}], planned=False, base_run=base_run
             )
         self.assertNotIsInstance(rejected.exception, check_replay.PlannedCheckFailure)
-        # A test runner's tests are judged by name (regression proof, preservation), never by the base's output.
+        self.assertEqual([], calls)
+
+    def test_a_planned_runner_check_failing_in_the_same_tests_on_the_base_is_not_the_changes(self):
+        # #4599: a planned test command whose named failures the base already has cannot be
+        # satisfied by any change. It is judged by those names, as the regression proof judges
+        # them, not by an output that can never repeat (timings, a toolchain's wording).
         (self.workspace / "test_old.py").write_text(
             "import unittest\nclass T(unittest.TestCase):\n    def test_old(self):\n        self.fail('old')\n"
         )
-        self.git("add", ".")
-        self.git("-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-qm", "old failing test")
+        base = self.base("TODO: old\n")
+        calls = []
+
+        def base_run(*args, **kwargs):
+            calls.append(kwargs["command"])
+            return base_command.run(*args, **kwargs, base=base)
+
+        # The second command is the first behind a literal env prefix, as plans write them.
+        for command in ("python3 -m unittest test_old", "TEST_X=1 python3 -m unittest test_old"):
+            with self.subTest(command=command):
+                self.COMMAND = command
+                result = self.replay(base_run=base_run)
+                self.assertEqual("PASS", result["verdict"])
+                [row] = result["checks"]
+                self.assertEqual("base", row["base_attribution"]["kind"])
+                self.assertIn("same tests", row["base_attribution"]["reason"])
+        self.assertEqual(["python3 -m unittest test_old", "TEST_X=1 python3 -m unittest test_old"], calls)
+
+        # A test that fails only on the candidate is still the change's, named in the rejection.
+        (self.workspace / "test_old.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n"
+            "    def test_old(self):\n        self.fail('old')\n"
+            "    def test_new(self):\n        self.fail('new')\n"
+        )
         self.COMMAND = "python3 -m unittest test_old"
         with self.assertRaises(check_replay.PlannedCheckFailure) as rejected:
             self.replay(base_run=base_run)
-        self.assertNotIn("base revision", str(rejected.exception))
-        self.assertEqual([], calls)
+        self.assertIn("fail only on the change", str(rejected.exception))
+        self.assertIn("test_new", str(rejected.exception))
 
     def test_progressive_verification_keeps_every_failure_the_changes(self):
         base = self.base("TODO: old\n")

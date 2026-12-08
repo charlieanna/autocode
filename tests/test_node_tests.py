@@ -134,6 +134,16 @@ class CommandTests(unittest.TestCase):
             shlex.split(framework.targeted(["tests/new test.cjs", "tests/test_other.py"])),
         )
 
+    def test_bare_assignment_prefix_is_recognized(self):
+        # The same literal prefix without `env` is the same invocation (#4599);
+        # a bare NODE_OPTIONS stays refused, as behind `env`.
+        framework = verify.command_framework("TEST_X=1 node --test old.test.cjs")
+        self.assertEqual("node", framework.name)
+        self.assertEqual(
+            ["TEST_X=1", "node", "--test", "new.test.cjs"], shlex.split(framework.targeted(["new.test.cjs"]))
+        )
+        self.assertIsNone(verify.command_framework("NODE_OPTIONS=--no-warnings node --test old.test.cjs"))
+
     def test_preload_options_before_test_are_not_mistaken_for_a_script(self):
         for options in (
             ["--require", "./setup.cjs"],

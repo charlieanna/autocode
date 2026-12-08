@@ -104,7 +104,6 @@ class GoInvocationTests(unittest.TestCase):
             "go test . # comment",
             'sh -c "go test ."',
             "env -i go test .",
-            "GOWORK=off go test .",
             "/tools/not-go test .",
             "go vet .",
             "go test -run 'unclosed",
@@ -117,6 +116,19 @@ class GoInvocationTests(unittest.TestCase):
                 framework = verify.Framework("go", "go test ./...")
                 self.assertEqual(command, verify._with_results(framework, command, "unused.xml"))
                 self.assertFalse(verify.expects_results(framework, command))
+
+    def test_bare_assignment_prefix_is_kept_with_the_invocation(self):
+        # A literal NAME=value prefix without `env` runs the same program (#4599): plans write
+        # suite and check commands that way, and refusing them left the run comparing raw output.
+        command = "AWS_EC2_METADATA_DISABLED=true AWS_ACCESS_KEY_ID=test go test -count=1 ./..."
+        invocation = go_tests.parse(command)
+        self.assertEqual(("AWS_EC2_METADATA_DISABLED=true", "AWS_ACCESS_KEY_ID=test"), invocation.prefix)
+        self.assertEqual(
+            ["AWS_EC2_METADATA_DISABLED=true", "AWS_ACCESS_KEY_ID=test", "go", "test", "-json", "-count=1", "./..."],
+            shlex.split(invocation.instrument()),
+        )
+        self.assertEqual("go", verify.command_framework(command).name)
+        self.assertIsNotNone(go_tests.parse("GOWORK=off go test ."))
 
     def test_quoted_and_escaped_regex_literals_do_not_expand(self):
         for command in (

@@ -15,9 +15,28 @@ function; imports nothing from AutoCode, so any layer may use it.
 
 from __future__ import annotations
 
+import re
+
 # The characters the parsers refuse: control operators, redirection, subshells, expansion, escapes and
 # line breaks. A parser that reads Windows paths leaves out the backslash.
 DEFAULT = ";&|<>`$()\n\r\\"
+ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z_0-9]*=")
+ENV_WORDS = ("env", "/usr/bin/env", "/bin/env")
+
+
+def literal_prefix(words, env_words=ENV_WORDS) -> int:
+    """How many leading ``words`` only set the environment for the command after them.
+
+    A literal ``NAME=value`` prefix, with or without the ``env`` word: the shell runs the same
+    program either way, so a parser that accepts one accepts both (#4599)."""
+    offset = 0
+    if words and words[0] in env_words:
+        offset = 1
+    while offset < len(words) and ASSIGNMENT.match(words[offset]):
+        offset += 1
+    return offset
+
+
 # What a POSIX shell still reads inside double quotes.
 _EXPANDED_IN_DOUBLE_QUOTES = "`$\\"
 _LINE_BREAKS = "\n\r"

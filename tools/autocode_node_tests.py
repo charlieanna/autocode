@@ -77,13 +77,9 @@ def _split_command(command) -> tuple[list[str], list[str]] | None:
         return None
     if shell_syntax.outside_quotes(command, ";&|<>`$()\n\r"):
         return None
-    offset = 0
-    if words and words[0] in npm_scripts.ENV_WORDS:
-        offset = 1
-        while offset < len(words) and npm_scripts.ASSIGNMENT.match(words[offset]):
-            if words[offset].startswith("NODE_OPTIONS="):
-                return None  # NODE_OPTIONS can inject --test-reporter, --watch, --eval, or unknown options
-            offset += 1
+    offset = shell_syntax.literal_prefix(words, npm_scripts.ENV_WORDS)
+    if any(word.startswith("NODE_OPTIONS=") for word in words[:offset]):
+        return None  # NODE_OPTIONS can inject --test-reporter, --watch, --eval, or unknown options
     prefix, tail = words[:offset], words[offset:]
     if len(tail) < 2 or Path(tail[0]).name not in ("node", "node.exe") or "--test" not in tail:
         return None
@@ -319,7 +315,10 @@ def npm_test(command, tree):
     script = npm_test_declaration(command, tree)
     if script is None:
         return None
-    if command_words(script):
+    # Only a plain invocation is returned: behind an env prefix (either form) the runner's
+    # reporter rewrite would land before the runtime, so npm runs it differently (#4599).
+    invocation = parse(script)
+    if invocation is not None and not invocation.prefix:
         return None, script.strip()
     steps = script_steps(script)
     return (steps[0], steps[1].command) if steps else None
