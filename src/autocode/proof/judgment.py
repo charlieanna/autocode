@@ -1,0 +1,617 @@
+"""Unified pure proof judgment engine (``PASS`` / ``FAIL`` / ``UNVERIFIED`` / ``DOCS_ONLY``).
+
+Called identically by unattended ``autocode run`` and interactive ``autocode verify --plan RUN``.
+Pure functions over receipts, effective-baseline contents, plan criteria, and mutation/coverage
+data: zero subprocesses, zero filesystem writes, and zero legacy ``tools/`` imports.
+
+Enforces:
+1. File-type-aware verification: docs-only diffs return ``DOCS_ONLY`` (no fake code tests);
+   mixed diffs verify code deterministically and surface docs for factual review.
+2. Behavior-changing code diffs: fail-to-pass replay on ``base_with_candidate_tests`` +
+   immutable original-test preservation on ``candidate_with_base_tests`` + exact-token-approved
+   ``supersedes`` validation and matching.
+3. Behavior-preserving refactors (``guard:`` named tests or ``guard: run <cmd>``): pass-to-pass
+   proof across effective base and candidate without fabricating a failing-on-base test.
+4. Source-bound Surviving Mutant & Uncovered Hunk Map (``gap_id`` bound to ``(file, blob_sha256, line)``)
+   ready to hand to the strictly read-only second-vendor Verifier/QA.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import PurePosixPath
+from typing import Literal
+
+from .classify import DiffClassification, classify_diff, python_module_matches, strip_test_parameters
+
+VerdictStatus = Literal["PASS", "FAIL", "UNVERIFIED", "DOCS_ONLY"]
+MutantOutcome = Literal["killed", "survived", "timeout", "not_run"]
+
+_DOTTED_RE = re.compile(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$")
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_MINITEST_SPEC_RE = re.compile(r"^test_\d+_(.+)$")
+
+
+@dataclass(frozen=True, slots=True)
+class SuiteResults:
+    """Normalized per-test results reported by a test runner."""
+
+    passed: tuple[str, ...] = ()
+    failed: tuple[str, ...] = ()
+    skipped: tuple[str, ...] = ()
+    collection_errors: tuple[str, ...] = ()
+    complete: bool = True
+    aborted: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class CommandReceipt:
+    """Normalized receipt of one test or guard command execution."""
+
+    command: str
+    exit_code: int | None
+    timed_out: bool = False
+    error: str = ""
+    results: SuiteResults | None = None
+    tail: str = ""
+
+    @property
+    def completed(self) -> bool:
+        return self.exit_code is not None and not self.timed_out and not self.error
+
+
+@dataclass(frozen=True, slots=True)
+class SupersededTest:
+    """One original test explicitly authorized for replacement by an approved plan."""
+
+    file: str
+    test: str
+    criterion_id: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class GuardCriterion:
+    """A ``guard:`` criterion asserting existing behavior holds across effective base and candidate."""
+
+    criterion_id: str
+    test_name: str | None = None
+    command: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MutantRecord:
+    """Outcome of running proving tests against one changed-line mutant."""
+
+    mutant_id: str
+    path: str
+    line: int
+    operator: str
+    before: str
+    after: str
+    outcome: MutantOutcome
+    blob_sha256: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class UncoveredHunk:
+    """One changed product hunk whose lines were not executed during diff coverage."""
+
+    path: str
+    start: int
+    end: int
+    uncovered_lines: tuple[int, ...]
+    blob_sha256: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class GapItem:
+    """Source-pinned gap handed to the read-only second-vendor Verifier/QA."""
+
+    gap_id: str
+    kind: Literal["surviving_mutant", "uncovered_hunk"]
+    path: str
+    blob_sha256: str
+    line: int
+    detail: str
+
+
+@dataclass(frozen=True, slots=True)
+class SurvivingMutantMap:
+    """Structured map of surviving mutants and uncovered changed hunks for read-only QA."""
+
+    gaps: tuple[GapItem, ...] = ()
+    killed_count: int = 0
+    survived_count: int = 0
+    timeout_count: int = 0
+    not_run_count: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class ProofVerdict:
+    """Deterministic proof outcome shared identically by ``run`` and ``verify --plan``."""
+
+    status: VerdictStatus
+    diff_kind: Literal["empty", "docs_only", "mixed", "code"]
+    guard_only: bool
+    fail_to_pass: tuple[str, ...] = ()
+    pass_to_pass: tuple[str, ...] = ()
+    superseded_matched: tuple[str, ...] = ()
+    regressed_tests: tuple[str, ...] = ()
+    lost_tests: tuple[str, ...] = ()
+    failures: tuple[str, ...] = ()
+    unverified: tuple[str, ...] = ()
+    notes: tuple[str, ...] = ()
+    doc_files: tuple[str, ...] = ()
+    gap_map: SurvivingMutantMap = field(default_factory=SurvivingMutantMap)
+
+
+def _defines_test(text: str, name: str) -> bool:
+    if _IDENT_RE.fullmatch(name):
+        return re.search(rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])", text) is not None
+    return name in text
+
+
+def _own_names(rest: str) -> tuple[str, ...]:
+    last = rest.rsplit("::", 1)[-1]
+    names = [last.rsplit(" > ", 1)[-1], last]
+    spec = _MINITEST_SPEC_RE.match(last)
+    if spec:
+        names.insert(0, spec.group(1))
+    return tuple(dict.fromkeys(names))
+
+
+def _same_file(container: str, file_path: str) -> bool:
+    clean = container.strip().removeprefix("./")
+    return bool(clean) and (clean == file_path or file_path.endswith("/" + clean))
+
+
+def _names_guard(guard_name: str, test_name: str) -> bool:
+    return guard_name == test_name or any(guard_name.endswith(sep + test_name) for sep in ("::", ".", "/", " ", "#"))
+
+
+def validate_supersedes(
+    superseded: Sequence[SupersededTest],
+    effective_base_texts: Mapping[str, str],
+    *,
+    guards: Sequence[GuardCriterion] = (),
+) -> list[str]:
+    """Validate approved ``supersedes`` declarations against effective-base original test bytes.
+
+    Returns a list of concrete refusal reasons (empty when valid):
+    - Rejects empty/multiline test names.
+    - Rejects duplicate ``(file, test)`` across criteria.
+    - Rejects conflicts where a test is both superseded AND guarded by a ``guard:`` criterion.
+    - Rejects files missing from effective-base original tests or tests not defined in that file.
+    - Rejects ambiguous test names defined by another original test file in the same directory.
+    """
+    problems: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    guard_names = [g.test_name for g in guards if g.test_name]
+
+    for entry in superseded:
+        file_path = entry.file.strip()
+        test_name = entry.test
+        if not test_name.strip() or "\n" in test_name or test_name != test_name.strip():
+            problems.append(f"{entry.criterion_id or 'criterion'}: supersedes requires a single-line test name")
+            continue
+        key = (file_path, test_name)
+        if key in seen:
+            problems.append(f"{file_path}::{test_name} is superseded twice; list it on one criterion")
+            continue
+        seen.add(key)
+
+        for g_name in guard_names:
+            if _names_guard(g_name, test_name):
+                problems.append(f"{file_path}::{test_name} is both superseded and guarded by guard {g_name!r}")
+
+        base_text = effective_base_texts.get(file_path)
+        if base_text is None:
+            problems.append(f"{file_path}::{test_name} does not name an original test file in effective base")
+            continue
+        if not _defines_test(base_text, test_name):
+            problems.append(f"original effective-base {file_path} does not define test {test_name!r}")
+            continue
+        directory = PurePosixPath(file_path).parent
+        for other_path, other_text in sorted(effective_base_texts.items()):
+            if (
+                other_path != file_path
+                and PurePosixPath(other_path).parent == directory
+                and _defines_test(other_text, test_name)
+            ):
+                problems.append(
+                    f"{file_path}::{test_name} is ambiguous: original {other_path} defines {test_name!r} too"
+                )
+    return problems
+
+
+def matches_superseded(entry: SupersededTest, test_id: str) -> bool:
+    """True when runner ``test_id`` matches ``entry`` (including Go subtests, pytest/unittest, JS/Ruby)."""
+    file_path = entry.file.strip()
+    test_name = entry.test.strip()
+    if not file_path or not test_name:
+        return False
+    clean_id = strip_test_parameters(test_id)
+    if "::" in clean_id and file_path.endswith(".py") and _DOTTED_RE.fullmatch(clean_id.split("::", 1)[0]):
+        clean_id = clean_id.replace("::", ".")
+    if "::" in clean_id:
+        container, rest = clean_id.split("::", 1)
+        if file_path.endswith(".go"):
+            directory = str(PurePosixPath(file_path).parent)
+            dir_match = (
+                container == "."
+                if directory in ("", ".")
+                else container == directory or container.endswith("/" + directory)
+            )
+            if not dir_match:
+                return False
+            return rest == test_name or rest.startswith(test_name + "/")
+        if not _same_file(container, file_path):
+            return False
+        own = _own_names(rest)
+        if test_name in own or rest == test_name:
+            return True
+        return bool(file_path.endswith("_spec.rb") and rest.endswith(" " + test_name))
+    if file_path.endswith(".py") and "." in clean_id:
+        owner, method = clean_id.rsplit(".", 1)
+        return method == test_name and python_module_matches(owner, file_path)
+    return False
+
+
+def _matches_any_superseded(superseded: Sequence[SupersededTest], test_id: str) -> bool:
+    return any(matches_superseded(entry, test_id) for entry in superseded)
+
+
+def _match_guard_test(guard_name: str, test_ids: Sequence[str]) -> list[str]:
+    matched: list[str] = []
+    for tid in test_ids:
+        clean = strip_test_parameters(tid)
+        if _names_guard(clean, guard_name) or _names_guard(tid, guard_name):
+            matched.append(tid)
+    return matched
+
+
+def _expand_python_aliases(names: Sequence[str]) -> set[str]:
+    expanded: set[str] = set()
+    for name in names:
+        expanded.add(name)
+        if "::" in name:
+            container, rest = name.split("::", 1)
+            if (
+                not container.endswith(".py")
+                and _DOTTED_RE.fullmatch(container)
+                and _DOTTED_RE.fullmatch(rest.replace("::", "."))
+            ):
+                expanded.add(f"{container}.{rest.replace('::', '.')}")
+        elif "." in name and _DOTTED_RE.fullmatch(name):
+            container, method = name.rsplit(".", 1)
+            expanded.add(f"{container}::{method}")
+    return expanded
+
+
+def _gap_id(kind: str, path: str, blob_sha256: str, line: int, detail: str) -> str:
+    payload = f"{kind}:{path}:{blob_sha256}:{line}:{detail}".encode()
+    return hashlib.sha256(payload).hexdigest()[:16]
+
+
+def build_surviving_mutant_map(
+    mutants: Sequence[MutantRecord] = (),
+    uncovered_hunks: Sequence[UncoveredHunk] = (),
+    *,
+    file_blobs: Mapping[str, bytes] | None = None,
+) -> SurvivingMutantMap:
+    """Build deterministic source-pinned ``(file, blob_sha256, line)`` gap map for read-only QA."""
+    blobs = file_blobs or {}
+
+    def _sha(path: str, provided: str) -> str:
+        if provided:
+            return provided
+        raw = blobs.get(path)
+        return hashlib.sha256(raw).hexdigest() if raw is not None else ""
+
+    gaps: list[GapItem] = []
+    killed = survived = timeout = not_run = 0
+    for mut in mutants:
+        if mut.outcome == "killed":
+            killed += 1
+        elif mut.outcome == "survived":
+            survived += 1
+            sha = _sha(mut.path, mut.blob_sha256)
+            detail = f"{mut.operator}: `{mut.before}` -> `{mut.after}`"
+            gaps.append(
+                GapItem(
+                    gap_id=_gap_id("surviving_mutant", mut.path, sha, mut.line, detail),
+                    kind="surviving_mutant",
+                    path=mut.path,
+                    blob_sha256=sha,
+                    line=mut.line,
+                    detail=detail,
+                )
+            )
+        elif mut.outcome == "timeout":
+            timeout += 1
+        else:
+            not_run += 1
+
+    for hunk in uncovered_hunks:
+        if not hunk.uncovered_lines:
+            continue
+        sha = _sha(hunk.path, hunk.blob_sha256)
+        first_line = min(hunk.uncovered_lines)
+        lines_text = ",".join(str(n) for n in sorted(hunk.uncovered_lines))
+        detail = f"uncovered changed lines {lines_text} (hunk {hunk.start}-{hunk.end})"
+        gaps.append(
+            GapItem(
+                gap_id=_gap_id("uncovered_hunk", hunk.path, sha, first_line, detail),
+                kind="uncovered_hunk",
+                path=hunk.path,
+                blob_sha256=sha,
+                line=first_line,
+                detail=detail,
+            )
+        )
+
+    gaps.sort(key=lambda item: (item.path, item.line, item.kind, item.gap_id))
+    return SurvivingMutantMap(
+        gaps=tuple(gaps),
+        killed_count=killed,
+        survived_count=survived,
+        timeout_count=timeout,
+        not_run_count=not_run,
+    )
+
+
+def judge_proof(
+    *,
+    changes: Mapping[str, str],
+    candidate_receipt: CommandReceipt | None = None,
+    base_with_candidate_tests_receipt: CommandReceipt | None = None,
+    effective_base_receipt: CommandReceipt | None = None,
+    candidate_with_base_tests_receipt: CommandReceipt | None = None,
+    superseded: Sequence[SupersededTest] = (),
+    guards: Sequence[GuardCriterion] = (),
+    guard_command_receipts: Mapping[str, tuple[CommandReceipt, CommandReceipt]] | None = None,
+    guard_only: bool = False,
+    effective_base_texts: Mapping[str, str] | None = None,
+    mutants: Sequence[MutantRecord] = (),
+    uncovered_hunks: Sequence[UncoveredHunk] = (),
+    candidate_blobs: Mapping[str, bytes] | None = None,
+    roots: frozenset[str] = frozenset(),
+) -> ProofVerdict:
+    """Compute the unified deterministic verdict across code, refactor, doc, and mixed diffs."""
+    diff: DiffClassification = classify_diff(changes, roots=roots)
+    gap_map = build_surviving_mutant_map(mutants, uncovered_hunks, file_blobs=candidate_blobs)
+
+    if diff.kind == "empty":
+        return ProofVerdict(
+            status="UNVERIFIED",
+            diff_kind="empty",
+            guard_only=guard_only,
+            unverified=("no changed files found against effective base",),
+            gap_map=gap_map,
+        )
+
+    if diff.kind == "docs_only":
+        return ProofVerdict(
+            status="DOCS_ONLY",
+            diff_kind="docs_only",
+            guard_only=guard_only,
+            notes=("documentation-only diff; route directly to read-only factual review without code test demands",),
+            doc_files=diff.doc_files,
+            gap_map=gap_map,
+        )
+
+    failures: list[str] = []
+    unverified: list[str] = []
+    notes: list[str] = []
+    fail_to_pass: list[str] = []
+    pass_to_pass: list[str] = []
+    superseded_matched: list[str] = []
+    regressed: list[str] = []
+    lost: list[str] = []
+
+    if diff.kind == "mixed":
+        notes.append(
+            f"mixed diff: deterministic proof covers {len(diff.code_files)} code file(s); "
+            f"{len(diff.doc_files)} doc file(s) routed to read-only factual review"
+        )
+
+    # Validate supersedes against effective-base bytes when provided.
+    if superseded and effective_base_texts is not None:
+        sup_errors = validate_supersedes(superseded, effective_base_texts, guards=guards)
+        failures.extend(sup_errors)
+
+    # 1. Candidate run check (must complete and pass).
+    if candidate_receipt is None:
+        unverified.append("candidate test run receipt is missing")
+    elif not candidate_receipt.completed:
+        unverified.append(f"candidate test run did not complete ({candidate_receipt.error or 'timeout'})")
+    elif candidate_receipt.exit_code != 0:
+        cand_failed = (
+            list(candidate_receipt.results.failed)
+            if candidate_receipt.results is not None and candidate_receipt.results.failed
+            else []
+        )
+        if cand_failed:
+            failures.append(f"candidate tests failed: {', '.join(cand_failed[:10])}")
+        else:
+            failures.append(f"candidate test command failed with exit code {candidate_receipt.exit_code}")
+
+    # 2. Behavior-preserving refactor (`guard_only=True`) vs behavior-changing fail-to-pass proof.
+    if guard_only:
+        cmd_receipts = guard_command_receipts or {}
+        has_any_guard = bool(guards) or bool(cmd_receipts)
+        if not has_any_guard:
+            unverified.append("guard-only refactor has no declared guard tests or guard commands")
+        for guard in guards:
+            if guard.command is not None:
+                pair = cmd_receipts.get(guard.command)
+                if pair is None:
+                    unverified.append(f"guard {guard.criterion_id} command `{guard.command}` was not executed")
+                    continue
+                on_base, on_cand = pair
+                if not on_base.completed or not on_cand.completed:
+                    unverified.append(f"guard {guard.criterion_id} command `{guard.command}` did not finish cleanly")
+                elif on_base.exit_code != 0:
+                    failures.append(
+                        f"guard {guard.criterion_id} command `{guard.command}` fails on effective base "
+                        f"(exit {on_base.exit_code}); a guard must already pass on base"
+                    )
+                elif on_cand.exit_code != 0:
+                    failures.append(
+                        f"guard {guard.criterion_id} command `{guard.command}` passes on effective base "
+                        f"but fails on candidate (exit {on_cand.exit_code})"
+                    )
+                else:
+                    pass_to_pass.append(f"cmd:{guard.command}")
+            elif guard.test_name is not None:
+                base_res = (
+                    effective_base_receipt.results
+                    if effective_base_receipt and effective_base_receipt.completed
+                    else None
+                )
+                cand_res = candidate_receipt.results if candidate_receipt and candidate_receipt.completed else None
+                if base_res is None or not base_res.complete or cand_res is None or not cand_res.complete:
+                    unverified.append(f"guard {guard.criterion_id} ({guard.test_name}) lacks complete per-test results")
+                    continue
+                base_hits = _match_guard_test(guard.test_name, base_res.passed)
+                cand_hits = _match_guard_test(guard.test_name, cand_res.passed)
+                if not base_hits:
+                    failures.append(f"guard {guard.criterion_id} ({guard.test_name}) did not pass on effective base")
+                elif not cand_hits:
+                    failures.append(
+                        f"guard {guard.criterion_id} ({guard.test_name}) passed on effective base but not on candidate"
+                    )
+                else:
+                    pass_to_pass.extend(cand_hits)
+        notes.append("behavior-preserving refactor verified pass-to-pass without fabricating failing-on-base tests")
+    else:
+        # Behavior-changing code/mixed diff requires fail-to-pass proof on base_with_candidate_tests.
+        if base_with_candidate_tests_receipt is None:
+            unverified.append("base_with_candidate_tests replay receipt is missing")
+        elif not base_with_candidate_tests_receipt.completed:
+            unverified.append(
+                f"base_with_candidate_tests replay did not complete "
+                f"({base_with_candidate_tests_receipt.error or 'timeout'})"
+            )
+        elif candidate_receipt is not None and candidate_receipt.completed and candidate_receipt.exit_code == 0:
+            base_t_res = base_with_candidate_tests_receipt.results
+            cand_res = candidate_receipt.results
+            if base_t_res is not None and cand_res is not None and base_t_res.complete and cand_res.complete:
+                cand_passed = set(cand_res.passed)
+                cand_passed_aliases = _expand_python_aliases(cand_res.passed)
+                base_failed = set(base_t_res.failed)
+                base_passed = set(base_t_res.passed)
+                base_uncollected = set(base_t_res.collection_errors)
+                # Direct fail-to-pass: failed on effective base with candidate tests, passes on candidate.
+                for tid in sorted(cand_passed):
+                    if tid in base_failed or (_expand_python_aliases([tid]) & base_failed):
+                        fail_to_pass.append(tid)
+                # Import-seam / unloadable credit: new test couldn't collect on base due to missing new symbol,
+                # and passes on candidate.
+                if not fail_to_pass and base_uncollected and cand_passed - base_passed:
+                    for tid in sorted(cand_passed - base_passed):
+                        if tid in cand_passed_aliases:
+                            fail_to_pass.append(tid)
+                    notes.append(
+                        "feature import-seam credit: new tests could not collect on base and pass on candidate"
+                    )
+                if not fail_to_pass:
+                    failures.append("the candidate's tests pass on the unfixed effective base (no fail-to-pass proof)")
+            else:
+                # Exit-code-only fallback when runner cannot report per-test results.
+                if base_with_candidate_tests_receipt.exit_code == 0:
+                    failures.append("the candidate's tests pass on the unfixed effective base (exit 0)")
+                else:
+                    fail_to_pass.append("suite:exit_fail_to_pass")
+
+    # 3. Original-test preservation on candidate_with_base_tests (with approved supersedes).
+    if effective_base_receipt is not None and candidate_with_base_tests_receipt is not None:
+        if not effective_base_receipt.completed or not candidate_with_base_tests_receipt.completed:
+            unverified.append("original-test preservation replay did not complete")
+        else:
+            eb_res = effective_base_receipt.results
+            cb_res = candidate_with_base_tests_receipt.results
+            if eb_res is not None and cb_res is not None and eb_res.complete and cb_res.complete:
+                eb_passed = set(eb_res.passed)
+                cb_failed = set(cb_res.failed)
+                cb_passed_aliases = _expand_python_aliases(cb_res.passed)
+                cb_failed_aliases = _expand_python_aliases(cb_res.failed)
+
+                # Also check candidate's own suite for deleted/renamed/skipped original tests!
+                cand_res = candidate_receipt.results if candidate_receipt and candidate_receipt.completed else None
+                cand_passed_aliases = (
+                    _expand_python_aliases(cand_res.passed)
+                    if cand_res is not None and cand_res.complete
+                    else cb_passed_aliases
+                )
+
+                for orig_test in sorted(eb_passed):
+                    orig_aliases = _expand_python_aliases([orig_test])
+                    in_cb_pass = bool(orig_aliases & cb_passed_aliases)
+                    in_cb_fail = bool(orig_aliases & cb_failed_aliases)
+                    in_cand_pass = bool(orig_aliases & cand_passed_aliases)
+
+                    if in_cb_pass and in_cand_pass:
+                        if orig_test not in pass_to_pass:
+                            pass_to_pass.append(orig_test)
+                        continue
+                    if _matches_any_superseded(superseded, orig_test):
+                        superseded_matched.append(orig_test)
+                        continue
+                    if in_cb_fail or orig_test in cb_failed:
+                        regressed.append(orig_test)
+                    else:
+                        lost.append(orig_test)
+
+                # Any brand-new failure in candidate_with_base_tests not failing on effective base and not superseded.
+                eb_failed = set(eb_res.failed)
+                for failed_test in sorted(cb_failed - eb_failed - eb_passed):
+                    if _matches_any_superseded(superseded, failed_test):
+                        if failed_test not in superseded_matched:
+                            superseded_matched.append(failed_test)
+                    elif failed_test not in regressed:
+                        regressed.append(failed_test)
+
+                if regressed:
+                    failures.append(f"original tests regressed on candidate: {', '.join(regressed[:20])}")
+                if lost:
+                    failures.append(f"original tests lost (removed, renamed, or skipped): {', '.join(lost[:20])}")
+            else:
+                # Without complete per-test results, supersedes CANNOT waive a failing original suite!
+                if superseded and candidate_with_base_tests_receipt.exit_code != 0:
+                    failures.append(
+                        "original tests failed and runner reported incomplete per-test results; "
+                        "supersedes requires complete per-test attribution"
+                    )
+                elif effective_base_receipt.exit_code == 0 and candidate_with_base_tests_receipt.exit_code != 0:
+                    failures.append(
+                        f"original test suite passed on effective base and failed on candidate "
+                        f"(exit {candidate_with_base_tests_receipt.exit_code})"
+                    )
+
+    status: VerdictStatus
+    if failures:
+        status = "FAIL"
+    elif unverified:
+        status = "UNVERIFIED"
+    else:
+        status = "PASS"
+
+    return ProofVerdict(
+        status=status,
+        diff_kind=diff.kind,
+        guard_only=guard_only,
+        fail_to_pass=tuple(dict.fromkeys(fail_to_pass)),
+        pass_to_pass=tuple(dict.fromkeys(pass_to_pass)),
+        superseded_matched=tuple(dict.fromkeys(superseded_matched)),
+        regressed_tests=tuple(regressed),
+        lost_tests=tuple(lost),
+        failures=tuple(failures),
+        unverified=tuple(unverified),
+        notes=tuple(notes),
+        doc_files=diff.doc_files,
+        gap_map=gap_map,
+    )

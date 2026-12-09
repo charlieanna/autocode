@@ -1,0 +1,665 @@
+"""Track B1 Step 4A proof suite: Tier 1A effective baseline, supersedes, guards, file-type rules, and mutator parity.
+
+Proves:
+1. Strict zero-``tools/`` isolation for ``src/autocode/proof/`` (subprocess ``python -I`` + blocker).
+2. Zero-``.zip`` ``EffectiveBaseline`` with SHA-256-pinned ``base_patch`` overlay (real Git repo):
+   - ``bugfix-superseded-test`` approved replacement -> PASS
+   - unapproved replacement of an effective-base-overlaid test -> FAIL (regressed)
+   - sneaky deletion of an unlisted original test -> FAIL (lost_tests)
+   - vacuous test passing on unfixed base -> FAIL (no fail-to-pass)
+   - tampered ``base_patch_sha256``, corrupt patch, and symlink escape -> fail-closed BaselineError
+   - caller's Git index & worktree remain untouched; uncommitted/untracked candidate edits detected.
+3. File-type-aware & pass-to-pass proof rules:
+   - docs-only diff -> DOCS_ONLY (no fake code tests)
+   - ``guard:`` named test & ``guard: run <cmd>`` pass-to-pass refactor -> PASS without failing-on-base
+   - mixed RFC/Markdown + code diff -> deterministic code proof + doc_files surfaced for QA.
+4. Source-bound ``SurvivingMutantMap`` (``(file, blob_sha256, line)`` tamper-evident ``gap_id``).
+5. Exact side-by-side parity of ``src/autocode/proof/mutants.py`` & ``text_mutants.py`` vs legacy
+   ``tools/autocode_mutants.py`` & ``tools/autocode_text_mutants.py`` across 8 languages.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+from types import ModuleType
+
+import autocode_mutants as legacy_mutants
+import autocode_project_kinds as legacy_kinds
+import autocode_text_mutants as legacy_text_mutants
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SRC_DIR = REPO_ROOT / "src"
+CLEAN_PACKAGE_ROOT = SRC_DIR / "autocode"
+TOOLS_DIR = REPO_ROOT / "tools"
+
+_STASHED_AUTOCODE: dict[str, ModuleType] = {}
+_ADDED_SRC_PATH = False
+_PROOF: ModuleType | None = None
+
+
+def setUpModule() -> None:
+    global _ADDED_SRC_PATH, _PROOF
+    _STASHED_AUTOCODE.clear()
+    for mod_name in list(sys.modules):
+        if mod_name == "autocode" or mod_name.startswith("autocode."):
+            _STASHED_AUTOCODE[mod_name] = sys.modules.pop(mod_name)
+    src_str = str(SRC_DIR)
+    if src_str not in sys.path:
+        sys.path.insert(0, src_str)
+        _ADDED_SRC_PATH = True
+    elif sys.path[0] != src_str:
+        sys.path.remove(src_str)
+        sys.path.insert(0, src_str)
+    _PROOF = importlib.import_module("autocode.proof")
+    origin = Path(str(_PROOF.__file__)).resolve()
+    if CLEAN_PACKAGE_ROOT.resolve() not in origin.parents:
+        raise AssertionError(f"Expected src/autocode/proof, got {origin}")
+
+
+def tearDownModule() -> None:
+    global _ADDED_SRC_PATH, _PROOF
+    for mod_name in list(sys.modules):
+        if mod_name == "autocode" or mod_name.startswith("autocode."):
+            sys.modules.pop(mod_name, None)
+    sys.modules.update(_STASHED_AUTOCODE)
+    _STASHED_AUTOCODE.clear()
+    src_str = str(SRC_DIR)
+    if _ADDED_SRC_PATH and src_str in sys.path:
+        sys.path.remove(src_str)
+        _ADDED_SRC_PATH = False
+    _PROOF = None
+
+
+def _proof() -> ModuleType:
+    assert _PROOF is not None
+    return _PROOF
+
+
+def _git(repo: Path, *args: str) -> str:
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+    res = subprocess.run(["git", *args], cwd=repo, env=env, capture_output=True, text=True, check=True)
+    return res.stdout.strip()
+
+
+def _run_unittest_receipt(tree: Path):
+    """Run real ``python -m unittest discover -v`` in ``tree`` and parse a normalized CommandReceipt."""
+    p = _proof()
+    cmd = f"{sys.executable} -m unittest discover -s tests -p 'test_*.py' -v"
+    proc = subprocess.run(
+        [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py", "-v"],
+        cwd=tree,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    output = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    passed: list[str] = []
+    failed: list[str] = []
+    skipped: list[str] = []
+    for line in output.splitlines():
+        m = re.match(r"^(\S+)\s+\(([^)]+)\)\s+\.\.\.\s+(ok|FAIL|ERROR|skipped.*)$", line.strip())
+        if not m:
+            continue
+        method, cls_path, status = m.group(1), m.group(2), m.group(3)
+        tid = cls_path if cls_path.endswith(f".{method}") else f"{cls_path}.{method}"
+        if status == "ok":
+            passed.append(tid)
+        elif status.startswith("skipped"):
+            skipped.append(tid)
+        else:
+            failed.append(tid)
+    complete = bool(re.search(r"^Ran \d+ tests? in ", output, re.M))
+    return p.CommandReceipt(
+        command=cmd,
+        exit_code=proc.returncode,
+        results=p.SuiteResults(
+            passed=tuple(sorted(passed)),
+            failed=tuple(sorted(failed)),
+            skipped=tuple(sorted(skipped)),
+            complete=complete,
+        ),
+        tail=output[-400:],
+    )
+
+
+class ProofIsolationTests(unittest.TestCase):
+    def test_isolated_subprocess_imports_proof_with_zero_tools_modules(self) -> None:
+        probe = f"""
+import importlib, pathlib, sys
+tools_dir = pathlib.Path({str(TOOLS_DIR.resolve())!r}).resolve()
+src_dir = pathlib.Path({str(SRC_DIR.resolve())!r}).resolve()
+
+class LegacyToolsBlocker:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "autocode_cli" or fullname.startswith(("autocode_cli.", "tools.", "autocode_")):
+            raise ImportError(f"blocked legacy import: {{fullname}}")
+        return None
+
+sys.meta_path.insert(0, LegacyToolsBlocker())
+sys.path = [str(src_dir), *[p for p in sys.path if pathlib.Path(p).resolve() != tools_dir]]
+
+mod = importlib.import_module("autocode.proof")
+assert hasattr(mod, "materialize_effective_base")
+assert hasattr(mod, "judge_proof")
+assert hasattr(mod, "python_mutants")
+assert hasattr(mod, "text_mutants")
+
+leaked = [
+    (name, str(pathlib.Path(m.__file__).resolve()))
+    for name, m in list(sys.modules.items())
+    if getattr(m, "__file__", None) and pathlib.Path(m.__file__).resolve().is_relative_to(tools_dir)
+]
+assert not leaked, f"Leaked tools/ modules: {{leaked}}"
+print("PROOF_ISOLATION_OK")
+"""
+        env = {**os.environ, "PYTHONPATH": str(TOOLS_DIR)}
+        res = subprocess.run([sys.executable, "-I", "-c", probe], env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(0, res.returncode, f"stdout={res.stdout}\nstderr={res.stderr}")
+        self.assertIn("PROOF_ISOLATION_OK", res.stdout)
+
+
+class Tier1AEffectiveBaseAndSupersedesTests(unittest.TestCase):
+    """Real Git repo proof of Tier 1A #2: _effective_base + base_patch overlay + bugfix-superseded-test."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="autocode-b1-proof-")
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.repo = self.root / "repo"
+        (self.repo / "tests").mkdir(parents=True)
+        (self.repo / "shipping.py").write_text(
+            textwrap.dedent(
+                """\
+                def shipping_fee(cents: int) -> int:
+                    if cents > 5000:
+                        return 0
+                    return 499
+                """
+            ),
+            encoding="utf-8",
+        )
+        (self.repo / "tests" / "__init__.py").write_text("", encoding="utf-8")
+        (self.repo / "tests" / "test_shipping.py").write_text(
+            textwrap.dedent(
+                """\
+                import unittest
+                import shipping
+
+                class ShippingTests(unittest.TestCase):
+                    def test_ten_dollar_order_fee(self):
+                        self.assertEqual(shipping.shipping_fee(1000), 499)
+                """
+            ),
+            encoding="utf-8",
+        )
+        _git(self.repo, "init", "-q")
+        _git(self.repo, "add", ".")
+        _git(self.repo, "commit", "-qm", "initial base")
+        self.base_commit = _git(self.repo, "rev-parse", "HEAD")
+
+        # Build a SHA-256-pinned base_patch that adds test_fifty_dollar_order_fee to tests/test_shipping.py
+        # (reproducing simplification-architecture-plan.md:150 effective-baseline overlay walkthrough!).
+        self.base_patch = textwrap.dedent(
+            """\
+            diff --git a/tests/test_shipping.py b/tests/test_shipping.py
+            --- a/tests/test_shipping.py
+            +++ b/tests/test_shipping.py
+            @@ -4,3 +4,6 @@ import shipping
+             class ShippingTests(unittest.TestCase):
+                 def test_ten_dollar_order_fee(self):
+                     self.assertEqual(shipping.shipping_fee(1000), 499)
+            +
+            +    def test_fifty_dollar_order_fee(self):
+            +        self.assertEqual(shipping.shipping_fee(5000), 499)
+            """
+        ).encode("utf-8")
+        self.base_patch_sha = hashlib.sha256(self.base_patch).hexdigest()
+
+    def test_base_patch_sha_mismatch_corrupt_patch_and_symlink_escape_fail_closed(self) -> None:
+        p = _proof()
+        with self.assertRaises(p.BaselineError):
+            p.materialize_effective_base(
+                self.repo,
+                self.base_commit,
+                self.root / "s1",
+                base_patch=self.base_patch,
+                base_patch_sha256="0" * 64,
+            )
+        with self.assertRaises(p.BaselineError):
+            p.materialize_effective_base(
+                self.repo,
+                self.base_commit,
+                self.root / "s2",
+                base_patch=b"not a valid unified diff\n",
+            )
+        # Symlink escaping workspace root must fail closed during diff/replay.
+        outside = self.root / "outside.txt"
+        outside.write_text("secret", encoding="utf-8")
+        (self.repo / "escape_link.py").symlink_to(outside)
+        baseline = p.materialize_effective_base(self.repo, self.base_commit, self.root / "s3")
+        with self.assertRaises(p.BaselineError):
+            p.diff_against_effective_base(baseline)
+
+    def test_effective_base_overlay_supersedes_approved_vs_unapproved_vs_sneaky_deletion(self) -> None:
+        p = _proof()
+        status_before = _git(self.repo, "status", "--porcelain")
+
+        # Materialize effective base = base_commit + pinned base_patch (zero .zip!).
+        baseline = p.materialize_effective_base(
+            self.repo,
+            self.base_commit,
+            self.root / "scratch",
+            base_patch=self.base_patch,
+            base_patch_sha256=self.base_patch_sha,
+        )
+        # Caller's Git status is completely untouched!
+        self.assertEqual(status_before, _git(self.repo, "status", "--porcelain"))
+        self.assertIn("tests/test_shipping.py", baseline.test_files)
+        self.assertIn("test_fifty_dollar_order_fee", baseline.text_of("tests/test_shipping.py") or "")
+
+        # Candidate fixes the bug (>= 5000 ships free) and replaces test_fifty_dollar_order_fee with
+        # test_fifty_dollar_order_ships_free (uncommitted working-tree edits, like interactive verify --plan!).
+        (self.repo / "shipping.py").write_text(
+            textwrap.dedent(
+                """\
+                def shipping_fee(cents: int) -> int:
+                    if cents >= 5000:
+                        return 0
+                    return 499
+                """
+            ),
+            encoding="utf-8",
+        )
+        (self.repo / "tests" / "test_shipping.py").write_text(
+            textwrap.dedent(
+                """\
+                import unittest
+                import shipping
+
+                class ShippingTests(unittest.TestCase):
+                    def test_ten_dollar_order_fee(self):
+                        self.assertEqual(shipping.shipping_fee(1000), 499)
+
+                    def test_fifty_dollar_order_ships_free(self):
+                        self.assertEqual(shipping.shipping_fee(5000), 0)
+                """
+            ),
+            encoding="utf-8",
+        )
+        trees = p.build_replay_trees(baseline, self.root / "scratch")
+        eb_receipt = _run_unittest_receipt(trees.effective_base)
+        cand_receipt = _run_unittest_receipt(trees.candidate)
+        b_ct_receipt = _run_unittest_receipt(trees.base_with_candidate_tests)
+        c_bt_receipt = _run_unittest_receipt(trees.candidate_with_base_tests)
+
+        base_texts = {path: baseline.text_of(path) or "" for path in baseline.test_files}
+        approved_sup = [p.SupersededTest("tests/test_shipping.py", "test_fifty_dollar_order_fee", "AC1")]
+
+        # 1. APPROVED supersedes -> PASS!
+        v_pass = p.judge_proof(
+            changes=trees.changes,
+            candidate_receipt=cand_receipt,
+            base_with_candidate_tests_receipt=b_ct_receipt,
+            effective_base_receipt=eb_receipt,
+            candidate_with_base_tests_receipt=c_bt_receipt,
+            superseded=approved_sup,
+            effective_base_texts=base_texts,
+            roots=baseline.roots,
+        )
+        self.assertEqual("PASS", v_pass.status, f"failures={v_pass.failures}, unverified={v_pass.unverified}")
+        self.assertTrue(any("test_fifty_dollar_order_ships_free" in t for t in v_pass.fail_to_pass))
+        self.assertTrue(any("test_fifty_dollar_order_fee" in t for t in v_pass.superseded_matched))
+        self.assertTrue(any("test_ten_dollar_order_fee" in t for t in v_pass.pass_to_pass))
+
+        # 2. UNAPPROVED removal/replacement (supersedes=[]) -> FAIL!
+        v_fail_unsup = p.judge_proof(
+            changes=trees.changes,
+            candidate_receipt=cand_receipt,
+            base_with_candidate_tests_receipt=b_ct_receipt,
+            effective_base_receipt=eb_receipt,
+            candidate_with_base_tests_receipt=c_bt_receipt,
+            superseded=[],
+            effective_base_texts=base_texts,
+            roots=baseline.roots,
+        )
+        self.assertEqual("FAIL", v_fail_unsup.status)
+        self.assertTrue(any("test_fifty_dollar_order_fee" in t for t in v_fail_unsup.regressed_tests))
+
+        # 3. Sneaky unapproved deletion of unlisted original test_ten_dollar_order_fee -> FAIL (lost_tests)!
+        (self.repo / "tests" / "test_shipping.py").write_text(
+            textwrap.dedent(
+                """\
+                import unittest
+                import shipping
+
+                class ShippingTests(unittest.TestCase):
+                    def test_fifty_dollar_order_ships_free(self):
+                        self.assertEqual(shipping.shipping_fee(5000), 0)
+                """
+            ),
+            encoding="utf-8",
+        )
+        trees_sneaky = p.build_replay_trees(baseline, self.root / "scratch-sneaky")
+        v_sneaky = p.judge_proof(
+            changes=trees_sneaky.changes,
+            candidate_receipt=_run_unittest_receipt(trees_sneaky.candidate),
+            base_with_candidate_tests_receipt=_run_unittest_receipt(trees_sneaky.base_with_candidate_tests),
+            effective_base_receipt=eb_receipt,
+            candidate_with_base_tests_receipt=_run_unittest_receipt(trees_sneaky.candidate_with_base_tests),
+            superseded=approved_sup,
+            effective_base_texts=base_texts,
+            roots=baseline.roots,
+        )
+        self.assertEqual("FAIL", v_sneaky.status)
+        self.assertTrue(any("test_ten_dollar_order_fee" in t for t in v_sneaky.lost_tests))
+
+        # 4. Incomplete per-test results NEVER allow supersedes to waive a failing original suite!
+        incomplete_c_bt = p.CommandReceipt(
+            command="unittest",
+            exit_code=1,
+            results=p.SuiteResults(
+                failed=("tests.test_shipping.ShippingTests.test_fifty_dollar_order_fee",), complete=False
+            ),
+        )
+        v_incomplete = p.judge_proof(
+            changes=trees.changes,
+            candidate_receipt=cand_receipt,
+            base_with_candidate_tests_receipt=b_ct_receipt,
+            effective_base_receipt=eb_receipt,
+            candidate_with_base_tests_receipt=incomplete_c_bt,
+            superseded=approved_sup,
+            effective_base_texts=base_texts,
+            roots=baseline.roots,
+        )
+        self.assertEqual("FAIL", v_incomplete.status)
+
+    def test_vacuous_test_passing_on_unfixed_base_fails(self) -> None:
+        p = _proof()
+        baseline = p.materialize_effective_base(self.repo, self.base_commit, self.root / "vac-scratch")
+        # Candidate adds a vacuous test that passes on unfixed base too!
+        (self.repo / "tests" / "test_shipping.py").write_text(
+            textwrap.dedent(
+                """\
+                import unittest
+                import shipping
+
+                class ShippingTests(unittest.TestCase):
+                    def test_ten_dollar_order_fee(self):
+                        self.assertEqual(shipping.shipping_fee(1000), 499)
+
+                    def test_vacuous(self):
+                        self.assertTrue(True)
+                """
+            ),
+            encoding="utf-8",
+        )
+        trees = p.build_replay_trees(baseline, self.root / "vac-scratch")
+        v = p.judge_proof(
+            changes=trees.changes,
+            candidate_receipt=_run_unittest_receipt(trees.candidate),
+            base_with_candidate_tests_receipt=_run_unittest_receipt(trees.base_with_candidate_tests),
+            effective_base_receipt=_run_unittest_receipt(trees.effective_base),
+            candidate_with_base_tests_receipt=_run_unittest_receipt(trees.candidate_with_base_tests),
+        )
+        self.assertEqual("FAIL", v.status)
+        self.assertTrue(any("no fail-to-pass" in msg for msg in v.failures))
+
+
+class Tier1AFileTypeGuardAndGapMapTests(unittest.TestCase):
+    """Tier 1A #3: docs-only, guard: pass-to-pass refactors, mixed RFC+code, supersedes validation, gap_id."""
+
+    def test_docs_only_mixed_and_guard_refactor_verdicts(self) -> None:
+        p = _proof()
+        # 1. Docs-only diff -> DOCS_ONLY with zero code test receipts required.
+        v_docs = p.judge_proof(changes={"docs/rfc.md": "added", "README.md": "modified"})
+        self.assertEqual("DOCS_ONLY", v_docs.status)
+        self.assertEqual("docs_only", v_docs.diff_kind)
+        self.assertEqual(("README.md", "docs/rfc.md"), v_docs.doc_files)
+
+        # 2. Behavior-preserving refactor (`guard:` named test) -> PASS without failing-on-base!
+        base_ok = p.CommandReceipt(
+            "pytest",
+            0,
+            results=p.SuiteResults(passed=("tests/test_app.py::test_existing_behavior",), complete=True),
+        )
+        cand_ok = p.CommandReceipt(
+            "pytest",
+            0,
+            results=p.SuiteResults(passed=("tests/test_app.py::test_existing_behavior",), complete=True),
+        )
+        v_guard = p.judge_proof(
+            changes={"app.py": "modified"},
+            candidate_receipt=cand_ok,
+            effective_base_receipt=base_ok,
+            candidate_with_base_tests_receipt=cand_ok,
+            guards=[p.GuardCriterion("AC1", test_name="test_existing_behavior")],
+            guard_only=True,
+        )
+        self.assertEqual("PASS", v_guard.status)
+        self.assertTrue(v_guard.guard_only)
+        self.assertIn("tests/test_app.py::test_existing_behavior", v_guard.pass_to_pass)
+
+        # Guard test failing on base -> FAIL (guards nothing!).
+        base_fail = p.CommandReceipt(
+            "pytest",
+            1,
+            results=p.SuiteResults(failed=("tests/test_app.py::test_existing_behavior",), complete=True),
+        )
+        v_guard_bad_base = p.judge_proof(
+            changes={"app.py": "modified"},
+            candidate_receipt=cand_ok,
+            effective_base_receipt=base_fail,
+            guards=[p.GuardCriterion("AC1", test_name="test_existing_behavior")],
+            guard_only=True,
+        )
+        self.assertEqual("FAIL", v_guard_bad_base.status)
+
+        # 3. `guard: run <cmd>` pass-to-pass command refactor -> PASS; candidate fail -> FAIL; timeout -> UNVERIFIED.
+        cmd = "ruby test/pager_test.rb"
+        v_cmd_ok = p.judge_proof(
+            changes={"lib/pager.rb": "modified"},
+            candidate_receipt=p.CommandReceipt(cmd, 0),
+            guards=[p.GuardCriterion("AC1", command=cmd)],
+            guard_command_receipts={cmd: (p.CommandReceipt(cmd, 0), p.CommandReceipt(cmd, 0))},
+            guard_only=True,
+        )
+        self.assertEqual("PASS", v_cmd_ok.status)
+        v_cmd_fail = p.judge_proof(
+            changes={"lib/pager.rb": "modified"},
+            candidate_receipt=p.CommandReceipt(cmd, 0),
+            guards=[p.GuardCriterion("AC1", command=cmd)],
+            guard_command_receipts={cmd: (p.CommandReceipt(cmd, 0), p.CommandReceipt(cmd, 1))},
+            guard_only=True,
+        )
+        self.assertEqual("FAIL", v_cmd_fail.status)
+        v_cmd_timeout = p.judge_proof(
+            changes={"lib/pager.rb": "modified"},
+            candidate_receipt=p.CommandReceipt(cmd, 0),
+            guards=[p.GuardCriterion("AC1", command=cmd)],
+            guard_command_receipts={cmd: (p.CommandReceipt(cmd, 0), p.CommandReceipt(cmd, None, timed_out=True))},
+            guard_only=True,
+        )
+        self.assertEqual("UNVERIFIED", v_cmd_timeout.status)
+
+        # 4. Mixed RFC + code diff -> code verified deterministically AND doc_files preserved!
+        b_fail = p.CommandReceipt(
+            "pytest",
+            1,
+            results=p.SuiteResults(failed=("tests/test_app.py::test_new",), complete=True),
+        )
+        c_pass = p.CommandReceipt(
+            "pytest",
+            0,
+            results=p.SuiteResults(passed=("tests/test_app.py::test_new",), complete=True),
+        )
+        v_mixed = p.judge_proof(
+            changes={"docs/design.md": "added", "app.py": "modified", "tests/test_app.py": "modified"},
+            candidate_receipt=c_pass,
+            base_with_candidate_tests_receipt=b_fail,
+        )
+        self.assertEqual("PASS", v_mixed.status)
+        self.assertEqual("mixed", v_mixed.diff_kind)
+        self.assertEqual(("docs/design.md",), v_mixed.doc_files)
+
+    def test_supersedes_validation_cross_language_matching_and_source_bound_gap_map(self) -> None:
+        p = _proof()
+        # Validation catches duplicates, guard conflicts, missing files, undefined tests, and sibling ambiguity.
+        base_texts = {
+            "pkg/a_test.go": "func TestShared(t *testing.T) {}\nfunc TestOnlyA(t *testing.T) {}\n",
+            "pkg/b_test.go": "func TestShared(t *testing.T) {}\n",
+        }
+        errs = p.validate_supersedes(
+            [
+                p.SupersededTest("pkg/a_test.go", "TestOnlyA", "AC1"),
+                p.SupersededTest("pkg/a_test.go", "TestOnlyA", "AC2"),  # duplicate
+                p.SupersededTest("pkg/a_test.go", "TestShared", "AC3"),  # sibling ambiguity in pkg/
+                p.SupersededTest("pkg/a_test.go", "TestMissing", "AC4"),  # undefined
+                p.SupersededTest("pkg/nope_test.go", "TestX", "AC5"),  # missing file
+            ],
+            base_texts,
+            guards=[p.GuardCriterion("G1", test_name="TestOnlyA")],  # conflict with guard!
+        )
+        self.assertTrue(any("superseded twice" in e for e in errs))
+        self.assertTrue(any("both superseded and guarded" in e for e in errs))
+        self.assertTrue(any("ambiguous" in e for e in errs))
+        self.assertTrue(any("does not define" in e for e in errs))
+        self.assertTrue(any("does not name an original test file" in e for e in errs))
+
+        # Cross-language supersedes matching.
+        self.assertTrue(
+            p.matches_superseded(p.SupersededTest("pkg/a_test.go", "TestFoo"), "example.com/pkg::TestFoo/sub")
+        )
+        self.assertTrue(
+            p.matches_superseded(p.SupersededTest("tests/test_x.py", "test_old"), "tests/test_x.py::Cls::test_old[1]")
+        )
+        self.assertTrue(
+            p.matches_superseded(p.SupersededTest("tests/test_x.py", "test_old"), "tests.test_x.Cls.test_old")
+        )
+        self.assertTrue(
+            p.matches_superseded(
+                p.SupersededTest("src/a.test.ts", "handles zero"), "src/a.test.ts::math > handles zero"
+            )
+        )
+        self.assertTrue(
+            p.matches_superseded(
+                p.SupersededTest("spec/a_spec.rb", "ships free"), "spec/a_spec.rb::Shipping ships free"
+            )
+        )
+
+        # Source-bound SurvivingMutantMap: gap_id changes if file blob changes (tamper-evident waiver!).
+        blob_v1 = b"def f(x):\n    return x > 0\n"
+        blob_v2 = b"def f(x):\n    return x >= 0\n"
+        mut = p.MutantRecord("m1", "app.py", 2, "swap_bound", ">", ">=", "survived")
+        hunk = p.UncoveredHunk("app.py", 2, 2, (2,))
+        m1 = p.build_surviving_mutant_map([mut], [hunk], file_blobs={"app.py": blob_v1})
+        m2 = p.build_surviving_mutant_map([mut], [hunk], file_blobs={"app.py": blob_v2})
+        self.assertEqual(2, len(m1.gaps))
+        self.assertEqual(1, m1.survived_count)
+        self.assertNotEqual(m1.gaps[0].gap_id, m2.gaps[0].gap_id)
+        self.assertNotEqual(m1.gaps[0].blob_sha256, m2.gaps[0].blob_sha256)
+
+
+class MutatorAndClassifierParityTests(unittest.TestCase):
+    """Exact parity of clean-core mutators & language path classifier vs legacy tools/."""
+
+    def test_is_test_path_parity_with_legacy_project_kinds(self) -> None:
+        p = _proof()
+        sample_paths = [
+            "app.py",
+            "tests/test_app.py",
+            "test.py",
+            "pkg/test.py",
+            "conftest.py",
+            "http2/transport_test.go",
+            "http2/transport.go",
+            "src/utils.test.ts",
+            "src/utils.ts",
+            "src/test/java/AppTest.java",
+            "src/main/java/Latest.java",
+            "spec/pager_spec.rb",
+            "lib/pager.rb",
+            "tests/FooTest.php",
+            "t/basic.t",
+            "docs/plan.md",
+        ]
+        for path in sample_paths:
+            with self.subTest(path=path):
+                self.assertEqual(legacy_kinds.is_test_path(path), p.is_test_path(path))
+
+    def test_python_and_multilang_mutators_exact_parity_with_legacy(self) -> None:
+        p = _proof()
+        py_src = textwrap.dedent(
+            """\
+            import math
+
+            LIMIT = 10
+
+            def compute(x: int, items: list[int]) -> int:
+                if x < LIMIT:
+                    total = 0
+                    for item in items:
+                        total += item
+                    return total
+                try:
+                    val = math.floor(x / 2)
+                except ValueError:
+                    raise RuntimeError("bad")
+                a, b = val, x
+                return a + b
+            """
+        ).encode("utf-8")
+        lines = list(range(1, py_src.count(b"\n") + 2))
+        clean_muts, clean_notes = p.python_mutants("calc.py", py_src, lines, limit=24)
+        leg_muts, leg_notes = legacy_mutants.python_mutants("calc.py", py_src, lines, limit=24)
+        self.assertGreaterEqual(len(clean_muts), 8)
+        self.assertEqual(leg_notes, clean_notes)
+        self.assertEqual(
+            [(m.id, m.line, m.operator, m.start, m.end, m.replacement) for m in leg_muts],
+            [(m.id, m.line, m.operator, m.start, m.end, m.replacement) for m in clean_muts],
+        )
+        # Verify apply() works and rejects mismatched bytes fail-closed.
+        for cm, lm in zip(clean_muts, leg_muts, strict=True):
+            self.assertEqual(legacy_mutants.apply(py_src, lm), p.apply(py_src, cm))
+        with self.assertRaises(ValueError):
+            p.apply(py_src + b"\n", clean_muts[0])
+
+        # Multi-language token mutator parity across Go, JS/TS, Rust, Ruby, Java, C, PHP!
+        multilang_samples = {
+            "pkg/calc.go": b"package calc\nfunc Clamp(x int) int {\n\tif x < 10 && x != 0 {\n\t\treturn x + 1\n\t}\n\treturn x\n}\n",
+            "src/calc.ts": b"export function ok(a: number, b: boolean): boolean {\n  if (a <= 5 || b === true) {\n    notify(a);\n    return a - 1 > 0;\n  }\n  return false;\n}\n",
+            "src/lib.rs": b"pub fn check(n: i32) -> i32 {\n    if n > 0 && n != 5 {\n        return n + 1;\n    }\n    0\n}\n",
+            "lib/calc.rb": b"def clamp(x)\n  if x < 10\n    return x + 1\n  end\n  true\nend\n",
+            "src/Calc.java": b"class Calc {\n  int run(int x) {\n    if (x >= 3 && x != 0) {\n      log(x);\n      return x + 1;\n    }\n    return 0;\n  }\n}\n",
+            "src/calc.c": b"int clamp(int x) {\n  if (x < 10) {\n    return x + 1;\n  }\n  return 0;\n}\n",
+            "src/Calc.php": b"<?php\nfunction check($x) {\n  if ($x == 5 || $x > 10) {\n    $svc->ping($x);\n    return true;\n  }\n  return false;\n}\n",
+        }
+        for path, src in multilang_samples.items():
+            with self.subTest(path=path):
+                all_lines = list(range(1, src.count(b"\n") + 2))
+                c_m, c_n = p.text_mutants(path, src, all_lines, limit=12)
+                l_m, l_n = legacy_text_mutants.text_mutants(path, src, all_lines, limit=12)
+                self.assertGreater(len(c_m), 0)
+                self.assertEqual(l_n, c_n)
+                self.assertEqual(
+                    [(m.id, m.line, m.operator, m.start, m.end, m.replacement) for m in l_m],
+                    [(m.id, m.line, m.operator, m.start, m.end, m.replacement) for m in c_m],
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()
