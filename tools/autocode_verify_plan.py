@@ -19,12 +19,14 @@ if TYPE_CHECKING:
     from .autocode_run_state import RunState
 
 try:
+    from . import autocode_build_worktree as build_worktree
     from . import autocode_contract_identity as contracts
     from . import autocode_plan_file as plan_file
     from . import autocode_project_kinds as project_kinds
     from . import autocode_superseded_tests as superseded_tests
     from . import autocode_test_cases as test_cases
 except ImportError:
+    import autocode_build_worktree as build_worktree
     import autocode_contract_identity as contracts
     import autocode_plan_file as plan_file
     import autocode_project_kinds as project_kinds
@@ -64,10 +66,11 @@ def classify_diff(changes: dict[str, str]) -> dict[str, Any]:
     return {"kind": kind, "doc_files": doc_files, "code_files": code_files}
 
 
-def _extract_criteria(body: dict[str, Any]) -> tuple[list[dict[str, Any]], tuple[str, ...], bool]:
+def _extract_criteria(body: dict[str, Any]) -> tuple[list[dict[str, Any]], tuple[str, ...], tuple[str, ...], bool]:
     rows = body.get("acceptance_criteria") if isinstance(body, dict) else None
     criteria: list[dict[str, Any]] = []
     guards: list[str] = []
+    guard_commands: list[str] = []
     has_test = False
     has_guard = False
     for row in rows or []:
@@ -82,7 +85,9 @@ def _extract_criteria(body: dict[str, Any]) -> tuple[list[dict[str, Any]], tuple
         elif marker == test_cases.GUARD_MARK or command_guard is not None:
             has_guard = True
             kind = "guard"
-            if command_guard is None:
+            if command_guard is not None:
+                guard_commands.append(command_guard)
+            else:
                 rest = method[len(test_cases.GUARD_MARK) :].strip()
                 declared = test_cases.declared_test_name(rest) or test_cases._named_test(rest)
                 if declared:
@@ -102,7 +107,7 @@ def _extract_criteria(body: dict[str, Any]) -> tuple[list[dict[str, Any]], tuple
                 ],
             }
         )
-    return criteria, tuple(dict.fromkeys(guards)), (has_guard and not has_test)
+    return criteria, tuple(dict.fromkeys(guards)), tuple(dict.fromkeys(guard_commands)), (has_guard and not has_test)
 
 
 def _format_review_section(
@@ -159,6 +164,13 @@ def _from_run_state(state_path: Path) -> dict[str, Any]:
     if not isinstance(state, dict):
         raise ValueError(f"plan run state {state_path} is not a JSON object")
     run_state = cast("RunState", state)
+    if build_worktree.moved(run_state) and isinstance(state.get("workspace"), str):
+        resolved = build_worktree.resolve(state["workspace"], state_path.parent, run_state)
+        if resolved is not None:
+            _tree, child_dir, saved_state = resolved
+            state_path = child_dir / "state.json"
+            state = dict(saved_state)
+            run_state = saved_state
     try:
         is_approved = contracts.approved(run_state)
     except (KeyError, TypeError, ValueError):
@@ -172,7 +184,7 @@ def _from_run_state(state_path: Path) -> dict[str, Any]:
     if not isinstance(body, dict):
         raise ValueError(f"approved plan in {state_path.parent} has no contract body")
     entries = superseded_tests.approved(run_state, retired=True)
-    criteria, guards, guard_only = _extract_criteria(body)
+    criteria, guards, guard_commands, guard_only = _extract_criteria(body)
     outcome = str(body.get("intended_outcome") or "").strip()
     exclusions = [str(item).strip() for item in (body.get("scope_exclusions") or []) if str(item).strip()]
     base_commit = state.get("base_commit")
@@ -186,6 +198,7 @@ def _from_run_state(state_path: Path) -> dict[str, Any]:
         "superseded": entries,
         "replaced": _replaced_matcher(entries),
         "guards": guards,
+        "guard_commands": guard_commands,
         "guard_only": guard_only,
         "base_commit": base_commit if isinstance(base_commit, str) and base_commit.strip() else None,
         "review_prompt_section": _format_review_section(outcome, criteria, entries, exclusions, guard_only),
@@ -201,7 +214,7 @@ def _from_export_file(path: Path) -> dict[str, Any]:
         raise ValueError(f"exported plan {path} is {parsed.approval_status!r}, not approved")
     body = parsed.body
     entries = superseded_tests._entries(body, retired=True)
-    criteria, guards, guard_only = _extract_criteria(body)
+    criteria, guards, guard_commands, guard_only = _extract_criteria(body)
     outcome = str(body.get("intended_outcome") or "").strip()
     exclusions = [str(item).strip() for item in (body.get("scope_exclusions") or []) if str(item).strip()]
     return {
@@ -214,6 +227,7 @@ def _from_export_file(path: Path) -> dict[str, Any]:
         "superseded": entries,
         "replaced": _replaced_matcher(entries),
         "guards": guards,
+        "guard_commands": guard_commands,
         "guard_only": guard_only,
         "base_commit": None,
         "review_prompt_section": _format_review_section(outcome, criteria, entries, exclusions, guard_only),
@@ -238,8 +252,10 @@ def load(plan_ref: str | Path) -> dict[str, Any]:
 def check_guards(base_suite: dict | None, result: dict, guards: tuple[str, ...]) -> tuple[list[str], list[str]]:
     """Return ``(preserved_tests, missing_guard_failures)`` for a plan's ``guard:`` criteria."""
     checks = result.get("checks") or {}
-    base_passed = set((((base_suite or {}).get("receipt") or {}).get("results") or {}).get("passed") or [])
-    cand_passed = set(((checks.get("suite_on_candidate") or {}).get("results") or {}).get("passed") or [])
+    base_receipt = (base_suite or {}).get("receipt") or {}
+    cand_receipt = checks.get("suite_on_candidate") or {}
+    base_passed = set((base_receipt.get("results") or {}).get("passed") or [])
+    cand_passed = set((cand_receipt.get("results") or {}).get("passed") or [])
     pass_to_pass = sorted(base_passed & cand_passed)
     if not pass_to_pass:
         pass_to_pass = list(result.get("suite_pass_to_pass") or [])
@@ -252,4 +268,15 @@ def check_guards(base_suite: dict | None, result: dict, guards: tuple[str, ...])
         else:
             missing.append(f"Approved guard test did not pass on both base and candidate: {guard_name}")
     preserved = sorted(dict.fromkeys(matched or pass_to_pass))
+    if (
+        not preserved
+        and not guards
+        and base_receipt.get("exit_code") == 0
+        and cand_receipt.get("exit_code") == 0
+        and not result.get("failures")
+        and not result.get("unverified")
+    ):
+        suite_cmd = (result.get("commands") or {}).get("suite") or cand_receipt.get("command")
+        if suite_cmd:
+            preserved = [str(suite_cmd)]
     return preserved, missing

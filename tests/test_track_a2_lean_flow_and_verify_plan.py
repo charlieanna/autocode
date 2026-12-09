@@ -7,6 +7,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import autocode_adaptive_planning as adaptive_planning
 import autocode_agent_step as agent_step
 import autocode_args
 import autocode_change_check as change_check
@@ -21,10 +23,16 @@ import autocode_change_review as change_review
 import autocode_goal_lifecycle as lifecycle
 import autocode_plan_file as plan_file
 import autocode_protected_oracles as protected_oracles
+import autocode_requirements_chat as requirements_chat
 import autocode_requirements_file as requirements_file
 import autocode_verify as proof
 import autocode_verify_plan as verify_plan
 from goal_fixtures import body as fixture_body
+
+from tests.test_taskrun import BRIEF as FIXTURE_BRIEF
+from tests.test_taskrun import FIXTURE_OPTIONS
+
+TOOLS_DIR = Path(__file__).resolve().parents[1] / "tools"
 
 
 def _git(root: Path, *args: str) -> str:
@@ -165,6 +173,187 @@ class RequirementsFileTests(unittest.TestCase):
         lifecycle.migrate(state, fresh=True)
         self.assertEqual("PLANNING", state["phase"])
         self.assertEqual("draft_plan", state["next_stage"])
+
+    def test_outer_handoff_bypasses_gather_first_no_synthetic_requirements_and_adaptive_feedback(self):
+        path = self._write_handoff(
+            {
+                "intended_outcome": "Add greeting CLI",
+                "required_behaviors": ["greet('Ada') returns 'Hello, Ada!'"],
+                "user_decisions": [{"decision": "Use exclamation mark", "quote": "always end with !"}],
+            }
+        )
+        handoff = requirements_file.load(path)
+        # No synthetic R1/R2 IDs that would make draft_plan fail requirement_trace; decisions fold into constraints.
+        self.assertEqual([], handoff["report"]["requirements"])
+        self.assertTrue(any("Use exclamation mark" in row for row in handoff["report"]["constraints"]))
+
+        run_dir = self.tmp / "spec-first-run"
+        run_dir.mkdir()
+        state: dict = {
+            "version": 3,
+            "workspace": str(self.tmp),
+            "task": "Add greeting CLI",
+            "status": "RUNNING",
+            "next_stage": "plan_task",
+            "stages": [],
+            "settings": {
+                "spec_first": True,
+                "plan_only": True,
+                "requirements_file": handoff,
+                "roles": {"requirements": {}, "planner": {}, "plan_reviewer": {}},
+            },
+        }
+        requirements_file.install_new_run(state, run_dir)
+        # gather_first must NOT overwrite next_stage back to requirements_gather on --spec-first runs.
+        self.assertFalse(requirements_chat.gather_first(state))
+        self.assertEqual("draft_plan", state["next_stage"])
+        # Adaptive feedback on an outer-handoff run must stay at the Planner, not bounce to Requirements.
+        self.assertEqual("draft_plan", adaptive_planning.feedback_start_stage(state, {"kind": "feedback"}))
+        state["settings"]["planning_flow"] = "v2"
+        self.assertEqual("plan", adaptive_planning.feedback_start_stage(state, {"kind": "feedback"}))
+
+    def test_end_to_end_agent_step_plan_requirements_file_answer_approve_export_verify(self):
+        repo = self.tmp / "e2e-repo"
+        repo.mkdir()
+        _git(repo, "init", "-q")
+        _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base")
+
+        bindir = self.tmp / "bin"
+        bindir.mkdir()
+        shutil.copy2(TOOLS_DIR / "live_fixture_provider.py", bindir / "codex")
+        (bindir / "codex").chmod(0o755)
+        config_home = self.tmp / "xdg-config"
+        config_home.mkdir()
+        codex_home = self.tmp / "codex-home"
+        codex_home.mkdir()
+
+        req_file = self.tmp / "e2e_reqs.json"
+        req_file.write_text(
+            json.dumps(
+                {
+                    "intended_outcome": FIXTURE_BRIEF,
+                    "required_behaviors": [
+                        "greet.py prints 'Hello, NAME' for one nonempty name argument and exits 0",
+                        "Invalid argument counts print usage to stderr and exit 2",
+                    ],
+                    "acceptance_examples": ["test_greet.py verifies valid and invalid arguments"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        env = {
+            **os.environ,
+            "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}",
+            "AUTOCODE_HOME": str(self.tmp / "registry"),
+            "XDG_CONFIG_HOME": str(config_home),
+            "CODEX_HOME": str(codex_home),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+
+        def run_step(*argv: str, extra_env: dict[str, str] | None = None) -> dict:
+            proc = subprocess.run(
+                [sys.executable, str(TOOLS_DIR / "autocode_agent_step.py"), "--workspace", str(repo), *argv],
+                capture_output=True,
+                text=True,
+                env={**env, **(extra_env or {})},
+                timeout=120,
+                check=False,
+            )
+            self.assertEqual(0, proc.returncode, f"argv={argv}\nstdout={proc.stdout}\nstderr={proc.stderr}")
+            return json.loads(proc.stdout)
+
+        plan_out = run_step(
+            "plan",
+            FIXTURE_BRIEF,
+            "--requirements-file",
+            str(req_file),
+            "--wait",
+            "60",
+            "--",
+            *FIXTURE_OPTIONS,
+        )
+        run_dir = Path(plan_out["run_dir"])
+        state_after_start = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+        stages_ran = [s.get("stage") for s in state_after_start.get("stages", [])]
+        self.assertNotIn("requirements_gather", stages_ran)
+        self.assertEqual("outer_agent", (state_after_start.get("requirements_handoff") or {}).get("source"))
+
+        if plan_out.get("status") == "AWAITING_USER_INPUT":
+            questions = (plan_out.get("needs") or {}).get("questions") or []
+            q = questions[0]
+            choice = q.get("proposed_default") or (q.get("options") or ["yes"])[0]
+            plan_out = run_step(
+                "answer",
+                q["id"],
+                choice,
+                "--token",
+                "-",
+                "--run-dir",
+                str(run_dir),
+                "--wait",
+                "60",
+                extra_env={"AUTOCODE_RESOLVER_TOKEN": plan_out["needs"]["resolver_token"]},
+            )
+
+        self.assertEqual("AWAITING_GOAL_APPROVAL", plan_out["status"], plan_out)
+        # Follow build_worktree move pointer if present so we inspect the actual planning stages that ran.
+        raw_state = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+        moved_run_dir = ((raw_state.get("build_worktree") or {}).get("moved_to") or {}).get("run_dir")
+        actual_state = (
+            json.loads((Path(moved_run_dir) / "state.json").read_text(encoding="utf-8")) if moved_run_dir else raw_state
+        )
+        ran_stages = [s.get("stage") for s in actual_state.get("stages", [])]
+        self.assertIn("draft_plan", ran_stages)
+        self.assertNotIn("requirements_gather", ran_stages)
+        self.assertEqual("outer_agent", (actual_state.get("requirements_handoff") or {}).get("source"))
+
+        approved = run_step(
+            "approve",
+            "-",
+            "--run-dir",
+            str(run_dir),
+            "--wait",
+            "60",
+            extra_env={"AUTOCODE_APPROVE_GOAL_TOKEN": plan_out["needs"]["token"]},
+        )
+        self.assertEqual("TASK_COMPLETE", approved["status"], approved)
+        self.assertTrue(approved["done"])
+
+        export_path = self.tmp / "exported-plan.md"
+        exported = run_step("plan", "--run-dir", str(run_dir), "--export", str(export_path))
+        self.assertTrue(export_path.is_file(), exported)
+
+        # Implement greet.py and its test outside AutoCode, then verify against the approved plan run.
+        (repo / "greet.py").write_text(
+            "import sys\n\n"
+            "def main(argv=None):\n"
+            "    args = sys.argv[1:] if argv is None else argv\n"
+            "    if len(args) != 1 or not args[0]:\n"
+            "        print('usage: greet.py NAME', file=sys.stderr)\n"
+            "        return 2\n"
+            "    print(f'Hello, {args[0]}')\n"
+            "    return 0\n\n"
+            "if __name__ == '__main__':\n"
+            "    raise SystemExit(main())\n",
+            encoding="utf-8",
+        )
+        (repo / "test_greet.py").write_text(
+            "import subprocess, sys, unittest\n\n\n"
+            "class GreetTests(unittest.TestCase):\n"
+            "    def test_valid_name(self):\n"
+            "        p = subprocess.run([sys.executable, 'greet.py', 'Ada'], capture_output=True, text=True)\n"
+            "        self.assertEqual(0, p.returncode)\n"
+            "        self.assertEqual('Hello, Ada\\n', p.stdout)\n\n"
+            "    def test_invalid_args(self):\n"
+            "        p = subprocess.run([sys.executable, 'greet.py'], capture_output=True, text=True)\n"
+            "        self.assertEqual(2, p.returncode)\n",
+            encoding="utf-8",
+        )
+        verified = run_step("verify", "--plan", str(run_dir), "--no-review", "--wait", "60")
+        self.assertIsNotNone(verified.get("report"), verified)
+        self.assertEqual(0, verified["report"]["defects"], verified)
+        self.assertEqual("no_defects_tests_only", verified["report"]["outcome"], verified)
+        self.assertEqual("shown", verified["report"]["test_outcome"], verified)
 
 
 class AgentStepPlanTests(unittest.TestCase):
@@ -470,6 +659,231 @@ class VerifyPlanAndFileTypeTests(unittest.TestCase):
         self.assertEqual(
             "mixed", verify_plan.classify_diff({"shipping.py": "modified", "README.md": "modified"})["kind"]
         )
+
+    def test_verify_plan_adversarial_broken_refactor_missing_guard_and_mixed_guard(self):
+        # 1. Broken refactor under guard: must fail with regressions.
+        (self.root / "shipping.py").write_text(
+            "def shipping_fee(cents: int) -> int:\n    return 500\n", encoding="utf-8"
+        )
+        guard_contract = fixture_body()
+        guard_contract["intended_outcome"] = "Refactor shipping fee cleanly."
+        guard_contract["acceptance_criteria"] = [
+            {
+                "id": "AC1",
+                "criterion": "Standard fee preserved",
+                "verification_method": "guard: test_small_order_pays_standard_fee",
+                "human_review": False,
+            }
+        ]
+        guard_contract["milestones"][0]["acceptance_criteria"] = ["AC1"]
+        guard_run = self.tmp / "broken-refactor-run"
+        _make_approved_run(guard_run, guard_contract, workspace=self.root, approved=True, base_commit=self.base_sha)
+        code, out, _ = _run_verify_cli(self.root, "--plan", str(guard_run), "--no-review", "--json")
+        rep = json.loads(out)
+        self.assertEqual(1, code)
+        self.assertTrue(rep["regressions"])
+        self.assertFalse(rep.get("preserved_by"))
+
+        # 2. Valid refactor but nonexistent named guard test -> must fail naming the missing guard.
+        (self.root / "shipping.py").write_text(
+            "STANDARD = 499\n\ndef shipping_fee(cents: int) -> int:\n    return STANDARD\n", encoding="utf-8"
+        )
+        missing_contract = fixture_body()
+        missing_contract["acceptance_criteria"] = [
+            {
+                "id": "AC1",
+                "criterion": "Nonexistent guard",
+                "verification_method": "guard: test_does_not_exist",
+                "human_review": False,
+            }
+        ]
+        missing_contract["milestones"][0]["acceptance_criteria"] = ["AC1"]
+        missing_run = self.tmp / "missing-guard-run"
+        _make_approved_run(missing_run, missing_contract, workspace=self.root, approved=True, base_commit=self.base_sha)
+        code_m, out_m, _ = _run_verify_cli(self.root, "--plan", str(missing_run), "--no-review", "--json")
+        rep_m = json.loads(out_m)
+        self.assertEqual(1, code_m)
+        self.assertTrue(any("test_does_not_exist" in msg for msg in rep_m["other_failures"]))
+
+        # 3. Mixed test: + missing guard: plan (guard_only=False) must STILL fail on missing named guard!
+        mixed_contract = fixture_body()
+        mixed_contract["acceptance_criteria"] = [
+            {
+                "id": "AC1",
+                "criterion": "New test",
+                "verification_method": "test: test_small_order_pays_standard_fee",
+                "human_review": False,
+            },
+            {
+                "id": "AC2",
+                "criterion": "Missing invariant guard",
+                "verification_method": "guard: test_missing_invariant",
+                "human_review": False,
+            },
+        ]
+        mixed_contract["milestones"][0]["acceptance_criteria"] = ["AC1", "AC2"]
+        mixed_run = self.tmp / "mixed-guard-run"
+        _make_approved_run(mixed_run, mixed_contract, workspace=self.root, approved=True, base_commit=self.base_sha)
+        code_x, out_x, _ = _run_verify_cli(self.root, "--plan", str(mixed_run), "--no-review", "--json")
+        rep_x = json.loads(out_x)
+        self.assertEqual(1, code_x)
+        self.assertTrue(any("test_missing_invariant" in msg for msg in rep_x["other_failures"]))
+
+    def test_verify_plan_command_guard_auto_runs_and_catches_broken_refactor(self):
+        sh_repo = self.tmp / "sh-repo"
+        (sh_repo / "tests").mkdir(parents=True)
+        (sh_repo / "app.sh").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        (sh_repo / "tests" / "check.sh").write_text(
+            '#!/bin/sh\n[ "$(sh app.sh)" = "ok" ]\n',
+            encoding="utf-8",
+        )
+        _git(sh_repo, "init", "-q")
+        _git(sh_repo, "add", "-A")
+        _git(sh_repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base")
+        base_sha = _git(sh_repo, "rev-parse", "HEAD")
+
+        contract = fixture_body()
+        contract["intended_outcome"] = "Refactor app.sh without changing stdout."
+        contract["acceptance_criteria"] = [
+            {
+                "id": "AC1",
+                "criterion": "Shell guard stays green",
+                "verification_method": "guard: run `sh tests/check.sh`",
+                "human_review": False,
+            }
+        ]
+        contract["milestones"][0]["acceptance_criteria"] = ["AC1"]
+        contract["milestones"][0]["affected_paths"] = ["app.sh", "tests/check.sh"]
+        if isinstance(contract.get("initial_task"), dict):
+            contract["initial_task"]["affected_paths"] = ["app.sh", "tests/check.sh"]
+        run_dir = self.tmp / "sh-guard-run"
+        _make_approved_run(run_dir, contract, workspace=sh_repo, approved=True, base_commit=base_sha)
+
+        # Valid refactor with NO --test-command passed: verify --plan auto-runs the approved plan guard command!
+        (sh_repo / "app.sh").write_text('#!/bin/sh\nMSG=ok\necho "$MSG"\n', encoding="utf-8")
+        code_ok, out_ok, _ = _run_verify_cli(sh_repo, "--plan", str(run_dir), "--no-review", "--json")
+        rep_ok = json.loads(out_ok)
+        self.assertEqual(0, code_ok, rep_ok)
+        self.assertEqual("plan guard", rep_ok["test_command_source"])
+        self.assertEqual(["sh tests/check.sh"], rep_ok["preserved_by"])
+        self.assertFalse(rep_ok["untested"])
+
+        # Broken refactor must fail exit code 1.
+        (sh_repo / "app.sh").write_text("#!/bin/sh\necho broken\n", encoding="utf-8")
+        code_bad, out_bad, _ = _run_verify_cli(sh_repo, "--plan", str(run_dir), "--no-review", "--json")
+        rep_bad = json.loads(out_bad)
+        self.assertEqual(1, code_bad)
+        self.assertGreaterEqual(rep_bad["defects"], 1)
+
+    def test_verify_plan_config_json_not_doc_only_and_committed_branch_auto_base(self):
+        # Config JSON edit must NOT be treated as doc_only; the test suite must still run.
+        (self.root / "config.json").write_text('{"fee": 499}\n', encoding="utf-8")
+        code_cfg, out_cfg, _ = _run_verify_cli(self.root, "--no-review", "--json")
+        rep_cfg = json.loads(out_cfg)
+        self.assertEqual(0, code_cfg, rep_cfg)
+        self.assertFalse(rep_cfg.get("doc_only", False))
+        self.assertTrue(rep_cfg["test_command"])
+        (self.root / "config.json").unlink()
+
+        # Committed branch change: without --plan -> nothing_to_check; with --plan -> auto-uses plan base_commit!
+        approved_run = self.tmp / "branch-run"
+        _make_approved_run(
+            approved_run, self._superseded_contract(), workspace=self.root, approved=True, base_commit=self.base_sha
+        )
+        (self.root / "shipping.py").write_text(
+            "def shipping_fee(cents: int) -> int:\n    return 0 if cents >= 5000 else 499\n",
+            encoding="utf-8",
+        )
+        (self.root / "tests" / "test_shipping.py").write_text(
+            "import unittest\n\nfrom shipping import shipping_fee\n\n\n"
+            "class ShippingTests(unittest.TestCase):\n"
+            "    def test_fifty_dollar_order_ships_free(self):\n"
+            "        self.assertEqual(shipping_fee(5000), 0)\n\n"
+            "    def test_small_order_pays_standard_fee(self):\n"
+            "        self.assertEqual(shipping_fee(1000), 499)\n",
+            encoding="utf-8",
+        )
+        _git(self.root, "add", "-A")
+        _git(self.root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "implement free shipping")
+
+        code_no_plan, out_no_plan, _ = _run_verify_cli(self.root, "--no-review", "--json")
+        self.assertEqual(0, code_no_plan)
+        self.assertTrue(json.loads(out_no_plan)["nothing_to_check"])
+
+        code_plan, out_plan, _ = _run_verify_cli(self.root, "--plan", str(approved_run), "--no-review", "--json")
+        rep_plan = json.loads(out_plan)
+        self.assertEqual(0, code_plan, rep_plan)
+        self.assertFalse(rep_plan["nothing_to_check"])
+        self.assertEqual(0, rep_plan["defects"])
+        self.assertTrue(any("test_fifty_dollar_order_ships_free" in t for t in rep_plan["proven_by"]))
+
+    def test_verify_plan_go_superseded_and_unapproved_deletion(self):
+        if not shutil.which("go"):
+            self.skipTest("go binary not installed")
+        go_repo = self.tmp / "go-shop"
+        go_repo.mkdir()
+        (go_repo / "go.mod").write_text("module example.com/shop\n\ngo 1.21\n", encoding="utf-8")
+        (go_repo / "shipping.go").write_text(
+            "package shop\n\nfunc ShippingFee(cents int) int {\n\treturn 499\n}\n", encoding="utf-8"
+        )
+        (go_repo / "shipping_test.go").write_text(
+            'package shop\n\nimport "testing"\n\n'
+            'func TestFiftyDollarPaysFee(t *testing.T) {\n\tif ShippingFee(5000) != 499 { t.Fatal("want 499") }\n}\n'
+            'func TestSmallOrderPaysFee(t *testing.T) {\n\tif ShippingFee(1000) != 499 { t.Fatal("want 499") }\n}\n',
+            encoding="utf-8",
+        )
+        _git(go_repo, "init", "-q")
+        _git(go_repo, "add", "-A")
+        _git(go_repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base")
+        base_sha = _git(go_repo, "rev-parse", "HEAD")
+
+        contract = fixture_body()
+        contract["intended_outcome"] = "Go orders >= $50 ship free."
+        contract["acceptance_criteria"] = [
+            {
+                "id": "AC1",
+                "criterion": "$50 orders ship free",
+                "verification_method": "test: TestFiftyDollarShipsFree",
+                "human_review": False,
+                "supersedes": [{"file": "shipping_test.go", "test": "TestFiftyDollarPaysFee"}],
+            }
+        ]
+        contract["milestones"][0]["acceptance_criteria"] = ["AC1"]
+        contract["milestones"][0]["affected_paths"] = ["shipping.go", "shipping_test.go"]
+        if isinstance(contract.get("initial_task"), dict):
+            contract["initial_task"]["affected_paths"] = ["shipping.go", "shipping_test.go"]
+        run_dir = self.tmp / "go-plan-run"
+        _make_approved_run(run_dir, contract, workspace=go_repo, approved=True, base_commit=base_sha)
+
+        (go_repo / "shipping.go").write_text(
+            "package shop\n\nfunc ShippingFee(cents int) int {\n\tif cents >= 5000 { return 0 }\n\treturn 499\n}\n",
+            encoding="utf-8",
+        )
+        (go_repo / "shipping_test.go").write_text(
+            'package shop\n\nimport "testing"\n\n'
+            'func TestFiftyDollarShipsFree(t *testing.T) {\n\tif ShippingFee(5000) != 0 { t.Fatal("want 0") }\n}\n'
+            'func TestSmallOrderPaysFee(t *testing.T) {\n\tif ShippingFee(1000) != 499 { t.Fatal("want 499") }\n}\n',
+            encoding="utf-8",
+        )
+        code_no_plan, out_no_plan, _ = _run_verify_cli(go_repo, "--no-review", "--json")
+        self.assertEqual(1, code_no_plan)
+        self.assertTrue(any("TestFiftyDollarPaysFee" in t for t in json.loads(out_no_plan)["lost_tests"]))
+
+        code_plan, out_plan, _ = _run_verify_cli(go_repo, "--plan", str(run_dir), "--no-review", "--json")
+        rep_plan = json.loads(out_plan)
+        self.assertEqual(0, code_plan, rep_plan)
+        self.assertEqual([], rep_plan["lost_tests"])
+        self.assertTrue(any("TestFiftyDollarShipsFree" in t for t in rep_plan["proven_by"]))
+
+        # Unapproved deletion of TestSmallOrderPaysFee must still fail.
+        (go_repo / "shipping_test.go").write_text(
+            'package shop\n\nimport "testing"\n\n'
+            'func TestFiftyDollarShipsFree(t *testing.T) {\n\tif ShippingFee(5000) != 0 { t.Fatal("want 0") }\n}\n',
+            encoding="utf-8",
+        )
+        code_del, out_del, _ = _run_verify_cli(go_repo, "--plan", str(run_dir), "--no-review", "--json")
+        self.assertEqual(1, code_del)
+        self.assertTrue(any("TestSmallOrderPaysFee" in t for t in json.loads(out_del)["lost_tests"]))
 
 
 if __name__ == "__main__":

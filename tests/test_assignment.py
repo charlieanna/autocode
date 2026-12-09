@@ -380,6 +380,105 @@ class UndoCreatedTests(RetainedChangesTests):
         stage_outcome = resolver_recovery._no_progress_outcome(stage_incident, "repair", {"path": "p"}, "builder")
         self.assertIn("the Builder step kept failing", stage_outcome["reason"])
 
+    def test_advisory_test_edit_keeps_oracle_replay_and_deleted_test_protection(self):
+        import autocode_protected_oracles as protected_oracles
+        import autocode_stray_writes as stray
+        import autocode_verify as proof
+
+        root, head = self.git_workspace(
+            {
+                "transport.py": "def keep_alive() -> int:\n    return 30\n",
+                "tests/__init__.py": "",
+                "tests/test_transport.py": (
+                    "import unittest\nfrom transport import keep_alive\n\n\n"
+                    "class TransportTests(unittest.TestCase):\n"
+                    "    def test_existing_keep_alive(self):\n"
+                    "        self.assertEqual(keep_alive(), 30)\n"
+                ),
+            }
+        )
+        run_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        framework = proof.detect_framework(root)
+        retained = protected_oracles.retain(
+            root,
+            run_dir,
+            protected_oracles.inventory(root, proof.is_test_path),
+            framework.suite,
+        )
+        base_suite = proof.baseline(
+            root, head, run_dir / "base-evidence", framework=framework, suite_command=framework.suite, timeout=30
+        )
+
+        before = self.snapshot_at(
+            "before",
+            {
+                "transport.py": stray.current(root / "transport.py"),
+                "tests/test_transport.py": stray.current(root / "tests/test_transport.py"),
+            },
+            head,
+        )
+        # 1. Legitimate test edit outside affected_paths=["transport.py"] is advisory (not reverted).
+        (root / "tests/test_transport.py").write_text(
+            "import unittest\nfrom transport import keep_alive\n\n\n"
+            "class TransportTests(unittest.TestCase):\n"
+            "    def test_existing_keep_alive(self):\n"
+            "        self.assertEqual(keep_alive(), 30)\n\n"
+            "    def test_keep_alive_positive(self):\n"
+            "        self.assertGreater(keep_alive(), 0)\n"
+        )
+        after_ok = self.snapshot_at(
+            "after.ok",
+            {
+                "transport.py": stray.current(root / "transport.py"),
+                "tests/test_transport.py": stray.current(root / "tests/test_transport.py"),
+            },
+            head,
+        )
+        self.assertIsNone(
+            assignment.check_scope(["transport.py"], True, [], self.attempt("t1", before, after_ok), root)
+        )
+
+        # 2. Adversarial weakening of an original test outside affected_paths is STILL caught by protected_oracles.
+        (root / "transport.py").write_text("def keep_alive() -> int:\n    return 999\n")
+        (root / "tests/test_transport.py").write_text(
+            "import unittest\nfrom transport import keep_alive\n\n\n"
+            "class TransportTests(unittest.TestCase):\n"
+            "    def test_existing_keep_alive(self):\n"
+            "        self.assertEqual(keep_alive(), 999)\n"
+        )
+        with self.assertRaises(protected_oracles.commands.OriginalGateFailure) as ctx:
+            protected_oracles.replay(
+                {
+                    "workspace": str(root),
+                    "settings": {"protected_tests": retained},
+                },
+                root,
+                run_dir / "oracle-evidence",
+                proof.scratch_run,
+                timeout=30,
+            )
+        self.assertIn("test_existing_keep_alive", str(ctx.exception))
+
+        # 3. Adversarial deletion of an original test outside affected_paths is STILL caught by proof.verify.
+        (root / "transport.py").write_text("def keep_alive() -> int:\n    return 30\n")
+        (root / "tests/test_transport.py").write_text(
+            "import unittest\nfrom transport import keep_alive\n\n\n"
+            "class TransportTests(unittest.TestCase):\n"
+            "    def test_replacement_only(self):\n"
+            "        self.assertGreater(keep_alive(), 0)\n"
+        )
+        result = proof.verify(
+            root,
+            head,
+            run_dir / "verify-evidence",
+            framework=framework,
+            suite_command=framework.suite,
+            base_suite=base_suite,
+            timeout=30,
+        )
+        self.assertEqual("FAIL", result["verdict"])
+        self.assertTrue(any("test_existing_keep_alive" in item for item in result.get("failures") or []))
+
 
 if __name__ == "__main__":
     unittest.main()

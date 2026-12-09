@@ -143,30 +143,25 @@ def _normalize_user_decisions(raw: Any) -> list[dict[str, str]]:
     return decisions
 
 
-def _normalize_requirements(raw: Any, behaviors: list[str], decisions: list[dict[str, str]]) -> list[dict[str, Any]]:
-    if raw is not None:
-        if not isinstance(raw, list) or not all(isinstance(row, dict) for row in raw):
-            raise ValueError("requirements must be a list of objects")
-        rows: list[dict[str, Any]] = []
-        for index, row in enumerate(raw, start=1):
-            text = str(row.get("text") or row.get("requirement") or "").strip()
-            if not text:
-                raise ValueError(f"requirements[{index - 1}] needs non-empty text")
-            rows.append(
-                {
-                    **row,
-                    "id": str(row.get("id") or f"R{index}").strip() or f"R{index}",
-                    "text": text,
-                    "source_quote": str(row.get("source_quote") or text).strip(),
-                }
-            )
-        return rows
-    synthesized: list[dict[str, Any]] = []
-    for index, text in enumerate(behaviors, start=1):
-        synthesized.append({"id": f"R{index}", "text": text, "source_quote": text})
-    for offset, item in enumerate(decisions, start=len(synthesized) + 1):
-        synthesized.append({"id": f"R{offset}", "text": item["decision"], "source_quote": item["quote"]})
-    return synthesized
+def _normalize_requirements(raw: Any) -> list[dict[str, Any]]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or not all(isinstance(row, dict) for row in raw):
+        raise ValueError("requirements must be a list of objects")
+    rows: list[dict[str, Any]] = []
+    for index, row in enumerate(raw, start=1):
+        text = str(row.get("text") or row.get("requirement") or "").strip()
+        if not text:
+            raise ValueError(f"requirements[{index - 1}] needs non-empty text")
+        rows.append(
+            {
+                **row,
+                "id": str(row.get("id") or f"R{index}").strip() or f"R{index}",
+                "text": text,
+                "source_quote": str(row.get("source_quote") or text).strip(),
+            }
+        )
+    return rows
 
 
 def load(path: Path, *, workflow: str | None = None) -> dict[str, Any]:
@@ -206,10 +201,13 @@ def load(path: Path, *, workflow: str | None = None) -> dict[str, Any]:
     if not isinstance(conflicts, list):
         raise ValueError("conflicts must be a list")
     raw_reqs = body.get("requirements") if isinstance(body.get("requirements"), list) else None
-    requirements = _normalize_requirements(raw_reqs, behaviors, user_decisions)
+    requirements = _normalize_requirements(raw_reqs)
     summary_raw = body.get("summary")
     summary = summary_raw.strip() if isinstance(summary_raw, str) and summary_raw.strip() else outcome
-    combined_constraints = list(dict.fromkeys([*constraints, *(f"Out of scope: {item}" for item in exclusions)]))
+    decision_constraints = [f'User decision: {item["decision"]} ("{item["quote"]}")' for item in user_decisions]
+    combined_constraints = list(
+        dict.fromkeys([*constraints, *decision_constraints, *(f"Out of scope: {item}" for item in exclusions)])
+    )
     report: dict[str, Any] = {
         "summary": summary,
         "intended_outcome": outcome,

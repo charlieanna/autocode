@@ -27,6 +27,7 @@ try:
     from . import autocode_plan_chat as plan_chat
     from . import autocode_publish_turn as publish_turn
     from . import autocode_requirements_answer as requirements_answer
+    from . import autocode_requirements_file as requirements_file
     from . import autocode_requirements_review as requirements_review
     from . import autocode_task_input as task_input
     from . import autocode_workflows as workflows
@@ -34,6 +35,7 @@ except ImportError:
     import autocode_plan_chat as plan_chat
     import autocode_publish_turn as publish_turn
     import autocode_requirements_answer as requirements_answer
+    import autocode_requirements_file as requirements_file
     import autocode_requirements_review as requirements_review
     import autocode_task_input as task_input
     import autocode_workflows as workflows
@@ -67,8 +69,9 @@ def _first_conversation(state: RunState):
 
 
 def gather_first(state: RunState):
-    """Gather an unpinned chat brief. Every task goes through Requirements first (#3010)."""
-    if not _first_conversation(state) or state.get("stages"):
+    """Gather an unpinned chat brief. Every task goes through Requirements first (#3010),
+    except when an outer-agent `--requirements-file` handoff starts directly at the Planner."""
+    if not _first_conversation(state) or state.get("stages") or requirements_file.has_outer_handoff(state):
         return False
     intake = state.get("design_intake") or {}
     if intake.get("status") == "PENDING":

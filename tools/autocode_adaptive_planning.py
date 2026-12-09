@@ -258,12 +258,13 @@ def feedback_stage(event: dict, default: str) -> str:
 
 def feedback_start_stage(state: RunState, event: dict) -> str:
     """Choose the same correction route for direct and queued feedback."""
+    outer_handoff = (state.get("requirements_handoff") or {}).get("source") == "outer_agent"
     default = (
-        "requirements"
+        ("plan" if outer_handoff else "requirements")
         if roles.planning_flow(state) == "v2"
-        else "requirements_gather"
-        if "requirements" in state.get("settings", {}).get("roles", {})
         else "draft_plan"
+        if outer_handoff or "requirements" not in state.get("settings", {}).get("roles", {})
+        else "requirements_gather"
     )
     return feedback_stage(event, default)
 

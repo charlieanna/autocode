@@ -542,6 +542,8 @@ def check(
             elif framework is None and active_paths:
                 framework = proof.package_scope.enclosing(workspace, active_paths, detect_in, runs=bool)
             command, source = test_command(workspace, test_command_given, framework)
+            if command is None and plan_ctx and len(plan_ctx.get("guard_commands") or ()) == 1:
+                command, source = plan_ctx["guard_commands"][0], "plan guard"
             proving = {"framework": framework, "suite_command": command, "timeout": timeout}
             replay_plan = {
                 "replaced": plan_ctx["replaced"] if plan_ctx else None,
@@ -558,12 +560,12 @@ def check(
                 base_suite, result = _replay(workspace, base_commit, evidence, proving, {}, **replay_plan)
                 refused = str(error)
             report = summarize(base_suite, result) | {"nothing_to_check": False}
-            if plan_ctx and plan_ctx.get("guard_only"):
+            if plan_ctx and (plan_ctx.get("guard_only") or plan_ctx.get("guards")):
                 preserved, missing_guards = verify_plan.check_guards(base_suite, result, plan_ctx["guards"])
                 if missing_guards:
                     report["other_failures"].extend(missing_guards)
                     report["defects"] += len(missing_guards)
-                elif preserved and report["defects"] == 0 and not report["unverified"]:
+                elif plan_ctx.get("guard_only") and preserved and report["defects"] == 0 and not report["unverified"]:
                     report["preserved_by"] = preserved
                     report["untested"] = False
             if refused:
