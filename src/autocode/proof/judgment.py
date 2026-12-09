@@ -169,7 +169,32 @@ def _same_file(container: str, file_path: str) -> bool:
 
 
 def _names_guard(guard_name: str, test_name: str) -> bool:
-    return guard_name == test_name or any(guard_name.endswith(sep + test_name) for sep in ("::", ".", "/", " ", "#"))
+    return guard_name == test_name or any(guard_name.endswith(sep + test_name) for sep in ("::", ".", "/", "#", " > "))
+
+
+def _validate_supersedes_structural(
+    superseded: Sequence[SupersededTest],
+    *,
+    guards: Sequence[GuardCriterion] = (),
+) -> list[str]:
+    problems: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    guard_names = [g.test_name for g in guards if g.test_name]
+    for entry in superseded:
+        file_path = entry.file.strip()
+        test_name = entry.test
+        if not test_name.strip() or "\n" in test_name or test_name != test_name.strip():
+            problems.append(f"{entry.criterion_id or 'criterion'}: supersedes requires a single-line test name")
+            continue
+        key = (file_path, test_name)
+        if key in seen:
+            problems.append(f"{file_path}::{test_name} is superseded twice; list it on one criterion")
+            continue
+        seen.add(key)
+        for g_name in guard_names:
+            if _names_guard(g_name, test_name) or _names_guard(test_name, g_name):
+                problems.append(f"{file_path}::{test_name} is both superseded and guarded by guard {g_name!r}")
+    return problems
 
 
 def validate_supersedes(
@@ -187,25 +212,18 @@ def validate_supersedes(
     - Rejects files missing from effective-base original tests or tests not defined in that file.
     - Rejects ambiguous test names defined by another original test file in the same directory.
     """
-    problems: list[str] = []
+    problems = _validate_supersedes_structural(superseded, guards=guards)
     seen: set[tuple[str, str]] = set()
-    guard_names = [g.test_name for g in guards if g.test_name]
 
     for entry in superseded:
         file_path = entry.file.strip()
         test_name = entry.test
         if not test_name.strip() or "\n" in test_name or test_name != test_name.strip():
-            problems.append(f"{entry.criterion_id or 'criterion'}: supersedes requires a single-line test name")
             continue
         key = (file_path, test_name)
         if key in seen:
-            problems.append(f"{file_path}::{test_name} is superseded twice; list it on one criterion")
             continue
         seen.add(key)
-
-        for g_name in guard_names:
-            if _names_guard(g_name, test_name):
-                problems.append(f"{file_path}::{test_name} is both superseded and guarded by guard {g_name!r}")
 
         base_text = effective_base_texts.get(file_path)
         if base_text is None:
@@ -374,6 +392,7 @@ def judge_proof(
     guards: Sequence[GuardCriterion] = (),
     guard_command_receipts: Mapping[str, tuple[CommandReceipt, CommandReceipt]] | None = None,
     guard_only: bool = False,
+    allow_import_seam: bool = True,
     effective_base_texts: Mapping[str, str] | None = None,
     mutants: Sequence[MutantRecord] = (),
     uncovered_hunks: Sequence[UncoveredHunk] = (),
@@ -418,12 +437,20 @@ def judge_proof(
             f"{len(diff.doc_files)} doc file(s) routed to read-only factual review"
         )
 
-    # Validate supersedes against effective-base bytes when provided.
-    if superseded and effective_base_texts is not None:
-        sup_errors = validate_supersedes(superseded, effective_base_texts, guards=guards)
-        failures.extend(sup_errors)
+    # Validate supersedes fail-closed: always run structural/guard checks and require effective_base_texts to waive tests.
+    effective_superseded: Sequence[SupersededTest] = superseded
+    if superseded:
+        if effective_base_texts is None:
+            failures.extend(_validate_supersedes_structural(superseded, guards=guards))
+            unverified.append(
+                "supersedes declarations require effective_base_texts to verify original test definitions"
+            )
+            effective_superseded = ()
+        else:
+            sup_errors = validate_supersedes(superseded, effective_base_texts, guards=guards)
+            failures.extend(sup_errors)
 
-    # 1. Candidate run check (must complete and pass).
+    # 1. Candidate run check (must complete, pass, and have complete attribution if per-test results were reported).
     if candidate_receipt is None:
         unverified.append("candidate test run receipt is missing")
     elif not candidate_receipt.completed:
@@ -438,54 +465,73 @@ def judge_proof(
             failures.append(f"candidate tests failed: {', '.join(cand_failed[:10])}")
         else:
             failures.append(f"candidate test command failed with exit code {candidate_receipt.exit_code}")
+    elif candidate_receipt.results is not None and not candidate_receipt.results.complete:
+        unverified.append("candidate test run reported incomplete per-test attribution")
 
-    # 2. Behavior-preserving refactor (`guard_only=True`) vs behavior-changing fail-to-pass proof.
-    if guard_only:
-        cmd_receipts = guard_command_receipts or {}
-        has_any_guard = bool(guards) or bool(cmd_receipts)
-        if not has_any_guard:
-            unverified.append("guard-only refactor has no declared guard tests or guard commands")
-        for guard in guards:
-            if guard.command is not None:
-                pair = cmd_receipts.get(guard.command)
-                if pair is None:
-                    unverified.append(f"guard {guard.criterion_id} command `{guard.command}` was not executed")
-                    continue
-                on_base, on_cand = pair
-                if not on_base.completed or not on_cand.completed:
-                    unverified.append(f"guard {guard.criterion_id} command `{guard.command}` did not finish cleanly")
-                elif on_base.exit_code != 0:
-                    failures.append(
-                        f"guard {guard.criterion_id} command `{guard.command}` fails on effective base "
-                        f"(exit {on_base.exit_code}); a guard must already pass on base"
-                    )
-                elif on_cand.exit_code != 0:
-                    failures.append(
-                        f"guard {guard.criterion_id} command `{guard.command}` passes on effective base "
-                        f"but fails on candidate (exit {on_cand.exit_code})"
-                    )
-                else:
-                    pass_to_pass.append(f"cmd:{guard.command}")
-            elif guard.test_name is not None:
-                base_res = (
-                    effective_base_receipt.results
-                    if effective_base_receipt and effective_base_receipt.completed
-                    else None
+    # 2. Evaluate declared guard criteria (for BOTH guard-only refactors AND code diffs with attached guards).
+    cmd_receipts = guard_command_receipts or {}
+    if guard_only and not guards and not cmd_receipts:
+        unverified.append("guard-only refactor has no declared guard tests or guard commands")
+    for guard in guards:
+        if guard.command is not None:
+            pair = cmd_receipts.get(guard.command)
+            if pair is None:
+                unverified.append(f"guard {guard.criterion_id} command `{guard.command}` was not executed")
+                continue
+            on_base, on_cand = pair
+            if not on_base.completed or not on_cand.completed:
+                unverified.append(f"guard {guard.criterion_id} command `{guard.command}` did not finish cleanly")
+            elif on_base.exit_code != 0:
+                failures.append(
+                    f"guard {guard.criterion_id} command `{guard.command}` fails on effective base "
+                    f"(exit {on_base.exit_code}); a guard must already pass on base"
                 )
-                cand_res = candidate_receipt.results if candidate_receipt and candidate_receipt.completed else None
-                if base_res is None or not base_res.complete or cand_res is None or not cand_res.complete:
-                    unverified.append(f"guard {guard.criterion_id} ({guard.test_name}) lacks complete per-test results")
-                    continue
-                base_hits = _match_guard_test(guard.test_name, base_res.passed)
-                cand_hits = _match_guard_test(guard.test_name, cand_res.passed)
-                if not base_hits:
-                    failures.append(f"guard {guard.criterion_id} ({guard.test_name}) did not pass on effective base")
-                elif not cand_hits:
-                    failures.append(
-                        f"guard {guard.criterion_id} ({guard.test_name}) passed on effective base but not on candidate"
-                    )
-                else:
-                    pass_to_pass.extend(cand_hits)
+            elif on_cand.exit_code != 0:
+                failures.append(
+                    f"guard {guard.criterion_id} command `{guard.command}` passes on effective base "
+                    f"but fails on candidate (exit {on_cand.exit_code})"
+                )
+            else:
+                pass_to_pass.append(f"cmd:{guard.command}")
+        elif guard.test_name is not None:
+            base_res = (
+                effective_base_receipt.results if effective_base_receipt and effective_base_receipt.completed else None
+            )
+            cand_res = candidate_receipt.results if candidate_receipt and candidate_receipt.completed else None
+            if base_res is None or not base_res.complete or cand_res is None or not cand_res.complete:
+                unverified.append(f"guard {guard.criterion_id} ({guard.test_name}) lacks complete per-test results")
+                continue
+            base_hits = _match_guard_test(guard.test_name, base_res.passed)
+            cand_hits = _match_guard_test(guard.test_name, cand_res.passed)
+            if not base_hits:
+                failures.append(f"guard {guard.criterion_id} ({guard.test_name}) did not pass on effective base")
+            elif not cand_hits:
+                failures.append(
+                    f"guard {guard.criterion_id} ({guard.test_name}) passed on effective base but not on candidate"
+                )
+            else:
+                pass_to_pass.extend(cand_hits)
+
+    # Also enforce any standalone guard_command_receipts passed without an explicit GuardCriterion object.
+    declared_guard_cmds = {g.command for g in guards if g.command is not None}
+    for cmd_key, (on_base, on_cand) in sorted(cmd_receipts.items()):
+        if cmd_key in declared_guard_cmds:
+            continue
+        if not on_base.completed or not on_cand.completed:
+            unverified.append(f"guard command `{cmd_key}` did not finish cleanly")
+        elif on_base.exit_code != 0:
+            failures.append(
+                f"guard command `{cmd_key}` fails on effective base (exit {on_base.exit_code}); "
+                "a guard must already pass on base"
+            )
+        elif on_cand.exit_code != 0:
+            failures.append(
+                f"guard command `{cmd_key}` passes on effective base but fails on candidate (exit {on_cand.exit_code})"
+            )
+        else:
+            pass_to_pass.append(f"cmd:{cmd_key}")
+
+    if guard_only:
         notes.append("behavior-preserving refactor verified pass-to-pass without fabricating failing-on-base tests")
     else:
         # Behavior-changing code/mixed diff requires fail-to-pass proof on base_with_candidate_tests.
@@ -509,9 +555,9 @@ def judge_proof(
                 for tid in sorted(cand_passed):
                     if tid in base_failed or (_expand_python_aliases([tid]) & base_failed):
                         fail_to_pass.append(tid)
-                # Import-seam / unloadable credit: new test couldn't collect on base due to missing new symbol,
-                # and passes on candidate.
-                if not fail_to_pass and base_uncollected and cand_passed - base_passed:
+                # Import-seam / unloadable credit (when allowed): new test couldn't collect on base due to missing
+                # new symbol, and passes on candidate.
+                if not fail_to_pass and allow_import_seam and base_uncollected and cand_passed - base_passed:
                     for tid in sorted(cand_passed - base_passed):
                         if tid in cand_passed_aliases:
                             fail_to_pass.append(tid)
@@ -520,7 +566,7 @@ def judge_proof(
                     )
                 if not fail_to_pass:
                     failures.append("the candidate's tests pass on the unfixed effective base (no fail-to-pass proof)")
-            else:
+            elif cand_res is None or cand_res.complete:
                 # Exit-code-only fallback when runner cannot report per-test results.
                 if base_with_candidate_tests_receipt.exit_code == 0:
                     failures.append("the candidate's tests pass on the unfixed effective base (exit 0)")
@@ -558,7 +604,7 @@ def judge_proof(
                         if orig_test not in pass_to_pass:
                             pass_to_pass.append(orig_test)
                         continue
-                    if _matches_any_superseded(superseded, orig_test):
+                    if _matches_any_superseded(effective_superseded, orig_test):
                         superseded_matched.append(orig_test)
                         continue
                     if in_cb_fail or orig_test in cb_failed:
@@ -569,7 +615,7 @@ def judge_proof(
                 # Any brand-new failure in candidate_with_base_tests not failing on effective base and not superseded.
                 eb_failed = set(eb_res.failed)
                 for failed_test in sorted(cb_failed - eb_failed - eb_passed):
-                    if _matches_any_superseded(superseded, failed_test):
+                    if _matches_any_superseded(effective_superseded, failed_test):
                         if failed_test not in superseded_matched:
                             superseded_matched.append(failed_test)
                     elif failed_test not in regressed:

@@ -661,5 +661,253 @@ class MutatorAndClassifierParityTests(unittest.TestCase):
                 )
 
 
+class AuditFindings6To9Tests(unittest.TestCase):
+    """Discriminating regression tests for Track B1 Audit Findings 6-9 (AC6-AC9)."""
+
+    def test_ac6_baseline_symlink_mode_diff_collision_and_scratch_containment(self) -> None:
+        p = _proof()
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            repo = tmp / "repo"
+            repo.mkdir()
+            _git(repo, "init", "-q")
+            _git(repo, "config", "user.email", "test@example.com")
+            _git(repo, "config", "user.name", "Test")
+            (repo / "target.py").write_text("x = 1\n", encoding="utf-8")
+            (repo / "link_or_file.py").write_text("target.py", encoding="utf-8")
+            (repo / "script.sh").write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+            (repo / "script.sh").chmod(0o644)
+            (repo / "sub").mkdir()
+            (repo / "sub" / "test_orig.py").write_text("def test_ok(): assert True\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "base")
+
+            base = p.materialize_effective_base(repo, "HEAD", tmp / "base_scratch")
+            # 1. Replacing regular file containing b"target.py" with symlink -> target.py MUST be detected as modified!
+            (repo / "link_or_file.py").unlink()
+            (repo / "link_or_file.py").symlink_to("target.py")
+            # 2. Changing mode 0o644 -> 0o755 MUST be detected as modified!
+            (repo / "script.sh").chmod(0o755)
+            diff = p.diff_against_effective_base(base, repo)
+            self.assertEqual("modified", diff.get("link_or_file.py"))
+            self.assertEqual("modified", diff.get("script.sh"))
+
+            # 3. Replacing directory sub/ (containing immutable base test sub/test_orig.py) with a regular file `sub`
+            # MUST raise BaselineError instead of silently rmtree-ing base tests!
+            (repo / "sub" / "test_orig.py").unlink()
+            (repo / "sub").rmdir()
+            (repo / "sub").write_text("hijacked\n", encoding="utf-8")
+            with self.assertRaises(p.BaselineError):
+                p.build_replay_trees(base, tmp / "replay_collision", candidate_workspace=repo)
+
+            # 4. verify.make_tree and mutation_check.run_mutations reject ../escape paths fail-closed!
+            outside = tmp / "outside.py"
+            outside.write_text("def f(x):\n    return x + 1\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                p.verify.make_tree(
+                    repo, "HEAD", tmp / "mk_escape", candidate_root=repo, changes={"../outside.py": "modified"}
+                )
+            with self.assertRaises(ValueError):
+                p.mutation_check.run_mutations(
+                    tree=repo,
+                    framework_name="unittest",
+                    command="python3 -m unittest",
+                    proving_tests=["t"],
+                    changed_lines_by_file={"../outside.py": [2]},
+                    run_suite_fn=lambda _c, _l: {"exit_code": 1},
+                )
+
+    def test_ac7_judge_proof_fail_closed_supersedes_guards_import_seam_and_incomplete_cand(self) -> None:
+        p = _proof()
+        cand_ok = p.CommandReceipt(
+            "pytest", 0, results=p.SuiteResults(passed=("tests/test_a.py::test_new",), complete=True)
+        )
+        base_fail = p.CommandReceipt(
+            "pytest", 1, results=p.SuiteResults(failed=("tests/test_a.py::test_new",), complete=True)
+        )
+
+        # 1. Non-empty superseded without effective_base_texts -> UNVERIFIED (never silently waives)!
+        v_no_texts = p.judge_proof(
+            changes={"a.py": "modified", "tests/test_a.py": "modified"},
+            candidate_receipt=cand_ok,
+            base_with_candidate_tests_receipt=base_fail,
+            superseded=[p.SupersededTest(file="tests/test_a.py", test="test_old", criterion_id="AC1")],
+            effective_base_texts=None,
+        )
+        self.assertEqual("UNVERIFIED", v_no_texts.status)
+
+        # 2. Guards evaluated even when guard_only=False!
+        v_guard_fail_on_code = p.judge_proof(
+            changes={"a.py": "modified", "tests/test_a.py": "modified"},
+            candidate_receipt=cand_ok,
+            base_with_candidate_tests_receipt=base_fail,
+            guards=[p.GuardCriterion("G1", command="check-lint")],
+            guard_command_receipts={
+                "check-lint": (p.CommandReceipt("check-lint", 0), p.CommandReceipt("check-lint", 1))
+            },
+            guard_only=False,
+        )
+        self.assertEqual("FAIL", v_guard_fail_on_code.status)
+
+        # 3. allow_import_seam=False denies collection-only base seam credit!
+        base_uncollected = p.CommandReceipt(
+            "pytest",
+            2,
+            results=p.SuiteResults(collection_errors=("tests/test_a.py",), complete=True),
+        )
+        v_seam_allowed = p.judge_proof(
+            changes={"a.py": "modified", "tests/test_a.py": "added"},
+            candidate_receipt=cand_ok,
+            base_with_candidate_tests_receipt=base_uncollected,
+            allow_import_seam=True,
+        )
+        self.assertEqual("PASS", v_seam_allowed.status)
+        v_seam_denied = p.judge_proof(
+            changes={"a.py": "modified", "tests/test_a.py": "added"},
+            candidate_receipt=cand_ok,
+            base_with_candidate_tests_receipt=base_uncollected,
+            allow_import_seam=False,
+        )
+        self.assertEqual("FAIL", v_seam_denied.status)
+
+        # 4. Candidate exit_code==0 with complete=False -> UNVERIFIED (never PASS)!
+        cand_incomplete = p.CommandReceipt(
+            "pytest", 0, results=p.SuiteResults(passed=("tests/test_a.py::test_new",), complete=False)
+        )
+        v_incomp = p.judge_proof(
+            changes={"a.py": "modified", "tests/test_a.py": "modified"},
+            candidate_receipt=cand_incomplete,
+            base_with_candidate_tests_receipt=base_fail,
+        )
+        self.assertEqual("UNVERIFIED", v_incomp.status)
+
+        # 5. Symmetric ShippingTests.test_fee vs test_fee guard conflict caught; space-substring "zero" vs "handles zero" NOT falsely matched!
+        texts = {
+            "tests/test_fee.py": "class ShippingTests:\n    def test_fee(self): pass\n    def test_zero(self): pass\n"
+        }
+        conflict = p.validate_supersedes(
+            [p.SupersededTest(file="tests/test_fee.py", test="ShippingTests.test_fee", criterion_id="AC1")],
+            texts,
+            guards=[p.GuardCriterion("G1", test_name="test_fee")],
+        )
+        self.assertTrue(any("both superseded and guarded" in msg for msg in conflict), conflict)
+        no_false_space = p.validate_supersedes(
+            [p.SupersededTest(file="tests/test_fee.py", test="test_zero", criterion_id="AC1")],
+            {"tests/test_fee.py": "def test_zero(): pass\n"},
+            guards=[p.GuardCriterion("G1", test_name="handles test_zero")],
+        )
+        self.assertEqual([], no_false_space)
+
+    def test_ac8_and_ac9_health_enum_detect_junit_jsx_coverage_node_escape_and_unbuilt_mutants(self) -> None:
+        p = _proof()
+        v = p.verify
+        dc = p.diff_coverage
+        ps = p.proof_stability
+        mc = p.mutation_check
+
+        # AC8: suite health enum parity (`timeout`, `broken`, `failing`, `failing_tests`, `passing`)
+        self.assertEqual("timeout", v.classify_suite_health({"timed_out": True, "exit_code": None, "results": None}))
+        self.assertEqual(
+            "broken",
+            v.classify_suite_health({"timed_out": False, "exit_code": 0, "results": None}, results_expected=True),
+        )
+        self.assertEqual(
+            "broken",
+            v.classify_suite_health(
+                {"timed_out": False, "exit_code": 0, "results": {"total": 0, "passed": [], "complete": True}},
+                results_expected=True,
+            ),
+        )
+        self.assertEqual(
+            "failing",
+            v.classify_suite_health({"timed_out": False, "exit_code": 1, "results": None}, results_expected=False),
+        )
+        self.assertEqual(
+            "failing_tests",
+            v.classify_suite_health(
+                {
+                    "timed_out": False,
+                    "exit_code": 1,
+                    "results": {"total": 2, "passed": ["t1"], "failed": ["t2"], "complete": True},
+                },
+                results_expected=True,
+            ),
+        )
+
+        # AC8: detect_framework tightening & .jsx/.tsx support & JUnit collection error complete=False
+        self.assertEqual(["renders button"], p.declared_test_names("ui.tsx", 'test("renders button", () => {})'))
+        with tempfile.TemporaryDirectory() as tmp_str:
+            root = Path(tmp_str)
+            # Makefile `test := 1` must NOT detect `make test`!
+            mk = root / "mk_var"
+            mk.mkdir()
+            (mk / "Makefile").write_text("test := 1\nall:\n\techo ok\n", encoding="utf-8")
+            self.assertIsNone(v.detect_framework(mk))
+            # Gemfile-less Minitest detected!
+            rb = root / "rb_mini"
+            (rb / "test").mkdir(parents=True)
+            (rb / "test" / "calc_test.rb").write_text("def test_ok; end\n", encoding="utf-8")
+            fw_rb = v.detect_framework(rb)
+            self.assertIsNotNone(fw_rb)
+            assert fw_rb is not None
+            self.assertEqual("minitest", fw_rb.name)
+            # composer.json phpunit/phpunit detected!
+            php = root / "php_comp"
+            php.mkdir()
+            (php / "composer.json").write_text('{"require-dev": {"phpunit/phpunit": "^11"}}', encoding="utf-8")
+            fw_php = v.detect_framework(php)
+            self.assertIsNotNone(fw_php)
+            assert fw_php is not None
+            self.assertEqual("phpunit", fw_php.name)
+            # JUnit collection error -> complete=False
+            xml_p = root / "junit.xml"
+            xml_p.write_text(
+                '<testsuite><testcase classname="" name="test_bad"><error message="ImportError"/></testcase></testsuite>',
+                encoding="utf-8",
+            )
+            parsed = v.parse_junit_xml(xml_p)
+            assert parsed is not None
+            self.assertFalse(parsed["complete"])
+            self.assertEqual(["test_bad"], parsed["collection_errors"])
+
+            # AC9: diff_coverage refuses shell metacharacters & builds JaCoCo native spec when jacoco.exec exists!
+            self.assertIsNone(
+                dc.prepare(v.Framework("go", "go test ./... && echo x"), "go test ./... && echo x", root, root / "ev")
+            )
+            mvn = root / "mvn_proj"
+            (mvn / "target").mkdir(parents=True)
+            (mvn / "target" / "jacoco.exec").write_bytes(b"exec")
+            jacoco_spec = dc.prepare(
+                v.Framework("maven", "mvn -B -q test", False, False), "mvn -B -q test", mvn, root / "ev_mvn"
+            )
+            self.assertIsNotNone(jacoco_spec)
+            assert jacoco_spec is not None
+            self.assertEqual("jacoco", jacoco_spec["tool"])
+
+            # AC9: Node narrow escapes JS regex metacharacters cleanly (NO \- or \  invalid under JS /u!).
+            node_cmd = ps.narrow("node", "node --test", ["t.test.js::handles a-b (v1)"])
+            assert node_cmd is not None
+            self.assertNotIn("\\-", node_cmd)
+            self.assertNotIn("\\ ", node_cmd)
+            self.assertIn("\\(v1\\)", node_cmd)
+
+            # AC9: Non-Python mutant whose runner wrote no report (exit_code=1, results=None) is skipped, NOT killed!
+            java_dir = root / "java_mut"
+            (java_dir / "src").mkdir(parents=True)
+            (java_dir / "src" / "Calc.java").write_text(
+                "class Calc { int f(int x) { return x > 0 ? x + 1 : 0; } }\n", encoding="utf-8"
+            )
+            skipped_muts = mc.run_mutations(
+                tree=java_dir,
+                framework_name="maven",
+                command="mvn -B -q test",
+                proving_tests=["CalcTest::testF"],
+                changed_lines_by_file={"src/Calc.java": [1]},
+                run_suite_fn=lambda _cmd, _lbl: {"exit_code": 1, "results": None, "timed_out": False, "error": ""},
+                limit_per_file=4,
+            )
+            self.assertEqual([], skipped_muts)
+
+
 if __name__ == "__main__":
     unittest.main()

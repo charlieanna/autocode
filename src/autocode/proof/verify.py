@@ -18,7 +18,7 @@ import time
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .baseline import materialize_effective_base
@@ -34,7 +34,7 @@ _UNITTEST_SUMMARY_RE = re.compile(r"^Ran \d+ tests? in ", re.M)
 _CARGO_ROW_RE = re.compile(r"^test\s+(.+?)\s+\.\.\.\s+(ok|FAILED|ignored)\s*$")
 _CARGO_RUNNING_RE = re.compile(r"^Running\s+(?:unittests\s+)?(.+?)\s+\(")
 _MINITEST_ROW_RE = re.compile(r"^([A-Za-z0-9_:]+#[A-Za-z0-9_?!]+)\s*=\s*[\d.]+\s*s\s*=\s*([.FES])\s*$")
-_MAKE_TEST_TARGET_RE = re.compile(r"^test\s*:", re.M)
+_MAKE_TEST_TARGET_RE = re.compile(r"^test[ \t]*:(?!=)", re.M)
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,7 +119,22 @@ def detect_framework(tree: Path | str) -> Framework | None:
         return Framework(name="gradle", suite=gradle_cmd, per_test=False, targeted=False)
 
     # 4. PHP (PHPUnit)
-    if any((root / name).is_file() for name in ("phpunit.xml", "phpunit.xml.dist", "phpunit.dist.xml")):
+    has_composer_phpunit = False
+    composer_path = root / "composer.json"
+    if composer_path.is_file():
+        try:
+            composer = json.loads(composer_path.read_text(encoding="utf-8", errors="replace"))
+        except ValueError:
+            composer = None
+        if isinstance(composer, dict):
+            for composer_sec in ("require-dev", "require"):
+                deps_map = composer.get(composer_sec)
+                if isinstance(deps_map, dict) and "phpunit/phpunit" in deps_map:
+                    has_composer_phpunit = True
+                    break
+    if has_composer_phpunit or any(
+        (root / name).is_file() for name in ("phpunit.xml", "phpunit.xml.dist", "phpunit.dist.xml")
+    ):
         phpunit_exe = "./vendor/bin/phpunit" if (root / "vendor" / "bin" / "phpunit").is_file() else "phpunit"
         return Framework(name="phpunit", suite=phpunit_exe, per_test=False, targeted=False)
 
@@ -152,12 +167,16 @@ def detect_framework(tree: Path | str) -> Framework | None:
         if test_script and "no test specified" not in test_script.lower():
             return Framework(name="npm", suite="npm test", per_test=False, targeted=False)
 
-    # 6. Ruby (RSpec / Minitest)
-    if (root / "Gemfile").is_file() or (root / "spec").is_dir() or _has_files_matching(root, "*_spec.rb"):
+    # 6. Ruby (RSpec / Minitest — with or without Gemfile)
+    has_rb_specs = (root / "spec").is_dir() or _has_files_matching(root, "*_spec.rb")
+    has_rb_minitest = _has_files_matching(root, "*_test.rb") or (
+        (root / "test").is_dir() and any((root / "test").rglob("*_test.rb"))
+    )
+    if (root / "Gemfile").is_file() or has_rb_specs or has_rb_minitest:
         prefix = "bundle exec " if (root / "Gemfile").is_file() else ""
-        if (root / "spec").is_dir() or _has_files_matching(root, "*_spec.rb"):
+        if has_rb_specs:
             return Framework(name="rspec", suite=f"{prefix}rspec", per_test=True, targeted=True)
-        if (root / "test").is_dir() or _has_files_matching(root, "*_test.rb"):
+        if has_rb_minitest or ((root / "Gemfile").is_file() and (root / "test").is_dir()):
             return Framework(
                 name="minitest",
                 suite=f"{prefix}ruby -Ilib:test -e 'Dir.glob(\"test/**/*_test.rb\").each {{ |f| require File.expand_path(f) }}'",
@@ -174,7 +193,7 @@ def detect_framework(tree: Path | str) -> Framework | None:
         wants_pytest = (root / "pytest.ini").is_file() or (root / "conftest.py").is_file()
         if not wants_pytest and (root / "pyproject.toml").is_file():
             text = (root / "pyproject.toml").read_text(encoding="utf-8", errors="replace")
-            if "[tool.pytest" in text or "pytest" in text:
+            if "[tool.pytest" in text:
                 wants_pytest = True
         if wants_pytest and _has_python_module(py, "pytest", root):
             return Framework(name="pytest", suite=f"{shlex.quote(py)} -m pytest", per_test=True, targeted=True)
@@ -244,13 +263,28 @@ def make_tree(
 
     if candidate_root is not None and changes:
         cand = Path(candidate_root).resolve()
+
+        def _safe_rel(base: Path, rel_str: str) -> Path:
+            rel_p = PurePosixPath(rel_str)
+            if rel_p.is_absolute() or not rel_p.parts or ".." in rel_p.parts:
+                raise ValueError(f"unsafe relative change path outside tree: {rel_str!r}")
+            cur = base
+            for part in rel_p.parts[:-1]:
+                cur = cur / part
+                if cur.is_symlink():
+                    raise ValueError(f"symlinked parent directory rejected in scratch tree: {cur}")
+            out = cur / rel_p.parts[-1]
+            if not out.is_relative_to(base):
+                raise ValueError(f"change path escapes root {base}: {rel_str!r}")
+            return out
+
         for rel, status in changes.items():
-            target = dest_path / rel
+            target = _safe_rel(dest_path, rel)
             if status == "deleted":
                 if target.exists() or target.is_symlink():
                     target.unlink()
             else:
-                src = cand / rel
+                src = _safe_rel(cand, rel)
                 if src.is_file() and not src.is_symlink():
                     target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(src, target)
@@ -390,7 +424,7 @@ def parse_junit_xml(xml_path: Path) -> dict[str, Any] | None:
         elif tc.find("failure") is not None:
             failed.append(tid)
         elif tc.find("error") is not None:
-            if not name or name == "collection":
+            if not cls or not name or name == "collection":
                 collection_errors.append(tid)
             else:
                 failed.append(tid)
@@ -401,7 +435,7 @@ def parse_junit_xml(xml_path: Path) -> dict[str, Any] | None:
         "failed": sorted(set(failed)),
         "skipped": sorted(set(skipped)),
         "collection_errors": sorted(set(collection_errors)),
-        "complete": True,
+        "complete": not collection_errors,
         "total": len(set(passed)) + len(set(failed)) + len(set(skipped)),
     }
 
@@ -791,6 +825,33 @@ def run_suite(
     return receipt
 
 
+def classify_suite_health(receipt: Mapping[str, Any], *, results_expected: bool = True) -> str:
+    """Classify completed suite evidence matching legacy ``autocode_suite_health.suite_health``.
+
+    Returns one of: ``passing``, ``failing_tests``, ``failing``, ``broken``, ``timeout``.
+    """
+    if receipt.get("timed_out"):
+        return "timeout"
+    exit_code = receipt.get("exit_code")
+    if exit_code is None or receipt.get("error"):
+        return "broken"
+    if exit_code in (126, 127):
+        return "broken"
+    results = receipt.get("results")
+    if results_expected and results is None:
+        return "broken"
+    if isinstance(results, Mapping):
+        if not results.get("complete", False):
+            return "broken"
+        total = int(results.get("total") or 0)
+        passed = results.get("passed") or ()
+        if total == 0 or (results.get("complete") and not passed):
+            return "broken"
+    if exit_code == 0:
+        return "passing"
+    return "failing" if results is None else "failing_tests"
+
+
 def baseline(
     workspace: Path | str,
     head: str,
@@ -810,15 +871,5 @@ def baseline(
     finally:
         remove_tree(workspace, tree)
 
-    health: str
-    if receipt.get("timed_out"):
-        health = "timed_out"
-    elif receipt.get("exit_code") == 0:
-        health = "passing"
-    else:
-        results = receipt.get("results") or {}
-        if results.get("failed"):
-            health = "failing_tests"
-        else:
-            health = "broken_setup"
+    health = classify_suite_health(receipt, results_expected=framework.per_test)
     return {"health": health, "receipt": receipt}

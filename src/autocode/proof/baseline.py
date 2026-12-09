@@ -18,8 +18,8 @@ import os
 import shutil
 import subprocess
 from collections.abc import Mapping
-from dataclasses import dataclass
-from pathlib import Path
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath
 from typing import Literal
 
 from .classify import ALL_TEST_PREREQUISITES, CACHE_DIRS, is_test_path, project_roots
@@ -61,6 +61,7 @@ class EffectiveBaseline:
     files: Mapping[str, bytes]
     test_files: frozenset[str]
     roots: frozenset[str]
+    file_states: Mapping[str, tuple[str, bool]] = field(default_factory=dict)
 
     def text_of(self, rel_path: str) -> str | None:
         raw = self.files.get(rel_path)
@@ -121,6 +122,23 @@ def _should_ignore_rel(rel_path: str) -> bool:
     return any(part in CACHE_DIRS for part in parts)
 
 
+def _validate_rel_under_root(root: Path, rel: str) -> Path:
+    """Validate that ``rel`` is a safe relative path with no ``..`` and no symlinked parent components."""
+    p = PurePosixPath(rel)
+    if p.is_absolute() or not p.parts or ".." in p.parts:
+        raise BaselineError(f"invalid relative path outside workspace: {rel!r}")
+    resolved_root = root.resolve()
+    current = resolved_root
+    for part in p.parts[:-1]:
+        current = current / part
+        if current.is_symlink():
+            raise BaselineError(f"symlinked parent directory not allowed: {current}")
+    target = current / p.parts[-1]
+    if not target.is_relative_to(resolved_root):
+        raise BaselineError(f"path escapes workspace root: {rel!r}")
+    return target
+
+
 def _assert_inside_root(root: Path, target: Path) -> None:
     resolved_root = root.resolve()
     if target.is_symlink():
@@ -131,6 +149,13 @@ def _assert_inside_root(root: Path, target: Path) -> None:
         resolved_target = target.resolve()
         if not resolved_target.is_relative_to(resolved_root):
             raise BaselineError(f"path escapes workspace root: {target}")
+
+
+def _entry_state(path: Path) -> tuple[str, bool]:
+    if path.is_symlink():
+        return ("symlink", False)
+    mode = path.lstat().st_mode
+    return ("file", bool(mode & 0o111))
 
 
 def _copy_entry(src: Path, dst: Path, *, workspace_root: Path) -> None:
@@ -146,8 +171,9 @@ def _copy_entry(src: Path, dst: Path, *, workspace_root: Path) -> None:
         shutil.copy2(src, dst)
 
 
-def _read_tree_files(root: Path) -> dict[str, bytes]:
+def _read_tree_files(root: Path) -> tuple[dict[str, bytes], dict[str, tuple[str, bool]]]:
     files: dict[str, bytes] = {}
+    states: dict[str, tuple[str, bool]] = {}
     resolved_root = root.resolve()
     for dirpath, dirnames, filenames in os.walk(resolved_root):
         dirnames[:] = sorted(
@@ -161,9 +187,11 @@ def _read_tree_files(root: Path) -> dict[str, bytes]:
             if full.is_symlink():
                 _assert_inside_root(resolved_root, full)
                 files[rel] = os.fsencode(os.readlink(full))
+                states[rel] = ("symlink", False)
             elif full.is_file():
                 files[rel] = full.read_bytes()
-    return files
+                states[rel] = _entry_state(full)
+    return files, states
 
 
 def materialize_effective_base(
@@ -210,7 +238,7 @@ def materialize_effective_base(
     finally:
         index_file.unlink(missing_ok=True)
 
-    files = _read_tree_files(base_tree)
+    files, states = _read_tree_files(base_tree)
     roots = project_roots(files.keys())
     test_files = frozenset(rel for rel in files if is_test_path(rel, roots))
     return EffectiveBaseline(
@@ -221,27 +249,31 @@ def materialize_effective_base(
         files=files,
         test_files=test_files,
         roots=roots,
+        file_states=states,
     )
 
 
-def _list_candidate_files(workspace: Path) -> dict[str, bytes]:
-    """All tracked + untracked (non-ignored) candidate files currently in ``workspace``."""
+def _list_candidate_files(workspace: Path) -> tuple[dict[str, bytes], dict[str, tuple[str, bool]]]:
+    """All tracked + untracked (non-ignored) candidate files and ``(kind, is_exec)`` states in ``workspace``."""
     ws = Path(workspace).resolve()
     raw = _run_git(ws, ("ls-files", "-z", "--cached", "--others", "--exclude-standard"))
     names = sorted({os.fsdecode(part) for part in raw.split(b"\0") if part})
     files: dict[str, bytes] = {}
+    states: dict[str, tuple[str, bool]] = {}
     for rel in names:
         if _should_ignore_rel(rel):
             continue
-        target = ws / rel
+        target = _validate_rel_under_root(ws, rel)
         if not target.exists() and not target.is_symlink():
             continue  # deleted in worktree
         _assert_inside_root(ws, target)
         if target.is_symlink():
             files[rel] = os.fsencode(os.readlink(target))
+            states[rel] = ("symlink", False)
         elif target.is_file():
             files[rel] = target.read_bytes()
-    return files
+            states[rel] = _entry_state(target)
+    return files, states
 
 
 def diff_against_effective_base(
@@ -250,10 +282,10 @@ def diff_against_effective_base(
 ) -> dict[str, ChangeStatus]:
     """Compute exact ``{rel_path: 'added' | 'modified' | 'deleted'}`` vs ``baseline``.
 
-    Includes committed, staged, unstaged, and untracked non-ignored changes in ``candidate_workspace``.
+    Detects content changes, symlink-vs-regular type swaps, and executable-bit mode changes.
     """
     ws = Path(candidate_workspace or baseline.workspace).resolve()
-    candidate_files = _list_candidate_files(ws)
+    candidate_files, candidate_states = _list_candidate_files(ws)
     changes: dict[str, ChangeStatus] = {}
     all_paths = sorted(set(baseline.files) | set(candidate_files))
     for rel in all_paths:
@@ -263,8 +295,13 @@ def diff_against_effective_base(
             changes[rel] = "added"
         elif in_base and not in_cand:
             changes[rel] = "deleted"
-        elif in_base and in_cand and baseline.files[rel] != candidate_files[rel]:
-            changes[rel] = "modified"
+        elif in_base and in_cand:
+            base_state = baseline.file_states.get(rel)
+            cand_state = candidate_states.get(rel)
+            if baseline.files[rel] != candidate_files[rel] or (
+                base_state is not None and cand_state is not None and base_state != cand_state
+            ):
+                changes[rel] = "modified"
     return changes
 
 
@@ -306,36 +343,45 @@ def build_replay_trees(
             shutil.rmtree(tree)
         shutil.copytree(baseline.base_tree, tree, symlinks=True)
 
-    for rel, status in changes.items():
+    # Process deletions BEFORE additions/modifications so file<->directory replacements stay deterministic.
+    ordered_changes = sorted(changes.items(), key=lambda item: (0 if item[1] == "deleted" else 1, item[0]))
+    for rel, status in ordered_changes:
+        _validate_rel_under_root(ws, rel)
         is_test = is_test_path(rel, all_roots)
         is_prereq = Path(rel).name in ALL_TEST_PREREQUISITES
         src = ws / rel
 
         # 1. candidate tree gets EVERY change.
+        cand_target = _validate_rel_under_root(candidate_tree, rel)
         if status == "deleted":
-            target = candidate_tree / rel
-            if target.exists() or target.is_symlink():
-                target.unlink()
+            if cand_target.exists() or cand_target.is_symlink():
+                cand_target.unlink()
         else:
-            _copy_entry(src, candidate_tree / rel, workspace_root=ws)
+            _copy_entry(src, cand_target, workspace_root=ws)
 
         # 2. base_with_candidate_tests overlays ONLY test/support/prerequisite changes onto effective base.
         if is_test or is_prereq:
+            bt_target = _validate_rel_under_root(base_with_cand_tests, rel)
             if status == "deleted":
-                target = base_with_cand_tests / rel
-                if target.exists() or target.is_symlink():
-                    target.unlink()
+                if bt_target.exists() or bt_target.is_symlink():
+                    bt_target.unlink()
             else:
-                _copy_entry(src, base_with_cand_tests / rel, workspace_root=ws)
+                _copy_entry(src, bt_target, workspace_root=ws)
 
         # 3. candidate_with_base_tests overlays ONLY non-test product changes; effective-base tests stay immutable!
         if not is_test:
+            cb_target = _validate_rel_under_root(cand_with_base_tests, rel)
             if status == "deleted":
-                target = cand_with_base_tests / rel
-                if target.exists() or target.is_symlink():
-                    target.unlink()
+                if cb_target.exists() or cb_target.is_symlink():
+                    cb_target.unlink()
             else:
-                _copy_entry(src, cand_with_base_tests / rel, workspace_root=ws)
+                if cb_target.is_dir() and not cb_target.is_symlink():
+                    rel_prefix = rel.rstrip("/") + "/"
+                    if any(tf.startswith(rel_prefix) for tf in baseline.test_files):
+                        raise BaselineError(
+                            f"non-test candidate path {rel!r} collides with directory holding effective-base tests"
+                        )
+                _copy_entry(src, cb_target, workspace_root=ws)
 
     if dependencies_from is not None:
         dep_root = Path(dependencies_from).resolve()

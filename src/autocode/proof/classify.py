@@ -313,7 +313,7 @@ def declared_test_names(path: str, text: str) -> list[str]:
         found = re.findall(r"^\s*func\s+((?:Test|Example|Fuzz)(?![a-z])\w*)\s*\(", text, re.M)
     elif suffix == ".py":
         found = re.findall(r"^\s*(?:async\s+)?def\s+(test\w*)\s*\(", text, re.M)
-    elif suffix in (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"):
+    elif suffix in (".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx"):
         found = [m[1].replace("\\'", "'").replace('\\"', '"') for m in _JS_TEST_CALL_RE.findall(text)]
     elif suffix == ".rb":
         found = re.findall(r"^\s*def\s+(test_\w+)", text, re.M) + [m[1] for m in _RUBY_IT_CALL_RE.findall(text)]

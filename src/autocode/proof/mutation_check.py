@@ -14,7 +14,7 @@ import os
 import shlex
 import time
 from collections.abc import Callable, Mapping, Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .judgment import MutantOutcome, MutantRecord
@@ -156,7 +156,17 @@ def run_mutations(
     records: list[MutantRecord] = []
 
     for rel_path in sorted(changed_lines_by_file):
-        target = root / rel_path
+        rel_p = PurePosixPath(rel_path)
+        if rel_p.is_absolute() or not rel_p.parts or ".." in rel_p.parts:
+            raise ValueError(f"unsafe relative path for mutation outside tree: {rel_path!r}")
+        cur = root
+        for part in rel_p.parts[:-1]:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError(f"symlinked parent directory rejected for mutation: {cur}")
+        target = cur / rel_p.parts[-1]
+        if not target.is_relative_to(root):
+            raise ValueError(f"mutation path escapes scratch root: {rel_path!r}")
         if not target.is_file() or target.is_symlink():
             continue
         if is_python and not rel_path.endswith(".py"):
@@ -191,7 +201,7 @@ def run_mutations(
                 target.write_bytes(source)
                 os.utime(target, ns=(times.st_atime_ns, _later(target) if forward else times.st_mtime_ns))
 
-            if not is_python and _did_not_build(receipt):
+            if not is_python and (_did_not_build(receipt) or _wrote_no_report(receipt)):
                 continue
             outcome, _passed = judge(receipt, proving_tests)
             records.append(

@@ -148,7 +148,7 @@ def narrow(
     if framework_name == "node":
         if any(w == "--test-name-pattern" or w.startswith("--test-name-pattern=") for w in words):
             return None
-        names = sorted({re.escape(tid.split("::")[-1]) for tid in test_ids if tid})
+        names = sorted({_JS_REGEX_META_RE.sub(r"\\\1", tid.split("::")[-1]) for tid in test_ids if tid})
         if not names:
             return None
         return shlex.join([*words, f"--test-name-pattern={'|'.join(names)}"])

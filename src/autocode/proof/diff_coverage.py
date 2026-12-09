@@ -26,6 +26,13 @@ HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 GO_COVER_LINE_RE = re.compile(r"(.+):(\d+)\.\d+,(\d+)\.\d+ \d+ (\d+)$")
 LCOV_RECORD_RE = re.compile(rb"^(?:TN|SF):", re.M)
 GO_MODULE_SKIP: frozenset[str] = frozenset({".git", ".autocode", "vendor", "node_modules", "testdata"})
+_NATIVE_SKIP_DIRS: frozenset[str] = frozenset({".git", ".autocode", "node_modules", "vendor", ".venv", "venv"})
+_JACOCO_MAP: dict[str, tuple[str, str, str]] = {
+    "maven": ("target/jacoco.exec", "jacoco:report", "target/site/jacoco/jacoco.xml"),
+    "gradle": ("build/jacoco/test.exec", "jacocoTestReport", "build/reports/jacoco/test/jacocoTestReport.xml"),
+}
+_BUILD_TOOLS: dict[str, str] = {"mvn": "maven", "mvnw": "maven", "gradle": "gradle", "gradlew": "gradle"}
+_PHP_DRIVER_CHECK = "exit(extension_loaded('pcov') || extension_loaded('xdebug') ? 0 : 1);"
 
 NATIVE_TOOLS: frozenset[str] = frozenset({"gcovr", "lcov", "jacoco", "phpunit", "coverlet"})
 TOOLS: frozenset[str] = frozenset({"coverage.py", "go coverprofile", "c8", "vitest"}) | NATIVE_TOOLS
@@ -170,6 +177,83 @@ def _relative(path: Path | str, root: Path | str) -> str:
         return str(path).replace("\\", "/")
 
 
+def _has_unquoted_shell_meta(command: str) -> bool:
+    if "\n" in command or "\r" in command or "`" in command or "$(" in command:
+        return True
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = False
+        tokens = list(lexer)
+    except ValueError:
+        return True
+    return any(tok in {";", "&", "&&", "|", "||", ">", ">>", "<", "<<"} for tok in tokens)
+
+
+def _walk_files(tree: Path, suffix: str, *, limit: int = 20_000) -> list[Path]:
+    found: list[Path] = []
+    seen = 0
+    for directory, names, files in os.walk(tree):
+        names[:] = sorted(name for name in names if name not in _NATIVE_SKIP_DIRS)
+        for fname in files:
+            seen += 1
+            if seen > limit:
+                return found
+            if fname.endswith(suffix):
+                found.append(Path(directory) / fname)
+    return found
+
+
+def _prepare_native(command: str, root: Path, ev: Path) -> dict[str, Any] | None:
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return None
+    if not words:
+        return None
+
+    tool = _BUILD_TOOLS.get(PurePosixPath(words[0]).name)
+    if tool is not None:
+        data_rel, task, written_rel = _JACOCO_MAP[tool]
+        data_file = root / data_rel
+        if data_file.is_file() and not data_file.is_symlink():
+            data_file.unlink()
+            ev.mkdir(parents=True, exist_ok=True)
+            report = ev / "jacoco.xml"
+            opts = ["-B", "-q"] if tool == "maven" else ["--no-daemon", "-q"]
+            finalize = (
+                shlex.join([words[0], *opts, task])
+                + " && cp "
+                + shlex.quote(written_rel)
+                + " "
+                + shlex.quote(str(report))
+            )
+            return {"tool": "jacoco", "command": command, "finalize": finalize, "report": report}
+
+    runner = words[1] if PurePosixPath(words[0]).name == "php" and len(words) > 1 else words[0]
+    if PurePosixPath(runner).name == "phpunit" and _probe_ok(["php", "-r", _PHP_DRIVER_CHECK], root):
+        ev.mkdir(parents=True, exist_ok=True)
+        report = ev / "cobertura.xml"
+        wrapped = "XDEBUG_MODE=coverage " + shlex.join([*words, "--coverage-cobertura", str(report)])
+        return {"tool": "phpunit", "command": wrapped, "finalize": None, "report": report}
+
+    if _walk_files(root, ".gcno"):
+        report = ev / "gcov-report"
+        if _probe_ok(["gcovr", "--version"], root):
+            gcov_tool = "gcovr"
+            finalize = shlex.join(["gcovr", "--root", ".", "--xml", "--output", str(report)])
+        elif _probe_ok(["lcov", "--version"], root):
+            gcov_tool = "lcov"
+            finalize = shlex.join(["lcov", "--quiet", "--capture", "--directory", ".", "--output-file", str(report)])
+        else:
+            return None
+        for counts in _walk_files(root, ".gcda"):
+            counts.unlink(missing_ok=True)
+        ev.mkdir(parents=True, exist_ok=True)
+        return {"tool": gcov_tool, "command": command, "finalize": finalize, "report": report}
+
+    return None
+
+
 def prepare(
     framework: Any,
     command: str,
@@ -177,7 +261,7 @@ def prepare(
     evidence_dir: Path | str,
 ) -> dict[str, Any] | None:
     """Return a coverage-wrapped command specification, or ``None`` if no coverage tool is installed."""
-    if not command or framework is None:
+    if not command or framework is None or _has_unquoted_shell_meta(command):
         return None
     root = Path(tree).resolve()
     ev = Path(evidence_dir).resolve()
@@ -193,11 +277,14 @@ def prepare(
         python_exe = words[0]
         if not _probe_ok([python_exe, "-c", "import coverage"], root):
             return None
+        tail_args = list(words[1:])
+        if name == "pytest" and "no:cov" not in tail_args and _probe_ok([python_exe, "-c", "import pytest_cov"], root):
+            tail_args.extend(["-p", "no:cov"])
         ev.mkdir(parents=True, exist_ok=True)
         data_file = ev / ".coverage"
         report_file = ev / "coverage.json"
         wrapped = shlex.join(
-            [python_exe, "-m", "coverage", "run", f"--data-file={data_file}", "--source=.", *words[1:]]
+            [python_exe, "-m", "coverage", "run", f"--data-file={data_file}", "--source=.", *tail_args]
         )
         finalize = shlex.join(
             [python_exe, "-m", "coverage", "json", f"--data-file={data_file}", "-o", str(report_file)]
@@ -231,7 +318,7 @@ def prepare(
         wrapped = f"{command}{flag} --coverage.reporter=json --coverage.reportsDirectory={shlex.quote(str(report_dir))}"
         return {"tool": "vitest", "command": wrapped, "finalize": None, "report": report_dir / "coverage-final.json"}
 
-    return None
+    return _prepare_native(command, root, ev)
 
 
 def parse_coverage_json(
