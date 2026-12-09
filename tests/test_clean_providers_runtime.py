@@ -1,0 +1,770 @@
+"""Track B1 Step 3 adversarial proof suite: env membrane, process custody, and all 6 concrete adapters.
+
+Exercises REAL subprocess shims and OS process groups (zero LLM calls, zero ``tools/`` imports):
+1. Environment scrubbing parity vs legacy ``autocode_agent_env`` + controller-token bypass resistance
+   + atomic ``GIT_CONFIG_*`` withholding + publish-guard last-match-wins denials.
+2. Process-group custody: verified descendant reaping on timeout AND ``SIGTERM``-ignoring
+   orphaned grandchild reaping via ``SIGKILL`` escalation.
+3. Codex sandbox containment: version gate (>= 0.160.0), symlink rejection, hardlink rejection,
+   path traversal rejection.
+4. All 6 concrete CLI backend adapters (``claude``, ``codex``, ``agy``, ``gemini``, ``opencode``,
+   ``kilocode``) via real executable shim CLIs: login checks, forbidden billing env refusals,
+   secret scrubbing verified inside the child process, command construction, JSONL usage &
+   quota detection, ``CheckerModelPolicy``, and subscription discovery.
+5. End-to-end integration of concrete ``default_registry()`` + Tier 1A ``choose_quota_failover()``.
+"""
+
+from __future__ import annotations
+
+import importlib
+import json
+import os
+import stat
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import ModuleType
+
+import autocode_agent_env as legacy_agent_env
+import autocode_publish_guard as legacy_publish_guard
+import psutil
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SRC_DIR = REPO_ROOT / "src"
+CLEAN_PACKAGE_ROOT = SRC_DIR / "autocode"
+
+_STASHED_AUTOCODE: dict[str, ModuleType] = {}
+_ADDED_SRC_PATH = False
+_PROVIDERS: ModuleType | None = None
+
+
+def setUpModule() -> None:
+    global _ADDED_SRC_PATH, _PROVIDERS
+    _STASHED_AUTOCODE.clear()
+    for mod_name in list(sys.modules):
+        if mod_name == "autocode" or mod_name.startswith("autocode."):
+            _STASHED_AUTOCODE[mod_name] = sys.modules.pop(mod_name)
+    src_str = str(SRC_DIR)
+    if src_str not in sys.path:
+        sys.path.insert(0, src_str)
+        _ADDED_SRC_PATH = True
+    elif sys.path[0] != src_str:
+        sys.path.remove(src_str)
+        sys.path.insert(0, src_str)
+    _PROVIDERS = importlib.import_module("autocode.providers")
+    origin = Path(str(_PROVIDERS.__file__)).resolve()
+    if CLEAN_PACKAGE_ROOT.resolve() not in origin.parents:
+        raise AssertionError(f"Expected src/autocode/providers, got {origin}")
+
+
+def tearDownModule() -> None:
+    global _ADDED_SRC_PATH, _PROVIDERS
+    for mod_name in list(sys.modules):
+        if mod_name == "autocode" or mod_name.startswith("autocode."):
+            sys.modules.pop(mod_name, None)
+    sys.modules.update(_STASHED_AUTOCODE)
+    _STASHED_AUTOCODE.clear()
+    src_str = str(SRC_DIR)
+    if _ADDED_SRC_PATH and src_str in sys.path:
+        sys.path.remove(src_str)
+        _ADDED_SRC_PATH = False
+    _PROVIDERS = None
+
+
+def _prov() -> ModuleType:
+    assert _PROVIDERS is not None
+    return _PROVIDERS
+
+
+def _write_executable(path: Path, body: str) -> Path:
+    path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return path
+
+
+class EnvMembraneAndPublishGuardTests(unittest.TestCase):
+    """Prove credential scrubbing, controller-token lockout, atomic GIT_CONFIG, and publish denials."""
+
+    def test_scrub_env_parity_with_legacy_and_controller_token_bypass_resistance(self) -> None:
+        p = _prov()
+        sample_env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": "/tmp/user",
+            "HTTPS_PROXY": "http://proxy.internal:8080",
+            "AUTOCODE_HOME": "/tmp/autocode-home",
+            "OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX": "64000",
+            "MAX_THINKING_TOKENS": "16000",
+            # Secrets that MUST be withheld:
+            "OPENAI_API_KEY": "sk-secret",
+            "ANTHROPIC_API_KEY": "sk-ant-secret",
+            "GH_TOKEN": "ghp_secret",
+            "SSH_AUTH_SOCK": "/tmp/ssh.sock",
+            "AZURE_CLIENT_SECRET": "az-secret",
+            "MYAPIKEY": "raw-key",
+            "DATABASE_URL": "postgres://admin:supersecret@db.local:5432/app",
+            # Runner-only & controller tokens that MUST NEVER pass even via AUTOCODE_PASS_ENV:
+            "AUTOCODE_APPROVE_GOAL_TOKEN": "ctrl-approve-123",
+            "AUTOCODE_RESOLVER_TOKEN": "ctrl-resolver-456",
+            "AUTOCODE_COORDINATION_TOKEN": "ctrl-coord-789",
+            "AUTOCODE_CALLER": "ide",
+            "AUTOCODE_SOURCE_HOST": "1",
+            "GIT_DIR": "/tmp/outer/.git",
+            # Explicit pass-through attempt including both a user var and a controller token!
+            "CUSTOM_SERVICE_TOKEN": "explicit-user-val",
+            "AUTOCODE_PASS_ENV": "CUSTOM_SERVICE_TOKEN,AUTOCODE_APPROVE_GOAL_TOKEN,GIT_DIR",
+        }
+        clean = p.scrub_env(sample_env)
+        legacy = legacy_agent_env.scrubbed(sample_env)
+        self.assertEqual(legacy, clean)
+
+        # Verify exact invariants explicitly.
+        self.assertEqual("64000", clean["OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"])
+        self.assertEqual("16000", clean["MAX_THINKING_TOKENS"])
+        self.assertEqual("http://proxy.internal:8080", clean["HTTPS_PROXY"])
+        self.assertEqual("/tmp/autocode-home", clean["AUTOCODE_HOME"])
+        self.assertEqual("explicit-user-val", clean["CUSTOM_SERVICE_TOKEN"])
+        for forbidden in (
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GH_TOKEN",
+            "SSH_AUTH_SOCK",
+            "AZURE_CLIENT_SECRET",
+            "MYAPIKEY",
+            "DATABASE_URL",
+            "AUTOCODE_APPROVE_GOAL_TOKEN",
+            "AUTOCODE_RESOLVER_TOKEN",
+            "AUTOCODE_COORDINATION_TOKEN",
+            "AUTOCODE_CALLER",
+            "AUTOCODE_SOURCE_HOST",
+            "GIT_DIR",
+        ):
+            self.assertNotIn(forbidden, clean, f"{forbidden} leaked into scrubbed child env!")
+
+        # Credential hint names ONLY user secrets — never controller/runner vars, never secret values.
+        hint = p.withheld_credential_hint(p.withheld_env_names(sample_env))
+        self.assertIn("GH_TOKEN", hint)
+        self.assertIn("OPENAI_API_KEY", hint)
+        self.assertNotIn("AUTOCODE_APPROVE_GOAL_TOKEN", hint)
+        self.assertNotIn("GIT_DIR", hint)
+        self.assertNotIn("sk-secret", hint)
+        self.assertNotIn("ghp_secret", hint)
+
+    def test_git_config_group_withheld_or_kept_atomically(self) -> None:
+        p = _prov()
+        benign = {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "gc.auto",
+            "GIT_CONFIG_VALUE_0": "0",
+        }
+        self.assertEqual(benign, p.scrub_env(benign))
+
+        secret_git = {
+            "GIT_CONFIG_COUNT": "2",
+            "GIT_CONFIG_KEY_0": "gc.auto",
+            "GIT_CONFIG_VALUE_0": "0",
+            "GIT_CONFIG_KEY_1": "url.https://u:pw@github.com/.insteadOf",
+            "GIT_CONFIG_VALUE_1": "https://user:pass@github.com/",
+        }
+        cleaned = p.scrub_env(secret_git)
+        self.assertEqual({}, cleaned)
+
+    def test_publish_guard_denials_last_match_wins_and_legacy_parity(self) -> None:
+        p = _prov()
+        existing = {"git push": "allow", "gh pr merge *": "allow", "*": "allow"}
+        clean_map = p.bash_publish_denials(existing)
+        legacy_map = legacy_publish_guard.bash_permission(existing)
+        self.assertEqual(legacy_map, clean_map)
+        # Last-match-wins: denials must appear AFTER wildcard "*" and after previous allows.
+        keys = list(clean_map.keys())
+        self.assertLess(keys.index("*"), keys.index("git push"))
+        self.assertEqual("deny", clean_map["git push"])
+        self.assertEqual("deny", clean_map["git push *"])
+        self.assertEqual("deny", clean_map["gh pr merge"])
+        # Already fully denied stays unchanged.
+        self.assertEqual({"*": "deny"}, p.bash_publish_denials({"*": "deny"}))
+        # Claude rules include publish + git history denials.
+        claude_rules = p.claude_disallowed_publish_rules()
+        self.assertIn("Bash(git push:*)", claude_rules)
+        self.assertIn("Bash(gh issue comment:*)", claude_rules)
+        self.assertIn("Bash(git commit:*)", claude_rules)
+
+
+class ProcessCustodyAndSandboxContainmentTests(unittest.TestCase):
+    """Real OS process-group custody, grandchild reaping, and Codex sandbox alias refusal."""
+
+    def test_timeout_reaps_both_child_and_background_grandchild(self) -> None:
+        p = _prov()
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / "grandchild.pid"
+            script = (
+                "import pathlib, subprocess, sys, time\n"
+                f"gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+                f"pathlib.Path({str(pid_file)!r}).write_text(str(gc.pid), encoding='utf-8')\n"
+                "print('started', flush=True)\n"
+                "time.sleep(30)\n"
+            )
+            receipt = p.run_managed_command(
+                [sys.executable, "-c", script],
+                cwd=tmp,
+                timeout_seconds=0.4,
+                grace_seconds=0.15,
+            )
+            self.assertTrue(receipt.timed_out)
+            self.assertTrue(pid_file.is_file(), "child should have spawned grandchild before timeout")
+            gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            # Give the OS a tiny moment to finalize process table cleanup.
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline and psutil.pid_exists(gc_pid):
+                try:
+                    if psutil.Process(gc_pid).status() == psutil.STATUS_ZOMBIE:
+                        break
+                except psutil.NoSuchProcess:
+                    break
+                time.sleep(0.02)
+            alive = psutil.pid_exists(gc_pid)
+            if alive:
+                try:
+                    alive = psutil.Process(gc_pid).status() != psutil.STATUS_ZOMBIE
+                except psutil.NoSuchProcess:
+                    alive = False
+            self.assertFalse(alive, f"grandchild PID {gc_pid} survived timeout reaping!")
+
+    def test_sigterm_ignoring_orphan_grandchild_is_sigkilled_after_leader_exits(self) -> None:
+        """Adversarial custody proof: leader exits after spawning a SIGTERM-ignoring grandchild."""
+        p = _prov()
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / "stubborn.pid"
+            grandchild_code = (
+                "import pathlib, signal, time\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                f"pathlib.Path({str(pid_file)!r}).write_text(str(__import__('os').getpid()), encoding='utf-8')\n"
+                "time.sleep(30)\n"
+            )
+            leader_code = (
+                "import pathlib, subprocess, sys, time\n"
+                f"subprocess.Popen([sys.executable, '-c', {grandchild_code!r}], "
+                "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                f"deadline = time.monotonic() + 2.0\n"
+                f"while time.monotonic() < deadline and not pathlib.Path({str(pid_file)!r}).is_file():\n"
+                "    time.sleep(0.02)\n"
+            )
+            receipt = p.run_managed_command(
+                [sys.executable, "-c", leader_code],
+                cwd=tmp,
+                timeout_seconds=5.0,
+                grace_seconds=0.15,
+            )
+            self.assertFalse(receipt.timed_out)
+            self.assertEqual(0, receipt.exit_code)
+            self.assertTrue(pid_file.is_file())
+            stubborn_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline and psutil.pid_exists(stubborn_pid):
+                try:
+                    if psutil.Process(stubborn_pid).status() == psutil.STATUS_ZOMBIE:
+                        break
+                except psutil.NoSuchProcess:
+                    break
+                time.sleep(0.02)
+            alive = psutil.pid_exists(stubborn_pid)
+            if alive:
+                try:
+                    alive = psutil.Process(stubborn_pid).status() != psutil.STATUS_ZOMBIE
+                except psutil.NoSuchProcess:
+                    alive = False
+            self.assertFalse(alive, f"SIGTERM-ignoring orphan PID {stubborn_pid} leaked after leader exit!")
+
+    def test_codex_sandbox_version_and_alias_containment(self) -> None:
+        p = _prov()
+        self.assertEqual((0, 160, 0), p.check_codex_sandbox_version("codex-cli 0.160.0"))
+        self.assertEqual((0, 175, 2), p.check_codex_sandbox_version("codex-cli 0.175.2-beta.1"))
+        with self.assertRaises(RuntimeError):
+            p.check_codex_sandbox_version("codex-cli 0.159.9")
+        with self.assertRaises(RuntimeError):
+            p.check_codex_sandbox_version("unknown")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "repo"
+            ws.mkdir()
+            (ws / "secret.txt").write_text("do not overwrite", encoding="utf-8")
+            report_dir = ws / ".autocode" / "reports"
+            report_dir.mkdir(parents=True)
+            clean_report = report_dir / "out.json"
+            clean_report.write_text("{}", encoding="utf-8")
+
+            # Clean paths pass both readonly and workspace-write.
+            self.assertEqual(
+                ["--ignore-user-config", "--sandbox", "read-only"],
+                p.codex_sandbox_args(readonly=True, workspace=ws, report_path=clean_report),
+            )
+            self.assertEqual(
+                ["--ignore-user-config", "--sandbox", "workspace-write"],
+                p.codex_sandbox_args(readonly=False, workspace=ws),
+            )
+
+            # Symlink report MUST be rejected.
+            sym_report = report_dir / "sym.json"
+            sym_report.symlink_to(ws / "secret.txt")
+            with self.assertRaises(ValueError):
+                p.codex_sandbox_args(readonly=True, workspace=ws, report_path=sym_report)
+
+            # Hard-linked report MUST be rejected.
+            hl_report = report_dir / "hardlink.json"
+            os.link(ws / "secret.txt", hl_report)
+            with self.assertRaises(ValueError):
+                p.codex_sandbox_args(readonly=True, workspace=ws, report_path=hl_report)
+
+            # Traversal MUST be rejected.
+            with self.assertRaises(ValueError):
+                p.check_safe_operational_path(ws, ws / ".." / "escape.json")
+
+
+class SixConcreteBackendAdaptersTests(unittest.TestCase):
+    """End-to-end subprocess proof of all 6 approved CLI adapters + Tier 1A failover integration."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="autocode-b1-adapters-")
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.bindir = self.root / "bin"
+        self.bindir.mkdir()
+        self.ws = self.root / "workspace"
+        self.ws.mkdir()
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.base_env = {
+            "PATH": f"{self.bindir}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
+            "HOME": str(self.home),
+            "GEMINI_CLI_HOME": str(self.home),
+            "GH_TOKEN": "ghp_must_be_scrubbed",
+            "AGY_LOG_FILE": "/tmp/should-be-stripped.log",
+            "AUTOCODE_APPROVE_GOAL_TOKEN": "ctrl_must_be_scrubbed",
+            "AUTOCODE_SECOND_VENDOR": "",
+        }
+        self._install_all_six_shims()
+
+    def _install_all_six_shims(self) -> None:
+        # 1. claude shim
+        _write_executable(
+            self.bindir / "claude",
+            """
+import json, os, sys
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("2.1.332 (Claude Code)")
+    sys.exit(0)
+if args == ["auth", "status", "--json"]:
+    mode = os.environ.get("SHIM_CLAUDE_MODE", "sub")
+    if mode == "out":
+        print(json.dumps({"loggedIn": False}))
+    elif mode == "api":
+        print(json.dumps({"loggedIn": True, "authMethod": "api-key"}))
+    else:
+        print(json.dumps({"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty"}))
+    sys.exit(0)
+if os.environ.get("SHIM_CLAUDE_QUOTA") == "1":
+    print("Error: weekly cap reached", file=sys.stderr)
+    sys.exit(1)
+prompt = sys.stdin.read()
+assert "GH_TOKEN" not in os.environ, "GH_TOKEN leaked!"
+assert "AUTOCODE_APPROVE_GOAL_TOKEN" not in os.environ, "controller token leaked!"
+print(json.dumps({"type": "result", "usage": {"input_tokens": 120, "output_tokens": 45, "cache_read_input_tokens": 30}, "total_cost_usd": 0.012, "argv": args, "prompt_len": len(prompt)}))
+""",
+        )
+
+        # 2. codex shim
+        _write_executable(
+            self.bindir / "codex",
+            """
+import json, os, pathlib, sys
+args = sys.argv[1:]
+if args == ["--version"]:
+    print(os.environ.get("SHIM_CODEX_VERSION", "codex-cli 0.165.0"))
+    sys.exit(0)
+if args == ["login", "status"]:
+    print(os.environ.get("SHIM_CODEX_LOGIN", "Logged in using ChatGPT"))
+    sys.exit(0)
+if args == ["debug", "models"]:
+    print(json.dumps({"models": [
+        {"slug": "gpt-6.2-astra", "visibility": "list"},
+        {"slug": "gpt-6.2-sol", "visibility": "list"},
+        {"slug": "gpt-6.1-terra", "visibility": "list"},
+        {"slug": "gpt-secret-hidden", "visibility": "hide"},
+    ]}))
+    sys.exit(0)
+if "-o" in args:
+    out_path = pathlib.Path(args[args.index("-o") + 1])
+    out_path.write_text(json.dumps({"ok": True}), encoding="utf-8")
+assert "GH_TOKEN" not in os.environ, "GH_TOKEN leaked!"
+print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 200, "output_tokens": 80, "cached_input_tokens": 50}}))
+""",
+        )
+
+        # 3. agy shim (real `agy models` effort-suffixed text format with spinner CR!)
+        _write_executable(
+            self.bindir / "agy",
+            """
+import json, os, sys
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("1.5.27")
+    sys.exit(0)
+if args == ["models"]:
+    print(
+        "\\rFetching models...\\rgemini-4-neon-low\\n"
+        "gemini-4-neon-medium\\n"
+        "gemini-4-neon-high\\n"
+        "gemini-4-neon-xhigh\\n"
+        "gemini-4-carbon-low\\n"
+        "gemini-4-carbon-medium\\n"
+        "gemini-4-carbon-high\\n"
+        "gemini-4-hydrogen-low\\n"
+        "gemini-4-hydrogen-medium\\n"
+        "gemini-4-hydrogen-high\\n"
+        "gemini-4-hydrogen-xhigh\\n"
+        "gemini-pro-orchestrator\\n"
+        "auto\\n"
+    )
+    sys.exit(0)
+assert "GH_TOKEN" not in os.environ, "GH_TOKEN leaked!"
+assert "AGY_LOG_FILE" not in os.environ, "AGY_LOG_FILE leaked!"
+print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 90, "output_tokens": 30}, "argv": args}))
+""",
+        )
+
+        # 4. gemini shim (+ Google oauth-personal creds in GEMINI_CLI_HOME)
+        gemini_dir = self.home / ".gemini"
+        gemini_dir.mkdir(parents=True)
+        (gemini_dir / "settings.json").write_text(
+            json.dumps({"security": {"auth": {"selectedType": "oauth-personal"}}}),
+            encoding="utf-8",
+        )
+        (gemini_dir / "oauth_creds.json").write_text('{"access_token": "stub"}', encoding="utf-8")
+        _write_executable(
+            self.bindir / "gemini",
+            """
+import json, os, sys
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("0.71.0")
+    sys.exit(0)
+assert "GH_TOKEN" not in os.environ, "GH_TOKEN leaked!"
+print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 50, "output_tokens": 20}, "argv": args}))
+""",
+        )
+
+        # 5. opencode shim
+        _write_executable(
+            self.bindir / "opencode",
+            """
+import json, os, sys
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("1.18.33")
+    sys.exit(0)
+if args == ["auth", "list"]:
+    mode = os.environ.get("SHIM_OPENCODE_MODE", "multi")
+    if mode == "only_unsafe":
+        print("\\x1b[32m●\\x1b[0m Anthropic api\\n● Google oauth\\n● OpenAI oauth\\n")
+    else:
+        print("\\x1b[32m●\\x1b[0m Z.AI Coding Plan api\\n● Cursor oauth\\n● OpenAI oauth\\n● Anthropic api\\n● OpenCode Zen api\\n")
+    sys.exit(0)
+if args == ["models"]:
+    print("zai-coding-plan/glm-5.3\\ncursor-acp/gpt-6-sol\\ncursor-acp/auto\\nopenai/gpt-6-sol\\nanthropic/claude-opus-5-5\\nopencode/glm-5.3-flash-free\\ngoogle/gemini-3.5-pro\\n")
+    sys.exit(0)
+assert "GH_TOKEN" not in os.environ, "GH_TOKEN leaked!"
+print(json.dumps({"type": "step_finish", "usage": {"input_tokens": 70, "output_tokens": 25}, "cost_usd": 0.0}))
+""",
+        )
+
+        # 6. kilo shim
+        _write_executable(
+            self.bindir / "kilo",
+            """
+import json, os, sys
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("1.2.3")
+    sys.exit(0)
+if args == ["auth", "list"]:
+    mode = os.environ.get("SHIM_KILO_MODE", "multi")
+    if mode == "only_gateway":
+        print("● Kilo Gateway oauth\\n● Anthropic api\\n")
+    else:
+        print("● Alibaba Token Plan api\\n● Zhipu AI Coding Plan api\\n● Kilo Gateway oauth\\n● Anthropic api\\n")
+    sys.exit(0)
+if args == ["models"]:
+    print("alibaba-token-plan/qwen3.8-max\\nzhipuai-coding-plan/glm-5.3\\nkilo/openai/gpt-6-sol\\nanthropic/claude-opus-5-5\\n")
+    sys.exit(0)
+assert "GH_TOKEN" not in os.environ, "GH_TOKEN leaked!"
+print(json.dumps({"type": "step_finish", "usage": {"input_tokens": 60, "output_tokens": 20}}))
+""",
+        )
+
+    def test_all_six_backends_default_registry_login_identity_and_run(self) -> None:
+        p = _prov()
+        reg = p.default_registry(env=self.base_env)
+        self.assertEqual(p.APPROVED_BACKENDS, reg.names())
+        with self.assertRaises(p.RetiredBackendError):
+            reg.get("direct")
+        with self.assertRaises(p.RetiredBackendError):
+            reg.get("autocode")
+
+        # 1. Claude: subscription ok, API key refused, project settings drift detected, run scrubs env & parses usage.
+        claude = reg.get("claude")
+        assert isinstance(claude, p.ClaudeBackend)
+        self.assertTrue(claude.login_check(self.ws).signed_in)
+        id1 = claude.local_settings(self.ws)
+        (self.ws / ".claude").mkdir()
+        (self.ws / ".claude" / "settings.json").write_text('{"model": "opus"}', encoding="utf-8")
+        id2 = claude.local_settings(self.ws)
+        self.assertNotEqual(id1.config_sha256, id2.config_sha256)
+
+        req_claude = p.RunRequest(
+            role="plan_reviewer",
+            route=p.RouteSpec("claude", "claude-fable-5-2", reasoning_effort="high"),
+            workspace=self.ws,
+            prompt="review plan",
+            readonly=True,
+        )
+        cmd_claude = claude.build_command(req_claude)
+        self.assertIn("plan", cmd_claude)
+        self.assertTrue(any("Bash(git push:*)" in part for part in cmd_claude))
+        res_claude = claude.run(req_claude)
+        self.assertEqual(0, res_claude.exit_code)
+        self.assertEqual((120, 45, 30), (res_claude.input_tokens, res_claude.output_tokens, res_claude.cached_tokens))
+        self.assertAlmostEqual(0.012, res_claude.cost_usd or 0.0)
+        self.assertFalse(res_claude.quota_exceeded)
+
+        # Negative controls on Claude: API key in env, API-key login, quota hit.
+        claude_bad_env = p.ClaudeBackend(env={**self.base_env, "ANTHROPIC_API_KEY": "sk-ant-leak"})
+        with self.assertRaises(RuntimeError):
+            claude_bad_env.login_check(self.ws)
+        claude_api_login = p.ClaudeBackend(env={**self.base_env, "SHIM_CLAUDE_MODE": "api"})
+        self.assertFalse(claude_api_login.login_check(self.ws).signed_in)
+        claude_quota = p.ClaudeBackend(env={**self.base_env, "SHIM_CLAUDE_QUOTA": "1"})
+        q_res = claude_quota.run(req_claude)
+        self.assertEqual(1, q_res.exit_code)
+        self.assertTrue(q_res.quota_exceeded)
+
+        # 2. Codex: ChatGPT login ok, hidden model excluded, sandbox report file written, old version/env refused.
+        codex = reg.get("codex")
+        assert isinstance(codex, p.CodexBackend)
+        codex_status = codex.login_check(self.ws)
+        self.assertTrue(codex_status.signed_in)
+        self.assertIn("gpt-6.2-sol", codex_status.models)
+        self.assertNotIn("gpt-secret-hidden", codex_status.models)
+        report_path = self.root / "codex-report.json"
+        res_codex = codex.run(
+            p.RunRequest(
+                role="verifier",
+                route=p.RouteSpec("codex", "gpt-6.2-sol", reasoning_effort="medium"),
+                workspace=self.ws,
+                prompt="verify diff",
+                report_path=report_path,
+                readonly=True,
+            )
+        )
+        self.assertEqual(0, res_codex.exit_code)
+        self.assertEqual(report_path, res_codex.report_path)
+        self.assertEqual((200, 80, 50), (res_codex.input_tokens, res_codex.output_tokens, res_codex.cached_tokens))
+        with self.assertRaises(RuntimeError):
+            p.CodexBackend(env={**self.base_env, "OPENAI_API_KEY": "sk-bad"}).login_check(self.ws)
+        with self.assertRaises(RuntimeError):
+            p.CodexBackend(env={**self.base_env, "SHIM_CODEX_VERSION": "codex-cli 0.150.0"}).login_check(self.ws)
+
+        # 3. Agy: collapses effort-suffixed slugs into base models + efforts, strips routers & AGY_LOG_FILE,
+        # refuses modelProvider='gemini', satisfies CheckerModelPolicy, runs cleanly.
+        agy = reg.get("agy")
+        assert isinstance(agy, p.AgyBackend)
+        self.assertIsInstance(agy, p.CheckerModelPolicy)
+        agy_status = agy.login_check(self.ws)
+        self.assertTrue(agy_status.signed_in)
+        self.assertIn("gemini-4-neon", agy_status.models)
+        self.assertNotIn("gemini-4-neon-high", agy_status.models)
+        self.assertEqual(("low", "medium", "high"), agy.available_models(self.ws)["gemini-4-carbon"])
+        self.assertEqual(("low", "medium", "high", "xhigh"), agy.available_models(self.ws)["gemini-4-neon"])
+        self.assertNotIn("gemini-pro-orchestrator", agy_status.models)
+        self.assertNotIn("auto", agy_status.models)
+        self.assertEqual(
+            "gemini-4-neon", agy.checker_models(["gemini-4-hydrogen", "gemini-4-neon", "claude-opus-5-5"])["verifier"]
+        )
+        self.assertTrue(agy.older_than_builder("gemini-3.5-pro"))
+        self.assertFalse(agy.older_than_builder("gemini-4-neon"))
+        res_agy = agy.run(
+            p.RunRequest(
+                role="architect",
+                route=p.RouteSpec("agy", "gemini-4-carbon", reasoning_effort="high"),
+                workspace=self.ws,
+                prompt="draft plan",
+                readonly=True,
+            )
+        )
+        self.assertEqual(0, res_agy.exit_code)
+        self.assertEqual(90, res_agy.input_tokens)
+        # Negative control: modelProvider='gemini' in antigravity-cli settings.json MUST be refused.
+        bad_home = self.root / "bad-agy-home"
+        (bad_home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+        (bad_home / ".gemini" / "antigravity-cli" / "settings.json").write_text(
+            json.dumps({"modelProvider": "gemini"}), encoding="utf-8"
+        )
+        with self.assertRaises(RuntimeError):
+            p.AgyBackend(env={**self.base_env, "HOME": str(bad_home)}).login_check(self.ws)
+
+        # 4. Gemini: verifies oauth-personal + oauth_creds.json, satisfies CheckerModelPolicy, refuses API key.
+        gemini = reg.get("gemini")
+        assert isinstance(gemini, p.GeminiBackend)
+        self.assertIsInstance(gemini, p.CheckerModelPolicy)
+        self.assertTrue(gemini.login_check(self.ws).signed_in)
+        self.assertTrue(gemini.older_than_builder("gemini-2.5-pro"))
+        self.assertEqual(
+            "gemini-3.5-pro", gemini.checker_models(["gemini-3.5-pro-preview", "gemini-3.5-pro"])["plan_reviewer"]
+        )
+        res_gem = gemini.run(
+            p.RunRequest(
+                role="verifier",
+                route=p.RouteSpec("gemini", "gemini-2.5-pro"),
+                workspace=self.ws,
+                prompt="check",
+                readonly=True,
+            )
+        )
+        self.assertEqual(0, res_gem.exit_code)
+        with self.assertRaises(RuntimeError):
+            p.GeminiBackend(env={**self.base_env, "GEMINI_API_KEY": "bad"}).login_check(self.ws)
+
+        # 5. OpenCode: discovers ONLY subscription routes in discover_subscriptions(), excludes pay-per-token & routers.
+        opencode = reg.get("opencode")
+        assert isinstance(opencode, p.OpenCodeBackend)
+        self.assertTrue(opencode.login_check(self.ws).signed_in)
+        oc_subs = opencode.discover_subscriptions(self.ws)
+        oc_models = {c.model for c in oc_subs}
+        self.assertEqual({"zai-coding-plan/glm-5.3", "cursor-acp/gpt-6-sol", "openai/gpt-6-sol"}, oc_models)
+        self.assertNotIn("anthropic/claude-opus-5-5", oc_models)
+        self.assertNotIn("opencode/glm-5.3-flash-free", oc_models)
+        self.assertNotIn("cursor-acp/auto", oc_models)
+        res_oc = opencode.run(
+            p.RunRequest(
+                role="builder",
+                route=p.RouteSpec("opencode", "zai-coding-plan/glm-5.3", reasoning_effort="high"),
+                workspace=self.ws,
+                prompt="build",
+            )
+        )
+        self.assertEqual(0, res_oc.exit_code)
+
+        # 6. Kilo: discovers ONLY subscription routes via KILO_AUTH_ROUTES, excludes Kilo Gateway & Anthropic API.
+        kilo = reg.get("kilocode")
+        assert isinstance(kilo, p.KiloBackend)
+        self.assertTrue(kilo.login_check(self.ws).signed_in)
+        kilo_subs = kilo.discover_subscriptions(self.ws)
+        kilo_models = {c.model for c in kilo_subs}
+        self.assertEqual({"alibaba-token-plan/qwen3.8-max", "zhipuai-coding-plan/glm-5.3"}, kilo_models)
+        self.assertNotIn("kilo/openai/gpt-6-sol", kilo_models)
+        self.assertNotIn("anthropic/claude-opus-5-5", kilo_models)
+        res_kilo = kilo.run(
+            p.RunRequest(
+                role="builder",
+                route=p.RouteSpec("kilocode", "zhipuai-coding-plan/glm-5.3", reasoning_effort="high"),
+                workspace=self.ws,
+                prompt="build",
+            )
+        )
+        self.assertEqual(0, res_kilo.exit_code)
+
+    def test_end_to_end_concrete_registry_tier1a_failover_with_real_cli_shims(self) -> None:
+        """Full concrete integration: real default_registry() shims + choose_quota_failover()."""
+        p = _prov()
+        roles = {
+            "architect": p.RouteSpec(backend="agy", model="gemini-4-carbon"),
+            "plan_reviewer": p.RouteSpec(backend="codex", model="gpt-6.2-astra"),
+        }
+
+        def discover_real(backend, workspace=None):
+            if isinstance(backend, (p.OpenCodeBackend, p.KiloBackend)):
+                return backend.discover_subscriptions(workspace)
+            return []
+
+        def which_in_env(env):
+            import shutil
+
+            return lambda exe: shutil.which(exe, path=env["PATH"])
+
+        # Case A: claude signed in -> moves codex plan_reviewer to real ClaudeBackend!
+        reg_a = p.default_registry(env=self.base_env)
+        dec_a = p.choose_quota_failover(
+            run_backend="agy",
+            roles=roles,
+            role="plan_reviewer",
+            registry=reg_a,
+            which=which_in_env(self.base_env),
+            discover=discover_real,
+            workspace=self.ws,
+            environ=self.base_env,
+        )
+        self.assertFalse(dec_a.exhausted)
+        assert dec_a.selected is not None
+        self.assertEqual(("claude", "claude-fable-5-2"), (dec_a.selected.backend, dec_a.selected.model))
+        assert dec_a.identity is not None
+        self.assertEqual("claude", dec_a.identity.provider)
+
+        # Case B1: claude logged out -> skips agy/gemini AND skips opencode openai/ (codex spent),
+        # anthropic/ (API), opencode/ (Zen), and cursor-acp/auto (router); selects Cursor subscription first!
+        env_b = {**self.base_env, "SHIM_CLAUDE_MODE": "out"}
+        reg_b = p.default_registry(env=env_b)
+        dec_b1 = p.choose_quota_failover(
+            run_backend="agy",
+            roles=roles,
+            role="plan_reviewer",
+            registry=reg_b,
+            which=which_in_env(env_b),
+            discover=discover_real,
+            workspace=self.ws,
+            environ=env_b,
+        )
+        self.assertFalse(dec_b1.exhausted)
+        assert dec_b1.selected is not None
+        self.assertEqual(("opencode", "cursor-acp/gpt-6-sol"), (dec_b1.selected.backend, dec_b1.selected.model))
+
+        # Case B2: with Cursor subscription also dead -> moves cleanly to Z.AI Coding Plan (glm-5.3)!
+        dec_b2 = p.choose_quota_failover(
+            run_backend="agy",
+            roles=roles,
+            role="plan_reviewer",
+            registry=reg_b,
+            dead_accounts={"cursor-acp"},
+            which=which_in_env(env_b),
+            discover=discover_real,
+            workspace=self.ws,
+            environ=env_b,
+        )
+        self.assertFalse(dec_b2.exhausted)
+        assert dec_b2.selected is not None
+        self.assertEqual(("opencode", "zai-coding-plan/glm-5.3"), (dec_b2.selected.backend, dec_b2.selected.model))
+
+        # Case C: claude logged out, opencode only has unsafe routes, kilo only has gateway/API -> STOPPED!
+        env_c = {
+            **self.base_env,
+            "SHIM_CLAUDE_MODE": "out",
+            "SHIM_OPENCODE_MODE": "only_unsafe",
+            "SHIM_KILO_MODE": "only_gateway",
+        }
+        reg_c = p.default_registry(env=env_c)
+        dec_c = p.choose_quota_failover(
+            run_backend="agy",
+            roles=roles,
+            role="plan_reviewer",
+            registry=reg_c,
+            which=which_in_env(env_c),
+            discover=discover_real,
+            workspace=self.ws,
+            environ=env_c,
+        )
+        self.assertTrue(dec_c.exhausted)
+        self.assertIsNone(dec_c.selected)
+
+
+if __name__ == "__main__":
+    unittest.main()
