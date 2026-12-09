@@ -47,6 +47,7 @@ import importlib
 import importlib.abc
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -220,10 +221,17 @@ class _LegacyToolsBlocker(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):  # noqa: ARG002
         if self.candidate_dir == self.tools_dir:
             return None
-        if fullname == "autocode_cli" or fullname.startswith("autocode_cli."):
+        top = fullname.split(".", 1)[0]
+        if top == "autocode_cli":
             raise ImportError(f"legacy autocode_cli import blocked under --candidate-package: {fullname}")
-        if fullname == "tools" or fullname.startswith("tools."):
+        if top == "tools":
             raise ImportError(f"legacy tools import blocked under --candidate-package: {fullname}")
+        if (top.startswith("autocode_") or top in ("autopilot", "units")) and not (
+            (self.candidate_dir / f"{top}.py").is_file() or (self.candidate_dir / top).is_dir()
+        ):
+            raise ImportError(
+                f"transitive legacy tools/ leakage: flat legacy module import blocked under --candidate-package: {fullname}"
+            )
         if path:
             for entry in path:
                 try:
@@ -239,10 +247,11 @@ def _load_isolated_modules(candidate_path: Path, tools_dir: Path) -> ProofModule
     """Import proof modules strictly from ``candidate_path`` after stripping ``tools_dir``."""
     candidate_resolved = candidate_path.resolve()
     tools_resolved = tools_dir.resolve()
+    repo_resolved = REPO_ROOT.resolve()
     if not candidate_resolved.is_dir():
         raise CandidateLoadError(f"candidate package directory does not exist: {candidate_resolved}")
 
-    # Scrub tools/ from sys.path (including repo root if it would expose tools.* or editable .pth entries).
+    # Scrub tools/ and REPO_ROOT from sys.path so neither tools.* nor flat legacy modules can resolve.
     cleaned: list[str] = []
     for entry in sys.path:
         if not entry:
@@ -252,7 +261,7 @@ def _load_isolated_modules(candidate_path: Path, tools_dir: Path) -> ProofModule
         except OSError:
             continue
         if candidate_resolved != tools_resolved and (
-            resolved == tools_resolved or resolved.is_relative_to(tools_resolved)
+            resolved in (tools_resolved, repo_resolved) or resolved.is_relative_to(tools_resolved)
         ):
             continue
         cleaned.append(entry)
@@ -349,6 +358,8 @@ def validate(entry) -> None:
     identity = entry.get("id") if isinstance(entry, dict) else None
     if not isinstance(identity, str) or not identity:
         raise EntryError(f"an entry has no id: {entry!r}")
+    if identity in (".", "..") or ".." in identity or not re.fullmatch(r"[A-Za-z0-9._-]+", identity):
+        raise EntryError(f"{identity!r}: id must match ^[A-Za-z0-9._-]+$ with no path separators or '..'")
     allowed = {"id", "language", "git", "commit", "prepare", "expect", "note", "env", "timeout"}
     if extra := set(entry) - allowed:
         raise EntryError(f"{identity}: unknown keys {sorted(extra)}")
@@ -1361,6 +1372,10 @@ def compare_parity(baseline_rows: list[dict[str, Any]], candidate_rows: list[dic
             regressions.append(f"{repo_id}: targeted regressed (True -> {c.get('targeted')!r})")
         if b.get("mutation") is True and c.get("mutation") is not True:
             regressions.append(f"{repo_id}: mutation regressed (True -> {c.get('mutation')!r})")
+        elif b.get("mutation") is True:
+            c_sample = c.get("mutation_sample")
+            if isinstance(c_sample, dict) and c_sample.get("killed", 0) < 1:
+                regressions.append(f"{repo_id}: mutation_sample killed 0 mutants (expected >= 1)")
         if b.get("coverage") and not c.get("coverage"):
             regressions.append(f"{repo_id}: coverage regressed ({b.get('coverage')!r} -> {c.get('coverage')!r})")
 

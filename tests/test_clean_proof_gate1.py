@@ -15,6 +15,7 @@ Proves end-to-end:
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import json
 import os
 import shutil
@@ -524,6 +525,78 @@ class CoverageNarrowingAndMutationMapTests(unittest.TestCase):
         # Synthetic header-only diff (no body lines) still works via @@ fallback.
         header_only = "diff --git a/x.py b/x.py\n+++ b/x.py\n@@ -1,0 +5,3 @@\n"
         self.assertEqual([{"start": 5, "end": 7}], dc.hunks(header_only)[0]["hunks"])
+
+    def test_ac10_setup_sweep_flat_import_blocker_id_validation_and_legacy_zero_kill_parity(self) -> None:
+        """Discriminating regression test for Track B1 Audit Finding 10 (AC10)."""
+        spec = importlib.util.spec_from_file_location("setup_sweep_under_test", REPO_ROOT / "tools" / "setup_sweep.py")
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        finally:
+            sys.modules.pop(spec.name, None)
+
+        # 1. _LegacyToolsBlocker blocks lazy flat legacy imports (`autocode_*`, `autopilot`, `units`) even when path=None!
+        blocker = mod._LegacyToolsBlocker(REPO_ROOT / "tools", REPO_ROOT / "src" / "autocode")
+        for forbidden in ("autocode_native_coverage", "autopilot", "units.common"):
+            with self.assertRaises(ImportError):
+                blocker.find_spec(forbidden, path=None)
+
+        # 2. validate() rejects traversal IDs while accepting clean IDs on otherwise identical valid entries!
+        valid_entry = {
+            "id": "valid-repo",
+            "language": "python",
+            "git": "https://example.com/repo.git",
+            "commit": "a" * 40,
+            "prepare": [],
+            "expect": {
+                "runner": "unittest",
+                "base": "passing",
+                "targeted": True,
+                "mutation": True,
+                "coverage": "coverage.py",
+            },
+        }
+        mod.validate(valid_entry)
+        for bad_id in ("../escape", "a/b", "..", "."):
+            with self.assertRaises(mod.EntryError):
+                mod.validate({**valid_entry, "id": bad_id})
+
+        # 3. compare_parity rejects killed=0 candidate even when baseline uses legacy boolean schema without mutation_sample!
+        legacy_base = [
+            {
+                "id": "repo-x",
+                "runner": "unittest",
+                "base": "passing",
+                "targeted": True,
+                "mutation": True,
+                "coverage": "coverage.py",
+            }
+        ]
+        cand_zero_kill = [
+            {
+                "id": "repo-x",
+                "runner": "unittest",
+                "base": "passing",
+                "targeted": True,
+                "mutation": True,
+                "coverage": "coverage.py",
+                "mutation_sample": {"eligible": True, "executed": 2, "killed": 0, "survived": 2, "noop": 0},
+            }
+        ]
+        parity_bad = mod.compare_parity(legacy_base, cand_zero_kill)
+        self.assertFalse(parity_bad["passed"])
+        self.assertTrue(any("killed 0 mutants" in r for r in parity_bad["regressions"]), parity_bad)
+
+        cand_killed = [
+            {
+                **cand_zero_kill[0],
+                "mutation_sample": {"eligible": True, "executed": 2, "killed": 2, "survived": 0, "noop": 0},
+            }
+        ]
+        parity_good = mod.compare_parity(legacy_base, cand_killed)
+        self.assertTrue(parity_good["passed"], parity_good)
 
 
 if __name__ == "__main__":
