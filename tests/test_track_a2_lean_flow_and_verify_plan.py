@@ -516,14 +516,28 @@ class VerifyPlanAndFileTypeTests(unittest.TestCase):
 
         # Exported approved plan file works identically to a run directory.
         export_path = self.tmp / "PLAN.md"
-        export_path.write_text(
-            plan_file.export(self._superseded_contract(), revision=1, approved=True), encoding="utf-8"
-        )
+        exported_text = plan_file.export(self._superseded_contract(), revision=1, approved=True)
+        export_path.write_text(exported_text, encoding="utf-8")
         code_exp, out_exp, _ = _run_verify_cli(self.root, "--plan", str(export_path), "--no-review", "--json")
         rep_exp = json.loads(out_exp)
         self.assertEqual(0, code_exp, rep_exp)
         self.assertEqual(0, rep_exp["defects"])
         self.assertEqual([], rep_exp["lost_tests"])
+
+        # F1: Tampering an exported approved plan (even keeping approval_status="approved") MUST be refused (exit 2).
+        tampered_path = self.tmp / "PLAN_TAMPERED.md"
+        tampered_text = exported_text.replace("Orders of $50 or more ship free.", "Tampered outcome.")
+        tampered_path.write_text(plan_file.rendered(tampered_text), encoding="utf-8")
+        code_tamp, out_tamp, _ = _run_verify_cli(self.root, "--plan", str(tampered_path), "--no-review", "--json")
+        self.assertEqual(2, code_tamp)
+        self.assertIn("goal_hash mismatch", json.loads(out_tamp)["error"])
+
+        # Stale/edited display prose outside JSON on an exported plan MUST also be refused (exit 2).
+        stale_path = self.tmp / "PLAN_STALE.md"
+        stale_path.write_text(exported_text + "\nInjected prose\n", encoding="utf-8")
+        code_stale, out_stale, _ = _run_verify_cli(self.root, "--plan", str(stale_path), "--no-review", "--json")
+        self.assertEqual(2, code_stale)
+        self.assertIn("stale or edited", json.loads(out_stale)["error"])
 
         # Unapproved deletion of another original test STILL fails even with --plan.
         (self.root / "tests" / "test_shipping.py").write_text(

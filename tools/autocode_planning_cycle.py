@@ -198,6 +198,17 @@ def new_cycle(state: RunState, *, new_turn=False):
         state["planning"].update(review_call_limit=2, review_call_limit_origin="runner_default")
     if inherits_review(archived):
         _inherit_review(state, archived)
+    elif (
+        archived and not new_turn and (archived.get("source_change_restart") or archived.get("internal_answer_restart"))
+    ):
+        state["planning"]["plan_review_calls"] = archived.get("plan_review_calls", 0)
+        if archived.get("review_charges"):
+            state["planning"]["review_charges"] = list(archived["review_charges"])
+        if archived.get("review_call_limit_origin") in ("user_explicit", "runner_default"):
+            state["planning"].update(
+                review_call_limit=archived["review_call_limit"],
+                review_call_limit_origin=archived["review_call_limit_origin"],
+            )
     # Scope default depth-policy history to this human turn, not the whole chat.
     # Internal replans keep the same event; model output cannot create one.
     turn = (state.get("turns") or [{}])[-1]
@@ -216,11 +227,6 @@ def new_cycle(state: RunState, *, new_turn=False):
         state["planning"]["internal_answer_renewals"] = renewals
         if archived.get("revision_review_renewals"):  # once per run (#1815), as the internal-answer renewal
             state["planning"]["revision_review_renewals"] = archived["revision_review_renewals"]
-        if archived.get("source_change_restart"):
-            # The carried charges reviewed source that changed; the re-check of the same plan starts afresh.
-            state["planning"].update(
-                plan_review_calls=0, source_change_renewal={"from": archived.get("plan_review_calls", 0), "to": 0}
-            )
         if archived.get("review_call_limit_origin") in ("user_explicit", "runner_default"):
             # Carry the saved bound with the same-turn charges it limits. A
             # runner-default renewal is no new allowance on this restart; a new

@@ -274,7 +274,13 @@ def advisory_test_edit(
     """
     if isinstance(protected_tests, dict) and name in protected_tests:
         return False
-    if before is not None and after is not None and name in before and name not in after:
+    if (
+        before is not None
+        and after is not None
+        and name in before
+        and before.get(name) != "deleted"
+        and (name not in after or after.get(name) == "deleted")
+    ):
         return False
     return project_kinds.is_test_path(name, roots)
 

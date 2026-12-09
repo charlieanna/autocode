@@ -400,6 +400,19 @@ class HardPlanningCapTests(unittest.TestCase):
         self.assertEqual(0, planning_cycle.remaining_reviews(state, state["planning"]))
         self.assertFalse(planning_unit.renew_for_revision(state, "finalize_plan", 2))
 
+    def test_source_change_restart_in_same_turn_never_renews_review_cap(self):
+        # F3: automatic SOURCE_MOVED recovery inside the same human turn must NOT reset
+        # plan_review_calls back to 0 without explicit human input.
+        state = _make_state(self.workspace, review_calls=2, review_limit=2)
+        state["turns"] = [{"event_id": "ev-1"}]
+        state["planning"]["turn_event_id"] = "ev-1"
+        planning_cycle.source_change_restart(state)
+        planning_cycle.start(state)
+        self.assertEqual(2, state["planning"]["plan_review_calls"])
+        self.assertEqual(2, state["planning"]["review_call_limit"])
+        self.assertEqual(0, planning_cycle.remaining_reviews(state, state["planning"]))
+        self.assertNotIn("source_change_renewal", state["planning"])
+
 
 class _FakeFacade(SimpleNamespace):
     CONFIGURED = True

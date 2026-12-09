@@ -212,6 +212,16 @@ def _from_export_file(path: Path) -> dict[str, Any]:
         raise ValueError(f"cannot read exported plan file {path}: {error}") from None
     if parsed.approval_status != "approved":
         raise ValueError(f"exported plan {path} is {parsed.approval_status!r}, not approved")
+    if not parsed.exported_hash or parsed.exported_hash != parsed.goal_hash:
+        raise ValueError(
+            f"exported plan {path} was edited after approval (goal_hash mismatch); "
+            "re-approve the plan in AutoCode before verifying against it"
+        )
+    if parsed.stale_line is not None:
+        raise ValueError(
+            f"exported plan {path} has stale or edited display text at line {parsed.stale_line}; "
+            "export an unmodified approved plan before verifying against it"
+        )
     body = parsed.body
     entries = superseded_tests._entries(body, retired=True)
     criteria, guards, guard_commands, guard_only = _extract_criteria(body)

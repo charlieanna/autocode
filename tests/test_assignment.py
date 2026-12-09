@@ -479,6 +479,32 @@ class UndoCreatedTests(RetainedChangesTests):
         self.assertEqual("FAIL", result["verdict"])
         self.assertTrue(any("test_existing_keep_alive" in item for item in result.get("failures") or []))
 
+    def test_tracked_test_helper_deletion_with_deleted_sentinel_is_not_advisory(self):
+        # F2: autocode_util.snapshot() records deleted tracked files with the 'deleted' sentinel
+        # while keeping the path key present in after['files']. Deleting an out-of-scope committed
+        # test helper MUST still be refused and restored, never treated as advisory.
+        import json
+
+        import autocode_util as util
+
+        root, _head = self.git_workspace({"src/app.py": "x = 1\n", "tests/helpers.py": "HELPER = 1\n"})
+        before = util.snapshot(root)
+        (root / "tests/helpers.py").unlink()
+        after = util.snapshot(root)
+        self.assertEqual("deleted", after["files"]["tests/helpers.py"])
+        self.assertFalse(assignment.advisory_test_edit("tests/helpers.py", before["files"], after["files"]))
+        snap_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        before_path = snap_dir / "f2.before.json"
+        after_path = snap_dir / "f2.after.json"
+        before_path.write_text(json.dumps(before), encoding="utf-8")
+        after_path.write_text(json.dumps(after), encoding="utf-8")
+        attempt = self.attempt("t-del", str(before_path), str(after_path))
+        self.assertEqual(["tests/helpers.py"], assignment.outside(["src/app.py"], [], attempt, root))
+        msg = assignment.check_scope(["src/app.py"], True, [], attempt, root)
+        self.assertIsNotNone(msg)
+        self.assertIn("tests/helpers.py", msg)
+        self.assertEqual("HELPER = 1\n", (root / "tests/helpers.py").read_text())
+
 
 if __name__ == "__main__":
     unittest.main()

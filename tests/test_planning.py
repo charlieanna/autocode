@@ -2479,10 +2479,16 @@ class InternalAnswerInheritanceTests(unittest.TestCase):
         unreviewed = self.reviewed()
         del unreviewed["planning"]["reports"]["review_plan"]
         cycle.internal_answer_restart(unreviewed)
-        for name, state in (("no internal answer", plain), ("no first review yet", unreviewed)):
+        for name, state, expected_calls in (
+            ("no internal answer", plain, 0),
+            # Track A1: internal restarts without a first review still do not silently erase spent calls.
+            ("no first review yet", unreviewed, 1),
+        ):
             with self.subTest(name):
                 cycle.start(state)
-                self.assertEqual((0, {}), (state["planning"]["plan_review_calls"], state["planning"]["reports"]))
+                self.assertEqual(
+                    (expected_calls, {}), (state["planning"]["plan_review_calls"], state["planning"]["reports"])
+                )
                 self.assertNotIn("inherited_review", state["planning"])
                 self.assertEqual("review_plan", state["next_stage"])
 

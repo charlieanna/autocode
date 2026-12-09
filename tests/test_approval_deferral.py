@@ -107,16 +107,16 @@ class DeferredApprovalRestarts(unittest.TestCase):
             review_call_limit_origin="runner_default",
         )
 
-    def test_a_restart_because_the_source_moved_renews_a_spent_small_brief_review(self):
-        # A pull landed in the checkout after the final review: the plan is re-checked against the
-        # current source, and the reviews spent on the old source do not stop that re-check (a live
-        # run stopped at "2/2 plan-review calls used" and asked the person to raise the limit).
+    def test_a_restart_because_the_source_moved_keeps_spent_review_allowance_under_hard_cap(self):
+        # Track A1: automatic source-change restarts inside the same human turn must never
+        # silently renew a spent planning review allowance without explicit human input.
         self.small_brief_review_spent()
         with patch.object(human, "_decision", return_value=("defer", human.SOURCE_MOVED)):
             ask_for_approval(self.state, self.run_dir)
         self.assertEqual(("RUNNING", "review_plan"), (self.state["status"], self.state["next_stage"]))
         planning = self.state["planning"]
-        self.assertEqual((0, {"from": 2, "to": 0}), (planning["plan_review_calls"], planning["source_change_renewal"]))
+        self.assertEqual(2, planning["plan_review_calls"])
+        self.assertNotIn("source_change_renewal", planning)
         self.assertEqual((2, "runner_default"), (planning["review_call_limit"], planning["review_call_limit_origin"]))
         self.assertTrue(self.state["planning_history"][-1]["source_change_restart"])
 
