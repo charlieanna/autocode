@@ -113,7 +113,10 @@ def _run_git(
 
 
 def _should_ignore_rel(rel_path: str) -> bool:
-    norm = rel_path.replace("\\", "/").lstrip("./")
+    norm = rel_path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm = norm.lstrip("/")
     if not norm:
         return True
     if any(norm.startswith(prefix) or norm == prefix.rstrip("/") for prefix in _IGNORED_PREFIXES):

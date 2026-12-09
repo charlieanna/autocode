@@ -1,0 +1,393 @@
+"""Track B2 Step 1 tests for clean-core ``src/autocode/worktree/`` (manager, tree_sha, PR receipts)."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import ModuleType
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SRC_DIR = REPO_ROOT / "src"
+TOOLS_DIR = REPO_ROOT / "tools"
+
+_STASHED: dict[str, ModuleType] = {}
+_ADDED_SRC = False
+_WORKTREE: ModuleType | None = None
+_PROOF: ModuleType | None = None
+
+
+def setUpModule() -> None:
+    global _ADDED_SRC, _WORKTREE, _PROOF
+    _STASHED.clear()
+    for name in list(sys.modules):
+        if name == "autocode" or name.startswith("autocode."):
+            _STASHED[name] = sys.modules.pop(name)
+    src_str = str(SRC_DIR)
+    if src_str not in sys.path:
+        sys.path.insert(0, src_str)
+        _ADDED_SRC = True
+    elif sys.path[0] != src_str:
+        sys.path.remove(src_str)
+        sys.path.insert(0, src_str)
+    _WORKTREE = importlib.import_module("autocode.worktree")
+    _PROOF = importlib.import_module("autocode.proof")
+
+
+def tearDownModule() -> None:
+    global _ADDED_SRC, _WORKTREE, _PROOF
+    for name in list(sys.modules):
+        if name == "autocode" or name.startswith("autocode."):
+            sys.modules.pop(name, None)
+    sys.modules.update(_STASHED)
+    _STASHED.clear()
+    src_str = str(SRC_DIR)
+    if _ADDED_SRC and src_str in sys.path:
+        sys.path.remove(src_str)
+        _ADDED_SRC = False
+    _WORKTREE = None
+    _PROOF = None
+
+
+def _wt() -> ModuleType:
+    assert _WORKTREE is not None
+    return _WORKTREE
+
+
+def _pf() -> ModuleType:
+    assert _PROOF is not None
+    return _PROOF
+
+
+def _init_repo(path: Path) -> str:
+    path.mkdir(parents=True, exist_ok=True)
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "t@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "t@example.com",
+    }
+    subprocess.run(["git", "init", "-q"], cwd=path, env=env, check=True)
+    (path / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    (path / "drop_me.txt").write_text("old\n", encoding="utf-8")
+    (path / "run.sh").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    (path / "run.sh").chmod(0o644)
+    subprocess.run(["git", "add", "."], cwd=path, env=env, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "initial"], cwd=path, env=env, check=True)
+    return subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=path, env=env, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+class WorktreeIsolationAndTreeShaTests(unittest.TestCase):
+    def test_isolated_subprocess_imports_worktree_with_zero_tools_modules(self) -> None:
+        code = (
+            "import importlib.abc, sys\n"
+            "from pathlib import Path\n"
+            f"src = Path({str(SRC_DIR)!r})\n"
+            f"tools = Path({str(TOOLS_DIR)!r}).resolve()\n"
+            "class Block(importlib.abc.MetaPathFinder):\n"
+            "    def find_spec(self, name, path=None, target=None):\n"
+            "        top = name.split('.', 1)[0]\n"
+            "        if top == 'tools' or top.startswith('autocode_'):\n"
+            "            raise ImportError(name)\n"
+            "        return None\n"
+            "sys.path.insert(0, str(src))\n"
+            "sys.meta_path.insert(0, Block())\n"
+            "import autocode.worktree as wt\n"
+            "leaked = [k for k, m in sys.modules.items() if getattr(m, '__file__', None) and Path(m.__file__).resolve().is_relative_to(tools)]\n"
+            "assert not leaked, leaked\n"
+            "assert hasattr(wt, 'build_pr_receipt') and hasattr(wt, 'create_task_worktree')\n"
+        )
+        proc = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, check=False)
+        self.assertEqual(0, proc.returncode, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+
+    def test_source_tree_sha_detects_content_mode_symlink_and_rejects_escapes(self) -> None:
+        wt = _wt()
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            repo = tmp / "repo"
+            base_sha = _init_repo(repo)
+
+            s0 = wt.snapshot_source_tree(repo)
+            self.assertTrue(wt.verify_tree_pin(repo, s0.sha256))
+
+            # AutoCode metadata & __pycache__ do NOT perturb source_tree_sha256.
+            (repo / ".autocode" / "runs" / "r1").mkdir(parents=True)
+            (repo / ".autocode" / "runs" / "r1" / "state.json").write_text("{}", encoding="utf-8")
+            (repo / "__pycache__").mkdir()
+            (repo / "__pycache__" / "app.pyc").write_bytes(b"\x00\x01")
+            self.assertTrue(wt.verify_tree_pin(repo, s0.sha256))
+
+            # Mode bit change (0o644 -> 0o755) changes source_tree_sha256!
+            (repo / "run.sh").chmod(0o755)
+            s1 = wt.snapshot_source_tree(repo)
+            self.assertNotEqual(s0.sha256, s1.sha256)
+            self.assertEqual({"run.sh": "modified"}, wt.changed_paths_between(s0, s1))
+
+            # Untracked file + deletion + unified diff summary.
+            (repo / "new_file.py").write_text("x = 42\n", encoding="utf-8")
+            (repo / "drop_me.txt").unlink()
+            diff = wt.diff_workspace_against_commit(repo, base_sha)
+            self.assertEqual(("new_file.py",), diff.added)
+            self.assertEqual(("drop_me.txt",), diff.deleted)
+            self.assertIn("+++ b/new_file.py", diff.unified_diff)
+
+            # Negative control: symlink escaping outside workspace fails closed!
+            outside = tmp / "secret.txt"
+            outside.write_text("top-secret", encoding="utf-8")
+            (repo / "escape_link.txt").symlink_to(outside)
+            with self.assertRaises(wt.WorktreeError):
+                wt.snapshot_source_tree(repo)
+
+
+class WorktreeManagerLifecycleTests(unittest.TestCase):
+    def test_create_deliver_idempotent_archive_and_fail_closed_guards(self) -> None:
+        wt = _wt()
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            repo = tmp / "project"
+            base_sha = _init_repo(repo)
+            # Dirty the primary checkout to prove task worktree never touches or inherits dirty state.
+            (repo / "primary_dirty.txt").write_text("untouched\n", encoding="utf-8")
+
+            # Poison GIT_DIR/GIT_WORK_TREE in env to prove clean_git_env strips them!
+            old_git_dir = os.environ.get("GIT_DIR")
+            os.environ["GIT_DIR"] = str(tmp / "nonexistent.git")
+            try:
+                task_wt = wt.create_task_worktree(repo, "Fix Clamp Bounds!", suffix_seed="s1")
+                self.assertEqual(base_sha, task_wt.base_commit)
+                self.assertFalse((task_wt.worktree_path / "primary_dirty.txt").exists())
+
+                # Edit inside isolated worktree: modify, add, delete, chmod, internal symlink, plus .autocode/ logs.
+                (task_wt.worktree_path / "app.py").write_text(
+                    "def add(a, b):\n    return int(a) + int(b)\n", encoding="utf-8"
+                )
+                (task_wt.worktree_path / "helper.py").write_text("VAL = 1\n", encoding="utf-8")
+                (task_wt.worktree_path / "drop_me.txt").unlink()
+                (task_wt.worktree_path / "run.sh").chmod(0o755)
+                (task_wt.worktree_path / "alias.py").symlink_to("helper.py")
+                (task_wt.worktree_path / ".autocode" / "runs" / "run1").mkdir(parents=True)
+                (task_wt.worktree_path / ".autocode" / "runs" / "run1" / "state.json").write_text(
+                    '{"status":"DONE"}', encoding="utf-8"
+                )
+
+                verified_snap = wt.snapshot_source_tree(task_wt.worktree_path)
+
+                # Negative control: delivery fails closed if expected_tree_sha256 mismatches!
+                with self.assertRaises(wt.WorktreeError):
+                    wt.deliver_to_branch(task_wt, "deliver", expected_tree_sha256="0" * 64)
+
+                # Deliver cleanly onto autocode/<slug> without moving detached HEAD or committing .autocode/!
+                res1 = wt.deliver_to_branch(task_wt, "AutoCode verified fix", expected_tree_sha256=verified_snap.sha256)
+                self.assertEqual(task_wt.branch_name, res1.branch_name)
+                self.assertEqual(verified_snap.sha256, res1.source_tree_sha256)
+                # Worktree HEAD stayed pinned at base_commit!
+                wt_head = wt.run_git(task_wt.worktree_path, ("rev-parse", "HEAD")).stdout.decode("ascii").strip()
+                self.assertEqual(base_sha, wt_head)
+                # Committed tree contains helper.py & alias.py, omits drop_me.txt & .autocode/!
+                committed_files = set(
+                    wt.run_git(repo, ("ls-tree", "-r", "--name-only", res1.commit_sha))
+                    .stdout.decode("utf-8")
+                    .splitlines()
+                )
+                self.assertIn("helper.py", committed_files)
+                self.assertIn("alias.py", committed_files)
+                self.assertNotIn("drop_me.txt", committed_files)
+                self.assertFalse(any(f.startswith(".autocode") for f in committed_files))
+
+                # Idempotent re-delivery on unchanged snapshot returns exact same commit_sha!
+                res2 = wt.deliver_to_branch(task_wt, "AutoCode verified fix", expected_tree_sha256=verified_snap.sha256)
+                self.assertEqual(res1.commit_sha, res2.commit_sha)
+
+                # Listing sees the worktree & branch commit.
+                listed = wt.list_task_worktrees(repo)
+                self.assertEqual(1, len(listed))
+                self.assertEqual(res1.commit_sha, listed[0].branch_commit)
+
+                # Negative controls: bad slug and removing primary checkout fail closed!
+                with self.assertRaises(wt.WorktreeError):
+                    wt.create_task_worktree(repo, "bad", slug="../escape")
+                with self.assertRaises(wt.WorktreeError):
+                    wt.remove_task_worktree(repo, repo)
+
+                # Symlinked shared dependency dir survives worktree removal; .autocode/ archived cleanly!
+                shared_nm = tmp / "shared_node_modules"
+                shared_nm.mkdir()
+                (shared_nm / "pkg.txt").write_text("keep-me", encoding="utf-8")
+                (task_wt.worktree_path / "node_modules").symlink_to(shared_nm)
+                archive_dir = repo / ".autocode" / "archive"
+                wt.remove_task_worktree(repo, task_wt.worktree_path, archive_dir=archive_dir)
+                self.assertFalse(task_wt.worktree_path.exists())
+                self.assertTrue((shared_nm / "pkg.txt").is_file())
+                self.assertTrue((archive_dir / task_wt.slug / "runs" / "run1" / "state.json").is_file())
+                # Primary checkout dirty file stayed completely untouched!
+                self.assertEqual("untouched\n", (repo / "primary_dirty.txt").read_text(encoding="utf-8"))
+            finally:
+                if old_git_dir is None:
+                    os.environ.pop("GIT_DIR", None)
+                else:
+                    os.environ["GIT_DIR"] = old_git_dir
+
+
+class PRReceiptVerificationTests(unittest.TestCase):
+    def test_pr_receipt_enforces_tree_pin_proof_verifier_and_source_bound_waivers(self) -> None:
+        wt = _wt()
+        pf = _pf()
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            repo = tmp / "repo"
+            base_sha = _init_repo(repo)
+            (repo / "app.py").write_text("def add(a, b):\n    return a + b + 0\n", encoding="utf-8")
+            snap = wt.snapshot_source_tree(repo)
+            app_blob_sha = hashlib.sha256((repo / "app.py").read_bytes()).hexdigest()
+            token = f"r1:{'a' * 64}"
+
+            # Build a passing ProofVerdict with 1 surviving mutant pinned to app_blob_sha.
+            verdict = pf.judge_proof(
+                changes={"app.py": "modified", "tests/test_app.py": "added"},
+                candidate_receipt=pf.CommandReceipt(
+                    "pytest", 0, results=pf.SuiteResults(passed=("test_add",), complete=True)
+                ),
+                base_with_candidate_tests_receipt=pf.CommandReceipt(
+                    "pytest", 1, results=pf.SuiteResults(failed=("test_add",), complete=True)
+                ),
+                mutants=[
+                    pf.MutantRecord("m1", "app.py", 2, "arith", "+", "-", "killed", app_blob_sha),
+                    pf.MutantRecord("m2", "app.py", 2, "const", "0", "1", "survived", app_blob_sha),
+                ],
+                candidate_blobs={"app.py": (repo / "app.py").read_bytes()},
+            )
+            self.assertEqual("PASS", verdict.status)
+            gap = verdict.gap_map.gaps[0]
+
+            # 1. Missing waiver -> REFUSED fail-closed!
+            with self.assertRaisesRegex(wt.ReceiptError, "unresolved proof gap"):
+                wt.build_pr_receipt(
+                    workspace=repo,
+                    mode="run",
+                    run_id="run-123",
+                    plan_token=token,
+                    base_commit=base_sha,
+                    head_commit=base_sha,
+                    branch_name="autocode/fix",
+                    source_tree_sha256=snap.sha256,
+                    proof_verdict=verdict,
+                    verifier_backend="codex",
+                    verifier_model="gpt-6.2-sol",
+                    verifier_approved=True,
+                    changed_files=["app.py", "tests/test_app.py"],
+                )
+
+            # 2. Stale waiver blob_sha256 -> REFUSED fail-closed!
+            with self.assertRaisesRegex(wt.ReceiptError, "unresolved proof gap"):
+                wt.build_pr_receipt(
+                    workspace=repo,
+                    mode="run",
+                    run_id="run-123",
+                    plan_token=token,
+                    base_commit=base_sha,
+                    head_commit=base_sha,
+                    branch_name="autocode/fix",
+                    source_tree_sha256=snap.sha256,
+                    proof_verdict=verdict,
+                    verifier_backend="codex",
+                    verifier_model="gpt-6.2-sol",
+                    verifier_approved=True,
+                    changed_files=["app.py", "tests/test_app.py"],
+                    waivers=[wt.GapWaiver(gap_id=gap.gap_id, blob_sha256="b" * 64, reason="equivalent mutant")],
+                )
+
+            # 3. Unapproved Verifier or bad plan token -> REFUSED!
+            with self.assertRaisesRegex(wt.ReceiptError, "Verifier has not approved"):
+                wt.build_pr_receipt(
+                    workspace=repo,
+                    mode="verify_plan",
+                    run_id="run-123",
+                    plan_token=token,
+                    base_commit=base_sha,
+                    head_commit="",
+                    branch_name="feat/x",
+                    source_tree_sha256=snap.sha256,
+                    proof_verdict=verdict,
+                    verifier_backend="codex",
+                    verifier_model="gpt-6.2-sol",
+                    verifier_approved=False,
+                    changed_files=["app.py"],
+                    waivers=[wt.GapWaiver(gap_id=gap.gap_id, blob_sha256=app_blob_sha, reason="equivalent")],
+                )
+            with self.assertRaisesRegex(wt.ReceiptError, "plan approval token"):
+                wt.build_pr_receipt(
+                    workspace=repo,
+                    mode="run",
+                    run_id="run-123",
+                    plan_token="bad-token",
+                    base_commit=base_sha,
+                    head_commit=base_sha,
+                    branch_name="autocode/fix",
+                    source_tree_sha256=snap.sha256,
+                    proof_verdict=verdict,
+                    verifier_backend="codex",
+                    verifier_model="gpt-6.2-sol",
+                    verifier_approved=True,
+                    changed_files=["app.py"],
+                    waivers=[wt.GapWaiver(gap_id=gap.gap_id, blob_sha256=app_blob_sha, reason="equivalent")],
+                )
+
+            # 4. Valid matching waiver -> builds & writes atomic pr-receipt.json + scannable pr-body.md!
+            receipt = wt.build_pr_receipt(
+                workspace=repo,
+                mode="verify_plan",
+                run_id="run-123",
+                plan_token=token,
+                base_commit=base_sha,
+                head_commit="",
+                branch_name="feat/interactive",
+                source_tree_sha256=snap.sha256,
+                proof_verdict=verdict,
+                verifier_backend="codex",
+                verifier_model="gpt-6.2-sol",
+                verifier_approved=True,
+                changed_files=["app.py", "tests/test_app.py"],
+                waivers=[wt.GapWaiver(gap_id=gap.gap_id, blob_sha256=app_blob_sha, reason="algebraic no-op +0")],
+                usage_by_role={"builder": {"input_tokens": 1000, "output_tokens": 200, "cached_tokens": 500}},
+            )
+            json_p, md_p = wt.write_pr_receipt(receipt, tmp / "pr_out", title="Fix addition", summary="Clean fix.")
+            saved = json.loads(json_p.read_text(encoding="utf-8"))
+            self.assertEqual(snap.sha256, saved["source_tree_sha256"])
+            self.assertEqual([gap.gap_id], saved["waived_gap_ids"])
+            md = md_p.read_text(encoding="utf-8")
+            self.assertIn(snap.sha256, md)
+            self.assertIn("codex/gpt-6.2-sol", md)
+            self.assertIn("`1` killed, `1` survived (`1` waived)", md)
+
+            # 5. Post-verification drift (1 byte edit!) immediately invalidates PR receipt generation!
+            (repo / "app.py").write_text("def add(a, b):\n    return a + b + 1\n", encoding="utf-8")
+            with self.assertRaisesRegex(wt.ReceiptError, "drifted"):
+                wt.build_pr_receipt(
+                    workspace=repo,
+                    mode="verify_plan",
+                    run_id="run-123",
+                    plan_token=token,
+                    base_commit=base_sha,
+                    head_commit="",
+                    branch_name="feat/interactive",
+                    source_tree_sha256=snap.sha256,
+                    proof_verdict=verdict,
+                    verifier_backend="codex",
+                    verifier_model="gpt-6.2-sol",
+                    verifier_approved=True,
+                    changed_files=["app.py"],
+                    waivers=[wt.GapWaiver(gap_id=gap.gap_id, blob_sha256=app_blob_sha, reason="equivalent")],
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()
