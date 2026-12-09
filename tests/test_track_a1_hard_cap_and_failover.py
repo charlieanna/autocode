@@ -10,7 +10,6 @@ Covers the exact failure modes observed in the 2026-12-09 live simplification ru
    family (including agy/gemini -> gemini family, claude -> claude family, and subscription routes).
 """
 
-import copy
 import os
 import shutil
 import subprocess
@@ -289,6 +288,106 @@ class HardPlanningCapTests(unittest.TestCase):
         self.assertFalse(stuck_job.intercept(state, "PAUSED_PLANNING_BUDGET", "2/2 calls used"))
         self.assertNotIn("stuck_investigation", state)
 
+    def test_finalize_at_cap_with_kind_none_shell_adopts_revise_plan_concrete_task(self):
+        # Exact reproduction of live run 20261209-185737-agent-502ab1: finalize_plan emits a
+        # plan_defect alongside an empty shell (milestones=[], initial_task.kind="none").
+        # Must adopt revise_plan's concrete milestones/initial_task so validate_initial_task
+        # succeeds with zero REPORT_REPAIR and approval proceeds cleanly.
+        state = _make_state(self.workspace, review_calls=2, review_limit=2)
+        revised_contract = _sample_contract([], include_initial_task=True)
+        state["planning"]["reports"]["revise_plan"] = {
+            "report": {"summary": "Revised plan", "contract": revised_contract},
+            "output": "revise.json",
+        }
+        defect = {
+            "id": "Q1",
+            "kind": plan_defects.KIND,
+            "category": "technical",
+            "question": "Temporary directory confinement in AC1.",
+            "why": "AC1 uses Python tempfile defaults.",
+            "options": [],
+            "proposed_default": "",
+        }
+        shell_contract = _sample_contract([defect], include_initial_task=False)
+        shell_contract["milestones"] = []
+        shell_contract["initial_task"] = {
+            "kind": "none",
+            "milestone_id": "",
+            "objective": "",
+            "affected_paths": [],
+            "acceptance_criteria": [],
+            "requirements": [],
+            "validation_plan": [],
+        }
+        finalize_value = {
+            "summary": "Review cap reached with one open defect.",
+            "contract": shell_contract,
+            "contract_changes": [],
+            "requirement_trace": [],
+            "decisions": [
+                {
+                    "concern_id": "C1",
+                    "resolved": False,
+                    "decision": "unresolved",
+                    "rationale": "Tempdir confinement concern.",
+                    "acceptance_test": "TMPDIR stays in scratch.",
+                }
+            ],
+        }
+        events_file = self.run_dir / "shell-pf.jsonl"
+        output_file = self.run_dir / "shell-pf.json"
+        events_file.write_text('{"type":"turn.completed"}\n', encoding="utf-8")
+        output_file.write_text("{}\n", encoding="utf-8")
+        record = {
+            "stage": "finalize_plan",
+            "role": "plan_reviewer",
+            "model": "gpt-6.2-sol",
+            "reasoning_effort": "medium",
+            "output": str(output_file),
+            "events": str(events_file),
+            "source_revision": util.snapshot(self.workspace)["revision"],
+        }
+        state["stages"].append(record)
+
+        autopilot.apply_planning(state, "finalize_plan", finalize_value, record)
+        self.assertEqual("escalate", human.evaluate(state))
+        self.assertEqual("AWAITING_GOAL_APPROVAL", state["status"])
+        # Crucially, draft_assignment's exact preflight check must pass without raising!
+        lifecycle.validate_initial_task(state, state["goal_contract"]["body"])
+        self.assertEqual("implement", state["goal_contract"]["body"]["initial_task"]["kind"])
+        self.assertEqual("M1", state["goal_contract"]["body"]["initial_task"]["milestone_id"])
+        self.assertTrue(state["goal_contract"]["body"]["milestones"])
+        # Approval must succeed cleanly without hitting CONTINUE or REWORK requires a concrete next task.
+        expected_token = goals.token(state["goal_contract"])
+        lifecycle.present(state)
+        lifecycle._approve(state, expected_token)
+        self.assertTrue(goals.approved(state))
+
+    def test_finalize_at_cap_with_kind_none_and_no_prior_task_stalls_instead_of_report_repair(self):
+        state = _make_state(self.workspace, review_calls=2, review_limit=2)
+        defect = {
+            "id": "Q1",
+            "kind": plan_defects.KIND,
+            "category": "technical",
+            "question": "Unresolved AC1 defect.",
+            "why": "AC1 has no concrete task.",
+            "options": [],
+            "proposed_default": "",
+        }
+        shell_contract = _sample_contract([defect], include_initial_task=False)
+        shell_contract["milestones"] = []
+        shell_contract["initial_task"] = {
+            "kind": "none",
+            "milestone_id": "",
+            "objective": "",
+            "affected_paths": [],
+            "acceptance_criteria": [],
+            "requirements": [],
+            "validation_plan": [],
+        }
+        lifecycle.install_draft(state, shell_contract, origin="finalize_plan", defer_approval=True)
+        self.assertEqual("PAUSED_PLANNING_STALLED", state["status"])
+
     def test_internal_restart_never_silently_renews_review_cap(self):
         state = _make_state(self.workspace, review_calls=2, review_limit=2)
         planning_cycle.internal_answer_restart(state)
@@ -314,7 +413,12 @@ class _FakeFacade(SimpleNamespace):
         return None
 
     def local_settings(self, workspace):
-        return {"engine": self.name, "identity_version": 1, "executable": f"/usr/bin/{self.name}", "config_sha256": "a" * 64}
+        return {
+            "engine": self.name,
+            "identity_version": 1,
+            "executable": f"/usr/bin/{self.name}",
+            "config_sha256": "a" * 64,
+        }
 
 
 class StrictCrossVendorFailoverTests(unittest.TestCase):
