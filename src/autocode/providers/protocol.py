@@ -422,6 +422,13 @@ class ProviderBackend(Protocol):
 
 
 @runtime_checkable
+class RunnableBackend(ProviderBackend, Protocol):
+    """Protocol for concrete backends capable of executing a ``RunRequest``."""
+
+    def run(self, request: RunRequest) -> RunResult: ...
+
+
+@runtime_checkable
 class CheckerModelPolicy(Protocol):
     """Optional hook for backends whose account listing selects newer checking models."""
 

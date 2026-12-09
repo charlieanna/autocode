@@ -5,6 +5,14 @@ Zero legacy ``tools/`` imports and zero ``except ImportError:`` shims.
 
 from __future__ import annotations
 
+from .controller import (
+    LoopConfig,
+    LoopController,
+    UnifiedProofResult,
+    VerifyPlanResult,
+    run_unified_proof,
+    verify_plan_workspace,
+)
 from .lease import (
     InflightLaunch,
     LaunchReconciliation,
@@ -44,6 +52,21 @@ from .plan import (
     serialize_concerns,
     verify_approval_token,
 )
+from .roles import (
+    ARCHITECT_SCHEMA,
+    PLAN_REVIEWER_SCHEMA,
+    VERIFIER_SCHEMA,
+    ArchitectOutcome,
+    VerifierFinding,
+    VerifierOutcome,
+    build_architect_prompt,
+    build_builder_prompt,
+    build_plan_reviewer_prompt,
+    build_verifier_prompt,
+    parse_architect_output,
+    parse_plan_review_output,
+    parse_verifier_output,
+)
 from .state import (
     MAX_REPAIR_ROUNDS,
     PUBLIC_STATES,
@@ -60,9 +83,13 @@ from .state import (
 )
 
 __all__ = [
+    "ARCHITECT_SCHEMA",
     "MAX_PLAN_REVIEW_CALLS",
     "MAX_REPAIR_ROUNDS",
+    "PLAN_REVIEWER_SCHEMA",
     "PUBLIC_STATES",
+    "VERIFIER_SCHEMA",
+    "ArchitectOutcome",
     "CanonicalPlan",
     "ConcernSeverity",
     "GuardSpec",
@@ -71,6 +98,8 @@ __all__ = [
     "LeaseConflictError",
     "LeaseError",
     "LeaseFencedError",
+    "LoopConfig",
+    "LoopController",
     "NeedsInputKind",
     "PlanError",
     "PlanMilestone",
@@ -88,23 +117,36 @@ __all__ = [
     "StateTransitionError",
     "StopReason",
     "SupersedesSpec",
+    "UnifiedProofResult",
+    "VerifierFinding",
+    "VerifierOutcome",
+    "VerifyPlanResult",
     "WorkerLease",
     "acquire_lease",
+    "build_architect_prompt",
+    "build_builder_prompt",
+    "build_plan_reviewer_prompt",
+    "build_verifier_prompt",
     "clear_inflight_launch",
     "deserialize_concerns",
     "heartbeat_lease",
     "is_lease_owner_alive",
     "load_plan",
     "load_requirements_handoff",
+    "parse_architect_output",
+    "parse_plan_review_output",
+    "parse_verifier_output",
     "plan_from_dict",
     "read_inflight_launch",
     "read_lease",
     "reconcile_inflight_launch",
     "record_inflight_launch",
     "release_lease",
+    "run_unified_proof",
     "save_plan",
     "serialize_concerns",
     "state_from_dict",
     "verify_approval_token",
     "verify_lease",
+    "verify_plan_workspace",
 ]

@@ -1,0 +1,565 @@
+"""4-role prompts, strict JSON schemas, and response parsers for clean-core AutoCode.
+
+Roles:
+1. ``Architect``     — Read-only repo scan -> canonical plan (or ambiguity questions).
+2. ``Plan Reviewer`` — Read-only second-vendor review (hard-capped at 2 calls).
+3. ``Builder``       — Zero-JSON sequential code/test editor (advisory ``affected_paths``).
+4. ``Verifier/QA``   — Strictly read-only second-vendor reviewer fed diff, proof receipts,
+                       and source-pinned ``SurvivingMutantMap``.
+
+All JSON schemas are flat, strict (``additionalProperties: false``, every key in
+``required``) so both Codex ``--output-schema`` and Antigravity ``--json-schema`` accept
+them natively. Zero legacy ``tools/`` imports.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from autocode.proof.judgment import ProofVerdict
+from autocode.worktree.receipt import GapWaiver
+from autocode.worktree.tree_sha import DiffSummary
+
+from .plan import (
+    CanonicalPlan,
+    ConcernSeverity,
+    GuardSpec,
+    PlanError,
+    PlanMilestone,
+    PlanReviewVerdict,
+    RequirementsHandoff,
+    ReviewConcern,
+    SupersedesSpec,
+)
+
+_FENCED_RE = re.compile(r"\A```[A-Za-z0-9_-]*\s*\n(.*?)\n```\Z", re.DOTALL)
+
+ARCHITECT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "status": {"type": "string", "enum": ["ready", "needs_input"]},
+        "questions": {"type": "array", "items": {"type": "string"}},
+        "plan": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "summary": {"type": "string"},
+                "guard_only": {"type": "boolean"},
+                "allow_import_seam": {"type": "boolean"},
+                "milestones": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "id": {"type": "string"},
+                            "title": {"type": "string"},
+                            "description": {"type": "string"},
+                            "acceptance_criteria": {"type": "array", "items": {"type": "string"}},
+                            "advisory_paths": {"type": "array", "items": {"type": "string"}},
+                            "guard_only": {"type": "boolean"},
+                        },
+                        "required": [
+                            "id",
+                            "title",
+                            "description",
+                            "acceptance_criteria",
+                            "advisory_paths",
+                            "guard_only",
+                        ],
+                    },
+                },
+                "guards": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "criterion_id": {"type": "string"},
+                            "test_name": {"type": "string"},
+                            "command": {"type": "string"},
+                        },
+                        "required": ["criterion_id", "test_name", "command"],
+                    },
+                },
+                "supersedes": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "criterion_id": {"type": "string"},
+                            "file": {"type": "string"},
+                            "test": {"type": "string"},
+                            "reason": {"type": "string"},
+                        },
+                        "required": ["criterion_id", "file", "test", "reason"],
+                    },
+                },
+                "assumptions": {"type": "array", "items": {"type": "string"}},
+                "constraints": {"type": "array", "items": {"type": "string"}},
+                "exclusions": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": [
+                "summary",
+                "guard_only",
+                "allow_import_seam",
+                "milestones",
+                "guards",
+                "supersedes",
+                "assumptions",
+                "constraints",
+                "exclusions",
+            ],
+        },
+    },
+    "required": ["status", "questions", "plan"],
+}
+
+PLAN_REVIEWER_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "approved": {"type": "boolean"},
+        "summary": {"type": "string"},
+        "concerns": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "id": {"type": "string"},
+                    "severity": {"type": "string", "enum": ["blocking", "advisory"]},
+                    "summary": {"type": "string"},
+                    "file_ref": {"type": "string"},
+                    "requested_change": {"type": "string"},
+                },
+                "required": ["id", "severity", "summary", "file_ref", "requested_change"],
+            },
+        },
+    },
+    "required": ["approved", "summary", "concerns"],
+}
+
+VERIFIER_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "approved": {"type": "boolean"},
+        "summary": {"type": "string"},
+        "findings": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "id": {"type": "string"},
+                    "severity": {"type": "string", "enum": ["blocking", "advisory"]},
+                    "path": {"type": "string"},
+                    "line": {"type": "integer"},
+                    "detail": {"type": "string"},
+                    "failing_input": {"type": "string"},
+                },
+                "required": ["id", "severity", "path", "line", "detail", "failing_input"],
+            },
+        },
+        "gap_waivers": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "gap_id": {"type": "string"},
+                    "blob_sha256": {"type": "string"},
+                    "reason": {"type": "string"},
+                },
+                "required": ["gap_id", "blob_sha256", "reason"],
+            },
+        },
+    },
+    "required": ["approved", "summary", "findings", "gap_waivers"],
+}
+
+
+@dataclass(frozen=True, slots=True)
+class ArchitectOutcome:
+    """Parsed output of one Architect planning call."""
+
+    status: Literal["ready", "needs_input"]
+    questions: tuple[str, ...]
+    plan: CanonicalPlan | None
+
+
+@dataclass(frozen=True, slots=True)
+class VerifierFinding:
+    """One concrete finding raised by the strictly read-only Verifier/QA."""
+
+    id: str
+    severity: ConcernSeverity
+    path: str
+    line: int
+    detail: str
+    failing_input: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class VerifierOutcome:
+    """Parsed output of one read-only second-vendor Verifier/QA call."""
+
+    approved: bool
+    summary: str
+    findings: tuple[VerifierFinding, ...] = ()
+    gap_waivers: tuple[GapWaiver, ...] = ()
+    verifier_backend: str = ""
+    verifier_model: str = ""
+
+    def blocking_findings(self) -> tuple[VerifierFinding, ...]:
+        return tuple(f for f in self.findings if f.severity == "blocking")
+
+
+def _extract_json_object(raw_text: str, role_label: str) -> dict[str, Any]:
+    text = (raw_text or "").strip()
+    m = _FENCED_RE.match(text)
+    if m:
+        text = m.group(1).strip()
+    try:
+        parsed = json.loads(text)
+    except ValueError as error:
+        raise PlanError(f"{role_label} did not return valid JSON: {error}") from None
+    if not isinstance(parsed, dict):
+        raise PlanError(f"{role_label} response must be a JSON object")
+    return parsed
+
+
+def build_architect_prompt(
+    task: str,
+    *,
+    requirements: RequirementsHandoff | None = None,
+    answers: Sequence[str] = (),
+    prior_plan: CanonicalPlan | None = None,
+    review_concerns: Sequence[ReviewConcern] = (),
+    revision: int = 1,
+) -> str:
+    """Build a focused, read-only Architect prompt producing one canonical plan."""
+    parts = [
+        "You are AutoCode's Architect (read-only). Do NOT create, edit, or delete any repository files.",
+        f"TASK:\n{task.strip()}",
+    ]
+    if requirements is not None:
+        parts.append(
+            "SETTLED REQUIREMENTS HANDOFF (from outer agent — do NOT re-ask settled questions; "
+            "run a concise gap check only):\n"
+            + json.dumps(
+                {
+                    "intended_outcome": requirements.intended_outcome,
+                    "required_behaviors": list(requirements.required_behaviors),
+                    "acceptance_tests": list(requirements.acceptance_tests),
+                    "constraints": list(requirements.constraints),
+                    "exclusions": list(requirements.exclusions),
+                },
+                indent=2,
+            )
+        )
+    if answers:
+        parts.append("USER ANSWERS TO PRIOR QUESTIONS:\n" + "\n".join(f"- {a}" for a in answers))
+    if prior_plan is not None and review_concerns:
+        parts.append(
+            f"REVISE PRIOR PLAN (r{prior_plan.revision} -> r{revision}) TO RESOLVE ONLY THESE REVIEW CONCERNS:\n"
+            + json.dumps(prior_plan.to_dict(), indent=2)
+            + "\nCONCERNS:\n"
+            + "\n".join(
+                f"- [{c.id}] ({c.severity}) {c.summary}"
+                + (f" ({c.file_ref})" if c.file_ref else "")
+                + (f" -> {c.requested_change}" if c.requested_change else "")
+                for c in review_concerns
+            )
+        )
+    parts.append(
+        "INSTRUCTIONS:\n"
+        "- Inspect the relevant files in this repository before drafting.\n"
+        "- Return status='needs_input' with concise questions ONLY if genuine product ambiguity blocks planning.\n"
+        "- Otherwise return status='ready' with one canonical plan: clear sequential milestones, concrete acceptance criteria,\n"
+        "  advisory_paths (guidance only), optional guards (for behavior-preserving refactors), and optional supersedes\n"
+        "  (only if an existing test's behavior is intentionally replaced).\n"
+        "- Return ONLY valid JSON matching the attached schema."
+    )
+    return "\n\n".join(parts) + "\n"
+
+
+def build_plan_reviewer_prompt(
+    task: str,
+    plan: CanonicalPlan,
+    *,
+    round_number: int,
+    prior_plan: CanonicalPlan | None = None,
+    prior_concerns: Sequence[ReviewConcern] = (),
+) -> str:
+    """Build a read-only second-vendor Plan Reviewer prompt (Round 2 is diff-locked)."""
+    parts = [
+        f"You are AutoCode's independent Plan Reviewer (strictly read-only, review call {round_number} of 2).",
+        "Do NOT create, edit, or delete any files.",
+        f"TASK:\n{task.strip()}",
+        f"CANONICAL PLAN (r{plan.revision}):\n{json.dumps(plan.to_dict(), indent=2)}",
+    ]
+    if round_number >= 2 and prior_plan is not None:
+        parts.append(
+            "ROUND-2 DIFF-LOCKED CHECK:\n"
+            "Verify ONLY whether the prior blocking concerns below were addressed cleanly and whether the revision\n"
+            "introduced any new defect. Do NOT invent unrelated scope or churn on untouched criteria.\n"
+            "PRIOR CONCERNS:\n"
+            + "\n".join(f"- [{c.id}] ({c.severity}) {c.summary} -> {c.requested_change}" for c in prior_concerns)
+        )
+    else:
+        parts.append(
+            "Verify the plan against the actual repository source and tests. Flag ONLY concrete correctness,\n"
+            "containment, missing edge-case, or test-preservation defects (severity='blocking')."
+        )
+    parts.append("Return ONLY valid JSON matching the attached schema.")
+    return "\n\n".join(parts) + "\n"
+
+
+def build_builder_prompt(
+    task: str,
+    plan: CanonicalPlan,
+    milestone: PlanMilestone,
+    *,
+    repair_feedback: Sequence[str] = (),
+) -> str:
+    """Build a zero-JSON Builder prompt (edits repo files directly, advisory paths only)."""
+    parts = [
+        "You are AutoCode's Builder. Implement the milestone directly in this isolated repository worktree.",
+        "Do NOT run `git commit` or `git push`. No JSON self-report is required — just make the code/test edits "
+        "and run the project's tests to verify they pass.",
+        f"TASK:\n{task.strip()}",
+        f"APPROVED PLAN SUMMARY:\n{plan.summary}",
+        f"CURRENT MILESTONE [{milestone.id}]: {milestone.title}\n{milestone.description}",
+    ]
+    if milestone.acceptance_criteria:
+        parts.append("ACCEPTANCE CRITERIA:\n" + "\n".join(f"- {c}" for c in milestone.acceptance_criteria))
+    if milestone.advisory_paths:
+        parts.append(
+            "ADVISORY PATHS (guidance only — you may also update any related test/helper files as needed):\n"
+            + "\n".join(f"- {p}" for p in milestone.advisory_paths)
+        )
+    if plan.supersedes:
+        parts.append(
+            "APPROVED SUPERSEDED TESTS (only these original tests may be updated/replaced):\n"
+            + "\n".join(f"- {s.file}::{s.test} ({s.reason})" for s in plan.supersedes)
+        )
+    if repair_feedback:
+        parts.append(
+            "REPAIR FEEDBACK FROM DETERMINISTIC PROOF / INDEPENDENT VERIFIER (fix ALL items below):\n"
+            + "\n".join(f"- {item}" for item in repair_feedback)
+        )
+    parts.append("Summarize your edits and test run concisely when finished.")
+    return "\n\n".join(parts) + "\n"
+
+
+def build_verifier_prompt(
+    task: str,
+    plan: CanonicalPlan,
+    diff_summary: DiffSummary,
+    proof_verdict: ProofVerdict,
+) -> str:
+    """Build a strictly read-only second-vendor Verifier/QA prompt with Surviving Mutant Map."""
+    gaps_payload = [
+        {
+            "gap_id": g.gap_id,
+            "kind": g.kind,
+            "path": g.path,
+            "blob_sha256": g.blob_sha256,
+            "line": g.line,
+            "detail": g.detail,
+        }
+        for g in proof_verdict.gap_map.gaps
+    ]
+    diff_excerpt = diff_summary.unified_diff
+    if len(diff_excerpt) > 32_000:
+        diff_excerpt = diff_excerpt[:32_000] + "\n... [diff truncated; inspect repository files directly] ...\n"
+    parts = [
+        "You are AutoCode's independent Verifier/QA (STRICTLY READ-ONLY).",
+        "Do NOT create, modify, or delete any repository files.",
+        f"TASK:\n{task.strip()}",
+        f"APPROVED PLAN (r{plan.revision}):\n{json.dumps(plan.to_dict(), indent=2)}",
+        "DETERMINISTIC PROOF SUMMARY:\n"
+        + json.dumps(
+            {
+                "status": proof_verdict.status,
+                "diff_kind": proof_verdict.diff_kind,
+                "fail_to_pass": list(proof_verdict.fail_to_pass),
+                "pass_to_pass": list(proof_verdict.pass_to_pass),
+                "superseded_matched": list(proof_verdict.superseded_matched),
+                "mutants_killed": proof_verdict.gap_map.killed_count,
+                "mutants_survived": proof_verdict.gap_map.survived_count,
+                "doc_files": list(proof_verdict.doc_files),
+                "notes": list(proof_verdict.notes),
+            },
+            indent=2,
+        ),
+        "SURVIVING MUTANT & UNCOVERED HUNK GAP MAP (every gap below must either be waived with its EXACT "
+        "(gap_id, blob_sha256, reason) if equivalent/non-blocking, OR produce a blocking finding with a concrete "
+        "failing_input so Builder adds a test):\n" + json.dumps(gaps_payload, indent=2),
+        f"GIT DIFF:\n{diff_excerpt}",
+        "INSTRUCTIONS:\n"
+        "- Inspect the diff and repository files to verify every acceptance criterion and check for edge-case bugs.\n"
+        "- For doc/RFC files, verify factual accuracy against repository code without demanding code tests.\n"
+        "- Set approved=true ONLY when there are zero blocking findings and every gap in the gap map is waived with exact (gap_id, blob_sha256).\n"
+        "- Return ONLY valid JSON matching the attached schema.",
+    ]
+    return "\n\n".join(parts) + "\n"
+
+
+def parse_architect_output(raw_text: str, *, revision: int) -> ArchitectOutcome:
+    data = _extract_json_object(raw_text, "Architect")
+    status_raw = str(data.get("status") or "").strip().lower()
+    if status_raw not in ("ready", "needs_input"):
+        raise PlanError(f"Architect returned invalid status: {status_raw!r}")
+    questions = tuple(str(q).strip() for q in (data.get("questions") or ()) if str(q).strip())
+    if status_raw == "needs_input":
+        if not questions:
+            raise PlanError("Architect returned status='needs_input' without any questions")
+        return ArchitectOutcome(status="needs_input", questions=questions, plan=None)
+    raw_plan = data.get("plan")
+    if not isinstance(raw_plan, dict):
+        raise PlanError("Architect returned status='ready' without a plan object")
+    milestones = tuple(
+        PlanMilestone(
+            id=str(m.get("id") or f"M{idx}").strip(),
+            title=str(m.get("title") or "").strip(),
+            description=str(m.get("description") or "").strip(),
+            acceptance_criteria=tuple(str(x).strip() for x in (m.get("acceptance_criteria") or ()) if str(x).strip()),
+            advisory_paths=tuple(str(x).strip() for x in (m.get("advisory_paths") or ()) if str(x).strip()),
+            guard_only=bool(m.get("guard_only", False)),
+        )
+        for idx, m in enumerate(raw_plan.get("milestones") or (), start=1)
+        if isinstance(m, dict)
+    )
+    guards = tuple(
+        GuardSpec(
+            criterion_id=str(g.get("criterion_id") or "").strip(),
+            test_name=str(g.get("test_name") or "").strip() or None,
+            command=str(g.get("command") or "").strip() or None,
+        )
+        for g in (raw_plan.get("guards") or ())
+        if isinstance(g, dict) and (str(g.get("test_name") or "").strip() or str(g.get("command") or "").strip())
+    )
+    supersedes = tuple(
+        SupersedesSpec(
+            criterion_id=str(s.get("criterion_id") or "").strip(),
+            file=str(s.get("file") or "").strip(),
+            test=str(s.get("test") or "").strip(),
+            reason=str(s.get("reason") or "").strip(),
+        )
+        for s in (raw_plan.get("supersedes") or ())
+        if isinstance(s, dict) and str(s.get("file") or "").strip() and str(s.get("test") or "").strip()
+    )
+    plan = CanonicalPlan(
+        revision=revision,
+        summary=str(raw_plan.get("summary") or "").strip(),
+        milestones=milestones,
+        guards=guards,
+        supersedes=supersedes,
+        assumptions=tuple(str(x).strip() for x in (raw_plan.get("assumptions") or ()) if str(x).strip()),
+        constraints=tuple(str(x).strip() for x in (raw_plan.get("constraints") or ()) if str(x).strip()),
+        exclusions=tuple(str(x).strip() for x in (raw_plan.get("exclusions") or ()) if str(x).strip()),
+        guard_only=bool(raw_plan.get("guard_only", False)),
+        allow_import_seam=bool(raw_plan.get("allow_import_seam", True)),
+    )
+    plan.validate()
+    return ArchitectOutcome(status="ready", questions=(), plan=plan)
+
+
+def parse_plan_review_output(
+    raw_text: str,
+    *,
+    round_number: int,
+    backend: str = "",
+    model: str = "",
+) -> PlanReviewVerdict:
+    data = _extract_json_object(raw_text, "Plan Reviewer")
+    if type(data.get("approved")) is not bool:
+        raise PlanError("Plan Reviewer response requires boolean 'approved'")
+    concerns: list[ReviewConcern] = []
+    for idx, item in enumerate(data.get("concerns") or (), start=1):
+        if not isinstance(item, dict):
+            continue
+        sev_raw = str(item.get("severity") or "blocking").strip().lower()
+        sev: ConcernSeverity = "advisory" if sev_raw == "advisory" else "blocking"
+        summary = str(item.get("summary") or "").strip()
+        if not summary:
+            continue
+        concerns.append(
+            ReviewConcern(
+                id=str(item.get("id") or f"C{idx}").strip(),
+                severity=sev,
+                summary=summary,
+                file_ref=str(item.get("file_ref") or "").strip(),
+                requested_change=str(item.get("requested_change") or "").strip(),
+            )
+        )
+    has_blocking = any(c.severity == "blocking" for c in concerns)
+    approved = bool(data["approved"]) and not has_blocking
+    return PlanReviewVerdict(
+        round_number=round_number,
+        approved=approved,
+        summary=str(data.get("summary") or "").strip(),
+        concerns=tuple(concerns),
+        reviewer_backend=backend,
+        reviewer_model=model,
+    )
+
+
+def parse_verifier_output(
+    raw_text: str,
+    *,
+    backend: str = "",
+    model: str = "",
+) -> VerifierOutcome:
+    data = _extract_json_object(raw_text, "Verifier/QA")
+    if type(data.get("approved")) is not bool:
+        raise PlanError("Verifier/QA response requires boolean 'approved'")
+    findings: list[VerifierFinding] = []
+    for idx, item in enumerate(data.get("findings") or (), start=1):
+        if not isinstance(item, dict):
+            continue
+        sev_raw = str(item.get("severity") or "blocking").strip().lower()
+        sev: ConcernSeverity = "advisory" if sev_raw == "advisory" else "blocking"
+        detail = str(item.get("detail") or "").strip()
+        if not detail:
+            continue
+        raw_line = item.get("line")
+        line_num = int(raw_line) if isinstance(raw_line, int) and type(raw_line) is not bool and raw_line >= 0 else 0
+        findings.append(
+            VerifierFinding(
+                id=str(item.get("id") or f"F{idx}").strip(),
+                severity=sev,
+                path=str(item.get("path") or "").strip(),
+                line=line_num,
+                detail=detail,
+                failing_input=str(item.get("failing_input") or "").strip(),
+            )
+        )
+    waivers: list[GapWaiver] = []
+    for w in data.get("gap_waivers") or ():
+        if not isinstance(w, dict):
+            continue
+        gid = str(w.get("gap_id") or "").strip()
+        sha = str(w.get("blob_sha256") or "").strip().lower()
+        reason = str(w.get("reason") or "").strip()
+        if gid and reason:
+            waivers.append(GapWaiver(gap_id=gid, blob_sha256=sha, reason=reason))
+    has_blocking = any(f.severity == "blocking" for f in findings)
+    approved = bool(data["approved"]) and not has_blocking
+    return VerifierOutcome(
+        approved=approved,
+        summary=str(data.get("summary") or "").strip(),
+        findings=tuple(findings),
+        gap_waivers=tuple(waivers),
+        verifier_backend=backend,
+        verifier_model=model,
+    )

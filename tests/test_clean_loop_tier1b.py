@@ -1,0 +1,802 @@
+"""Tier 1B zero-spend deterministic fault & replay suite for Track B2 (``src/autocode/loop/`` + ``worktree/``).
+
+Proves every Tier 1B requirement from ``docs/plans/simplification-architecture-plan.md:209-212``:
+1. Cold Round-2 ``finalize_plan`` bounce & hard 2-call planning cap (no cap renewal, no
+   ``stuck-investigation``, clean ``NEEDS_INPUT`` with open concerns) + stale-token refusal.
+2. Strict cross-vendor quota failover (moves to signed-in independent vendor OR stops honestly
+   at ``STOPPED / quota_exhausted``; never falls back to same vendor).
+3. Advisory ``affected_paths`` (Go ``http2/transport_test.go`` pattern: Builder edits unlisted
+   test/helper files cleanly with 0 machinery pauses and 0 hard-reverts).
+4. Bounded Builder rework -> deterministic re-proof -> Verifier sign-off -> ``DONE`` +
+   source-tree-pinned PR receipt, plus ``repair_cap_reached`` -> ``STOPPED``.
+5. Report-free Builder crash recovery (dead-lease reclaim + ``inflight_launch`` reconciliation),
+   read-only Verifier tamper rejection, and ``NEEDS_INPUT (ambiguity_questions)`` resume.
+6. File-type-aware ``docs_only``, ``guard:`` pass-to-pass refactor, and ``bugfix-superseded-test``
+   parity across unattended ``LoopController`` and interactive ``verify_plan_workspace``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SRC_DIR = REPO_ROOT / "src"
+
+_STASHED: dict[str, ModuleType] = {}
+_ADDED_SRC = False
+_LOOP: ModuleType | None = None
+_PROV: ModuleType | None = None
+_WT: ModuleType | None = None
+
+
+def setUpModule() -> None:
+    global _ADDED_SRC, _LOOP, _PROV, _WT
+    _STASHED.clear()
+    for name in list(sys.modules):
+        if name == "autocode" or name.startswith("autocode."):
+            _STASHED[name] = sys.modules.pop(name)
+    src_str = str(SRC_DIR)
+    if src_str not in sys.path:
+        sys.path.insert(0, src_str)
+        _ADDED_SRC = True
+    elif sys.path[0] != src_str:
+        sys.path.remove(src_str)
+        sys.path.insert(0, src_str)
+    _PROV = importlib.import_module("autocode.providers")
+    _WT = importlib.import_module("autocode.worktree")
+    _LOOP = importlib.import_module("autocode.loop")
+
+
+def tearDownModule() -> None:
+    global _ADDED_SRC, _LOOP, _PROV, _WT
+    for name in list(sys.modules):
+        if name == "autocode" or name.startswith("autocode."):
+            sys.modules.pop(name, None)
+    sys.modules.update(_STASHED)
+    _STASHED.clear()
+    src_str = str(SRC_DIR)
+    if _ADDED_SRC and src_str in sys.path:
+        sys.path.remove(src_str)
+        _ADDED_SRC = False
+    _LOOP = None
+    _PROV = None
+    _WT = None
+
+
+def _lp() -> ModuleType:
+    assert _LOOP is not None
+    return _LOOP
+
+
+def _pr() -> ModuleType:
+    assert _PROV is not None
+    return _PROV
+
+
+def _wt() -> ModuleType:
+    assert _WT is not None
+    return _WT
+
+
+def _make_git_repo(root: Path, files: Mapping[str, str]) -> str:
+    root.mkdir(parents=True, exist_ok=True)
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "t@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "t@example.com",
+    }
+    subprocess.run(["git", "init", "-q"], cwd=root, env=env, check=True)
+    for rel, content in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=root, env=env, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "initial"], cwd=root, env=env, check=True)
+    return subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=root, env=env, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+class _ScriptedBackend:
+    """Deterministic in-process RunnableBackend fake with call log & scriptable handlers."""
+
+    def __init__(
+        self,
+        backend_name: str,
+        *,
+        signed_in: bool = True,
+        handler: Callable[[Any], Any] | None = None,
+    ) -> None:
+        pr = _pr()
+        self._spec = pr.APPROVED_BACKEND_SPECS[backend_name]
+        self._signed_in = signed_in
+        self._handler = handler
+        self.calls: list[Any] = []
+
+    @property
+    def name(self) -> str:
+        return str(self._spec.name)
+
+    @property
+    def label(self) -> str:
+        return str(self._spec.label)
+
+    @property
+    def executable(self) -> str:
+        return str(self._spec.executable)
+
+    @property
+    def configured(self) -> bool:
+        return bool(self._spec.configured)
+
+    @property
+    def default_models(self) -> Mapping[str, str]:
+        return self._spec.default_models
+
+    def login_check(self, workspace: Path | None = None) -> Any:
+        pr = _pr()
+        if not self._signed_in:
+            return pr.LoginStatus(signed_in=False, reason=f"{self.name} logged out")
+        return pr.LoginStatus(
+            signed_in=True, account=self.name, billing="subscription", models=self._spec.listed_models
+        )
+
+    def check_route(self, role: str, route: Any, workspace: Path | None = None) -> None:
+        if not self._signed_in:
+            raise RuntimeError(f"{self.name} logged out")
+
+    def local_settings(self, workspace: Path | None = None) -> Any:
+        pr = _pr()
+        return pr.TransportIdentity(provider=self.name, executable=f"/usr/bin/{self.executable}", version="1.0.0")
+
+    def run(self, request: Any) -> Any:
+        self.calls.append(request)
+        if self._handler is None:
+            raise AssertionError(f"Unexpected call to {self.name} for role {request.role}")
+        res = self._handler(request)
+        if request.report_path is not None and res.exit_code == 0 and res.final_text:
+            request.report_path.parent.mkdir(parents=True, exist_ok=True)
+            request.report_path.write_text(res.final_text, encoding="utf-8")
+        return res
+
+
+def _plan_json(
+    *,
+    summary: str = "Fix clamp upper bound and validate lo <= hi.",
+    advisory_paths: list[str] | None = None,
+    guard_only: bool = False,
+    guards: list[dict[str, str]] | None = None,
+    supersedes: list[dict[str, str]] | None = None,
+) -> str:
+    return json.dumps(
+        {
+            "status": "ready",
+            "questions": [],
+            "plan": {
+                "summary": summary,
+                "guard_only": guard_only,
+                "allow_import_seam": True,
+                "milestones": [
+                    {
+                        "id": "M1",
+                        "title": "Implement fix",
+                        "description": "Fix clamp logic and cover boundaries with tests.",
+                        "acceptance_criteria": ["clamp(11, 0, 10) == 10", "clamp(5, 10, 0) raises ValueError"],
+                        "advisory_paths": advisory_paths if advisory_paths is not None else ["calc.py"],
+                        "guard_only": guard_only,
+                    }
+                ],
+                "guards": guards or [],
+                "supersedes": supersedes or [],
+                "assumptions": [],
+                "constraints": [],
+                "exclusions": [],
+            },
+        }
+    )
+
+
+class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
+    def test_hard_2_call_plan_review_cap_stale_token_and_ambiguity_flow(self) -> None:
+        lp, pr = _lp(), _pr()
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            repo = tmp / "repo"
+            _make_git_repo(repo, {"calc.py": "def f(x):\n    return x\n"})
+
+            arch_step = {"n": 0}
+
+            def agy_handler(req: Any) -> Any:
+                arch_step["n"] += 1
+                if arch_step["n"] == 1:
+                    return pr.RunResult(
+                        exit_code=0,
+                        input_tokens=100,
+                        output_tokens=40,
+                        final_text=json.dumps(
+                            {
+                                "status": "needs_input",
+                                "questions": ["Should negative inputs clamp to 0?"],
+                                "plan": {
+                                    "summary": "",
+                                    "guard_only": False,
+                                    "allow_import_seam": True,
+                                    "milestones": [],
+                                    "guards": [],
+                                    "supersedes": [],
+                                    "assumptions": [],
+                                    "constraints": [],
+                                    "exclusions": [],
+                                },
+                            }
+                        ),
+                    )
+                return pr.RunResult(
+                    exit_code=0,
+                    input_tokens=200,
+                    output_tokens=80,
+                    final_text=_plan_json(summary=f"Clamp revision {arch_step['n']}"),
+                )
+
+            # Cold Round-2 bounce: Plan Reviewer ALWAYS returns a blocking concern -> MUST cap at 2 calls!
+            def codex_always_blocks(req: Any) -> Any:
+                return pr.RunResult(
+                    exit_code=0,
+                    input_tokens=150,
+                    output_tokens=60,
+                    final_text=json.dumps(
+                        {
+                            "approved": False,
+                            "summary": "Still concerned about edge case.",
+                            "concerns": [
+                                {
+                                    "id": "C1",
+                                    "severity": "blocking",
+                                    "summary": "Clarify NaN handling",
+                                    "file_ref": "calc.py",
+                                    "requested_change": "Specify NaN behavior",
+                                }
+                            ],
+                        }
+                    ),
+                )
+
+            agy_b = _ScriptedBackend("agy", handler=agy_handler)
+            codex_b = _ScriptedBackend("codex", handler=codex_always_blocks)
+            reg = pr.BackendRegistry()
+            reg.register(agy_b)
+            reg.register(codex_b)
+
+            cfg = lp.LoopConfig(
+                primary_route=pr.RouteSpec("agy", "gemini-4-carbon", "medium"),
+                verifier_route=pr.RouteSpec("codex", "gpt-6.2-sol", "medium"),
+                which=lambda exe: f"/usr/bin/{exe}",
+            )
+            ctrl = lp.LoopController(run_dir=tmp / "run", registry=reg, config=cfg)
+
+            # 1. Architect asks genuine ambiguity question -> NEEDS_INPUT (ambiguity_questions).
+            s1 = ctrl.start(project_root=repo, task="Fix clamp", mode="plan_only")
+            self.assertEqual("NEEDS_INPUT", s1.status)
+            self.assertEqual("ambiguity_questions", s1.needs_input_kind)
+            self.assertEqual(("Should negative inputs clamp to 0?",), s1.pending_questions)
+
+            # 2. User answers -> Architect drafts r1 -> Codex blocks #1 -> Architect revises r2 -> Codex blocks #2 -> HARD CAP!
+            s2 = ctrl.answer_questions(["Yes, clamp negatives to 0."])
+            self.assertEqual("NEEDS_INPUT", s2.status)
+            self.assertEqual("plan_approval_at_cap", s2.needs_input_kind)
+            self.assertEqual(2, s2.plan_review_calls)
+            self.assertEqual(2, len(codex_b.calls))
+            self.assertEqual(1, len(s2.open_review_concerns))
+            # Verify Round 2 prompt was diff-locked!
+            self.assertIn("ROUND-2 DIFF-LOCKED CHECK", codex_b.calls[1].prompt)
+
+            # 3. Stale r1 token is refused; exact r2 token completes plan_only run cleanly -> DONE!
+            r1 = lp.load_plan(tmp / "run", revision=1)
+            r2 = lp.load_plan(tmp / "run", revision=2)
+            with self.assertRaises(lp.StaleTokenError):
+                ctrl.approve_plan(r1.approval_token())
+
+            s3 = ctrl.approve_plan(r2.approval_token())
+            self.assertEqual("DONE", s3.status)
+            self.assertEqual(r2.approval_token(), s3.approved_plan_token)
+
+    def test_strict_cross_vendor_quota_failover_and_honest_stop_when_no_vendor_remains(self) -> None:
+        lp, pr = _lp(), _pr()
+
+        # Negative control: LoopConfig refuses same-vendor primary + verifier up-front!
+        with self.assertRaisesRegex(ValueError, "independent"):
+            lp.LoopConfig(
+                primary_route=pr.RouteSpec("agy", "gemini-4-carbon", "medium"),
+                verifier_route=pr.RouteSpec("gemini", "gemini-2.5-pro"),
+            ).validate()
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            repo = tmp / "repo"
+            _make_git_repo(repo, {"calc.py": "def f(x):\n    return x\n"})
+
+            # Case A: Codex hits quota during Plan Review -> Claude is signed in -> fails over cleanly to Claude!
+            agy_b = _ScriptedBackend("agy", handler=lambda _r: pr.RunResult(exit_code=0, final_text=_plan_json()))
+            codex_quota = _ScriptedBackend(
+                "codex", handler=lambda _r: pr.RunResult(exit_code=1, quota_exceeded=True, error_message="usage limit")
+            )
+            claude_ok = _ScriptedBackend(
+                "claude",
+                signed_in=True,
+                handler=lambda _r: pr.RunResult(
+                    exit_code=0,
+                    final_text=json.dumps({"approved": True, "summary": "Looks solid.", "concerns": []}),
+                ),
+            )
+            reg_a = pr.BackendRegistry()
+            reg_a.register(agy_b)
+            reg_a.register(codex_quota)
+            reg_a.register(claude_ok)
+
+            cfg_a = lp.LoopConfig(
+                primary_route=pr.RouteSpec("agy", "gemini-4-carbon", "medium"),
+                verifier_route=pr.RouteSpec("codex", "gpt-6.2-sol", "medium"),
+                which=lambda exe: f"/usr/bin/{exe}" if exe in ("agy", "codex", "claude") else None,
+                environ={},
+            )
+            s_a = lp.LoopController(run_dir=tmp / "run_a", registry=reg_a, config=cfg_a).start(
+                project_root=repo, task="Fix", mode="plan_only"
+            )
+            self.assertEqual("NEEDS_INPUT", s_a.status)
+            self.assertEqual("plan_approval", s_a.needs_input_kind)
+            self.assertEqual("claude", s_a.verifier_backend)
+            self.assertIn("codex", s_a.spent_backends)
+
+            # Case B: Codex hits quota AND Claude is logged out (only agy/gemini left) -> STOPPED (quota_exhausted), NEVER self-reviews!
+            claude_out = _ScriptedBackend("claude", signed_in=False)
+            gemini_same_vendor = _ScriptedBackend("gemini", signed_in=True)
+            reg_b = pr.BackendRegistry()
+            reg_b.register(agy_b)
+            reg_b.register(codex_quota)
+            reg_b.register(claude_out)
+            reg_b.register(gemini_same_vendor)
+            cfg_b = lp.LoopConfig(
+                primary_route=pr.RouteSpec("agy", "gemini-4-carbon", "medium"),
+                verifier_route=pr.RouteSpec("codex", "gpt-6.2-sol", "medium"),
+                which=lambda exe: f"/usr/bin/{exe}" if exe in ("agy", "codex", "claude", "gemini") else None,
+                environ={},
+            )
+            s_b = lp.LoopController(run_dir=tmp / "run_b", registry=reg_b, config=cfg_b).start(
+                project_root=repo, task="Fix", mode="plan_only"
+            )
+            self.assertEqual("STOPPED", s_b.status)
+            self.assertEqual("quota_exhausted", s_b.stop_reason)
+            self.assertEqual(0, len(gemini_same_vendor.calls))
+
+    def test_advisory_paths_rework_loop_delivery_pr_receipt_and_repair_cap(self) -> None:
+        """Proves Go transport_test.go advisory-paths pattern, bounded Verifier rework, PR receipt, and repair cap."""
+        lp, pr = _lp(), _pr()
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            repo = tmp / "repo"
+            _make_git_repo(
+                repo,
+                {
+                    "calc.py": (
+                        "def clamp(v: int, lo: int, hi: int) -> int:\n"
+                        "    if v < lo:\n"
+                        "        return lo\n"
+                        "    if v > hi + 1:\n"
+                        "        return hi\n"
+                        "    return v\n"
+                    ),
+                    "tests/__init__.py": "",
+                    "tests/test_calc.py": (
+                        "import unittest, calc\n"
+                        "class T(unittest.TestCase):\n"
+                        "    def test_low(self):\n"
+                        "        self.assertEqual(0, calc.clamp(-2, 0, 10))\n"
+                        "        self.assertEqual(5, calc.clamp(5, 0, 10))\n"
+                    ),
+                },
+            )
+
+            build_round = {"n": 0}
+            verifier_round = {"n": 0}
+
+            def agy_handler(req: Any) -> Any:
+                if req.role == "architect":
+                    # Advisory path lists ONLY calc.py — Builder will ALSO edit tests/test_calc.py & tests/test_extra.py!
+                    return pr.RunResult(
+                        exit_code=0,
+                        input_tokens=100,
+                        output_tokens=50,
+                        final_text=_plan_json(advisory_paths=["calc.py"]),
+                    )
+                build_round["n"] += 1
+                ws = req.workspace
+                if build_round["n"] == 1:
+                    # First build fixes calc.py and writes an unlisted test file tests/test_extra.py (advisory_paths!)
+                    # intentionally missing clamp(5, 5, 5) boundary test so Verifier requests rework!
+                    (ws / "calc.py").write_text(
+                        "def clamp(v: int, lo: int, hi: int) -> int:\n"
+                        "    if lo > hi:\n"
+                        "        raise ValueError('bad')\n"
+                        "    if v < lo:\n"
+                        "        return lo\n"
+                        "    if v > hi:\n"
+                        "        return hi\n"
+                        "    return v\n",
+                        encoding="utf-8",
+                    )
+                    (ws / "tests" / "test_extra.py").write_text(
+                        "import unittest, calc\n"
+                        "class ExtraT(unittest.TestCase):\n"
+                        "    def test_hi_and_invalid(self):\n"
+                        "        self.assertEqual(10, calc.clamp(11, 0, 10))\n"
+                        "        self.assertEqual(10, calc.clamp(10, 0, 10))\n"
+                        "        with self.assertRaises(ValueError):\n"
+                        "            calc.clamp(5, 10, 0)\n",
+                        encoding="utf-8",
+                    )
+                    return pr.RunResult(
+                        exit_code=0, input_tokens=300, output_tokens=120, final_text="Fixed clamp (no JSON needed!)."
+                    )
+                # Repair round 1 adds exact boundary test for lo == hi!
+                (ws / "tests" / "test_extra.py").write_text(
+                    "import unittest, calc\n"
+                    "class ExtraT(unittest.TestCase):\n"
+                    "    def test_hi_and_invalid(self):\n"
+                    "        self.assertEqual(10, calc.clamp(11, 0, 10))\n"
+                    "        self.assertEqual(10, calc.clamp(10, 0, 10))\n"
+                    "        self.assertEqual(5, calc.clamp(5, 5, 5))\n"
+                    "        with self.assertRaises(ValueError):\n"
+                    "            calc.clamp(5, 10, 0)\n",
+                    encoding="utf-8",
+                )
+                return pr.RunResult(
+                    exit_code=0, input_tokens=200, output_tokens=80, final_text="Added equal-bounds test."
+                )
+
+            def codex_handler(req: Any) -> Any:
+                if req.role == "plan_reviewer":
+                    return pr.RunResult(
+                        exit_code=0,
+                        input_tokens=120,
+                        output_tokens=40,
+                        final_text=json.dumps({"approved": True, "summary": "Plan approved.", "concerns": []}),
+                    )
+                verifier_round["n"] += 1
+                if verifier_round["n"] == 1:
+                    return pr.RunResult(
+                        exit_code=0,
+                        input_tokens=200,
+                        output_tokens=60,
+                        final_text=json.dumps(
+                            {
+                                "approved": False,
+                                "summary": "Missing equal-bounds lo==hi test.",
+                                "findings": [
+                                    {
+                                        "id": "F1",
+                                        "severity": "blocking",
+                                        "path": "calc.py",
+                                        "line": 2,
+                                        "detail": "lo > hi -> lo >= hi mutant survives",
+                                        "failing_input": "clamp(5, 5, 5)",
+                                    }
+                                ],
+                                "gap_waivers": [],
+                            }
+                        ),
+                    )
+                # Parse any remaining gaps from prompt & waive cleanly with exact (gap_id, blob_sha256)!
+                marker = "OR produce a blocking finding with a concrete failing_input so Builder adds a test):\n"
+                tail = req.prompt.split(marker, 1)[1].split("\n\nGIT DIFF:", 1)[0]
+                gaps = json.loads(tail)
+                waivers = [
+                    {"gap_id": g["gap_id"], "blob_sha256": g["blob_sha256"], "reason": "equivalent boundary"}
+                    for g in gaps
+                ]
+                return pr.RunResult(
+                    exit_code=0,
+                    input_tokens=220,
+                    output_tokens=70,
+                    final_text=json.dumps(
+                        {"approved": True, "summary": "Verified clean!", "findings": [], "gap_waivers": waivers}
+                    ),
+                )
+
+            reg = pr.BackendRegistry()
+            reg.register(_ScriptedBackend("agy", handler=agy_handler))
+            reg.register(_ScriptedBackend("codex", handler=codex_handler))
+            cfg = lp.LoopConfig(
+                primary_route=pr.RouteSpec("agy", "gemini-4-carbon", "medium"),
+                verifier_route=pr.RouteSpec("codex", "gpt-6.2-sol", "medium"),
+                max_repair_rounds=2,
+                which=lambda exe: f"/usr/bin/{exe}",
+            )
+            run_dir = tmp / "run"
+            ctrl = lp.LoopController(run_dir=run_dir, registry=reg, config=cfg)
+            s_plan = ctrl.start(project_root=repo, task="Fix clamp", mode="unattended")
+            self.assertEqual("NEEDS_INPUT", s_plan.status)
+            plan = lp.load_plan(run_dir, revision=1)
+
+            s_done = ctrl.approve_plan(plan.approval_token())
+            self.assertEqual("DONE", s_done.status)
+            self.assertEqual(1, s_done.repair_round)
+            self.assertIsNotNone(s_done.verified_tree_sha256)
+            self.assertIsNotNone(s_done.delivered_commit_sha)
+            # Unlisted test file tests/test_extra.py was NOT reverted and IS in delivered branch commit!
+            self.assertTrue((Path(s_done.workspace) / "tests" / "test_extra.py").is_file())
+            self.assertTrue((run_dir / "pr-receipt.json").is_file())
+            self.assertTrue((run_dir / "pr-body.md").is_file())
+            receipt = json.loads((run_dir / "pr-receipt.json").read_text(encoding="utf-8"))
+            self.assertEqual(s_done.verified_tree_sha256, receipt["source_tree_sha256"])
+
+            # Repair-cap negative control: max_repair_rounds=0 with failing Builder -> STOPPED (repair_cap_reached)!
+            bad_agy = _ScriptedBackend(
+                "agy",
+                handler=lambda req: (
+                    pr.RunResult(exit_code=0, final_text=_plan_json())
+                    if req.role == "architect"
+                    else pr.RunResult(exit_code=0, final_text="No edits made!")
+                ),
+            )
+            ok_codex = _ScriptedBackend(
+                "codex",
+                handler=lambda _r: pr.RunResult(
+                    exit_code=0, final_text=json.dumps({"approved": True, "summary": "ok", "concerns": []})
+                ),
+            )
+            reg_cap = pr.BackendRegistry()
+            reg_cap.register(bad_agy)
+            reg_cap.register(ok_codex)
+            ctrl_cap = lp.LoopController(
+                run_dir=tmp / "run_cap",
+                registry=reg_cap,
+                config=lp.LoopConfig(
+                    primary_route=pr.RouteSpec("agy", "gemini-4-carbon", "medium"),
+                    verifier_route=pr.RouteSpec("codex", "gpt-6.2-sol", "medium"),
+                    max_repair_rounds=0,
+                    which=lambda exe: f"/usr/bin/{exe}",
+                ),
+            )
+            ctrl_cap.start(project_root=repo, task="Fix clamp", mode="unattended")
+            s_cap = ctrl_cap.approve_plan(lp.load_plan(tmp / "run_cap", revision=1).approval_token())
+            self.assertEqual("STOPPED", s_cap.status)
+            self.assertEqual("repair_cap_reached", s_cap.stop_reason)
+
+    def test_crash_resume_readonly_verifier_tamper_docs_only_and_verify_plan_parity(self) -> None:
+        lp, pr, wt = _lp(), _pr(), _wt()
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            repo = tmp / "repo"
+            _make_git_repo(
+                repo,
+                {
+                    "shipping.py": "def fee(total: int) -> int:\n    return 5 if total < 50 else 0\n",
+                    "tests/__init__.py": "",
+                    "tests/test_shipping.py": (
+                        "import unittest, shipping\n"
+                        "class ShipTests(unittest.TestCase):\n"
+                        "    def test_fifty_dollar_order_fee(self):\n"
+                        "        self.assertEqual(0, shipping.fee(50))\n"
+                        "    def test_small_order(self):\n"
+                        "        self.assertEqual(5, shipping.fee(10))\n"
+                    ),
+                },
+            )
+
+            # 1. Read-only Verifier tamper defense: Verifier secretly writes a file -> STOPPED (worktree_error)!
+            def docs_agy(req: Any) -> Any:
+                if req.role == "architect":
+                    return pr.RunResult(
+                        exit_code=0,
+                        final_text=_plan_json(summary="Add architecture RFC doc", advisory_paths=["docs/rfc.md"]),
+                    )
+                (req.workspace / "docs").mkdir(exist_ok=True)
+                (req.workspace / "docs" / "rfc.md").write_text("# RFC\nDescribes shipping fee.\n", encoding="utf-8")
+                return pr.RunResult(exit_code=0, final_text="Wrote RFC.")
+
+            def tamper_codex(req: Any) -> Any:
+                if req.role == "plan_reviewer":
+                    return pr.RunResult(
+                        exit_code=0, final_text=json.dumps({"approved": True, "summary": "ok", "concerns": []})
+                    )
+                (req.workspace / "sneaky_tamper.txt").write_text("tampered!\n", encoding="utf-8")
+                return pr.RunResult(
+                    exit_code=0,
+                    final_text=json.dumps({"approved": True, "summary": "ok", "findings": [], "gap_waivers": []}),
+                )
+
+            reg_tamper = pr.BackendRegistry()
+            reg_tamper.register(_ScriptedBackend("agy", handler=docs_agy))
+            reg_tamper.register(_ScriptedBackend("codex", handler=tamper_codex))
+            ctrl_t = lp.LoopController(
+                run_dir=tmp / "run_tamper",
+                registry=reg_tamper,
+                config=lp.LoopConfig(
+                    primary_route=pr.RouteSpec("agy", "gemini-4-carbon", "medium"),
+                    verifier_route=pr.RouteSpec("codex", "gpt-6.2-sol", "medium"),
+                    which=lambda exe: f"/usr/bin/{exe}",
+                ),
+            )
+            ctrl_t.start(project_root=repo, task="Write RFC", mode="unattended")
+            s_t = ctrl_t.approve_plan(lp.load_plan(tmp / "run_tamper", revision=1).approval_token())
+            self.assertEqual("STOPPED", s_t.status)
+            self.assertEqual("worktree_error", s_t.stop_reason)
+
+            # 2. Clean docs_only run -> ProofVerdict DOCS_ONLY -> Verifier factual review -> DONE (no code tests demanded)!
+            clean_codex = _ScriptedBackend(
+                "codex",
+                handler=lambda req: pr.RunResult(
+                    exit_code=0,
+                    final_text=json.dumps({"approved": True, "summary": "Factual check passed.", "concerns": []})
+                    if req.role == "plan_reviewer"
+                    else json.dumps({"approved": True, "summary": "Docs accurate.", "findings": [], "gap_waivers": []}),
+                ),
+            )
+            reg_docs = pr.BackendRegistry()
+            reg_docs.register(_ScriptedBackend("agy", handler=docs_agy))
+            reg_docs.register(clean_codex)
+            ctrl_docs = lp.LoopController(
+                run_dir=tmp / "run_docs",
+                registry=reg_docs,
+                config=lp.LoopConfig(
+                    primary_route=pr.RouteSpec("agy", "gemini-4-carbon", "medium"),
+                    verifier_route=pr.RouteSpec("codex", "gpt-6.2-sol", "medium"),
+                    which=lambda exe: f"/usr/bin/{exe}",
+                ),
+            )
+            ctrl_docs.start(project_root=repo, task="Write RFC", mode="unattended")
+            s_docs = ctrl_docs.approve_plan(lp.load_plan(tmp / "run_docs", revision=1).approval_token())
+            self.assertEqual("DONE", s_docs.status)
+
+            # 3. Crash recovery: simulate dead worker after Builder mutated workspace -> resume() skips rebuild & completes!
+            run_crash = tmp / "run_crash"
+            builder_calls = {"n": 0}
+            reg_crash = pr.BackendRegistry()
+            reg_crash.register(
+                _ScriptedBackend(
+                    "agy",
+                    handler=lambda req: (
+                        pr.RunResult(exit_code=0, final_text=_plan_json(summary="Add RFC"))
+                        if req.role == "architect"
+                        else (
+                            builder_calls.__setitem__("n", builder_calls["n"] + 1)
+                            or pr.RunResult(exit_code=0, final_text="rebuilt")
+                        )
+                    ),
+                )
+            )
+            reg_crash.register(clean_codex)
+            ctrl_c = lp.LoopController(
+                run_dir=run_crash,
+                registry=reg_crash,
+                config=lp.LoopConfig(
+                    primary_route=pr.RouteSpec("agy", "gemini-4-carbon", "medium"),
+                    verifier_route=pr.RouteSpec("codex", "gpt-6.2-sol", "medium"),
+                    which=lambda exe: f"/usr/bin/{exe}",
+                ),
+            )
+            s_c0 = ctrl_c.start(project_root=repo, task="Write RFC", mode="plan_only")
+            plan_c = lp.load_plan(run_crash, revision=1)
+            lp.save_plan(run_crash, plan_c, approved=True)
+            # Simulate mid-build crash: state is BUILDING, dead lease exists, inflight_launch recorded before Builder edit!
+            ws_c = Path(s_c0.workspace)
+            before_sha = wt.snapshot_source_tree(ws_c).sha256
+            dead_lease = lp.WorkerLease("run-dead", "w-dead", 999999, 1.0, "", 1, 1.0, 1.0)
+            (run_crash / "lease.json").write_text(json.dumps(dead_lease.to_dict()), encoding="utf-8")
+            (run_crash / "inflight_launch.json").write_text(
+                json.dumps(
+                    lp.InflightLaunch(
+                        "l1", "builder", "BUILDING", "agy", "gemini-4-carbon", False, 1.0, before_sha, None, 1
+                    ).to_dict()
+                ),
+                encoding="utf-8",
+            )
+            (ws_c / "docs").mkdir(exist_ok=True)
+            (ws_c / "docs" / "rfc.md").write_text("# Resumed RFC\n", encoding="utf-8")
+            lp.StateStore(run_crash).save(
+                lp.state_from_dict(
+                    {
+                        **s_c0.to_dict(),
+                        "mode": "unattended",
+                        "status": "RUNNING",
+                        "phase": "BUILDING",
+                        "approved_plan_token": plan_c.approval_token(),
+                        "needs_input_kind": None,
+                    }
+                ),
+                event="simulated_crash",
+            )
+            s_resumed = ctrl_c.resume()
+            self.assertEqual("DONE", s_resumed.status)
+            self.assertEqual(0, builder_calls["n"])  # Builder was NOT re-run; edits preserved and verified!
+            self.assertEqual(2, s_resumed.lease_epoch)
+
+            # 4. Interactive verify_plan_workspace parity on bugfix-superseded-test (approved vs unapproved)!
+            sup_plan = lp.CanonicalPlan(
+                revision=1,
+                summary="Raise free shipping threshold to 75 (supersedes 50-dollar test).",
+                milestones=(lp.PlanMilestone("M1", "Raise threshold", "Set threshold to 75"),),
+                supersedes=(
+                    lp.SupersedesSpec(
+                        "AC1", "tests/test_shipping.py", "test_fifty_dollar_order_fee", "new threshold is 75"
+                    ),
+                ),
+            )
+            sup_run_dir = tmp / "sup_run"
+            lp.save_plan(sup_run_dir, sup_plan, approved=True)
+
+            # Modify repo in-place as an interactive outer agent would (updating threshold & superseded test).
+            (repo / "shipping.py").write_text(
+                "def fee(total: int) -> int:\n    return 5 if total < 75 else 0\n", encoding="utf-8"
+            )
+            (repo / "tests" / "test_shipping.py").write_text(
+                "import unittest, shipping\n"
+                "class ShipTests(unittest.TestCase):\n"
+                "    def test_seventy_five_dollar_order_fee(self):\n"
+                "        self.assertEqual(5, shipping.fee(50))\n"
+                "        self.assertEqual(0, shipping.fee(75))\n"
+                "    def test_small_order(self):\n"
+                "        self.assertEqual(5, shipping.fee(10))\n",
+                encoding="utf-8",
+            )
+
+            def waiving_verifier(req: Any) -> Any:
+                marker = "OR produce a blocking finding with a concrete failing_input so Builder adds a test):\n"
+                tail = req.prompt.split(marker, 1)[1].split("\n\nGIT DIFF:", 1)[0]
+                gaps = json.loads(tail)
+                waivers = [
+                    {"gap_id": g["gap_id"], "blob_sha256": g["blob_sha256"], "reason": "boundary covered"} for g in gaps
+                ]
+                return pr.RunResult(
+                    exit_code=0,
+                    final_text=json.dumps(
+                        {"approved": True, "summary": "Verified!", "findings": [], "gap_waivers": waivers}
+                    ),
+                )
+
+            reg_vp = pr.BackendRegistry()
+            reg_vp.register(_ScriptedBackend("agy"))
+            reg_vp.register(_ScriptedBackend("codex", handler=waiving_verifier))
+            vp_cfg = lp.LoopConfig(
+                primary_route=pr.RouteSpec("agy", "gemini-4-carbon", "medium"),
+                verifier_route=pr.RouteSpec("codex", "gpt-6.2-sol", "medium"),
+            )
+            res_approved = lp.verify_plan_workspace(run_dir=sup_run_dir, workspace=repo, registry=reg_vp, config=vp_cfg)
+            self.assertTrue(res_approved.passed, res_approved.detail)
+            self.assertIsNotNone(res_approved.pr_receipt)
+            self.assertEqual("verify_plan", res_approved.pr_receipt.mode)
+
+            # Without approved supersedes -> SAME workspace FAILS deterministically!
+            no_sup_dir = tmp / "no_sup_run"
+            lp.save_plan(
+                no_sup_dir,
+                lp.CanonicalPlan(
+                    revision=1, summary="No supersedes declared", milestones=(lp.PlanMilestone("M1", "Edit", "Edit"),)
+                ),
+                approved=True,
+            )
+            res_unapproved = lp.verify_plan_workspace(
+                run_dir=no_sup_dir, workspace=repo, registry=reg_vp, config=vp_cfg
+            )
+            self.assertFalse(res_unapproved.passed)
+            self.assertEqual("FAIL", res_unapproved.proof_result.verdict.status)
+
+            # Verify unused helper hash check sanity.
+            self.assertEqual(64, len(hashlib.sha256(b"ok").hexdigest()))
+
+
+if __name__ == "__main__":
+    unittest.main()
