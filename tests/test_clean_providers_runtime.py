@@ -765,6 +765,121 @@ print(json.dumps({"type": "step_finish", "usage": {"input_tokens": 60, "output_t
         self.assertTrue(dec_c.exhausted)
         self.assertIsNone(dec_c.selected)
 
+    def test_real_cli_wire_protocols_agy_gemini_usage_and_stream_outcome(self) -> None:
+        """Regression tests for real agy 1.5 / gemini 0.71 / codex / claude / opencode wire protocols."""
+        p = _PROVIDERS
+        assert p is not None
+        reg = p.default_registry(env=self.base_env)
+        agy = reg.get("agy")
+        gemini = reg.get("gemini")
+
+        # 1. Real agy flags: NO invalid --read-only; uses --disable-slash-commands + --dangerously-skip-permissions + --settings policy.
+        req_ro = p.RunRequest(
+            role="plan_reviewer",
+            route=p.RouteSpec(backend="agy", model="gemini-4-hydrogen", reasoning_effort="low"),
+            workspace=self.ws,
+            prompt="hello world",
+            readonly=True,
+        )
+        cmd = agy.build_command(req_ro)
+        self.assertNotIn("--read-only", cmd)
+        self.assertIn("--disable-slash-commands", cmd)
+        self.assertIn("--dangerously-skip-permissions", cmd)
+        self.assertEqual("stream-json", cmd[cmd.index("--input-format") + 1])
+        self.assertEqual("stream-json", cmd[cmd.index("--output-format") + 1])
+        ro_policy = p.AgyBackend.policy_settings(readonly=True)
+        rw_policy = p.AgyBackend.policy_settings(readonly=False)
+        self.assertIn("write_file(*)", ro_policy["permissions"]["deny"])
+        self.assertIn("mcp(*)", ro_policy["permissions"]["deny"])
+        self.assertNotIn("write_file(*)", rw_policy["permissions"]["deny"])
+        # Stdin wrapped as Antigravity NDJSON user event.
+        envelope = json.loads(agy.format_stdin(req_ro))
+        self.assertEqual({"event": "user", "message": {"content": "hello world"}}, envelope)
+
+        # 2. Gemini schema sanitizer strips "" from enum arrays while documenting allowed values.
+        sanitized = p.sanitize_gemini_schema(
+            {
+                "type": "object",
+                "properties": {"note": {"type": "string", "enum": ["", "clean", "blocked"]}},
+            }
+        )
+        self.assertNotIn("enum", sanitized["properties"]["note"])
+        self.assertIn("clean, blocked", sanitized["properties"]["note"]["description"])
+
+        # 3. Real Gemini CLI flags: headless -p "", --skip-trust, -e none, --approval-mode plan|yolo, GEMINI_CLI_NO_RELAUNCH=true.
+        gem_env = gemini.child_env()
+        self.assertEqual("true", gem_env["GEMINI_CLI_NO_RELAUNCH"])
+        gem_ro = gemini.build_command(
+            p.RunRequest(
+                role="plan_reviewer",
+                route=p.RouteSpec(backend="gemini", model="gemini-2.5-pro"),
+                workspace=self.ws,
+                prompt="check",
+                readonly=True,
+            )
+        )
+        self.assertIn("-p", gem_ro)
+        self.assertEqual("plan", gem_ro[gem_ro.index("--approval-mode") + 1])
+        gem_rw = gemini.build_command(
+            p.RunRequest(
+                role="builder",
+                route=p.RouteSpec(backend="gemini", model="gemini-3.5-flash"),
+                workspace=self.ws,
+                prompt="edit",
+                readonly=False,
+            )
+        )
+        self.assertEqual("yolo", gem_rw[gem_rw.index("--approval-mode") + 1])
+
+        # 4. Real multi-CLI usage & final-text extraction across agy, gemini, opencode/kilo, codex, claude.
+        agy_stream = "\n".join(
+            [
+                json.dumps({"event": "init", "conversation_id": "conv-1"}),
+                json.dumps(
+                    {
+                        "event": "result",
+                        "result": {
+                            "status": "success",
+                            "structured_output": {"approved": True},
+                            "usage": {"input_tokens": 15655, "cache_read_tokens": 11195, "output_tokens": 352},
+                        },
+                    }
+                ),
+            ]
+        )
+        self.assertEqual((26850, 352, 11195, None), p.parse_jsonl_usage(agy_stream))
+        agy_text, agy_err = p.extract_stream_outcome(agy_stream)
+        self.assertEqual("", agy_err)
+        self.assertEqual({"approved": True}, json.loads(agy_text))
+
+        # Stream-level agy error must surface non-empty error.
+        agy_fail = json.dumps({"event": "result", "result": {"status": "error", "error": {"message": "quota hit"}}})
+        _, agy_fail_err = p.extract_stream_outcome(agy_fail)
+        self.assertEqual("quota hit", agy_fail_err)
+
+        gem_stream = "\n".join(
+            [
+                json.dumps({"type": "message", "role": "assistant", "content": "VERIFIED"}),
+                json.dumps({"type": "result", "stats": {"input_tokens": 400, "cached": 120, "output_tokens": 25}}),
+            ]
+        )
+        self.assertEqual((400, 25, 120, None), p.parse_jsonl_usage(gem_stream))
+        self.assertEqual(("VERIFIED", ""), p.extract_stream_outcome(gem_stream))
+
+        oc_stream = "\n".join(
+            [
+                json.dumps({"type": "text", "part": {"text": "done"}}),
+                json.dumps(
+                    {
+                        "type": "step_finish",
+                        "part": {"tokens": {"input": 100, "output": 40, "cache": {"read": 50}}, "cost": 0.02},
+                    }
+                ),
+            ]
+        )
+        self.assertEqual((150, 40, 50, 0.02), p.parse_jsonl_usage(oc_stream))
+        self.assertEqual(("done", ""), p.extract_stream_outcome(oc_stream))
+
 
 if __name__ == "__main__":
     unittest.main()

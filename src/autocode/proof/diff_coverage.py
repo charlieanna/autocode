@@ -46,13 +46,53 @@ def skipped(note: str = SKIP_NOTE) -> dict[str, Any]:
     return {"collected": False, "tool": None, "note": note, "files": [], "uncovered": [], "unmeasured": []}
 
 
+def _collapse_line_ranges(lines: list[int]) -> list[dict[str, int]]:
+    if not lines:
+        return []
+    ordered = sorted(set(lines))
+    ranges: list[dict[str, int]] = []
+    start = end = ordered[0]
+    for ln in ordered[1:]:
+        if ln == end + 1:
+            end = ln
+        else:
+            ranges.append({"start": start, "end": end})
+            start = end = ln
+    ranges.append({"start": start, "end": end})
+    return ranges
+
+
 def hunks(diff_text: str) -> list[dict[str, Any]]:
-    """Extract added or replaced line-number ranges per file from a unified diff."""
+    """Extract added or replaced line-number ranges per file from a unified diff.
+
+    Works accurately on both zero-context (``git diff -U0``) and standard-context (``git diff``)
+    diffs: when hunk body lines are present, only ``+`` added/replaced lines are recorded; when a
+    hunk header has no body lines (synthetic header-only diff), falls back to the ``@@`` range.
+    """
     files: list[dict[str, Any]] = []
     current: dict[str, Any] | None = None
     in_hunk = False
+    pending_header: tuple[int, int] | None = None
+    saw_body = False
+    new_line = 0
+    added_lines: list[int] = []
+
+    def _flush_hunk() -> None:
+        nonlocal pending_header, saw_body, added_lines
+        if current is None or pending_header is None:
+            return
+        start, count = pending_header
+        if saw_body:
+            current["hunks"].extend(_collapse_line_ranges(added_lines))
+        elif count > 0:
+            current["hunks"].append({"start": start, "end": start + count - 1})
+        pending_header = None
+        saw_body = False
+        added_lines = []
+
     for line in (diff_text or "").split("\n"):
         if line.startswith("diff --git "):
+            _flush_hunk()
             current = {"path": line.split(" b/", 1)[-1], "hunks": []}
             files.append(current)
             in_hunk = False
@@ -67,11 +107,25 @@ def hunks(diff_text: str) -> list[dict[str, Any]]:
         elif current is not None:
             match = HUNK_RE.match(line)
             if match:
+                _flush_hunk()
                 in_hunk = True
                 start = int(match.group(1))
                 count = int(match.group(2) if match.group(2) is not None else "1")
-                if count:
-                    current["hunks"].append({"start": start, "end": start + count - 1})
+                pending_header = (start, count)
+                new_line = start
+                saw_body = False
+                added_lines = []
+            elif in_hunk and pending_header is not None:
+                if line.startswith("+") and not line.startswith("+++ "):
+                    saw_body = True
+                    added_lines.append(new_line)
+                    new_line += 1
+                elif line.startswith(" "):
+                    saw_body = True
+                    new_line += 1
+                elif (line.startswith("-") and not line.startswith("--- ")) or line.startswith("\\ No newline"):
+                    saw_body = True
+    _flush_hunk()
     return [item for item in files if item["hunks"]]
 
 

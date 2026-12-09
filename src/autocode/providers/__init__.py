@@ -18,8 +18,10 @@ from .adapters import (
     KiloBackend,
     OpenCodeBackend,
     default_registry,
+    extract_stream_outcome,
     is_quota_failure,
     parse_jsonl_usage,
+    sanitize_gemini_schema,
 )
 from .choices import (
     ALLOWED_TABLE,
@@ -249,6 +251,7 @@ __all__ = [
     "collect_verified_descendants",
     "default_backend_choice",
     "default_registry",
+    "extract_stream_outcome",
     "filter_allowed_models",
     "forbidden_checker_vendors",
     "forbidden_counterpart_vendors",
@@ -268,6 +271,7 @@ __all__ = [
     "passed_through_env",
     "resolve_stage_routes",
     "run_managed_command",
+    "sanitize_gemini_schema",
     "save_stage_config",
     "scrub_env",
     "select_backend",

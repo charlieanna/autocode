@@ -491,6 +491,40 @@ class CoverageNarrowingAndMutationMapTests(unittest.TestCase):
             self.assertGreaterEqual(gap_map.survived_count, 1)
             self.assertTrue(any(g.line in (4, 5) for g in gap_map.gaps))
 
+    def test_diff_hunks_excludes_unchanged_context_lines_in_standard_u3_diffs(self) -> None:
+        """Regression test for live Codex gpt-6.2-sol finding: -U3 context lines are not changed lines."""
+        p = _proof()
+        dc = p.diff_coverage
+        u3_diff = "\n".join(
+            [
+                "diff --git a/math_utils.py b/math_utils.py",
+                "index e242f7e..0a9bef3 100644",
+                "--- a/math_utils.py",
+                "+++ b/math_utils.py",
+                "@@ -3,9 +3,10 @@",
+                " ",
+                " def clamp(value: int, lo: int, hi: int) -> int:",
+                '     """Clamp value to inclusive [lo, hi]; raises ValueError if lo > hi."""',
+                "-    # BUG: forgets to validate lo > hi and uses wrong upper comparison.",
+                "+    if lo > hi:",
+                '+        raise ValueError("lo must not exceed hi")',
+                "     if value < lo:",
+                "         return lo",
+                "-    if value > hi + 1:",
+                "+    if value > hi:",
+                "         return hi",
+                "     return value",
+            ]
+        )
+        parsed = dc.hunks(u3_diff)
+        self.assertEqual(1, len(parsed))
+        # Only lines 6-7 and 10 were added/modified; unchanged context lines 8-9 (`if value < lo: return lo`) are excluded!
+        self.assertEqual([{"start": 6, "end": 7}, {"start": 10, "end": 10}], parsed[0]["hunks"])
+
+        # Synthetic header-only diff (no body lines) still works via @@ fallback.
+        header_only = "diff --git a/x.py b/x.py\n+++ b/x.py\n@@ -1,0 +5,3 @@\n"
+        self.assertEqual([{"start": 5, "end": 7}], dc.hunks(header_only)[0]["hunks"])
+
 
 if __name__ == "__main__":
     unittest.main()

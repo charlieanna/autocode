@@ -14,17 +14,21 @@ Zero legacy ``tools/`` imports and zero ``except ImportError:`` shims.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
 import re
 import shutil
+import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 from .custody import ProcessReceipt, check_codex_sandbox_version, codex_sandbox_args, run_managed_command
 from .env import (
     DENY_GIT_HISTORY_COMMANDS,
+    PUBLISH_GUARD_COMMANDS,
     bash_publish_denials,
     check_forbidden_billing_env,
     claude_disallowed_publish_rules,
@@ -164,8 +168,46 @@ def is_quota_failure(text: str) -> bool:
     return bool(_QUOTA_ERROR_RE.search(text or ""))
 
 
+def _non_neg_int(value: object) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def sanitize_gemini_schema(node: Any) -> Any:
+    """Strip empty-string ``enum`` values for Gemini's function-declaration schema validator."""
+    if isinstance(node, list):
+        return [sanitize_gemini_schema(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    out: dict[str, Any] = {str(key): sanitize_gemini_schema(val) for key, val in node.items()}
+    enum = out.get("enum")
+    if isinstance(enum, list) and any(item == "" for item in enum):
+        out.pop("enum")
+        non_empty = [str(item) for item in enum if item != ""]
+        note = (
+            'Must be "" (empty string) or one of: ' + ", ".join(non_empty) + "."
+            if non_empty
+            else 'Must be an empty string ("").'
+        )
+        prior = out.get("description")
+        out["description"] = f"{prior} {note}".strip() if isinstance(prior, str) and prior.strip() else note
+    return out
+
+
+def _write_atomic_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text if text.endswith("\n") else text + "\n")
+        os.replace(tmp_name, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
 def parse_jsonl_usage(text: str) -> tuple[int, int, int, float | None]:
-    """Extract ``(input_tokens, output_tokens, cached_tokens, cost_usd)`` from JSONL event output."""
+    """Extract ``(input_tokens, output_tokens, cached_tokens, cost_usd)`` across all 6 CLI JSONL formats."""
     input_tokens = 0
     output_tokens = 0
     cached_tokens = 0
@@ -181,16 +223,69 @@ def parse_jsonl_usage(text: str) -> tuple[int, int, int, float | None]:
             continue
         if not isinstance(obj, dict):
             continue
+
+        # 1. Antigravity CLI (`{"event": "result", "result": {"usage": {"input_tokens": fresh, "cache_read_tokens": cached, ...}}}`).
+        if obj.get("event") == "result" and isinstance(obj.get("result"), dict):
+            agy_usage = obj["result"].get("usage")
+            if isinstance(agy_usage, dict):
+                fresh = _non_neg_int(agy_usage.get("input_tokens"))
+                cached = _non_neg_int(agy_usage.get("cache_read_tokens"))
+                out = _non_neg_int(agy_usage.get("output_tokens"))
+                if fresh is not None:
+                    input_tokens += fresh + (cached or 0)
+                if cached is not None:
+                    cached_tokens += cached
+                if out is not None:
+                    output_tokens += out
+            continue
+
+        # 2. Gemini CLI (`{"type": "result", "stats": {"input_tokens": N, "cached": C, "output_tokens": O}}`).
+        stats = obj.get("stats")
+        if obj.get("type") == "result" and isinstance(stats, dict):
+            in_tok = _non_neg_int(stats.get("input_tokens"))
+            out_tok = _non_neg_int(stats.get("output_tokens"))
+            cache_tok = _non_neg_int(stats.get("cached"))
+            if in_tok is not None:
+                input_tokens += in_tok
+            if out_tok is not None:
+                output_tokens += out_tok
+            if cache_tok is not None:
+                cached_tokens += cache_tok
+            continue
+
+        # 3. OpenCode / Kilo (`{"type": "step_finish", "part": {"tokens": {"input": N, "output": O, "cache": {"read": C}}, "cost": ...}}`).
+        part = obj.get("part")
+        if obj.get("type") == "step_finish" and isinstance(part, dict):
+            tokens = part.get("tokens")
+            if isinstance(tokens, dict):
+                in_tok = _non_neg_int(tokens.get("input"))
+                out_tok = _non_neg_int(tokens.get("output"))
+                cache = tokens.get("cache")
+                cache_tok = _non_neg_int(cache.get("read")) if isinstance(cache, dict) else None
+                if in_tok is not None:
+                    input_tokens += in_tok + (cache_tok or 0)
+                if out_tok is not None:
+                    output_tokens += out_tok
+                if cache_tok is not None:
+                    cached_tokens += cache_tok
+            part_cost = part.get("cost")
+            if isinstance(part_cost, (int, float)):
+                cost_total = float(part_cost) if cost_total is None else cost_total + float(part_cost)
+            continue
+
+        # 4. Codex / Claude (`{"usage": {"input_tokens": ..., "output_tokens": ..., "cached_input_tokens"|"cache_read_input_tokens": ...}}`).
         usage = obj.get("usage")
         if isinstance(usage, dict):
-            in_tok = usage.get("input_tokens")
-            out_tok = usage.get("output_tokens")
-            cache_tok = usage.get("cached_input_tokens") or usage.get("cache_read_input_tokens")
-            if isinstance(in_tok, int):
+            in_tok = _non_neg_int(usage.get("input_tokens"))
+            out_tok = _non_neg_int(usage.get("output_tokens"))
+            cache_tok = _non_neg_int(usage.get("cached_input_tokens"))
+            if cache_tok is None:
+                cache_tok = _non_neg_int(usage.get("cache_read_input_tokens"))
+            if in_tok is not None:
                 input_tokens += in_tok
-            if isinstance(out_tok, int):
+            if out_tok is not None:
                 output_tokens += out_tok
-            if isinstance(cache_tok, int):
+            if cache_tok is not None:
                 cached_tokens += cache_tok
         cost = obj.get("total_cost_usd")
         if cost is None:
@@ -198,6 +293,104 @@ def parse_jsonl_usage(text: str) -> tuple[int, int, int, float | None]:
         if isinstance(cost, (int, float)):
             cost_total = float(cost) if cost_total is None else cost_total + float(cost)
     return input_tokens, output_tokens, cached_tokens, cost_total
+
+
+def extract_stream_outcome(text: str) -> tuple[str, str]:
+    """Extract ``(final_text, stream_error)`` from JSONL output across all 6 CLI formats."""
+    final_text = ""
+    stream_error = ""
+    agy_deltas: list[str] = []
+    gemini_chunks: list[str] = []
+    opencode_chunks: list[str] = []
+
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+
+        # Antigravity CLI stream-json events.
+        ev = obj.get("event")
+        if ev == "step_update":
+            upd = obj.get("step_update")
+            if isinstance(upd, dict) and upd.get("step_type") == "agent_response":
+                delta = upd.get("text_delta")
+                if isinstance(delta, str) and delta:
+                    agy_deltas.append(delta)
+            continue
+        if ev == "result" and isinstance(obj.get("result"), dict):
+            res = obj["result"]
+            status = str(res.get("status") or "").strip().lower()
+            err = res.get("error")
+            if status and status not in ("success", "ok", "completed"):
+                if isinstance(err, dict):
+                    stream_error = str(err.get("message") or err)
+                elif err:
+                    stream_error = str(err)
+                else:
+                    stream_error = f"Antigravity CLI turn ended with status={status!r}"
+            elif err:
+                stream_error = str(err.get("message") if isinstance(err, dict) else err)
+            structured = res.get("structured_output")
+            if isinstance(structured, dict):
+                final_text = json.dumps(structured, indent=2, sort_keys=True)
+            elif isinstance(res.get("response"), str) and res["response"].strip():
+                final_text = res["response"].strip()
+            continue
+
+        kind = obj.get("type")
+        # Codex CLI (`item.completed` agent_message / `turn.failed` / `error`).
+        if kind == "item.completed" and isinstance(obj.get("item"), dict):
+            item = obj["item"]
+            if item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+                final_text = item["text"].strip()
+        elif kind == "turn.failed":
+            err = obj.get("error")
+            if isinstance(err, dict):
+                stream_error = str(err.get("message") or err)
+            elif err:
+                stream_error = str(err)
+            else:
+                stream_error = "turn.failed"
+        elif kind == "error":
+            err_msg = obj.get("message") or obj.get("error")
+            if err_msg:
+                stream_error = str(err_msg)
+        # Claude Code (`type == "result"` with `structured_output` or `result`).
+        elif kind == "result":
+            if obj.get("is_error") is True:
+                stream_error = str(obj.get("result") or obj.get("error") or "provider error")
+            structured = obj.get("structured_output")
+            if isinstance(structured, dict):
+                final_text = json.dumps(structured, indent=2, sort_keys=True)
+            elif isinstance(obj.get("result"), str) and obj["result"].strip():
+                final_text = obj["result"].strip()
+            status = str(obj.get("status") or "").strip().lower()
+            if status and status not in ("success", "ok", "completed"):
+                err = obj.get("error")
+                stream_error = str(err.get("message") if isinstance(err, dict) else (err or status))
+        # Gemini CLI (`type == "message"`, `role == "assistant"`).
+        elif kind == "message" and obj.get("role") == "assistant" and isinstance(obj.get("content"), str):
+            gemini_chunks.append(obj["content"])
+        # OpenCode / Kilo (`type == "text"`, `part.text`).
+        elif kind == "text" and isinstance(obj.get("part"), dict):
+            txt = obj["part"].get("text")
+            if isinstance(txt, str) and txt:
+                opencode_chunks.append(txt)
+
+    if not final_text:
+        if agy_deltas:
+            final_text = "".join(agy_deltas).strip()
+        elif gemini_chunks:
+            final_text = "".join(gemini_chunks).strip()
+        elif opencode_chunks:
+            final_text = "".join(opencode_chunks).strip()
+    return final_text, stream_error
 
 
 class CLIBackendBase:
@@ -316,30 +509,50 @@ class CLIBackendBase:
     def build_command(self, request: RunRequest) -> list[str]:
         raise NotImplementedError
 
+    def format_stdin(self, request: RunRequest) -> str:
+        """Format ``request.prompt`` for this CLI's stdin protocol."""
+        return request.prompt
+
+    def _prepare_execution(self, request: RunRequest, temp_dir: Path) -> list[str]:
+        """Build argv and stage any per-invocation temporary policy/schema files inside ``temp_dir``."""
+        del temp_dir
+        return self.build_command(request)
+
     def run(self, request: RunRequest) -> RunResult:
         """Execute ``request`` under strict env scrubbing & process-group custody."""
         self.check_forbidden_env()
         self.check_route(request.role, request.route, request.workspace)
-        cmd = self.build_command(request)
-        receipt = run_managed_command(
-            cmd,
-            cwd=request.workspace,
-            env=self.child_env(),
-            stdin_text=request.prompt,
-            timeout_seconds=request.timeout_seconds,
-        )
+        with tempfile.TemporaryDirectory(prefix=f"autocode-{self.name}-") as tmp_str:
+            cmd = self._prepare_execution(request, Path(tmp_str))
+            receipt = run_managed_command(
+                cmd,
+                cwd=request.workspace,
+                env=self.child_env(),
+                stdin_text=self.format_stdin(request),
+                timeout_seconds=request.timeout_seconds,
+            )
         combined = strip_ansi(f"{receipt.stdout}\n{receipt.stderr}")
         in_tok, out_tok, cache_tok, cost = parse_jsonl_usage(receipt.stdout)
-        quota_hit = is_quota_failure(combined)
+        final_text, stream_error = extract_stream_outcome(receipt.stdout)
+        quota_hit = is_quota_failure(combined) or is_quota_failure(stream_error)
+        exit_code = -1 if receipt.timed_out else (receipt.exit_code if receipt.exit_code is not None else -1)
         error_msg = ""
         if receipt.timed_out:
             error_msg = f"{self.label} timed out after {request.timeout_seconds}s"
-        elif receipt.exit_code != 0:
+        elif exit_code != 0:
             lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
-            error_msg = lines[-1] if lines else f"{self.label} exited with code {receipt.exit_code}"
+            error_msg = stream_error or (lines[-1] if lines else f"{self.label} exited with code {exit_code}")
+        elif stream_error:
+            exit_code = 1
+            error_msg = stream_error
+        if request.report_path is not None and exit_code == 0 and not request.report_path.is_file() and final_text:
+            _write_atomic_text(request.report_path, final_text)
         report_exists = request.report_path is not None and request.report_path.is_file()
+        if not final_text and report_exists and request.report_path is not None:
+            with contextlib.suppress(OSError):
+                final_text = request.report_path.read_text(encoding="utf-8").strip()
         return RunResult(
-            exit_code=-1 if receipt.timed_out else (receipt.exit_code if receipt.exit_code is not None else -1),
+            exit_code=exit_code,
             report_path=request.report_path if report_exists else None,
             input_tokens=in_tok,
             output_tokens=out_tok,
@@ -347,6 +560,7 @@ class CLIBackendBase:
             cost_usd=cost,
             quota_exceeded=quota_hit,
             error_message=error_msg,
+            final_text=final_text,
         )
 
     def login_check(self, workspace: Path | None = None) -> LoginStatus:
@@ -690,12 +904,31 @@ class AgyBackend(CLIBackendBase):
         if route.reasoning_effort and route.reasoning_effort not in models[route.model]:
             raise RuntimeError(f"Antigravity model {route.model!r} does not accept effort {route.reasoning_effort!r}")
 
+    @staticmethod
+    def policy_settings(readonly: bool) -> dict[str, object]:
+        """Per-session ``--settings`` JSON policy enforcing stage boundaries under real ``agy``."""
+        commands = [*DENY_GIT_HISTORY_COMMANDS, *PUBLISH_GUARD_COMMANDS]
+        deny: list[str] = ["mcp(*)", *(f"command({cmd})" for cmd in commands)]
+        if readonly:
+            deny.append("write_file(*)")
+        return {
+            "toolPermission": "always-proceed",
+            "disableSlashCommands": True,
+            "permissions": {"deny": deny},
+        }
+
+    def format_stdin(self, request: RunRequest) -> str:
+        """Wrap ``request.prompt`` as one Antigravity ``stream-json`` user event."""
+        return json.dumps({"event": "user", "message": {"content": request.prompt}}, separators=(",", ":")) + "\n"
+
     def build_command(self, request: RunRequest) -> list[str]:
         exe = self.resolve_executable()
         cmd = [
             exe,
             "--model",
             request.route.model,
+            "--disable-slash-commands",
+            "--dangerously-skip-permissions",
             "--input-format",
             "stream-json",
             "--output-format",
@@ -703,10 +936,25 @@ class AgyBackend(CLIBackendBase):
         ]
         if request.route.reasoning_effort:
             cmd.extend(["--effort", request.route.reasoning_effort])
-        if request.readonly:
-            cmd.append("--read-only")
         if request.schema_path is not None:
             cmd.extend(["--json-schema", str(request.schema_path)])
+        return cmd
+
+    def _prepare_execution(self, request: RunRequest, temp_dir: Path) -> list[str]:
+        cmd = self.build_command(request)
+        policy_path = temp_dir / "agy-policy.json"
+        policy_path.write_text(
+            json.dumps(self.policy_settings(request.readonly), indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        cmd.extend(["--settings", str(policy_path)])
+        if request.schema_path is not None and request.schema_path.is_file():
+            raw_schema = json.loads(request.schema_path.read_text(encoding="utf-8"))
+            sanitized = sanitize_gemini_schema(raw_schema)
+            clean_schema_path = temp_dir / "schema.json"
+            clean_schema_path.write_text(json.dumps(sanitized, separators=(",", ":")), encoding="utf-8")
+            idx = cmd.index("--json-schema")
+            cmd[idx + 1] = str(clean_schema_path)
         return cmd
 
 
@@ -786,12 +1034,32 @@ class GeminiBackend(CLIBackendBase):
         if route.model not in status.models:
             raise RuntimeError(f"Gemini CLI does not serve model {route.model!r}")
 
+    def child_env(self) -> dict[str, str]:
+        env = scrub_env(
+            self.raw_env(),
+            extra_strip=("GEMINI_DEBUG_LOG_FILE", "GEMINI_SYSTEM_MD", "GEMINI_CLI_SYSTEM_SETTINGS_PATH"),
+        )
+        env["GEMINI_CLI_NO_RELAUNCH"] = "true"
+        return env
+
     def build_command(self, request: RunRequest) -> list[str]:
         exe = self.resolve_executable()
-        cmd = [exe, "--model", request.route.model, "--output-format", "stream-json"]
-        if request.readonly:
-            cmd.extend(["--approval-mode", "plan"])
-        return cmd
+        return [
+            exe,
+            "-p",
+            "",
+            "--model",
+            request.route.model,
+            "--output-format",
+            "stream-json",
+            "--skip-trust",
+            "-e",
+            "none",
+            "--allowed-mcp-server-names",
+            "autocode-none",
+            "--approval-mode",
+            "plan" if request.readonly else "yolo",
+        ]
 
 
 class OpenCodeBackend(CLIBackendBase):

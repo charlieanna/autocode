@@ -180,6 +180,7 @@ class RunResult:
     cost_usd: float | None = None
     quota_exceeded: bool = False
     error_message: str = ""
+    final_text: str = ""
 
 
 @dataclass(frozen=True, slots=True)
