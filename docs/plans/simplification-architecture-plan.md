@@ -1,6 +1,6 @@
 # AutoCode Simplification Architecture Plan
 
-**Status: owner-aligned plan, 2026-12-09 (pinned to `master` `2b8e465c61d9f8acd8f5a78568971e8f1a7e59e4`; Track A1 implemented at `a23aa0e31e` on `feat/track-a1-planning-cap-failover`; hardened against live patched review findings).**
+**Status: owner-aligned plan, 2026-12-09 (pinned to `master` `2b8e465c61d9f8acd8f5a78568971e8f1a7e59e4`; Track A complete on `feat/track-a1-planning-cap-failover`: A1 `a23aa0e31e`, A3 `64aae60afa`, A2 `179c91eafd`; `tools/` frozen for Track B extraction).**
 Reconciles [`clean-core-v2.md`](clean-core-v2.md) (`#4549`, pinned to `72a89e6f78`), [`single-agent-use.md`](single-agent-use.md), and [`10k-developers.md`](10k-developers.md) (`#4548`) against December 1–9 empirical evidence.
 
 ---
@@ -184,8 +184,8 @@ Standard Python package with zero `except ImportError:` dual-import shims and st
 ### Track A — Freeze `tools/` (3 Surgical PRs for Immediate Relief; Zero In-Place Archival)
 No large refactors or legacy module archival in `tools/`. Ship only the three surgical fixes that stop recurring daily pain right now:
 - [x] **A1 — Hard Planning Cap & Strict Cross-Vendor Failover** (`feat/track-a1-planning-cap-failover`, `a23aa0e31e`): Enforce a hard 2-review-call ceiling in planning (disable `stuck-investigation` and allowance renewal during planning; surface remaining `plan_defect` concerns at `AWAITING_GOAL_APPROVAL` / `NEEDS_INPUT` at the cap) and enforce strict different-vendor-only quota failover (skip same-vendor routes, stopping honestly when no different signed-in vendor is available). Single canonical plan unification (`required_behaviors` consolidation) lands cleanly in Track B (`Architect`) rather than adding schema churn to `tools/`.
-- [ ] **A2 — Interactive Lean Flow (`agent-step plan` + `autocode verify --plan RUN`):** Ship `--requirements-file PATH`, `agent-step plan`, and `autocode verify --plan RUN` honoring accepted `supersedes` through `autocode_verify_judgment.py` and applying file-type-aware doc/mixed verification (preserving `guard:` pass-to-pass refactors and eliminating fake `python -c` assertions for Markdown).
-- [ ] **A3 — Advisory `affected_paths` on Test/Helper Edits:** Stop hard-reverting Builder test-file edits outside `affected_paths` (fixing Go `http2/transport_test.go` immediately while keeping original-test preservation and `supersedes` intact).
+- [x] **A2 — Interactive Lean Flow (`agent-step plan` + `autocode verify --plan RUN`)** (`179c91eafd`): Shipped `--requirements-file PATH` (`tools/autocode_requirements_file.py` with explicit `outer_agent` provenance skipping AutoCode's Requirements stage), `agent-step plan` (start plan-only run & `--export PATH`) + MCP `requirements_file`/`plan` support, and `autocode verify --plan RUN` (`tools/autocode_verify_plan.py`) honoring accepted `supersedes` through `autocode_verify_judgment.py`, preserving `guard:` pass-to-pass refactors, and applying file-type-aware doc/mixed verification (no fake code-test demands on Markdown-only diffs).
+- [x] **A3 — Advisory `affected_paths` on Test/Helper Edits** (`64aae60afa`): Stopped hard-reverting Builder test/helper additions and edits outside `affected_paths` (`tools/autocode_assignment.py` & `tools/autocode_dispatch.py`, fixing Go `http2/transport_test.go` immediately while keeping spec-first protected tests, out-of-scope deletions, original-test preservation, and `supersedes` intact).
 
 ### Track B — Clean-Core Strangler in `src/autocode/` (Parallel)
 - [ ] **B1 — Extract `src/autocode/providers/` & Unified `src/autocode/proof/`:** Sever all `tools/` imports, re-enable strict `mypy` (`no-redef`), port containment/custody/proof invariant tests, and clear **Gate 1 (Tier 1A + Tier 2)** strictly against `src/autocode/`.
