@@ -310,6 +310,7 @@ class HardPlanningCapTests(unittest.TestCase):
         }
         shell_contract = _sample_contract([defect], include_initial_task=False)
         shell_contract["milestones"] = []
+        shell_contract["technical_approach"] = []
         shell_contract["initial_task"] = {
             "kind": "none",
             "milestone_id": "",
@@ -357,10 +358,11 @@ class HardPlanningCapTests(unittest.TestCase):
         self.assertEqual("implement", state["goal_contract"]["body"]["initial_task"]["kind"])
         self.assertEqual("M1", state["goal_contract"]["body"]["initial_task"]["milestone_id"])
         self.assertTrue(state["goal_contract"]["body"]["milestones"])
-        # Approval must succeed cleanly without hitting CONTINUE or REWORK requires a concrete next task.
+        self.assertTrue(state["goal_contract"]["body"]["technical_approach"])
+        # Approval must succeed cleanly without hitting Build brief is missing technical_approach or concrete next task.
         expected_token = goals.token(state["goal_contract"])
         lifecycle.present(state)
-        lifecycle._approve(state, expected_token)
+        lifecycle.approve(state, expected_token)
         self.assertTrue(goals.approved(state))
 
     def test_finalize_at_cap_with_kind_none_and_no_prior_task_stalls_instead_of_report_repair(self):
@@ -376,6 +378,7 @@ class HardPlanningCapTests(unittest.TestCase):
         }
         shell_contract = _sample_contract([defect], include_initial_task=False)
         shell_contract["milestones"] = []
+        shell_contract["technical_approach"] = []
         shell_contract["initial_task"] = {
             "kind": "none",
             "milestone_id": "",

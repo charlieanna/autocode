@@ -386,10 +386,11 @@ def validate_body(state: RunState, body, *, ready=False, allow_legacy=False, ori
         raise ValueError(refused)
 
 
-def _concrete_plan_body_at_cap(state: RunState, body: dict) -> dict | None:
-    """At the hard review cap on finalize_plan, ensure the draft presented for approval has a
-    concrete, validated initial_task (adopting milestones/initial_task from the prior Planner
-    revision when finalize_plan emitted an empty kind='none' shell beside a plan_defect)."""
+def _concrete_plan_body_at_cap(state: RunState, body: dict, *, origin=None) -> dict | None:
+    """At the hard review cap on finalize_plan, ensure the draft presented for approval is a
+    complete, ready, executable plan (adopting missing brief fields, milestones, and initial_task
+    from the prior Planner revision when finalize_plan emitted an empty kind='none' shell beside
+    a plan_defect)."""
 
     def _valid(candidate: dict) -> bool:
         first = candidate.get("initial_task")
@@ -398,6 +399,7 @@ def _concrete_plan_body_at_cap(state: RunState, body: dict) -> dict | None:
         if not str(first.get("milestone_id") or "").strip():
             return False
         try:
+            validate_body(state, candidate, ready=True, origin=origin)
             validate_initial_task(state, candidate)
         except (ValueError, KeyError, TypeError):
             return False
@@ -407,17 +409,27 @@ def _concrete_plan_body_at_cap(state: RunState, body: dict) -> dict | None:
     if _valid(direct):
         return direct
     reports = (state.get("planning") or {}).get("reports") or {}
+    required_fill = (
+        "intended_outcome",
+        "intended_user",
+        "deliverables",
+        "required_behaviors",
+        "permission_boundaries",
+        *BRIEF_FIELDS,
+    )
     for stage_name in ("revise_plan", "plan_revise", "draft_plan", "plan"):
         prior = ((reports.get(stage_name) or {}).get("report") or {}).get("contract")
         if not isinstance(prior, dict):
             continue
         prior_task = prior.get("initial_task")
-        prior_milestones = prior.get("milestones")
         if not isinstance(prior_task, dict) or prior_task.get("kind") not in ("implement", "validate"):
             continue
         candidate = copy.deepcopy(direct)
-        if not candidate.get("milestones") and prior_milestones:
-            candidate["milestones"] = copy.deepcopy(prior_milestones)
+        for key in required_fill:
+            if not candidate.get(key) and prior.get(key):
+                candidate[key] = copy.deepcopy(prior[key])
+        if not candidate.get("milestones") and prior.get("milestones"):
+            candidate["milestones"] = copy.deepcopy(prior["milestones"])
         candidate["initial_task"] = copy.deepcopy(prior_task)
         if _valid(candidate):
             return candidate
@@ -763,7 +775,7 @@ def install_draft(
     if at_review_cap and questions:
         non_defect = [q for q in questions if not (isinstance(q, dict) and q.get("kind") == plan_defects.KIND)]
         has_defect = len(non_defect) != len(questions)
-        adopted = _concrete_plan_body_at_cap(state, body) if (has_defect and not non_defect) else None
+        adopted = _concrete_plan_body_at_cap(state, body, origin=origin) if (has_defect and not non_defect) else None
         if adopted is not None:
             contract["body"] = adopted
             contract["hash"] = s.digest({k: contract[k] for k in ("task_id", "revision", "body")})
