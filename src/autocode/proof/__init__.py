@@ -5,6 +5,7 @@ Zero legacy ``tools/`` imports, zero ``.zip`` protected-test bundles, and strict
 
 from __future__ import annotations
 
+from . import diff_coverage, mutation_check, proof_stability, verify
 from .baseline import (
     BaselineError,
     ChangeStatus,
@@ -85,6 +86,10 @@ from .text_mutants import (
 )
 
 __all__ = [
+    "diff_coverage",
+    "mutation_check",
+    "proof_stability",
+    "verify",
     "ALL_TEST_PREREQUISITES",
     "BY_NAME",
     "BYTECODE_SUFFIXES",

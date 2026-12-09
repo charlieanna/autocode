@@ -1,0 +1,824 @@
+"""Multi-language framework detection, scratch-tree execution, and per-test result parsing.
+
+Implements the clean-core execution seam consumed by both AutoCode's proof engine and
+``tools/setup_sweep.py --candidate-package src/autocode``, with zero legacy ``tools/``
+imports and zero ``.zip`` bundles.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .baseline import materialize_effective_base
+from .baseline import remove_tree as _remove_scratch_tree
+from .classify import is_test_path as is_test_path
+
+REPORTERS_DIR = Path(__file__).resolve().parent / "reporters"
+NODE_REPORTER = REPORTERS_DIR / "node_reporter.cjs"
+VITEST_REPORTER = REPORTERS_DIR / "vitest_reporter.cjs"
+
+_UNITTEST_ROW_RE = re.compile(r"^(\S+)\s+\(([^)]+)\)\s+\.\.\.\s+(ok|FAIL|ERROR|skipped.*)$")
+_UNITTEST_SUMMARY_RE = re.compile(r"^Ran \d+ tests? in ", re.M)
+_CARGO_ROW_RE = re.compile(r"^test\s+(.+?)\s+\.\.\.\s+(ok|FAILED|ignored)\s*$")
+_CARGO_RUNNING_RE = re.compile(r"^Running\s+(?:unittests\s+)?(.+?)\s+\(")
+_MINITEST_ROW_RE = re.compile(r"^([A-Za-z0-9_:]+#[A-Za-z0-9_?!]+)\s*=\s*[\d.]+\s*s\s*=\s*([.FES])\s*$")
+_MAKE_TEST_TARGET_RE = re.compile(r"^test\s*:", re.M)
+
+
+@dataclass(frozen=True, slots=True)
+class Framework:
+    """Detected test runner and suite invocation for a repository."""
+
+    name: str
+    suite: str
+    per_test: bool = True
+    targeted: bool = True
+
+
+def _clean_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
+    env = dict(os.environ)
+    env.pop("PYTHONDONTWRITEBYTECODE", None)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _python_executable(tree: Path) -> str:
+    for rel in (".venv/bin/python", "venv/bin/python"):
+        candidate = tree / rel
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return shutil.which("python3") or sys.executable
+
+
+def _has_python_module(python_exe: str, module: str, cwd: Path) -> bool:
+    try:
+        res = subprocess.run(
+            [python_exe, "-c", f"import {module}"],
+            cwd=cwd,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _read_package_json(tree: Path) -> dict[str, Any] | None:
+    pkg = tree / "package.json"
+    if not pkg.is_file():
+        return None
+    try:
+        parsed = json.loads(pkg.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _has_files_matching(tree: Path, pattern: str) -> bool:
+    for path in tree.rglob(pattern):
+        parts = path.relative_to(tree).parts
+        if any(part in (".git", "node_modules", ".venv", "venv", "target", "build", "vendor") for part in parts):
+            continue
+        if path.is_file():
+            return True
+    return False
+
+
+def detect_framework(tree: Path | str) -> Framework | None:
+    """Detect the primary test framework of ``tree`` across 10 languages."""
+    root = Path(tree).resolve()
+
+    # 1. Go
+    if (root / "go.mod").is_file():
+        return Framework(name="go", suite="go test ./...", per_test=True, targeted=True)
+
+    # 2. Rust (Cargo)
+    if (root / "Cargo.toml").is_file():
+        return Framework(name="cargo", suite="cargo test", per_test=True, targeted=True)
+
+    # 3. Java / Kotlin (Maven / Gradle)
+    if (root / "pom.xml").is_file():
+        return Framework(name="maven", suite="mvn -B -q test", per_test=False, targeted=False)
+    if any((root / name).is_file() for name in ("build.gradle", "build.gradle.kts")):
+        gradle_cmd = "./gradlew --no-daemon test" if (root / "gradlew").is_file() else "gradle --no-daemon test"
+        return Framework(name="gradle", suite=gradle_cmd, per_test=False, targeted=False)
+
+    # 4. PHP (PHPUnit)
+    if any((root / name).is_file() for name in ("phpunit.xml", "phpunit.xml.dist", "phpunit.dist.xml")):
+        phpunit_exe = "./vendor/bin/phpunit" if (root / "vendor" / "bin" / "phpunit").is_file() else "phpunit"
+        return Framework(name="phpunit", suite=phpunit_exe, per_test=False, targeted=False)
+
+    # 5. JavaScript / TypeScript
+    pkg = _read_package_json(root)
+    if pkg is not None:
+        raw_scripts = pkg.get("scripts")
+        scripts: dict[str, Any] = raw_scripts if isinstance(raw_scripts, dict) else {}
+        test_script = str(scripts.get("test") or "").strip()
+        deps: dict[str, Any] = {}
+        for section in ("devDependencies", "dependencies"):
+            sec = pkg.get(section)
+            if isinstance(sec, dict):
+                deps.update(sec)
+
+        local_bin = root / "node_modules" / ".bin"
+        if "vitest" in deps or "vitest" in test_script or (local_bin / "vitest").is_file():
+            exe = str(local_bin / "vitest") if (local_bin / "vitest").is_file() else "npx --no-install vitest"
+            return Framework(name="vitest", suite=f"{exe} run", per_test=True, targeted=True)
+        if "jest" in deps or "jest" in test_script or (local_bin / "jest").is_file():
+            exe = str(local_bin / "jest") if (local_bin / "jest").is_file() else "npx --no-install jest"
+            return Framework(name="jest", suite=exe, per_test=True, targeted=True)
+        if "mocha" in deps or "mocha" in test_script or (local_bin / "mocha").is_file():
+            exe = str(local_bin / "mocha") if (local_bin / "mocha").is_file() else "npx --no-install mocha"
+            return Framework(name="mocha", suite=exe, per_test=True, targeted=True)
+        if test_script.startswith("node --test"):
+            return Framework(name="node", suite=test_script, per_test=True, targeted=True)
+        if _has_files_matching(root, "*.test.js") or _has_files_matching(root, "*.test.mjs"):
+            return Framework(name="node", suite="node --test", per_test=True, targeted=True)
+        if test_script and "no test specified" not in test_script.lower():
+            return Framework(name="npm", suite="npm test", per_test=False, targeted=False)
+
+    # 6. Ruby (RSpec / Minitest)
+    if (root / "Gemfile").is_file() or (root / "spec").is_dir() or _has_files_matching(root, "*_spec.rb"):
+        prefix = "bundle exec " if (root / "Gemfile").is_file() else ""
+        if (root / "spec").is_dir() or _has_files_matching(root, "*_spec.rb"):
+            return Framework(name="rspec", suite=f"{prefix}rspec", per_test=True, targeted=True)
+        if (root / "test").is_dir() or _has_files_matching(root, "*_test.rb"):
+            return Framework(
+                name="minitest",
+                suite=f"{prefix}ruby -Ilib:test -e 'Dir.glob(\"test/**/*_test.rb\").each {{ |f| require File.expand_path(f) }}'",
+                per_test=True,
+                targeted=True,
+            )
+
+    # 7. Python (pytest / unittest)
+    py_tests = (
+        _has_files_matching(root, "test_*.py") or _has_files_matching(root, "*_test.py") or (root / "tests").is_dir()
+    )
+    if py_tests or any((root / m).is_file() for m in ("pyproject.toml", "setup.py", "setup.cfg", "pytest.ini")):
+        py = _python_executable(root)
+        wants_pytest = (root / "pytest.ini").is_file() or (root / "conftest.py").is_file()
+        if not wants_pytest and (root / "pyproject.toml").is_file():
+            text = (root / "pyproject.toml").read_text(encoding="utf-8", errors="replace")
+            if "[tool.pytest" in text or "pytest" in text:
+                wants_pytest = True
+        if wants_pytest and _has_python_module(py, "pytest", root):
+            return Framework(name="pytest", suite=f"{shlex.quote(py)} -m pytest", per_test=True, targeted=True)
+        if py_tests:
+            return Framework(
+                name="unittest",
+                suite=f"{shlex.quote(py)} -m unittest discover -v",
+                per_test=True,
+                targeted=True,
+            )
+
+    # 8. C / C++ (CMake / CTest)
+    if (root / "CMakeLists.txt").is_file() and (root / "build").is_dir():
+        return Framework(
+            name="ctest", suite="ctest --test-dir build --output-on-failure", per_test=False, targeted=False
+        )
+
+    # 9. Perl (prove)
+    if (root / "t").is_dir() and _has_files_matching(root / "t", "*.t"):
+        return Framework(name="prove", suite="prove -lr t", per_test=False, targeted=False)
+
+    # 10. Make
+    makefile = root / "Makefile"
+    if makefile.is_file() and _MAKE_TEST_TARGET_RE.search(makefile.read_text(encoding="utf-8", errors="replace")):
+        return Framework(name="make", suite="make test", per_test=False, targeted=False)
+
+    return None
+
+
+def make_tree(
+    workspace: Path | str,
+    head: str,
+    dest: Path | str,
+    candidate_root: Path | str | None = None,
+    changes: Mapping[str, str] | None = None,
+    *,
+    dependencies_from: str | Path | None = None,
+) -> Path:
+    """Materialize a clean detached Git worktree at ``head`` (zero ``.zip``) and link pre-installed dependencies."""
+    ws = Path(workspace).resolve()
+    dest_path = Path(dest).resolve()
+    if dest_path.exists():
+        remove_tree(ws, dest_path)
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    added = subprocess.run(
+        ["git", "worktree", "add", "--detach", "--force", str(dest_path), head],
+        cwd=ws,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if added.returncode != 0:
+        # Fallback for non-worktree scratch environments: materialize via private index and init git metadata.
+        scratch_parent = dest_path.parent / f".{dest_path.name}-scratch"
+        baseline = materialize_effective_base(ws, head, scratch_parent)
+        shutil.copytree(baseline.base_tree, dest_path, symlinks=True)
+        shutil.rmtree(scratch_parent, ignore_errors=True)
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "autocode",
+            "GIT_AUTHOR_EMAIL": "autocode@local",
+            "GIT_COMMITTER_NAME": "autocode",
+            "GIT_COMMITTER_EMAIL": "autocode@local",
+        }
+        subprocess.run(["git", "init", "-q"], cwd=dest_path, env=git_env, check=False, capture_output=True)
+        subprocess.run(["git", "add", "."], cwd=dest_path, env=git_env, check=False, capture_output=True)
+
+    if candidate_root is not None and changes:
+        cand = Path(candidate_root).resolve()
+        for rel, status in changes.items():
+            target = dest_path / rel
+            if status == "deleted":
+                if target.exists() or target.is_symlink():
+                    target.unlink()
+            else:
+                src = cand / rel
+                if src.is_file() and not src.is_symlink():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, target)
+
+    if dependencies_from is not None:
+        dep_root = Path(dependencies_from).resolve()
+        for name in ("node_modules", ".venv", "venv", "vendor", "target"):
+            src_dep = dep_root / name
+            dst_dep = dest_path / name
+            if src_dep.is_dir() and not dst_dep.exists() and not dst_dep.is_symlink():
+                os.symlink(src_dep, dst_dep)
+    return dest_path
+
+
+def remove_tree(workspace: Path | str, tree: Path | str) -> None:
+    """Remove a materialized scratch worktree safely without leaving stale Git worktree entries."""
+    ws = Path(workspace).resolve()
+    tree_path = Path(tree).resolve()
+    # Unlink symlinked dependency dirs before worktree removal so target dependencies are never touched.
+    if tree_path.is_dir():
+        for name in ("node_modules", ".venv", "venv", "vendor", "target"):
+            dep = tree_path / name
+            if dep.is_symlink():
+                dep.unlink()
+    subprocess.run(
+        ["git", "worktree", "remove", "--force", str(tree_path)],
+        cwd=ws,
+        capture_output=True,
+        check=False,
+    )
+    _remove_scratch_tree(tree_path)
+    subprocess.run(["git", "worktree", "prune"], cwd=ws, capture_output=True, check=False)
+
+
+def run_command(
+    command: str,
+    cwd: Path | str,
+    log_path: Path | str,
+    *,
+    timeout: int | float = 120,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Run a shell command in ``cwd``, writing combined output to ``log_path`` and returning a receipt."""
+    log = Path(log_path)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    started = time.monotonic()
+    timed_out = False
+    error_msg: str | None = None
+    exit_code: int | None = None
+    output = ""
+
+    try:
+        completed = subprocess.run(
+            command,
+            shell=True,
+            cwd=str(cwd),
+            env=_clean_env(env),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+        exit_code = completed.returncode
+        output = (completed.stdout or "") + (completed.stderr or "")
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        raw_out = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        raw_err = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        output = raw_out + raw_err
+    except OSError as exc:
+        error_msg = str(exc)
+
+    duration = round(time.monotonic() - started, 3)
+    log.write_text(output, encoding="utf-8")
+    return {
+        "command": command,
+        "exit_code": exit_code,
+        "timed_out": timed_out,
+        "error": error_msg,
+        "duration_seconds": duration,
+        "output": str(log),
+        "tail": output[-2000:],
+        "results": None,
+    }
+
+
+def parse_unittest_output(output: str) -> dict[str, Any] | None:
+    passed: list[str] = []
+    failed: list[str] = []
+    skipped: list[str] = []
+    for line in output.splitlines():
+        match = _UNITTEST_ROW_RE.match(line.strip())
+        if not match:
+            continue
+        method, cls_path, status = match.group(1), match.group(2), match.group(3)
+        tid = cls_path if cls_path.endswith(f".{method}") else f"{cls_path}.{method}"
+        if status == "ok":
+            passed.append(tid)
+        elif status.startswith("skipped"):
+            skipped.append(tid)
+        else:
+            failed.append(tid)
+    complete = bool(_UNITTEST_SUMMARY_RE.search(output))
+    if not (passed or failed or skipped or complete):
+        return None
+    return {
+        "passed": sorted(set(passed)),
+        "failed": sorted(set(failed)),
+        "skipped": sorted(set(skipped)),
+        "collection_errors": [],
+        "complete": complete,
+        "total": len(set(passed)) + len(set(failed)) + len(set(skipped)),
+    }
+
+
+def parse_junit_xml(xml_path: Path) -> dict[str, Any] | None:
+    if not xml_path.is_file():
+        return None
+    try:
+        root = ET.fromstring(xml_path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ET.ParseError):
+        return None
+    passed: list[str] = []
+    failed: list[str] = []
+    skipped: list[str] = []
+    collection_errors: list[str] = []
+    for tc in root.iter("testcase"):
+        cls = (tc.get("classname") or "").strip()
+        name = (tc.get("name") or "").strip()
+        tid = f"{cls}::{name}" if cls and name else (name or cls)
+        if not tid:
+            continue
+        if tc.find("skipped") is not None:
+            skipped.append(tid)
+        elif tc.find("failure") is not None:
+            failed.append(tid)
+        elif tc.find("error") is not None:
+            if not name or name == "collection":
+                collection_errors.append(tid)
+            else:
+                failed.append(tid)
+        else:
+            passed.append(tid)
+    return {
+        "passed": sorted(set(passed)),
+        "failed": sorted(set(failed)),
+        "skipped": sorted(set(skipped)),
+        "collection_errors": sorted(set(collection_errors)),
+        "complete": True,
+        "total": len(set(passed)) + len(set(failed)) + len(set(skipped)),
+    }
+
+
+def parse_go_json(output: str) -> dict[str, Any] | None:
+    passed: list[str] = []
+    failed: list[str] = []
+    skipped: list[str] = []
+    build_errors: list[str] = []
+    saw_event = False
+    for line in output.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        saw_event = True
+        action = ev.get("Action")
+        pkg = str(ev.get("Package") or ".")
+        test = ev.get("Test")
+        if action in ("build-fail", "fail") and not test:
+            if action == "build-fail" or "build failed" in str(ev.get("Output") or "").lower():
+                build_errors.append(f"{pkg}::[build failed]")
+            continue
+        if not isinstance(test, str) or not test:
+            continue
+        tid = f"{pkg}::{test}"
+        if action == "pass":
+            passed.append(tid)
+        elif action == "fail":
+            failed.append(tid)
+        elif action == "skip":
+            skipped.append(tid)
+    if not saw_event:
+        return None
+    return {
+        "passed": sorted(set(passed)),
+        "failed": sorted(set(failed)),
+        "skipped": sorted(set(skipped)),
+        "collection_errors": sorted(set(build_errors)),
+        "complete": not build_errors,
+        "total": len(set(passed)) + len(set(failed)) + len(set(skipped)),
+    }
+
+
+def parse_node_reporter_output(report_path: Path) -> dict[str, Any] | None:
+    if not report_path.is_file():
+        return None
+    passed: list[str] = []
+    failed: list[str] = []
+    skipped: list[str] = []
+    saw_header = False
+    saw_end = False
+    for line in report_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        if row.get("protocol") == "autocode-node-tests":
+            saw_header = True
+            continue
+        if row.get("type") == "end":
+            saw_end = True
+            continue
+        if row.get("type") not in ("pass", "fail") or row.get("file_wrapper"):
+            continue
+        if row.get("test_type") not in (None, "test"):
+            continue
+        file_rel = str(row.get("file") or "")
+        name = str(row.get("name") or "")
+        if not name:
+            continue
+        tid = f"{file_rel}::{name}" if file_rel else name
+        if row.get("skip") or row.get("todo"):
+            skipped.append(tid)
+        elif row.get("type") == "pass":
+            passed.append(tid)
+        else:
+            failed.append(tid)
+    if not saw_header:
+        return None
+    return {
+        "passed": sorted(set(passed)),
+        "failed": sorted(set(failed)),
+        "skipped": sorted(set(skipped)),
+        "collection_errors": [],
+        "complete": saw_end,
+        "total": len(set(passed)) + len(set(failed)) + len(set(skipped)),
+    }
+
+
+def parse_vitest_reporter_output(report_path: Path, tree: Path) -> dict[str, Any] | None:
+    if not report_path.is_file():
+        return None
+    try:
+        data = json.loads(report_path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("protocol") != "autocode-vitest-tests":
+        return None
+    passed: list[str] = []
+    failed: list[str] = []
+    skipped: list[str] = []
+    errors: list[str] = []
+    root = tree.resolve()
+    for file_row in data.get("files") or ():
+        if not isinstance(file_row, dict):
+            continue
+        raw_file = str(file_row.get("file") or "")
+        try:
+            rel = Path(raw_file).resolve().relative_to(root).as_posix()
+        except (OSError, ValueError):
+            rel = raw_file
+        if file_row.get("collection_error"):
+            errors.append(f"{rel}::[collection error]")
+        for test in file_row.get("tests") or ():
+            if not isinstance(test, dict):
+                continue
+            name = str(test.get("name") or "").strip()
+            state = str(test.get("state") or "")
+            if not name:
+                continue
+            tid = f"{rel}::{name}" if rel else name
+            if state == "passed":
+                passed.append(tid)
+            elif state == "skipped":
+                skipped.append(tid)
+            else:
+                failed.append(tid)
+    return {
+        "passed": sorted(set(passed)),
+        "failed": sorted(set(failed)),
+        "skipped": sorted(set(skipped)),
+        "collection_errors": sorted(set(errors)),
+        "complete": bool(data.get("complete")) and not errors,
+        "total": len(set(passed)) + len(set(failed)) + len(set(skipped)),
+    }
+
+
+def parse_jest_json(report_path: Path, tree: Path) -> dict[str, Any] | None:
+    if not report_path.is_file():
+        return None
+    try:
+        data = json.loads(report_path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("testResults"), list):
+        return None
+    passed: list[str] = []
+    failed: list[str] = []
+    skipped: list[str] = []
+    root = tree.resolve()
+    for suite in data["testResults"]:
+        if not isinstance(suite, dict):
+            continue
+        raw_file = str(suite.get("name") or "")
+        try:
+            rel = Path(raw_file).resolve().relative_to(root).as_posix()
+        except (OSError, ValueError):
+            rel = raw_file
+        for assertion in suite.get("assertionResults") or ():
+            if not isinstance(assertion, dict):
+                continue
+            title = str(assertion.get("fullName") or assertion.get("title") or "").strip()
+            status = str(assertion.get("status") or "")
+            tid = f"{rel}::{title}" if rel else title
+            if status == "passed":
+                passed.append(tid)
+            elif status in ("pending", "skipped", "todo"):
+                skipped.append(tid)
+            else:
+                failed.append(tid)
+    return {
+        "passed": sorted(set(passed)),
+        "failed": sorted(set(failed)),
+        "skipped": sorted(set(skipped)),
+        "collection_errors": [],
+        "complete": True,
+        "total": len(set(passed)) + len(set(failed)) + len(set(skipped)),
+    }
+
+
+def parse_mocha_json(output: str) -> dict[str, Any] | None:
+    start = output.find("{")
+    if start < 0:
+        return None
+    try:
+        data = json.loads(output[start:])
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or "stats" not in data:
+        return None
+    passed = [str(t.get("fullTitle") or t.get("title") or "") for t in data.get("passes") or () if isinstance(t, dict)]
+    failed = [
+        str(t.get("fullTitle") or t.get("title") or "") for t in data.get("failures") or () if isinstance(t, dict)
+    ]
+    skipped = [
+        str(t.get("fullTitle") or t.get("title") or "") for t in data.get("pending") or () if isinstance(t, dict)
+    ]
+    return {
+        "passed": sorted(set(p for p in passed if p)),
+        "failed": sorted(set(f for f in failed if f)),
+        "skipped": sorted(set(s for s in skipped if s)),
+        "collection_errors": [],
+        "complete": True,
+        "total": len(set(passed)) + len(set(failed)) + len(set(skipped)),
+    }
+
+
+def parse_cargo_output(output: str) -> dict[str, Any] | None:
+    passed: list[str] = []
+    failed: list[str] = []
+    skipped: list[str] = []
+    current_target = ""
+    build_errors: list[str] = []
+    if "error[E" in output or "could not compile `" in output:
+        build_errors.append("cargo::[build failed]")
+    for line in output.splitlines():
+        run_m = _CARGO_RUNNING_RE.match(line.strip())
+        if run_m:
+            current_target = run_m.group(1).strip()
+            continue
+        m = _CARGO_ROW_RE.match(line.strip())
+        if not m:
+            continue
+        name, status = m.group(1).strip(), m.group(2)
+        tid = f"{current_target}::{name}" if current_target else name
+        if status == "ok":
+            passed.append(tid)
+        elif status == "FAILED":
+            failed.append(tid)
+        else:
+            skipped.append(tid)
+    if not (passed or failed or skipped or build_errors):
+        return None
+    return {
+        "passed": sorted(set(passed)),
+        "failed": sorted(set(failed)),
+        "skipped": sorted(set(skipped)),
+        "collection_errors": build_errors,
+        "complete": not build_errors,
+        "total": len(set(passed)) + len(set(failed)) + len(set(skipped)),
+    }
+
+
+def parse_rspec_json(report_path: Path) -> dict[str, Any] | None:
+    if not report_path.is_file():
+        return None
+    try:
+        data = json.loads(report_path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("examples"), list):
+        return None
+    passed: list[str] = []
+    failed: list[str] = []
+    skipped: list[str] = []
+    for ex in data["examples"]:
+        if not isinstance(ex, dict):
+            continue
+        file_path = str(ex.get("file_path") or "").removeprefix("./")
+        desc = str(ex.get("full_description") or ex.get("description") or "").strip()
+        tid = f"{file_path}::{desc}" if file_path else desc
+        status = str(ex.get("status") or "")
+        if status == "passed":
+            passed.append(tid)
+        elif status == "pending":
+            skipped.append(tid)
+        else:
+            failed.append(tid)
+    return {
+        "passed": sorted(set(passed)),
+        "failed": sorted(set(failed)),
+        "skipped": sorted(set(skipped)),
+        "collection_errors": [],
+        "complete": True,
+        "total": len(set(passed)) + len(set(failed)) + len(set(skipped)),
+    }
+
+
+def parse_minitest_output(output: str) -> dict[str, Any] | None:
+    passed: list[str] = []
+    failed: list[str] = []
+    skipped: list[str] = []
+    for line in output.splitlines():
+        m = _MINITEST_ROW_RE.match(line.strip())
+        if not m:
+            continue
+        tid, code = m.group(1), m.group(2)
+        if code == ".":
+            passed.append(tid)
+        elif code == "S":
+            skipped.append(tid)
+        else:
+            failed.append(tid)
+    if not (passed or failed or skipped):
+        return None
+    return {
+        "passed": sorted(set(passed)),
+        "failed": sorted(set(failed)),
+        "skipped": sorted(set(skipped)),
+        "collection_errors": [],
+        "complete": True,
+        "total": len(set(passed)) + len(set(failed)) + len(set(skipped)),
+    }
+
+
+def run_suite(
+    framework: Framework,
+    command: str,
+    tree: Path | str,
+    evidence_dir: Path | str,
+    label: str,
+    *,
+    timeout: int | float = 120,
+) -> dict[str, Any]:
+    """Execute ``command`` with framework-specific structured test reporting and return a receipt."""
+    root = Path(tree).resolve()
+    ev_dir = Path(evidence_dir).resolve()
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    log_path = ev_dir / f"{label}.log"
+
+    exec_cmd = command
+    sidecar: Path | None = None
+
+    if framework.name == "pytest":
+        sidecar = ev_dir / f"{label}.junit.xml"
+        if "--junitxml" not in command:
+            exec_cmd = f"{command} --junitxml={shlex.quote(str(sidecar))}"
+    elif framework.name == "go":
+        if " -json" not in f" {command}":
+            exec_cmd = command.replace("go test", "go test -json", 1)
+    elif framework.name == "node" and NODE_REPORTER.is_file():
+        sidecar = ev_dir / f"{label}.node.jsonl"
+        exec_cmd = (
+            f"{command} --test-reporter={shlex.quote(str(NODE_REPORTER))} "
+            f"--test-reporter-destination={shlex.quote(str(sidecar))}"
+        )
+    elif framework.name == "vitest" and VITEST_REPORTER.is_file():
+        sidecar = ev_dir / f"{label}.vitest.json"
+        exec_cmd = f"{command} --reporter={shlex.quote(str(VITEST_REPORTER))} --outputFile={shlex.quote(str(sidecar))}"
+    elif framework.name == "jest":
+        sidecar = ev_dir / f"{label}.jest.json"
+        exec_cmd = f"{command} --json --outputFile={shlex.quote(str(sidecar))}"
+    elif framework.name == "mocha":
+        if "--reporter" not in command:
+            exec_cmd = f"{command} --reporter json"
+    elif framework.name == "rspec":
+        sidecar = ev_dir / f"{label}.rspec.json"
+        exec_cmd = f"{command} --format json --out {shlex.quote(str(sidecar))}"
+
+    receipt = run_command(exec_cmd, root, log_path, timeout=timeout)
+    raw_output = log_path.read_text(encoding="utf-8", errors="replace")
+
+    results: dict[str, Any] | None = None
+    if framework.name == "unittest":
+        results = parse_unittest_output(raw_output)
+    elif framework.name == "pytest" and sidecar is not None:
+        results = parse_junit_xml(sidecar)
+    elif framework.name == "go":
+        results = parse_go_json(raw_output)
+    elif framework.name == "node" and sidecar is not None:
+        results = parse_node_reporter_output(sidecar)
+    elif framework.name == "vitest" and sidecar is not None:
+        results = parse_vitest_reporter_output(sidecar, root)
+    elif framework.name == "jest" and sidecar is not None:
+        results = parse_jest_json(sidecar, root)
+    elif framework.name == "mocha":
+        results = parse_mocha_json(raw_output)
+    elif framework.name == "cargo":
+        results = parse_cargo_output(raw_output)
+    elif framework.name == "rspec" and sidecar is not None:
+        results = parse_rspec_json(sidecar)
+    elif framework.name == "minitest":
+        results = parse_minitest_output(raw_output)
+
+    receipt["results"] = results
+    return receipt
+
+
+def baseline(
+    workspace: Path | str,
+    head: str,
+    folder: Path | str,
+    *,
+    framework: Framework,
+    suite_command: str,
+    timeout: int | float = 120,
+    dependencies_from: str | Path | None = None,
+) -> dict[str, Any]:
+    """Run ``suite_command`` on a clean scratch copy of ``head`` and classify base health."""
+    out_dir = Path(folder).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tree = make_tree(workspace, head, out_dir / "tree", dependencies_from=dependencies_from)
+    try:
+        receipt = run_suite(framework, suite_command, tree, out_dir, "base", timeout=timeout)
+    finally:
+        remove_tree(workspace, tree)
+
+    health: str
+    if receipt.get("timed_out"):
+        health = "timed_out"
+    elif receipt.get("exit_code") == 0:
+        health = "passing"
+    else:
+        results = receipt.get("results") or {}
+        if results.get("failed"):
+            health = "failing_tests"
+        else:
+            health = "broken_setup"
+    return {"health": health, "receipt": receipt}

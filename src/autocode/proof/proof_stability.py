@@ -1,0 +1,192 @@
+"""Proving-test stability classification and multi-language command narrowing.
+
+Selects individual proving tests across Python (``unittest`` / ``pytest``), Go,
+Node ``node:test``, Vitest, Jest, Mocha, Cargo, RSpec, and Minitest, and classifies
+repeated run outcomes (``pass``, ``fail``, ``unstable``, ``unrepeated``).
+
+Zero legacy ``tools/`` imports.
+"""
+
+from __future__ import annotations
+
+import re
+import shlex
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+REPEATS = 3
+_SHELL_META = set(";&|<>`$\n")
+_GO_TEST_NAME_RE = re.compile(r"^(?:Test|Example|Fuzz)[A-Za-z0-9_]*$")
+_JS_REGEX_META_RE = re.compile(r"([.*+?^${}()|[\]\\])")
+
+
+def _has_shell_meta(command: str) -> bool:
+    in_single = False
+    in_double = False
+    escape = False
+    for ch in command:
+        if escape:
+            escape = False
+            continue
+        if ch == "\\" and not in_single:
+            escape = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            continue
+        if not in_single and not in_double and ch in _SHELL_META:
+            return True
+    return False
+
+
+def outcome_of(receipt: Mapping[str, Any] | None, test: str) -> str:
+    """Return ``'pass'``, ``'fail'``, or ``'missing'`` for ``test`` in ``receipt``."""
+    if not receipt or receipt.get("timed_out") or receipt.get("error"):
+        return "missing"
+    results = receipt.get("results")
+    if not isinstance(results, Mapping) or not results.get("complete"):
+        return "missing"
+    passed = results.get("passed") or ()
+    failed = results.get("failed") or ()
+    if test in passed:
+        return "pass"
+    if test in failed:
+        return "fail"
+    return "missing"
+
+
+def classify(outcomes: Sequence[str]) -> str:
+    """Classify repeated outcomes: ``pass``, ``fail``, ``unstable``, or ``unrepeated``."""
+    items = list(outcomes)
+    if "pass" in items and "fail" in items:
+        return "unstable"
+    if not items or "missing" in items:
+        return "unrepeated"
+    return items[0]
+
+
+def judge(
+    selected: Mapping[str, str],
+    candidate_runs: Sequence[Mapping[str, Any]],
+    base_runs: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Return ``(unstable_rows, unrepeated_tests)`` across repeated stability runs."""
+    rows: list[dict[str, Any]] = []
+    unrepeated: set[str] = set()
+    for test, kind in selected.items():
+        sides: list[tuple[str, list[str]]] = [("candidate", [outcome_of(run, test) for run in candidate_runs])]
+        if kind == "restore":
+            sides.append(("base", [outcome_of(run, test) for run in base_runs if run]))
+        for side, runs in sides:
+            verdict = classify(runs) if runs else None
+            if verdict == "unstable":
+                rows.append({"test": test, "side": side, "kind": kind, "runs": runs})
+            elif verdict == "unrepeated" and runs and runs[0] != "missing" and "missing" in runs[1:]:
+                unrepeated.add(test)
+    return rows, sorted(unrepeated)
+
+
+def narrow(
+    framework_name: str,
+    command: str,
+    test_ids: Sequence[str],
+    *,
+    directory: str | None = None,
+    tree: Path | str | None = None,
+) -> str | None:
+    """Build a targeted command selecting only ``test_ids``, or ``None`` if not narrowable."""
+    _ = (directory, tree)
+    if not command or not test_ids or _has_shell_meta(command):
+        return None
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return None
+    if not words:
+        return None
+
+    if framework_name == "unittest":
+        if len(words) < 3 or words[1] != "-m" or words[2] != "unittest":
+            return None
+        selectors = [tid.replace("::", ".") for tid in test_ids]
+        if "discover" in words:
+            filtered: list[str] = []
+            idx = 0
+            while idx < len(words):
+                if words[idx] == "-k":
+                    idx += 2
+                    continue
+                if not words[idx].startswith("-k"):
+                    filtered.append(words[idx])
+                idx += 1
+            for sel in selectors:
+                filtered.extend(["-k", sel])
+            return shlex.join(filtered)
+        return shlex.join([words[0], "-m", "unittest", "-v", *selectors])
+
+    if framework_name == "pytest":
+        names = sorted({tid.rsplit("::", 1)[-1].split("[", 1)[0] for tid in test_ids})
+        if not names:
+            return None
+        return shlex.join([*words, "-k", " or ".join(names)])
+
+    if framework_name == "go":
+        if any(w == "-run" or w.startswith("-run=") for w in words):
+            return None
+        if len(words) < 2 or words[0] != "go" or words[1] != "test":
+            return None
+        tops = sorted({tid.split("::", 1)[-1].split("/", 1)[0] for tid in test_ids})
+        if not tops or not all(_GO_TEST_NAME_RE.fullmatch(name) for name in tops):
+            return None
+        pattern = "^(" + "|".join(tops) + ")$"
+        return shlex.join([words[0], words[1], "-run", pattern, *words[2:]])
+
+    if framework_name == "node":
+        if any(w == "--test-name-pattern" or w.startswith("--test-name-pattern=") for w in words):
+            return None
+        names = sorted({re.escape(tid.split("::")[-1]) for tid in test_ids if tid})
+        if not names:
+            return None
+        return shlex.join([*words, f"--test-name-pattern={'|'.join(names)}"])
+
+    if framework_name in ("vitest", "jest", "mocha"):
+        filter_flag = "--grep" if framework_name == "mocha" else "-t"
+        if any(w in (filter_flag, "--testNamePattern", "-g") for w in words):
+            return None
+        files = sorted({tid.partition("::")[0] for tid in test_ids if "::" in tid and not tid.startswith("[")})
+        missing_files = [f for f in files if f not in words]
+        raw_names = [tid.partition("::")[2] if "::" in tid else tid for tid in test_ids]
+        escaped = sorted({_JS_REGEX_META_RE.sub(r"\\\1", name.replace(" > ", " ")) for name in raw_names if name})
+        if not escaped:
+            return None
+        return shlex.join([*words, *missing_files, filter_flag, "|".join(escaped)])
+
+    if framework_name == "cargo":
+        if "--" in words:
+            return None
+        names = sorted({tid.partition("::")[2] if "::" in tid else tid for tid in test_ids})
+        if not names or any(not n or n.startswith("[") for n in names):
+            return None
+        exact = [] if any(tid.startswith("Doc-tests ") for tid in test_ids) else ["--exact"]
+        return shlex.join([*words, "--", *exact, *names])
+
+    if framework_name == "rspec":
+        names = sorted({tid.partition("::")[2] if "::" in tid else tid for tid in test_ids})
+        if not names:
+            return None
+        extra: list[str] = []
+        for name in names:
+            extra.extend(["--example", name])
+        return shlex.join([*words, *extra])
+
+    if framework_name == "minitest":
+        methods = sorted({re.escape(tid.rsplit("#", 1)[-1]) for tid in test_ids if "#" in tid})
+        if not methods:
+            return None
+        return shlex.join([*words, "--", f"--name=/^({'|'.join(methods)})$/"])
+
+    return None
