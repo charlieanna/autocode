@@ -891,8 +891,25 @@ def person_plan(view: dict, run: TaskRun) -> str | None:
                 return None
         shown = current.get("displayed_plan") or {}
         if shown.get("review_markdown") and shown.get("token") == need.get("token"):
+            text = str(shown["review_markdown"])
             other = shown.get("other_open_work_note")
-            return str(shown["review_markdown"]) + (f"\n\n{other}" if other else "")
+            if other:
+                text += f"\n\n{other}"
+            review = current.get("plan_review") or {}
+            blocking = review.get("blocking") or []
+            if review.get("verdict") == "unresolved" and blocking:
+                by_id = {
+                    row.get("id"): str(row.get("concern") or row.get("requested_change") or "").strip()
+                    for row in review.get("concerns") or ()
+                    if isinstance(row, dict)
+                }
+                notes = [f"- **[{cid}]** {by_id.get(cid) or 'Open reviewer concern'}" for cid in blocking]
+                text += (
+                    "\n\n## Open Plan Reviewer concerns (review cap reached)\n\n"
+                    "You can accept this plan as-is, ask to revise it, or stop:\n\n"
+                    + "\n".join(notes)
+                )
+            return text
     return None
 
 

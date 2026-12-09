@@ -77,7 +77,9 @@ BEFORE_INVESTIGATOR = frozenset(
     {"PAUSED_REPORT_REPAIR_LIMIT", "PAUSED_BUILDER_RETRY_LIMIT", "PAUSED_MILESTONE_STALLED", "PAUSED_MILESTONE_REPLAN"}
 )
 AFTER_INVESTIGATOR = frozenset(
-    {"PAUSED_PLANNING_BUDGET", "PAUSED_PLANNING_STALLED", "PAUSED_NO_PROGRESS", "PAUSED_REPEATED_FAILURE"}
+    # Track A1: PAUSED_PLANNING_BUDGET and PAUSED_PLANNING_STALLED stop directly for the human;
+    # neither investigate_stuck nor resolve_repair may intercept or expand planning caps.
+    {"PAUSED_NO_PROGRESS", "PAUSED_REPEATED_FAILURE"}
 )
 STALL_STATUSES = BEFORE_INVESTIGATOR | AFTER_INVESTIGATOR
 EXECUTION_RERUN_STAGES = (
@@ -921,14 +923,7 @@ def _apply_replan(
     approved = goals.approved(state)
     v2 = roles.planning_flow(state) == "v2"
     if not approved:
-        planning = state.get("planning")
-        if (
-            isinstance(planning, dict)
-            and planning.get("review_call_limit_origin") != "user_explicit"
-            and isinstance(planning.get("review_call_limit"), int)
-            and planning["review_call_limit"] > 0
-        ):
-            planning["review_call_limit"] += 1
+        # Track A1: Never silently raise planning review_call_limit during unapproved planning.
         contract = state.get("goal_contract")
         next_stage = ("plan_revise" if v2 else "revise_plan") if contract else ("plan" if v2 else "draft_plan")
     else:

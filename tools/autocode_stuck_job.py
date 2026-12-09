@@ -142,8 +142,8 @@ RETRYABLE = frozenset(
     {
         "PAUSED_REPEATED_FAILURE",
         "PAUSED_INVALID_OUTPUT",
-        "PAUSED_PLANNING_BUDGET",
-        "PAUSED_PLANNING_STALLED",
+        # Track A1: PAUSED_PLANNING_BUDGET and PAUSED_PLANNING_STALLED never launch
+        # investigate_stuck or silently expand/reset planning review caps.
         "PAUSED_NO_PROGRESS",
         "PAUSED_COMPLETION_REVIEW",
         # When spec-first write_acceptance_tests reports cannot_write (a host/capability limitation),
@@ -1191,19 +1191,10 @@ def restore(state: RunState, request: dict, reason: str) -> None:
 
 def grant_one_attempt(state: RunState, request: dict) -> None:
     """Reset exactly one attempt's worth of whatever stopped the stage; nothing else changes."""
-    status, stage = request["status"], request["stage"]
+    status, _stage = request["status"], request["stage"]
     # PAUSED_REPEATED_FAILURE / PAUSED_INVALID_OUTPUT: nothing to reset. The stage simply runs
     # again; the failure history stays intact, so another failure counts on top of it.
-    if status == "PAUSED_PLANNING_BUDGET":
-        planning = state.setdefault("planning", {})
-        used = max(int(planning.get("review_call_limit", 2)), int(planning.get("plan_review_calls", 0)))
-        # One review round: a challenge still owes its finalize.
-        planning["review_call_limit"] = used + (2 if stage == "review_plan" else 1)
-        if planning.get("review_call_limit_origin") is None:
-            # This new allowance is core-issued. Carry it with its spent calls
-            # across same-turn replanning, without relabeling an explicit limit.
-            planning["review_call_limit_origin"] = "runner_default"
-    elif status == "PAUSED_NO_PROGRESS":
+    if status == "PAUSED_NO_PROGRESS":
         limit = ((state.get("settings") or {}).get("limits") or {}).get("no_progress_batches") or 1
         state["no_progress_batches"] = max(0, limit - 1)
     elif status == "PAUSED_TIMEOUT_RECOVERY":
@@ -1211,10 +1202,6 @@ def grant_one_attempt(state: RunState, request: dict) -> None:
         # (autocode_recovery_limits.stop_reason); the recovery history stays intact.
         state["automatic_recoveries_since_resume"] = max(0, recovery_accounting.spent(state) - 1)
         state["consecutive_timeout_recoveries"] = max(0, recovery_accounting.consecutive_timeouts(state) - 1)
-    elif status == "PAUSED_PLANNING_STALLED":
-        state.setdefault("user_events", []).append(
-            {"kind": "technical_decision", "actor": "autocode", "settled_as": "plan_defect_grant"}
-        )
 
 
 def launched(state: RunState, request: dict) -> bool:
@@ -1530,11 +1517,6 @@ def drive(
         try:
             while active(state):
                 if before and before(state) is skip:
-                    if investigate and state.get("status") == "PAUSED_PLANNING_STALLED":
-                        raise paused(
-                            "PAUSED_PLANNING_STALLED",
-                            state.get("stop_reason") or "Planning stalled on technical plan defect",
-                        )
                     continue
                 stage = state.get("next_stage")
                 if not isinstance(stage, str) or not stage:
@@ -1551,11 +1533,6 @@ def drive(
                 resolve_repair_job.settle(state, stage)
                 if investigate:
                     settle(state, stage)
-                if investigate and state.get("status") == "PAUSED_PLANNING_STALLED":
-                    raise paused(
-                        "PAUSED_PLANNING_STALLED",
-                        state.get("stop_reason") or "Planning stalled on technical plan defect",
-                    )
         except paused as error:
             if not investigate:
                 raise

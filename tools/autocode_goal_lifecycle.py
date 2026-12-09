@@ -107,6 +107,7 @@ try:
     from . import autocode_resolver_recommendation as recommendation
     from . import autocode_review_routing as review_routing
     from . import autocode_risk_obligations as risk_obligations
+    from . import autocode_run_status as run_status
     from . import autocode_runner_check as runner_check
     from . import autocode_scope_question as scope_question
     from . import autocode_source_log as source_log
@@ -173,6 +174,7 @@ except ImportError:
     import autocode_resolver_recommendation as recommendation
     import autocode_review_routing as review_routing
     import autocode_risk_obligations as risk_obligations
+    import autocode_run_status as run_status
     import autocode_runner_check as runner_check
     import autocode_scope_question as scope_question
     import autocode_source_log as source_log
@@ -706,6 +708,40 @@ def install_draft(
     joint = state.get("settings", {}).get("joint_planning")
     if not queue_human:
         return
+    # Track A1: At the hard review cap on finalize_plan / plan_finalize, never bounce back into
+    # another draft_plan + review-cap renewal cycle. Surface remaining plan_defect concerns beside
+    # the plan at AWAITING_GOAL_APPROVAL (when initial_task is present) so the person can accept,
+    # steer, or stop; genuine non-defect human questions still route straight to clarification.
+    at_review_cap = (
+        origin in ("finalize_plan", "plan_finalize")
+        and planning_cycle.remaining_reviews(state, state.get("planning") or {}) == 0
+    )
+    if at_review_cap and questions:
+        non_defect = [q for q in questions if not (isinstance(q, dict) and q.get("kind") == plan_defects.KIND)]
+        has_defect = len(non_defect) != len(questions)
+        if has_defect and not non_defect and "initial_task" in body:
+            contract["body"]["open_blocking_questions"] = []
+            contract["hash"] = s.digest({k: contract[k] for k in ("task_id", "revision", "body")})
+            questions = []
+        elif not non_defect:
+            first = questions[0] if isinstance(questions[0], dict) else {}
+            run_status.pause(
+                state,
+                plan_defects.STALLED_STATUS,
+                f"Planning review cap reached with unresolved plan defect {first.get('id', '?')} and no initial_task: "
+                f"{str(first.get('question') or '').strip()}",
+                next_stage="requirements" if roles.planning_flow(state) == "v2" else "draft_plan",
+                pending_questions=[],
+            )
+            contract["body"]["open_blocking_questions"] = []
+            contract["hash"] = s.digest({k: contract[k] for k in ("task_id", "revision", "body")})
+            state.pop(human.PRIVATE, None)
+            return
+        else:
+            contract["body"]["open_blocking_questions"] = copy.deepcopy(non_defect)
+            contract["hash"] = s.digest({k: contract[k] for k in ("task_id", "revision", "body")})
+            queue_goal_approval(state, record, origin=origin, questions=non_defect)
+            return
     # A question about the plan's own contradiction or unexecutable criterion is the Planner's to
     # correct (#3818); a technical default with read evidence is AutoCode's own (#3603).
     remaining = plan_defects.settle(state, questions, body, token(contract))
@@ -1306,6 +1342,15 @@ def approval_screen(state: RunState, run_dir=None) -> str:
         other := open_work.found(state["workspace"], open_work.plan_paths(contract["body"]))
     ):
         lines += ["", *open_work.note(other)]
+    if isinstance(state.get("planning"), dict):
+        reports = state["planning"].get("reports") or {}
+        final = (reports.get("plan_finalize") or reports.get("finalize_plan") or {}).get("report") or {}
+        open_decisions = [row for row in final.get("decisions") or () if isinstance(row, dict) and not row.get("resolved")]
+        if open_decisions:
+            lines += ["", "Open Plan Reviewer concerns (review cap reached — accept as-is, revise, or stop):"]
+            for row in open_decisions:
+                detail = str(row.get("rationale") or row.get("decision") or "").strip()
+                lines.append(f"  - [{row.get('concern_id', '?')}] {detail}")
     lines += [
         "",
         approval_view.limits(state.get("settings") or {}, state.get("iteration", 0)),

@@ -146,7 +146,14 @@ except ImportError:
 # Which role and engine run a stage, and the planning cycle, live below this unit so the stage context and the
 # goal lifecycle use them without importing it back; they keep their names here (autocode_planning, autopilot).
 try:
-    from ..autocode_planning_cycle import admit_requirements, draft_waits, new_cycle, planning_inputs, start  # noqa: F401 - planning API
+    from ..autocode_planning_cycle import (
+        admit_requirements,
+        draft_waits,
+        new_cycle,
+        planning_inputs,
+        remaining_reviews,
+        start,
+    )  # noqa: F401 - planning API
     from ..autocode_stage_roles import (
         STAGES,
         V2_STAGE_ROLES,
@@ -157,7 +164,14 @@ try:
         role_for,
     )
 except ImportError:
-    from autocode_planning_cycle import admit_requirements, draft_waits, new_cycle, planning_inputs, start  # noqa: F401 - planning API
+    from autocode_planning_cycle import (
+        admit_requirements,
+        draft_waits,
+        new_cycle,
+        planning_inputs,
+        remaining_reviews,
+        start,
+    )  # noqa: F401 - planning API
     from autocode_stage_roles import (
         STAGES,
         V2_STAGE_ROLES,
@@ -869,41 +883,9 @@ PINNED_REVIEWER_MODEL = "openai/gpt-6-sol"
 
 
 def renew_for_revision(state: RunState, stage, limit) -> bool:
-    """One more review of a revision that answered blocking concerns, once per run (#1815).
-
-    Only a run saved under the removed small-brief total applies. Under that total (#1564) a live worker run spent its two calls on two challenges that both had
-    blocking concerns; the Planner revised, and nothing was left to review the revision, so the run stopped for
-    a person when the next step was simply the final review. A limit the person chose (a flag or config.toml)
-    is never raised here."""
-    planning = state.get("planning") or {}
-    reports = planning.get("reports") or {}
-    concerns = ((reports.get("review_plan") or {}).get("report") or {}).get("concerns") or []
-    if (
-        stage != "finalize_plan"
-        or state.get("next_stage") != stage
-        or not planning.get("review_depth_reduced")
-        or planning.get("revision_review_renewals")
-        or planning.get("review_call_limit_origin") == "user_explicit"
-        or (state.get("settings") or {}).get("planning_review_call_limit_origin")
-        or not adaptive.blocking(concerns)
-        or "revise_plan" not in reports
-    ):
-        return False
-    planning.update(
-        review_call_limit=limit + 1,
-        review_call_limit_origin="runner_default",
-        revision_review_renewals=1,
-        revision_review_renewal={
-            "stage": stage,
-            "challenge_output": reports["review_plan"].get("output"),
-            "revision_output": reports["revise_plan"].get("output"),
-            "blocking_ids": [str(concern.get("id")) for concern in adaptive.blocking(concerns)],
-            "from": limit,
-            "to": limit + 1,
-            "at": s.now(),
-        },
-    )
-    return True
+    """Track A1: Never silently renew review_call_limit past the configured cap."""
+    del state, stage, limit
+    return False
 
 
 def review_call_limit(state: RunState):
@@ -1083,9 +1065,10 @@ def stamp_final_token(state: RunState, unresolved) -> None:
         state.get("status") == "RESOLVER_PENDING" and queued.get("scope") == "goal_approval"
     )
     contract = state.get("goal_contract")
+    at_review_cap = remaining_reviews(state, state.get("planning") or {}) == 0
     if (
         isinstance(contract, dict)
-        and not unresolved
+        and (not unresolved or at_review_cap)
         and not (contract.get("body") or {}).get("open_blocking_questions")
         and awaiting_approval
     ):

@@ -2152,21 +2152,15 @@ class ReviewDepthPolicyTests(unittest.TestCase):
             planning.charge(state, "review_plan")
         self.assertIn("PAUSED_PLANNING_BUDGET", str(raised.exception) + getattr(raised.exception, "status", ""))
 
-    def test_an_internal_answer_restart_renews_the_spent_total_once(self):
-        # Live 2026-10-20: the Plan Reviewer's final question was settled by AutoCode, planning restarted,
-        # and the redrafted plan could never be reviewed (2/2 carried); the run waited for a person.
+    def test_an_internal_answer_restart_never_resets_the_spent_total(self):
+        # Track A1: internal restarts never reset plan_review_calls back to 0.
         state = self.state()
         planning.charge(state, "review_plan")
         state["planning"]["plan_review_calls"] = 2
         cycle.internal_answer_restart(state)
         cycle.new_cycle(state)
-        self.assertEqual(0, state["planning"]["plan_review_calls"])
-        self.assertEqual(1, state["planning"]["internal_answer_renewals"])
-        planning.charge(state, "review_plan")
-        planning.charge(state, "finalize_plan")
-        cycle.internal_answer_restart(state)
-        cycle.new_cycle(state)
-        self.assertEqual(2, state["planning"]["plan_review_calls"], "only one renewal per run")
+        self.assertEqual(2, state["planning"]["plan_review_calls"])
+        self.assertEqual(0, state["planning"]["internal_answer_renewals"])
         with self.assertRaises(support.Paused):
             planning.charge(state, "review_plan")
 
@@ -2183,18 +2177,13 @@ class ReviewDepthPolicyTests(unittest.TestCase):
         state["next_stage"] = "finalize_plan"
         return state
 
-    def test_a_revision_answering_blocking_concerns_gets_its_final_review_once(self):
-        # #1815: a live worker run spent 2/2 on two blocking challenges and stopped before the final review.
+    def test_a_spent_revision_never_silently_renews_past_the_cap(self):
+        # Track A1: renew_for_revision is disabled; a spent 2/2 allowance pauses cleanly at the cap.
         state = self.spent_revision()
-        planning.charge(state, "finalize_plan")
-        self.assertEqual((3, 3), (state["planning"]["plan_review_calls"], state["planning"]["review_call_limit"]))
-        self.assertEqual(["C1"], state["planning"]["revision_review_renewal"]["blocking_ids"])
-        cycle.new_cycle(state)
-        state["planning"]["reports"] = self.spent_revision()["planning"]["reports"]
-        state.update(next_stage="finalize_plan")
         with self.assertRaises(support.Paused) as raised:
             planning.charge(state, "finalize_plan")
-        self.assertEqual("PAUSED_PLANNING_BUDGET", raised.exception.status, "only one renewal per run")
+        self.assertEqual("PAUSED_PLANNING_BUDGET", raised.exception.status)
+        self.assertEqual((2, 2), (state["planning"]["plan_review_calls"], planning.review_call_limit(state)))
         self.assertIn("--planning-review-call-limit N", str(raised.exception))
 
     def test_no_renewal_without_blocking_concerns_or_against_the_persons_limit(self):
@@ -2440,56 +2429,25 @@ class InternalAnswerInheritanceTests(unittest.TestCase):
         )
         self.assertEqual([{"id": "C1", "concern": "M1 owns no tests", "blocking": True}], earlier["concerns"])
 
-    def test_a_spent_allowance_is_renewed_once_for_the_redrafts_final_review(self):
+    def test_a_spent_allowance_is_never_silently_renewed_on_internal_restart(self):
+        # Track A1: hard 2-call review cap — internal restarts inherit spent calls without raising the cap.
         state = self.reviewed(calls=2)
         cycle.internal_answer_restart(state)
         cycle.start(state)
         record = state["planning"]
-        self.assertEqual(
-            (2, 3, 1), (record["plan_review_calls"], record["review_call_limit"], record["internal_answer_renewals"])
-        )
-        self.assertEqual({"from": 2, "to": 3}, record["inherited_review"]["renewed"])
-        self.assertEqual("finalize_plan", state["next_stage"])
-        planning.charge(state, "finalize_plan")
-        self.assertEqual(3, record["plan_review_calls"])
-        # A second internal restart with nothing left still stops: one renewal per run.
-        cycle.internal_answer_restart(state)
-        cycle.start(state)
-        self.assertEqual(
-            (3, 3, 1),
-            (
-                state["planning"]["plan_review_calls"],
-                state["planning"]["review_call_limit"],
-                state["planning"]["internal_answer_renewals"],
-            ),
-        )
+        self.assertEqual((2, 2), (record["plan_review_calls"], planning.review_call_limit(state)))
+        self.assertNotIn("renewed", record["inherited_review"])
         self.assertEqual("finalize_plan", state["next_stage"])
         with self.assertRaises(support.Paused) as raised:
             planning.charge(state, "finalize_plan")
         self.assertEqual("PAUSED_PLANNING_BUDGET", raised.exception.status)
 
-    def test_the_renewal_returns_with_the_persons_next_round(self):
-        # Live run 3 of #3977: the person approved the corrected plan, the tool boundary then refused one of
-        # its commands, and the second correction paused asking the person to raise the review limit (#4015).
+    def test_internal_restart_never_renews_even_across_subsequent_user_events(self):
         state = self.reviewed(calls=2)
         state.setdefault("user_events", []).append({"kind": "answer", "actor": "user_cli"})
         cycle.internal_answer_restart(state)
         cycle.start(state)
-        planning.charge(state, "finalize_plan")
-        self.assertEqual((3, 3), (state["planning"]["plan_review_calls"], state["planning"]["review_call_limit"]))
-        state["user_events"].append({"kind": "goal_approval", "actor": "user_cli"})
-        cycle.internal_answer_restart(state)
-        cycle.start(state)
-        record = state["planning"]
-        self.assertEqual(
-            (3, 4, 2), (record["plan_review_calls"], record["review_call_limit"], record["internal_answer_renewals"])
-        )
-        self.assertEqual({"from": 3, "to": 4}, record["inherited_review"]["renewed"])
-        planning.charge(state, "finalize_plan")
-        # Within that round, nothing is renewed again: a round needs the person.
-        state["user_events"].append({"kind": "permission_answer", "actor": "user_cli"})
-        cycle.internal_answer_restart(state)
-        cycle.start(state)
+        self.assertEqual((2, 2), (state["planning"]["plan_review_calls"], planning.review_call_limit(state)))
         with self.assertRaises(support.Paused) as raised:
             planning.charge(state, "finalize_plan")
         self.assertEqual("PAUSED_PLANNING_BUDGET", raised.exception.status)
@@ -2528,14 +2486,14 @@ class InternalAnswerInheritanceTests(unittest.TestCase):
                 self.assertNotIn("inherited_review", state["planning"])
                 self.assertEqual("review_plan", state["next_stage"])
 
-    def test_the_small_brief_total_keeps_its_own_one_time_renewal(self):
+    def test_the_small_brief_total_carries_its_spent_calls_without_renewal(self):
         state = self.reviewed(calls=2)
         state["planning"]["review_depth_reduced"] = True
         self.assertFalse(cycle.inherits_review(state["planning"]))
         cycle.internal_answer_restart(state)
         cycle.new_cycle(state)
         self.assertEqual(
-            (0, 1, {}),
+            (2, 0, {}),
             (
                 state["planning"]["plan_review_calls"],
                 state["planning"]["internal_answer_renewals"],
