@@ -131,20 +131,26 @@ def terminate_process_tree(
     (including reparented orphans still residing in ``pgid``). Verifies process birth time
     before signaling individual PIDs so PID reuse can never signal an unrelated process.
     """
+    # Fail closed: never signal an unverified PID or guess its descendants when neither pgid nor root_birth is verified.
+    if pgid is None and root_birth is None:
+        return ()
     targets: dict[int, tuple[psutil.Process, float]] = {}
 
     def _snapshot_targets() -> None:
+        if root_birth is None:
+            return
+        try:
+            root = psutil.Process(root_pid)
+            r_birth = root.create_time()
+            if r_birth != root_birth:
+                return
+            targets.setdefault(root_pid, (root, r_birth))
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            return
         for child in collect_verified_descendants(root_pid):
             birth = _safe_birth(child)
             if birth is not None:
                 targets.setdefault(child.pid, (child, birth.create_time))
-        try:
-            root = psutil.Process(root_pid)
-            r_birth = root.create_time()
-            if root_birth is None or r_birth == root_birth:
-                targets.setdefault(root_pid, (root, r_birth))
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            pass
 
     _snapshot_targets()
     signaled: set[int] = set()
@@ -309,26 +315,58 @@ def check_codex_sandbox_version(version_output: str) -> tuple[int, int, int]:
 
 
 def check_safe_operational_path(root: Path, path: Path, *, expect_dir: bool = False) -> Path:
-    """Reject path traversal, symlink components, and hard-link aliases under ``root``."""
-    try:
-        relative = path.relative_to(root)
-    except ValueError:
-        raise ValueError(f"operational path {path} escapes root {root}") from None
+    """Reject path traversal, symlink components (including dangling), and hard-link aliases under ``root``."""
+    if ".." in path.parts:
+        raise ValueError(f"operational path {path} must not contain '..' traversal")
+    root_resolved = root.resolve()
+    raw_root = root.absolute()
+    raw_path = path.absolute()
+    relative: Path | None = None
+    for base in (root_resolved, raw_root):
+        try:
+            relative = raw_path.relative_to(base)
+            break
+        except ValueError:
+            continue
+    if relative is None:
+        raise ValueError(f"operational path {path} escapes root {root}")
     if not relative.parts or ".." in relative.parts:
         raise ValueError(f"operational path {path} must be a strict descendant of {root}")
-    current = root
+    current = root_resolved
     for part in relative.parts:
         current = current / part
         if current.is_symlink():
             raise ValueError(f"operational path contains a symlink: {current}")
-    if path.exists():
-        info = path.lstat()
-        if expect_dir:
-            if not stat.S_ISDIR(info.st_mode):
-                raise ValueError(f"operational directory is not a directory: {path}")
-        elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise ValueError(f"operational file must be a regular non-hardlinked file: {path}")
-    return path
+    try:
+        info = current.lstat()
+    except FileNotFoundError:
+        return current
+    if expect_dir:
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f"operational directory is not a directory: {current}")
+    elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError(f"operational file must be a regular non-hardlinked file: {current}")
+    return current
+
+
+def check_safe_report_path(workspace: Path, report_path: Path) -> Path:
+    """Validate an assigned report path (inside or outside ``workspace``) against symlinks and hardlinks."""
+    if ".." in report_path.parts:
+        raise ValueError(f"assigned report path must not contain '..' traversal: {report_path}")
+    ws_resolved = workspace.resolve()
+    ws_raw = workspace.absolute()
+    report_abs = report_path.absolute()
+    if report_abs.is_relative_to(ws_resolved) or report_abs.is_relative_to(ws_raw):
+        return check_safe_operational_path(workspace, report_abs, expect_dir=False)
+    if report_abs.is_symlink():
+        raise ValueError(f"assigned report must not be a symlink: {report_abs}")
+    try:
+        info = report_abs.lstat()
+    except FileNotFoundError:
+        return report_abs
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError(f"assigned report must be a regular non-hardlinked file: {report_abs}")
+    return report_abs
 
 
 def codex_sandbox_args(
@@ -337,17 +375,10 @@ def codex_sandbox_args(
     workspace: Path,
     report_path: Path | None = None,
 ) -> list[str]:
-    """Build safe Codex CLI sandbox arguments, rejecting symlinked/hardlinked artifact paths."""
+    """Build safe Codex CLI sandbox arguments, unconditionally rejecting symlinked/hardlinked report paths."""
     base = ["--ignore-user-config"]
+    if report_path is not None:
+        check_safe_report_path(workspace, report_path)
     if not readonly:
         return [*base, "--sandbox", "workspace-write"]
-    ws_resolved = workspace.resolve()
-    if report_path is not None:
-        report_abs = report_path.absolute()
-        if report_abs.is_relative_to(ws_resolved):
-            check_safe_operational_path(ws_resolved, report_abs, expect_dir=False)
-        elif report_abs.exists():
-            info = report_abs.lstat()
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise ValueError(f"assigned report must be a regular non-hardlinked file: {report_abs}")
     return [*base, "--sandbox", "read-only"]

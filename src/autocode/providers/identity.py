@@ -352,7 +352,7 @@ def account_segment(model: object) -> str | None:
 
 def account_bucket(backend: str, model: str) -> str:
     """Normalized quota account bucket key matching legacy route-pool semantics."""
-    prefix = model.split("/", 1)[0] if "/" in model else ""
+    prefix = model.split("/", 1)[0].strip().lower() if "/" in model else ""
     if prefix in ("xiaomi-token-plan-sgp", "mimo-token-plan"):
         prefix = "xiaomi-token-plan"
     if prefix:

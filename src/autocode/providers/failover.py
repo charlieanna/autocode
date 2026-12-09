@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from .choices import StageChoice, filter_allowed_models
+from .choices import StageChoice, filter_allowed_models, nearest_effort
 from .identity import (
     FINAL_REVIEW_ROLES,
     SINGLE_VENDOR_FAMILIES,
@@ -44,6 +44,7 @@ from .identity import (
     verifiers_for,
 )
 from .protocol import (
+    APPROVED_BACKEND_SPECS,
     BackendRegistry,
     CheckerModelPolicy,
     ProviderBackend,
@@ -588,18 +589,31 @@ def choose_quota_failover(
         if not valid_fn(model, candidate_name):
             attempts.append(FailoverAttempt(candidate_name, model, "skipped", "rejected by route validity check"))
             continue
-        candidate_route = RouteSpec(
-            backend=candidate_name,
-            model=model,
-            reasoning_effort=current_route.reasoning_effort,
-            account=candidate_name,
-            billing="subscription",
-        )
+        cand_spec = next((spec for key, spec in APPROVED_BACKEND_SPECS.items() if key == candidate_name), None)
+        fitted_effort: str | None = current_route.reasoning_effort
+        if cand_spec is not None:
+            if not cand_spec.effort_levels:
+                fitted_effort = None
+            elif current_route.reasoning_effort:
+                fitted_effort = nearest_effort(current_route.reasoning_effort, cand_spec.effort_levels)
         try:
-            if candidate_name != run_backend:
-                status = backend.login_check(workspace)
-                if not status.signed_in:
-                    raise RuntimeError(status.reason or f"{backend.label} is not signed in")
+            status = backend.login_check(workspace)
+            if not status.signed_in:
+                raise RuntimeError(status.reason or f"{backend.label} is not signed in")
+            model_levels_fn = getattr(backend, "model_effort_levels", None)
+            if callable(model_levels_fn):
+                per_model_levels = model_levels_fn(model, workspace)
+                if isinstance(per_model_levels, tuple) and not per_model_levels:
+                    fitted_effort = None
+                elif isinstance(per_model_levels, tuple) and current_route.reasoning_effort:
+                    fitted_effort = nearest_effort(current_route.reasoning_effort, per_model_levels)
+            candidate_route = RouteSpec(
+                backend=candidate_name,
+                model=model,
+                reasoning_effort=fitted_effort,
+                account=candidate_name,
+                billing="subscription",
+            )
             backend.check_route(role, candidate_route, workspace)
             identity = backend.local_settings(workspace) if candidate_name != run_backend else None
         except Exception as error:  # noqa: BLE001 - any launch-check refusal rejects this candidate
@@ -638,10 +652,15 @@ def choose_quota_failover(
         if not valid_fn(cand.model, cand.backend):
             attempts.append(FailoverAttempt(cand.backend, cand.model, "skipped", "rejected by route validity check"))
             continue
+        sub_effort = (
+            nearest_effort(current_route.reasoning_effort, cand.levels)
+            if cand.levels and current_route.reasoning_effort
+            else current_route.reasoning_effort
+        )
         candidate_route = RouteSpec(
             backend=cand.backend,
             model=cand.model,
-            reasoning_effort=current_route.reasoning_effort,
+            reasoning_effort=sub_effort,
             account=cand.account,
             billing=cand.billing,
         )

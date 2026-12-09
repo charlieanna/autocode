@@ -17,6 +17,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -25,9 +26,16 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from .custody import ProcessReceipt, check_codex_sandbox_version, codex_sandbox_args, run_managed_command
+from .custody import (
+    ProcessReceipt,
+    check_codex_sandbox_version,
+    check_safe_report_path,
+    codex_sandbox_args,
+    run_managed_command,
+)
 from .env import (
     DENY_GIT_HISTORY_COMMANDS,
+    FORBIDDEN_BILLING_ENV,
     PUBLISH_GUARD_COMMANDS,
     bash_publish_denials,
     check_forbidden_billing_env,
@@ -78,7 +86,19 @@ _AGY_TIER_RANK: dict[str, int] = {
 }
 _GEMINI_PRO_RE = re.compile(r"^gemini-(\d+(?:\.\d+)*)-pro(?:-preview[\w.-]*)?$")
 _GEMINI_GEN_RE = re.compile(r"^gemini-(\d+(?:\.\d+)*)-")
+_FENCED_JSON_RE = re.compile(r"\A```[A-Za-z0-9_-]*\s*\n(.*?)\n```\Z", re.DOTALL)
 _CHECKING_ROLES: tuple[str, ...] = ("plan_reviewer", "tester", "completion", "verifier")
+_AGY_READONLY_WRITE_TOOLS: tuple[str, ...] = (
+    "write_file(*)",
+    "edit_file(*)",
+    "write_to_file(*)",
+    "replace_file_content(*)",
+    "multi_replace_file_content(*)",
+    "sed_file(*)",
+    "notebook_edit(*)",
+)
+_CLAUDE_READONLY_TOOLS: tuple[str, ...] = ("Edit", "Write", "NotebookEdit")
+_CLAUDE_SUBSCRIPTION_METHODS: frozenset[str] = frozenset({"claude.ai", "oauth_token", "claude_subscription"})
 
 # Declared Codex ChatGPT subscription auth route (matching tools/providers/configs/codex.toml).
 CODEX_AUTH_ROUTE = AuthRouteSpec(
@@ -172,6 +192,29 @@ def _non_neg_int(value: object) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
 
+def _finite_float(value: object) -> float | None:
+    if type(value) is bool or not isinstance(value, (int, float)):
+        return None
+    out = float(value)
+    return out if math.isfinite(out) else None
+
+
+def _unwrap_fenced_json(text: str) -> str:
+    stripped = text.strip()
+    match = _FENCED_JSON_RE.match(stripped)
+    if not match:
+        return stripped
+    inner = match.group(1).strip()
+    if inner.startswith("{"):
+        try:
+            parsed = json.loads(inner)
+        except ValueError:
+            return stripped
+        if isinstance(parsed, dict):
+            return inner
+    return stripped
+
+
 def sanitize_gemini_schema(node: Any) -> Any:
     """Strip empty-string ``enum`` values for Gemini's function-declaration schema validator."""
     if isinstance(node, list):
@@ -212,6 +255,20 @@ def parse_jsonl_usage(text: str) -> tuple[int, int, int, float | None]:
     output_tokens = 0
     cached_tokens = 0
     cost_total: float | None = None
+
+    # Track Claude terminal result vs intermediate assistant usage separately so terminal usage wins (no double count).
+    claude_terminal: tuple[int, int, int] | None = None
+    claude_assistant_in = 0
+    claude_assistant_out = 0
+    claude_assistant_cache = 0
+    saw_claude_assistant = False
+
+    def _claude_usage_tuple(usage: Mapping[str, Any]) -> tuple[int, int, int]:
+        fresh = _non_neg_int(usage.get("input_tokens")) or 0
+        cache_create = _non_neg_int(usage.get("cache_creation_input_tokens")) or 0
+        cache_read = _non_neg_int(usage.get("cache_read_input_tokens")) or 0
+        out = _non_neg_int(usage.get("output_tokens")) or 0
+        return fresh + cache_create + cache_read, out, cache_read
 
     for line in (text or "").splitlines():
         line = line.strip()
@@ -268,30 +325,64 @@ def parse_jsonl_usage(text: str) -> tuple[int, int, int, float | None]:
                     output_tokens += out_tok
                 if cache_tok is not None:
                     cached_tokens += cache_tok
-            part_cost = part.get("cost")
-            if isinstance(part_cost, (int, float)):
-                cost_total = float(part_cost) if cost_total is None else cost_total + float(part_cost)
+            part_cost = _finite_float(part.get("cost"))
+            if part_cost is not None:
+                cost_total = part_cost if cost_total is None else cost_total + part_cost
             continue
 
-        # 4. Codex / Claude (`{"usage": {"input_tokens": ..., "output_tokens": ..., "cached_input_tokens"|"cache_read_input_tokens": ...}}`).
+        # 4. Claude Code (`type == "assistant"` nested `message.usage` vs terminal `type == "result"` `usage`).
+        kind = obj.get("type")
+        if kind == "assistant":
+            msg = obj.get("message")
+            msg_usage = msg.get("usage") if isinstance(msg, dict) else obj.get("usage")
+            if isinstance(msg_usage, dict):
+                c_in, c_out, c_cache = _claude_usage_tuple(msg_usage)
+                claude_assistant_in += c_in
+                claude_assistant_out += c_out
+                claude_assistant_cache += c_cache
+                saw_claude_assistant = True
+            continue
+        if kind == "result" and isinstance(obj.get("usage"), dict):
+            claude_terminal = _claude_usage_tuple(obj["usage"])
+            cost_val = _finite_float(obj.get("total_cost_usd"))
+            if cost_val is None:
+                cost_val = _finite_float(obj.get("cost_usd"))
+            if cost_val is not None:
+                cost_total = cost_val
+            continue
+
+        # 5. Codex / generic usage row (`{"usage": {"input_tokens": ..., "output_tokens": ..., "cached_input_tokens": ...}}`).
         usage = obj.get("usage")
         if isinstance(usage, dict):
-            in_tok = _non_neg_int(usage.get("input_tokens"))
-            out_tok = _non_neg_int(usage.get("output_tokens"))
-            cache_tok = _non_neg_int(usage.get("cached_input_tokens"))
-            if cache_tok is None:
-                cache_tok = _non_neg_int(usage.get("cache_read_input_tokens"))
-            if in_tok is not None:
-                input_tokens += in_tok
-            if out_tok is not None:
-                output_tokens += out_tok
-            if cache_tok is not None:
-                cached_tokens += cache_tok
-        cost = obj.get("total_cost_usd")
-        if cost is None:
-            cost = obj.get("cost_usd")
-        if isinstance(cost, (int, float)):
-            cost_total = float(cost) if cost_total is None else cost_total + float(cost)
+            if "cache_read_input_tokens" in usage or "cache_creation_input_tokens" in usage:
+                c_in, c_out, c_cache = _claude_usage_tuple(usage)
+                input_tokens += c_in
+                output_tokens += c_out
+                cached_tokens += c_cache
+            else:
+                in_tok = _non_neg_int(usage.get("input_tokens"))
+                out_tok = _non_neg_int(usage.get("output_tokens"))
+                cache_tok = _non_neg_int(usage.get("cached_input_tokens"))
+                if in_tok is not None:
+                    input_tokens += in_tok
+                if out_tok is not None:
+                    output_tokens += out_tok
+                if cache_tok is not None:
+                    cached_tokens += cache_tok
+        cost_val = _finite_float(obj.get("total_cost_usd"))
+        if cost_val is None:
+            cost_val = _finite_float(obj.get("cost_usd"))
+        if cost_val is not None:
+            cost_total = cost_val if cost_total is None else cost_total + cost_val
+
+    if claude_terminal is not None:
+        input_tokens += claude_terminal[0]
+        output_tokens += claude_terminal[1]
+        cached_tokens += claude_terminal[2]
+    elif saw_claude_assistant:
+        input_tokens += claude_assistant_in
+        output_tokens += claude_assistant_out
+        cached_tokens += claude_assistant_cache
     return input_tokens, output_tokens, cached_tokens, cost_total
 
 
@@ -318,10 +409,14 @@ def extract_stream_outcome(text: str) -> tuple[str, str]:
         ev = obj.get("event")
         if ev == "step_update":
             upd = obj.get("step_update")
-            if isinstance(upd, dict) and upd.get("step_type") == "agent_response":
-                delta = upd.get("text_delta")
-                if isinstance(delta, str) and delta:
-                    agy_deltas.append(delta)
+            if isinstance(upd, dict):
+                step_type = upd.get("step_type")
+                if step_type == "tool":
+                    agy_deltas.clear()
+                elif step_type == "agent_response":
+                    delta = upd.get("text_delta")
+                    if isinstance(delta, str) and delta:
+                        agy_deltas.append(delta)
             continue
         if ev == "result" and isinstance(obj.get("result"), dict):
             res = obj["result"]
@@ -361,6 +456,10 @@ def extract_stream_outcome(text: str) -> tuple[str, str]:
             err_msg = obj.get("message") or obj.get("error")
             if err_msg:
                 stream_error = str(err_msg)
+        # Clear pre-tool commentary buffers so multi-step narration never bleeds into final output.
+        elif kind in ("tool_use", "tool_call"):
+            gemini_chunks.clear()
+            opencode_chunks.clear()
         # Claude Code (`type == "result"` with `structured_output` or `result`).
         elif kind == "result":
             if obj.get("is_error") is True:
@@ -390,7 +489,7 @@ def extract_stream_outcome(text: str) -> tuple[str, str]:
             final_text = "".join(gemini_chunks).strip()
         elif opencode_chunks:
             final_text = "".join(opencode_chunks).strip()
-    return final_text, stream_error
+    return _unwrap_fenced_json(final_text), stream_error
 
 
 class CLIBackendBase:
@@ -456,8 +555,9 @@ class CLIBackendBase:
             raise RuntimeError(f"{self.label} CLI ({exe}) is not installed on PATH")
         return found
 
-    def check_forbidden_env(self) -> None:
+    def check_forbidden_env(self, workspace: Path | None = None) -> None:
         """Fail closed if pay-per-token API keys or endpoint overrides would hijack a subscription login."""
+        del workspace
         present = check_forbidden_billing_env(self.name, self.raw_env())
         if present:
             raise RuntimeError(
@@ -495,7 +595,7 @@ class CLIBackendBase:
         return {"backend": self.name, "configured": self.configured}
 
     def local_settings(self, workspace: Path | None = None) -> TransportIdentity:
-        self.check_forbidden_env()
+        self.check_forbidden_env(workspace)
         exe = self.resolve_executable()
         version = self.probe_version(workspace)
         return TransportIdentity(
@@ -513,6 +613,11 @@ class CLIBackendBase:
         """Format ``request.prompt`` for this CLI's stdin protocol."""
         return request.prompt
 
+    def _execution_env(self, request: RunRequest) -> dict[str, str]:
+        """Scrubbed execution environment for ``request`` (subclasses may layer policy config)."""
+        del request
+        return self.child_env()
+
     def _prepare_execution(self, request: RunRequest, temp_dir: Path) -> list[str]:
         """Build argv and stage any per-invocation temporary policy/schema files inside ``temp_dir``."""
         del temp_dir
@@ -520,14 +625,16 @@ class CLIBackendBase:
 
     def run(self, request: RunRequest) -> RunResult:
         """Execute ``request`` under strict env scrubbing & process-group custody."""
-        self.check_forbidden_env()
+        self.check_forbidden_env(request.workspace)
+        if request.report_path is not None:
+            check_safe_report_path(request.workspace, request.report_path)
         self.check_route(request.role, request.route, request.workspace)
         with tempfile.TemporaryDirectory(prefix=f"autocode-{self.name}-") as tmp_str:
             cmd = self._prepare_execution(request, Path(tmp_str))
             receipt = run_managed_command(
                 cmd,
                 cwd=request.workspace,
-                env=self.child_env(),
+                env=self._execution_env(request),
                 stdin_text=self.format_stdin(request),
                 timeout_seconds=request.timeout_seconds,
             )
@@ -578,6 +685,40 @@ class ClaudeBackend(CLIBackendBase):
     def __init__(self, *, env: Mapping[str, str] | None = None, executable_override: str | None = None) -> None:
         super().__init__("claude", env=env, executable_override=executable_override)
 
+    def child_env(self) -> dict[str, str]:
+        return scrub_env(self.raw_env(), extra_strip=("CLAUDE_CODE_SESSION_ID",))
+
+    def check_forbidden_env(self, workspace: Path | None = None) -> None:
+        super().check_forbidden_env(workspace)
+        if workspace is None:
+            return
+        claude_forbidden = set(FORBIDDEN_BILLING_ENV.get("claude", ()))
+        for name in ("settings.json", "settings.local.json"):
+            settings_path = workspace / ".claude" / name
+            if not settings_path.is_file():
+                continue
+            try:
+                data = json.loads(settings_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            helper = data.get("apiKeyHelper")
+            if isinstance(helper, str) and helper.strip():
+                raise RuntimeError(
+                    f"Claude Code workspace settings ({settings_path}) sets apiKeyHelper; "
+                    "AutoCode requires a first-party subscription login. No provider request was launched."
+                )
+            env_map = data.get("env")
+            if isinstance(env_map, dict):
+                normalized_env = {str(k): str(v) for k, v in env_map.items() if isinstance(v, (str, int, float, bool))}
+                bad = [var for var in check_forbidden_billing_env("claude", normalized_env) if var in claude_forbidden]
+                if bad:
+                    raise RuntimeError(
+                        f"Claude Code workspace settings ({settings_path}) sets forbidden billing env "
+                        f"{', '.join(bad)}; no provider request was launched."
+                    )
+
     def _policy_fingerprint(self, workspace: Path | None = None) -> Mapping[str, object]:
         project_sha: str | None = None
         if workspace is not None:
@@ -591,11 +732,12 @@ class ClaudeBackend(CLIBackendBase):
             "backend": self.name,
             "tools": self.TOOLS,
             "disallowed_publish": list(claude_disallowed_publish_rules()),
+            "readonly_disallowed": list(_CLAUDE_READONLY_TOOLS),
             "project_settings_sha256": project_sha,
         }
 
     def login_check(self, workspace: Path | None = None) -> LoginStatus:
-        self.check_forbidden_env()
+        self.check_forbidden_env(workspace)
         self.probe_version(workspace)
         receipt = self._run_probe(["auth", "status", "--json"], workspace=workspace)
         if receipt.timed_out:
@@ -608,15 +750,20 @@ class ClaudeBackend(CLIBackendBase):
             hint = withheld_credential_hint(withheld_env_names(self.raw_env()))
             detail = "Claude Code is not logged in (claude auth status --json)"
             return LoginStatus(signed_in=False, reason=f"{detail}. {hint}".strip())
-        auth_method = str(payload.get("authMethod") or "").lower()
-        api_provider = str(payload.get("apiProvider") or "").lower()
-        if "api" in auth_method or api_provider in ("bedrock", "vertex", "foundry"):
+        auth_method = str(payload.get("authMethod") or "").strip().lower()
+        api_provider = str(payload.get("apiProvider") or "").strip().lower()
+        api_key_source = str(payload.get("apiKeySource") or "").strip().lower()
+        if (
+            (api_provider and api_provider != "firstparty")
+            or (auth_method not in _CLAUDE_SUBSCRIPTION_METHODS)
+            or (api_key_source not in ("", "none"))
+        ):
             return LoginStatus(
                 signed_in=False,
                 billing="pay per token",
                 reason=(
-                    f"Claude Code is authenticated via {auth_method or api_provider} (pay per token); "
-                    "AutoCode requires a Claude subscription login"
+                    f"Claude Code auth is not a first-party subscription login "
+                    f"(authMethod={auth_method!r}, apiProvider={api_provider!r}, apiKeySource={api_key_source!r})"
                 ),
             )
         return LoginStatus(
@@ -627,7 +774,10 @@ class ClaudeBackend(CLIBackendBase):
         )
 
     def check_route(self, role: str, route: RouteSpec, workspace: Path | None = None) -> None:
-        self.check_forbidden_env()
+        self.check_forbidden_env(workspace)
+        status = self.login_check(workspace)
+        if not status.signed_in:
+            raise RuntimeError(status.reason or "Claude Code is not signed in with a subscription account")
         if route.model not in self.spec.listed_models:
             raise RuntimeError(
                 f"Claude Code does not serve model {route.model!r}; allowed: {', '.join(self.spec.listed_models)}"
@@ -640,6 +790,9 @@ class ClaudeBackend(CLIBackendBase):
 
     def build_command(self, request: RunRequest) -> list[str]:
         exe = self.resolve_executable()
+        disallowed = list(claude_disallowed_publish_rules(include_git_history=True))
+        if request.readonly:
+            disallowed.extend(_CLAUDE_READONLY_TOOLS)
         cmd = [
             exe,
             "-p",
@@ -648,17 +801,30 @@ class ClaudeBackend(CLIBackendBase):
             "--output-format",
             "stream-json",
             "--verbose",
+            "--setting-sources",
+            "project",
+            "--strict-mcp-config",
+            "--disable-slash-commands",
             "--tools",
             self.TOOLS,
             "--permission-mode",
             "plan" if request.readonly else "acceptEdits",
             "--disallowedTools",
-            ",".join(claude_disallowed_publish_rules(include_git_history=True)),
+            ",".join(disallowed),
         ]
         if request.route.reasoning_effort:
             cmd.extend(["--effort", request.route.reasoning_effort])
         if request.schema_path is not None:
-            cmd.extend(["--json-schema", str(request.schema_path)])
+            schema_arg = str(request.schema_path)
+            if request.schema_path.is_file():
+                try:
+                    raw_schema = json.loads(request.schema_path.read_text(encoding="utf-8"))
+                    if isinstance(raw_schema, dict):
+                        cleaned = {k: v for k, v in raw_schema.items() if not str(k).startswith("x-")}
+                        schema_arg = json.dumps(cleaned, separators=(",", ":"))
+                except (OSError, ValueError):
+                    pass
+            cmd.extend(["--json-schema", schema_arg])
         return cmd
 
 
@@ -765,8 +931,8 @@ class AgyBackend(CLIBackendBase):
         raw = self.raw_env()
         return Path(raw.get("HOME") or str(Path.home())) / ".gemini" / "antigravity-cli"
 
-    def check_forbidden_env(self) -> None:
-        super().check_forbidden_env()
+    def check_forbidden_env(self, workspace: Path | None = None) -> None:
+        super().check_forbidden_env(workspace)
         settings_path = self._agy_home() / "settings.json"
         if settings_path.is_file():
             try:
@@ -896,8 +1062,12 @@ class AgyBackend(CLIBackendBase):
         builder = self.generation(self.spec.default_models["builder"])
         return mine is not None and builder is not None and mine < builder
 
+    def model_effort_levels(self, model: str, workspace: Path | None = None) -> tuple[str, ...]:
+        """Per-model effort levels published by ``agy models`` for ``model``."""
+        return self.available_models(workspace).get(model, ())
+
     def check_route(self, role: str, route: RouteSpec, workspace: Path | None = None) -> None:
-        self.check_forbidden_env()
+        self.check_forbidden_env(workspace)
         models = self.available_models(workspace)
         if route.model not in models:
             raise RuntimeError(f"Antigravity CLI does not serve model {route.model!r}")
@@ -910,7 +1080,7 @@ class AgyBackend(CLIBackendBase):
         commands = [*DENY_GIT_HISTORY_COMMANDS, *PUBLISH_GUARD_COMMANDS]
         deny: list[str] = ["mcp(*)", *(f"command({cmd})" for cmd in commands)]
         if readonly:
-            deny.append("write_file(*)")
+            deny.extend(_AGY_READONLY_WRITE_TOOLS)
         return {
             "toolPermission": "always-proceed",
             "disableSlashCommands": True,
@@ -1034,6 +1204,43 @@ class GeminiBackend(CLIBackendBase):
         if route.model not in status.models:
             raise RuntimeError(f"Gemini CLI does not serve model {route.model!r}")
 
+    @staticmethod
+    def policy_toml(readonly: bool) -> str:
+        """Per-session TOML policy denying git history, publish commands, and (if readonly) file edits."""
+        lines: list[str] = []
+        for cmd in (*DENY_GIT_HISTORY_COMMANDS, *PUBLISH_GUARD_COMMANDS):
+            escaped = cmd.replace("\\", "\\\\").replace('"', '\\"')
+            lines.extend(
+                [
+                    "[[rule]]",
+                    'toolName = "run_shell_command"',
+                    f'commandPrefix = "{escaped}"',
+                    'decision = "deny"',
+                    "priority = 100",
+                    "",
+                ]
+            )
+        if readonly:
+            for tool in ("write_file", "replace"):
+                lines.extend(
+                    [
+                        "[[rule]]",
+                        f'toolName = "{tool}"',
+                        'decision = "deny"',
+                        "priority = 100",
+                        "",
+                    ]
+                )
+        return "\n".join(lines)
+
+    def _policy_fingerprint(self, workspace: Path | None = None) -> Mapping[str, object]:
+        del workspace
+        return {
+            "backend": self.name,
+            "policy_ro_sha256": hashlib.sha256(self.policy_toml(True).encode("utf-8")).hexdigest(),
+            "policy_rw_sha256": hashlib.sha256(self.policy_toml(False).encode("utf-8")).hexdigest(),
+        }
+
     def child_env(self) -> dict[str, str]:
         env = scrub_env(
             self.raw_env(),
@@ -1060,6 +1267,13 @@ class GeminiBackend(CLIBackendBase):
             "--approval-mode",
             "plan" if request.readonly else "yolo",
         ]
+
+    def _prepare_execution(self, request: RunRequest, temp_dir: Path) -> list[str]:
+        cmd = self.build_command(request)
+        policy_path = temp_dir / "gemini-policy.toml"
+        policy_path.write_text(self.policy_toml(request.readonly), encoding="utf-8")
+        cmd.extend(["--policy", str(policy_path)])
+        return cmd
 
 
 class OpenCodeBackend(CLIBackendBase):
@@ -1146,14 +1360,51 @@ class OpenCodeBackend(CLIBackendBase):
         """Return strictly ``billing == 'subscription'`` connected OpenCode routes (never pay-per-token)."""
         return [cand for cand in self.discover_routes(workspace) if cand.billing == "subscription"]
 
+    def _execution_env(self, request: RunRequest) -> dict[str, str]:
+        env = self.child_env()
+        bash_rules: dict[str, str] = {
+            "*": "allow",
+            **bash_publish_denials(),
+            **{f"{cmd}*": "deny" for cmd in DENY_GIT_HISTORY_COMMANDS},
+        }
+        perms: dict[str, object] = {"bash": bash_rules}
+        if request.readonly:
+            perms.update({"edit": "deny", "write": "deny", "patch": "deny"})
+        existing: dict[str, object] = {}
+        raw_cfg = env.get("OPENCODE_CONFIG_CONTENT")
+        if raw_cfg:
+            try:
+                parsed = json.loads(raw_cfg)
+                if isinstance(parsed, dict):
+                    existing = dict(parsed)
+            except ValueError:
+                pass
+        existing["permission"] = perms
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps(existing, separators=(",", ":"))
+        return env
+
     def check_route(self, role: str, route: RouteSpec, workspace: Path | None = None) -> None:
         models = self.available_models(workspace)
         if route.model not in models:
             raise RuntimeError(f"OpenCode does not list model {route.model!r}")
-        if route.model.lower().startswith("openai/"):
-            logins = [mode for name, mode in self.auth_logins(workspace) if name == "OpenAI"]
-            if len(set(logins)) != 1 or logins[0] not in ("oauth", "api"):
+        prefix = route.model.split("/", 1)[0].lower() + "/" if "/" in route.model else ""
+        logins = self.auth_logins(workspace)
+        if prefix == "openai/":
+            openai_modes = [mode for name, mode in logins if name == "OpenAI"]
+            if len(set(openai_modes)) != 1 or openai_modes[0] not in ("oauth", "api"):
                 raise RuntimeError("OpenCode OpenAI models require an unambiguous oauth or api connection")
+            return
+        matched_names = [name for name, (pfx, _kind) in OPENCODE_LOGIN_PREFIXES.items() if pfx == prefix]
+        if matched_names:
+            connected = {name for name, _mode in logins}
+            if not any(name in connected for name in matched_names):
+                raise RuntimeError(
+                    f"OpenCode route {route.model!r} requires a connected {' or '.join(matched_names)} login"
+                )
+        elif prefix:
+            connected_norm = {name.lower().replace(" ", "-") + "/" for name, _mode in logins}
+            if prefix not in connected_norm:
+                raise RuntimeError(f"OpenCode route {route.model!r} has no connected login in `opencode auth list`")
 
     def build_command(self, request: RunRequest) -> list[str]:
         exe = self.resolve_executable()
@@ -1246,8 +1497,31 @@ class KiloBackend(CLIBackendBase):
         """Return strictly ``billing == 'subscription'`` connected Kilo routes (never Kilo Gateway/API)."""
         return [cand for cand in self.discover_routes(workspace) if cand.billing == "subscription"]
 
+    def _execution_env(self, request: RunRequest) -> dict[str, str]:
+        env = self.child_env()
+        bash_rules: dict[str, str] = {
+            "*": "allow",
+            **bash_publish_denials(),
+            **{f"{cmd}*": "deny" for cmd in DENY_GIT_HISTORY_COMMANDS},
+        }
+        perms: dict[str, object] = {"bash": bash_rules}
+        if request.readonly:
+            perms.update({"edit": "deny", "write": "deny", "patch": "deny"})
+        existing: dict[str, object] = {}
+        raw_cfg = env.get("KILO_CONFIG_CONTENT")
+        if raw_cfg:
+            try:
+                parsed = json.loads(raw_cfg)
+                if isinstance(parsed, dict):
+                    existing = dict(parsed)
+            except ValueError:
+                pass
+        existing["permission"] = perms
+        env["KILO_CONFIG_CONTENT"] = json.dumps(existing, separators=(",", ":"))
+        return env
+
     def check_route(self, role: str, route: RouteSpec, workspace: Path | None = None) -> None:
-        self.check_forbidden_env()
+        self.check_forbidden_env(workspace)
         models = self.available_models(workspace)
         if route.model not in models:
             raise RuntimeError(f"Kilo does not list model {route.model!r}")
@@ -1259,6 +1533,7 @@ class KiloBackend(CLIBackendBase):
                         f"Kilo route {route.model!r} requires {auth_route.name} ({auth_route.describe_expected()})"
                     )
                 return
+        raise RuntimeError(f"Kilo route {route.model!r} has no declared/connected auth route")
 
     def build_command(self, request: RunRequest) -> list[str]:
         exe = self.resolve_executable()

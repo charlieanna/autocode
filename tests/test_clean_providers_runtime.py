@@ -534,7 +534,7 @@ print(json.dumps({"type": "step_finish", "usage": {"input_tokens": 60, "output_t
         self.assertTrue(any("Bash(git push:*)" in part for part in cmd_claude))
         res_claude = claude.run(req_claude)
         self.assertEqual(0, res_claude.exit_code)
-        self.assertEqual((120, 45, 30), (res_claude.input_tokens, res_claude.output_tokens, res_claude.cached_tokens))
+        self.assertEqual((150, 45, 30), (res_claude.input_tokens, res_claude.output_tokens, res_claude.cached_tokens))
         self.assertAlmostEqual(0.012, res_claude.cost_usd or 0.0)
         self.assertFalse(res_claude.quota_exceeded)
 
@@ -879,6 +879,211 @@ print(json.dumps({"type": "step_finish", "usage": {"input_tokens": 60, "output_t
         )
         self.assertEqual((150, 40, 50, 0.02), p.parse_jsonl_usage(oc_stream))
         self.assertEqual(("done", ""), p.extract_stream_outcome(oc_stream))
+
+    def test_audit_findings_1_to_5_security_custody_wire_usage_and_failover(self) -> None:
+        """Discriminating regression tests for Track B1 Audit Findings 1-5 (AC1-AC5)."""
+        p = _PROVIDERS
+        assert p is not None
+
+        # === AC1: Claude billing env toggles, atomic GIT_CONFIG_* headers, workspace settings & login_check in check_route ===
+        self.assertEqual(
+            ["ANTHROPIC_BASE_URL"],
+            p.check_forbidden_billing_env("claude", {"ANTHROPIC_BASE_URL": "https://proxy.example"}),
+        )
+        self.assertEqual(
+            ["CLAUDE_CODE_USE_GATEWAY"], p.check_forbidden_billing_env("claude", {"CLAUDE_CODE_USE_GATEWAY": "1"})
+        )
+        self.assertEqual(
+            ["CLAUDE_CODE_OAUTH_TOKEN"], p.check_forbidden_billing_env("claude", {"CLAUDE_CODE_OAUTH_TOKEN": "tok"})
+        )
+        # Disabled toggles ("0", "false") must NOT falsely block subscription logins.
+        self.assertEqual(
+            [],
+            p.check_forbidden_billing_env(
+                "claude", {"CLAUDE_CODE_USE_BEDROCK": "0", "CLAUDE_CODE_USE_VERTEX": "false"}
+            ),
+        )
+        # GIT_CONFIG_* Bearer/Basic/http.extraheader secret withheld atomically even when partial key opted in!
+        git_env = {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "http.extraheader",
+            "GIT_CONFIG_VALUE_0": "Authorization: Bearer secret-tok",
+            "AUTOCODE_PASS_ENV": "GIT_CONFIG_COUNT",
+        }
+        scrubbed_partial = p.scrub_env(git_env)
+        for k in ("GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"):
+            self.assertNotIn(k, scrubbed_partial)
+        # Workspace .claude/settings.json apiKeyHelper fails closed before launch.
+        bad_ws = self.root / "bad_claude_ws"
+        (bad_ws / ".claude").mkdir(parents=True)
+        (bad_ws / ".claude" / "settings.json").write_text('{"apiKeyHelper": "/bin/echo sk-bad"}', encoding="utf-8")
+        claude_ok = p.ClaudeBackend(env=self.base_env)
+        with self.assertRaisesRegex(RuntimeError, "apiKeyHelper"):
+            claude_ok.check_route("plan_reviewer", p.RouteSpec("claude", "claude-fable-5-2", "high"), bad_ws)
+        # ClaudeBackend.check_route calls login_check(workspace), rejecting API-key login before launch!
+        claude_api = p.ClaudeBackend(env={**self.base_env, "SHIM_CLAUDE_MODE": "api"})
+        with self.assertRaises(RuntimeError):
+            claude_api.check_route("plan_reviewer", p.RouteSpec("claude", "claude-fable-5-2", "high"), self.ws)
+
+        # === AC2: terminate_process_tree fail-closed without pgid/root_birth + dangling symlink & rw report_path checks ===
+        self.assertEqual((), p.terminate_process_tree(os.getpid(), pgid=None, root_birth=None))
+        dangling = self.ws / "dangling-report.json"
+        dangling.symlink_to(self.root / "nonexistent-target.json")
+        # Both readonly=True and readonly=False reject dangling symlink report_path!
+        with self.assertRaises(ValueError):
+            p.codex_sandbox_args(readonly=False, workspace=self.ws, report_path=dangling)
+        with self.assertRaises(ValueError):
+            p.codex_sandbox_args(readonly=True, workspace=self.ws, report_path=dangling)
+        # Symlinked workspace alias resolves cleanly for legitimate descendant report.
+        ws_alias = self.root / "ws-alias"
+        ws_alias.symlink_to(self.ws)
+        good_desc = ws_alias / "ok-report.json"
+        self.assertEqual(
+            ["--ignore-user-config", "--sandbox", "workspace-write"],
+            p.codex_sandbox_args(readonly=False, workspace=ws_alias, report_path=good_desc),
+        )
+        # Hardlinked report file rejected in CLIBackendBase.run before launch.
+        orig = self.ws / "orig.txt"
+        orig.write_text("x", encoding="utf-8")
+        hardlink = self.ws / "hardlink.json"
+        os.link(orig, hardlink)
+        with self.assertRaises(ValueError):
+            claude_ok.run(
+                p.RunRequest(
+                    role="plan_reviewer",
+                    route=p.RouteSpec("claude", "claude-fable-5-2", "high"),
+                    workspace=self.ws,
+                    prompt="hi",
+                    report_path=hardlink,
+                    readonly=True,
+                )
+            )
+
+        # === AC3: Claude inline JSON schema + readonly Edit/Write lockout + Agy sibling edit tools + Gemini policy + OpenCode/Kilo config & auth ===
+        schema_file = self.root / "schema.json"
+        schema_file.write_text(json.dumps({"type": "object", "x-internal": 1, "properties": {}}), encoding="utf-8")
+        claude_env_sess = p.ClaudeBackend(env={**self.base_env, "CLAUDE_CODE_SESSION_ID": "sess-leak"})
+        self.assertNotIn("CLAUDE_CODE_SESSION_ID", claude_env_sess.child_env())
+        claude_cmd = claude_env_sess.build_command(
+            p.RunRequest(
+                role="plan_reviewer",
+                route=p.RouteSpec("claude", "claude-fable-5-2", "high"),
+                workspace=self.ws,
+                prompt="hi",
+                schema_path=schema_file,
+                readonly=True,
+            )
+        )
+        self.assertIn("--setting-sources", claude_cmd)
+        self.assertIn("--strict-mcp-config", claude_cmd)
+        self.assertIn("--disable-slash-commands", claude_cmd)
+        disallowed_str = claude_cmd[claude_cmd.index("--disallowedTools") + 1]
+        for tool_name in ("Edit", "Write", "NotebookEdit"):
+            self.assertIn(tool_name, disallowed_str)
+        inline_schema = json.loads(claude_cmd[claude_cmd.index("--json-schema") + 1])
+        self.assertNotIn("x-internal", inline_schema)
+
+        agy_ro_deny = p.AgyBackend.policy_settings(readonly=True)["permissions"]["deny"]
+        for tool in (
+            "write_file(*)",
+            "edit_file(*)",
+            "replace_file_content(*)",
+            "multi_replace_file_content(*)",
+            "sed_file(*)",
+            "notebook_edit(*)",
+        ):
+            self.assertIn(tool, agy_ro_deny)
+
+        gem = p.GeminiBackend(env=self.base_env)
+        self.assertIn('toolName = "write_file"', gem.policy_toml(readonly=True))
+        self.assertNotIn('toolName = "write_file"', gem.policy_toml(readonly=False))
+
+        oc = p.OpenCodeBackend(env=self.base_env)
+        oc_ro_env = oc._execution_env(
+            p.RunRequest(
+                "plan_reviewer", p.RouteSpec("opencode", "zai-coding-plan/glm-5.3"), self.ws, "hi", readonly=True
+            )
+        )
+        oc_cfg = json.loads(oc_ro_env["OPENCODE_CONFIG_CONTENT"])
+        self.assertEqual("deny", oc_cfg["permission"]["edit"])
+        self.assertEqual("deny", oc_cfg["permission"]["bash"]["git push*"])
+        # OpenCode refuses model whose prefix has no connected auth entry (google/ not in default multi auth list).
+        with self.assertRaisesRegex(RuntimeError, "no connected login"):
+            oc.check_route("plan_reviewer", p.RouteSpec("opencode", "google/gemini-3.5-pro"), self.ws)
+
+        # === AC4: Multi-step commentary cleared on tool call, fenced JSON unwrapped, bool/NaN cost rejected, Claude terminal usage preferred ===
+        multi_agy = "\n".join(
+            [
+                json.dumps(
+                    {
+                        "event": "step_update",
+                        "step_update": {"step_type": "agent_response", "text_delta": "Let me check... "},
+                    }
+                ),
+                json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "name": "read_file"}}),
+                json.dumps(
+                    {
+                        "event": "step_update",
+                        "step_update": {"step_type": "agent_response", "text_delta": '```json\n{"ok": true}\n```'},
+                    }
+                ),
+            ]
+        )
+        text_out, err_out = p.extract_stream_outcome(multi_agy)
+        self.assertEqual("", err_out)
+        self.assertEqual({"ok": True}, json.loads(text_out))
+
+        claude_double = "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {"usage": {"input_tokens": 50, "output_tokens": 10, "cache_read_input_tokens": 20}},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "result",
+                        "usage": {
+                            "input_tokens": 100,
+                            "cache_creation_input_tokens": 15,
+                            "cache_read_input_tokens": 60,
+                            "output_tokens": 25,
+                        },
+                        "total_cost_usd": True,
+                    }
+                ),
+            ]
+        )
+        in_t, out_t, cache_t, cost_t = p.parse_jsonl_usage(claude_double)
+        self.assertEqual((175, 25, 60), (in_t, out_t, cache_t))
+        self.assertIsNone(cost_t)
+
+        # === AC5: Effort fitting on failover (max -> xhigh on agy), run_backend login checked, mixed-case account_bucket normalized ===
+        self.assertEqual("zai-coding-plan", p.account_bucket("opencode", "ZAI-CODING-PLAN/glm-5.3"))
+        reg_fail = p.default_registry(env={**self.base_env, "SHIM_CLAUDE_MODE": "out"})
+        # Codex builder + Claude plan_reviewer with effort="max" failing over onto agy (gemini-4-neon only accepts up to xhigh!).
+        roles_max = {
+            "builder": p.RouteSpec("codex", "gpt-6.2-sol", "high"),
+            "plan_reviewer": p.RouteSpec("claude", "claude-fable-5-2", "max"),
+        }
+        import shutil as _shutil
+
+        dec_fit = p.choose_quota_failover(
+            run_backend="codex",
+            roles=roles_max,
+            role="plan_reviewer",
+            registry=reg_fail,
+            which=lambda exe: _shutil.which(exe, path=self.base_env["PATH"]),
+            workspace=self.ws,
+            environ=self.base_env,
+        )
+        self.assertFalse(dec_fit.exhausted, dec_fit.stop_reason)
+        assert dec_fit.selected is not None
+        self.assertEqual(
+            ("agy", "gemini-4-neon", "xhigh"),
+            (dec_fit.selected.backend, dec_fit.selected.model, dec_fit.selected.reasoning_effort),
+        )
 
 
 if __name__ == "__main__":

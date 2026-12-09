@@ -85,18 +85,28 @@ TOKEN_COUNT_WORDS: frozenset[str] = frozenset({"MAX", "LIMIT", "COUNT", "BUDGET"
 
 _WHOLE_NUMBER_RE = re.compile(r"[0-9]{1,9}")
 _URL_WITH_PASSWORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@")
+_GIT_HEADER_SECRET_RE = re.compile(
+    r"(?:^|\s)(?:authorization\s*:|bearer\s+\S|basic\s+\S)|http\.extraheader", re.IGNORECASE
+)
 _GIT_CONFIG_RE = re.compile(r"GIT_CONFIG_(?:COUNT|KEY_\d+|VALUE_\d+)")
 _ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_DISABLED_TOGGLE_VALUES: frozenset[str] = frozenset({"", "0", "false", "no", "off"})
 
 # Per-backend environment variables that would divert subscription logins to pay-per-token APIs.
 FORBIDDEN_BILLING_ENV: dict[str, tuple[str, ...]] = {
     "claude": (
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "CLAUDE_CODE_OAUTH_TOKEN",
         "CLAUDE_CODE_USE_BEDROCK",
         "CLAUDE_CODE_USE_VERTEX",
         "CLAUDE_CODE_USE_FOUNDRY",
+        "CLAUDE_CODE_USE_GATEWAY",
+        "CLAUDE_CODE_USE_MANTLE",
+        "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+        "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
     ),
     "codex": ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"),
     "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI"),
@@ -204,13 +214,21 @@ def withheld_env_names(env: Mapping[str, str]) -> list[str]:
     """Sorted list of variable names (never values) removed by ``scrub_env``."""
     keep = passed_through_env(env)
     git_config_keys = {name for name in env if _GIT_CONFIG_RE.fullmatch(name)}
-    git_config_has_secret = any(_URL_WITH_PASSWORD_RE.search(env[name]) for name in git_config_keys)
+    git_config_has_secret = any(
+        _URL_WITH_PASSWORD_RE.search(env[name]) or _GIT_HEADER_SECRET_RE.search(env[name]) for name in git_config_keys
+    )
+    # Atomic group opt-in: a secret-bearing GIT_CONFIG_* group is kept only if EVERY present key is opted in.
+    git_group_all_kept = bool(git_config_keys) and git_config_keys.issubset(keep)
     return sorted(
         name
         for name, value in env.items()
         if name.upper() in CONTROL_TOKEN_ENV_VARS
         or name.upper() in RUNNER_ONLY_ENV_VARS
-        or (name not in keep and (git_config_has_secret if name in git_config_keys else is_secret_env(name, value)))
+        or (
+            (git_config_has_secret and not git_group_all_kept)
+            if name in git_config_keys
+            else (name not in keep and is_secret_env(name, value))
+        )
     )
 
 
@@ -226,13 +244,19 @@ def scrub_env(
 
 
 def check_forbidden_billing_env(backend: str, env: Mapping[str, str]) -> list[str]:
-    """Return any non-empty forbidden billing variables present in ``env`` for ``backend``."""
+    """Return any active forbidden billing variables present in ``env`` for ``backend``."""
     forbidden = FORBIDDEN_BILLING_ENV.get(backend, ())
     present: list[str] = []
     for var in forbidden:
         val = env.get(var)
-        if val is not None and val.strip():
-            present.append(var)
+        if val is None:
+            continue
+        cleaned = val.strip()
+        if not cleaned:
+            continue
+        if "_USE_" in var and cleaned.lower() in _DISABLED_TOGGLE_VALUES:
+            continue
+        present.append(var)
     return present
 
 
