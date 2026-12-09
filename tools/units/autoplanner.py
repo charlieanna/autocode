@@ -81,6 +81,7 @@ try:
     from .. import autocode_regression_reference as regression_reference
     from .. import autocode_requirement_cues as requirement_cues
     from .. import autocode_requirement_retention as requirement_retention
+    from .. import autocode_requirements_file as requirements_file
     from .. import autocode_requirements_prompt as requirements_prompt
     from .. import autocode_risk_obligations as risk_obligations
     from .. import autocode_roles as role_names
@@ -126,6 +127,7 @@ except ImportError:
     import autocode_regression_reference as regression_reference
     import autocode_requirement_cues as requirement_cues
     import autocode_requirement_retention as requirement_retention
+    import autocode_requirements_file as requirements_file
     import autocode_requirements_prompt as requirements_prompt
     import autocode_risk_obligations as risk_obligations
     import autocode_roles as role_names
@@ -818,6 +820,8 @@ JOB_TYPE_POLICY = goals.JOB_TYPE_POLICY
 
 
 def entry_stage(state: RunState):
+    if requirements_file.has_outer_handoff(state):
+        return requirements_file.first_stage_for(state)
     return "requirements" if role_names.planning_flow(state) == "v2" else "requirements_gather"
 
 
@@ -1684,6 +1688,7 @@ def context(state: RunState, stage, state_path, *, response_schema=None):
     design_rule += compact_planning.fallback_rule(state)
     design_rule += project_notes.RULE if packet.get("project_notes") else ""
     design_rule += agent_context.RULE if packet.get("outer_agent_context") else ""
+    design_rule += requirements_file.planner_rule(state) if stage != "requirements_gather" else ""
     design_rule += task_authority.instruction(test_cases.current_diagnosis(state))
     if turn:
         design_rule += prompts.get("fragments/autoplanner/context-02.md")

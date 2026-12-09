@@ -182,6 +182,7 @@ class AgentStep:
         wait: float = 0,
         conversation: str | None = None,
         issue: str | None = None,
+        requirements_file: str | Path | None = None,
     ) -> dict:
         """Start a run on ``brief``; it works in the background until it needs a person or completes.
 
@@ -198,6 +199,14 @@ class AgentStep:
             raise StepError(f"workflow must be one of {', '.join(WORKFLOWS)}, not {workflow!r}")
         if mode is not None and not isinstance(mode, str):
             raise StepError("mode must be a run mode's id")
+        req_args: list[str] = []
+        if requirements_file is not None:
+            if not isinstance(requirements_file, (str, Path)) or not str(requirements_file).strip():
+                raise StepError("requirements_file must be a path to a UTF-8 JSON requirements handoff")
+            req_path = Path(requirements_file).expanduser().resolve()
+            if not req_path.is_file():
+                raise StepError(f"requirements file does not exist: {req_path}")
+            req_args = ["--requirements-file", str(req_path)]
         context = _context(context)
         wait = _wait(wait)
         # A review the agent asks for (its own change, judged) is the Review only mode, which changes nothing
@@ -207,7 +216,7 @@ class AgentStep:
             brief = taskrun.linked_issues.resolve_review_refs(self.workspace, brief)
         place_flags = ("--in-place", "--build-in-worktree")
         has_place = any(opt in place_flags for opt in (*mode_args, *self.options))
-        start_args = [*mode_args, *([] if has_place else self._place_args())]
+        start_args = [*mode_args, *([] if has_place else self._place_args()), *req_args]
         _call(
             lambda: taskrun.validate_start_options(
                 self.workspace,
@@ -230,6 +239,38 @@ class AgentStep:
             },
         )
         return self._settled(run_dir, wait)
+
+    def plan(
+        self,
+        brief: str | None = None,
+        *,
+        requirements_file: str | Path | None = None,
+        export: str | Path | None = None,
+        context: str | None = None,
+        conversation: str | None = None,
+        wait: float = 0,
+        run_dir: str | Path | None = None,
+    ) -> dict:
+        """Start a lean plan-only run (`mode="plan"`), or export an existing run's plan (`export=PATH`)."""
+        if export is not None:
+            if brief is not None or requirements_file is not None or conversation is not None or context is not None:
+                raise StepError(
+                    "export reads an existing run's plan and cannot be combined with brief or requirements_file"
+                )
+            chosen = self._named(run_dir)
+            dest = Path(export).expanduser().resolve()
+            line = _call(lambda: self._task_run(chosen).export_plan(dest))
+            return {"run_dir": str(chosen), "export_path": str(dest), "message": line}
+        if brief is None:
+            raise StepError("plan requires a brief to start a plan run, or --export PATH to export an existing plan")
+        return self.start(
+            brief,
+            mode="plan",
+            requirements_file=requirements_file,
+            context=context,
+            conversation=conversation,
+            wait=wait,
+        )
 
     def status(self, run_dir: str | Path | None = None, *, full: bool = False, wait: float = 0) -> dict:
         """Where the run stands, after up to ``wait`` seconds for its next stop. Reads only.
@@ -565,6 +606,7 @@ class AgentStep:
         review: bool = True,
         files: list[str] | None = None,
         goal: str | None = None,
+        plan: str | Path | None = None,
         wait: float = 0,
     ) -> dict:
         """Check the change in the workspace with `autocode verify`, or read the check ``check`` names.
@@ -572,7 +614,9 @@ class AgentStep:
         A check is not a run: it plans nothing, edits nothing and asks the person nothing (AGENTS.md,
         "Verify a change" needs no plan). It replays the project's tests on ``base`` (default ``HEAD``) and
         on the change, then has another vendor's model review it: ``producer`` is the tool that wrote the
-        change, so the reviewer is of another vendor; ``review`` False runs the tests only. It works in a
+        change, so the reviewer is of another vendor; ``review`` False runs the tests only. When ``plan`` names
+        an accepted plan run (or exported plan file), the proof engine honors its approved ``supersedes`` and
+        ``guard:`` pass-to-pass criteria and the reviewer checks the diff against the plan. It works in a
         process of its own (autocode_agent_check) and the call returns at once, or after up to ``wait``
         seconds, with ``working`` true until it ends; then ``report`` is the check's report, ``outcome`` what it
         could say and ``defects`` its count, None when it could check nothing (``not_checked``). The report's
@@ -584,10 +628,9 @@ class AgentStep:
         """
         wait = _wait(wait)
         if check is not None:
-            if base is not None or producer is not None or not review or files or goal:
+            if base is not None or producer is not None or not review or files or goal or plan is not None:
                 raise StepError(
-                    "check reads a check already started; base, producer and review are for a new one, "
-                    "and so are files and goal"
+                    "check reads a check already started; base, producer, review, files, goal and plan are for a new one"
                 )
         else:
             if refusal := taskrun.stage_refusal():
@@ -596,11 +639,17 @@ class AgentStep:
                 raise StepError("base must be a Git revision")
             if producer is not None and producer not in PRODUCERS:
                 raise StepError(f"producer must be one of {', '.join(PRODUCERS)}, not {producer!r}")
+            plan_args: list[str] = []
+            if plan is not None:
+                if not isinstance(plan, (str, Path)) or not str(plan).strip():
+                    raise StepError("plan must be a path to an accepted plan run directory or exported plan file")
+                plan_args = ["--plan", str(Path(plan).expanduser().resolve())]
             command = [*taskrun.AUTOCODE, "verify", "--workspace", str(self.workspace), "--json"]
             command += [*(("--base", base) if base else ()), *(("--producer", producer) if producer else ())]
             command += [] if review else ["--no-review"]
             command += [*(("--files", *(f"./{f}" if f.startswith("-") else f for f in files)) if files else ())]
             command += [*(("--goal=" + goal,) if goal and goal.startswith("-") else ("--goal", goal) if goal else ())]
+            command += plan_args
             try:
                 check = agent_check.start(self.workspace, command, {**os.environ, **self._env()}, self.spawn)
             except OSError as error:
@@ -906,8 +955,7 @@ def person_plan(view: dict, run: TaskRun) -> str | None:
                 notes = [f"- **[{cid}]** {by_id.get(cid) or 'Open reviewer concern'}" for cid in blocking]
                 text += (
                     "\n\n## Open Plan Reviewer concerns (review cap reached)\n\n"
-                    "You can accept this plan as-is, ask to revise it, or stop:\n\n"
-                    + "\n".join(notes)
+                    "You can accept this plan as-is, ask to revise it, or stop:\n\n" + "\n".join(notes)
                 )
             return text
     return None
@@ -1397,7 +1445,30 @@ def parser() -> argparse.ArgumentParser:
         metavar="ID",
         help="the run mode the person chose, by its `autocode modes list` id (default: its default)",
     )
+    start.add_argument(
+        "--requirements-file",
+        metavar="PATH",
+        help="validated JSON requirements handoff gathered by an outer agent (skips AutoCode's Requirements stage)",
+    )
     _add_context_options(start)
+    plan = step("plan", help="start a lean plan-only run, or export an existing run's plan; engine flags follow --")
+    plan.add_argument("brief", nargs="?", help="the request; '-' reads it from standard input (omit with --export)")
+    plan.add_argument(
+        "--requirements-file",
+        metavar="PATH",
+        help="validated JSON requirements handoff gathered by an outer agent (skips AutoCode's Requirements stage)",
+    )
+    plan.add_argument(
+        "--conversation",
+        metavar="FILE",
+        help="the conversation that led to the request, each message as written; '-' reads it from standard input",
+    )
+    plan.add_argument(
+        "--export",
+        metavar="PATH",
+        help="export the run's plan to PATH (`autocode plan --export`) instead of starting a new run",
+    )
+    _add_context_options(plan)
     status = step("status", help="where the run stands (reads only)")
     status.add_argument("--full", action="store_true", help="add the whole status view")
     approve = step("approve", help="approve the displayed plan, then continue")
@@ -1478,7 +1549,12 @@ def parser() -> argparse.ArgumentParser:
     verify.add_argument("--no-review", action="store_true", help="run the tests only, with no model review")
     verify.add_argument("--files", nargs="+", metavar="PATH", help="the paths you changed: the review reads only these")
     verify.add_argument("--goal", help="one line of what the change is for, shown to the reviewer")
-    for working in (start, status, approve, revise, follow, answer, proceed, pause, resume, verify):
+    verify.add_argument(
+        "--plan",
+        metavar="RUN",
+        help="accepted plan run directory (or exported plan file): honors supersedes and guard criteria",
+    )
+    for working in (start, plan, status, approve, revise, follow, answer, proceed, pause, resume, verify):
         working.add_argument(
             "--wait",
             type=float,
@@ -1514,8 +1590,8 @@ def main(argv: list[str] | None = None, *, step_type: Callable[..., AgentStep] =
         at = argv.index("--")
         argv, options = argv[:at], argv[at + 1 :]
     arguments = parser().parse_args(argv)
-    if options and arguments.step != "start":
-        print("autocode-agent-step: engine options follow -- only on start", file=sys.stderr)
+    if options and arguments.step not in ("start", "plan"):
+        print("autocode-agent-step: engine options follow -- only on start or plan", file=sys.stderr)
         return 2
     run_dir = Path(arguments.run_dir) if arguments.run_dir else None
     step = step_type(Path(arguments.workspace), tuple(options), run_dir=run_dir)
@@ -1550,7 +1626,42 @@ def main(argv: list[str] | None = None, *, step_type: Callable[..., AgentStep] =
                 wait=arguments.wait,
                 conversation=conversation,
                 **({"issue": arguments.issue} if arguments.issue is not None else {}),
+                **({"requirements_file": arguments.requirements_file} if arguments.requirements_file else {}),
             )
+        elif arguments.step == "plan":
+            if arguments.export is not None:
+                result = step.plan(export=arguments.export)
+            else:
+                if refusal := taskrun.stage_refusal():
+                    raise StepError(refusal)
+                if arguments.brief is None:
+                    raise StepError("plan requires BRIEF or --export PATH")
+                readers = [arguments.brief, arguments.conversation, arguments.context]
+                if readers.count("-") > 1:
+                    print(
+                        "autocode-agent-step: only one of the request, the conversation and the context can read "
+                        "standard input",
+                        file=sys.stderr,
+                    )
+                    return 2
+                context = _read_context(arguments.context, arguments.context_file, brief_stdin=arguments.brief == "-")
+                brief = sys.stdin.read() if arguments.brief == "-" else arguments.brief
+                conversation = arguments.conversation
+                if conversation is not None:
+                    try:
+                        conversation = (
+                            sys.stdin.read() if conversation == "-" else Path(conversation).read_text(encoding="utf-8")
+                        )
+                    except OSError as error:
+                        print(f"autocode-agent-step: could not read the conversation: {error}", file=sys.stderr)
+                        return 2
+                result = step.plan(
+                    brief,
+                    requirements_file=arguments.requirements_file,
+                    context=context,
+                    conversation=conversation,
+                    wait=arguments.wait,
+                )
         elif arguments.step == "status":
             result = step.status(full=arguments.full, wait=arguments.wait)
         elif arguments.step == "approve":
@@ -1625,6 +1736,7 @@ def main(argv: list[str] | None = None, *, step_type: Callable[..., AgentStep] =
                 review=not arguments.no_review,
                 **({"files": arguments.files} if arguments.files else {}),
                 **({"goal": arguments.goal} if arguments.goal else {}),
+                **({"plan": arguments.plan} if arguments.plan else {}),
                 wait=arguments.wait,
             )
         else:

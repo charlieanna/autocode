@@ -212,6 +212,11 @@ TOOLS: tuple[dict[str, Any], ...] = (
                     "nothing). Leave it out unless the person chose one.",
                 },
                 "workspace": _WORKSPACE,
+                "requirements_file": {
+                    "type": "string",
+                    "description": "Path to a validated JSON requirements handoff gathered by the outer agent; "
+                    "starts directly at the Planner instead of running AutoCode's Requirements stage.",
+                },
                 "wait_seconds": _WAIT,
             },
             "required": ["brief"],
@@ -388,6 +393,11 @@ TOOLS: tuple[dict[str, Any], ...] = (
                     "description": "One line saying what the change is for, shown to the reviewer as the "
                     "requirement. Never your reasoning.",
                 },
+                "plan": {
+                    "type": "string",
+                    "description": "Path to an accepted plan run directory (or exported plan file): honors "
+                    "approved supersedes and guard: criteria and shares the plan with the reviewer.",
+                },
                 "wait_seconds": _WAIT,
                 "workspace": _WORKSPACE,
             },
@@ -406,6 +416,7 @@ def _start(step: agent_step.AgentStep, arguments: dict) -> dict:
         wait=_seconds(arguments),
         conversation=_text(arguments, "conversation"),
         **({"issue": _text(arguments, "issue")} if "issue" in arguments else {}),
+        **({"requirements_file": _text(arguments, "requirements_file")} if "requirements_file" in arguments else {}),
     )
 
 
@@ -456,11 +467,14 @@ def _verify(step: agent_step.AgentStep, arguments: dict) -> dict:
     if files is not None and (not isinstance(files, list) or not files or not all(isinstance(f, str) for f in files)):
         raise agent_step.StepError("files must be a list of paths")
     goal = _text(arguments, "goal")
+    plan = _text(arguments, "plan")
     extra: dict[str, Any] = {}
     if files:
         extra["files"] = files
     if goal:
         extra["goal"] = goal
+    if plan:
+        extra["plan"] = plan
     return step.verify(
         _text(arguments, "check"),
         base=_text(arguments, "base"),

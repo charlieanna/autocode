@@ -102,6 +102,7 @@ try:
     from . import autocode_progressive_state as progressive_state
     from . import autocode_proof_declarations as proof_declarations
     from . import autocode_recovery_context as recovery_context
+    from . import autocode_requirements_file as requirements_file
     from . import autocode_requirements_review as requirements_review
     from . import autocode_resolver_human as human
     from . import autocode_resolver_recommendation as recommendation
@@ -169,6 +170,7 @@ except ImportError:
     import autocode_progressive_state as progressive_state
     import autocode_proof_declarations as proof_declarations
     import autocode_recovery_context as recovery_context
+    import autocode_requirements_file as requirements_file
     import autocode_requirements_review as requirements_review
     import autocode_resolver_human as human
     import autocode_resolver_recommendation as recommendation
@@ -973,17 +975,26 @@ def migrate(state: RunState, *, fresh=False):
             ],
         )
         install_draft(state, body, origin="migration_draft; no inferred user approval", queue_human=False)
+    outer_handoff = requirements_file.has_outer_handoff(state)
     first_stage = (
-        "requirements"
+        requirements_file.first_stage_for(state)
+        if outer_handoff
+        else "requirements"
         if roles.planning_flow(state) == "v2"
         else "requirements_gather"
         if "requirements" in state.get("settings", {}).get("roles", {})
         else "draft_plan"
     )
     state.update(
-        {"version": 3, "phase": "DISCOVERING", "status": "RUNNING", "pending_questions": [], "next_stage": first_stage}
+        {
+            "version": 3,
+            "phase": "PLANNING" if outer_handoff else "DISCOVERING",
+            "status": "RUNNING",
+            "pending_questions": [],
+            "next_stage": first_stage,
+        }
     )
-    if fresh and workflows.requirements_first(state):
+    if fresh and not outer_handoff and workflows.requirements_first(state):
         # Requirements is the front door of every run that has it: its report names the job (#1860).
         workflows.begin_requirements(state)
     elif fresh:
