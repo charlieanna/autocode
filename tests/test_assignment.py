@@ -81,6 +81,32 @@ class RetainedChangesTests(unittest.TestCase):
         only = {"stage": "builder", "changed_files": ["src/a.py", "other.txt"]}
         self.assertEqual(["other.txt"], assignment.outside(["src"], [], only))
 
+    def test_track_a3_go_test_file_edit_outside_affected_paths_is_advisory(self):
+        # Reproduces go-http2-hung-reset-health: Builder updates http2/transport_test.go beside http2/transport.go.
+        start = self.snapshot(
+            "go.before",
+            {"http2/transport.go": "1", "http2/transport_test.go": "1", "http2/go.mod": "1"},
+        )
+        after = self.snapshot(
+            "go.after",
+            {"http2/transport.go": "2", "http2/transport_test.go": "2", "http2/go.mod": "1"},
+        )
+        attempt = self.attempt("t1", start, after, changed_files=["http2/transport.go", "http2/transport_test.go"])
+        self.assertEqual([], assignment.outside(["http2/transport.go"], [], attempt))
+        self.assertIsNone(assignment.check_scope(["http2/transport.go"], True, [], attempt, self.dir))
+
+    def test_track_a3_new_test_helper_outside_affected_paths_is_advisory(self):
+        start = self.snapshot("py.before", {"src/a.py": "1"})
+        after = self.snapshot("py.after", {"src/a.py": "2", "tests/conftest.py": "1", "tests/test_a.py": "1"})
+        attempt = self.attempt("t1", start, after)
+        self.assertEqual([], assignment.outside(["src/a.py"], [], attempt))
+
+    def test_track_a3_deleting_an_existing_test_file_outside_affected_paths_still_counts(self):
+        start = self.snapshot("del.before", {"src/a.py": "1", "tests/test_a.py": "1"})
+        after = self.snapshot("del.after", {"src/a.py": "2"})
+        attempt = self.attempt("t1", start, after)
+        self.assertEqual(["tests/test_a.py"], assignment.outside(["src/a.py"], [], attempt))
+
 
 class UndoCreatedTests(RetainedChangesTests):
     """Out-of-scope files the assignment created are removed; anything else is kept for a person (2026-09-30).

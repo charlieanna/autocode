@@ -60,7 +60,7 @@ try:
     from . import autocode_worker_limits as worker_limits
     from . import autocode_worker_quota as worker_quota
     from . import autocode_worktrees as worktrees
-    from .autocode_assignment import contains
+    from .autocode_assignment import advisory_test_edit, contains
 except ImportError:
     import autocode_acceptance_tests as acceptance_tests
     import autocode_builder_policy as builder_policy
@@ -78,7 +78,7 @@ except ImportError:
     import autocode_worker_limits as worker_limits
     import autocode_worker_quota as worker_quota
     import autocode_worktrees as worktrees
-    from autocode_assignment import contains
+    from autocode_assignment import advisory_test_edit, contains
 
 
 DEFAULTS = {"enabled": True, "max_parallel": 2}
@@ -848,8 +848,16 @@ def collect(state: RunState, workspace, run_dir, batch):
             raise s.Paused(
                 "PAUSED_NO_PROGRESS", "Builder has no source delta; refusing an empty implementation candidate"
             )
+        protected = acceptance_tests.protected(state)
         if changed.intersection(paths) or any(
-            not any(contains(p, name) for p in row["task"]["affected_paths"]) for name in paths
+            not any(contains(p, name) for p in row["task"]["affected_paths"])
+            and not advisory_test_edit(
+                name,
+                batch["baseline"].get("files"),
+                current.get("files"),
+                protected_tests=protected,
+            )
+            for name in paths
         ):
             raise s.Paused(
                 "PAUSED_ORCHESTRATOR_OWNERSHIP",

@@ -246,11 +246,14 @@ class AssignmentScenarios(unittest.TestCase):
         self.assertNotEqual("TASK_COMPLETE", self.state["status"])
         self.assertTrue(self.state["implementation"]["builder_reports"])
 
-    def test_test_edits_outside_the_assignment_are_rejected(self):
+    def test_test_edits_outside_the_assignment_are_advisory(self):
         self.seed()
         self.greeting_contract(self.partner())
         self.install_builder("escape_tests")
-        self.left_to_serial(self.REJECTED)
+        self.build()
+        self.assertEqual(WELCOME, (self.root / "src/greeting.py").read_text())
+        self.assertIn("Welcome", (self.root / "tests/test_greeting.py").read_text())
+        self.assertEqual("tester", self.state["next_stage"])
 
     def test_config_edits_outside_allowed_paths_are_rejected(self):
         self.seed()
@@ -546,7 +549,7 @@ class AssignmentScenarios(unittest.TestCase):
         self.assertNotEqual("TASK_COMPLETE", self.state["status"])
         self.claim_complete()
 
-    def test_serial_assignment_rejects_hidden_test_edits(self):
+    def test_serial_assignment_accepts_advisory_test_edits_and_rejects_config_escapes(self):
         self.seed()
         self.greeting_contract()
         self.state["settings"]["orchestration"]["enabled"] = False
@@ -572,16 +575,33 @@ class AssignmentScenarios(unittest.TestCase):
             dry_run=False,
         )
         self.assertEqual(["src/greeting.py", "tests/test_greeting.py"], sorted(record["changed_files"]))
-        with self.assertRaises(s.Paused) as caught:
-            runner.apply_result(self.state, "builder", value, record, self.root, self.run)
-        self.assertEqual("PAUSED_ASSIGNMENT_SCOPE", caught.exception.status)
-        self.assertIn("tests/test_greeting.py", str(caught.exception))
-        self.assertNotIn("implementation", self.state)
-        self.assertNotIn("tests/test_greeting.py", self.state.get("changed_files", []))
-        self.assertNotEqual("TASK_COMPLETE", self.state["status"])
-        # The rejected stage records its delta; clean committed source is restored.
-        self.assertEqual(TEST_SOURCE, (self.root / "tests/test_greeting.py").read_text())
+        # Track A3: test-file edits outside affected_paths are advisory and never hard-reverted mid-build.
+        runner.apply_result(self.state, "builder", value, record, self.root, self.run)
+        self.assertEqual("tester", self.state["next_stage"])
+        self.assertIn("Welcome", (self.root / "tests/test_greeting.py").read_text())
         self.assertEqual(WELCOME, (self.root / "src/greeting.py").read_text())
+
+        # Non-test escapes (e.g. config/app.txt) are still caught and restored.
+        self.state["next_stage"] = "builder"
+        self.state.pop("implementation", None)
+        self.install_builder("escape_config")
+        value2, record2 = runner.run_role(
+            role="builder",
+            prompt=prompt,
+            sandbox="workspace-write",
+            workspace=self.root,
+            run_dir=self.run,
+            state=self.state,
+            schema=schema,
+            model="builder",
+            allow_write=True,
+            dry_run=False,
+        )
+        with self.assertRaises(s.Paused) as caught:
+            runner.apply_result(self.state, "builder", value2, record2, self.root, self.run)
+        self.assertEqual("PAUSED_ASSIGNMENT_SCOPE", caught.exception.status)
+        self.assertIn("config/app.txt", str(caught.exception))
+        self.assertEqual(CONFIG, (self.root / "config/app.txt").read_text())
         self.assertIn("restored pre-existing files", str(caught.exception))
 
     def test_serial_assignment_accepts_edits_inside_its_paths(self):
@@ -678,21 +698,21 @@ class AssignmentScenarios(unittest.TestCase):
         self.assertRegex(self.serial_attempt(first), "outside the assigned paths")
 
     def test_serial_retry_without_edits_proceeds_after_clean_escape_is_restored(self):
-        self.serial_greeting("escape_tests")
-        self.assertEqual(TEST_SOURCE, (self.root / "tests/test_greeting.py").read_text())
+        self.serial_greeting("escape_config")
+        self.assertEqual(CONFIG, (self.root / "config/app.txt").read_text())
         self.assertIsNone(self.serial_attempt("no_change"))
         self.assertEqual(["src/greeting.py"], self.state["changed_files"])
         self.assertEqual("tester", self.state["next_stage"])
-        self.assertEqual(TEST_SOURCE, (self.root / "tests/test_greeting.py").read_text())
+        self.assertEqual(CONFIG, (self.root / "config/app.txt").read_text())
         self.assertNotEqual("TASK_COMPLETE", self.state["status"])
 
     def test_serial_retry_with_in_scope_edits_proceeds_after_clean_escape_is_restored(self):
-        self.serial_greeting("escape_tests")
+        self.serial_greeting("escape_config")
         (self.root / "src/greeting.py").write_text(HELLO)
         self.assertIsNone(self.serial_attempt("correct"))
         self.assertEqual(["src/greeting.py"], self.state["changed_files"])
         self.assertEqual("tester", self.state["next_stage"])
-        self.assertEqual(TEST_SOURCE, (self.root / "tests/test_greeting.py").read_text())
+        self.assertEqual(CONFIG, (self.root / "config/app.txt").read_text())
 
     def test_serial_retry_proceeds_after_deleted_committed_file_is_restored(self):
         self.serial_greeting("delete_unrelated")
@@ -704,20 +724,20 @@ class AssignmentScenarios(unittest.TestCase):
 
     def test_serial_retry_stays_blocked_when_escape_was_not_provably_clean_at_start(self):
         self.seed()
-        (self.root / "tests/test_greeting.py").write_text(TEST_SOURCE + "# user work before assignment\n")
+        (self.root / "config/app.txt").write_text(CONFIG + "# user work before assignment\n")
         self.greeting_contract()
         self.state["settings"]["orchestration"]["enabled"] = False
-        self.assertRegex(self.serial_attempt("escape_tests"), "edits retained for inspection.*tests/test_greeting.py")
-        retained = (self.root / "tests/test_greeting.py").read_text()
-        self.assertNotEqual(TEST_SOURCE, retained)
-        self.assertRegex(self.serial_attempt("correct"), "outside the assigned paths.*tests/test_greeting.py")
-        self.assertEqual(retained, (self.root / "tests/test_greeting.py").read_text())
+        self.assertRegex(self.serial_attempt("escape_config"), "edits retained for inspection.*config/app.txt")
+        retained = (self.root / "config/app.txt").read_text()
+        self.assertNotEqual(CONFIG, retained)
+        self.assertRegex(self.serial_attempt("correct"), "outside the assigned paths.*config/app.txt")
+        self.assertEqual(retained, (self.root / "config/app.txt").read_text())
         self.assertNotIn("implementation", self.state)
         self.assertNotEqual("tester", self.state["next_stage"])
 
     def test_serial_retry_proceeds_once_the_escape_is_restored(self):
-        self.serial_greeting("escape_tests")
-        (self.root / "tests/test_greeting.py").write_text(TEST_SOURCE)
+        self.serial_greeting("escape_config")
+        (self.root / "config/app.txt").write_text(CONFIG)
         (self.root / "src/greeting.py").write_text(HELLO)
         self.assertIsNone(self.serial_attempt("correct"))
         self.assertEqual(["src/greeting.py"], self.state["changed_files"])
@@ -791,10 +811,10 @@ class AssignmentScenarios(unittest.TestCase):
         self.assertTrue((self.root / "src/new.py").is_file())
 
     def test_serial_retry_pauses_when_the_starting_snapshot_is_missing(self):
-        self.serial_greeting("escape_tests")
+        self.serial_greeting("escape_config")
         first = next(row for row in self.state["stages"] if row.get("stage") == "builder")
         Path(first["before_ref"]).unlink()
-        (self.root / "tests/test_greeting.py").write_text(TEST_SOURCE)
+        (self.root / "config/app.txt").write_text(CONFIG)
         (self.root / "src/greeting.py").write_text(HELLO)
         self.assertRegex(self.serial_attempt("correct"), "starting snapshot is missing")
         self.assertNotEqual("tester", self.state["next_stage"])
@@ -846,22 +866,22 @@ class AssignmentScenarios(unittest.TestCase):
         self.greeting_contract()
         self.state["settings"]["orchestration"]["enabled"] = False
         old_token = g.token(self.state["goal_contract"])
-        self.assertIsNone(self.serial_attempt("escape_tests"))
-        # Out-of-scope file was restored before the revised plan was built; in-scope edit stays.
-        self.assertEqual(TEST_SOURCE, (self.root / "tests/test_greeting.py").read_text())
+        self.assertIsNone(self.serial_attempt("escape_config"))
+        # Out-of-scope non-test file was restored before the revised plan was built; in-scope edit stays.
+        self.assertEqual(CONFIG, (self.root / "config/app.txt").read_text())
         self.assertEqual(WELCOME, (self.root / "src/greeting.py").read_text())
         contract = self.state["goal_contract"]
         self.assertEqual("assignment_scope_correction", contract["origin"])
         self.assertEqual("draft", contract["approval_status"])
         self.assertEqual("PLANNING", self.state["phase"])
         self.assertEqual(
-            ["src/greeting.py", "tests/test_greeting.py"],
+            ["src/greeting.py", "config/app.txt"],
             contract["body"]["milestones"][0]["affected_paths"],
         )
         entries = self.state["assignment_scope_corrections"]
         self.assertEqual(1, len(entries))
-        self.assertEqual(["tests/test_greeting.py"], entries[0]["paths"])
-        self.assertEqual("Changed greeting and tests", entries[0]["reason"])
+        self.assertEqual(["config/app.txt"], entries[0]["paths"])
+        self.assertEqual("Changed greeting and config", entries[0]["reason"])
         self.assertIn("outside the assigned paths", entries[0]["refusal"])
         # Old token cannot approve the revised plan; only exact-token approval authorizes the edit.
         lifecycle.human.evaluate(self.state)
@@ -869,12 +889,12 @@ class AssignmentScenarios(unittest.TestCase):
         with self.assertRaises(ValueError):
             lifecycle.approve(self.state, old_token)
         preview = self.reapprove_draft()
-        self.assertIn("tests/test_greeting.py", preview)
-        self.assertIn("Changed greeting and tests", preview)
-        self.assertIsNone(self.serial_attempt("escape_tests"))
-        self.assertEqual(["tests/test_greeting.py"], self.state["changed_files"])
+        self.assertIn("config/app.txt", preview)
+        self.assertIn("Changed greeting and config", preview)
+        self.assertIsNone(self.serial_attempt("escape_config"))
+        self.assertEqual(["config/app.txt"], self.state["changed_files"])
         self.assertEqual(WELCOME, (self.root / "src/greeting.py").read_text())
-        self.assertNotEqual(TEST_SOURCE, (self.root / "tests/test_greeting.py").read_text())
+        self.assertNotEqual(CONFIG, (self.root / "config/app.txt").read_text())
         self.assertEqual("tester", self.state["next_stage"])
 
     def test_non_test_source_file_routes_through_the_same_scope_correction(self):
@@ -909,7 +929,7 @@ class AssignmentScenarios(unittest.TestCase):
         self.greeting_contract()
         self.state["settings"]["orchestration"]["enabled"] = False
         self.state["next_stage"] = "builder"
-        self.install_builder("escape_tests")
+        self.install_builder("escape_config")
         schema = self.run / "schema.json"
         s.atomic_json(
             schema,
@@ -929,7 +949,7 @@ class AssignmentScenarios(unittest.TestCase):
             allow_write=True,
             dry_run=False,
         )
-        # Builder touched tests/test_greeting.py on disk, but did not claim it in report changed_files.
+        # Builder touched config/app.txt on disk, but did not claim it in report changed_files.
         value["changed_files"] = ["src/greeting.py"]
         Path(record["output"]).write_text(json.dumps(value))
         with self.assertRaises(s.Paused) as caught:
