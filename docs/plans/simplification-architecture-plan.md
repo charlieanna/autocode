@@ -1,18 +1,18 @@
 # AutoCode Simplification Architecture Plan
 
-**Status: owner-aligned plan, 2026-12-09 (pinned to `master` `2b8e465c61d9f8acd8f5a78568971e8f1a7e59e4`).**
+**Status: owner-aligned plan, 2026-12-09 (pinned to `master` `2b8e465c61d9f8acd8f5a78568971e8f1a7e59e4`; Track A1 implemented at `a23aa0e31e` on `feat/track-a1-planning-cap-failover`; hardened against live patched review findings).**
 Reconciles [`clean-core-v2.md`](clean-core-v2.md) (`#4549`, pinned to `72a89e6f78`), [`single-agent-use.md`](single-agent-use.md), and [`10k-developers.md`](10k-developers.md) (`#4548`) against December 1–9 empirical evidence.
 
 ---
 
 ## Executive Summary
 
-AutoCode's core value is simple: **think a task through before coding with a second-vendor check, then verify the finished change with deterministic clean-base proof and a second-vendor review.** Yet running real tasks keeps surfacing brand-new failures because that simple core is buried inside **363,615 LOC across 1,116 Python files**, `247` run-state keys, `126` `PAUSED_*` literals, and hundreds of interacting defensive rules policing LLM prose across 7–9 stage handoffs.
+AutoCode's core value is simple: **think a task through before coding with a second-vendor check, then verify the finished change with deterministic clean-base proof and a second-vendor review.** Yet running real tasks keeps surfacing brand-new failures because that simple core is buried inside **363,615 LOC across 1,116 Python files** (`363,694` LOC after Track A1), `260` `RunState` keys, `126` `PAUSED_*` literals, and hundreds of interacting defensive rules policing LLM prose across 7–9 stage handoffs.
 
 Patching individual bugs inside `tools/` cannot reverse combinatorial complexity—and spending weeks untangling legacy modules inside `tools/` before rewriting them is throwaway double work. Instead, this plan adopts a **2-Track Clean-Core Strangler**:
 
 * **Track A — Freeze `tools/` (3 small surgical wins, zero in-place archival):** Immediately stop the worst recurring loops (hard 2-call planning cap with zero `stuck-investigation` reset, strict cross-vendor quota failover, interactive `agent-step plan` + `autocode verify --plan RUN`, and advisory `affected_paths` on test edits).
-* **Track B — Extract clean `src/autocode/` (~25–30k LOC) in parallel:** Build one tiny core serving **both** interactive outer-agent workflows and unattended background runs around **4 roles** (`Architect`, `Plan Reviewer`, zero-JSON `Builder`, **strictly read-only** `Verifier/QA`), **4 public states**, unified effective-baseline proof, and file-type-aware verification. Archive `tools/` wholesale once `src/autocode/` clears a pragmatic 3-tier empirical cutover gate.
+* **Track B — Extract clean `src/autocode/` (~31–38k LOC, ~90% reduction) in parallel:** Build one tiny core serving **both** interactive outer-agent workflows and unattended background runs around **4 roles** (`Architect`, `Plan Reviewer`, zero-JSON `Builder`, **strictly read-only** `Verifier/QA`), **4 public states**, unified effective-baseline proof (supporting both fail-to-pass behavioral proof and pass-to-pass refactor guards), and file-type-aware verification. Archive `tools/` wholesale once `src/autocode/` clears a pragmatic 3-tier empirical cutover gate.
 
 ### Owner Decisions Locked (2026-12-09)
 
@@ -27,15 +27,15 @@ Patching individual bugs inside `tools/` cannot reverse combinatorial complexity
 | **Cross-vendor quota failover** | Never silently fall back to the same vendor; try another signed-in *different* vendor first, otherwise transition honestly to `STOPPED`. |
 | **Baseline & `.zip` retirement** | Retire `.zip` bundles (`autocode_protected_store.py`) in `src/autocode/proof/`; use Git `base_commit` + SHA-256-pinned `base_patch` overlays. Unattended runs start in clean worktrees; interactive `verify --plan` treats uncommitted/untracked edits as candidate changes. |
 | **Retired legacy surfaces** | Do not port `autocode chat` TUI, Visual/Figma UI, `coordinate`/`changeset`/`components`, `providers/direct.py`, `write_acceptance_tests`, `AutoResolver`, or `stuck-investigation` to `src/autocode/` (record `AGENTS.md` updates at cutover). Preserve `run`, `board`, `verify`, `pr`, `setup`, `doctor`, `clean`, `agent-step`, `mcp`, saved-v1 read continuity, and all 6 approved providers. |
-| **Cutover gate** | Pragmatic 3-tier gate: Tier 1 zero-spend replays/faults; Tier 2 62-repo parity with bounded sampled executed mutants (2–3/repo) + negative controls; Tier 3 paired live catalog + Arena + Docutils + multi-milestone with `0` false completions, `0` machinery pauses, fixed oracle, full multi-vendor cost logging, and `N=3` reruns on flipped tasks. |
+| **Cutover gate** | Pragmatic 3-tier gate: Tier 1 zero-spend replays/faults split by component availability (Tier 1A at B1, Tier 1B at B2, Tier 1C at B3); Tier 2 62-repo setup/base/coverage parity + bounded sampled executed mutants (2–3/repo) across all 37 targeted/mutation-eligible repos + negative controls; Tier 3 paired live catalog + Arena + Docutils + multi-milestone with `0` false completions, `0` machinery pauses, fixed oracle, full multi-vendor cost logging, and `N=3` reruns on flipped tasks. |
 
 ---
 
 ## 1. Code-Grounded Diagnosis: Why Every Run Surfaces a New Issue
 
 ### 1.1 Measured Scale and Growth
-* **`master` `72a89e6f78` (2026-12-05, [`clean-core-v2.md:20-27`](clean-core-v2.md)):** `1,111` recursive `.py` files in `tools/` totaling `360,047` LOC (`1,079` flat `tools/*.py`, `539` under `200` LOC), `833` files carrying `try: from . import ... except ImportError:` dual-import boilerplate (for which `pyproject.toml:110-114` disables mypy `no-redef`; `TANGLED` in `tests/test_architecture.py` is empty per `AGENTS.md:486-487`, so `833` measures flat-vs-package import boilerplate rather than import cycles), `49` subcommands (`319` long flags), `247` `RunState` keys (`AGENTS.md:500`), `126` distinct `PAUSED_*` literals, and `1,353` `tests/test_*.py` files.
-* **`master` `2b8e465c61` (2026-12-08, 31 commits later):** `1,116` recursive `.py` files totaling `363,615` LOC (`1,084` flat `tools/*.py`)—`+3,568` LOC in three days (`tools/autocode_regression.py` at `3,052` LOC; `tools/autocode_verify.py` at `2,627` LOC; `tools/autocode_verify_judgment.py` at `981` LOC).
+* **`master` `72a89e6f78` (2026-12-05, [`clean-core-v2.md:20-27`](clean-core-v2.md)):** `1,111` recursive `.py` files in `tools/` totaling `360,047` LOC (`1,079` flat `tools/*.py`, `539` under `200` LOC), `833` files carrying `try: from . import ... except ImportError:` dual-import boilerplate (for which `pyproject.toml:110-114` disables mypy `no-redef`; `TANGLED` in `tests/test_architecture.py` is empty per `AGENTS.md:486-487`, so `833` measures flat-vs-package import boilerplate rather than import cycles), `49` subcommands (`319` filtered public long-flag spellings in `clean-core-v2.md:26`; `382` unique `add_argument('--...')` AST literals / `700` occurrences), `259` `RunState` keys in `tools/autocode_run_state.py:KEYS` (`AGENTS.md:500` summarizes "about 247"), `126` distinct `PAUSED_*` literals, and `1,353` `tests/test_*.py` files.
+* **`master` `2b8e465c61` (2026-12-08, 31 commits later):** `1,116` recursive `.py` files totaling `363,615` LOC (`1,084` flat `tools/*.py`, `839` dual-import files), `260` `RunState` keys, `382` unique `add_argument('--...')` AST literals (`704` occurrences), and `1,357` `tests/test_*.py` files—`+3,568` LOC in three days (`tools/autocode_regression.py` at `3,052` LOC; `tools/autocode_verify.py` at `2,627` LOC; `tools/autocode_verify_judgment.py` at `981` LOC). Track A1 (`a23aa0e31e`) adds `+79` LOC (`363,694` LOC) and 1 test file (`1,358`).
 
 ### 1.2 Five Structural Root Causes
 
@@ -73,7 +73,7 @@ Patching individual bugs inside `tools/` cannot reverse combinatorial complexity
 | **Double-migration waste** | None, but keeps 363k LOC forever | None | **High:** untangles 37 cross-imported modules in `tools/` only to archive `tools/` in Stages 3–4 | **None:** `tools/` frozen to 3 tiny PRs; `src/autocode/` built clean once and `tools/` archived wholesale |
 | **Planning cost & loop elimination** | Leaves 5-stage planning spine intact | Merges Requirements+Planner into 1 Architect | Keeps 5-stage spine in unattended runs | **Full:** Track A hard-caps planning immediately; Track B merges into 1 `Architect` |
 | **Verification seam risk** | Low (read-only) | **High:** test-writing QA (`T_qa`) creates a 2nd test-authoring & re-proof loop | Low (read-only QA) | **Lowest:** strictly read-only second-vendor QA fed Surviving Mutant Map; Builder is sole writer |
-| **Final codebase & typing** | 363k LOC, 833 dual-import shims, no `no-redef` | ~25–30k LOC `src/autocode/`, strict `mypy` | ~25–30k LOC eventually, after heavy Stage-2 churn | **~25–30k LOC `src/autocode/`, 0 dual-import shims, strict `mypy` (`no-redef`)** |
+| **Final codebase & typing** | 363k LOC, 839 dual-import shims, no `no-redef` | ~31–38k LOC `src/autocode/`, strict `mypy` | ~31–38k LOC eventually, after heavy Stage-2 churn | **~31–38k LOC `src/autocode/`, 0 dual-import shims, strict `mypy` (`no-redef`)** |
 | **Outer-agent + unattended parity** | No lean outer-agent flow | Unattended only (omits `single-agent-use.md`) | Both, built twice (first in `tools/`, then `src/`) | **Both sharing one tiny core** (interactive ships first in Track A, unified in Track B) |
 
 ### Why Option 3's Stage-2 In-Place Archival Is a Trap (AST Coupling Evidence)
@@ -89,7 +89,7 @@ Untangling 37 cross-imported modules and updating hundreds of legacy tests insid
 
 ---
 
-## 3. Target Architecture (`src/autocode/`, ~25–30k LOC)
+## 3. Target Architecture (`src/autocode/`, ~31–38k LOC)
 
 ### 3.1 One Core Serving Both Interactive and Unattended Modes
 
@@ -115,9 +115,13 @@ PHASE 2 — BUILD & UNIFIED VERIFICATION
 
   [Unified Deterministic Proof + Surviving Mutant Map] (Identical for `run` and `verify --plan`)
                            ──▶ File-type-aware over git diff:
-                               • Code files: _effective_base (base_commit + pinned base_patch)
-                                 fail-to-pass replay, original-test preservation + supersedes,
-                                 diff coverage, changed-line mutation -> Surviving Mutant Map.
+                               • Behavior-changing code diffs: _effective_base (base_commit + pinned
+                                 base_patch) fail-to-pass replay, original-test preservation +
+                                 supersedes, diff coverage, changed-line mutation -> Surviving Mutant Map.
+                               • Behavior-preserving refactors (`guard:` criteria): pass-to-pass proof
+                                 on existing + guard tests across _effective_base and candidate
+                                 (AGENTS.md:199-205, autocode_command_guards.py) — no fabricated
+                                 failing-on-base tests.
                                • Doc/RFC files: factual check / docs linter only (no fake
                                  python -c keyword greps).
                                • Mixed diffs: both automatically, by changed file type.
@@ -151,26 +155,26 @@ PHASE 2 — BUILD & UNIFIED VERIFICATION
 
 4. **File-Type-Aware Verification (No Task Classifier Needed):**
    * Eliminates brittle up-front task classification (`#3010`) and avoids cramming architecture prose into JSON contracts or faking `python -c` keyword-grep checks for Markdown files.
-   * Verification inspects `git diff` directly: code files require deterministic fail-to-pass replay + preservation + coverage/mutation + Verifier; Markdown/doc files require Verifier factual review + human review; mixed RFC+code diffs automatically receive both.
+   * Verification inspects `git diff` directly: behavior-changing code diffs (bugfixes/features) require deterministic fail-to-pass replay + original-test preservation + coverage/mutation + Verifier; behavior-preserving refactors (`guard:` criteria per `AGENTS.md:199-205`, `docs/named-test-proof.md`, and `tools/autocode_command_guards.py`) are proven pass-to-pass on existing and guard tests across `_effective_base` and candidate without fabricating a failing-on-base test; Markdown/doc files require Verifier factual review + human review; mixed RFC+code diffs automatically receive both.
 
 ### 3.3 Surface Retirement & Required `AGENTS.md` Updates at Cutover
 
 | Disposition | Surfaces | Notes / `AGENTS.md` Impact |
 | --- | --- | --- |
 | **Retired (not ported to `src/autocode/`; moved to `archive/` with `tools/`)** | `autocode chat` TUI (`12.8k` LOC), Visual/Figma UI (`17.4k` LOC), `coordinate`/`changeset`/`components` (`~6.1k` LOC), `tools/providers/direct.py` (`134` LOC), `write_acceptance_tests` + `.zip` `autocode_protected_store.py`, `AutoResolver`, `stuck-investigation`, duplicate `PLANNING_STAGES`/`PLANNING_V2_STAGES`, and `auto`/`fast`/`full` lane splits | Record owner updates superseding `AGENTS.md:404-406` (frozen chat), `:438-472` (changesets/coordinate), `:285-293` (`direct.py`), and `#1860` (`Requirements` always first) before cutover. |
-| **Kept (ported/preserved in `src/autocode/`)** | Public CLI (`run`, `board`, `verify`, `pr`, `setup`, `doctor`, `clean`, `mcp`), programmatic `agent-step` / `TaskRun` / `SKILL.md`, all 6 approved backends, token-bound approvals, source-pinned PR receipts, and read-only continuity for saved v1 runs | Preserves all user-facing and outer-agent integrations with zero false completions and strict second-vendor independence. |
+| **Kept (ported/preserved in `src/autocode/`)** | Public CLI (`run`, `board` [decoupled from retired `autocode_chat_polling`], `verify`, `pr`, `setup`, `doctor`, `clean`, `mcp`), programmatic `agent-step` / `TaskRun` / `SKILL.md`, all 6 approved backends, token-bound approvals, source-pinned PR receipts, and read-only continuity for saved v1 runs | Preserves all user-facing and outer-agent integrations with zero false completions and strict second-vendor independence. |
 
-### 3.4 Target `src/autocode/` Package Layout (~25–30k LOC)
+### 3.4 Target `src/autocode/` Package Layout (~31–38k LOC)
 
 Standard Python package with zero `except ImportError:` dual-import shims and strict `mypy` (`no-redef` re-enabled):
 
 | Package | Target Budget | Responsibilities & Lifted Proven Assets |
 | --- | --- | --- |
-| `src/autocode/providers/` | ~`13–15k` LOC | `tools/providers/*` (minus `direct.py`), `second_vendor`, strict cross-vendor quota failover, OS/tool containment, process custody (severing 621-file `tools/` closure) |
-| `src/autocode/proof/` | ~`7.5k` LOC | Unified `verify` + `verify_judgment`, `_effective_base` + `supersedes`, 8 framework parsers, `diff_coverage`, AST/text mutants, `.cjs`/`.mjs` reporters, file-type-aware rules |
+| `src/autocode/providers/` | ~`13–16k` LOC | `tools/providers/*` minus `direct.py` (`9,219` LOC), `second_vendor`, stage choices, strict cross-vendor quota failover/routing, OS/tool/patch containment, and process/metadata custody (~`16.2k` lifted LOC consolidated; severs the ~`300`-file AST transitive `tools/` closure: `299` files from `tools/providers/` minus `direct.py`, `305` from `autocode_second_vendor.py`) |
+| `src/autocode/proof/` | ~`10–13k` LOC | Unified `verify` + `verify_judgment`, `_effective_base` + `supersedes`, `guard:` pass-to-pass refactors, 8 framework parsers, `diff_coverage`, AST/text mutants, `.cjs`/`.mjs` reporters (`2,149` LOC), and file-type-aware rules (consolidated from ~`10.5k` core proof LOC + ~`1.9k` parsers + reporters) |
 | `src/autocode/worktree/` | ~`1.8k` LOC | Clean Git worktrees, source-tree SHA pinning, scannable verified PR receipts (`autocode pr` supporting `verify --plan` branches too) |
 | `src/autocode/loop/` | ~`2.5–3.5k` LOC | 4-role (`Architect`, `Plan Reviewer`, zero-JSON `Builder`, read-only `Verifier/QA`), 4-state durable controller with lease fencing and hard 2-call planning cap |
-| `src/autocode/board/` | ~`0.9k` LOC | `autocode board` (decoupled status polling) + optional thin `TaskRun` actions & OS notifications |
+| `src/autocode/board/` | ~`0.9k` LOC | `autocode board` (replacing `tools/autocode_board.py:36-38`'s `autocode_chat_polling` import with standalone status polling, zero dependency on retired `*chat*` modules) + optional thin `TaskRun` actions & OS notifications |
 | `src/autocode/cli/` | ~`3.0k` LOC | Streamlined `setup`, `doctor`, `mcp`, `agent-step`, `plan --export`, saved-v1 read-only loader, prompts, and skill assets |
 
 ---
@@ -179,14 +183,14 @@ Standard Python package with zero `except ImportError:` dual-import shims and st
 
 ### Track A — Freeze `tools/` (3 Surgical PRs for Immediate Relief; Zero In-Place Archival)
 No large refactors or legacy module archival in `tools/`. Ship only the three surgical fixes that stop recurring daily pain right now:
-- [ ] **A1 — Hard Planning Cap & Strict Cross-Vendor Failover:** Enforce a hard 2-review-call ceiling in planning (disable `stuck-investigation` and allowance renewal during planning; surface open concerns via `NEEDS_INPUT` at the cap), allow `revise_plan` to keep a single consistent requirements/plan body, and enforce strict different-vendor-only quota failover (`STOPPED` when no different vendor is available).
-- [ ] **A2 — Interactive Lean Flow (`agent-step plan` + `autocode verify --plan RUN`):** Ship `--requirements-file PATH`, `agent-step plan`, and `autocode verify --plan RUN` honoring accepted `supersedes` through `autocode_verify_judgment.py` and applying file-type-aware doc/mixed verification (no fake `python -c` assertions for Markdown).
+- [x] **A1 — Hard Planning Cap & Strict Cross-Vendor Failover** (`feat/track-a1-planning-cap-failover`, `a23aa0e31e`): Enforce a hard 2-review-call ceiling in planning (disable `stuck-investigation` and allowance renewal during planning; surface remaining `plan_defect` concerns at `AWAITING_GOAL_APPROVAL` / `NEEDS_INPUT` at the cap) and enforce strict different-vendor-only quota failover (skip same-vendor routes, stopping honestly when no different signed-in vendor is available). Single canonical plan unification (`required_behaviors` consolidation) lands cleanly in Track B (`Architect`) rather than adding schema churn to `tools/`.
+- [ ] **A2 — Interactive Lean Flow (`agent-step plan` + `autocode verify --plan RUN`):** Ship `--requirements-file PATH`, `agent-step plan`, and `autocode verify --plan RUN` honoring accepted `supersedes` through `autocode_verify_judgment.py` and applying file-type-aware doc/mixed verification (preserving `guard:` pass-to-pass refactors and eliminating fake `python -c` assertions for Markdown).
 - [ ] **A3 — Advisory `affected_paths` on Test/Helper Edits:** Stop hard-reverting Builder test-file edits outside `affected_paths` (fixing Go `http2/transport_test.go` immediately while keeping original-test preservation and `supersedes` intact).
 
 ### Track B — Clean-Core Strangler in `src/autocode/` (Parallel)
-- [ ] **B1 — Extract `src/autocode/providers/` & Unified `src/autocode/proof/`:** Sever all `tools/` imports, re-enable strict `mypy` (`no-redef`), port containment/custody/proof invariant tests, and clear **Gate 1 (Tier 1 + Tier 2)**.
-- [ ] **B2 — Build `src/autocode/loop/` & `src/autocode/worktree/`:** Implement the 4-role, 4-state durable controller (`Architect`, 2-call `Plan Reviewer`, zero-JSON sequential `Builder`, read-only `Verifier/QA` fed Surviving Mutant Map) and run deterministic `fake_codex` crash/lease/failover/stale-token fault suites.
-- [ ] **B3 — Wire `src/autocode/cli/`, `board/`, `mcp/`, `agent-step`, & Saved-v1 Read Continuity:** Support interactive `plan + verify --plan`, unattended `run`, scannable PR receipts, and clear **Gate 2 (Tier 3)**.
+- [ ] **B1 — Extract `src/autocode/providers/` & Unified `src/autocode/proof/`:** Sever all `tools/` imports, re-enable strict `mypy` (`no-redef`), port containment/custody/proof invariant tests, and clear **Gate 1 (Tier 1A + Tier 2)** strictly against `src/autocode/`.
+- [ ] **B2 — Build `src/autocode/loop/` & `src/autocode/worktree/`:** Implement the 4-role, 4-state durable controller (`Architect`, 2-call `Plan Reviewer`, zero-JSON sequential `Builder`, read-only `Verifier/QA` fed Surviving Mutant Map) and clear **Tier 1B** (controller/worktree replays and deterministic `fake_codex` crash/lease/failover/stale-token fault suites).
+- [ ] **B3 — Wire `src/autocode/cli/`, `board/`, `mcp/`, `agent-step`, & Saved-v1 Read Continuity:** Replace `tools/autocode_board.py:36-38`'s `autocode_chat_polling` import with standalone polling inside `src/autocode/board/`, wire interactive `plan + verify --plan`, unattended `run`, and scannable PR receipts, and clear **Tier 1C** followed by **Gate 2 (Tier 3)**.
 - [ ] **B4 — Cutover, Wheel Verification & Wholesale Archive:** Switch `pyproject.toml` (`package-dir`, `packages`, `script-files`, packaged prompts/configs/reporters) behind a reversible rollback flag, verify installed-wheel smoke tests, record the agreed `AGENTS.md` updates, and move retired `tools/` wholesale to `archive/`.
 
 ---
@@ -195,19 +199,24 @@ No large refactors or legacy module archival in `tools/`. Ship only the three su
 
 Every harness prerequisite lands **before** the gate that consumes it, ensuring no gate can silently test legacy `tools/` or pass a degenerate candidate.
 
-### Tier 1 — Zero-Spend CI Replays & Fault Regressions (Gates Track A & Track B1–B4)
-Using `tools/autocode_replay_cli.py` (`autocode replay`) and `tools/fake_codex.py` (adding `--candidate-entrypoint` targeting ahead of B2/B3), verify all 6 saved failure classes deterministically:
-1. Cold Round-2 `finalize_plan` bounce & hard 2-call cap (no cap renewal, no `stuck-investigation`, clean `NEEDS_INPUT` with open concerns).
-2. Second-vendor quota exhaustion (verifying failover picks a *different* vendor or exits `STOPPED`, never same-vendor approval).
-3. `bugfix-superseded-test` approved replacement **and** unapproved removal of an `_effective_base`-overlaid test—behaving identically in `autocode run` and `autocode verify --plan RUN`.
-4. Go `http2/transport_test.go` test-file edit outside `affected_paths` succeeding with `0` machinery pauses.
-5. Mixed RFC/Markdown + code diff proving code via fail-to-pass/mutation and docs via read-only Verifier without fake `python -c` greps.
-6. Report-free Builder crash recovery, worker lease fencing, uncertain-launch custody, and stale-token refusal.
+### Tier 1 — Zero-Spend CI Replays & Fault Regressions (Split by Component Availability Across B1–B3)
+Using `tools/autocode_replay_cli.py` (`autocode replay`) and `tools/fake_codex.py` (adding `--candidate-entrypoint` targeting ahead of B2/B3), verify all failure classes deterministically without ever substituting legacy `tools/` for an unbuilt package (Track A runs the applicable replays against `tools/` as A1–A3 land):
+
+* **Tier 1A (Gates B1 / Gate 1 — `src/autocode/providers/` + `src/autocode/proof/` only):**
+  1. Provider-level strict cross-vendor quota failover (selects a *different* signed-in vendor or reports exhausted; never falls back to the same vendor).
+  2. Core proof engine `_effective_base` + `supersedes`: `bugfix-superseded-test` approved replacement **and** unapproved removal of an `_effective_base`-overlaid test.
+  3. File-type-aware & pass-to-pass proof rules: behavior-changing code diff (fail-to-pass + coverage/mutation), behavior-preserving refactor (`guard:` pass-to-pass across effective base and candidate without failing-on-base fabrication), and mixed RFC/Markdown + code diff (no fake `python -c` greps for docs).
+* **Tier 1B (Gates B2 — `src/autocode/loop/` + `src/autocode/worktree/`):**
+  4. Cold Round-2 `finalize_plan` bounce & hard 2-call cap (no cap renewal, no `stuck-investigation`, clean `NEEDS_INPUT` with open concerns) and end-to-end loop transition to `STOPPED` when no different vendor remains on quota exhaustion.
+  5. Go `http2/transport_test.go` test-file edit outside `affected_paths` succeeding with `0` machinery pauses.
+  6. Report-free Builder crash recovery, worker lease fencing, uncertain-launch custody, stale-token refusal, and read-only Verifier routing on mixed RFC+code diffs.
+* **Tier 1C (Gates B3, Ahead of Gate 2 — `src/autocode/cli/` + `--candidate-entrypoint`):**
+  7. End-to-end CLI parity: `autocode run` and `autocode verify --plan RUN` produce identical verdicts on `bugfix-superseded-test` (approved replacement and unapproved removal), plus read-only loading of saved v1 runs.
 
 ### Tier 2 — Candidate-Bound 62-Repository Parity (Gate 1, Before B2)
 * **Scheduled prerequisite (before Gate 1):** Refactor `tools/setup_sweep.py:251` to:
   1. Accept `--candidate-package src/autocode`, stripping `tools/` from worker `PYTHONPATH` (so legacy fallback imports fail) and recording the candidate Git tree SHA in `results.json`.
-  2. Replace `framework.name in mutation_check.FRAMEWORKS` readiness booleans with **bounded sampled executed mutants (2–3 deterministic mutants per repository)** recording generated, killed, and surviving counts—keeping total sweep runtime practical and deterministic across all **62 pinned repositories (10 languages)** in `tools/setup_sweep_repos.json`.
+  2. Verify setup, clean base replay, and suite/targeted coverage parity across **all 62 pinned repositories (10 languages)** in `tools/setup_sweep_repos.json`, and replace the `seen["mutation"] = framework.name in mutation_check.FRAMEWORKS and seen["targeted"]` readiness boolean (`tools/setup_sweep.py:251`) with **bounded sampled executed mutants (2–3 deterministic mutants per repository)** recording generated, killed, and surviving counts across **all targeted/mutation-eligible repositories** (`37/62` currently have `expect.targeted == true` and `expect.mutation == true`; the remaining `25/62` use runners such as `make`, `npm`, `prove`, or non-narrowable suites where `expect.targeted == false`), gating on **non-regression of both eligible and executed-mutant repository counts** versus legacy `tools/`.
   3. Run mandatory **negative-control pre-checks** against an import-broken candidate and a zero-kill/no-op mutator fixture, proving both exit nonzero and fail Gate 1 before evaluating the 62-repo suite.
 
 ### Tier 3 — Candidate-Bound Paired Live Evaluation (Gate 2, Before B4 Cutover)
