@@ -630,7 +630,10 @@ class CLIBackendBase:
     def _execution_env(self, request: RunRequest) -> dict[str, str]:
         """Scrubbed execution environment for ``request`` (subclasses may layer policy config)."""
         del request
-        return self.child_env()
+        env = self.child_env()
+        # Prevent Python test runs inside Builder/Verifier turns from polluting the worktree with __pycache__.
+        env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+        return env
 
     def _prepare_execution(self, request: RunRequest, temp_dir: Path) -> list[str]:
         """Build argv and stage any per-invocation temporary policy/schema files inside ``temp_dir``."""
@@ -1389,7 +1392,7 @@ class OpenCodeBackend(CLIBackendBase):
         return [cand for cand in self.discover_routes(workspace) if cand.billing == "subscription"]
 
     def _execution_env(self, request: RunRequest) -> dict[str, str]:
-        env = self.child_env()
+        env = super()._execution_env(request)
         bash_rules: dict[str, str] = {
             "*": "allow",
             **bash_publish_denials(),
@@ -1526,7 +1529,7 @@ class KiloBackend(CLIBackendBase):
         return [cand for cand in self.discover_routes(workspace) if cand.billing == "subscription"]
 
     def _execution_env(self, request: RunRequest) -> dict[str, str]:
-        env = self.child_env()
+        env = super()._execution_env(request)
         bash_rules: dict[str, str] = {
             "*": "allow",
             **bash_publish_denials(),

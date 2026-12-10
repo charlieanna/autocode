@@ -388,6 +388,29 @@ class PRReceiptVerificationTests(unittest.TestCase):
                     waivers=[wt.GapWaiver(gap_id=gap.gap_id, blob_sha256=app_blob_sha, reason="equivalent")],
                 )
 
+    def test_create_task_worktree_keeps_primary_repo_git_status_clean_via_local_exclude(self) -> None:
+        """Creating a default .autocode/worktrees checkout never dirties git status or tracked .gitignore."""
+        wt = _wt()
+        with tempfile.TemporaryDirectory() as tmp_str:
+            repo = Path(tmp_str) / "no_gitignore_repo"
+            repo.mkdir()
+            _init_repo(repo)
+            self.assertFalse((repo / ".gitignore").exists())
+
+            task_wt_1 = wt.create_task_worktree(repo, "First task")
+            task_wt_2 = wt.create_task_worktree(repo, "Second task")
+            self.assertTrue(task_wt_1.worktree_path.is_dir())
+            self.assertTrue(task_wt_2.worktree_path.is_dir())
+
+            # Primary checkout has zero untracked files and tracked .gitignore was never created.
+            status = wt.run_git(repo, ("status", "--porcelain")).stdout.decode("utf-8").strip()
+            self.assertEqual("", status)
+            self.assertFalse((repo / ".gitignore").exists())
+
+            # .git/info/exclude contains exactly one '.autocode/' entry (idempotent across worktrees).
+            exclude_text = (repo / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+            self.assertEqual(1, [ln.strip() for ln in exclude_text.splitlines()].count(".autocode/"))
+
 
 if __name__ == "__main__":
     unittest.main()

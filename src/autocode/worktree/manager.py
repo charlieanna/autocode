@@ -109,6 +109,34 @@ def _validate_managed_path(worktrees_root: Path, slug: str) -> Path:
     return candidate
 
 
+def _ensure_local_git_exclude(repo_root: Path, wt_root: Path) -> None:
+    """Keep local worktree storage invisible to ``git status`` without modifying tracked ``.gitignore``."""
+    if not wt_root.is_relative_to(repo_root) or wt_root == repo_root:
+        return
+    rel_parts = wt_root.relative_to(repo_root).parts
+    if not rel_parts:
+        return
+    entry = f"{rel_parts[0]}/"
+    ignored = run_git(repo_root, ("check-ignore", "-q", entry), check=False)
+    if ignored.returncode == 0:
+        return
+    raw_common = run_git(repo_root, ("rev-parse", "--git-common-dir")).stdout.decode("utf-8").strip()
+    if not raw_common:
+        return
+    common_dir = Path(raw_common)
+    if not common_dir.is_absolute():
+        common_dir = (repo_root / common_dir).resolve()
+    exclude_path = common_dir / "info" / "exclude"
+    exclude_path.parent.mkdir(parents=True, exist_ok=True)
+    existing = exclude_path.read_text(encoding="utf-8") if exclude_path.is_file() else ""
+    existing_lines = {ln.strip() for ln in existing.splitlines()}
+    if entry in existing_lines or rel_parts[0] in existing_lines:
+        return
+    prefix = "" if (not existing or existing.endswith("\n")) else "\n"
+    with exclude_path.open("a", encoding="utf-8") as handle:
+        handle.write(f"{prefix}{entry}\n")
+
+
 def create_task_worktree(
     project_root: Path,
     task: str,
@@ -122,6 +150,7 @@ def create_task_worktree(
     repo_root = _resolve_repo_root(project_root)
     base_commit = run_git(repo_root, ("rev-parse", "--verify", f"{base_ref}^{{commit}}")).stdout.decode("ascii").strip()
     wt_root = worktrees_root.resolve() if worktrees_root is not None else default_worktrees_root(repo_root)
+    _ensure_local_git_exclude(repo_root, wt_root)
     wt_root.mkdir(parents=True, exist_ok=True)
     chosen_slug = slug if slug is not None else slugify_task(task, suffix_seed=suffix_seed)
     wt_path = _validate_managed_path(wt_root, chosen_slug)

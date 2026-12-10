@@ -1154,6 +1154,13 @@ print(json.dumps({"type": "step_finish", "usage": {"input_tokens": 60, "output_t
         self.assertEqual(1, res_429.exit_code)
         self.assertTrue(res_429.quota_exceeded)
 
+        # 5. Execution env sets PYTHONDONTWRITEBYTECODE=1 across base & overridden backends so runs never pollute __pycache__.
+        self.assertEqual("1", agy_ok._execution_env(req)["PYTHONDONTWRITEBYTECODE"])
+        oc_req = p.RunRequest("builder", p.RouteSpec("opencode", "zai-coding-plan/glm-5.3"), self.ws, "hi")
+        self.assertEqual("1", p.OpenCodeBackend(env=self.base_env)._execution_env(oc_req)["PYTHONDONTWRITEBYTECODE"])
+        kilo_req = p.RunRequest("builder", p.RouteSpec("kilocode", "alibaba-token-plan/qwen3.8-max"), self.ws, "hi")
+        self.assertEqual("1", p.KiloBackend(env=self.base_env)._execution_env(kilo_req)["PYTHONDONTWRITEBYTECODE"])
+
 
 if __name__ == "__main__":
     unittest.main()
