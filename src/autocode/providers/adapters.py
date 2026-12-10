@@ -65,7 +65,8 @@ from .protocol import (
 )
 
 _QUOTA_ERROR_RE = re.compile(
-    r"(?:usage limit|rate limit|quota exceeded|weekly cap|out of quota|too many requests|429\b|"
+    r"(?:usage limit|rate limit|quota exceeded|weekly cap|out of quota|too many requests|"
+    r"http[/\s]*429\b|status(?:\s+code)?\s*[:=]?\s*429\b|error(?:\s+code)?\s*[:=]?\s*429\b|\b429\s+too\s+many|"
     r"resource_exhausted|hit your limit|credit balance|insufficient_quota)",
     re.IGNORECASE,
 )
@@ -437,6 +438,15 @@ def extract_stream_outcome(text: str) -> tuple[str, str]:
             elif isinstance(res.get("response"), str) and res["response"].strip():
                 final_text = res["response"].strip()
             continue
+        if ev == "error":
+            err = obj.get("error") or obj.get("message")
+            if isinstance(err, dict):
+                stream_error = str(err.get("message") or err)
+            elif err:
+                stream_error = str(err)
+            else:
+                stream_error = "Antigravity CLI stream error"
+            continue
 
         kind = obj.get("type")
         # Codex CLI (`item.completed` agent_message / `turn.failed` / `error`).
@@ -481,6 +491,10 @@ def extract_stream_outcome(text: str) -> tuple[str, str]:
             txt = obj["part"].get("text")
             if isinstance(txt, str) and txt:
                 opencode_chunks.append(txt)
+        # Bare top-level error JSON object without `event` or `type` discriminator.
+        elif not ev and not kind and obj.get("error"):
+            err = obj["error"]
+            stream_error = str(err.get("message") if isinstance(err, dict) else err)
 
     if not final_text:
         if agy_deltas:
@@ -638,20 +652,34 @@ class CLIBackendBase:
                 stdin_text=self.format_stdin(request),
                 timeout_seconds=request.timeout_seconds,
             )
-        combined = strip_ansi(f"{receipt.stdout}\n{receipt.stderr}")
+        clean_stderr = strip_ansi(receipt.stderr)
+        non_json_stdout_lines = [
+            ln.strip()
+            for ln in strip_ansi(receipt.stdout).splitlines()
+            if ln.strip() and not ln.strip().startswith("{")
+        ]
         in_tok, out_tok, cache_tok, cost = parse_jsonl_usage(receipt.stdout)
         final_text, stream_error = extract_stream_outcome(receipt.stdout)
-        quota_hit = is_quota_failure(combined) or is_quota_failure(stream_error)
         exit_code = -1 if receipt.timed_out else (receipt.exit_code if receipt.exit_code is not None else -1)
         error_msg = ""
         if receipt.timed_out:
             error_msg = f"{self.label} timed out after {request.timeout_seconds}s"
         elif exit_code != 0:
-            lines = [ln.strip() for ln in combined.splitlines() if ln.strip()]
-            error_msg = stream_error or (lines[-1] if lines else f"{self.label} exited with code {exit_code}")
+            err_lines = [ln.strip() for ln in clean_stderr.splitlines() if ln.strip()]
+            fallback_lines = err_lines or non_json_stdout_lines
+            error_msg = stream_error or (
+                fallback_lines[-1] if fallback_lines else f"{self.label} exited with code {exit_code}"
+            )
         elif stream_error:
             exit_code = 1
             error_msg = stream_error
+        # A successful turn (exit_code == 0 with no stream error) is NEVER a quota failure.
+        # On failure, inspect only structured stream errors, stderr, and non-JSON stdout lines
+        # so JSONL tool/file payloads or token counts (e.g. "output_tokens": 429) never false-trigger.
+        quota_hit = False
+        if exit_code != 0 and not receipt.timed_out:
+            quota_surface = "\n".join(part for part in (stream_error, clean_stderr, *non_json_stdout_lines) if part)
+            quota_hit = is_quota_failure(quota_surface)
         if request.report_path is not None and exit_code == 0 and not request.report_path.is_file() and final_text:
             _write_atomic_text(request.report_path, final_text)
         report_exists = request.report_path is not None and request.report_path.is_file()

@@ -430,6 +430,21 @@ if args == ["models"]:
     sys.exit(0)
 assert "GH_TOKEN" not in os.environ, "GH_TOKEN leaked!"
 assert "AGY_LOG_FILE" not in os.environ, "AGY_LOG_FILE leaked!"
+scenario = os.environ.get("SHIM_AGY_SCENARIO", "ok")
+if scenario == "success_with_429_and_rate_limit_prose":
+    print(json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "Implemented rate limit guard and checked quota exceeded path in 0.429s."}}))
+    print(json.dumps({"event": "result", "result": {"status": "success", "usage": {"input_tokens": 1429, "cache_read_tokens": 429, "output_tokens": 429}}}))
+    sys.exit(0)
+if scenario == "nonzero_with_jsonl_rate_limit_only":
+    print(json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "output": "rate limit test fixture"}}))
+    print("SyntaxError: unexpected token", file=sys.stderr)
+    sys.exit(1)
+if scenario == "stream_error_quota":
+    print(json.dumps({"event": "error", "error": {"message": "RESOURCE_EXHAUSTED: weekly cap"}}))
+    sys.exit(0)
+if scenario == "stderr_http_429":
+    print("HTTP 429 Too Many Requests", file=sys.stderr)
+    sys.exit(1)
 print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 90, "output_tokens": 30}, "argv": args}))
 """,
         )
@@ -1084,6 +1099,60 @@ print(json.dumps({"type": "step_finish", "usage": {"input_tokens": 60, "output_t
             ("agy", "gemini-4-neon", "xhigh"),
             (dec_fit.selected.backend, dec_fit.selected.model, dec_fit.selected.reasoning_effort),
         )
+
+    def test_quota_detection_never_false_triggers_on_success_or_jsonl_payload(self) -> None:
+        """Regression test for live-caught Builder bug: exit_code==0 or JSONL payloads never false-trigger quota."""
+        p = _PROVIDERS
+        assert p is not None
+
+        # Direct regex checks: arbitrary numbers containing 429 do NOT match; real HTTP 429 / quota text DOES.
+        for benign in ('"output_tokens": 429', "duration 0.429s", "line 429", "step_1429"):
+            self.assertFalse(p.is_quota_failure(benign), f"False positive on {benign!r}")
+        for real_hit in (
+            "HTTP 429 Too Many Requests",
+            "status code: 429",
+            "Error 429: slowed",
+            "429 Too Many Requests",
+            "weekly cap reached",
+            "usage limit exceeded",
+            "RESOURCE_EXHAUSTED",
+        ):
+            self.assertTrue(p.is_quota_failure(real_hit), f"Missed real quota message {real_hit!r}")
+
+        req = p.RunRequest(
+            role="builder",
+            route=p.RouteSpec("agy", "gemini-4-carbon", reasoning_effort="medium"),
+            workspace=self.ws,
+            prompt="implement",
+            readonly=False,
+        )
+
+        # 1. Successful exit_code==0 turn with 429 token counts AND "rate limit"/"quota exceeded" prose -> NOT quota!
+        agy_ok = p.AgyBackend(env={**self.base_env, "SHIM_AGY_SCENARIO": "success_with_429_and_rate_limit_prose"})
+        res_ok = agy_ok.run(req)
+        self.assertEqual(0, res_ok.exit_code)
+        self.assertFalse(res_ok.quota_exceeded)
+        self.assertEqual((1858, 429, 429), (res_ok.input_tokens, res_ok.output_tokens, res_ok.cached_tokens))
+
+        # 2. Non-zero failure whose JSONL tool output mentions "rate limit" but stderr is SyntaxError -> NOT quota!
+        agy_syntax = p.AgyBackend(env={**self.base_env, "SHIM_AGY_SCENARIO": "nonzero_with_jsonl_rate_limit_only"})
+        res_syntax = agy_syntax.run(req)
+        self.assertEqual(1, res_syntax.exit_code)
+        self.assertFalse(res_syntax.quota_exceeded)
+        self.assertIn("SyntaxError", res_syntax.error_message)
+
+        # 3. Structured stream error event with RESOURCE_EXHAUSTED even on exit_code==0 -> exit_code==1 + quota=True!
+        agy_stream_q = p.AgyBackend(env={**self.base_env, "SHIM_AGY_SCENARIO": "stream_error_quota"})
+        res_stream_q = agy_stream_q.run(req)
+        self.assertEqual(1, res_stream_q.exit_code)
+        self.assertTrue(res_stream_q.quota_exceeded)
+        self.assertIn("RESOURCE_EXHAUSTED", res_stream_q.error_message)
+
+        # 4. Non-zero failure with stderr "HTTP 429 Too Many Requests" -> quota=True!
+        agy_429 = p.AgyBackend(env={**self.base_env, "SHIM_AGY_SCENARIO": "stderr_http_429"})
+        res_429 = agy_429.run(req)
+        self.assertEqual(1, res_429.exit_code)
+        self.assertTrue(res_429.quota_exceeded)
 
 
 if __name__ == "__main__":
