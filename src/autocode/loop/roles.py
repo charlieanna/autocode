@@ -286,6 +286,9 @@ def build_architect_prompt(
         "- Otherwise return status='ready' with one canonical plan: clear sequential milestones, concrete acceptance criteria,\n"
         "  advisory_paths (guidance only), optional guards (for behavior-preserving refactors), and optional supersedes\n"
         "  (only if an existing test's behavior is intentionally replaced).\n"
+        "- Set allow_import_seam=true whenever the plan introduces new modules, classes, functions, or symbols\n"
+        "  (including all greenfield and new-feature tasks whose tests import newly added code); set\n"
+        "  allow_import_seam=false only for in-place fixes to existing symbols.\n"
         "- Return ONLY valid JSON matching the attached schema."
     )
     return "\n\n".join(parts) + "\n"
@@ -454,6 +457,12 @@ def build_verifier_prompt(
     parts.append(
         "INSTRUCTIONS:\n"
         "- Inspect the diff and repository files to verify every acceptance criterion and check for real bugs.\n"
+        "- You run inside a strictly read-only sandbox where compiled toolchains (e.g., `go test`, `cargo test`,\n"
+        "  compilers, build caches) may be blocked from creating temporary build directories. The\n"
+        "  `DETERMINISTIC PROOF SUMMARY` above was already executed and machine-verified by AutoCode outside the\n"
+        "  read-only sandbox on this exact workspace tree; NEVER block approval solely because your read-only\n"
+        "  sandbox prevents running a compiler or test runner — base blocking findings strictly on concrete code,\n"
+        "  contract, security, or test-coverage defects.\n"
         "- Grade strictly against the approved plan's contract and declared types: reserve severity='blocking' for\n"
         "  concrete correctness, contract, security, data-loss, or missing acceptance-criterion failures under realistic\n"
         "  typed inputs. Do NOT block on adversarial type-system/IEEE-754 extremes outside the plan (e.g., passing\n"

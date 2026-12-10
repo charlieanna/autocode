@@ -716,9 +716,14 @@ def judge_proof(
                 for tid in sorted(cand_passed):
                     if tid in base_failed or (_expand_python_aliases([tid]) & base_failed):
                         fail_to_pass.append(tid)
-                # Import-seam / unloadable credit (when allowed): new test couldn't collect on base due to missing
-                # new symbol, and passes on candidate.
-                if not fail_to_pass and allow_import_seam and base_uncollected and cand_passed - base_passed:
+                # Import-seam / unloadable credit: allowed explicitly via plan OR inherently when
+                # every changed product code file is newly added (greenfield / brand-new modules
+                # that cannot exist on the unfixed base).
+                all_product_added = bool(diff.product_files) and all(
+                    changes.get(p) == "added" for p in diff.product_files
+                )
+                effective_import_seam = allow_import_seam or all_product_added
+                if not fail_to_pass and effective_import_seam and base_uncollected and cand_passed - base_passed:
                     for tid in sorted(cand_passed - base_passed):
                         if tid in cand_passed_aliases:
                             fail_to_pass.append(tid)
@@ -726,7 +731,15 @@ def judge_proof(
                         "feature import-seam credit: new tests could not collect on base and pass on candidate"
                     )
                 if not fail_to_pass:
-                    failures.append("the candidate's tests pass on the unfixed effective base (no fail-to-pass proof)")
+                    if base_uncollected and not effective_import_seam:
+                        failures.append(
+                            "the candidate's tests failed to collect on the unfixed effective base "
+                            "(import-seam credit disabled)"
+                        )
+                    else:
+                        failures.append(
+                            "the candidate's tests pass on the unfixed effective base (no fail-to-pass proof)"
+                        )
             elif cand_res is None or cand_res.complete:
                 # Exit-code-only fallback when runner cannot report per-test results.
                 if base_with_candidate_tests_receipt.exit_code == 0:

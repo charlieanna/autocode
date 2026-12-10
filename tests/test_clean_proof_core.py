@@ -769,6 +769,17 @@ class AuditFindings6To9Tests(unittest.TestCase):
             allow_import_seam=False,
         )
         self.assertEqual("FAIL", v_seam_denied.status)
+        self.assertTrue(any("failed to collect" in msg for msg in v_seam_denied.failures), v_seam_denied.failures)
+        # Live-caught greenfield fix: when ALL product files are newly added ("added"), new modules
+        # cannot exist on base, so import-seam collection errors are credited even if allow_import_seam=False.
+        v_greenfield_seam = p.judge_proof(
+            changes={"todo.py": "added", "test_todo.py": "added", "README.md": "added"},
+            candidate_receipt=cand_ok,
+            base_with_candidate_tests_receipt=base_uncollected,
+            allow_import_seam=False,
+        )
+        self.assertEqual("PASS", v_greenfield_seam.status)
+        self.assertTrue(v_greenfield_seam.fail_to_pass)
 
         # 4. Candidate exit_code==0 with complete=False -> UNVERIFIED (never PASS)!
         cand_incomplete = p.CommandReceipt(

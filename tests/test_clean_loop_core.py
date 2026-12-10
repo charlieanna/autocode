@@ -447,6 +447,10 @@ class LoopCoreTests(unittest.TestCase):
             p0 = lp.build_verifier_prompt("Task", plan, diff_s, verdict_ok, repair_round=0)
             self.assertNotIn("DIFF-LOCKED CHECK", p0)
             self.assertIn("severity='advisory'", p0)
+            self.assertIn("NEVER block approval solely because your read-only", p0)
+            self.assertIn("go test", p0)
+            arch_prompt = lp.build_architect_prompt("Build a new CLI")
+            self.assertIn("allow_import_seam=true", arch_prompt)
             p1 = lp.build_verifier_prompt(
                 "Task", plan, diff_s, verdict_ok, repair_round=1, prior_findings=["[F1] fix boundary"]
             )
