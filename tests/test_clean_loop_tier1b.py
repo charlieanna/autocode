@@ -1014,6 +1014,9 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
                     )
                 marker = "OR produce a blocking finding with a concrete failing_input so Builder adds a test):\n"
                 gaps = json.loads(req.prompt.split(marker, 1)[1].split("\n\nGIT DIFF:", 1)[0])
+                # Repair re-verification (call 2) MUST be diff-locked to prior round's blocking finding F1!
+                self.assertIn("REPAIR RE-VERIFICATION (ROUND 1) — DIFF-LOCKED CHECK", req.prompt)
+                self.assertIn("[F1]", req.prompt)
                 waivers = [{"gap_id": g["gap_id"], "blob_sha256": g["blob_sha256"], "reason": "verified"} for g in gaps]
                 return pr.RunResult(
                     exit_code=0,

@@ -1113,6 +1113,16 @@ class LoopController:
                 return f"After milestone {milestone_id}, failing tests remain: {', '.join(failed[:8])}"
             return f"After milestone {milestone_id}, test suite exited {exit_code}"
 
+    def _last_repair_items(self) -> list[str]:
+        """Recover the most recent repair round's blocking findings from ``events.jsonl`` for diff-locked re-verification."""
+        for ev in reversed(self.store.read_events()):
+            if ev.get("event") == "repair_round_started":
+                raw = ev.get("items")
+                if isinstance(raw, list):
+                    return [str(x) for x in raw if isinstance(x, str) and x.strip()]
+                return []
+        return []
+
     def _run_phase2_build_and_verify(
         self,
         state: RunState,
@@ -1272,6 +1282,7 @@ class LoopController:
                     deleted=(),
                     unified_diff=proof_res.diff_unified,
                 )
+                prior_findings = self._last_repair_items() if cur.repair_round > 0 else ()
                 v_prompt = build_verifier_prompt(
                     cur.task,
                     plan,
@@ -1279,6 +1290,8 @@ class LoopController:
                     verdict,
                     coverage_status=proof_res.coverage_status,
                     mutation_status=proof_res.mutation_status,
+                    repair_round=cur.repair_round,
+                    prior_findings=prior_findings,
                 )
                 try:
                     cur, verifier_route, v_res = self._run_role(

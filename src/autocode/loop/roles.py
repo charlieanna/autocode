@@ -317,8 +317,15 @@ def build_plan_reviewer_prompt(
     else:
         parts.append(
             "Verify the plan against the actual repository source and tests. Flag ONLY concrete correctness,\n"
-            "containment, missing edge-case, or test-preservation defects (severity='blocking')."
+            "containment, missing edge-case, or test-preservation defects as severity='blocking'."
         )
+    parts.append(
+        "PROPORTIONALITY RULE:\n"
+        "- Reserve severity='blocking' for concrete defects under the task's stated requirements and declared types.\n"
+        "- Do NOT block on extreme IEEE-754/type-abuse edge cases outside the task contract (e.g., 1e308 overflow or\n"
+        "  arbitrary-precision Fraction/2**53+1 arithmetic on standard float APIs, or non-standard JSON duplicate-key\n"
+        "  parsers) unless the task explicitly requires them; record optional hardening ideas as severity='advisory'."
+    )
     parts.append("Return ONLY valid JSON matching the attached schema.")
     return "\n\n".join(parts) + "\n"
 
@@ -376,8 +383,15 @@ def build_verifier_prompt(
     *,
     coverage_status: str = "ok",
     mutation_status: str = "ok",
+    repair_round: int = 0,
+    prior_findings: Sequence[str] = (),
 ) -> str:
-    """Build a strictly read-only second-vendor Verifier/QA prompt with Surviving Mutant Map."""
+    """Build a strictly read-only second-vendor Verifier/QA prompt with Surviving Mutant Map.
+
+    On repair re-verification passes (``repair_round > 0``), diff-locks the review to prior
+    blocking findings, regressions introduced by the repair, and remaining gap-map entries so
+    verification converges cleanly instead of moving goalposts.
+    """
     gaps_payload = [
         {
             "gap_id": g.gap_id,
@@ -418,12 +432,37 @@ def build_verifier_prompt(
         "(gap_id, blob_sha256, reason) if equivalent/non-blocking, OR produce a blocking finding with a concrete "
         "failing_input so Builder adds a test):\n" + json.dumps(gaps_payload, indent=2),
         f"GIT DIFF:\n{diff_excerpt}",
+    ]
+    if repair_round > 0:
+        prior_block = (
+            "\n".join(f"- {item}" for item in prior_findings)
+            if prior_findings
+            else "- (See earlier proof/repair edits in the diff above.)"
+        )
+        parts.append(
+            f"REPAIR RE-VERIFICATION (ROUND {repair_round}) — DIFF-LOCKED CHECK:\n"
+            "Builder has already applied fixes for the prior round's blocking findings below.\n"
+            "Focus strictly on:\n"
+            "  1. Verifying that EVERY prior blocking finding below is resolved.\n"
+            "  2. Checking whether the repair edits introduced any new correctness regression.\n"
+            "  3. Resolving every remaining entry in the gap map (waive equivalent/non-blocking gaps with exact\n"
+            "     (gap_id, blob_sha256), or flag genuinely untested required behavior).\n"
+            "Do NOT move the goalposts by inventing brand-new out-of-spec nitpicks on untouched code that already\n"
+            "satisfies the approved plan.\n"
+            f"PRIOR BLOCKING FINDINGS:\n{prior_block}"
+        )
+    parts.append(
         "INSTRUCTIONS:\n"
-        "- Inspect the diff and repository files to verify every acceptance criterion and check for edge-case bugs.\n"
+        "- Inspect the diff and repository files to verify every acceptance criterion and check for real bugs.\n"
+        "- Grade strictly against the approved plan's contract and declared types: reserve severity='blocking' for\n"
+        "  concrete correctness, contract, security, data-loss, or missing acceptance-criterion failures under realistic\n"
+        "  typed inputs. Do NOT block on adversarial type-system/IEEE-754 extremes outside the plan (e.g., passing\n"
+        "  Fraction(2**53+1, 1) or 2**55/1e308 extremes to standard float APIs, or demanding custom duplicate-key JSON\n"
+        "  parsers when stdlib json.loads satisfies the plan); record optional hardening suggestions as severity='advisory'.\n"
         "- For doc/RFC files, verify factual accuracy against repository code without demanding code tests.\n"
         "- Set approved=true ONLY when there are zero blocking findings and every gap in the gap map is waived with exact (gap_id, blob_sha256).\n"
-        "- Return ONLY valid JSON matching the attached schema.",
-    ]
+        "- Return ONLY valid JSON matching the attached schema."
+    )
     return "\n\n".join(parts) + "\n"
 
 

@@ -433,6 +433,27 @@ class LoopCoreTests(unittest.TestCase):
                     revision=1,
                 )
 
+            # Live-caught fix: Verifier repair re-verification prompt is diff-locked to prior blocking findings!
+            wt_mod = importlib.import_module("autocode.worktree")
+            pf_mod = importlib.import_module("autocode.proof")
+            diff_s = wt_mod.DiffSummary(
+                base_commit="a" * 40,
+                added=(),
+                modified=("x.py",),
+                deleted=(),
+                unified_diff="diff --git a/x.py b/x.py\n",
+            )
+            verdict_ok = pf_mod.ProofVerdict(status="PASS", diff_kind="code", guard_only=False)
+            p0 = lp.build_verifier_prompt("Task", plan, diff_s, verdict_ok, repair_round=0)
+            self.assertNotIn("DIFF-LOCKED CHECK", p0)
+            self.assertIn("severity='advisory'", p0)
+            p1 = lp.build_verifier_prompt(
+                "Task", plan, diff_s, verdict_ok, repair_round=1, prior_findings=["[F1] fix boundary"]
+            )
+            self.assertIn("REPAIR RE-VERIFICATION (ROUND 1) — DIFF-LOCKED CHECK", p1)
+            self.assertIn("[F1] fix boundary", p1)
+            self.assertIn("Do NOT move the goalposts", p1)
+
 
 if __name__ == "__main__":
     unittest.main()
