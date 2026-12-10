@@ -1134,6 +1134,24 @@ class AuditFindings6To9Tests(unittest.TestCase):
         self.assertEqual(["unittest.loader._FailedTest.test_broken"], parsed_broken["collection_errors"])
         self.assertTrue(parsed_broken["complete"])
 
+        # Live-caught docutils fix: test writing stderr warnings mid-line right after `... ` followed by bare `ok`!
+        noisy_out = textwrap.dedent(
+            """\
+            test_clean (tests.test_dep.T.test_clean) ... ok
+            test_noisy (tests.test_dep.T.test_noisy) ... WARNING/2: missing image file
+            WARNING/2: second warning line
+            ok
+            ----------------------------------------------------------------------
+            Ran 2 tests in 0.002s
+
+            OK
+            """
+        )
+        parsed_noisy = v.parse_unittest_output(noisy_out)
+        assert parsed_noisy is not None
+        self.assertTrue(parsed_noisy["complete"])
+        self.assertEqual(["tests.test_dep.T.test_clean", "tests.test_dep.T.test_noisy"], parsed_noisy["passed"])
+
         # Truncated output where Ran N > parsed count MUST mark complete=False so dropped tests NEVER falsely pass!
         truncated = (
             "test_plain (tests.test_demo.T.test_plain) ... ok\n"

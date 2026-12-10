@@ -31,8 +31,10 @@ VITEST_REPORTER = REPORTERS_DIR / "vitest_reporter.cjs"
 
 _UNITTEST_STATUS_PAT = r"(ok|FAIL|ERROR|skipped.*|expected failure|unexpected success)"
 _UNITTEST_ROW_RE = re.compile(rf"^(\S+)\s+\(([^)]+)\)\s+\.\.\.\s+{_UNITTEST_STATUS_PAT}$")
-_UNITTEST_HEADER_RE = re.compile(r"^(\S+)\s+\(([^)]+)\)(?:\s+\.\.\.)?\s*$")
+_UNITTEST_HEADER_RE = re.compile(r"^(\S+)\s+\(([^)]+)\)(?:\s+(\.\.\.))?\s*$")
+_UNITTEST_NOISY_HEADER_RE = re.compile(r"^(\S+)\s+\(([^)]+)\)\s+\.\.\.\s+\S")
 _UNITTEST_CONT_RE = re.compile(rf".*\s+\.\.\.\s+{_UNITTEST_STATUS_PAT}$")
+_UNITTEST_BARE_STATUS_RE = re.compile(rf"^{_UNITTEST_STATUS_PAT}$")
 _UNITTEST_SUBTEST_RE = re.compile(rf"^\s+(\S+)\s+\(([^)]+)\)\s+\([^)]*\)\s+\.\.\.\s+{_UNITTEST_STATUS_PAT}$")
 _UNITTEST_SUMMARY_RE = re.compile(r"^Ran (\d+) tests? in ", re.M)
 _CARGO_ROW_RE = re.compile(r"^test\s+(.+?)\s+\.\.\.\s+(ok|FAILED|ignored)\s*$")
@@ -475,7 +477,7 @@ def parse_unittest_output(output: str) -> dict[str, Any] | None:
             skipped.discard(tid)
             failed.add(tid)
 
-    pending: tuple[str, str] | None = None
+    pending: tuple[str, str, bool] | None = None
     for raw_line in output.splitlines():
         stripped = raw_line.strip()
         if stripped.startswith(("======", "------")):
@@ -499,17 +501,30 @@ def parse_unittest_output(output: str) -> dict[str, Any] | None:
             continue
 
         # 3. Continuation status line for a docstring-annotated test (`Docstring text. ... ok`)
+        #    OR bare status line (`ok` / `FAIL` / `ERROR`) after mid-line test stderr/warnings.
         if pending is not None:
             cont_m = _UNITTEST_CONT_RE.match(stripped)
             if cont_m:
                 _record(pending[0], pending[1], cont_m.group(1))
                 pending = None
                 continue
+            if pending[2]:
+                bare_m = _UNITTEST_BARE_STATUS_RE.match(stripped)
+                if bare_m:
+                    _record(pending[0], pending[1], bare_m.group(1))
+                    pending = None
+                    continue
 
         # 4. Header-only line (`test_foo (mod.Cls.test_foo)` or `test_sub (mod.Cls.test_sub) ... `)
         hdr_m = _UNITTEST_HEADER_RE.match(stripped)
         if hdr_m:
-            pending = (hdr_m.group(1), hdr_m.group(2))
+            pending = (hdr_m.group(1), hdr_m.group(2), bool(hdr_m.group(3)))
+            continue
+
+        # 5. Header interrupted mid-line by test stdout/stderr warnings (`test_foo (mod.Cls.test_foo) ... WARNING: ...`)
+        noisy_m = _UNITTEST_NOISY_HEADER_RE.match(stripped)
+        if noisy_m:
+            pending = (noisy_m.group(1), noisy_m.group(2), True)
 
     summary_m = _UNITTEST_SUMMARY_RE.search(output)
     ran_count = int(summary_m.group(1)) if summary_m else None
