@@ -51,12 +51,24 @@ class Framework:
     targeted: bool = True
 
 
-def _clean_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
+def _clean_env(extra: Mapping[str, str] | None = None, *, cwd: Path | str | None = None) -> dict[str, str]:
     env = dict(os.environ)
-    env.pop("PYTHONDONTWRITEBYTECODE", None)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     if extra:
         env.update(extra)
+    if cwd is not None:
+        root = Path(cwd).resolve()
+        prefixes: list[str] = []
+        src_dir = root / "src"
+        if src_dir.is_dir() and not src_dir.is_symlink():
+            prefixes.append(str(src_dir))
+        prefixes.append(str(root))
+        existing = [p for p in (env.get("PYTHONPATH") or "").split(os.pathsep) if p]
+        merged: list[str] = []
+        for entry in (*prefixes, *existing):
+            if entry not in merged:
+                merged.append(entry)
+        env["PYTHONPATH"] = os.pathsep.join(merged)
     return env
 
 
@@ -345,7 +357,7 @@ def run_command(
             command,
             shell=True,
             cwd=str(cwd),
-            env=_clean_env(env),
+            env=_clean_env(env, cwd=cwd),
             capture_output=True,
             text=True,
             encoding="utf-8",

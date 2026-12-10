@@ -1144,6 +1144,32 @@ class AuditFindings6To9Tests(unittest.TestCase):
         assert parsed_trunc is not None
         self.assertFalse(parsed_trunc["complete"])
 
+    def test_src_layout_python_repo_prepends_tree_src_to_pythonpath(self) -> None:
+        """Live-caught pallets/click fix: PEP-517 src/ layout repos must resolve <tree>/src before site-packages."""
+        v = _proof().verify
+        with tempfile.TemporaryDirectory(prefix="src-layout-") as td:
+            root = Path(td)
+            (root / "src" / "srclayoutpkg").mkdir(parents=True)
+            (root / "tests").mkdir()
+            (root / "pyproject.toml").write_text("[tool.pytest.ini_options]\n", encoding="utf-8")
+            (root / "src" / "srclayoutpkg" / "__init__.py").write_text("VALUE = 42\n", encoding="utf-8")
+            (root / "tests" / "conftest.py").write_text("import srclayoutpkg\n", encoding="utf-8")
+            (root / "tests" / "test_val.py").write_text(
+                "import srclayoutpkg\ndef test_value() -> None:\n    assert srclayoutpkg.VALUE == 42\n",
+                encoding="utf-8",
+            )
+            fw = v.detect_framework(root)
+            self.assertIsNotNone(fw)
+            assert fw is not None
+            ev_dir = root / ".ev"
+            receipt = v.run_suite(fw, fw.suite, root, ev_dir, "src-layout", timeout=30)
+            self.assertEqual(0, receipt["exit_code"], receipt.get("tail"))
+            res = receipt["results"]
+            self.assertIsNotNone(res)
+            assert res is not None
+            self.assertTrue(res["complete"])
+            self.assertTrue(any("test_value" in tid for tid in res["passed"]), res)
+
 
 if __name__ == "__main__":
     unittest.main()
