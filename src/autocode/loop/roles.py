@@ -227,10 +227,32 @@ def _extract_json_object(raw_text: str, role_label: str) -> dict[str, Any]:
     m = _FENCED_RE.match(text)
     if m:
         text = m.group(1).strip()
+    parsed: Any = None
+    last_err: ValueError | None = None
     try:
         parsed = json.loads(text)
     except ValueError as error:
-        raise PlanError(f"{role_label} did not return valid JSON: {error}") from None
+        last_err = error
+        # Fallback for gateway CLIs (opencode/kilo/gemini) that emit brief preamble around a fenced JSON object.
+        fenced = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.IGNORECASE | re.DOTALL)
+        for candidate in reversed(fenced):
+            try:
+                parsed = json.loads(candidate.strip())
+                last_err = None
+                break
+            except ValueError:
+                continue
+        if last_err is not None:
+            start = text.find("{")
+            end = text.rfind("}")
+            if start != -1 and end > start:
+                try:
+                    parsed = json.loads(text[start : end + 1])
+                    last_err = None
+                except ValueError:
+                    pass
+    if last_err is not None:
+        raise PlanError(f"{role_label} did not return valid JSON: {last_err}") from None
     if not isinstance(parsed, dict):
         raise PlanError(f"{role_label} response must be a JSON object")
     return parsed

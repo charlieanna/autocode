@@ -83,6 +83,10 @@ _OPENAI_PREFIX_REASONING_RE = re.compile(r"^(?:openai/)?o\d+(?:$|-)")
 _CLAUDE_MINOR_HYPHEN_RE = re.compile(r"(?<=\d)-(?=\d{1,2}(?:-|$))")
 _BEDROCK_VENDOR_RE = re.compile(r"^[a-z]+\.(?=[a-z])")
 _ROUTER_RE = re.compile(r"^(?:auto|gemini-pro-orchestrator)(?:$|-)")
+_NON_CODING_MEDIA_RE = re.compile(
+    r"(?:^|[-_/.])(?:i2v|t2v|r2v|v2v|image|tts|asr|whisper|embedding|embed|rerank|dall-e|imagen|veo|sora|wan\d|happyhorse)(?:$|[-_/.])",
+    re.IGNORECASE,
+)
 
 # Model lines whose name identifies the lab that trained them. Models of one family
 # share training and judging biases, so one never checks another's work across vendors.
@@ -286,6 +290,14 @@ def is_router_model(model: object) -> bool:
         return False
     leaf = model_identity(model).rsplit("/", 1)[-1]
     return bool(_ROUTER_RE.match(leaf))
+
+
+def is_non_coding_media_model(model: object) -> bool:
+    """True for image/video/audio/embedding models that must never be chosen for code/review stages."""
+    if not isinstance(model, str) or not model:
+        return False
+    leaf = model.strip().rsplit("/", 1)[-1]
+    return bool(_NON_CODING_MEDIA_RE.search(leaf))
 
 
 def shared_family(left: object, right: object) -> bool:

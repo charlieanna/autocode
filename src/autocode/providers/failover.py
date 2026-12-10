@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import datetime as dt
 import os
+import re
 import shutil
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
@@ -36,6 +37,7 @@ from .identity import (
     billing_plan,
     canonical_role,
     is_checker_role,
+    is_non_coding_media_model,
     is_router_model,
     lookup_default_model,
     model_family,
@@ -387,6 +389,33 @@ def choose_second_vendor(
     return None
 
 
+_LIGHTWEIGHT_MODEL_RE = re.compile(
+    r"(?:^|[-_/.])(?:flash|mini|lite|nano|fast|ultrafast|flex|healthcare)(?:$|[-_/.])",
+    re.IGNORECASE,
+)
+
+
+def _default_discover_subscriptions(
+    backend: ProviderBackend,
+    workspace: Path | None,
+) -> Sequence[SubscriptionCandidate]:
+    fn = getattr(backend, "discover_subscriptions", None)
+    if callable(fn):
+        return tuple(fn(workspace))
+    return ()
+
+
+def _coding_rank_tier(model: str) -> int:
+    leaf = model.strip().rsplit("/", 1)[-1]
+    return 1 if _LIGHTWEIGHT_MODEL_RE.search(leaf) else 0
+
+
+def _neg_version_tuple(model: str) -> tuple[int, ...]:
+    leaf = model.strip().rsplit("/", 1)[-1]
+    nums = [int(part) for part in re.findall(r"\d+", leaf)]
+    return tuple(-n for n in nums)
+
+
 def _subscription_candidates(
     run_backend: str,
     role: str,
@@ -405,8 +434,7 @@ def _subscription_candidates(
     workspace: Path | None,
     attempts: list[FailoverAttempt],
 ) -> list[tuple[ProviderBackend, SubscriptionCandidate]]:
-    if discover is None:
-        return []
+    effective_discover = discover if discover is not None else _default_discover_subscriptions
     target_role = canonical_role(role)
     gateway_order = sorted(SUBSCRIPTION_GATEWAYS, key=lambda pair: 0 if pair[0] == run_backend else 1)
     ranked: list[tuple[ProviderBackend, SubscriptionCandidate]] = []
@@ -420,7 +448,7 @@ def _subscription_candidates(
             continue
         backend = registry.get(tool_name)
         try:
-            discovered = list(discover(backend, workspace))
+            discovered = list(effective_discover(backend, workspace))
         except Exception as error:  # noqa: BLE001 - unreadable tool listing cannot supply failover routes
             attempts.append(FailoverAttempt(tool_name, None, "failed", str(error) or type(error).__name__))
             continue
@@ -433,6 +461,9 @@ def _subscription_candidates(
                 continue
             if not model or "/" not in model:
                 attempts.append(FailoverAttempt(tool_name, model, "skipped", "unqualified gateway model"))
+                continue
+            if is_non_coding_media_model(model):
+                attempts.append(FailoverAttempt(tool_name, model, "skipped", "non-coding media model"))
                 continue
             if is_same_vendor_candidate(tool_name, model, forbidden_tools, forbidden_families):
                 attempts.append(FailoverAttempt(tool_name, model, "skipped", "same vendor family as producer"))
@@ -477,16 +508,16 @@ def _subscription_candidates(
             *,
             _saved: str | None = saved_model,
             _default: str | None = default_model,
-        ) -> tuple[int, int, str]:
+        ) -> tuple[int, int, tuple[int, ...], str]:
             m = item.model
             ident = model_identity(m)
             if _saved and m == _saved:
-                return (0, 0, m)
+                return (0, 0, (), m)
             if ident in qualified_rank:
-                return (1, qualified_rank[ident], m)
+                return (1, qualified_rank[ident], (), m)
             if _default and m == _default:
-                return (2, 0, m)
-            return (3, 0, m)
+                return (2, 0, (), m)
+            return (3, _coding_rank_tier(m), _neg_version_tuple(m), m)
 
         seen: set[str] = set()
         for cand in sorted(filtered, key=_sort_key):

@@ -1130,6 +1130,93 @@ class Tier1AStrictCrossVendorFailoverTests(unittest.TestCase):
                 self.assertEqual(expected, clean_pair, f"clean-core mismatch for {label}")
                 self.assertEqual(legacy_pair, clean_pair, f"clean-core vs legacy parity mismatch for {label}")
 
+    def test_live_caught_default_subscription_failover_media_filter_json_401_429_and_schema_stdin(self) -> None:
+        """Live-caught production failover fixes: default discover_subscriptions, media filter, JSON 401/429, schema stdin."""
+        p = _prov()
+        # 1. JSON statusCode 401 / 429 and Chinese auth failure message recognized cleanly.
+        self.assertTrue(p.is_auth_failure('{"data":{"message":"身份验证失败。","statusCode":401},"name":"APIError"}'))
+        self.assertTrue(p.is_auth_failure('{"status_code": 401}'))
+        self.assertTrue(p.is_quota_failure('{"data":{"statusCode":429},"name":"APIError"}'))
+
+        # 2. Non-coding media models excluded while coding models allowed.
+        for media in (
+            "alibaba-token-plan/happyhorse-1.1-i2v",
+            "alibaba-token-plan/wan2.7-image",
+            "alibaba-token-plan/qwen-image-2.0-pro",
+        ):
+            self.assertTrue(p.is_non_coding_media_model(media), media)
+        for coding in (
+            "zai-coding-plan/glm-5.4",
+            "alibaba-token-plan/qwen4-max",
+            "alibaba-token-plan/deepseek-v4-pro",
+            "xiaomi-token-plan-sgp/mimo-v2.6-pro",
+        ):
+            self.assertFalse(p.is_non_coding_media_model(coding), coding)
+
+        # 3. choose_quota_failover(discover=None) invokes backend.discover_subscriptions() automatically,
+        # filters out media models, and ranks flagship non-flash coding models (glm-5.4) ahead of -flash.
+        class GatewayWithDiscover:
+            name = "kilocode"
+            label = "Kilo"
+            configured = True
+            default_models: dict[str, str] = {"verifier": "openai/gpt-5.6-sol"}
+
+            def login_check(self, workspace: Path | None = None) -> object:
+                return p.LoginStatus(signed_in=True, account="Kilo")
+
+            def check_route(self, role: str, route: object, workspace: Path | None = None) -> None:
+                return None
+
+            def local_settings(self, workspace: Path | None = None) -> object:
+                return p.TransportIdentity(provider="kilocode", executable="/usr/bin/kilo")
+
+            def discover_subscriptions(self, workspace: Path | None = None) -> list[object]:
+                return [
+                    p.SubscriptionCandidate(
+                        "kilocode", "alibaba-token-plan/happyhorse-1.1-i2v", "Alibaba", "subscription"
+                    ),
+                    p.SubscriptionCandidate(
+                        "kilocode", "xiaomi-token-plan-sgp/mimo-v2.6-flash", "Xiaomi", "subscription"
+                    ),
+                    p.SubscriptionCandidate("kilocode", "zai-coding-plan/glm-5.3", "Z.AI", "subscription"),
+                    p.SubscriptionCandidate("kilocode", "zai-coding-plan/glm-5.4", "Z.AI", "subscription"),
+                ]
+
+        reg = p.BackendRegistry()
+        reg.register(GatewayWithDiscover())
+        roles = {
+            "architect": p.RouteSpec("agy", "gemini-4-carbon", "medium"),
+            "builder": p.RouteSpec("agy", "gemini-4-carbon", "medium"),
+            "verifier": p.RouteSpec("codex", "gpt-6.2-sol", "medium"),
+        }
+        dec = p.choose_quota_failover(
+            run_backend="agy",
+            roles=roles,
+            role="verifier",
+            registry=reg,
+            which=lambda exe: f"/usr/bin/{exe}" if exe == "kilo" else None,
+        )
+        self.assertFalse(dec.exhausted)
+        assert dec.selected is not None
+        self.assertEqual(("kilocode", "zai-coding-plan/glm-5.4"), (dec.selected.backend, dec.selected.model))
+
+        # 4. Gateway/Gemini backends embed JSON schema into stdin prompt when schema_path is supplied.
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "schema.json"
+            sp.write_text('{"type":"object","required":["approved"]}\n', encoding="utf-8")
+            req = p.RunRequest(
+                role="verifier",
+                route=p.RouteSpec("kilocode", "zai-coding-plan/glm-5.4"),
+                workspace=Path(td),
+                prompt="Check diff.",
+                schema_path=sp,
+                readonly=True,
+            )
+            for cls in (p.OpenCodeBackend, p.KiloBackend, p.GeminiBackend):
+                stdin_text = cls().format_stdin(req)
+                self.assertIn("REQUIRED JSON OUTPUT SCHEMA", stdin_text)
+                self.assertIn('"approved"', stdin_text)
+
 
 if __name__ == "__main__":
     unittest.main()

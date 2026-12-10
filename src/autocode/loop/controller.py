@@ -54,6 +54,7 @@ from autocode.providers import (
     RunRequest,
     RunResult,
     SubscriptionCandidate,
+    account_bucket,
     choose_quota_failover,
     independence_clash,
     is_auth_failure,
@@ -644,6 +645,7 @@ class LoopController:
         active_route = route
         cur_state = state
         spent_set = set(cur_state.spent_backends)
+        dead_accounts: set[str] = set()
 
         while True:
             # Enforce hard budget ceiling before launching any paid provider stage (audit B2-30).
@@ -725,13 +727,16 @@ class LoopController:
             if not (result.quota_exceeded or result.auth_failed):
                 return cur_state, active_route, result
 
-            # Quota or auth failure: record spent backend and attempt STRICT different-vendor failover (B2-12).
-            spent_set.add(active_route.backend)
+            # Quota or auth failure: record spent backend/account and attempt STRICT different-vendor failover (B2-12).
+            if active_route.backend in ("opencode", "kilocode"):
+                dead_accounts.add(account_bucket(active_route.backend, active_route.model))
+            else:
+                spent_set.add(active_route.backend)
             fail_event = "quota_exceeded" if result.quota_exceeded else "auth_failed"
             cur_state = self.store.save(
                 _with_state(cur_state, spent_backends=tuple(sorted(spent_set))),
                 event=fail_event,
-                detail={"role": role, "backend": active_route.backend},
+                detail={"role": role, "backend": active_route.backend, "model": active_route.model},
             )
             if not allow_failover:
                 return cur_state, active_route, result
@@ -751,6 +756,7 @@ class LoopController:
                 role=role,
                 registry=self.registry,
                 quota_events=events,
+                dead_accounts=frozenset(dead_accounts),
                 which=self.config.which or shutil.which,
                 discover=self.config.discover_subscriptions,
                 workspace=ws,
@@ -1817,6 +1823,7 @@ def verify_plan_workspace(
     reports_dir.mkdir(parents=True, exist_ok=True)
 
     spent: set[str] = set()
+    dead_accounts_v: set[str] = set()
     verifier_usage = RoleUsage()
 
     while True:
@@ -1872,7 +1879,10 @@ def verify_plan_workspace(
         )
         if not (res.quota_exceeded or res.auth_failed):
             break
-        spent.add(active_route.backend)
+        if active_route.backend in ("opencode", "kilocode"):
+            dead_accounts_v.add(account_bucket(active_route.backend, active_route.model))
+        else:
+            spent.add(active_route.backend)
         roles_map = {"builder": primary_route, "verifier": active_route}
         decision = choose_quota_failover(
             run_backend=primary_route.backend,
@@ -1880,6 +1890,7 @@ def verify_plan_workspace(
             role="verifier",
             registry=registry,
             quota_events=[QuotaEvent(from_backend=b) for b in sorted(spent)],
+            dead_accounts=frozenset(dead_accounts_v),
             which=config.which or shutil.which,
             discover=config.discover_subscriptions,
             workspace=ws,

@@ -451,6 +451,12 @@ class LoopCoreTests(unittest.TestCase):
             self.assertIn("go test", p0)
             arch_prompt = lp.build_architect_prompt("Build a new CLI")
             self.assertIn("allow_import_seam=true", arch_prompt)
+            # Gateway CLIs sometimes add brief prose before a fenced JSON block.
+            rev_out = lp.parse_plan_review_output(
+                'Here is my review:\n```json\n{"approved": true, "summary": "LGTM", "concerns": []}\n```\n',
+                round_number=1,
+            )
+            self.assertTrue(rev_out.approved)
             p1 = lp.build_verifier_prompt(
                 "Task", plan, diff_s, verdict_ok, repair_round=1, prior_findings=["[F1] fix boundary"]
             )

@@ -49,6 +49,7 @@ from .identity import (
     BackendName,
     BillingKind,
     billing_plan,
+    is_non_coding_media_model,
     is_router_model,
 )
 from .protocol import (
@@ -66,14 +67,15 @@ from .protocol import (
 
 _QUOTA_ERROR_RE = re.compile(
     r"(?:usage limit|rate limit|quota exceeded|weekly cap|out of quota|too many requests|"
-    r"http[/\s]*429\b|(?:status|error|code)(?:\s+code)?\s*[:=]\s*429\b|error\s+429\b|\b429\s+too\s+many|"
+    r"http[/\s]*429\b|(?:status|error|code)(?:[\s_]*code)?[\"']?\s*[:=]\s*[\"']?429\b|error\s+429\b|\b429\s+too\s+many|"
     r"resource_exhausted|hit your limit|credit balance|insufficient_quota)",
     re.IGNORECASE,
 )
 _AUTH_ERROR_RE = re.compile(
     r"(?:not signed in|not logged in|signed out|login required|re-?authenticate|authentication_?error|"
     r"authentication failed|invalid_grant|token expired|expired token|no connected login|"
-    r"unauthorized|http[/\s]*401\b|(?:status|error|code)(?:\s+code)?\s*[:=]\s*401\b|error\s+401\b)",
+    r"unauthorized|http[/\s]*401\b|(?:status|error|code)(?:[\s_]*code)?[\"']?\s*[:=]\s*[\"']?401\b|error\s+401\b|"
+    r"身份验证失败|\\u8eab\\u4efd\\u9a8c\\u8bc1\\u5931\\u8d25)",
     re.IGNORECASE,
 )
 _READONLY_BASH_MUTATION_DENIALS: dict[str, str] = {
@@ -207,6 +209,19 @@ OPENCODE_LOGIN_PREFIXES: dict[str, tuple[str, BillingKind | None]] = {
     "Z.AI": ("zai/", "pay per token"),
     "OpenCode Zen": ("opencode/", "pay per token"),
 }
+
+
+def _embed_json_schema_in_prompt(prompt: str, schema_path: Path | None) -> str:
+    """Append the JSON schema text for CLIs (opencode/kilo/gemini) without a native schema flag."""
+    if schema_path is None or not schema_path.is_file():
+        return prompt
+    schema_text = schema_path.read_text(encoding="utf-8").strip()
+    return (
+        f"{prompt.rstrip()}\n\n"
+        "REQUIRED JSON OUTPUT SCHEMA (return ONLY one raw JSON object matching this exact schema, "
+        "with NO markdown fences and NO extra prose):\n"
+        f"{schema_text}\n"
+    )
 
 
 def _sha256_json(payload: object) -> str:
@@ -1382,6 +1397,9 @@ class GeminiBackend(CLIBackendBase):
             "plan" if request.readonly else "yolo",
         ]
 
+    def format_stdin(self, request: RunRequest) -> str:
+        return _embed_json_schema_in_prompt(request.prompt, request.schema_path)
+
     def _prepare_execution(self, request: RunRequest, temp_dir: Path) -> list[str]:
         cmd = self.build_command(request)
         policy_path = temp_dir / "gemini-policy.toml"
@@ -1471,8 +1489,15 @@ class OpenCodeBackend(CLIBackendBase):
         return candidates
 
     def discover_subscriptions(self, workspace: Path | None = None) -> list[SubscriptionCandidate]:
-        """Return strictly ``billing == 'subscription'`` connected OpenCode routes (never pay-per-token)."""
-        return [cand for cand in self.discover_routes(workspace) if cand.billing == "subscription"]
+        """Return strictly ``billing == 'subscription'`` connected coding OpenCode routes (never pay-per-token or media)."""
+        return [
+            cand
+            for cand in self.discover_routes(workspace)
+            if cand.billing == "subscription" and not is_non_coding_media_model(cand.model)
+        ]
+
+    def format_stdin(self, request: RunRequest) -> str:
+        return _embed_json_schema_in_prompt(request.prompt, request.schema_path)
 
     def _execution_env(self, request: RunRequest) -> dict[str, str]:
         env = super()._execution_env(request)
@@ -1610,8 +1635,15 @@ class KiloBackend(CLIBackendBase):
         return candidates
 
     def discover_subscriptions(self, workspace: Path | None = None) -> list[SubscriptionCandidate]:
-        """Return strictly ``billing == 'subscription'`` connected Kilo routes (never Kilo Gateway/API)."""
-        return [cand for cand in self.discover_routes(workspace) if cand.billing == "subscription"]
+        """Return strictly ``billing == 'subscription'`` connected coding Kilo routes (never Kilo Gateway/API or media)."""
+        return [
+            cand
+            for cand in self.discover_routes(workspace)
+            if cand.billing == "subscription" and not is_non_coding_media_model(cand.model)
+        ]
+
+    def format_stdin(self, request: RunRequest) -> str:
+        return _embed_json_schema_in_prompt(request.prompt, request.schema_path)
 
     def _execution_env(self, request: RunRequest) -> dict[str, str]:
         env = super()._execution_env(request)
