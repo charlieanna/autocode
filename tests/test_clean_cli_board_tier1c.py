@@ -1681,6 +1681,58 @@ class Tier1CCLIBoardMCPTests(unittest.TestCase):
             gw_app = gw_svc.respond(gw_run, action="approve_plan", token=gw_start["needs"]["token"])
             self.assertEqual("DONE", gw_app["status"])
 
+            # === PR #4611 Run #4 P1-B: _has_symlink_under_root catches symlink ancestors, `..`, & non-start methods ===
+            p1b_base = tmp / "p1b_base"
+            p1b_real = p1b_base / "real"
+            p1b_alias = p1b_base / "alias"
+            p1b_out = p1b_base / "out"
+            p1b_sib = p1b_real / "sib"
+            p1b_real.mkdir(parents=True)
+            p1b_out.mkdir(parents=True)
+            p1b_sib.mkdir(parents=True)
+            p1b_alias.symlink_to(p1b_real)
+            p1b_repo = p1b_alias / "repo"
+            _make_git_repo(p1b_repo, {"app.py": "x = 1\n"})
+            (p1b_out / "req.json").write_text(json.dumps({"summary": "Req"}), encoding="utf-8")
+            (p1b_repo / "link_dir").symlink_to(p1b_out)
+            from autocode.cli import agent_step as agent_step_mod
+
+            resolved_p1b_root = agent_step_mod.check_allowed_path(p1b_repo, None, label="workspace")
+            self.assertTrue(
+                agent_step_mod._has_symlink_under_root(resolved_p1b_root, p1b_repo / "link_dir" / "req.json")
+            )
+            self.assertTrue(
+                agent_step_mod._has_symlink_under_root(
+                    resolved_p1b_root, p1b_sib / ".." / "repo" / "link_dir" / "req.json"
+                )
+            )
+            self.assertFalse(agent_step_mod._has_symlink_under_root(resolved_p1b_root, p1b_repo / "app.py"))
+            # Non-start endpoints (status/changes/evidence) also refuse interior symlinked run_dir when allowed_roots=None!
+            p1b_run_target = p1b_out / "runs" / "r1"
+            p1b_run_target.mkdir(parents=True)
+            (p1b_run_target / "state.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 2,
+                        "run_id": "r1",
+                        "task": "t",
+                        "status": "STOPPED",
+                        "phase": "PLANNING",
+                        "mode": "plan_only",
+                        "project_root": str(resolved_p1b_root),
+                        "workspace": str(resolved_p1b_root),
+                        "branch_name": "",
+                        "base_commit": "0" * 40,
+                        "stop_reason": "user_stopped",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(wt.WorktreeError):
+                unscoped_svc.status(p1b_repo / "link_dir" / "runs" / "r1")
+            with self.assertRaises(wt.WorktreeError):
+                unscoped_svc.evidence(p1b_repo / "link_dir" / "runs" / "r1")
+
 
 if __name__ == "__main__":
     unittest.main()

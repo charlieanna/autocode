@@ -425,6 +425,278 @@ def _parse_go_modules(effective_base_texts: Mapping[str, str] | None) -> dict[st
     return modules
 
 
+_SEAM_WORD_RE = re.compile(r"[A-Za-z_$][\w$]*")
+_SEAM_SYNTAX_ERROR_RE = re.compile(r"\b(?:SyntaxError|IndentationError|TabError)\b")
+_SEAM_MISSING_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"undefined:\s*(?:[A-Za-z_]\w*\.)?([A-Za-z_]\w*)"),  # Go
+    re.compile(r"has no field or method\s+([A-Za-z_]\w*)"),  # Go
+    re.compile(r"cannot import name '([A-Za-z_]\w*)'"),  # Python
+    re.compile(r"has no attribute '([A-Za-z_]\w*)'"),  # Python
+    re.compile(r"does not have the attribute '([A-Za-z_]\w*)'"),  # Python unittest.mock
+    re.compile(r"name '([A-Za-z_]\w*)' is not defined"),  # Python
+    re.compile(r"No module named '(?:[\w.]*\.)?([A-Za-z_]\w*)'"),  # Python
+    re.compile(r"does not provide an export named '([A-Za-z_$][\w$]*)'"),  # JS
+    re.compile(r"ReferenceError:\s*([A-Za-z_$][\w$]*) is not defined"),  # JS
+    re.compile(r"has no exported member '([A-Za-z_$][\w$]*)'"),  # TS
+    re.compile(r"cannot find (?:value|function|type|struct|module|macro) `([A-Za-z_]\w*)`"),  # Rust
+    re.compile(r"symbol:\s+(?:variable|method|class)\s+([A-Za-z_]\w*)"),  # Java
+)
+_GENERIC_PATH_PARTS: frozenset[str] = frozenset({"src", "lib", "pkg", "cmd", "internal", "app", "test", "tests"})
+_SEAM_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "False",
+        "None",
+        "True",
+        "and",
+        "as",
+        "assert",
+        "async",
+        "await",
+        "break",
+        "case",
+        "class",
+        "continue",
+        "def",
+        "del",
+        "elif",
+        "else",
+        "except",
+        "finally",
+        "for",
+        "from",
+        "global",
+        "if",
+        "import",
+        "in",
+        "is",
+        "lambda",
+        "match",
+        "nonlocal",
+        "not",
+        "or",
+        "pass",
+        "raise",
+        "return",
+        "try",
+        "while",
+        "with",
+        "yield",
+        "self",
+        "cls",
+        "object",
+        "str",
+        "int",
+        "float",
+        "bool",
+        "bytes",
+        "list",
+        "dict",
+        "set",
+        "tuple",
+        "any",
+        "all",
+        "len",
+        "super",
+        "type",
+        "print",
+        "func",
+        "package",
+        "var",
+        "const",
+        "let",
+        "function",
+        "export",
+        "default",
+        "extends",
+        "implements",
+        "interface",
+        "struct",
+        "enum",
+        "trait",
+        "impl",
+        "pub",
+        "fn",
+        "mod",
+        "use",
+        "crate",
+        "where",
+        "mut",
+        "ref",
+        "move",
+        "loop",
+        "defer",
+        "go",
+        "chan",
+        "map",
+        "range",
+        "select",
+        "nil",
+        "null",
+        "true",
+        "false",
+        "undefined",
+        "void",
+        "new",
+        "this",
+        "typeof",
+        "instanceof",
+        "throw",
+        "throws",
+        "catch",
+        "switch",
+        "public",
+        "private",
+        "protected",
+        "static",
+        "final",
+        "abstract",
+        "override",
+        "string",
+        "number",
+        "boolean",
+        "error",
+        "err",
+        "end",
+        "do",
+        "module",
+        "require",
+        "require_relative",
+        "include",
+        "begin",
+        "rescue",
+        "ensure",
+        "then",
+        "elsif",
+        "unless",
+        "until",
+        "when",
+        "attr_reader",
+        "attr_writer",
+        "attr_accessor",
+    }
+)
+
+
+def _seam_tokens(text: str) -> set[str]:
+    return {tok for tok in _SEAM_WORD_RE.findall(text) if len(tok) >= 2 and tok not in _SEAM_KEYWORDS}
+
+
+def _missing_names_from_output(output: str) -> set[str]:
+    """Extract missing symbol/module names reported by compilers and test loaders."""
+    return {name for pat in _SEAM_MISSING_PATTERNS for name in pat.findall(output)}
+
+
+def _product_seam_identifiers(
+    product_files: Sequence[str],
+    candidate_blobs: Mapping[str, bytes] | None,
+    effective_base_texts: Mapping[str, str] | None,
+) -> set[str]:
+    """Identifiers and module names added or introduced by changed product files."""
+    names: set[str] = set()
+    for rel in product_files:
+        pp = PurePosixPath(rel)
+        stem = pp.stem
+        if stem and stem not in ("__init__", "index", "mod", "lib"):
+            names.add(stem)
+        elif pp.parent.name and pp.parent.name not in _GENERIC_PATH_PARTS:
+            names.add(pp.parent.name)
+        for part in pp.parent.parts:
+            if part and part not in _GENERIC_PATH_PARTS:
+                names.add(part)
+        if candidate_blobs is not None and rel in candidate_blobs:
+            after_text = candidate_blobs[rel].decode("utf-8", errors="replace")
+            before_text = (effective_base_texts or {}).get(rel, "")
+            if not before_text:
+                names.update(_seam_tokens(after_text))
+            else:
+                old_lines = set(before_text.splitlines())
+                new_lines = set(after_text.splitlines())
+                added = _seam_tokens("\n".join(new_lines - old_lines))
+                removed = _seam_tokens("\n".join(old_lines - new_lines))
+                names.update(added - removed)
+    return {n for n in names if len(n) >= 2 and n not in _SEAM_KEYWORDS}
+
+
+def _is_suite_wide_collection_error(err: str) -> bool:
+    """True when a runner reports a crate/suite-level build failure without naming a test file."""
+    return err == "cargo::[build failed]" or err.startswith("rspec::[") or err == "suite::[load error]"
+
+
+def _collection_error_matches_test(err: str, tid: str) -> bool:
+    """True when structured collection/build error ``err`` is attributable to candidate test ``tid``."""
+    err_base = err.split("::", 1)[0].strip().removeprefix("./")
+    if not err_base:
+        return False
+    if "::" in tid:
+        tid_base = tid.split("::", 1)[0].strip().removeprefix("./")
+        if not tid_base:
+            return False
+        if tid_base == err_base or _same_file(tid_base, err_base):
+            return True
+        if tid_base.endswith(".py"):
+            tid_mod = ".".join(_python_module_parts(tid_base))
+            if tid_mod and (err_base == tid_mod or tid_mod.endswith("." + err_base)):
+                return True
+            if err_base.startswith("unittest.loader._FailedTest."):
+                leaf = err_base.rsplit(".", 1)[-1]
+                if PurePosixPath(tid_base).stem == leaf or leaf in tid_mod.split("."):
+                    return True
+        if err_base.endswith(".py"):
+            err_mod = ".".join(_python_module_parts(err_base))
+            if err_mod and (tid_base == err_mod or tid_base.endswith("." + err_mod)):
+                return True
+        return False
+    if err_base.startswith("unittest.loader._FailedTest."):
+        leaf = err_base.rsplit(".", 1)[-1]
+        return leaf in tid.split(".")[:-1]
+    err_mod = ".".join(_python_module_parts(err_base)) if err_base.endswith(".py") else err_base
+    return bool(err_mod) and tid.startswith(err_mod + ".")
+
+
+def _resolve_test_blob_path(
+    tid: str,
+    candidate_blobs: Mapping[str, bytes],
+    test_files: Sequence[str],
+    go_modules: Mapping[str, str],
+) -> str | None:
+    """Locate the candidate test file path corresponding to runner test ID ``tid``."""
+    if "::" in tid:
+        container = tid.split("::", 1)[0].strip().removeprefix("./")
+        if container in candidate_blobs:
+            return container
+        for rel in test_files:
+            if rel not in candidate_blobs:
+                continue
+            if _same_file(container, rel):
+                return rel
+            if rel.endswith(".py") and ".".join(_python_module_parts(rel)) == container:
+                return rel
+            if rel.endswith("_test.go") and go_modules:
+                directory = str(PurePosixPath(rel).parent)
+                norm_dir = "" if directory in ("", ".") else directory
+                best_root = ""
+                best_mod: str | None = None
+                for mod_root, mod_path in go_modules.items():
+                    if (mod_root == "" or norm_dir == mod_root or norm_dir.startswith(mod_root + "/")) and (
+                        best_mod is None or len(mod_root) > len(best_root)
+                    ):
+                        best_root, best_mod = mod_root, mod_path
+                if best_mod is not None:
+                    rel_pkg = norm_dir[len(best_root) :].lstrip("/") if best_root else norm_dir
+                    pkg = f"{best_mod}/{rel_pkg}" if rel_pkg else best_mod
+                    if container == pkg:
+                        return rel
+        return None
+    parts = tid.split(".")
+    for rel in test_files:
+        if rel not in candidate_blobs or not rel.endswith(".py"):
+            continue
+        mod = ".".join(_python_module_parts(rel))
+        if (mod and tid.startswith(mod + ".")) or PurePosixPath(rel).stem in parts[:-1]:
+            return rel
+    return None
+
+
 def matches_superseded(
     entry: SupersededTest,
     test_id: str,
@@ -771,26 +1043,68 @@ def judge_proof(
                 for tid in sorted(cand_passed):
                     if tid in base_failed or (_expand_python_aliases([tid]) & base_failed):
                         fail_to_pass.append(tid)
-                # Import-seam / unloadable credit: allowed explicitly via plan OR inherently when
-                # every changed product code file is newly added (greenfield / brand-new modules
-                # that cannot exist on the unfixed base). Strictly requires NEW collection errors
-                # and genuinely NEW candidate-passing tests (never crediting pre-existing eb_passed tests).
-                all_product_added = bool(diff.product_files) and all(
-                    changes.get(p) == "added" for p in diff.product_files
-                )
-                effective_import_seam = allow_import_seam or all_product_added
+                # Import-seam / unloadable credit: strictly requires `allow_import_seam=True`, NEW
+                # collection errors attributable to the credited candidate test files/packages, and
+                # causal reference to candidate-added product modules/symbols when blobs or output
+                # diagnostics are available (never crediting unrelated files or vacuous tests).
                 new_cand_passed = [
                     tid
                     for tid in sorted(cand_passed - base_passed)
                     if not (_expand_python_aliases([tid]) & eb_passed_aliases)
                 ]
-                if not fail_to_pass and effective_import_seam and new_base_uncollected and new_cand_passed:
-                    fail_to_pass.extend(new_cand_passed)
-                    notes.append(
-                        "feature import-seam credit: new tests could not collect on base and pass on candidate"
+                if not fail_to_pass and allow_import_seam and new_base_uncollected and new_cand_passed:
+                    combined_go_texts: dict[str, str] = dict(effective_base_texts or {})
+                    if candidate_blobs is not None:
+                        for rel_path, blob in candidate_blobs.items():
+                            if rel_path == "go.mod" or rel_path.endswith("/go.mod"):
+                                combined_go_texts[rel_path] = blob.decode("utf-8", errors="replace")
+                    seam_go_modules = _parse_go_modules(combined_go_texts)
+                    product_seam_names = _product_seam_identifiers(
+                        diff.product_files, candidate_blobs, effective_base_texts
                     )
+                    base_tail = base_with_candidate_tests_receipt.tail or ""
+                    missing_in_base = _missing_names_from_output(base_tail) if base_tail.strip() else set()
+                    causal_seam_names = product_seam_names
+                    tail_causally_ok = True
+                    if missing_in_base:
+                        causal_seam_names = missing_in_base & product_seam_names
+                        tail_causally_ok = bool(causal_seam_names)
+                    elif base_tail.strip() and _SEAM_SYNTAX_ERROR_RE.search(base_tail):
+                        tail_causally_ok = False
+
+                    attributed_seam_tests: list[str] = []
+                    if tail_causally_ok:
+                        has_suite_wide_err = any(_is_suite_wide_collection_error(err) for err in new_base_uncollected)
+                        for tid in new_cand_passed:
+                            err_match = any(_collection_error_matches_test(err, tid) for err in new_base_uncollected)
+                            blob_path = (
+                                _resolve_test_blob_path(tid, candidate_blobs, diff.test_files, seam_go_modules)
+                                if candidate_blobs is not None
+                                else None
+                            )
+                            if not err_match:
+                                if not has_suite_wide_err:
+                                    continue
+                                if candidate_blobs is not None and blob_path is None:
+                                    continue
+                            if candidate_blobs is not None and causal_seam_names:
+                                if blob_path is None:
+                                    if any(tf in candidate_blobs for tf in diff.test_files):
+                                        continue
+                                else:
+                                    test_words = _seam_tokens(
+                                        candidate_blobs[blob_path].decode("utf-8", errors="replace")
+                                    )
+                                    if not (test_words & causal_seam_names):
+                                        continue
+                            attributed_seam_tests.append(tid)
+                    if attributed_seam_tests:
+                        fail_to_pass.extend(attributed_seam_tests)
+                        notes.append(
+                            "feature import-seam credit: new tests could not collect on base and pass on candidate"
+                        )
                 if not fail_to_pass:
-                    if new_base_uncollected and not effective_import_seam:
+                    if new_base_uncollected and not allow_import_seam:
                         failures.append(
                             "the candidate's tests failed to collect on the unfixed effective base "
                             "(import-seam credit disabled)"
@@ -798,7 +1112,7 @@ def judge_proof(
                     elif new_base_uncollected:
                         failures.append(
                             "the candidate's tests failed to collect on the unfixed effective base "
-                            "with no new passing candidate tests"
+                            "without attributable new product-seam tests"
                         )
                     else:
                         failures.append(

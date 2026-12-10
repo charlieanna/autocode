@@ -501,6 +501,9 @@ def run_unified_proof(
         effective_base_texts = {
             rel: effective_base.files[rel].decode("utf-8", errors="replace") for rel in effective_base.test_files
         }
+        for rel in diff_cls.product_files:
+            if rel in effective_base.files and rel not in effective_base_texts:
+                effective_base_texts[rel] = effective_base.files[rel].decode("utf-8", errors="replace")
         for rel in effective_base.files:
             if rel == "go.mod" or rel.endswith("/go.mod"):
                 effective_base_texts[rel] = effective_base.files[rel].decode("utf-8", errors="replace")
@@ -1378,7 +1381,8 @@ class LoopController:
                         allow_failover=True,
                     )
                 except WorktreeError as error:
-                    return self._stop(cur, "worktree_error", str(error))
+                    cur_latest = self.store.load() if self.store.exists() else cur
+                    return self._stop(cur_latest, "worktree_error", str(error))
 
                 budget_msg = self._budget_exceeded_detail(cur)
                 if v_res.exit_code == 2 or budget_msg is not None:

@@ -111,12 +111,16 @@ def _clean_env(extra: Mapping[str, str] | None = None, *, cwd: Path | str | None
     return env
 
 
-def _python_executable(tree: Path) -> str:
+def _venv_python(tree: Path) -> str | None:
     for rel in (".venv/bin/python", "venv/bin/python"):
         candidate = tree / rel
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
-    return sys.executable or shutil.which("python3") or "python3"
+    return None
+
+
+def _python_executable(tree: Path) -> str:
+    return _venv_python(tree) or sys.executable or shutil.which("python3") or "python3"
 
 
 def _has_python_module(python_exe: str, module: str, cwd: Path) -> bool:
@@ -243,9 +247,7 @@ def detect_framework(tree: Path | str) -> Framework | None:
     # 7. Python (pytest / unittest — root or single nested subproject such as docutils/)
     nested_py = _nested_python_subproject(root)
     if nested_py is not None:
-        py = _python_executable(nested_py)
-        if py == (shutil.which("python3") or sys.executable):
-            py = _python_executable(root)
+        py = _venv_python(nested_py) or _venv_python(root) or sys.executable or shutil.which("python3") or "python3"
         wants_pytest = (nested_py / "pytest.ini").is_file() or (nested_py / "conftest.py").is_file()
         if not wants_pytest and (nested_py / "pyproject.toml").is_file():
             text = (nested_py / "pyproject.toml").read_text(encoding="utf-8", errors="replace")

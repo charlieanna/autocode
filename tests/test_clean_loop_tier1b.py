@@ -1509,6 +1509,39 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
             self.assertEqual(1, calls_p14["codex"])
             self.assertEqual(2, calls_p14["claude"])
 
+            # === PR #4611 Run #4 P1-A: Phase-2 read-only Verifier WorktreeError MUST preserve billed Verifier spend! ===
+            p2m_repo = tmp / "p2_mut_spend_repo"
+            _make_git_repo(p2m_repo, {"README.md": "# Init\n"})
+            p2m_dir = tmp / "p2_mut_spend_run"
+
+            def _p2_builder_or_arch(req: Any) -> Any:
+                if req.role == "architect":
+                    return pr.RunResult(exit_code=0, cost_usd=0.10, final_text=_plan_json(summary="Update README"))
+                (req.workspace / "README.md").write_text("# Built\n", encoding="utf-8")
+                return pr.RunResult(exit_code=0, cost_usd=0.25, final_text="updated README")
+
+            def _p2_reviewer_or_mut_verifier(req: Any) -> Any:
+                if req.role == "plan_reviewer":
+                    return pr.RunResult(
+                        exit_code=0,
+                        cost_usd=0.05,
+                        final_text=json.dumps({"approved": True, "summary": "ok", "concerns": []}),
+                    )
+                (req.workspace / "rogue.txt").write_text("mutated\n", encoding="utf-8")
+                return pr.RunResult(exit_code=0, cost_usd=1.25, final_text="{}")
+
+            reg_p2m = pr.BackendRegistry()
+            reg_p2m.register(_ScriptedBackend("agy", handler=_p2_builder_or_arch))
+            reg_p2m.register(_ScriptedBackend("codex", handler=_p2_reviewer_or_mut_verifier))
+            ctrl_p2m = lp.LoopController(run_dir=p2m_dir, registry=reg_p2m, config=cfg)
+            s_p2m = ctrl_p2m.start(project_root=p2m_repo, task="Update README", mode="unattended")
+            s_p2m = ctrl_p2m.approve_plan(s_p2m.pending_approval_token or "")
+            self.assertEqual("STOPPED", s_p2m.status)
+            self.assertEqual("worktree_error", s_p2m.stop_reason)
+            persisted_p2m = lp.StateStore(p2m_dir).load()
+            self.assertIn("verifier", persisted_p2m.usage_by_role)
+            self.assertAlmostEqual(1.25, persisted_p2m.usage_by_role["verifier"].cost_usd or 0.0, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

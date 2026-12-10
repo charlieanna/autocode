@@ -26,6 +26,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from typing import Any
 from unittest import mock
 
 import autocode_model_identity as legacy_identity
@@ -1299,6 +1300,83 @@ class Tier1AStrictCrossVendorFailoverTests(unittest.TestCase):
             oc.check_route("verifier", p.RouteSpec("opencode", "zai-coding-plan/glm-5.3"))
         with self.assertRaises(p.BackendUnavailableError):
             oc.check_route("verifier", p.RouteSpec("opencode", "custom-vendor/model-x"))
+
+        # Run #4 P1-C: Sibling adapters (Kilo, Codex, Claude, Gemini, & gateway probes) also raise BackendUnavailableError!
+        def _timed_out_receipt(exe: str) -> Any:
+            return p.ProcessReceipt(
+                command=(exe,),
+                cwd=".",
+                pid=1,
+                pgid=1,
+                exit_code=1,
+                stdout="",
+                stderr="err",
+                timed_out=True,
+                cancelled=False,
+                duration_seconds=0.1,
+            )
+
+        class _FailingProbesOpenCode(p.OpenCodeBackend):
+            def _run_probe(self, args: Any, *, workspace: Path | None = None, timeout: float | None = None) -> Any:
+                del args, workspace, timeout
+                return _timed_out_receipt("opencode")
+
+        with self.assertRaises(p.BackendUnavailableError):
+            _FailingProbesOpenCode(env={}).auth_logins()
+        with self.assertRaises(p.BackendUnavailableError):
+            _FailingProbesOpenCode(env={}).available_models()
+
+        class _FailingProbesKilo(p.KiloBackend):
+            def _run_probe(self, args: Any, *, workspace: Path | None = None, timeout: float | None = None) -> Any:
+                del args, workspace, timeout
+                return _timed_out_receipt("kilo")
+
+        with self.assertRaises(p.BackendUnavailableError):
+            _FailingProbesKilo(env={}).available_models()
+        with self.assertRaises(p.BackendUnavailableError):
+            _FailingProbesKilo(env={})._auth_summary()
+
+        class _UnlistedKilo(p.KiloBackend):
+            def available_models(self, workspace: Path | None = None) -> tuple[str, ...]:
+                del workspace
+                return ("zai-coding-plan/glm-5.3",)
+
+        with self.assertRaises(p.BackendUnavailableError):
+            _UnlistedKilo(env={}).check_route("verifier", p.RouteSpec("kilocode", "missing/model"))
+
+        class _UnlistedCodex(p.CodexBackend):
+            def login_check(self, workspace: Path | None = None) -> Any:
+                del workspace
+                return p.LoginStatus(signed_in=True, account="ChatGPT", billing="subscription", models=("gpt-6.2-sol",))
+
+            def _run_probe(self, args: Any, *, workspace: Path | None = None, timeout: float | None = None) -> Any:
+                del args, workspace, timeout
+                return _timed_out_receipt("codex")
+
+        with self.assertRaises(p.BackendUnavailableError):
+            _UnlistedCodex(env={}).check_route("verifier", p.RouteSpec("codex", "missing-codex-model"))
+        with self.assertRaises(p.BackendUnavailableError):
+            _UnlistedCodex(env={}).available_models()
+
+        class _UnlistedClaude(p.ClaudeBackend):
+            def login_check(self, workspace: Path | None = None) -> Any:
+                del workspace
+                return p.LoginStatus(
+                    signed_in=True, account="Claude", billing="subscription", models=("claude-sonnet-5-5",)
+                )
+
+        with self.assertRaises(p.BackendUnavailableError):
+            _UnlistedClaude(env={}).check_route("verifier", p.RouteSpec("claude", "missing-claude-model"))
+
+        class _UnlistedGemini(p.GeminiBackend):
+            def login_check(self, workspace: Path | None = None) -> Any:
+                del workspace
+                return p.LoginStatus(
+                    signed_in=True, account="Gemini", billing="subscription", models=("gemini-2.5-pro",)
+                )
+
+        with self.assertRaises(p.BackendUnavailableError):
+            _UnlistedGemini(env={}).check_route("verifier", p.RouteSpec("gemini", "missing-gemini-model"))
 
 
 if __name__ == "__main__":

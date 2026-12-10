@@ -137,31 +137,66 @@ def read_regular_file_text(path: Path, *, label: str) -> str:
                 os.close(fd)
 
 
+def _lexical_abspath(path: Path) -> Path:
+    raw = str(path)
+    if not os.path.isabs(raw):
+        raw = os.path.join(os.getcwd(), raw)
+    return Path(os.path.normpath(raw))
+
+
 def _has_symlink_under_root(root: Path, raw_target: Path) -> bool:
-    """Check whether any path component strictly below ``root`` leading to ``raw_target`` is a symlink."""
+    """Check whether any path component strictly below ``root`` along ``raw_target`` is a symlink.
+
+    Handles OS/caller symlink ancestors strictly ABOVE ``root`` (such as macOS ``/var -> /private/var``)
+    and ``..`` segments traversing into or through ``root`` without dereferencing interior symlinks.
+    """
     try:
-        abs_raw = raw_target if raw_target.is_absolute() else (Path.cwd() / raw_target)
-        # Match against both resolved and unresolved root representations (e.g. /var vs /private/var on macOS).
         root_resolved = root.resolve()
-        candidate_bases = [root_resolved]
-        if root.is_absolute() and root != root_resolved:
-            candidate_bases.append(root)
-        rel: Path | None = None
-        matched_base: Path | None = None
-        for base in candidate_bases:
-            try:
-                rel = abs_raw.relative_to(base)
-                matched_base = base
-                break
-            except ValueError:
+        raw_abs = raw_target if raw_target.is_absolute() else (Path.cwd() / raw_target)
+        norm_abs = _lexical_abspath(raw_target)
+        candidates = [norm_abs]
+        if ".." in raw_target.parts:
+            candidates.append(raw_abs)
+
+        matched_any = False
+        for cand in candidates:
+            parts = cand.parts
+            if not parts:
                 continue
-        if rel is None or matched_base is None:
-            return raw_target.is_symlink()
-        cur = matched_base
-        for part in rel.parts:
-            cur = cur / part
-            if cur.is_symlink():
-                return True
+            cur = Path(parts[0])
+            inside_root = False
+            if cur.exists():
+                with contextlib.suppress(OSError):
+                    inside_root = cur.resolve() == root_resolved
+            for part in parts[1:]:
+                if part == ".":
+                    continue
+                if part == "..":
+                    cur = cur / part
+                    if inside_root:
+                        with contextlib.suppress(OSError):
+                            res = cur.resolve()
+                            if res != root_resolved and not res.is_relative_to(root_resolved):
+                                return True
+                            inside_root = res == root_resolved or res.is_relative_to(root_resolved)
+                    elif cur.exists():
+                        with contextlib.suppress(OSError):
+                            if cur.resolve() == root_resolved:
+                                inside_root = True
+                                matched_any = True
+                    continue
+                cur = cur / part
+                if inside_root:
+                    matched_any = True
+                    if cur.is_symlink():
+                        return True
+                elif cur.exists():
+                    with contextlib.suppress(OSError):
+                        if cur.resolve() == root_resolved:
+                            inside_root = True
+                            matched_any = True
+        if not matched_any:
+            return raw_target.is_symlink() or norm_abs.is_symlink()
         return False
     except OSError:
         return True
@@ -571,6 +606,13 @@ class AgentStepService:
                 f"refusing nested AutoCode invocation inside active stage {active_stage!r} (AUTOCODE_STAGE is set)"
             )
 
+    def _check_interior_symlink(self, root_str: str, raw_target: Path, *, label: str) -> None:
+        if not root_str:
+            return
+        root_path = Path(root_str)
+        if root_path.is_dir() and _has_symlink_under_root(root_path, raw_target):
+            raise WorktreeError(f"refusing {label} traversing symlink inside workspace: {raw_target}")
+
     def _require_v2_run(
         self,
         run_dir: Path,
@@ -587,11 +629,15 @@ class AgentStepService:
         if summary.schema_era != "v2":
             raise StateTransitionError(summary.error or f"unreadable run directory: {rdir}")
         state = StateStore(rdir).load()
-        if check_workspace and self.allowed_roots is not None:
-            if state.project_root:
-                self._validate_path(Path(state.project_root), label="saved project_root")
-            if state.workspace:
-                self._validate_path(Path(state.workspace), label="saved workspace")
+        self._check_interior_symlink(state.project_root, run_dir, label="run_dir")
+        if check_workspace:
+            if state.project_root and state.workspace:
+                self._check_interior_symlink(state.project_root, Path(state.workspace), label="saved workspace")
+            if self.allowed_roots is not None:
+                if state.project_root:
+                    self._validate_path(Path(state.project_root), label="saved project_root")
+                if state.workspace:
+                    self._validate_path(Path(state.workspace), label="saved workspace")
         if check_routes:
             self._check_route_policy(state)
         return state
@@ -649,6 +695,8 @@ class AgentStepService:
 
     def status(self, run_dir: Path, *, include_plan: bool = True) -> dict[str, Any]:
         rdir = self._validate_path(run_dir, label="run_dir")
+        summary = load_run_summary(rdir)
+        self._check_interior_symlink(summary.project_root, run_dir, label="run_dir")
         return format_step_summary(rdir, include_plan=include_plan)
 
     def respond(
@@ -662,7 +710,7 @@ class AgentStepService:
     ) -> dict[str, Any]:
         act = action.strip().lower()
         rdir = self._validate_path(run_dir, label="run_dir")
-        self._require_v2_run(rdir, check_routes=(act not in ("stop", "stop_now", "pause")), check_workspace=True)
+        self._require_v2_run(run_dir, check_routes=(act not in ("stop", "stop_now", "pause")), check_workspace=True)
         ctrl = LoopController(run_dir=rdir, registry=self.registry, config=self.config)
         if act == "approve_plan":
             tok = (token or "").strip()
@@ -689,8 +737,10 @@ class AgentStepService:
     def changes(self, run_dir: Path) -> dict[str, Any]:
         rdir = self._validate_path(run_dir, label="run_dir")
         summary = load_run_summary(rdir)
+        self._check_interior_symlink(summary.project_root, run_dir, label="run_dir")
         if not summary.workspace:
             raise WorktreeError(f"run workspace does not exist: {summary.workspace!r}")
+        self._check_interior_symlink(summary.project_root, Path(summary.workspace), label="saved workspace")
         ws = self._validate_path(Path(summary.workspace), label="saved workspace")
         if not ws.is_dir():
             raise WorktreeError(f"run workspace does not exist: {summary.workspace!r}")
@@ -712,6 +762,7 @@ class AgentStepService:
     def evidence(self, run_dir: Path) -> dict[str, Any]:
         rdir = self._validate_path(run_dir, label="run_dir")
         summary = load_run_summary(rdir)
+        self._check_interior_symlink(summary.project_root, run_dir, label="run_dir")
         receipt_path = rdir / "pr-receipt.json"
         md_path = rdir / "pr-body.md"
         receipt_data: dict[str, Any] | None = None
@@ -728,6 +779,7 @@ class AgentStepService:
             expected = str(receipt_data.get("source_tree_sha256") or "").strip().lower()
             target_ws_raw = str(receipt_data.get("verified_workspace") or summary.workspace or "").strip()
             if _SHA256_HEX_RE.fullmatch(expected) and target_ws_raw:
+                self._check_interior_symlink(summary.project_root, Path(target_ws_raw), label="verified_workspace")
                 target_ws = self._validate_path(Path(target_ws_raw), label="verified_workspace", allow_missing=True)
                 if target_ws.is_dir():
                     pin_valid = verify_tree_pin(target_ws, expected)
@@ -766,7 +818,9 @@ class AgentStepService:
         self._refuse_nested_stage()
         rdir = self._validate_path(plan_run_dir, label="plan_run_dir")
         ws = self._validate_path(workspace, label="workspace")
-        saved = self._require_v2_run(rdir, check_routes=True, check_workspace=True)
+        if _has_symlink_under_root(ws, plan_run_dir):
+            raise WorktreeError(f"refusing plan_run_dir traversing symlink inside workspace: {plan_run_dir}")
+        saved = self._require_v2_run(plan_run_dir, check_routes=True, check_workspace=True)
         if not (saved.approved_plan_token or "").strip():
             raise PlanError(f"plan run {rdir} has no recorded approved plan token; approve the plan before verifying")
         res = verify_plan_workspace(

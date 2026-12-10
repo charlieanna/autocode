@@ -689,11 +689,11 @@ class CLIBackendBase:
     def probe_version(self, workspace: Path | None = None) -> str:
         receipt = self._run_probe(["--version"], workspace=workspace)
         if receipt.timed_out:
-            raise RuntimeError(f"{self.label} --version timed out after {self._probe_timeout}s")
+            raise BackendUnavailableError(f"{self.label} --version timed out after {self._probe_timeout}s")
         if receipt.exit_code != 0:
             detail = strip_ansi((receipt.stderr or receipt.stdout).strip()).splitlines()[:1]
             reason = detail[0] if detail else f"exit code {receipt.exit_code}"
-            raise RuntimeError(f"{self.label} --version failed: {reason}")
+            raise BackendUnavailableError(f"{self.label} --version failed: {reason}")
         text = strip_ansi((receipt.stdout or receipt.stderr).strip())
         return text.splitlines()[0].strip() if text else ""
 
@@ -876,7 +876,7 @@ class ClaudeBackend(CLIBackendBase):
         self.probe_version(workspace)
         receipt = self._run_probe(["auth", "status", "--json"], workspace=workspace)
         if receipt.timed_out:
-            raise RuntimeError("Claude Code login check timed out; no provider request was launched")
+            raise BackendUnavailableError("Claude Code login check timed out; no provider request was launched")
         try:
             payload = json.loads(receipt.stdout or "")
         except ValueError:
@@ -914,7 +914,7 @@ class ClaudeBackend(CLIBackendBase):
         if not status.signed_in:
             raise BackendUnavailableError(status.reason or "Claude Code is not signed in with a subscription account")
         if route.model not in self.spec.listed_models:
-            raise RuntimeError(
+            raise BackendUnavailableError(
                 f"Claude Code does not serve model {route.model!r}; allowed: {', '.join(self.spec.listed_models)}"
             )
         if route.reasoning_effort and route.reasoning_effort not in self.spec.effort_levels:
@@ -972,14 +972,14 @@ class CodexBackend(CLIBackendBase):
     def available_models(self, workspace: Path | None = None) -> tuple[str, ...]:
         receipt = self._run_probe(["debug", "models"], workspace=workspace)
         if receipt.timed_out or receipt.exit_code != 0:
-            raise RuntimeError("Codex CLI could not list models (`codex debug models`)")
+            raise BackendUnavailableError("Codex CLI could not list models (`codex debug models`)")
         try:
             payload = json.loads(receipt.stdout or "")
         except ValueError as error:
-            raise RuntimeError(f"Codex `debug models` returned invalid JSON: {error}") from error
+            raise BackendUnavailableError(f"Codex `debug models` returned invalid JSON: {error}") from error
         raw_models = payload.get("models") if isinstance(payload, dict) else payload
         if not isinstance(raw_models, list):
-            raise RuntimeError("Codex `debug models` did not return a model list")
+            raise BackendUnavailableError("Codex `debug models` did not return a model list")
         listed: list[str] = []
         for entry in raw_models:
             if isinstance(entry, str) and entry:
@@ -998,7 +998,7 @@ class CodexBackend(CLIBackendBase):
         check_codex_sandbox_version(version)
         receipt = self._run_probe(["login", "status"], workspace=workspace)
         if receipt.timed_out:
-            raise RuntimeError("Codex login status check timed out; no provider request was launched")
+            raise BackendUnavailableError("Codex login status check timed out; no provider request was launched")
         summary = strip_ansi(f"{receipt.stdout}\n{receipt.stderr}")
         mode = CODEX_AUTH_ROUTE.connected_mode(summary)
         if mode is None:
@@ -1020,7 +1020,7 @@ class CodexBackend(CLIBackendBase):
         if not status.signed_in:
             raise BackendUnavailableError(status.reason or "Codex is not signed in")
         if status.models and route.model not in status.models:
-            raise RuntimeError(f"Codex does not serve model {route.model!r}")
+            raise BackendUnavailableError(f"Codex does not serve model {route.model!r}")
 
     def build_command(self, request: RunRequest) -> list[str]:
         exe = self.resolve_executable()
@@ -1339,7 +1339,7 @@ class GeminiBackend(CLIBackendBase):
         if not status.signed_in:
             raise BackendUnavailableError(status.reason or "Gemini CLI is not signed in")
         if route.model not in status.models:
-            raise RuntimeError(f"Gemini CLI does not serve model {route.model!r}")
+            raise BackendUnavailableError(f"Gemini CLI does not serve model {route.model!r}")
 
     @staticmethod
     def policy_toml(readonly: bool) -> str:
@@ -1431,14 +1431,14 @@ class OpenCodeBackend(CLIBackendBase):
     def auth_logins(self, workspace: Path | None = None) -> list[tuple[str, str]]:
         receipt = self._run_probe(["auth", "list"], workspace=workspace)
         if receipt.timed_out or receipt.exit_code != 0:
-            raise RuntimeError("OpenCode `auth list` failed or timed out")
+            raise BackendUnavailableError("OpenCode `auth list` failed or timed out")
         summary = strip_ansi(f"{receipt.stdout}\n{receipt.stderr}")
         return [(name.strip(), mode.strip()) for name, mode in _AUTH_LIST_ROW_RE.findall(summary)]
 
     def available_models(self, workspace: Path | None = None) -> tuple[str, ...]:
         receipt = self._run_probe(["models"], workspace=workspace)
         if receipt.timed_out or receipt.exit_code != 0:
-            raise RuntimeError("OpenCode `models` failed or timed out")
+            raise BackendUnavailableError("OpenCode `models` failed or timed out")
         cleaned = strip_ansi(receipt.stdout)
         models = [
             line.strip().split()[0]
@@ -1590,13 +1590,13 @@ class KiloBackend(CLIBackendBase):
     def _auth_summary(self, workspace: Path | None = None) -> str:
         receipt = self._run_probe(["auth", "list"], workspace=workspace)
         if receipt.timed_out or receipt.exit_code != 0:
-            raise RuntimeError("Kilo `auth list` failed or timed out")
+            raise BackendUnavailableError("Kilo `auth list` failed or timed out")
         return strip_ansi(f"{receipt.stdout}\n{receipt.stderr}")
 
     def available_models(self, workspace: Path | None = None) -> tuple[str, ...]:
         receipt = self._run_probe(["models"], workspace=workspace)
         if receipt.timed_out or receipt.exit_code != 0:
-            raise RuntimeError("Kilo `models` failed or timed out")
+            raise BackendUnavailableError("Kilo `models` failed or timed out")
         cleaned = strip_ansi(receipt.stdout)
         models = [
             line.strip().split()[0]
@@ -1684,7 +1684,7 @@ class KiloBackend(CLIBackendBase):
         self.check_forbidden_env(workspace)
         models = self.available_models(workspace)
         if route.model not in models:
-            raise RuntimeError(f"Kilo does not list model {route.model!r}")
+            raise BackendUnavailableError(f"Kilo does not list model {route.model!r}")
         summary = self._auth_summary(workspace)
         for auth_route in KILO_AUTH_ROUTES:
             if route.model.startswith(auth_route.models_prefix):

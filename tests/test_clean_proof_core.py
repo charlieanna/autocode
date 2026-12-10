@@ -775,16 +775,24 @@ class AuditFindings6To9Tests(unittest.TestCase):
         )
         self.assertEqual("FAIL", v_seam_denied.status)
         self.assertTrue(any("failed to collect" in msg for msg in v_seam_denied.failures), v_seam_denied.failures)
-        # Live-caught greenfield fix: when ALL product files are newly added ("added"), new modules
-        # cannot exist on base, so import-seam collection errors are credited even if allow_import_seam=False.
-        v_greenfield_seam = p.judge_proof(
-            changes={"todo.py": "added", "test_todo.py": "added", "README.md": "added"},
+        # Explicit allow_import_seam=False MUST remain disabled even when all product files are newly added!
+        v_greenfield_disabled = p.judge_proof(
+            changes={"todo.py": "added", "tests/test_a.py": "added", "README.md": "added"},
             candidate_receipt=cand_ok,
             base_with_candidate_tests_receipt=base_uncollected,
             allow_import_seam=False,
         )
-        self.assertEqual("PASS", v_greenfield_seam.status)
-        self.assertTrue(v_greenfield_seam.fail_to_pass)
+        self.assertEqual("FAIL", v_greenfield_disabled.status)
+        self.assertEqual((), v_greenfield_disabled.fail_to_pass)
+        # With allow_import_seam=True (the default for greenfield plans), attributable new collection errors PASS!
+        v_greenfield_enabled = p.judge_proof(
+            changes={"todo.py": "added", "tests/test_a.py": "added", "README.md": "added"},
+            candidate_receipt=cand_ok,
+            base_with_candidate_tests_receipt=base_uncollected,
+            allow_import_seam=True,
+        )
+        self.assertEqual("PASS", v_greenfield_enabled.status)
+        self.assertTrue(v_greenfield_enabled.fail_to_pass)
 
         # 4. Candidate exit_code==0 with complete=False -> UNVERIFIED (never PASS)!
         cand_incomplete = p.CommandReceipt(
@@ -1605,15 +1613,83 @@ class AuditFindings6To9Tests(unittest.TestCase):
         self.assertEqual("FAIL", v_preexisting.status)
         self.assertEqual((), v_preexisting.fail_to_pass)
 
-        # Positive control: brand-new greenfield test failing collection on base & passing on candidate
-        # credits ONLY the new test (never pre-existing eb_passed tests)!
-        v_legit_seam = p.judge_proof(
-            changes={"feat.py": "added", "tests/test_feat.py": "added"},
+        # Run #4 P0-A: Unrelated collection error (tests/test_broken.py) MUST NOT credit tests/test_feat.py::test_new!
+        v_unattributed = p.judge_proof(
+            changes={"feat.py": "added", "tests/test_feat.py": "added", "tests/test_broken.py": "added"},
             candidate_receipt=cand_with_new,
             base_with_candidate_tests_receipt=base_aborted,
             effective_base_receipt=eb_existing,
             candidate_with_base_tests_receipt=eb_existing,
             allow_import_seam=True,
+            candidate_blobs={
+                "feat.py": b"def compute():\n    return 42\n",
+                "tests/test_feat.py": b"def test_new():\n    assert True\n",
+            },
+        )
+        self.assertEqual("FAIL", v_unattributed.status)
+        self.assertEqual((), v_unattributed.fail_to_pass)
+
+        # Even if tests/test_feat.py itself failed collection, a vacuous test not referencing feat.py MUST FAIL!
+        base_feat_uncollected = p.CommandReceipt(
+            "pytest",
+            2,
+            results=p.SuiteResults(
+                passed=(),
+                failed=(),
+                collection_errors=("tests/test_feat.py",),
+                complete=False,
+            ),
+            tail="ModuleNotFoundError: No module named 'feat'\n",
+        )
+        v_vacuous_seam = p.judge_proof(
+            changes={"feat.py": "added", "tests/test_feat.py": "added"},
+            candidate_receipt=cand_with_new,
+            base_with_candidate_tests_receipt=base_feat_uncollected,
+            effective_base_receipt=eb_existing,
+            candidate_with_base_tests_receipt=eb_existing,
+            allow_import_seam=True,
+            candidate_blobs={
+                "feat.py": b"def compute():\n    return 42\n",
+                "tests/test_feat.py": b"def test_new():\n    assert True\n",
+            },
+        )
+        self.assertEqual("FAIL", v_vacuous_seam.status)
+        self.assertEqual((), v_vacuous_seam.fail_to_pass)
+
+        # And an unrelated missing module in base output (e.g. typo_dep) MUST FAIL!
+        base_unrelated_missing = p.CommandReceipt(
+            "pytest",
+            2,
+            results=p.SuiteResults(collection_errors=("tests/test_feat.py",), complete=False),
+            tail="ModuleNotFoundError: No module named 'typo_unrelated_dep'\n",
+        )
+        v_unrelated_missing = p.judge_proof(
+            changes={"feat.py": "added", "tests/test_feat.py": "added"},
+            candidate_receipt=cand_with_new,
+            base_with_candidate_tests_receipt=base_unrelated_missing,
+            effective_base_receipt=eb_existing,
+            candidate_with_base_tests_receipt=eb_existing,
+            allow_import_seam=True,
+            candidate_blobs={
+                "feat.py": b"def compute():\n    return 42\n",
+                "tests/test_feat.py": b"from feat import compute\ndef test_new():\n    assert compute() == 42\n",
+            },
+        )
+        self.assertEqual("FAIL", v_unrelated_missing.status)
+
+        # Positive control: attributable greenfield test importing feat.py & failing collection on base
+        # credits ONLY tests/test_feat.py::test_new (never pre-existing eb_passed tests)!
+        v_legit_seam = p.judge_proof(
+            changes={"feat.py": "added", "tests/test_feat.py": "added"},
+            candidate_receipt=cand_with_new,
+            base_with_candidate_tests_receipt=base_feat_uncollected,
+            effective_base_receipt=eb_existing,
+            candidate_with_base_tests_receipt=eb_existing,
+            allow_import_seam=True,
+            candidate_blobs={
+                "feat.py": b"def compute():\n    return 42\n",
+                "tests/test_feat.py": b"from feat import compute\ndef test_new():\n    assert compute() == 42\n",
+            },
         )
         self.assertEqual("PASS", v_legit_seam.status, (v_legit_seam.failures, v_legit_seam.unverified))
         self.assertEqual(("tests/test_feat.py::test_new",), v_legit_seam.fail_to_pass)
@@ -1777,10 +1853,10 @@ class AuditFindings6To9Tests(unittest.TestCase):
             self.assertEqual(["rspec::[errors outside examples: 2]"], rspec_parsed["collection_errors"])
             self.assertFalse(rspec_parsed["complete"])
 
-            # P1-8: Malicious pytest.py / coverage.py in candidate cwd MUST NOT execute during probes!
-            mal_tree = td_p / "mal_candidate"
+            # P1-8: Shadowing pytest.py / coverage.py in candidate cwd MUST NOT execute during probes!
+            mal_tree = td_p / "shadow_candidate"
             mal_tree.mkdir()
-            sentinel = td_p / "pwned.txt"
+            sentinel = td_p / "probe_marker.txt"
             (mal_tree / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
             (mal_tree / "test_sample.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
             payload = (
@@ -1833,6 +1909,34 @@ class AuditFindings6To9Tests(unittest.TestCase):
                 if grandchild_pid_file.is_file():
                     with contextlib.suppress(OSError, ValueError):
                         os.kill(int(grandchild_pid_file.read_text(encoding="utf-8").strip()), signal.SIGKILL)
+
+            # Run #4 P1-D: Nested Python subproject MUST prefer root .venv even when sys.executable != which("python3")!
+            nested_root = td_p.resolve() / "nested_venv_repo"
+            venv_bin = nested_root / ".venv" / "bin"
+            venv_bin.mkdir(parents=True)
+            venv_py = venv_bin / "python"
+            venv_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            venv_py.chmod(0o755)
+            subpkg = nested_root / "subpkg"
+            (subpkg / "tests").mkdir(parents=True)
+            (subpkg / "pyproject.toml").write_text("[tool.pytest.ini_options]\n", encoding="utf-8")
+            (subpkg / "tests" / "test_x.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+            from unittest.mock import patch
+
+            with (
+                patch.object(p.verify.sys, "executable", "/opt/autocode-tool/bin/python"),
+                patch.object(p.verify.shutil, "which", return_value="/usr/bin/python3"),
+                patch.object(
+                    p.verify,
+                    "_has_python_module",
+                    side_effect=lambda exe, mod, _cwd: exe == str(venv_py) and mod == "pytest",
+                ),
+            ):
+                fw_nested = p.verify.detect_framework(nested_root)
+            self.assertIsNotNone(fw_nested)
+            assert fw_nested is not None
+            self.assertEqual("pytest", fw_nested.name)
+            self.assertIn(str(venv_py), fw_nested.suite)
 
 
 if __name__ == "__main__":
