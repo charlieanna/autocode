@@ -29,8 +29,12 @@ REPORTERS_DIR = Path(__file__).resolve().parent / "reporters"
 NODE_REPORTER = REPORTERS_DIR / "node_reporter.cjs"
 VITEST_REPORTER = REPORTERS_DIR / "vitest_reporter.cjs"
 
-_UNITTEST_ROW_RE = re.compile(r"^(\S+)\s+\(([^)]+)\)\s+\.\.\.\s+(ok|FAIL|ERROR|skipped.*)$")
-_UNITTEST_SUMMARY_RE = re.compile(r"^Ran \d+ tests? in ", re.M)
+_UNITTEST_STATUS_PAT = r"(ok|FAIL|ERROR|skipped.*|expected failure|unexpected success)"
+_UNITTEST_ROW_RE = re.compile(rf"^(\S+)\s+\(([^)]+)\)\s+\.\.\.\s+{_UNITTEST_STATUS_PAT}$")
+_UNITTEST_HEADER_RE = re.compile(r"^(\S+)\s+\(([^)]+)\)(?:\s+\.\.\.)?\s*$")
+_UNITTEST_CONT_RE = re.compile(rf".*\s+\.\.\.\s+{_UNITTEST_STATUS_PAT}$")
+_UNITTEST_SUBTEST_RE = re.compile(rf"^\s+(\S+)\s+\(([^)]+)\)\s+\([^)]*\)\s+\.\.\.\s+{_UNITTEST_STATUS_PAT}$")
+_UNITTEST_SUMMARY_RE = re.compile(r"^Ran (\d+) tests? in ", re.M)
 _CARGO_ROW_RE = re.compile(r"^test\s+(.+?)\s+\.\.\.\s+(ok|FAILED|ignored)\s*$")
 _CARGO_RUNNING_RE = re.compile(r"^Running\s+(?:unittests\s+)?(.+?)\s+\(")
 _MINITEST_ROW_RE = re.compile(r"^([A-Za-z0-9_:]+#[A-Za-z0-9_?!]+)\s*=\s*[\d.]+\s*s\s*=\s*([.FES])\s*$")
@@ -373,32 +377,86 @@ def run_command(
     }
 
 
+def _unittest_tid(method: str, cls_path: str) -> str:
+    return cls_path if cls_path.endswith(f".{method}") else f"{cls_path}.{method}"
+
+
 def parse_unittest_output(output: str) -> dict[str, Any] | None:
-    passed: list[str] = []
-    failed: list[str] = []
-    skipped: list[str] = []
-    for line in output.splitlines():
-        match = _UNITTEST_ROW_RE.match(line.strip())
-        if not match:
-            continue
-        method, cls_path, status = match.group(1), match.group(2), match.group(3)
-        tid = cls_path if cls_path.endswith(f".{method}") else f"{cls_path}.{method}"
-        if status == "ok":
-            passed.append(tid)
+    """Parse ``python -m unittest -v`` output including docstring multi-line rows, subTests, and loader errors."""
+    passed: set[str] = set()
+    failed: set[str] = set()
+    skipped: set[str] = set()
+    collection_errors: set[str] = set()
+
+    def _record(method: str, cls_path: str, status: str) -> None:
+        tid = _unittest_tid(method, cls_path)
+        if cls_path.startswith("unittest.loader._FailedTest"):
+            collection_errors.add(tid)
+            return
+        if status in ("ok", "expected failure"):
+            if tid not in failed:
+                passed.add(tid)
         elif status.startswith("skipped"):
-            skipped.append(tid)
+            if tid not in failed:
+                skipped.add(tid)
         else:
-            failed.append(tid)
-    complete = bool(_UNITTEST_SUMMARY_RE.search(output))
-    if not (passed or failed or skipped or complete):
+            passed.discard(tid)
+            skipped.discard(tid)
+            failed.add(tid)
+
+    pending: tuple[str, str] | None = None
+    for raw_line in output.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith(("======", "------")):
+            pending = None
+            # Traceback sections follow the test-result header stream; stop before re-parsing tracebacks.
+            if stripped.startswith("======"):
+                break
+            continue
+
+        # 1. Indented subTest result row (e.g. `  test_sub (mod.Cls.test_sub) (i=2) ... FAIL`)
+        sub_m = _UNITTEST_SUBTEST_RE.match(raw_line)
+        if sub_m:
+            _record(sub_m.group(1), sub_m.group(2), sub_m.group(3))
+            continue
+
+        # 2. Standard single-line unittest row (`test_foo (mod.Cls.test_foo) ... ok`)
+        row_m = _UNITTEST_ROW_RE.match(stripped)
+        if row_m:
+            pending = None
+            _record(row_m.group(1), row_m.group(2), row_m.group(3))
+            continue
+
+        # 3. Continuation status line for a docstring-annotated test (`Docstring text. ... ok`)
+        if pending is not None:
+            cont_m = _UNITTEST_CONT_RE.match(stripped)
+            if cont_m:
+                _record(pending[0], pending[1], cont_m.group(1))
+                pending = None
+                continue
+
+        # 4. Header-only line (`test_foo (mod.Cls.test_foo)` or `test_sub (mod.Cls.test_sub) ... `)
+        hdr_m = _UNITTEST_HEADER_RE.match(stripped)
+        if hdr_m:
+            pending = (hdr_m.group(1), hdr_m.group(2))
+
+    summary_m = _UNITTEST_SUMMARY_RE.search(output)
+    ran_count = int(summary_m.group(1)) if summary_m else None
+    all_seen = passed | failed | skipped | collection_errors
+    total = len(passed | failed | skipped)
+    if ran_count is None:
+        complete = False
+    else:
+        complete = len(all_seen) >= ran_count
+    if not (all_seen or summary_m):
         return None
     return {
-        "passed": sorted(set(passed)),
-        "failed": sorted(set(failed)),
-        "skipped": sorted(set(skipped)),
-        "collection_errors": [],
+        "passed": sorted(passed),
+        "failed": sorted(failed),
+        "skipped": sorted(skipped),
+        "collection_errors": sorted(collection_errors),
         "complete": complete,
-        "total": len(set(passed)) + len(set(failed)) + len(set(skipped)),
+        "total": total,
     }
 
 

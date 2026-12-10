@@ -1067,6 +1067,66 @@ class AuditFindings6To9Tests(unittest.TestCase):
         self.assertNotIn("tests/test_mod.py::OuterA::Inner::test_nested", v_op.regressed_tests)
         self.assertNotIn("tests/test_mod.py::Alpha::test_only_alpha[1]", v_op.regressed_tests)
 
+    def test_unittest_parser_handles_docstrings_subtests_loader_errors_and_truncation(self) -> None:
+        """Live-caught proof fix: unittest -v docstring tests, subTest failures, loader errors, and Ran-count completeness."""
+        p = _proof()
+        v = p.verify
+        sample = textwrap.dedent(
+            """\
+            test_doc_fail (tests.test_demo.T.test_doc_fail)
+            Failing docstring test. ... FAIL
+            test_plain (tests.test_demo.T.test_plain) ... ok
+            test_skip_doc (tests.test_demo.T.test_skip_doc)
+            Skipped doc. ... skipped 'later'
+            test_subtests (tests.test_demo.T.test_subtests) ...
+              test_subtests (tests.test_demo.T.test_subtests) (i=2) ... FAIL
+            test_with_doc (tests.test_demo.T.test_with_doc)
+            Has a docstring line. ... ok
+            test_xfail (tests.test_demo.T.test_xfail) ... expected failure
+
+            ======================================================================
+            FAIL: test_doc_fail (tests.test_demo.T.test_doc_fail)
+            ----------------------------------------------------------------------
+            Ran 6 tests in 0.001s
+
+            FAILED (failures=2, skipped=1, expected failures=1)
+            """
+        )
+        parsed = v.parse_unittest_output(sample)
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertTrue(parsed["complete"])
+        self.assertEqual(
+            ["tests.test_demo.T.test_plain", "tests.test_demo.T.test_with_doc", "tests.test_demo.T.test_xfail"],
+            parsed["passed"],
+        )
+        self.assertEqual(
+            ["tests.test_demo.T.test_doc_fail", "tests.test_demo.T.test_subtests"],
+            parsed["failed"],
+        )
+        self.assertEqual(["tests.test_demo.T.test_skip_doc"], parsed["skipped"])
+
+        # Loader import error recorded in collection_errors!
+        broken_out = (
+            "test_broken (unittest.loader._FailedTest.test_broken) ... ERROR\n"
+            "----------------------------------------------------------------------\n"
+            "Ran 1 test in 0.000s\n"
+        )
+        parsed_broken = v.parse_unittest_output(broken_out)
+        assert parsed_broken is not None
+        self.assertEqual(["unittest.loader._FailedTest.test_broken"], parsed_broken["collection_errors"])
+        self.assertTrue(parsed_broken["complete"])
+
+        # Truncated output where Ran N > parsed count MUST mark complete=False so dropped tests NEVER falsely pass!
+        truncated = (
+            "test_plain (tests.test_demo.T.test_plain) ... ok\n"
+            "----------------------------------------------------------------------\n"
+            "Ran 3 tests in 0.001s\n"
+        )
+        parsed_trunc = v.parse_unittest_output(truncated)
+        assert parsed_trunc is not None
+        self.assertFalse(parsed_trunc["complete"])
+
 
 if __name__ == "__main__":
     unittest.main()
