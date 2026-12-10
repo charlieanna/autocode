@@ -1170,6 +1170,91 @@ class AuditFindings6To9Tests(unittest.TestCase):
             self.assertTrue(res["complete"])
             self.assertTrue(any("test_value" in tid for tid in res["passed"]), res)
 
+    def test_go_root_module_supersedes_matches_go_mod_import_path_and_never_waives_subpackage(self) -> None:
+        """Live-caught pelletier/go-toml#1083 fix: root-level Go test files report go.mod module path, not '.'."""
+        p = _proof()
+        base_texts = {
+            "go.mod": "module github.com/pelletier/go-toml/v2\n\ngo 1.21\n",
+            "unmarshaler_test.go": "package toml_test\nfunc TestIssue994_OK(t *testing.T) {}\n",
+        }
+        cand_ok = p.CommandReceipt(
+            "go test ./...",
+            0,
+            results=p.SuiteResults(
+                passed=(
+                    "github.com/pelletier/go-toml/v2::TestIssue994_OK",
+                    "github.com/pelletier/go-toml/v2::TestIssue994_WholeDocument",
+                    "github.com/pelletier/go-toml/v2/unstable::TestIssue994_OK",
+                ),
+                complete=True,
+            ),
+        )
+        base_with_cand_fail = p.CommandReceipt(
+            "go test ./...",
+            1,
+            results=p.SuiteResults(
+                passed=("github.com/pelletier/go-toml/v2/unstable::TestIssue994_OK",),
+                failed=(
+                    "github.com/pelletier/go-toml/v2::TestIssue994_OK",
+                    "github.com/pelletier/go-toml/v2::TestIssue994_WholeDocument",
+                ),
+                complete=True,
+            ),
+        )
+        eb_ok = p.CommandReceipt(
+            "go test ./...",
+            0,
+            results=p.SuiteResults(
+                passed=(
+                    "github.com/pelletier/go-toml/v2::TestIssue994_OK",
+                    "github.com/pelletier/go-toml/v2/unstable::TestIssue994_OK",
+                ),
+                complete=True,
+            ),
+        )
+        cand_with_base_root_fail = p.CommandReceipt(
+            "go test ./...",
+            1,
+            results=p.SuiteResults(
+                passed=("github.com/pelletier/go-toml/v2/unstable::TestIssue994_OK",),
+                failed=("github.com/pelletier/go-toml/v2::TestIssue994_OK",),
+                complete=True,
+            ),
+        )
+        v_ok = p.judge_proof(
+            changes={"unmarshaler.go": "modified", "unmarshaler_test.go": "modified"},
+            candidate_receipt=cand_ok,
+            base_with_candidate_tests_receipt=base_with_cand_fail,
+            effective_base_receipt=eb_ok,
+            candidate_with_base_tests_receipt=cand_with_base_root_fail,
+            superseded=[p.SupersededTest(file="unmarshaler_test.go", test="TestIssue994_OK", criterion_id="AC1")],
+            effective_base_texts=base_texts,
+        )
+        self.assertEqual("PASS", v_ok.status, v_ok.failures)
+        self.assertEqual(("github.com/pelletier/go-toml/v2::TestIssue994_OK",), v_ok.superseded_matched)
+
+        # Negative control: root supersedes MUST NOT waive a same-named test in subpackage /unstable!
+        cand_with_base_sub_fail = p.CommandReceipt(
+            "go test ./...",
+            1,
+            results=p.SuiteResults(
+                passed=("github.com/pelletier/go-toml/v2::TestIssue994_OK",),
+                failed=("github.com/pelletier/go-toml/v2/unstable::TestIssue994_OK",),
+                complete=True,
+            ),
+        )
+        v_sub_fail = p.judge_proof(
+            changes={"unmarshaler.go": "modified", "unmarshaler_test.go": "modified"},
+            candidate_receipt=cand_ok,
+            base_with_candidate_tests_receipt=base_with_cand_fail,
+            effective_base_receipt=eb_ok,
+            candidate_with_base_tests_receipt=cand_with_base_sub_fail,
+            superseded=[p.SupersededTest(file="unmarshaler_test.go", test="TestIssue994_OK", criterion_id="AC1")],
+            effective_base_texts=base_texts,
+        )
+        self.assertEqual("FAIL", v_sub_fail.status)
+        self.assertIn("github.com/pelletier/go-toml/v2/unstable::TestIssue994_OK", v_sub_fail.regressed_tests)
+
 
 if __name__ == "__main__":
     unittest.main()

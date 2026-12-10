@@ -409,8 +409,29 @@ def _match_python_test_id(file_path: str, test_name: str, test_id: str) -> bool:
     return actual_chain == exp_chain
 
 
-def matches_superseded(entry: SupersededTest, test_id: str) -> bool:
-    """True when runner ``test_id`` matches ``entry`` (including Go subtests, pytest/unittest, JS/Ruby)."""
+def _parse_go_modules(effective_base_texts: Mapping[str, str] | None) -> dict[str, str]:
+    """Extract ``{module_root_dir: module_import_path}`` from any ``go.mod`` files in ``effective_base_texts``."""
+    if not effective_base_texts:
+        return {}
+    modules: dict[str, str] = {}
+    for rel, text in effective_base_texts.items():
+        norm = rel.replace("\\", "/").lstrip("./")
+        if norm != "go.mod" and not norm.endswith("/go.mod"):
+            continue
+        m = re.search(r"^\s*module\s+(\S+)", text, re.MULTILINE)
+        if m:
+            mod_root = "" if norm == "go.mod" else str(PurePosixPath(norm).parent)
+            modules[mod_root] = m.group(1).strip().strip('"')
+    return modules
+
+
+def matches_superseded(
+    entry: SupersededTest,
+    test_id: str,
+    *,
+    go_modules: Mapping[str, str] | None = None,
+) -> bool:
+    """True when runner ``test_id`` matches ``entry`` (including Go root/subpackage/subtests, pytest/unittest, JS/Ruby)."""
     file_path = entry.file.strip()
     test_name = entry.test.strip()
     if not file_path or not test_name:
@@ -422,11 +443,23 @@ def matches_superseded(entry: SupersededTest, test_id: str) -> bool:
         container, rest = clean_id.split("::", 1)
         if file_path.endswith(".go"):
             directory = str(PurePosixPath(file_path).parent)
-            dir_match = (
-                container == "."
-                if directory in ("", ".")
-                else container == directory or container.endswith("/" + directory)
-            )
+            norm_dir = "" if directory in ("", ".") else directory
+            expected_pkgs: set[str] = {norm_dir or "."}
+            if go_modules:
+                best_root = ""
+                best_mod: str | None = None
+                for mod_root, mod_path in go_modules.items():
+                    if (mod_root == "" or norm_dir == mod_root or norm_dir.startswith(mod_root + "/")) and (
+                        best_mod is None or len(mod_root) > len(best_root)
+                    ):
+                        best_root, best_mod = mod_root, mod_path
+                if best_mod is not None:
+                    rel_pkg = norm_dir[len(best_root) :].lstrip("/") if best_root else norm_dir
+                    expected_pkgs.add(f"{best_mod}/{rel_pkg}" if rel_pkg else best_mod)
+            if norm_dir:
+                dir_match = container in expected_pkgs or container.endswith("/" + norm_dir)
+            else:
+                dir_match = container in expected_pkgs
             if not dir_match:
                 return False
             return rest == test_name or rest.startswith(test_name + "/")
@@ -439,8 +472,13 @@ def matches_superseded(entry: SupersededTest, test_id: str) -> bool:
     return False
 
 
-def _matches_any_superseded(superseded: Sequence[SupersededTest], test_id: str) -> bool:
-    return any(matches_superseded(entry, test_id) for entry in superseded)
+def _matches_any_superseded(
+    superseded: Sequence[SupersededTest],
+    test_id: str,
+    *,
+    go_modules: Mapping[str, str] | None = None,
+) -> bool:
+    return any(matches_superseded(entry, test_id, go_modules=go_modules) for entry in superseded)
 
 
 def _match_guard_test(guard_name: str, test_ids: Sequence[str]) -> list[str]:
@@ -768,6 +806,7 @@ def judge_proof(
                     else cb_passed_aliases
                 )
 
+                go_modules = _parse_go_modules(effective_base_texts)
                 for orig_test in sorted(eb_passed):
                     orig_aliases = _expand_python_aliases([orig_test])
                     in_cb_pass = bool(orig_aliases & cb_passed_aliases)
@@ -778,7 +817,7 @@ def judge_proof(
                         if orig_test not in pass_to_pass:
                             pass_to_pass.append(orig_test)
                         continue
-                    if _matches_any_superseded(effective_superseded, orig_test):
+                    if _matches_any_superseded(effective_superseded, orig_test, go_modules=go_modules):
                         superseded_matched.append(orig_test)
                         continue
                     if in_cb_fail or orig_test in cb_failed:
@@ -789,7 +828,7 @@ def judge_proof(
                 # Any brand-new failure in candidate_with_base_tests not failing on effective base and not superseded.
                 eb_failed = set(eb_res.failed)
                 for failed_test in sorted(cb_failed - eb_failed - eb_passed):
-                    if _matches_any_superseded(effective_superseded, failed_test):
+                    if _matches_any_superseded(effective_superseded, failed_test, go_modules=go_modules):
                         if failed_test not in superseded_matched:
                             superseded_matched.append(failed_test)
                     elif failed_test not in regressed:

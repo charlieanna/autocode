@@ -494,6 +494,9 @@ def run_unified_proof(
         effective_base_texts = {
             rel: effective_base.files[rel].decode("utf-8", errors="replace") for rel in effective_base.test_files
         }
+        for rel in effective_base.files:
+            if rel == "go.mod" or rel.endswith("/go.mod"):
+                effective_base_texts[rel] = effective_base.files[rel].decode("utf-8", errors="replace")
         verdict = judge_proof(
             changes=changes,
             candidate_receipt=cand_receipt,
