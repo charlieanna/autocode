@@ -18,6 +18,7 @@ Enforces:
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import re
 from collections.abc import Mapping, Sequence
@@ -25,7 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Literal
 
-from .classify import DiffClassification, classify_diff, python_module_matches, strip_test_parameters
+from .classify import DiffClassification, classify_diff, strip_test_parameters
 
 VerdictStatus = Literal["PASS", "FAIL", "UNVERIFIED", "DOCS_ONLY"]
 MutantOutcome = Literal["killed", "survived", "timeout", "not_run"]
@@ -148,41 +149,97 @@ class ProofVerdict:
     gap_map: SurvivingMutantMap = field(default_factory=SurvivingMutantMap)
 
 
-def _parse_python_superseded_spec(file_path: str, test_name: str) -> tuple[str | None, str] | None:
-    """Parse Python qualified ``supersedes.test`` (``mod.Class.test`` / ``Class::test`` / ``Class.test``).
+def _collect_python_test_defs(text: str) -> set[tuple[tuple[str, ...], str]] | None:
+    """Parse Python AST and collect exact ``(class_owner_chain, func_name)`` definitions."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return None
+    defs: set[tuple[tuple[str, ...], str]] = set()
 
-    Returns ``(class_name_or_none, method_name)`` when valid for ``file_path``, or ``None`` if
-    an explicit module prefix does not match ``file_path``.
+    def _walk(body: Sequence[ast.stmt], chain: tuple[str, ...]) -> None:
+        for node in body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                defs.add((chain, node.name))
+            elif isinstance(node, ast.ClassDef):
+                _walk(node.body, (*chain, node.name))
+
+    _walk(tree.body, ())
+    return defs
+
+
+def _split_param_suffix(name: str) -> tuple[str, str | None]:
+    idx = name.find("[")
+    if idx > 0 and name.endswith("]"):
+        return name[:idx], name[idx:]
+    return name, None
+
+
+def _python_module_parts(file_path: str) -> tuple[str, ...]:
+    rel = PurePosixPath(file_path.replace("\\", "/").lstrip("./"))
+    parts = list(rel.with_suffix("").parts)
+    if parts and parts[-1] == "__init__":
+        parts = parts[:-1]
+    return tuple(parts)
+
+
+def _strip_matching_module_prefix(owner_parts: tuple[str, ...], file_path: str) -> tuple[str, ...] | None:
+    """If ``owner_parts`` starts with a suffix of ``file_path``'s module path, return remaining class chain."""
+    mod_parts = _python_module_parts(file_path)
+    if not mod_parts or not owner_parts:
+        return None
+    # Match longest suffix of mod_parts that equals a prefix of owner_parts (e.g. `tests.test_foo` or `test_foo`).
+    for start in range(len(mod_parts)):
+        suffix = mod_parts[start:]
+        if len(owner_parts) >= len(suffix) and owner_parts[: len(suffix)] == suffix:
+            return owner_parts[len(suffix) :]
+    return None
+
+
+def _parse_python_superseded_spec(
+    file_path: str,
+    test_name: str,
+) -> tuple[Literal["bare", "exact"], tuple[str, ...], str, str | None] | None:
+    """Parse Python ``supersedes.test`` into ``(match_mode, owner_chain, callable_name, param_suffix)``.
+
+    Distinguishes bare shorthand (``test_foo``), module-scoped functions (``pkg.mod.test_foo`` ->
+    ``owner_chain=()``), and class/nested-class methods (``Outer.Inner.test_foo`` /
+    ``pkg.mod.TestCls.test_foo`` / ``tests/test_a.py::TestCls::test_foo``). Preserves explicit
+    ``[...]`` parameter suffixes.
     """
     if not file_path.endswith(".py"):
-        return None, test_name
-    clean = strip_test_parameters(test_name.strip())
-    if "::" in clean:
-        head, tail = clean.split("::", 1)
+        return None
+    raw = test_name.strip()
+    if not raw:
+        return None
+    base_name, param_suffix = _split_param_suffix(raw)
+    explicit_file_prefix = False
+    if "::" in base_name:
+        head, tail = base_name.split("::", 1)
         if head.endswith(".py"):
             if not _same_file(head, file_path):
                 return None
-            clean = tail
-        clean = clean.replace("::", ".")
-    if "." not in clean:
-        return None, clean
-    parts = clean.split(".")
+            explicit_file_prefix = True
+            base_name = tail
+        base_name = base_name.replace("::", ".")
+    if "." not in base_name:
+        if not _IDENT_RE.fullmatch(base_name):
+            return None
+        mode: Literal["bare", "exact"] = "exact" if explicit_file_prefix else "bare"
+        return mode, (), base_name, param_suffix
+    parts = tuple(base_name.split("."))
     if not all(_IDENT_RE.fullmatch(p) for p in parts):
         return None
     method = parts[-1]
-    owner = ".".join(parts[:-1])
-    if len(parts) == 2:
-        # Either `module.test_fn` or `TestClass.test_method`.
-        if python_module_matches(owner, file_path):
-            return None, method
-        return parts[0], method
-    # 3+ segments: `pkg.mod.TestClass.test_method` or `pkg.mod.test_fn`.
-    if python_module_matches(owner, file_path):
-        # Could be `pkg.mod.TestClass` (python_module_matches allows trailing class suffix!) or `pkg.mod`.
-        stem = PurePosixPath(file_path).stem
-        cls_name = parts[-2] if parts[-2] != stem else None
-        return cls_name, method
-    return None
+    owner_parts = parts[:-1]
+    if explicit_file_prefix:
+        return "exact", owner_parts, method, param_suffix
+    stripped = _strip_matching_module_prefix(owner_parts, file_path)
+    if stripped is not None:
+        return "exact", stripped, method, param_suffix
+    # No module prefix matched: treat all owner segments as an exact class owner chain iff it does not
+    # look like a wrong module prefix (caller validates against actual AST definitions of file_path!).
+    return "exact", owner_parts, method, param_suffix
 
 
 def _defines_superseded(text: str, file_path: str, name: str) -> bool:
@@ -191,10 +248,13 @@ def _defines_superseded(text: str, file_path: str, name: str) -> bool:
     parsed = _parse_python_superseded_spec(file_path, name)
     if parsed is None:
         return False
-    cls_name, method = parsed
-    if not _defines_test(text, method):
+    mode, owner_chain, method, _param = parsed
+    defs = _collect_python_test_defs(text)
+    if defs is None:
         return False
-    return cls_name is None or _defines_test(text, cls_name)
+    if mode == "bare":
+        return any(fn == method for _, fn in defs)
+    return (owner_chain, method) in defs
 
 
 def _defines_test(text: str, name: str) -> bool:
@@ -281,6 +341,16 @@ def validate_supersedes(
         if not _defines_superseded(base_text, file_path, test_name):
             problems.append(f"original effective-base {file_path} does not define test {test_name!r}")
             continue
+        if file_path.endswith(".py"):
+            parsed_py = _parse_python_superseded_spec(file_path, test_name)
+            defs_py = _collect_python_test_defs(base_text) or set()
+            if parsed_py is not None and parsed_py[0] == "bare":
+                matching_chains = [chain for chain, fn in defs_py if fn == parsed_py[2]]
+                if len(matching_chains) > 1:
+                    problems.append(
+                        f"{file_path}::{test_name} is ambiguous inside {file_path}: qualify with class name"
+                    )
+                    continue
         directory = PurePosixPath(file_path).parent
         for other_path, other_text in sorted(effective_base_texts.items()):
             if (
@@ -294,15 +364,60 @@ def validate_supersedes(
     return problems
 
 
+def _match_python_test_id(file_path: str, test_name: str, test_id: str) -> bool:
+    parsed = _parse_python_superseded_spec(file_path, test_name)
+    if parsed is None:
+        return False
+    mode, exp_chain, exp_method, exp_param = parsed
+    actual_base, actual_param = _split_param_suffix(test_id.strip())
+    if exp_param is not None and actual_param != exp_param:
+        return False
+
+    actual_chain: tuple[str, ...]
+    actual_method: str
+    if "::" in actual_base:
+        container, rest = actual_base.split("::", 1)
+        if container.endswith(".py"):
+            if not _same_file(container, file_path):
+                return False
+            segs = tuple(s for s in rest.split("::") if s)
+            if not segs:
+                return False
+            actual_chain, actual_method = segs[:-1], segs[-1]
+        elif _DOTTED_RE.fullmatch(container):
+            dotted = f"{container}.{rest.replace('::', '.')}"
+            parts = tuple(dotted.split("."))
+            stripped = _strip_matching_module_prefix(parts[:-1], file_path)
+            if stripped is None:
+                return False
+            actual_chain, actual_method = stripped, parts[-1]
+        else:
+            return False
+    elif "." in actual_base:
+        parts = tuple(actual_base.split("."))
+        stripped = _strip_matching_module_prefix(parts[:-1], file_path)
+        if stripped is None:
+            return False
+        actual_chain, actual_method = stripped, parts[-1]
+    else:
+        return False
+
+    if actual_method != exp_method:
+        return False
+    if mode == "bare":
+        return True
+    return actual_chain == exp_chain
+
+
 def matches_superseded(entry: SupersededTest, test_id: str) -> bool:
     """True when runner ``test_id`` matches ``entry`` (including Go subtests, pytest/unittest, JS/Ruby)."""
     file_path = entry.file.strip()
     test_name = entry.test.strip()
     if not file_path or not test_name:
         return False
+    if file_path.endswith(".py"):
+        return _match_python_test_id(file_path, test_name, test_id)
     clean_id = strip_test_parameters(test_id)
-    if "::" in clean_id and file_path.endswith(".py") and _DOTTED_RE.fullmatch(clean_id.split("::", 1)[0]):
-        clean_id = clean_id.replace("::", ".")
     if "::" in clean_id:
         container, rest = clean_id.split("::", 1)
         if file_path.endswith(".go"):
@@ -320,24 +435,7 @@ def matches_superseded(entry: SupersededTest, test_id: str) -> bool:
         own = _own_names(rest)
         if test_name in own or rest == test_name:
             return True
-        if file_path.endswith(".py"):
-            parsed = _parse_python_superseded_spec(file_path, test_name)
-            if parsed is not None:
-                cls_name, method = parsed
-                if method in own and (cls_name is None or cls_name in rest.split("::")):
-                    return True
         return bool(file_path.endswith("_spec.rb") and rest.endswith(" " + test_name))
-    if file_path.endswith(".py") and "." in clean_id:
-        owner, method = clean_id.rsplit(".", 1)
-        if not python_module_matches(owner, file_path):
-            return False
-        if method == test_name:
-            return True
-        parsed = _parse_python_superseded_spec(file_path, test_name)
-        if parsed is not None:
-            cls_name, exp_method = parsed
-            if method == exp_method and (cls_name is None or owner == cls_name or owner.endswith("." + cls_name)):
-                return True
     return False
 
 

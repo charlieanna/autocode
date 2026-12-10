@@ -908,6 +908,165 @@ class AuditFindings6To9Tests(unittest.TestCase):
             )
             self.assertEqual([], skipped_muts)
 
+    def test_b3_20_and_b3_21_ast_python_supersedes_exact_scope_owner_chain_and_params(self) -> None:
+        """Track B3 audit (B3-20, B3-21): exact AST declaration & canonical scope/owner/param supersedes matching."""
+        p = _proof()
+        src_multi = textwrap.dedent(
+            """\
+            # def test_in_comment(): pass
+            DOC = "class FakeCls:\\n    def test_in_string(self): pass"
+
+            def test_shared():
+                assert True
+
+            class Alpha:
+                def test_shared(self):
+                    assert True
+
+                def test_only_alpha(self):
+                    assert True
+
+            class Beta:
+                def test_only_beta(self):
+                    assert True
+
+            class OuterA:
+                class Inner:
+                    def test_nested(self):
+                        assert True
+
+            class OuterB:
+                class Inner:
+                    def test_nested(self):
+                        assert True
+            """
+        )
+        texts = {
+            "tests/test_mod.py": src_multi,
+            "tests/test_other.py": "# mentions test_only_alpha in a comment\nDOC = 'test_only_alpha'\n",
+        }
+
+        # B3-21: Fake class/method pair, comments, and strings MUST be rejected by validate_supersedes!
+        errs_fake = p.validate_supersedes(
+            [
+                p.SupersededTest("tests/test_mod.py", "Alpha.test_only_beta", "AC1"),
+                p.SupersededTest("tests/test_mod.py", "test_in_comment", "AC2"),
+                p.SupersededTest("tests/test_mod.py", "FakeCls.test_in_string", "AC3"),
+            ],
+            texts,
+        )
+        self.assertEqual(3, len(errs_fake), errs_fake)
+
+        # B3-21: Real method MUST NOT be falsely rejected when another file only mentions its name in a comment!
+        errs_ok = p.validate_supersedes(
+            [p.SupersededTest("tests/test_mod.py", "test_only_alpha", "AC1")],
+            texts,
+        )
+        self.assertEqual([], errs_ok)
+
+        # B3-20: Ambiguous bare name (module func + class method) & ambiguous suffix (`Inner.test_nested`) MUST fail!
+        errs_ambig = p.validate_supersedes(
+            [
+                p.SupersededTest("tests/test_mod.py", "test_shared", "AC1"),
+                p.SupersededTest("tests/test_mod.py", "Inner.test_nested", "AC2"),
+            ],
+            texts,
+        )
+        self.assertEqual(2, len(errs_ambig), errs_ambig)
+
+        # B3-20: Module-qualified `tests.test_mod.test_shared` waives ONLY module func, NEVER `Alpha.test_shared`!
+        cand_ok = p.CommandReceipt(
+            "pytest",
+            0,
+            results=p.SuiteResults(passed=("tests/test_mod.py::test_new",), complete=True),
+        )
+        b_ct = p.CommandReceipt(
+            "pytest",
+            1,
+            results=p.SuiteResults(failed=("tests/test_mod.py::test_new",), complete=True),
+        )
+        eb = p.CommandReceipt(
+            "pytest",
+            0,
+            results=p.SuiteResults(
+                passed=(
+                    "tests/test_mod.py::test_shared",
+                    "tests/test_mod.py::Alpha::test_shared",
+                    "tests/test_mod.py::OuterA::Inner::test_nested",
+                    "tests/test_mod.py::OuterB::Inner::test_nested",
+                    "tests/test_mod.py::Alpha::test_only_alpha[1]",
+                    "tests/test_mod.py::Alpha::test_only_alpha[2]",
+                ),
+                complete=True,
+            ),
+        )
+        # Failing Alpha.test_shared when ONLY module-level tests.test_mod.test_shared is superseded -> MUST FAIL!
+        c_bt_wrong_scope = p.CommandReceipt(
+            "pytest",
+            1,
+            results=p.SuiteResults(
+                passed=(
+                    "tests/test_mod.py::OuterA::Inner::test_nested",
+                    "tests/test_mod.py::OuterB::Inner::test_nested",
+                    "tests/test_mod.py::Alpha::test_only_alpha[1]",
+                    "tests/test_mod.py::Alpha::test_only_alpha[2]",
+                ),
+                failed=(
+                    "tests/test_mod.py::test_shared",
+                    "tests/test_mod.py::Alpha::test_shared",
+                ),
+                complete=True,
+            ),
+        )
+        v_scope = p.judge_proof(
+            changes={"mod.py": "modified", "tests/test_mod.py": "modified"},
+            candidate_receipt=cand_ok,
+            base_with_candidate_tests_receipt=b_ct,
+            effective_base_receipt=eb,
+            candidate_with_base_tests_receipt=c_bt_wrong_scope,
+            superseded=[p.SupersededTest("tests/test_mod.py", "tests.test_mod.test_shared", "AC1")],
+            effective_base_texts=texts,
+        )
+        self.assertEqual("FAIL", v_scope.status)
+        self.assertIn("tests/test_mod.py::Alpha::test_shared", v_scope.regressed_tests)
+
+        # B3-20: Nested owner chain `OuterA.Inner.test_nested` waives ONLY OuterA, NOT OuterB!
+        # And parameter-specific `Alpha.test_only_alpha[1]` waives ONLY [1], NOT [2]!
+        c_bt_owner_param = p.CommandReceipt(
+            "pytest",
+            1,
+            results=p.SuiteResults(
+                passed=(
+                    "tests/test_mod.py::test_shared",
+                    "tests/test_mod.py::Alpha::test_shared",
+                ),
+                failed=(
+                    "tests/test_mod.py::OuterA::Inner::test_nested",
+                    "tests/test_mod.py::OuterB::Inner::test_nested",
+                    "tests/test_mod.py::Alpha::test_only_alpha[1]",
+                    "tests/test_mod.py::Alpha::test_only_alpha[2]",
+                ),
+                complete=True,
+            ),
+        )
+        v_op = p.judge_proof(
+            changes={"mod.py": "modified", "tests/test_mod.py": "modified"},
+            candidate_receipt=cand_ok,
+            base_with_candidate_tests_receipt=b_ct,
+            effective_base_receipt=eb,
+            candidate_with_base_tests_receipt=c_bt_owner_param,
+            superseded=[
+                p.SupersededTest("tests/test_mod.py", "OuterA.Inner.test_nested", "AC1"),
+                p.SupersededTest("tests/test_mod.py", "Alpha.test_only_alpha[1]", "AC2"),
+            ],
+            effective_base_texts=texts,
+        )
+        self.assertEqual("FAIL", v_op.status)
+        self.assertIn("tests/test_mod.py::OuterB::Inner::test_nested", v_op.regressed_tests)
+        self.assertIn("tests/test_mod.py::Alpha::test_only_alpha[2]", v_op.regressed_tests)
+        self.assertNotIn("tests/test_mod.py::OuterA::Inner::test_nested", v_op.regressed_tests)
+        self.assertNotIn("tests/test_mod.py::Alpha::test_only_alpha[1]", v_op.regressed_tests)
+
 
 if __name__ == "__main__":
     unittest.main()

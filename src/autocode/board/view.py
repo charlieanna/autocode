@@ -7,6 +7,7 @@ and imports zero legacy ``tools/`` or ``*chat*`` modules.
 
 from __future__ import annotations
 
+import contextlib
 import curses
 import datetime
 import json
@@ -31,6 +32,7 @@ class BoardModel:
     needs_only: bool = False
     show_all: bool = False
     selected_run_dir: str | None = None
+    opened_run_dir: str | None = None
     opened_run: UnifiedRunSummary | None = None
     error: str = ""
 
@@ -204,7 +206,8 @@ def run_interactive_board(
     poller.start()
 
     def _curses_main(stdscr: Any) -> int:
-        curses.curs_set(0)
+        with contextlib.suppress(curses.error):
+            curses.curs_set(0)
         stdscr.nodelay(True)
         stdscr.timeout(150)
         while True:
@@ -217,16 +220,19 @@ def run_interactive_board(
                     vis = model.visible_rows()
                     if vis and model.selected_run_dir not in {r.run_dir for r in vis}:
                         model.selected_run_dir = vis[0].run_dir
-                elif isinstance(res.value, UnifiedRunSummary):
+                elif isinstance(res.value, UnifiedRunSummary) and res.key == model.opened_run_dir:
                     model.opened_run = res.value
 
             max_y, max_x = stdscr.getmaxyx()
             stdscr.erase()
-            rendered = (
-                render_run_lines(model.opened_run, width=max(40, max_x - 1))
-                if model.opened_run is not None
-                else render_list_lines(model, width=max(40, max_x - 1))
-            )
+            if model.opened_run_dir is not None:
+                rendered = (
+                    render_run_lines(model.opened_run, width=max(40, max_x - 1))
+                    if model.opened_run is not None
+                    else [("title", f"Loading {model.opened_run_dir}...")]
+                )
+            else:
+                rendered = render_list_lines(model, width=max(40, max_x - 1))
             row_y = 0
             for style, text in rendered:
                 for sub in text.split("\n"):
@@ -235,9 +241,11 @@ def run_interactive_board(
                     attr = curses.A_BOLD if style in ("title", "head", "picked") else curses.A_NORMAL
                     if style == "picked":
                         attr |= curses.A_REVERSE
-                    stdscr.addnstr(row_y, 0, sub, max(1, max_x - 1), attr)
+                    with contextlib.suppress(curses.error):
+                        stdscr.addnstr(row_y, 0, sub, max(1, max_x - 1), attr)
                     row_y += 1
-            stdscr.refresh()
+            with contextlib.suppress(curses.error):
+                stdscr.refresh()
 
             ch = stdscr.getch()
             if ch == -1:
@@ -246,10 +254,11 @@ def run_interactive_board(
                 return 0
             if ch in (ord("r"), ord("R")):
                 poller.request_refresh()
-            elif ch == 27 and model.opened_run is not None:
+            elif ch == 27 and model.opened_run_dir is not None:
+                model.opened_run_dir = None
                 model.opened_run = None
                 poller.set_targets(["__list__"], immediate=True)
-            elif model.opened_run is None:
+            elif model.opened_run_dir is None:
                 vis = model.visible_rows()
                 if ch in (ord("n"), ord("N")):
                     model.needs_only = not model.needs_only
@@ -264,8 +273,9 @@ def run_interactive_board(
                     idx = ids.index(model.selected_run_dir) if model.selected_run_dir in ids else 1
                     model.selected_run_dir = ids[max(0, idx - 1)]
                 elif ch in (10, 13, curses.KEY_ENTER) and model.selected_run_dir:
-                    model.opened_run = load_run_summary(Path(model.selected_run_dir))
-                    poller.set_targets([model.selected_run_dir, "__list__"], immediate=True)
+                    model.opened_run_dir = model.selected_run_dir
+                    model.opened_run = next((r for r in vis if r.run_dir == model.selected_run_dir), None)
+                    poller.set_targets([model.opened_run_dir, "__list__"], immediate=True)
         return 0
 
     try:

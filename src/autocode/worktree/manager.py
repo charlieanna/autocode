@@ -16,9 +16,11 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import json
 import re
 import shutil
 import tempfile
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -182,9 +184,11 @@ def create_task_worktree(
 
     branch_name = f"autocode/{chosen_slug}"
     run_git(repo_root, ("worktree", "add", "--detach", str(wt_path), base_commit))
+    resolved_wt = wt_path.resolve()
+    _mark_managed_worktree(resolved_wt, slug=chosen_slug, branch_name=branch_name)
     return TaskWorktree(
         project_root=repo_root,
-        worktree_path=wt_path.resolve(),
+        worktree_path=resolved_wt,
         branch_name=branch_name,
         base_commit=base_commit,
         slug=chosen_slug,
@@ -276,21 +280,128 @@ def deliver_to_branch(
     )
 
 
+def _worktree_git_dir(worktree_path: Path) -> Path | None:
+    proc = run_git(worktree_path, ("rev-parse", "--git-dir"), check=False)
+    if proc.returncode != 0:
+        return None
+    raw = proc.stdout.decode("utf-8", errors="replace").strip()
+    if not raw:
+        return None
+    gd = Path(raw)
+    return gd.resolve() if gd.is_absolute() else (worktree_path / gd).resolve()
+
+
+def _mark_managed_worktree(worktree_path: Path, *, slug: str, branch_name: str) -> None:
+    """Record positive AutoCode ownership inside Git's private worktree admin directory (zero working-tree dirt)."""
+    gd = _worktree_git_dir(worktree_path)
+    if gd is None or not gd.is_dir():
+        return
+    marker = gd / "autocode-managed"
+    payload = json.dumps({"schema_version": 1, "slug": slug, "branch_name": branch_name}, sort_keys=True) + "\n"
+    marker.write_text(payload, encoding="utf-8")
+
+
+def has_managed_ownership(
+    repo_root: Path,
+    target: Path,
+    *,
+    known_run_workspaces: Collection[Path] = (),
+) -> bool:
+    """Return True only when ``target`` has positive AutoCode ownership (never an ordinary user linked worktree)."""
+    resolved = target.resolve()
+    gd = _worktree_git_dir(resolved)
+    if gd is not None:
+        marker = gd / "autocode-managed"
+        if marker.is_file() and not marker.is_symlink():
+            return True
+    if resolved.parent == default_worktrees_root(repo_root):
+        return True
+    if resolved in {Path(p).resolve() for p in known_run_workspaces}:
+        return True
+    ref_proc = run_git(repo_root, ("rev-parse", "--verify", "-q", f"refs/heads/autocode/{resolved.name}"), check=False)
+    return ref_proc.returncode == 0 and bool(ref_proc.stdout.strip())
+
+
+def is_worktree_dirty(worktree_path: Path) -> bool:
+    """Return True when ``worktree_path`` has uncommitted tracked or untracked changes (excluding ``.autocode/``)."""
+    proc = run_git(worktree_path, ("status", "--porcelain", "--untracked-files=normal"), check=False)
+    if proc.returncode != 0:
+        return True
+    for raw_line in proc.stdout.decode("utf-8", errors="replace").splitlines():
+        if not raw_line.strip():
+            continue
+        path_part = raw_line[3:].strip() if len(raw_line) >= 4 else raw_line.strip()
+        if path_part == ".autocode" or path_part.startswith(".autocode/"):
+            continue
+        return True
+    return False
+
+
+def validate_clean_worktree_target(
+    project_root: Path,
+    worktree_path: Path,
+    *,
+    worktrees_root: Path | None = None,
+    archive_dir: Path | None = None,
+    known_run_workspaces: Collection[Path] = (),
+    active_run_workspaces: Collection[Path] = (),
+    allow_dirty: bool = False,
+) -> Path:
+    """Single canonical eligibility check used by BOTH ``--dry-run`` preview and real worktree removal (B3-06/B3-07)."""
+    repo_root = _resolve_repo_root(project_root)
+    wt_root = worktrees_root.resolve() if worktrees_root is not None else default_worktrees_root(repo_root)
+    raw_target = Path(worktree_path)
+    if raw_target.is_symlink():
+        raise WorktreeError(f"refusing to remove symlinked worktree path: {raw_target}")
+    target = raw_target.resolve()
+    if (
+        target in (repo_root, wt_root)
+        or repo_root.is_relative_to(target)
+        or target.parent != wt_root
+        or not _SAFE_SLUG_RE.fullmatch(target.name)
+    ):
+        raise WorktreeError(f"refusing to remove path outside managed worktrees root {wt_root}: {target}")
+    registered = _registered_linked_worktrees(repo_root)
+    if target not in registered:
+        raise WorktreeError(f"refusing to remove unregistered worktree path: {target}")
+    if not has_managed_ownership(repo_root, target, known_run_workspaces=known_run_workspaces):
+        raise WorktreeError(f"refusing to remove non-AutoCode linked worktree: {target}")
+    active_set = {Path(p).resolve() for p in active_run_workspaces}
+    if target in active_set:
+        raise WorktreeError(f"refusing to remove active worktree with live worker lease: {target}")
+    if not allow_dirty and is_worktree_dirty(target):
+        raise WorktreeError(
+            f"refusing to remove dirty worktree {target} (uncommitted changes present); pass --force to override"
+        )
+    if archive_dir is not None:
+        arch_root = Path(archive_dir).resolve()
+        if arch_root == target or arch_root.is_relative_to(target):
+            raise WorktreeError(f"refusing archive_dir inside worktree slated for removal: {arch_root}")
+    return target
+
+
 def list_task_worktrees(
     project_root: Path,
     *,
     worktrees_root: Path | None = None,
+    known_run_workspaces: Collection[Path] = (),
 ) -> list[WorktreeInfo]:
-    """List managed AutoCode task worktrees under ``worktrees_root``."""
+    """List registered, positively owned managed AutoCode task worktrees under ``worktrees_root``."""
     repo_root = _resolve_repo_root(project_root)
     wt_root = worktrees_root.resolve() if worktrees_root is not None else default_worktrees_root(repo_root)
     if not wt_root.is_dir():
         return []
+    registered = _registered_linked_worktrees(repo_root)
     found: list[WorktreeInfo] = []
     for child in sorted(wt_root.iterdir()):
         if not child.is_dir() or child.is_symlink():
             continue
         if not (child / ".git").exists():
+            continue
+        resolved_child = child.resolve()
+        if resolved_child not in registered:
+            continue
+        if not has_managed_ownership(repo_root, resolved_child, known_run_workspaces=known_run_workspaces):
             continue
         slug = child.name
         branch_name = f"autocode/{slug}"
@@ -302,7 +413,7 @@ def list_task_worktrees(
         found.append(
             WorktreeInfo(
                 slug=slug,
-                worktree_path=child.resolve(),
+                worktree_path=resolved_child,
                 branch_name=branch_name,
                 head_commit=head_sha,
                 branch_commit=branch_sha,
@@ -330,33 +441,49 @@ def remove_task_worktree(
     *,
     worktrees_root: Path | None = None,
     archive_dir: Path | None = None,
+    known_run_workspaces: Collection[Path] = (),
+    active_run_workspaces: Collection[Path] = (),
+    allow_dirty: bool = True,
 ) -> None:
     """Safely remove one registered managed task worktree, optionally archiving its ``.autocode/`` records first."""
     repo_root = _resolve_repo_root(project_root)
-    wt_root = worktrees_root.resolve() if worktrees_root is not None else default_worktrees_root(repo_root)
-    raw_target = Path(worktree_path)
-    if raw_target.is_symlink():
-        raise WorktreeError(f"refusing to remove symlinked worktree path: {raw_target}")
-    target = raw_target.resolve()
-    if (
-        target in (repo_root, wt_root)
-        or repo_root.is_relative_to(target)
-        or target.parent != wt_root
-        or not _SAFE_SLUG_RE.fullmatch(target.name)
-    ):
-        raise WorktreeError(f"refusing to remove path outside managed worktrees root {wt_root}: {target}")
-    registered = _registered_linked_worktrees(repo_root)
-    if target not in registered:
-        raise WorktreeError(f"refusing to remove unregistered worktree path: {target}")
+    target = validate_clean_worktree_target(
+        repo_root,
+        worktree_path,
+        worktrees_root=worktrees_root,
+        archive_dir=archive_dir,
+        known_run_workspaces=known_run_workspaces,
+        active_run_workspaces=active_run_workspaces,
+        allow_dirty=allow_dirty,
+    )
 
     if archive_dir is not None:
+        arch_root = Path(archive_dir).resolve()
+        if arch_root == target or arch_root.is_relative_to(target):
+            raise WorktreeError(f"refusing archive_dir inside worktree slated for removal: {arch_root}")
         meta_src = target / ".autocode"
         if meta_src.is_dir() and not meta_src.is_symlink():
-            dest = Path(archive_dir).resolve() / target.name
-            if dest.exists():
-                shutil.rmtree(dest)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(meta_src, dest, symlinks=True)
+            arch_root.mkdir(parents=True, exist_ok=True)
+            dest = arch_root / target.name
+            # Stage archive in a sibling temp dir first so a copy failure never erases an existing archive (B3-07).
+            stage_dir = Path(tempfile.mkdtemp(dir=arch_root, prefix=f".{target.name}-archive-"))
+            staged_copy = stage_dir / target.name
+            backup_dir: Path | None = None
+            try:
+                shutil.copytree(meta_src, staged_copy, symlinks=True)
+                if dest.exists():
+                    backup_dir = Path(tempfile.mkdtemp(dir=arch_root, prefix=f".{target.name}-old-")) / target.name
+                    dest.replace(backup_dir)
+                staged_copy.replace(dest)
+                if backup_dir is not None and backup_dir.parent.exists():
+                    shutil.rmtree(backup_dir.parent, ignore_errors=True)
+            except BaseException:
+                if backup_dir is not None and backup_dir.exists() and not dest.exists():
+                    with contextlib.suppress(OSError):
+                        backup_dir.replace(dest)
+                raise
+            finally:
+                shutil.rmtree(stage_dir, ignore_errors=True)
 
     # Unlink symlinked dependency directories so removal never touches shared caches.
     if target.is_dir():

@@ -75,21 +75,30 @@ def _bucket_for_status(status: str) -> BoardBucket:
     return "unreadable"
 
 
-def _map_v1_status(raw_status: str) -> tuple[RunStatus, str | None, str | None]:
-    """Map legacy v1 ``status`` strings cleanly into the 4 public states (read-only)."""
+def _map_v1_status(raw_status: str) -> tuple[RunStatus, str | None, str | None] | None:
+    """Map actual legacy v1 ``status`` strings cleanly into the 4 public states (read-only)."""
     norm = raw_status.strip().upper()
     if norm in ("TASK_COMPLETE", "PLAN_COMPLETE", "DONE", "COMPLETE", "COMPLETED"):
         return "DONE", None, None
     if norm in ("AWAITING_GOAL_APPROVAL", "AWAITING_PLAN_APPROVAL"):
         return "NEEDS_INPUT", "plan_approval", None
-    if norm in ("AWAITING_USER_INPUT", "AWAITING_ANSWERS", "NEEDS_INPUT"):
+    if norm in ("WAITING_FOR_USER", "AWAITING_USER_INPUT", "AWAITING_ANSWERS", "NEEDS_INPUT"):
         return "NEEDS_INPUT", "ambiguity_questions", None
     if norm.startswith("PAUSED_") or norm in ("STOPPED", "FAILED", "CANCELLED", "CANCELED", "ABORTED"):
         reason = norm.lower()
         return "STOPPED", None, reason
-    if norm in ("RUNNING", "IN_PROGRESS", "INIT", "PLANNING", "BUILDING", "VERIFYING", "STARTING"):
+    if norm in (
+        "RUNNING",
+        "IN_PROGRESS",
+        "INIT",
+        "DISCOVERING",
+        "PLANNING",
+        "BUILDING",
+        "VERIFYING",
+        "STARTING",
+    ):
         return "RUNNING", None, None
-    return "STOPPED", None, f"legacy_{norm.lower() or 'unknown'}"
+    return None
 
 
 def _next_command_v2(
@@ -111,9 +120,49 @@ def _next_command_v2(
     return f"autocode status --run-dir {run_dir}"
 
 
+def _extract_v1_questions(raw: Mapping[str, Any]) -> tuple[str, ...]:
+    out: list[str] = []
+    for key in ("pending_questions", "questions", "open_questions"):
+        val = raw.get(key)
+        if isinstance(val, list):
+            for item in val:
+                if isinstance(item, str) and item.strip():
+                    out.append(item.strip())
+                elif isinstance(item, Mapping):
+                    q_txt = str(item.get("question") or item.get("text") or item.get("prompt") or "").strip()
+                    if q_txt:
+                        out.append(q_txt)
+    return tuple(dict.fromkeys(out))
+
+
+def _unreadable_summary(rdir: Path, error: str) -> UnifiedRunSummary:
+    return UnifiedRunSummary(
+        run_dir=str(rdir),
+        run_id=rdir.name,
+        schema_era="unreadable",
+        status="UNREADABLE",
+        bucket="unreadable",
+        phase="UNKNOWN",
+        mode="unknown",
+        task="",
+        project_root="",
+        workspace="",
+        branch_name="",
+        error=error,
+    )
+
+
 def _read_v1_summary(rdir: Path, raw: Mapping[str, Any]) -> UnifiedRunSummary:
-    raw_status = str(raw.get("status") or raw.get("state") or "STOPPED")
-    mapped_status, needs_kind, legacy_reason = _map_v1_status(raw_status)
+    raw_sv = raw.get("schema_version")
+    if raw_sv is not None and raw_sv != 1:
+        return _unreadable_summary(rdir, f"unsupported state schema_version: {raw_sv!r}")
+    raw_status_val = raw.get("status") if "status" in raw else raw.get("state")
+    if not isinstance(raw_status_val, str) or not raw_status_val.strip():
+        return _unreadable_summary(rdir, "unrecognized state.json (missing string status field)")
+    mapped = _map_v1_status(raw_status_val)
+    if mapped is None:
+        return _unreadable_summary(rdir, f"unrecognized legacy v1 status: {raw_status_val!r}")
+    mapped_status, needs_kind, legacy_reason = mapped
     task = str(raw.get("task") or raw.get("brief") or raw.get("goal") or raw.get("prompt") or "").strip()
     run_id = str(raw.get("run_id") or rdir.name)
     project_root = str(raw.get("project_root") or raw.get("repo_root") or raw.get("workspace") or "")
@@ -124,17 +173,18 @@ def _read_v1_summary(rdir: Path, raw: Mapping[str, Any]) -> UnifiedRunSummary:
     if isinstance(raw_rev, int) and type(raw_rev) is not bool:
         plan_rev = max(0, raw_rev)
     stop_detail = str(raw.get("stop_detail") or raw.get("pause_reason") or raw.get("error") or "")
-    if not stop_detail and raw_status:
-        stop_detail = f"Saved legacy v1 run (status={raw_status}; read-only continuity)."
+    if not stop_detail:
+        stop_detail = f"Saved legacy v1 run (status={raw_status_val}; read-only continuity)."
     updated_raw = raw.get("updated_at")
     updated_at = float(updated_raw) if isinstance(updated_raw, (int, float)) and type(updated_raw) is not bool else 0.0
     if updated_at == 0.0:
         state_file = rdir / "state.json"
-        if state_file.is_file():
+        if state_file.is_file() and not state_file.is_symlink():
             updated_at = state_file.stat().st_mtime
 
     raw_cost = raw.get("total_cost_usd") if "total_cost_usd" in raw else raw.get("cost_usd")
     cost = float(raw_cost) if isinstance(raw_cost, (int, float)) and type(raw_cost) is not bool else None
+    questions = _extract_v1_questions(raw)
 
     return UnifiedRunSummary(
         run_dir=str(rdir),
@@ -142,7 +192,7 @@ def _read_v1_summary(rdir: Path, raw: Mapping[str, Any]) -> UnifiedRunSummary:
         schema_era="v1_readonly",
         status=mapped_status,
         bucket=_bucket_for_status(mapped_status),
-        phase=str(raw.get("stage") or raw.get("phase") or raw_status),
+        phase=str(raw.get("stage") or raw.get("phase") or raw_status_val),
         mode=str(raw.get("mode") or raw.get("workflow") or "legacy_v1"),
         task=task,
         project_root=project_root,
@@ -150,6 +200,7 @@ def _read_v1_summary(rdir: Path, raw: Mapping[str, Any]) -> UnifiedRunSummary:
         branch_name=branch,
         plan_revision=plan_rev,
         needs_input_kind=needs_kind,
+        pending_questions=questions,
         stop_reason=legacy_reason,
         stop_detail=stop_detail,
         total_cost_usd=cost,
@@ -158,57 +209,23 @@ def _read_v1_summary(rdir: Path, raw: Mapping[str, Any]) -> UnifiedRunSummary:
     )
 
 
-def load_run_summary(run_dir: Path) -> UnifiedRunSummary:
+def load_run_summary(run_dir: Path, *, include_sensitive_tokens: bool = False) -> UnifiedRunSummary:
     """Load a read-only ``UnifiedRunSummary`` for either a v2 clean-core run or a saved legacy v1 run."""
-    rdir = Path(run_dir).resolve()
+    raw_dir = Path(run_dir)
+    if raw_dir.is_symlink():
+        return _unreadable_summary(raw_dir, f"refusing symlinked run directory: {raw_dir}")
+    rdir = raw_dir.resolve()
     state_path = rdir / "state.json"
+    if state_path.is_symlink():
+        return _unreadable_summary(rdir, f"refusing symlinked state.json in {rdir}")
     if not state_path.is_file():
-        return UnifiedRunSummary(
-            run_dir=str(rdir),
-            run_id=rdir.name,
-            schema_era="unreadable",
-            status="UNREADABLE",
-            bucket="unreadable",
-            phase="UNKNOWN",
-            mode="unknown",
-            task="",
-            project_root="",
-            workspace="",
-            branch_name="",
-            error=f"state.json not found in {rdir}",
-        )
+        return _unreadable_summary(rdir, f"state.json not found in {rdir}")
     try:
         raw = json.loads(state_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
-        return UnifiedRunSummary(
-            run_dir=str(rdir),
-            run_id=rdir.name,
-            schema_era="unreadable",
-            status="UNREADABLE",
-            bucket="unreadable",
-            phase="UNKNOWN",
-            mode="unknown",
-            task="",
-            project_root="",
-            workspace="",
-            branch_name="",
-            error=f"failed to parse state.json: {error}",
-        )
+        return _unreadable_summary(rdir, f"failed to parse state.json: {error}")
     if not isinstance(raw, Mapping):
-        return UnifiedRunSummary(
-            run_dir=str(rdir),
-            run_id=rdir.name,
-            schema_era="unreadable",
-            status="UNREADABLE",
-            bucket="unreadable",
-            phase="UNKNOWN",
-            mode="unknown",
-            task="",
-            project_root="",
-            workspace="",
-            branch_name="",
-            error="state.json root is not a JSON object",
-        )
+        return _unreadable_summary(rdir, "state.json root is not a JSON object")
 
     schema_version = raw.get("schema_version")
     if schema_version != 2:
@@ -217,20 +234,7 @@ def load_run_summary(run_dir: Path) -> UnifiedRunSummary:
     try:
         st = StateStore(rdir).load()
     except Exception as error:  # noqa: BLE001
-        return UnifiedRunSummary(
-            run_dir=str(rdir),
-            run_id=rdir.name,
-            schema_era="unreadable",
-            status="UNREADABLE",
-            bucket="unreadable",
-            phase="UNKNOWN",
-            mode="unknown",
-            task="",
-            project_root="",
-            workspace="",
-            branch_name="",
-            error=f"failed to decode v2 state.json: {error}",
-        )
+        return _unreadable_summary(rdir, f"failed to decode v2 state.json: {error}")
 
     lease = read_lease(rdir)
     worker_alive = bool(lease is not None and is_lease_owner_alive(lease))
@@ -256,7 +260,7 @@ def load_run_summary(run_dir: Path) -> UnifiedRunSummary:
         plan_revision=st.plan_revision,
         plan_review_calls=st.plan_review_calls,
         needs_input_kind=st.needs_input_kind,
-        pending_approval_token=st.pending_approval_token,
+        pending_approval_token=st.pending_approval_token if include_sensitive_tokens else None,
         pending_questions=st.pending_questions,
         open_concerns_count=len(st.open_review_concerns),
         completed_milestones=st.completed_milestones,
@@ -283,20 +287,47 @@ def load_run_summary(run_dir: Path) -> UnifiedRunSummary:
     )
 
 
+def _is_safe_real_dir(path: Path) -> bool:
+    try:
+        return not path.is_symlink() and path.is_dir()
+    except OSError:
+        return False
+
+
+def _has_real_state_file(path: Path) -> bool:
+    try:
+        st = path / "state.json"
+        return not path.is_symlink() and not st.is_symlink() and st.is_file()
+    except OSError:
+        return False
+
+
 def discover_run_dirs(roots: Sequence[Path]) -> list[Path]:
-    """Find run directories containing ``state.json`` under standard ``.autocode/runs`` or direct roots."""
+    """Find run directories containing non-symlink ``state.json`` without crossing symlinks or aborting on EACCES."""
     found: set[Path] = set()
     for raw_root in roots:
-        root = Path(raw_root).resolve()
-        if not root.is_dir():
+        cand_root = Path(raw_root)
+        if not _is_safe_real_dir(cand_root):
             continue
-        if (root / "state.json").is_file():
+        root = cand_root.resolve()
+        if _has_real_state_file(root):
             found.add(root)
-        for sub in (root / ".autocode" / "runs", root / "runs", root):
-            if not sub.is_dir():
+        scan_dirs: list[Path] = [root]
+        dot_auto = root / ".autocode"
+        if _is_safe_real_dir(dot_auto):
+            dot_runs = dot_auto / "runs"
+            if _is_safe_real_dir(dot_runs):
+                scan_dirs.append(dot_runs)
+        plain_runs = root / "runs"
+        if _is_safe_real_dir(plain_runs):
+            scan_dirs.append(plain_runs)
+        for sub in scan_dirs:
+            try:
+                children = sorted(sub.iterdir())
+            except OSError:
                 continue
-            for child in sorted(sub.iterdir()):
-                if child.is_dir() and not child.is_symlink() and (child / "state.json").is_file():
+            for child in children:
+                if _is_safe_real_dir(child) and _has_real_state_file(child):
                     found.add(child.resolve())
     return sorted(found)
 

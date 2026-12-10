@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from collections.abc import Mapping
@@ -20,6 +21,7 @@ from typing import Any
 
 from autocode.board import (
     board_snapshot,
+    discover_run_dirs,
     format_board_json,
     load_run_summary,
     render_board_text,
@@ -28,34 +30,50 @@ from autocode.board import (
 )
 from autocode.loop import (
     LoopConfig,
+    PlanError,
     RunMode,
+    is_lease_owner_alive,
     load_plan,
+    read_lease,
 )
 from autocode.providers import (
+    APPROVED_BACKEND_SPECS,
     APPROVED_BACKENDS,
     BackendRegistry,
     CLIBackendBase,
+    ProviderBackend,
+    RouteSpec,
     StageChoice,
     check_forbidden_billing_env,
     default_registry,
+    independence_clash,
     load_stage_config,
     save_stage_config,
     stages_config_path,
     vendor_for_route,
 )
 from autocode.worktree import (
+    WorktreeError,
     list_task_worktrees,
     remove_task_worktree,
+    validate_clean_worktree_target,
     verify_tree_pin,
 )
 
 from .agent_step import (
+    APPROVE_TOKEN_ENV,
     AgentStepService,
+    defaults_config_path,
     export_plan_markdown,
+    load_default_pair,
     parse_route_spec,
+    read_regular_file_text,
     resolve_default_routes,
+    save_default_pair,
 )
 from .mcp_server import MCPServer, serve_stdio
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _print_json(payload: Any) -> None:
@@ -125,21 +143,22 @@ def cmd_plan(args: argparse.Namespace, *, registry: BackendRegistry | None = Non
         rev = getattr(args, "revision", None)
         approved_flag = bool(getattr(args, "approved", False))
         plan = load_plan(rdir, revision=rev, approved=approved_flag)
-        dest = None if export_path == "-" else Path(export_path).resolve()
-        rendered = export_plan_markdown(plan, out_path=dest)
+        dest = None if export_path == "-" else Path(export_path)
+        force = bool(getattr(args, "force", False))
+        rendered = export_plan_markdown(plan, out_path=dest, force=force)
         if args.json:
             _print_json(
                 {
                     "run_dir": str(rdir),
                     "revision": plan.revision,
                     "approval_token": plan.approval_token(),
-                    "exported_to": str(dest) if dest is not None else "stdout",
+                    "exported_to": str(dest.resolve()) if dest is not None else "stdout",
                 }
             )
         elif dest is None:
             sys.stdout.write(rendered)
         else:
-            sys.stdout.write(f"Exported plan r{plan.revision} ({plan.approval_token()}) to {dest}\n")
+            sys.stdout.write(f"Exported plan r{plan.revision} ({plan.approval_token()}) to {dest.resolve()}\n")
         return 0
 
     if not getattr(args, "task", None):
@@ -150,7 +169,12 @@ def cmd_plan(args: argparse.Namespace, *, registry: BackendRegistry | None = Non
 
 def cmd_approve(args: argparse.Namespace, *, registry: BackendRegistry | None = None) -> int:
     svc = _build_service(args, registry=registry)
-    out = svc.respond(Path(args.run_dir), action="approve_plan", token=str(args.token))
+    raw_tok = str(args.token).strip()
+    if raw_tok == "-":
+        raw_tok = os.environ.get(APPROVE_TOKEN_ENV, "").strip()
+        if not raw_tok:
+            raise PlanError(f"`autocode approve --token -` requires {APPROVE_TOKEN_ENV} to be set")
+    out = svc.respond(Path(args.run_dir), action="approve_plan", token=raw_tok)
     if args.json:
         _print_json(out)
     else:
@@ -239,26 +263,55 @@ def cmd_pr(args: argparse.Namespace) -> int:
     rdir = Path(args.run_dir).resolve()
     receipt_path = rdir / "pr-receipt.json"
     md_path = rdir / "pr-body.md"
-    if not receipt_path.is_file():
+    if not receipt_path.exists() and not receipt_path.is_symlink():
         sys.stderr.write(f"No verified PR receipt found in {rdir}; run verification first.\n")
         return 1
-    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-    summary = load_run_summary(rdir)
-    expected_sha = str(receipt.get("source_tree_sha256") or "")
-    pin_ok = True
-    if (
-        not getattr(args, "skip_pin_check", False)
-        and summary.workspace
-        and Path(summary.workspace).is_dir()
-        and expected_sha
-    ):
-        pin_ok = verify_tree_pin(Path(summary.workspace), expected_sha)
-    if not pin_ok:
-        sys.stderr.write(f"Refusing PR output: workspace drifted from verified source_tree_sha256={expected_sha}\n")
+    try:
+        parsed_receipt = json.loads(read_regular_file_text(receipt_path, label="pr-receipt.json"))
+    except (ValueError, WorktreeError, OSError) as err:
+        sys.stderr.write(f"Refusing PR output: unreadable pr-receipt.json ({err})\n")
         return 1
-    md_text = md_path.read_text(encoding="utf-8") if md_path.is_file() else ""
+    if not isinstance(parsed_receipt, dict):
+        sys.stderr.write("Refusing PR output: pr-receipt.json root must be a JSON object.\n")
+        return 1
+    receipt: dict[str, Any] = parsed_receipt
+    summary = load_run_summary(rdir)
+    expected_sha = str(receipt.get("source_tree_sha256") or "").strip().lower()
+    target_ws_raw = str(receipt.get("verified_workspace") or summary.workspace or "").strip()
+    skip_pin = bool(getattr(args, "skip_pin_check", False))
+    pin_checked = not skip_pin
+    pin_valid: bool | None
+    if skip_pin:
+        pin_valid = None
+    else:
+        if not _SHA256_HEX_RE.fullmatch(expected_sha):
+            sys.stderr.write("Refusing PR output: pr-receipt.json is missing a valid 64-hex source_tree_sha256.\n")
+            return 1
+        if not target_ws_raw:
+            sys.stderr.write("Refusing PR output: no verified workspace recorded to validate source_tree_sha256 pin.\n")
+            return 1
+        target_ws = Path(target_ws_raw)
+        if target_ws.is_symlink() or not target_ws.is_dir():
+            sys.stderr.write(
+                f"Refusing PR output: verified workspace does not exist or is invalid: {target_ws_raw!r}\n"
+            )
+            return 1
+        pin_valid = verify_tree_pin(target_ws.resolve(), expected_sha)
+        if not pin_valid:
+            sys.stderr.write(f"Refusing PR output: workspace drifted from verified source_tree_sha256={expected_sha}\n")
+            return 1
+    md_text = read_regular_file_text(md_path, label="pr-body.md") if md_path.exists() or md_path.is_symlink() else ""
     if args.json:
-        _print_json({"run_dir": str(rdir), "pin_valid": pin_ok, "receipt": receipt, "markdown": md_text})
+        _print_json(
+            {
+                "run_dir": str(rdir),
+                "pin_checked": pin_checked,
+                "pin_valid": pin_valid,
+                "verified_workspace": target_ws_raw,
+                "receipt": receipt,
+                "markdown": md_text,
+            }
+        )
     else:
         sys.stdout.write(md_text or json.dumps(receipt, indent=2) + "\n")
     return 0
@@ -277,32 +330,61 @@ def cmd_board(args: argparse.Namespace) -> int:
     return run_interactive_board(roots, needs_only=needs_only, show_all=show_all)
 
 
+def _pair_clash(primary: RouteSpec, verifier: RouteSpec) -> str | None:
+    pv = vendor_for_route(primary.backend, primary.model)
+    vv = vendor_for_route(verifier.backend, verifier.model)
+    if pv == vv:
+        return f"same vendor {pv!r} ({primary.backend}/{primary.model} vs {verifier.backend}/{verifier.model})"
+    return independence_clash(primary.model, verifier.model)
+
+
 def cmd_setup(args: argparse.Namespace) -> int:
     env = dict(os.environ)
     cfg_path = stages_config_path(env)
     cfg = load_stage_config(env=env)
-    updated = False
-    if getattr(args, "primary", None):
-        route = parse_route_spec(args.primary)
-        b_map = dict(cfg.choices.get(route.backend, {}))
-        choice = StageChoice(model=route.model, effort=route.reasoning_effort)
-        b_map["architect"] = choice
-        b_map["builder"] = choice
-        cfg.choices[route.backend] = b_map
-        updated = True
-    if getattr(args, "verifier", None):
-        route = parse_route_spec(args.verifier)
-        b_map = dict(cfg.choices.get(route.backend, {}))
-        choice = StageChoice(model=route.model, effort=route.reasoning_effort)
-        b_map["plan_reviewer"] = choice
-        b_map["verifier"] = choice
-        cfg.choices[route.backend] = b_map
-        updated = True
+    saved_p_backend, saved_v_backend = load_default_pair(env=env)
+    cur_primary, cur_verifier = resolve_default_routes(environ=env)
+
+    primary_arg = getattr(args, "primary", None)
+    verifier_arg = getattr(args, "verifier", None)
+    updated = bool(primary_arg or verifier_arg)
+
     if updated:
+        next_primary = parse_route_spec(primary_arg) if primary_arg else cur_primary
+        if verifier_arg:
+            next_verifier = parse_route_spec(verifier_arg)
+        elif primary_arg and saved_v_backend is None and _pair_clash(next_primary, cur_verifier) is not None:
+            # When the operator only sets --primary on a fresh config, pick a default cross-vendor verifier.
+            alt_backend = "agy" if next_primary.backend == "codex" else "codex"
+            next_verifier = parse_route_spec(alt_backend)
+        else:
+            next_verifier = cur_verifier
+
+        # Validate strict cross-vendor independence BEFORE writing stages.toml or defaults.json (B3-18).
+        clash = _pair_clash(next_primary, next_verifier)
+        if clash is not None:
+            raise ValueError(f"refusing same-vendor setup pair: {clash}")
+
+        if primary_arg:
+            b_map = dict(cfg.choices.get(next_primary.backend, {}))
+            p_choice = StageChoice(model=next_primary.model, effort=next_primary.reasoning_effort)
+            b_map["architect"] = p_choice
+            b_map["builder"] = p_choice
+            cfg.choices[next_primary.backend] = b_map
+        if verifier_arg:
+            v_map = dict(cfg.choices.get(next_verifier.backend, {}))
+            v_choice = StageChoice(model=next_verifier.model, effort=next_verifier.reasoning_effort)
+            v_map["plan_reviewer"] = v_choice
+            v_map["verifier"] = v_choice
+            cfg.choices[next_verifier.backend] = v_map
+
         save_stage_config(cfg, env=env)
+        save_default_pair(next_primary.backend, next_verifier.backend, env=env)
+
     primary, verifier = resolve_default_routes(environ=env)
     payload = {
         "stages_config_path": str(cfg_path),
+        "defaults_config_path": str(defaults_config_path(env)),
         "updated": updated,
         "effective_primary": {
             "backend": primary.backend,
@@ -326,6 +408,33 @@ def cmd_setup(args: argparse.Namespace) -> int:
     return 0
 
 
+def _probe_effective_route(
+    reg: BackendRegistry,
+    *,
+    role: str,
+    route: RouteSpec,
+    workspace: Path,
+    backends_report: Mapping[str, Mapping[str, Any]],
+) -> tuple[bool, str]:
+    binfo = backends_report.get(route.backend)
+    if binfo is None:
+        return False, f"{role} backend {route.backend!r} is not registered"
+    if not binfo.get("installed"):
+        return False, f"{role} backend {route.backend!r} is not installed: {binfo.get('reason') or 'missing CLI'}"
+    if binfo.get("forbidden_env"):
+        return False, f"{role} backend {route.backend!r} has forbidden billing env: {binfo['forbidden_env']}"
+    if not binfo.get("signed_in"):
+        return False, f"{role} backend {route.backend!r} is not signed in: {binfo.get('reason') or 'not signed in'}"
+    backend = reg.get(route.backend)
+    if backend is None:
+        return False, f"{role} backend {route.backend!r} unavailable"
+    try:
+        backend.check_route(role, route, workspace)
+    except RuntimeError as err:
+        return False, f"{role} route {route.backend}/{route.model} not usable: {err}"
+    return True, ""
+
+
 def cmd_doctor(args: argparse.Namespace, *, registry: BackendRegistry | None = None) -> int:
     env = dict(os.environ)
     ws = Path(args.workspace).resolve()
@@ -339,6 +448,7 @@ def cmd_doctor(args: argparse.Namespace, *, registry: BackendRegistry | None = N
     signed_in_vendors: set[str] = set()
     for name in APPROVED_BACKENDS:
         backend = reg.get(name)
+        spec = APPROVED_BACKEND_SPECS[name]
         forbidden = check_forbidden_billing_env(name, env)
         info: dict[str, Any] = {
             "installed": False,
@@ -347,6 +457,7 @@ def cmd_doctor(args: argparse.Namespace, *, registry: BackendRegistry | None = N
             "version": "",
             "forbidden_env": list(forbidden),
             "models_count": 0,
+            "subscription_vendors": [],
             "reason": "",
         }
         if isinstance(backend, CLIBackendBase):
@@ -356,19 +467,46 @@ def cmd_doctor(args: argparse.Namespace, *, registry: BackendRegistry | None = N
                 info["version"] = backend.probe_version(ws)
             except RuntimeError as err:
                 info["reason"] = str(err)
-            if info["installed"] and not forbidden:
-                try:
-                    status = backend.login_check(ws)
-                    info["signed_in"] = status.signed_in
-                    info["billing"] = status.billing
-                    info["models_count"] = len(status.models)
-                    info["reason"] = status.reason
-                    if status.signed_in:
+        elif isinstance(backend, ProviderBackend):
+            info["installed"] = True
+            info["version"] = "in-process"
+
+        if info["installed"] and not forbidden and isinstance(backend, ProviderBackend):
+            try:
+                status = backend.login_check(ws)
+                info["signed_in"] = status.signed_in
+                info["billing"] = status.billing
+                info["models_count"] = len(status.models)
+                info["reason"] = status.reason
+                if status.signed_in:
+                    if spec.subscription_gateway:
+                        # Gateway CLIs (opencode/kilocode) must prove authenticated subscription routes —
+                        # never infer vendor from status.models[0] (B3-19).
+                        discover_fn = getattr(backend, "discover_subscriptions", None)
+                        if callable(discover_fn):
+                            subs = discover_fn(ws)
+                            gw_vendors = sorted({vendor_for_route(name, c.model) for c in subs})
+                            info["subscription_vendors"] = gw_vendors
+                            signed_in_vendors.update(gw_vendors)
+                    else:
                         sample_model = status.models[0] if status.models else ""
-                        signed_in_vendors.add(vendor_for_route(name, sample_model))
-                except RuntimeError as err:
-                    info["reason"] = str(err)
+                        v = vendor_for_route(name, sample_model)
+                        info["subscription_vendors"] = [v]
+                        signed_in_vendors.add(v)
+            except RuntimeError as err:
+                info["reason"] = str(err)
         backends_report[name] = info
+
+    eff_primary, eff_verifier = resolve_default_routes(environ=env)
+    p_ready, p_reason = _probe_effective_route(
+        reg, role="builder", route=eff_primary, workspace=ws, backends_report=backends_report
+    )
+    v_ready, v_reason = _probe_effective_route(
+        reg, role="verifier", route=eff_verifier, workspace=ws, backends_report=backends_report
+    )
+    clash = _pair_clash(eff_primary, eff_verifier)
+    pair_reasons = [r for r in (p_reason, v_reason, clash or "") if r]
+    effective_pair_ready = bool(p_ready and v_ready and clash is None)
 
     cross_vendor_ready = len(signed_in_vendors) >= 2
     payload = {
@@ -377,6 +515,16 @@ def cmd_doctor(args: argparse.Namespace, *, registry: BackendRegistry | None = N
         "git_version": git_version,
         "cross_vendor_ready": cross_vendor_ready,
         "signed_in_vendors": sorted(signed_in_vendors),
+        "effective_pair_ready": effective_pair_ready,
+        "effective_pair": {
+            "primary": f"{eff_primary.backend}/{eff_primary.model}",
+            "verifier": f"{eff_verifier.backend}/{eff_verifier.model}",
+            "primary_ready": p_ready,
+            "verifier_ready": v_ready,
+            "independent": clash is None,
+            "ready": effective_pair_ready,
+            "reasons": pair_reasons,
+        },
         "backends": backends_report,
     }
     if args.json:
@@ -391,27 +539,87 @@ def cmd_doctor(args: argparse.Namespace, *, registry: BackendRegistry | None = N
             f"Cross-vendor independent check ready: {'YES' if cross_vendor_ready else 'NO'} "
             f"(vendors={sorted(signed_in_vendors)})\n"
         )
-    return 0 if git_ok else 1
+        sys.stdout.write(
+            f"Effective configured pair ({eff_primary.backend}/{eff_primary.model} + "
+            f"{eff_verifier.backend}/{eff_verifier.model}): {'READY' if effective_pair_ready else 'NOT READY'}\n"
+        )
+        for reason in pair_reasons:
+            sys.stdout.write(f"  ! {reason}\n")
+    return 0 if (git_ok and effective_pair_ready) else 1
+
+
+def _collect_run_workspace_ownership(
+    project: Path,
+    wt_root: Path | None,
+    extra_targets: list[Path] | None = None,
+) -> tuple[set[Path], set[Path]]:
+    """Collect known AutoCode run workspaces and workspaces held by a live worker lease (B3-06)."""
+    scan_roots: list[Path] = [project]
+    if wt_root is not None:
+        scan_roots.append(wt_root)
+    for t in extra_targets or ():
+        if t.is_dir() and not t.is_symlink():
+            scan_roots.append(t)
+    known: set[Path] = set()
+    active: set[Path] = set()
+    for rdir in discover_run_dirs(scan_roots):
+        summary = load_run_summary(rdir)
+        if not summary.workspace:
+            continue
+        ws_path = Path(summary.workspace).resolve()
+        known.add(ws_path)
+        lease = read_lease(rdir)
+        if lease is not None and is_lease_owner_alive(lease):
+            active.add(ws_path)
+    return known, active
 
 
 def cmd_clean(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
     wt_root = Path(args.worktrees_root).resolve() if getattr(args, "worktrees_root", None) else None
     archive_dir = Path(args.archive_dir).resolve() if getattr(args, "archive_dir", None) else None
-    existing = list_task_worktrees(project, worktrees_root=wt_root)
+    allow_dirty = bool(getattr(args, "force", False))
+
+    explicit_target = [Path(args.worktree)] if getattr(args, "worktree", None) else []
+    known_ws, active_ws = _collect_run_workspace_ownership(project, wt_root, extra_targets=explicit_target)
+    existing = list_task_worktrees(project, worktrees_root=wt_root, known_run_workspaces=known_ws)
     targets: list[Path] = []
-    if getattr(args, "worktree", None):
-        targets = [Path(args.worktree)]
+    if explicit_target:
+        targets = explicit_target
     elif getattr(args, "all", False):
         targets = [info.worktree_path for info in existing]
 
+    # Validate EVERY target with the single canonical eligibility check for BOTH --dry-run and real removal (B3-06/07).
+    validated_targets: list[Path] = []
+    for t in targets:
+        validated = validate_clean_worktree_target(
+            project,
+            t,
+            worktrees_root=wt_root,
+            archive_dir=archive_dir,
+            known_run_workspaces=known_ws,
+            active_run_workspaces=active_ws,
+            allow_dirty=allow_dirty,
+        )
+        validated_targets.append(validated)
+
     removed: list[str] = []
     if not args.dry_run:
-        for t in targets:
-            remove_task_worktree(project, t, worktrees_root=wt_root, archive_dir=archive_dir)
+        for t in validated_targets:
+            # Immediately re-check live leases, ownership, and dirtiness before removal (B3-06).
+            known_now, active_now = _collect_run_workspace_ownership(project, wt_root, extra_targets=[t])
+            remove_task_worktree(
+                project,
+                t,
+                worktrees_root=wt_root,
+                archive_dir=archive_dir,
+                known_run_workspaces=known_now,
+                active_run_workspaces=active_now,
+                allow_dirty=allow_dirty,
+            )
             removed.append(str(t))
 
-    shown_removed = removed if not args.dry_run else [str(t) for t in targets]
+    shown_removed = removed if not args.dry_run else [str(t) for t in validated_targets]
     payload: dict[str, Any] = {
         "project_root": str(project),
         "dry_run": bool(args.dry_run),
@@ -490,6 +698,9 @@ def cmd_agent_step(args: argparse.Namespace, *, registry: BackendRegistry | None
 
 
 def cmd_mcp(args: argparse.Namespace, *, registry: BackendRegistry | None = None) -> int:
+    ws = Path(args.workspace).resolve()
+    extra_roots = [Path(r).resolve() for r in (getattr(args, "allow_root", None) or ())]
+    allowed_roots = [ws, *extra_roots]
     svc = _build_service(args, registry=registry)
-    server = MCPServer(service=svc, default_workspace=Path(args.workspace).resolve())
+    server = MCPServer(service=svc, default_workspace=ws, allowed_roots=allowed_roots)
     return serve_stdio(server)

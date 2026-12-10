@@ -559,14 +559,21 @@ class Tier1CCLIBoardMCPTests(unittest.TestCase):
             code_drift, _, err_drift = _capture_cli(["pr", "--run-dir", str(unatt_dir)])
             self.assertEqual(1, code_drift)
             self.assertIn("drifted", err_drift)
-            # Clean worktrees via `autocode clean --dry-run` then `--all`!
+            # Clean worktrees: dirty worktree is REFUSED without --force on BOTH --dry-run and real clean (B3-06)!
             wt_list = wt.list_task_worktrees(repo)
             self.assertGreaterEqual(len(wt_list), 2)
-            code_cd, out_cd, _ = _capture_cli(["clean", "--project", str(repo), "--all", "--dry-run", "--json"])
-            self.assertEqual(0, code_cd)
+            code_cd_dirty, out_cd_dirty, _ = _capture_cli(
+                ["clean", "--project", str(repo), "--all", "--dry-run", "--json"]
+            )
+            self.assertEqual(1, code_cd_dirty)
+            self.assertIn("dirty worktree", out_cd_dirty)
+            code_cd, out_cd, err_cd = _capture_cli(
+                ["clean", "--project", str(repo), "--all", "--force", "--dry-run", "--json"]
+            )
+            self.assertEqual(0, code_cd, err_cd)
             self.assertGreaterEqual(len(json.loads(out_cd)["removed"]), 2)
             self.assertEqual(len(wt_list), len(wt.list_task_worktrees(repo)))
-            code_cr, out_cr, err_cr = _capture_cli(["clean", "--project", str(repo), "--all", "--json"])
+            code_cr, out_cr, err_cr = _capture_cli(["clean", "--project", str(repo), "--all", "--force", "--json"])
             self.assertEqual(0, code_cr, err_cr)
             self.assertEqual(0, len(wt.list_task_worktrees(repo)))
 
@@ -780,7 +787,7 @@ class Tier1CCLIBoardMCPTests(unittest.TestCase):
             svc = cli_mod.AgentStepService(registry=reg, config=cfg, environ={})
             server = cli_mod.MCPServer(service=svc, default_workspace=repo)
 
-            mcp_run_dir = tmp / "mcp_plan_run"
+            mcp_run_dir = repo / ".autocode" / "runs" / "mcp_plan_run"
             requests = [
                 json.dumps(
                     {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
@@ -909,6 +916,533 @@ class Tier1CCLIBoardMCPTests(unittest.TestCase):
         )
         self.assertEqual(0, res.returncode, res.stderr)
         self.assertIn("AutoCode clean-core CLI", res.stdout)
+
+    def test_b3_audit_hardening_mcp_cli_board_setup_doctor_and_clean(self) -> None:
+        """Discriminating regression proofs for Track B3 audit findings B3-01..B3-19."""
+        bd = _board()
+        cli_mod = _cli()
+        lp = _lp()
+        pr = _pr()
+        wt = _wt()
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            repo = tmp / "srv_repo"
+            outside = tmp / "outside_repo"
+            base_sha = _make_git_repo(repo, {"app.py": "def f(): return 1\n"})
+            _make_git_repo(outside, {"secret.py": "SECRET = 42\n"})
+            plan_json = json.dumps(
+                {
+                    "status": "ready",
+                    "questions": [],
+                    "plan": {
+                        "summary": "Safe MCP plan",
+                        "guard_only": False,
+                        "allow_import_seam": True,
+                        "milestones": [
+                            {
+                                "id": "M1",
+                                "title": "Update app",
+                                "description": "Update app.py",
+                                "acceptance_criteria": ["f()==2"],
+                                "advisory_paths": ["app.py"],
+                                "guard_only": False,
+                            }
+                        ],
+                        "guards": [],
+                        "supersedes": [],
+                        "assumptions": [],
+                        "constraints": [],
+                        "exclusions": [],
+                    },
+                }
+            )
+            reg = pr.BackendRegistry()
+            reg.register(_ScriptedBackend("agy", handler=lambda _r: pr.RunResult(exit_code=0, final_text=plan_json)))
+            reg.register(
+                _ScriptedBackend(
+                    "codex",
+                    handler=lambda _r: pr.RunResult(
+                        exit_code=0, final_text=json.dumps({"approved": True, "summary": "ok", "concerns": []})
+                    ),
+                )
+            )
+            cfg = lp.LoopConfig(
+                primary_route=pr.RouteSpec("agy", "gemini-4-carbon", "medium"),
+                verifier_route=pr.RouteSpec("codex", "gpt-6.2-sol", "medium"),
+            )
+            svc = cli_mod.AgentStepService(
+                registry=reg,
+                config=cfg,
+                environ={"AUTOCODE_APPROVE_GOAL_TOKEN": f"r1:{'a' * 64}"},
+            )
+            server = cli_mod.MCPServer(service=svc, default_workspace=repo)
+
+            # === B3-10: Strict JSON-RPC 2.0 envelope, lifecycle, IDs, & no NaN/Infinity ===
+            # tools/list BEFORE initialize -> INVALID_REQUEST (-32600)!
+            pre_init = server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+            assert pre_init is not None
+            self.assertEqual(-32600, pre_init["error"]["code"])
+            # Missing jsonrpc="2.0" -> -32600!
+            bad_ver = server.handle_message({"id": 2, "method": "ping"})
+            assert bad_ver is not None
+            self.assertEqual(-32600, bad_ver["error"]["code"])
+            # Bool or null request IDs -> -32600!
+            bool_id = server.handle_message({"jsonrpc": "2.0", "id": True, "method": "ping"})
+            null_id = server.handle_message({"jsonrpc": "2.0", "id": None, "method": "ping"})
+            assert bool_id is not None and null_id is not None
+            self.assertEqual(-32600, bool_id["error"]["code"])
+            self.assertEqual(-32600, null_id["error"]["code"])
+            # Malformed initialize params -> -32602!
+            bad_init = server.handle_message(
+                {"jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {"protocolVersion": 123}}
+            )
+            assert bad_init is not None
+            self.assertEqual(-32602, bad_init["error"]["code"])
+            # NaN rejected in stdio JSON parser (-32700) & valid initialize negotiates 2025-06-18 only!
+            self.assertEqual(("2025-06-18",), cli_mod.mcp_server.PROTOCOL_VERSIONS)
+            nan_out = io.StringIO()
+            cli_mod.serve_stdio(
+                server,
+                stdin=io.StringIO('{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":NaN}}\n'),
+                stdout=nan_out,
+            )
+            self.assertEqual(-32700, json.loads(nan_out.getvalue().strip())["error"]["code"])
+
+            # Initialize cleanly now!
+            ok_init = server.handle_message(
+                {"jsonrpc": "2.0", "id": 10, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
+            )
+            assert ok_init is not None
+            self.assertEqual("2025-06-18", ok_init["result"]["protocolVersion"])
+
+            # === B3-11: Strict tool schema validation (exact types, no extra keys, unknown tool -> -32602) ===
+            for bad_call in (
+                {"name": "no_such_tool", "arguments": {}},
+                {"name": "autocode_status", "arguments": False},
+                {"name": "autocode_status", "arguments": {"run_dir": str(repo), "include_plan": "false"}},
+                {"name": "autocode_status", "arguments": {"run_dir": str(repo), "extra_field": 1}},
+                {"name": "autocode_respond", "arguments": {"run_dir": str(repo), "action": "continue"}},
+            ):
+                resp = server.handle_message({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": bad_call})
+                assert resp is not None
+                self.assertEqual(-32602, resp["error"]["code"], f"Expected -32602 for {bad_call}, got {resp}")
+
+            # === B3-01 & B3-02: MCP workspace boundary, symlink refusal, and saved route policy enforcement ===
+            esc_start = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 12,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "autocode_start",
+                        "arguments": {"brief": "Escape", "mode": "plan_only", "workspace": str(outside)},
+                    },
+                }
+            )
+            assert esc_start is not None
+            self.assertTrue(esc_start["result"]["isError"])
+            self.assertIn("escapes", esc_start["result"]["structuredContent"]["error"])
+
+            # Saved run inside repo whose state.json points to outside workspace OR different model MUST fail!
+            forged_run = repo / ".autocode" / "runs" / "forged_run"
+            forged_run.mkdir(parents=True)
+            lp.StateStore(forged_run).save(
+                lp.RunState(
+                    schema_version=2,
+                    run_id="forged",
+                    task="Forged",
+                    status="NEEDS_INPUT",
+                    phase="AWAITING_APPROVAL",
+                    mode="plan_only",
+                    needs_input_kind="plan_approval",
+                    project_root=str(outside),
+                    workspace=str(outside),
+                    branch_name="autocode/forged",
+                    base_commit=base_sha,
+                    primary_backend="claude",
+                    primary_model="claude-opus-5-5",
+                    verifier_backend="codex",
+                    verifier_model="gpt-6.2-sol",
+                ),
+                event="forged",
+            )
+            forged_chg = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 13,
+                    "method": "tools/call",
+                    "params": {"name": "autocode_changes", "arguments": {"run_dir": str(forged_run)}},
+                }
+            )
+            assert forged_chg is not None
+            self.assertTrue(forged_chg["result"]["isError"])
+            self.assertIn("escapes", forged_chg["result"]["structuredContent"]["error"])
+
+            # Route-policy spoof inside allowed workspace MUST be refused by respond!
+            policy_run = repo / ".autocode" / "runs" / "policy_spoof"
+            policy_run.mkdir(parents=True)
+            lp.StateStore(policy_run).save(
+                lp.RunState(
+                    schema_version=2,
+                    run_id="policy-spoof",
+                    task="Spoofed model",
+                    status="STOPPED",
+                    phase="STOPPED",
+                    mode="plan_only",
+                    stop_reason="user_stopped",
+                    project_root=str(repo),
+                    workspace=str(repo),
+                    branch_name="autocode/spoof",
+                    base_commit=base_sha,
+                    primary_backend="claude",
+                    primary_model="claude-opus-5-5",
+                    verifier_backend="codex",
+                    verifier_model="gpt-6.2-sol",
+                ),
+                event="spoof",
+            )
+            pol_resp = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 14,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "autocode_respond",
+                        "arguments": {"run_dir": str(policy_run), "action": "resume"},
+                    },
+                }
+            )
+            assert pol_resp is not None
+            self.assertTrue(pol_resp["result"]["isError"])
+            self.assertIn("server policy", pol_resp["result"]["structuredContent"]["error"])
+
+            # === B3-08 & B3-12: MCP rejects token="-", hides token in autocode_runs, survives corrupt receipt & internal error ===
+            good_run = repo / ".autocode" / "runs" / "good_mcp_run"
+            st_res = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 15,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "autocode_start",
+                        "arguments": {"brief": "Valid", "mode": "plan_only", "run_dir": str(good_run)},
+                    },
+                }
+            )
+            assert st_res is not None
+            self.assertFalse(st_res["result"]["isError"])
+            # Broad inventory `autocode_runs` MUST omit pending_approval_token (B3-08)!
+            inv_res = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 16,
+                    "method": "tools/call",
+                    "params": {"name": "autocode_runs", "arguments": {}},
+                }
+            )
+            assert inv_res is not None
+            inv_rows = inv_res["result"]["structuredContent"]["runs"]
+            self.assertTrue(all(r["pending_approval_token"] is None for r in inv_rows))
+            # MCP approve_plan with token="-" MUST NOT consume AUTOCODE_APPROVE_GOAL_TOKEN!
+            dash_res = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 17,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "autocode_respond",
+                        "arguments": {"run_dir": str(good_run), "action": "approve_plan", "token": "-"},
+                    },
+                }
+            )
+            assert dash_res is not None
+            self.assertTrue(dash_res["result"]["isError"])
+            self.assertIn("CLI", dash_res["result"]["structuredContent"]["error"])
+
+            # B3-12: Corrupt JSON array in pr-receipt.json returns tool error cleanly (no crash),
+            # AND symlinked pr-receipt.json is refused!
+            (good_run / "pr-receipt.json").write_text("[]", encoding="utf-8")
+            ev_bad = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 18,
+                    "method": "tools/call",
+                    "params": {"name": "autocode_evidence", "arguments": {"run_dir": str(good_run)}},
+                }
+            )
+            assert ev_bad is not None
+            self.assertTrue(ev_bad["result"]["isError"])
+            self.assertIn("JSON object", ev_bad["result"]["structuredContent"]["error"])
+            (good_run / "pr-receipt.json").unlink()
+            (good_run / "pr-receipt.json").symlink_to(outside / "secret.py")
+            ev_sym = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 19,
+                    "method": "tools/call",
+                    "params": {"name": "autocode_evidence", "arguments": {"run_dir": str(good_run)}},
+                }
+            )
+            assert ev_sym is not None
+            self.assertTrue(ev_sym["result"]["isError"])
+            self.assertIn("symlink", ev_sym["result"]["structuredContent"]["error"])
+            (good_run / "pr-receipt.json").unlink()
+
+            # B3-12: Unexpected exception inside serve_stdio returns -32603 WITHOUT exiting the loop!
+            orig_hm = server.handle_message
+            boom_once = {"done": False}
+
+            def _flaky_hm(msg: Any) -> Any:
+                if not boom_once["done"] and isinstance(msg, Mapping) and msg.get("id") == 90:
+                    boom_once["done"] = True
+                    raise ZeroDivisionError("unexpected internal crash")
+                return orig_hm(msg)
+
+            server.handle_message = _flaky_hm  # type: ignore[method-assign]
+            try:
+                stdio_out = io.StringIO()
+                cli_mod.serve_stdio(
+                    server,
+                    stdin=io.StringIO(
+                        '{"jsonrpc":"2.0","id":90,"method":"ping"}\n{"jsonrpc":"2.0","id":91,"method":"ping"}\n'
+                    ),
+                    stdout=stdio_out,
+                )
+                lines = [json.loads(ln) for ln in stdio_out.getvalue().splitlines() if ln.strip()]
+                self.assertEqual(2, len(lines))
+                self.assertEqual(-32603, lines[0]["error"]["code"])
+                self.assertEqual({}, lines[1]["result"])
+            finally:
+                server.handle_message = orig_hm  # type: ignore[method-assign]
+
+            # === B3-09: plan --export exclusive create, refuses symlink, atomic replace with --force ===
+            exp_path = tmp / "plan_out.md"
+            c1, _, e1 = _capture_cli(["plan", "--export", str(exp_path), "--run-dir", str(good_run)])
+            self.assertEqual(0, c1, e1)
+            # Second export without --force MUST fail!
+            c2, _, e2 = _capture_cli(["plan", "--export", str(exp_path), "--run-dir", str(good_run)])
+            self.assertEqual(1, c2)
+            self.assertIn("overwrite", e2)
+            # With --force replaces cleanly!
+            c3, _, e3 = _capture_cli(["plan", "--export", str(exp_path), "--run-dir", str(good_run), "--force"])
+            self.assertEqual(0, c3, e3)
+            # Symlink destination refused even with --force!
+            sym_exp = tmp / "sym_plan.md"
+            sym_exp.symlink_to(exp_path)
+            c4, _, e4 = _capture_cli(["plan", "--export", str(sym_exp), "--run-dir", str(good_run), "--force"])
+            self.assertEqual(1, c4)
+            self.assertIn("symlink", e4)
+
+            # === B3-05: cmd_pr checks verified_workspace, fails closed on missing digest, reports unchecked on --skip-pin-check ===
+            pr_dir = tmp / "pr_check_run"
+            pr_dir.mkdir()
+            (pr_dir / "pr-receipt.json").write_text(
+                json.dumps({"source_tree_sha256": "", "verified_workspace": str(repo)}), encoding="utf-8"
+            )
+            c_pr_bad, _, err_pr_bad = _capture_cli(["pr", "--run-dir", str(pr_dir), "--json"])
+            self.assertEqual(1, c_pr_bad)
+            self.assertIn("source_tree_sha256", err_pr_bad)
+            c_pr_skip, out_pr_skip, _ = _capture_cli(["pr", "--run-dir", str(pr_dir), "--skip-pin-check", "--json"])
+            self.assertEqual(0, c_pr_skip)
+            skip_data = json.loads(out_pr_skip)
+            self.assertFalse(skip_data["pin_checked"])
+            self.assertIsNone(skip_data["pin_valid"])  # NEVER True when unchecked!
+
+            # === B3-13 & B3-14: v1 WAITING_FOR_USER / DISCOVERING + questions + symlink/schema refusal ===
+            v1_root = tmp / "v1_roots"
+            v1_wait = v1_root / "runs" / "legacy-wait"
+            v1_wait.mkdir(parents=True)
+            (v1_wait / "state.json").write_text(
+                json.dumps(
+                    {
+                        "run_id": "legacy-wait",
+                        "status": "WAITING_FOR_USER",
+                        "brief": "Need human choice",
+                        "pending_questions": ["Pick A or B?"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            v1_disc = v1_root / "runs" / "legacy-disc"
+            v1_disc.mkdir(parents=True)
+            (v1_disc / "state.json").write_text(
+                json.dumps({"run_id": "legacy-disc", "status": "DISCOVERING", "brief": "Scanning"}),
+                encoding="utf-8",
+            )
+            v1_bad_sv = v1_root / "runs" / "bad-sv"
+            v1_bad_sv.mkdir(parents=True)
+            (v1_bad_sv / "state.json").write_text(
+                json.dumps({"schema_version": 99, "status": "DONE"}), encoding="utf-8"
+            )
+            # Symlinked state.json & symlinked run directory MUST be excluded by discover_run_dirs!
+            sym_state_dir = v1_root / "runs" / "sym-state"
+            sym_state_dir.mkdir(parents=True)
+            (sym_state_dir / "state.json").symlink_to(v1_wait / "state.json")
+
+            discovered = bd.discover_run_dirs([v1_root])
+            self.assertNotIn(sym_state_dir.resolve(), discovered)
+            s_wait = bd.load_run_summary(v1_wait)
+            self.assertEqual("NEEDS_INPUT", s_wait.status)
+            self.assertEqual("needs you", s_wait.bucket)
+            self.assertEqual(("Pick A or B?",), s_wait.pending_questions)
+            s_disc = bd.load_run_summary(v1_disc)
+            self.assertEqual("RUNNING", s_disc.status)
+            self.assertEqual("working", s_disc.bucket)
+            s_bad_sv = bd.load_run_summary(v1_bad_sv)
+            self.assertEqual("unreadable", s_bad_sv.schema_era)
+
+            # B3-15: AgentStepService.start on saved v1 dir fails WITHOUT creating lease.json or .lock!
+            direct_svc = cli_mod.AgentStepService(registry=reg, config=cfg, environ={})
+            with self.assertRaises(lp.StateTransitionError):
+                direct_svc.start(project_root=repo, task="Clobber v1", mode="plan_only", run_dir=v1_wait)
+            self.assertEqual(["state.json"], sorted(p.name for p in v1_wait.iterdir()))
+
+            # === B3-18: setup persists exact primary/verifier pair & refuses same-vendor BEFORE modifying stages.toml ===
+            xdg = tmp / "xdg_b318"
+            c_s1, o_s1, e_s1 = _capture_cli(
+                [
+                    "setup",
+                    "--primary",
+                    "agy:gemini-4-carbon:medium",
+                    "--verifier",
+                    "codex:gpt-6.2-sol:medium",
+                    "--json",
+                ],
+                env_patch={"XDG_CONFIG_HOME": str(xdg)},
+            )
+            self.assertEqual(0, c_s1, e_s1)
+            # Now swap primary -> codex, verifier -> agy: must STICK even though agy is also in stages.toml!
+            c_s2, o_s2, e_s2 = _capture_cli(
+                [
+                    "setup",
+                    "--primary",
+                    "codex:gpt-6.1-terra:medium",
+                    "--verifier",
+                    "agy:gemini-4-carbon:medium",
+                    "--json",
+                ],
+                env_patch={"XDG_CONFIG_HOME": str(xdg)},
+            )
+            self.assertEqual(0, c_s2, e_s2)
+            s2_data = json.loads(o_s2)
+            self.assertEqual("codex", s2_data["effective_primary"]["backend"])
+            self.assertEqual("agy", s2_data["effective_verifier"]["backend"])
+            stages_before = Path(s2_data["stages_config_path"]).read_text(encoding="utf-8")
+            # Same-vendor pair (agy + gemini) MUST be refused WITHOUT touching stages.toml!
+            c_s3, o_s3, _ = _capture_cli(
+                [
+                    "setup",
+                    "--primary",
+                    "agy:gemini-4-carbon:medium",
+                    "--verifier",
+                    "gemini:gemini-2.5-pro:medium",
+                    "--json",
+                ],
+                env_patch={"XDG_CONFIG_HOME": str(xdg)},
+            )
+            self.assertEqual(1, c_s3)
+            self.assertIn("same vendor", o_s3)
+            self.assertEqual(stages_before, Path(s2_data["stages_config_path"]).read_text(encoding="utf-8"))
+
+            # === B3-19: doctor probes effective pair & uses gateway discover_subscriptions (not catalog models[0]) ===
+            class _FakeGateway(_ScriptedBackend):
+                def login_check(self, workspace: Path | None = None) -> Any:
+                    del workspace
+                    return pr.LoginStatus(
+                        signed_in=True, account="gw", billing="pay per token", models=("openai/gpt-6",)
+                    )
+
+                def discover_subscriptions(self, workspace: Path | None = None) -> list[Any]:
+                    del workspace
+                    return []  # No authenticated subscription routes!
+
+            class _SignedOutBackend(_ScriptedBackend):
+                def login_check(self, workspace: Path | None = None) -> Any:
+                    del workspace
+                    return pr.LoginStatus(signed_in=False, reason="not logged in")
+
+            reg_doc = pr.BackendRegistry()
+            reg_doc.register(_SignedOutBackend("agy", handler=lambda _r: pr.RunResult(exit_code=0)))
+            reg_doc.register(_SignedOutBackend("codex", handler=lambda _r: pr.RunResult(exit_code=0)))
+            reg_doc.register(_SignedOutBackend("claude", handler=lambda _r: pr.RunResult(exit_code=0)))
+            reg_doc.register(_SignedOutBackend("gemini", handler=lambda _r: pr.RunResult(exit_code=0)))
+            reg_doc.register(_FakeGateway("opencode", handler=lambda _r: pr.RunResult(exit_code=0)))
+            reg_doc.register(_FakeGateway("kilocode", handler=lambda _r: pr.RunResult(exit_code=0)))
+            c_doc_fail, o_doc_fail, _ = _capture_cli(
+                ["doctor", "--workspace", str(repo), "--json"],
+                registry=reg_doc,
+                env_patch={"XDG_CONFIG_HOME": str(xdg)},
+            )
+            self.assertEqual(1, c_doc_fail)
+            doc_fail = json.loads(o_doc_fail)
+            self.assertFalse(doc_fail["effective_pair_ready"])
+            # Unauthenticated gateway catalog model MUST NOT sneak into signed_in_vendors!
+            self.assertEqual([], doc_fail["signed_in_vendors"])
+
+            # === B3-16: BoundedStatusPoller discards stale target results & restarts cleanly ===
+            calls_seen: list[str] = []
+
+            def _slow_reader(target: str) -> str:
+                calls_seen.append(target)
+                time.sleep(0.05)
+                return f"val:{target}"
+
+            poller = bd.BoundedStatusPoller(_slow_reader, interval_seconds=0.05)
+            poller.set_targets(["t1"], immediate=True)
+            poller.start()
+            time.sleep(0.01)
+            # Switch target immediately so in-flight t1 result becomes stale!
+            poller.set_targets(["t2"], immediate=True)
+            deadline = time.monotonic() + 2.0
+            got_targets: list[str] = []
+            while time.monotonic() < deadline and "t2" not in got_targets:
+                for item in poller.drain():
+                    got_targets.append(item.key)
+                time.sleep(0.02)
+            poller.stop()
+            # Restart cleanly on same poller instance (new stop token)
+            poller.set_targets(["t3"], immediate=True)
+            poller.start()
+            deadline = time.monotonic() + 2.0
+            got_after_restart: list[str] = []
+            while time.monotonic() < deadline and "t3" not in got_after_restart:
+                for item in poller.drain():
+                    got_after_restart.append(item.key)
+                time.sleep(0.02)
+            poller.stop()
+            self.assertIn("t2", got_targets)
+            self.assertIn("t3", got_after_restart)
+
+            # === B3-06: cmd_clean refuses active-lease worktree even with --force ===
+            live_wt = wt.create_task_worktree(repo, "Live lease task")
+            live_run = repo / ".autocode" / "runs" / "live-lease-run"
+            live_run.mkdir(parents=True)
+            live_lease = lp.acquire_lease(live_run, "live-lease-run")
+            try:
+                lp.StateStore(live_run, lease=live_lease).save(
+                    lp.RunState(
+                        schema_version=2,
+                        run_id="live-lease-run",
+                        task="Live lease task",
+                        status="RUNNING",
+                        phase="BUILDING",
+                        mode="unattended",
+                        project_root=str(repo),
+                        workspace=str(live_wt.worktree_path),
+                        branch_name=live_wt.branch_name,
+                        base_commit=base_sha,
+                    ),
+                    event="active",
+                )
+                c_live, o_live, _ = _capture_cli(
+                    ["clean", "--project", str(repo), "--worktree", str(live_wt.worktree_path), "--force", "--json"]
+                )
+                self.assertEqual(1, c_live)
+                self.assertIn("live worker lease", o_live)
+                self.assertTrue(live_wt.worktree_path.is_dir())
+            finally:
+                lp.release_lease(live_run, live_lease)
 
 
 if __name__ == "__main__":

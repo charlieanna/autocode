@@ -607,7 +607,9 @@ class LoopController:
         self.store = StateStore(self.run_dir)
 
     def _effective_max_cost(self, state: RunState) -> float | None:
-        return state.max_cost_usd if state.max_cost_usd is not None else self.config.max_cost_usd
+        # Enforce the stricter of saved run cap and operator-configured server cap (B3-02).
+        caps = [c for c in (state.max_cost_usd, self.config.max_cost_usd) if c is not None]
+        return min(caps) if caps else None
 
     def _budget_exceeded_detail(self, state: RunState) -> str | None:
         cap = self._effective_max_cost(state)
@@ -1478,7 +1480,10 @@ class LoopController:
     ) -> RunState:
         """Start a fresh run in an isolated Git worktree and execute Phase 1 planning."""
         rid = run_id or f"run-{uuid.uuid4().hex[:12]}"
-        # Acquire lease BEFORE creating worktree or checking initialization (audit B2-09).
+        # Pre-check before creating lease artifacts so a saved legacy v1 directory stays untouched (B3-15).
+        if self.store.exists():
+            raise StateTransitionError(f"run directory already initialized: {self.run_dir}")
+        # Acquire lease BEFORE creating worktree and re-check initialization under lock (audit B2-09).
         lease = acquire_lease(self.run_dir, rid)
         self.store.bind_lease(lease)
         try:
@@ -1708,22 +1713,55 @@ def verify_plan_workspace(
     active_route = config.verifier_route
     run_id = rdir.name
 
-    # If run_dir holds a saved run state, bind token, immutable base_commit, and base_patch digest (B2-08, B2-29).
-    if store.exists():
-        saved = store.load()
-        run_id = saved.run_id
-        if saved.approved_plan_token:
-            expected_token = saved.approved_plan_token
-        if base_commit == "HEAD" and saved.base_commit:
+    # Require supported v2 state, recorded approval token, matching Git repo, & immutable base (B3-03, B3-04).
+    if not store.exists():
+        raise PlanError(
+            f"verify --plan requires an approved v2 run state.json in {rdir} (bare plans/approved.json is refused)"
+        )
+    saved = store.load()
+    run_id = saved.run_id
+    if not saved.approved_plan_token:
+        raise PlanError(f"run {run_id!r} has no recorded plan approval token; approve the plan first")
+    expected_token = saved.approved_plan_token
+    if saved.base_commit:
+        if base_commit == "HEAD":
             effective_base_commit = saved.base_commit
-        if effective_patch_sha is None and saved.base_patch_sha256:
-            effective_patch_sha = saved.base_patch_sha256
-        primary_route = _resolve_primary_route(saved, config)
-        _assert_independent_pair(primary_route, active_route)
+        else:
+            supplied_sha = (
+                run_git(ws, ("rev-parse", "--verify", f"{base_commit}^{{commit}}")).stdout.decode("ascii").strip()
+            )
+            if supplied_sha != saved.base_commit:
+                raise PlanError(
+                    f"verify --plan base_commit ({supplied_sha[:12]}) does not match approved run baseline "
+                    f"({saved.base_commit[:12]})"
+                )
+            effective_base_commit = saved.base_commit
+    # Verify workspace belongs to the same Git repository as the approved plan run (B3-04).
+    if saved.project_root:
+        proj_root_path = Path(saved.project_root)
+        if not proj_root_path.is_dir():
+            raise WorktreeError(f"approved run project_root no longer exists: {saved.project_root!r}")
+
+        def _common_git_dir(path: Path) -> Path:
+            raw = run_git(path, ("rev-parse", "--git-common-dir")).stdout.decode("utf-8").strip()
+            p = Path(raw)
+            return p.resolve() if p.is_absolute() else (path / p).resolve()
+
+        if _common_git_dir(ws) != _common_git_dir(proj_root_path):
+            raise WorktreeError(
+                f"workspace {ws} does not belong to the approved run's Git repository ({saved.project_root})"
+            )
+    if effective_patch_sha is None and saved.base_patch_sha256:
+        effective_patch_sha = saved.base_patch_sha256
+    saved_cap: float | None = saved.max_cost_usd
+    primary_route = _resolve_primary_route(saved, config)
+    _assert_independent_pair(primary_route, active_route)
 
     plan = load_plan(rdir, approved=True, expected_token=expected_token)
     plan_token = plan.approval_token()
     loaded_patch = _load_persisted_base_patch(rdir, effective_patch_sha, override_patch=base_patch)
+    effective_caps = [c for c in (saved_cap, config.max_cost_usd) if c is not None]
+    effective_max_cost = min(effective_caps) if effective_caps else None
 
     proof_res = run_unified_proof(
         workspace=ws,
@@ -1769,6 +1807,16 @@ def verify_plan_workspace(
     verifier_usage = RoleUsage()
 
     while True:
+        if effective_max_cost is not None and (verifier_usage.cost_usd or 0.0) >= effective_max_cost:
+            return VerifyPlanResult(
+                passed=False,
+                source_tree_sha256=proof_res.source_tree_sha256,
+                proof_result=proof_res,
+                verifier_outcome=None,
+                pr_receipt=None,
+                stop_reason="budget_exceeded",
+                detail=f"Standalone verify spend (${verifier_usage.cost_usd or 0.0:.4f}) reached max_cost_usd (${effective_max_cost:.4f}).",
+            )
         _assert_independent_pair(primary_route, active_route)
         before_snap = snapshot_source_tree(ws)
         backend = registry.get(active_route.backend)

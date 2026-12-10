@@ -228,7 +228,8 @@ def verify_approval_token(plan: CanonicalPlan, submitted_token: str) -> str:
     candidate = (submitted_token or "").strip()
     if not candidate or not hmac.compare_digest(expected, candidate):
         raise StaleTokenError(
-            f"stale or invalid plan approval token: expected {expected!r} for revision r{plan.revision}, got {candidate!r}"
+            f"stale or invalid plan approval token for revision r{plan.revision} "
+            "(submitted token does not match current canonical plan digest)"
         )
     return expected
 

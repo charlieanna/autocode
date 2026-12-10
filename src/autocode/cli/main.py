@@ -67,6 +67,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan = sub.add_parser("plan", help="Start a plan-only run or --export a saved plan to Markdown")
     p_plan.add_argument("task", nargs="?", default=None, help="Task brief (omit when using --export)")
     p_plan.add_argument("--export", default=None, help="Export saved plan Markdown to PATH (or '-' for stdout)")
+    p_plan.add_argument("--force", action="store_true", help="Atomically replace an existing regular --export file")
     p_plan.add_argument("--revision", type=int, default=None, help="Plan revision to export")
     p_plan.add_argument("--approved", action="store_true", help="Export the approved plan")
     p_plan.add_argument("--workspace", default=".", help="Git repository root")
@@ -162,6 +163,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_clean.add_argument("--worktrees-root", default=None, help="Custom managed worktrees root")
     p_clean.add_argument("--archive-dir", default=None, help="Optional archive directory for .autocode/ logs")
     p_clean.add_argument("--all", action="store_true", help="Remove all managed task worktrees")
+    p_clean.add_argument("--force", action="store_true", help="Allow removing dirty managed task worktrees")
     p_clean.add_argument("--dry-run", action="store_true", help="Preview removals without deleting anything")
     p_clean.add_argument("--json", action="store_true", help="Emit structured JSON output")
 
@@ -217,6 +219,12 @@ def build_parser() -> argparse.ArgumentParser:
     # 16. mcp
     p_mcp = sub.add_parser("mcp", help="Run clean-core JSON-RPC 2.0 MCP server over stdio")
     p_mcp.add_argument("--workspace", default=".", help="Default workspace root")
+    p_mcp.add_argument(
+        "--allow-root",
+        action="append",
+        default=None,
+        help="Additional allowed workspace/state root directory (repeatable)",
+    )
     _add_route_flags(p_mcp)
 
     return parser

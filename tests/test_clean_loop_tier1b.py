@@ -742,6 +742,28 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
             )
             sup_run_dir = tmp / "sup_run"
             lp.save_plan(sup_run_dir, sup_plan, approved=True)
+            repo_base = s_c0.base_commit
+            lp.StateStore(sup_run_dir).save(
+                lp.RunState(
+                    schema_version=2,
+                    run_id="sup-run",
+                    task=sup_plan.summary,
+                    status="DONE",
+                    phase="COMPLETE",
+                    mode="plan_only",
+                    project_root=str(repo),
+                    workspace=str(repo),
+                    branch_name="autocode/sup-run",
+                    base_commit=repo_base,
+                    plan_revision=1,
+                    approved_plan_token=sup_plan.approval_token(),
+                    primary_backend="agy",
+                    primary_model="gemini-4-carbon",
+                    verifier_backend="codex",
+                    verifier_model="gpt-6.2-sol",
+                ),
+                event="approved",
+            )
 
             # Modify repo in-place as an interactive outer agent would (updating threshold & superseded test).
             (repo / "shipping.py").write_text(
@@ -787,15 +809,34 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
             self.assertTrue(res_approved.passed, res_approved.detail)
             self.assertIsNotNone(res_approved.pr_receipt)
             self.assertEqual("verify_plan", res_approved.pr_receipt.mode)
+            self.assertEqual(str(repo.resolve()), res_approved.pr_receipt.verified_workspace)
 
             # Without approved supersedes -> SAME workspace FAILS deterministically!
             no_sup_dir = tmp / "no_sup_run"
-            lp.save_plan(
-                no_sup_dir,
-                lp.CanonicalPlan(
-                    revision=1, summary="No supersedes declared", milestones=(lp.PlanMilestone("M1", "Edit", "Edit"),)
+            no_sup_plan = lp.CanonicalPlan(
+                revision=1, summary="No supersedes declared", milestones=(lp.PlanMilestone("M1", "Edit", "Edit"),)
+            )
+            lp.save_plan(no_sup_dir, no_sup_plan, approved=True)
+            lp.StateStore(no_sup_dir).save(
+                lp.RunState(
+                    schema_version=2,
+                    run_id="no-sup-run",
+                    task=no_sup_plan.summary,
+                    status="DONE",
+                    phase="COMPLETE",
+                    mode="plan_only",
+                    project_root=str(repo),
+                    workspace=str(repo),
+                    branch_name="autocode/no-sup-run",
+                    base_commit=repo_base,
+                    plan_revision=1,
+                    approved_plan_token=no_sup_plan.approval_token(),
+                    primary_backend="agy",
+                    primary_model="gemini-4-carbon",
+                    verifier_backend="codex",
+                    verifier_model="gpt-6.2-sol",
                 ),
-                approved=True,
+                event="approved",
             )
             res_unapproved = lp.verify_plan_workspace(
                 run_dir=no_sup_dir, workspace=repo, registry=reg_vp, config=vp_cfg
@@ -1098,6 +1139,111 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
             with self.assertRaisesRegex(lp.PlanError, "mismatch against recorded approval"):
                 lp.verify_plan_workspace(run_dir=bp_dir, workspace=Path(s_bp.workspace), registry=reg, config=cfg)
             self.assertIsNotNone(wt.snapshot_source_tree(Path(s_bp.workspace)))
+
+            # === 5. Track B3 Audit (B3-02, B3-03, B3-04, B3-08, B3-15) ===
+            # B3-08: StaleTokenError must NEVER leak the expected or submitted token values!
+            real_tok = bp_plan.approval_token()
+            bogus_tok = f"r1:{'f' * 64}"
+            try:
+                lp.verify_approval_token(bp_plan, bogus_tok)
+                self.fail("expected StaleTokenError")
+            except lp.StaleTokenError as err:
+                self.assertNotIn(real_tok, str(err))
+                self.assertNotIn(bogus_tok, str(err))
+
+            # B3-03: verify_plan_workspace refuses bare plans/approved.json without state.json AND empty approved_plan_token!
+            bare_dir = tmp / "bare_approved_only"
+            lp.save_plan(bare_dir, bp_plan, approved=True)
+            with self.assertRaisesRegex(lp.PlanError, "state.json"):
+                lp.verify_plan_workspace(run_dir=bare_dir, workspace=bp_repo, registry=reg, config=cfg)
+
+            unapp_dir = tmp / "unapproved_state"
+            lp.save_plan(unapp_dir, bp_plan, approved=True)
+            lp.StateStore(unapp_dir).save(
+                lp.RunState(
+                    schema_version=2,
+                    run_id="unapp",
+                    task="Unapproved",
+                    status="NEEDS_INPUT",
+                    phase="AWAITING_APPROVAL",
+                    mode="plan_only",
+                    needs_input_kind="plan_approval",
+                    project_root=str(bp_repo),
+                    workspace=str(bp_repo),
+                    branch_name="autocode/unapp",
+                    base_commit=s_bp.base_commit,
+                    plan_revision=1,
+                    approved_plan_token=None,
+                ),
+                event="unapproved",
+            )
+            with self.assertRaisesRegex(lp.PlanError, "no recorded plan approval token"):
+                lp.verify_plan_workspace(run_dir=unapp_dir, workspace=bp_repo, registry=reg, config=cfg)
+
+            # B3-04: verify_plan_workspace refuses different base_commit & different Git repository!
+            # Restore valid approved.json in bp_dir first
+            lp.save_plan(bp_dir, bp_plan, approved=True)
+            # Create a second commit in bp_repo so we have a distinct valid commit SHA
+            (bp_repo / "other.txt").write_text("hi\n", encoding="utf-8")
+            wt.run_git(bp_repo, ("add", "other.txt"))
+            wt.run_git(bp_repo, ("commit", "-m", "second commit"), env=wt.DEFAULT_GIT_IDENTITY)
+            second_sha = wt.run_git(bp_repo, ("rev-parse", "HEAD")).stdout.decode("ascii").strip()
+            with self.assertRaisesRegex(lp.PlanError, "does not match approved run baseline"):
+                lp.verify_plan_workspace(
+                    run_dir=bp_dir, workspace=bp_repo, base_commit=second_sha, registry=reg, config=cfg
+                )
+            other_repo = tmp / "unrelated_repo"
+            _make_git_repo(other_repo, {"x.py": "X = 1\n"})
+            with self.assertRaisesRegex(wt.WorktreeError, "does not belong to the approved run's Git repository"):
+                lp.verify_plan_workspace(run_dir=bp_dir, workspace=other_repo, registry=reg, config=cfg)
+
+            # B3-02: verify_plan_workspace enforces stricter cap min(saved_cap, config.max_cost_usd) across retries!
+            (Path(s_bp.workspace) / "docs").mkdir(exist_ok=True)
+            (Path(s_bp.workspace) / "docs" / "note.md").write_text("# Doc\n", encoding="utf-8")
+            claude_called = {"n": 0}
+            reg_cap = pr.BackendRegistry()
+            reg_cap.register(_ScriptedBackend("agy"))
+            reg_cap.register(
+                _ScriptedBackend(
+                    "codex",
+                    handler=lambda _r: pr.RunResult(
+                        exit_code=1, quota_exceeded=True, cost_usd=0.60, error_message="429"
+                    ),
+                )
+            )
+            reg_cap.register(
+                _ScriptedBackend(
+                    "claude",
+                    handler=lambda _r: (
+                        claude_called.__setitem__("n", claude_called["n"] + 1)
+                        or pr.RunResult(exit_code=0, cost_usd=0.60, final_text="{}")
+                    ),
+                )
+            )
+            cfg_cap = lp.LoopConfig(
+                primary_route=pr.RouteSpec("agy", "gemini-4-carbon", "medium"),
+                verifier_route=pr.RouteSpec("codex", "gpt-6.2-sol", "medium"),
+                max_cost_usd=0.50,
+                which=lambda exe: f"/usr/bin/{exe}",
+                environ={},
+            )
+            res_cap = lp.verify_plan_workspace(
+                run_dir=bp_dir, workspace=Path(s_bp.workspace), registry=reg_cap, config=cfg_cap
+            )
+            self.assertFalse(res_cap.passed)
+            self.assertEqual("budget_exceeded", res_cap.stop_reason)
+            self.assertEqual(0, claude_called["n"])  # Stopped BEFORE launching paid failover retry!
+
+            # B3-15: LoopController.start() on existing saved v1 dir fails WITHOUT creating lease.json or .lock!
+            v1_dir = tmp / "saved_v1_dir"
+            v1_dir.mkdir()
+            (v1_dir / "state.json").write_text(
+                json.dumps({"status": "TASK_COMPLETE", "brief": "old"}), encoding="utf-8"
+            )
+            ctrl_v1 = lp.LoopController(run_dir=v1_dir, registry=reg, config=cfg)
+            with self.assertRaises(lp.StateTransitionError):
+                ctrl_v1.start(project_root=bp_repo, task="Overwrite v1", mode="plan_only")
+            self.assertEqual(["state.json"], sorted(p.name for p in v1_dir.iterdir()))
 
 
 if __name__ == "__main__":

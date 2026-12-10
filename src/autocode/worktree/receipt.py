@@ -72,6 +72,7 @@ class PRReceipt:
     changed_files: tuple[str, ...]
     usage_by_role: Mapping[str, Mapping[str, int | float | None]]
     waived_gaps: tuple[GapWaiver, ...] = ()
+    verified_workspace: str = ""
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -207,6 +208,7 @@ def build_pr_receipt(
         changed_files=tuple(sorted(set(changed_files))),
         usage_by_role={role: dict(stats) for role, stats in (usage_by_role or {}).items()},
         waived_gaps=validated_waivers,
+        verified_workspace=str(Path(workspace).resolve()),
     )
 
 

@@ -591,6 +591,85 @@ class PRReceiptVerificationTests(unittest.TestCase):
             self.assertIn("tools/real_code.py", porcelain)
             self.assertNotIn("tools/generated/worktrees", porcelain)
 
+            # === B3-06 & B3-07: positive AutoCode ownership, dirty/active checks, & atomic archive preservation ===
+            custom_wt_root = tmp / "custom_wts"
+            custom_wt_root.mkdir()
+            # Ordinary user linked worktree (not created by AutoCode) under custom root MUST NOT be listed or deleted!
+            user_wt = custom_wt_root / "user-branch-wt"
+            wt.run_git(repo, ("worktree", "add", "--detach", str(user_wt), base_sha))
+            self.assertEqual([], wt.list_task_worktrees(repo, worktrees_root=custom_wt_root))
+            with self.assertRaisesRegex(wt.WorktreeError, "non-AutoCode"):
+                wt.validate_clean_worktree_target(repo, user_wt, worktrees_root=custom_wt_root)
+            with self.assertRaisesRegex(wt.WorktreeError, "non-AutoCode"):
+                wt.remove_task_worktree(repo, user_wt, worktrees_root=custom_wt_root)
+            self.assertTrue(user_wt.is_dir())
+
+            # Real AutoCode worktree under custom root IS positively owned via git-dir marker!
+            auto_wt = wt.create_task_worktree(repo, "Managed custom task", worktrees_root=custom_wt_root)
+            self.assertEqual(
+                [auto_wt.slug], [i.slug for i in wt.list_task_worktrees(repo, worktrees_root=custom_wt_root)]
+            )
+            # Active lease workspace MUST be refused even with allow_dirty=True!
+            with self.assertRaisesRegex(wt.WorktreeError, "live worker lease"):
+                wt.validate_clean_worktree_target(
+                    repo,
+                    auto_wt.worktree_path,
+                    worktrees_root=custom_wt_root,
+                    active_run_workspaces=[auto_wt.worktree_path],
+                    allow_dirty=True,
+                )
+            # Dirty worktree MUST be refused unless allow_dirty=True!
+            (auto_wt.worktree_path / "dirty.txt").write_text("unsaved\n", encoding="utf-8")
+            with self.assertRaisesRegex(wt.WorktreeError, "dirty worktree"):
+                wt.validate_clean_worktree_target(
+                    repo, auto_wt.worktree_path, worktrees_root=custom_wt_root, allow_dirty=False
+                )
+            # B3-07: archive_dir inside target MUST be refused!
+            with self.assertRaisesRegex(wt.WorktreeError, "archive_dir inside worktree"):
+                wt.remove_task_worktree(
+                    repo,
+                    auto_wt.worktree_path,
+                    worktrees_root=custom_wt_root,
+                    archive_dir=auto_wt.worktree_path / "arch",
+                    allow_dirty=True,
+                )
+            # B3-07: Existing archive is preserved if copytree fails!
+            arch_root = tmp / "safe_arch"
+            existing_arch = arch_root / auto_wt.slug
+            existing_arch.mkdir(parents=True)
+            (existing_arch / "prior.txt").write_text("keep-me\n", encoding="utf-8")
+            meta = auto_wt.worktree_path / ".autocode"
+            meta.mkdir(exist_ok=True)
+            (meta / "new.txt").write_text("fresh\n", encoding="utf-8")
+            # Force copytree failure via monkeypatch and verify prior archive stays intact!
+            import shutil as _shutil
+
+            orig_copytree = _shutil.copytree
+
+            def _boom(*_a: object, **_kw: object) -> object:
+                raise OSError("simulated disk full")
+
+            _shutil.copytree = _boom  # type: ignore[assignment]
+            try:
+                with self.assertRaises(OSError):
+                    wt.remove_task_worktree(
+                        repo,
+                        auto_wt.worktree_path,
+                        worktrees_root=custom_wt_root,
+                        archive_dir=arch_root,
+                        allow_dirty=True,
+                    )
+            finally:
+                _shutil.copytree = orig_copytree  # type: ignore[assignment]
+            self.assertEqual("keep-me\n", (existing_arch / "prior.txt").read_text(encoding="utf-8"))
+            self.assertTrue(auto_wt.worktree_path.is_dir())
+            # Succeeding archival atomically replaces prior archive and removes the worktree cleanly!
+            wt.remove_task_worktree(
+                repo, auto_wt.worktree_path, worktrees_root=custom_wt_root, archive_dir=arch_root, allow_dirty=True
+            )
+            self.assertEqual("fresh\n", (existing_arch / "new.txt").read_text(encoding="utf-8"))
+            self.assertFalse(auto_wt.worktree_path.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

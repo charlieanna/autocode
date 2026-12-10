@@ -21,17 +21,18 @@ T = TypeVar("T")
 
 @dataclass(frozen=True, slots=True)
 class PollResult(Generic[T]):
-    """One completed background read result."""
+    """One completed background read result tagged with its target generation."""
 
     key: str
     value: T | None
     error: str
     duration_seconds: float
     completed_at: float
+    generation: int = 0
 
 
 class BoundedStatusPoller(Generic[T]):
-    """Daemon-thread background poller with bounded concurrency and adaptive rest intervals."""
+    """Daemon-thread background poller with per-lifetime stop tokens, generation tags, and adaptive rest."""
 
     def __init__(
         self,
@@ -44,16 +45,24 @@ class BoundedStatusPoller(Generic[T]):
         self._interval = max(0.05, interval_seconds)
         self._rest_multiplier = max(0.0, rest_multiplier)
         self._results: queue.Queue[PollResult[T]] = queue.Queue()
-        self._stop = threading.Event()
+        self._stop_event: threading.Event | None = None
         self._wake = threading.Event()
         self._lock = threading.Lock()
         self._keys: list[str] = []
         self._next_due: dict[str, float] = {}
+        self._generation: int = 0
         self._thread: threading.Thread | None = None
 
-    def set_targets(self, keys: list[str], *, immediate: bool = False) -> None:
+    @property
+    def generation(self) -> int:
+        with self._lock:
+            return self._generation
+
+    def set_targets(self, keys: list[str], *, immediate: bool = False) -> int:
         now = time.monotonic()
         with self._lock:
+            self._generation += 1
+            gen = self._generation
             self._keys = list(dict.fromkeys(keys))
             for k in self._keys:
                 if immediate or k not in self._next_due:
@@ -63,6 +72,7 @@ class BoundedStatusPoller(Generic[T]):
                     self._next_due.pop(stale, None)
         if immediate:
             self._wake.set()
+        return gen
 
     def request_refresh(self) -> None:
         now = time.monotonic()
@@ -71,8 +81,9 @@ class BoundedStatusPoller(Generic[T]):
                 self._next_due[k] = now
         self._wake.set()
 
-    def poll_once(self, key: str) -> PollResult[T]:
+    def poll_once(self, key: str, *, generation: int | None = None) -> PollResult[T]:
         """Synchronously execute one bounded read for ``key`` and return ``PollResult``."""
+        gen = self.generation if generation is None else generation
         t0 = time.monotonic()
         try:
             val = self._reader(key)
@@ -81,24 +92,29 @@ class BoundedStatusPoller(Generic[T]):
             val = None
             err = str(exc)
         dur = round(time.monotonic() - t0, 4)
-        return PollResult(key=key, value=val, error=err, duration_seconds=dur, completed_at=time.time())
+        return PollResult(key=key, value=val, error=err, duration_seconds=dur, completed_at=time.time(), generation=gen)
 
     def drain(self) -> list[PollResult[T]]:
-        """Non-blocking drain of all completed background poll results."""
+        """Non-blocking drain returning ONLY results matching the active target generation."""
+        current_gen = self.generation
         items: list[PollResult[T]] = []
         while True:
             try:
-                items.append(self._results.get_nowait())
+                item = self._results.get_nowait()
             except queue.Empty:
                 break
+            if item.generation == current_gen:
+                items.append(item)
         return items
 
-    def _loop(self) -> None:
-        while not self._stop.is_set():
+    def _loop(self, stop_event: threading.Event) -> None:
+        while not stop_event.is_set():
             now = time.monotonic()
             due_key: str | None = None
+            cur_gen = 0
             sleep_for = self._interval
             with self._lock:
+                cur_gen = self._generation
                 for key in self._keys:
                     due = self._next_due.get(key, now)
                     if due <= now:
@@ -109,23 +125,36 @@ class BoundedStatusPoller(Generic[T]):
                 self._wake.wait(timeout=sleep_for)
                 self._wake.clear()
                 continue
-            res = self.poll_once(due_key)
-            self._results.put(res)
+            res = self.poll_once(due_key, generation=cur_gen)
+            if not stop_event.is_set():
+                self._results.put(res)
             rest = max(self._interval, res.duration_seconds * self._rest_multiplier)
             with self._lock:
-                if due_key in self._next_due:
+                if due_key in self._next_due and not stop_event.is_set():
                     self._next_due[due_key] = time.monotonic() + rest
 
     def start(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._loop, name="autocode-board-poller", daemon=True)
-        self._thread.start()
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            stop_ev = threading.Event()
+            self._stop_event = stop_ev
+            self._thread = threading.Thread(
+                target=self._loop, args=(stop_ev,), name="autocode-board-poller", daemon=True
+            )
+            self._thread.start()
 
     def stop(self) -> None:
-        self._stop.set()
+        with self._lock:
+            stop_ev = self._stop_event
+            thread = self._thread
+        if stop_ev is not None:
+            stop_ev.set()
         self._wake.set()
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
-            self._thread = None
+        if thread is not None:
+            thread.join(timeout=2.0)
+            if not thread.is_alive():
+                with self._lock:
+                    if self._thread is thread:
+                        self._thread = None
+                        self._stop_event = None
