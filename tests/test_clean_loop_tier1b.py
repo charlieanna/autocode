@@ -502,6 +502,11 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
                 marker = "OR produce a blocking finding with a concrete failing_input so Builder adds a test):\n"
                 tail = req.prompt.split(marker, 1)[1].split("\n\nGIT DIFF:", 1)[0]
                 gaps = json.loads(tail)
+                # Regression check: test files MUST NEVER be mutated or placed in SurvivingMutantMap!
+                self.assertTrue(
+                    all(not str(g.get("path", "")).startswith("tests/") for g in gaps),
+                    f"Test file leaked into SurvivingMutantMap: {gaps}",
+                )
                 waivers = [
                     {"gap_id": g["gap_id"], "blob_sha256": g["blob_sha256"], "reason": "equivalent boundary"}
                     for g in gaps
@@ -757,6 +762,10 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
                 marker = "OR produce a blocking finding with a concrete failing_input so Builder adds a test):\n"
                 tail = req.prompt.split(marker, 1)[1].split("\n\nGIT DIFF:", 1)[0]
                 gaps = json.loads(tail)
+                self.assertTrue(
+                    all(not str(g.get("path", "")).startswith("tests/") for g in gaps),
+                    f"Test file leaked into SurvivingMutantMap: {gaps}",
+                )
                 waivers = [
                     {"gap_id": g["gap_id"], "blob_sha256": g["blob_sha256"], "reason": "boundary covered"} for g in gaps
                 ]

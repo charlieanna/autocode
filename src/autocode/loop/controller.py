@@ -314,12 +314,12 @@ def run_unified_proof(
                 )
                 base_with_cand_receipt = _to_command_receipt(bc_raw, fw.suite)
 
-            # Diff coverage & bounded changed-line mutation when candidate suite passes!
-            if cand_receipt.completed and cand_receipt.exit_code == 0 and diff_cls.code_files:
+            # Diff coverage & bounded changed-line mutation strictly on product files (never mutate test files!).
+            if cand_receipt.completed and cand_receipt.exit_code == 0 and diff_cls.product_files:
                 file_hunks = [
                     item
                     for item in diff_coverage.hunks(diff_summary.unified_diff)
-                    if item["path"] in diff_cls.code_files
+                    if item["path"] in diff_cls.product_files
                 ]
                 cov_spec = diff_coverage.prepare(fw, fw.suite, replays.candidate, ev_dir / "coverage")
                 if cov_spec is not None and file_hunks:
