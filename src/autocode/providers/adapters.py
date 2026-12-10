@@ -66,10 +66,40 @@ from .protocol import (
 
 _QUOTA_ERROR_RE = re.compile(
     r"(?:usage limit|rate limit|quota exceeded|weekly cap|out of quota|too many requests|"
-    r"http[/\s]*429\b|status(?:\s+code)?\s*[:=]?\s*429\b|error(?:\s+code)?\s*[:=]?\s*429\b|\b429\s+too\s+many|"
+    r"http[/\s]*429\b|(?:status|error|code)(?:\s+code)?\s*[:=]\s*429\b|error\s+429\b|\b429\s+too\s+many|"
     r"resource_exhausted|hit your limit|credit balance|insufficient_quota)",
     re.IGNORECASE,
 )
+_AUTH_ERROR_RE = re.compile(
+    r"(?:not signed in|not logged in|signed out|login required|re-?authenticate|authentication_?error|"
+    r"authentication failed|invalid_grant|token expired|expired token|no connected login|"
+    r"unauthorized|http[/\s]*401\b|(?:status|error|code)(?:\s+code)?\s*[:=]\s*401\b|error\s+401\b)",
+    re.IGNORECASE,
+)
+_READONLY_BASH_MUTATION_DENIALS: dict[str, str] = {
+    "rm *": "deny",
+    "mv *": "deny",
+    "cp *": "deny",
+    "tee *": "deny",
+    "chmod *": "deny",
+    "chown *": "deny",
+    "mkdir *": "deny",
+    "rmdir *": "deny",
+    "touch *": "deny",
+    "truncate *": "deny",
+    "dd *": "deny",
+    "sed -i*": "deny",
+    "perl -i*": "deny",
+    "git add*": "deny",
+    "git apply*": "deny",
+    "git checkout*": "deny",
+    "git clean*": "deny",
+    "git mv*": "deny",
+    "git reset*": "deny",
+    "git restore*": "deny",
+    "git rm*": "deny",
+    "git stash*": "deny",
+}
 _AUTH_LIST_ROW_RE = re.compile(r"^\s*[●•]\s+(.+?)\s+(\S+)\s*$", re.MULTILINE)
 _AGY_GEMINI_MODEL_RE = re.compile(r"^gemini-(\d+(?:\.\d+)*)-([a-z0-9._-]+)$")
 _AGY_EFFORT_SUFFIX_RE = re.compile(r"^(.+)-(low|medium|high|xhigh|max)$")
@@ -187,6 +217,52 @@ def _sha256_json(payload: object) -> str:
 def is_quota_failure(text: str) -> bool:
     """True when CLI output or error text signals a provider quota or rate-limit stop."""
     return bool(_QUOTA_ERROR_RE.search(text or ""))
+
+
+def is_auth_failure(text: str) -> bool:
+    """True when CLI output or error text signals an expired or missing provider login."""
+    return bool(_AUTH_ERROR_RE.search(text or ""))
+
+
+def _format_stream_error(err: object, *, fallback: str = "") -> str:
+    """Preserve structured error code/status/type alongside message so quota/auth codes are never lost."""
+    if isinstance(err, dict):
+        parts: list[str] = []
+        code = err.get("code")
+        if code is not None and not isinstance(code, bool) and str(code).strip():
+            parts.append(f"code={code}")
+        status = err.get("status")
+        if isinstance(status, str) and status.strip():
+            parts.append(f"status={status.strip()}")
+        err_type = err.get("type")
+        if isinstance(err_type, str) and err_type.strip():
+            parts.append(f"type={err_type.strip()}")
+        msg = err.get("message")
+        if isinstance(msg, str) and msg.strip():
+            parts.append(msg.strip())
+        nested = err.get("error")
+        if nested and not parts:
+            return _format_stream_error(nested, fallback=fallback)
+        if parts:
+            return " ".join(parts)
+        return json.dumps(err, sort_keys=True)
+    if err:
+        return str(err).strip()
+    return fallback
+
+
+def _merge_stream_error(existing: str, candidate: str) -> str:
+    """Keep an earlier quota/auth terminal error from being erased by a later generic error."""
+    cand = candidate.strip()
+    if not cand:
+        return existing
+    if (
+        existing
+        and (is_quota_failure(existing) or is_auth_failure(existing))
+        and not (is_quota_failure(cand) or is_auth_failure(cand))
+    ):
+        return existing
+    return cand
 
 
 def _non_neg_int(value: object) -> int | None:
@@ -424,14 +500,12 @@ def extract_stream_outcome(text: str) -> tuple[str, str]:
             status = str(res.get("status") or "").strip().lower()
             err = res.get("error")
             if status and status not in ("success", "ok", "completed"):
-                if isinstance(err, dict):
-                    stream_error = str(err.get("message") or err)
-                elif err:
-                    stream_error = str(err)
-                else:
-                    stream_error = f"Antigravity CLI turn ended with status={status!r}"
+                stream_error = _merge_stream_error(
+                    stream_error,
+                    _format_stream_error(err, fallback=f"Antigravity CLI turn ended with status={status!r}"),
+                )
             elif err:
-                stream_error = str(err.get("message") if isinstance(err, dict) else err)
+                stream_error = _merge_stream_error(stream_error, _format_stream_error(err))
             structured = res.get("structured_output")
             if isinstance(structured, dict):
                 final_text = json.dumps(structured, indent=2, sort_keys=True)
@@ -439,13 +513,11 @@ def extract_stream_outcome(text: str) -> tuple[str, str]:
                 final_text = res["response"].strip()
             continue
         if ev == "error":
-            err = obj.get("error") or obj.get("message")
-            if isinstance(err, dict):
-                stream_error = str(err.get("message") or err)
-            elif err:
-                stream_error = str(err)
-            else:
-                stream_error = "Antigravity CLI stream error"
+            err = obj.get("error") if obj.get("error") is not None else obj.get("message")
+            stream_error = _merge_stream_error(
+                stream_error,
+                _format_stream_error(err, fallback="Antigravity CLI stream error"),
+            )
             continue
 
         kind = obj.get("type")
@@ -455,17 +527,14 @@ def extract_stream_outcome(text: str) -> tuple[str, str]:
             if item.get("type") == "agent_message" and isinstance(item.get("text"), str):
                 final_text = item["text"].strip()
         elif kind == "turn.failed":
-            err = obj.get("error")
-            if isinstance(err, dict):
-                stream_error = str(err.get("message") or err)
-            elif err:
-                stream_error = str(err)
-            else:
-                stream_error = "turn.failed"
+            stream_error = _merge_stream_error(
+                stream_error, _format_stream_error(obj.get("error"), fallback="turn.failed")
+            )
         elif kind == "error":
-            err_msg = obj.get("message") or obj.get("error")
-            if err_msg:
-                stream_error = str(err_msg)
+            raw_err: object = obj.get("error")
+            if raw_err is None:
+                raw_err = {k: v for k, v in obj.items() if k in ("code", "status", "type", "message") and v is not None}
+            stream_error = _merge_stream_error(stream_error, _format_stream_error(raw_err, fallback="provider error"))
         # Clear pre-tool commentary buffers so multi-step narration never bleeds into final output.
         elif kind in ("tool_use", "tool_call"):
             gemini_chunks.clear()
@@ -473,7 +542,10 @@ def extract_stream_outcome(text: str) -> tuple[str, str]:
         # Claude Code (`type == "result"` with `structured_output` or `result`).
         elif kind == "result":
             if obj.get("is_error") is True:
-                stream_error = str(obj.get("result") or obj.get("error") or "provider error")
+                err_src = obj.get("error") if obj.get("error") is not None else obj.get("result")
+                stream_error = _merge_stream_error(
+                    stream_error, _format_stream_error(err_src, fallback="provider error")
+                )
             structured = obj.get("structured_output")
             if isinstance(structured, dict):
                 final_text = json.dumps(structured, indent=2, sort_keys=True)
@@ -481,8 +553,9 @@ def extract_stream_outcome(text: str) -> tuple[str, str]:
                 final_text = obj["result"].strip()
             status = str(obj.get("status") or "").strip().lower()
             if status and status not in ("success", "ok", "completed"):
-                err = obj.get("error")
-                stream_error = str(err.get("message") if isinstance(err, dict) else (err or status))
+                stream_error = _merge_stream_error(
+                    stream_error, _format_stream_error(obj.get("error"), fallback=status)
+                )
         # Gemini CLI (`type == "message"`, `role == "assistant"`).
         elif kind == "message" and obj.get("role") == "assistant" and isinstance(obj.get("content"), str):
             gemini_chunks.append(obj["content"])
@@ -493,8 +566,7 @@ def extract_stream_outcome(text: str) -> tuple[str, str]:
                 opencode_chunks.append(txt)
         # Bare top-level error JSON object without `event` or `type` discriminator.
         elif not ev and not kind and obj.get("error"):
-            err = obj["error"]
-            stream_error = str(err.get("message") if isinstance(err, dict) else err)
+            stream_error = _merge_stream_error(stream_error, _format_stream_error(obj["error"]))
 
     if not final_text:
         if agy_deltas:
@@ -646,6 +718,10 @@ class CLIBackendBase:
         if request.report_path is not None:
             check_safe_report_path(request.workspace, request.report_path)
         self.check_route(request.role, request.route, request.workspace)
+        # Remove any stale report from an earlier attempt before launching so a silent 0-exit
+        # turn can NEVER recycle an earlier run's approval payload (audit finding B2-26).
+        if request.report_path is not None and request.report_path.is_file():
+            request.report_path.unlink()
         with tempfile.TemporaryDirectory(prefix=f"autocode-{self.name}-") as tmp_str:
             cmd = self._prepare_execution(request, Path(tmp_str))
             receipt = run_managed_command(
@@ -676,19 +752,25 @@ class CLIBackendBase:
         elif stream_error:
             exit_code = 1
             error_msg = stream_error
-        # A successful turn (exit_code == 0 with no stream error) is NEVER a quota failure.
-        # On failure, inspect only structured stream errors, stderr, and non-JSON stdout lines
-        # so JSONL tool/file payloads or token counts (e.g. "output_tokens": 429) never false-trigger.
-        quota_hit = False
-        if exit_code != 0 and not receipt.timed_out:
-            quota_surface = "\n".join(part for part in (stream_error, clean_stderr, *non_json_stdout_lines) if part)
-            quota_hit = is_quota_failure(quota_surface)
         if request.report_path is not None and exit_code == 0 and not request.report_path.is_file() and final_text:
             _write_atomic_text(request.report_path, final_text)
         report_exists = request.report_path is not None and request.report_path.is_file()
         if not final_text and report_exists and request.report_path is not None:
             with contextlib.suppress(OSError):
                 final_text = request.report_path.read_text(encoding="utf-8").strip()
+        # A structured-output turn that exits 0 without producing any output fails closed.
+        if exit_code == 0 and request.schema_path is not None and not final_text.strip():
+            exit_code = 1
+            error_msg = f"{self.label} exited 0 without producing required structured output"
+        # A successful turn (exit_code == 0 with no stream error) is NEVER a quota or auth failure.
+        # On failure, inspect only structured stream errors, stderr, and non-JSON stdout lines
+        # so JSONL tool/file payloads or token counts (e.g. "output_tokens": 429) never false-trigger.
+        quota_hit = False
+        auth_hit = False
+        if exit_code != 0 and not receipt.timed_out:
+            error_surface = "\n".join(part for part in (stream_error, clean_stderr, *non_json_stdout_lines) if part)
+            quota_hit = is_quota_failure(error_surface)
+            auth_hit = (not quota_hit) and is_auth_failure(error_surface)
         return RunResult(
             exit_code=exit_code,
             report_path=request.report_path if report_exists else None,
@@ -697,6 +779,7 @@ class CLIBackendBase:
             cached_tokens=cache_tok,
             cost_usd=cost,
             quota_exceeded=quota_hit,
+            auth_failed=auth_hit,
             error_message=error_msg,
             final_text=final_text,
         )
@@ -1398,6 +1481,8 @@ class OpenCodeBackend(CLIBackendBase):
             **bash_publish_denials(),
             **{f"{cmd}*": "deny" for cmd in DENY_GIT_HISTORY_COMMANDS},
         }
+        if request.readonly:
+            bash_rules.update(_READONLY_BASH_MUTATION_DENIALS)
         perms: dict[str, object] = {"bash": bash_rules}
         if request.readonly:
             perms.update({"edit": "deny", "write": "deny", "patch": "deny"})
@@ -1535,6 +1620,8 @@ class KiloBackend(CLIBackendBase):
             **bash_publish_denials(),
             **{f"{cmd}*": "deny" for cmd in DENY_GIT_HISTORY_COMMANDS},
         }
+        if request.readonly:
+            bash_rules.update(_READONLY_BASH_MUTATION_DENIALS)
         perms: dict[str, object] = {"bash": bash_rules}
         if request.readonly:
             perms.update({"edit": "deny", "write": "deny", "patch": "deny"})

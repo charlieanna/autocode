@@ -179,6 +179,7 @@ class RunResult:
     cached_tokens: int = 0
     cost_usd: float | None = None
     quota_exceeded: bool = False
+    auth_failed: bool = False
     error_message: str = ""
     final_text: str = ""
 

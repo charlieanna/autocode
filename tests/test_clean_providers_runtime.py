@@ -445,6 +445,16 @@ if scenario == "stream_error_quota":
 if scenario == "stderr_http_429":
     print("HTTP 429 Too Many Requests", file=sys.stderr)
     sys.exit(1)
+if scenario == "structured_code_429_followed_by_generic":
+    print(json.dumps({"event": "error", "error": {"code": 429, "message": "Request failed"}}))
+    print(json.dumps({"event": "result", "result": {"status": "error", "error": {"message": "turn aborted"}}}))
+    sys.exit(1)
+if scenario == "structured_auth_401":
+    print(json.dumps({"type": "error", "error": {"code": 401, "type": "authentication_error", "message": "Token expired"}}))
+    sys.exit(1)
+if scenario == "silent_zero_exit":
+    print(json.dumps({"event": "result", "result": {"status": "success", "usage": {"input_tokens": 10, "output_tokens": 0}}}))
+    sys.exit(0)
 print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 90, "output_tokens": 30}, "argv": args}))
 """,
         )
@@ -1160,6 +1170,54 @@ print(json.dumps({"type": "step_finish", "usage": {"input_tokens": 60, "output_t
         self.assertEqual("1", p.OpenCodeBackend(env=self.base_env)._execution_env(oc_req)["PYTHONDONTWRITEBYTECODE"])
         kilo_req = p.RunRequest("builder", p.RouteSpec("kilocode", "alibaba-token-plan/qwen3.8-max"), self.ws, "hi")
         self.assertEqual("1", p.KiloBackend(env=self.base_env)._execution_env(kilo_req)["PYTHONDONTWRITEBYTECODE"])
+
+        # 6. Audit B2-26: Stale report_path from an earlier run is unlinked before launch; silent 0-exit fails closed!
+        stale_report = self.root / "stale-verifier-report.json"
+        stale_report.write_text(json.dumps({"approved": True, "summary": "OLD APPROVAL"}), encoding="utf-8")
+        schema_file = self.root / "audit-schema.json"
+        schema_file.write_text(json.dumps({"type": "object", "properties": {}}), encoding="utf-8")
+        agy_silent = p.AgyBackend(env={**self.base_env, "SHIM_AGY_SCENARIO": "silent_zero_exit"})
+        res_silent = agy_silent.run(
+            p.RunRequest(
+                role="verifier",
+                route=p.RouteSpec("agy", "gemini-4-carbon", "medium"),
+                workspace=self.ws,
+                prompt="verify",
+                schema_path=schema_file,
+                report_path=stale_report,
+                readonly=True,
+            )
+        )
+        self.assertEqual(1, res_silent.exit_code)
+        self.assertEqual("", res_silent.final_text)
+        self.assertFalse(stale_report.exists())
+
+        # 7. Audit B2-27: Structured code=429 preserved across trailing generic error; structured 401 -> auth_failed=True.
+        agy_c429 = p.AgyBackend(env={**self.base_env, "SHIM_AGY_SCENARIO": "structured_code_429_followed_by_generic"})
+        res_c429 = agy_c429.run(req)
+        self.assertTrue(res_c429.quota_exceeded)
+        self.assertFalse(res_c429.auth_failed)
+
+        agy_a401 = p.AgyBackend(env={**self.base_env, "SHIM_AGY_SCENARIO": "structured_auth_401"})
+        res_a401 = agy_a401.run(req)
+        self.assertFalse(res_a401.quota_exceeded)
+        self.assertTrue(res_a401.auth_failed)
+
+        # 8. Audit B2-18: Read-only OpenCode and Kilo deny destructive shell mutation commands.
+        oc_ro_req = p.RunRequest(
+            "verifier", p.RouteSpec("opencode", "zai-coding-plan/glm-5.3"), self.ws, "hi", readonly=True
+        )
+        oc_ro_cfg = json.loads(
+            p.OpenCodeBackend(env=self.base_env)._execution_env(oc_ro_req)["OPENCODE_CONFIG_CONTENT"]
+        )
+        self.assertEqual("deny", oc_ro_cfg["permission"]["bash"]["rm *"])
+        self.assertEqual("deny", oc_ro_cfg["permission"]["bash"]["git apply*"])
+        kilo_ro_req = p.RunRequest(
+            "verifier", p.RouteSpec("kilocode", "alibaba-token-plan/qwen3.8-max"), self.ws, "hi", readonly=True
+        )
+        kilo_ro_cfg = json.loads(p.KiloBackend(env=self.base_env)._execution_env(kilo_ro_req)["KILO_CONFIG_CONTENT"])
+        self.assertEqual("deny", kilo_ro_cfg["permission"]["bash"]["rm *"])
+        self.assertEqual("deny", kilo_ro_cfg["permission"]["bash"]["git checkout*"])
 
 
 if __name__ == "__main__":
