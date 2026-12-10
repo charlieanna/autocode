@@ -295,8 +295,32 @@ def save_plan(run_dir: Path, plan: CanonicalPlan, *, approved: bool = False) -> 
     return rev_path
 
 
-def load_plan(run_dir: Path, *, revision: int | None = None, approved: bool = False) -> CanonicalPlan:
-    """Load a saved ``CanonicalPlan`` (either ``approved.json`` or ``r{revision}.json``)."""
+def save_requirements_handoff(run_dir: Path, handoff: RequirementsHandoff) -> Path:
+    """Persist validated ``RequirementsHandoff`` inside ``run_dir`` for crash-safe planning recovery."""
+    path = Path(run_dir).resolve() / "requirements.json"
+    _atomic_write_json(path, asdict(handoff))
+    return path
+
+
+def load_saved_requirements(run_dir: Path) -> RequirementsHandoff | None:
+    """Reload a previously persisted ``RequirementsHandoff`` if present."""
+    path = Path(run_dir).resolve() / "requirements.json"
+    if not path.is_file():
+        return None
+    try:
+        return load_requirements_handoff(path)
+    except (OSError, ValueError, PlanError):
+        return None
+
+
+def load_plan(
+    run_dir: Path,
+    *,
+    revision: int | None = None,
+    approved: bool = False,
+    expected_token: str | None = None,
+) -> CanonicalPlan:
+    """Load a saved ``CanonicalPlan`` and verify mandatory envelope & expected approval tokens."""
     plans_dir = Path(run_dir).resolve() / "plans"
     if approved:
         target = plans_dir / "approved.json"
@@ -316,9 +340,16 @@ def load_plan(run_dir: Path, *, revision: int | None = None, approved: bool = Fa
     if not isinstance(raw, Mapping) or not isinstance(raw.get("plan"), Mapping):
         raise PlanError(f"invalid saved plan envelope: {target}")
     plan = plan_from_dict(raw["plan"])
-    stored_token = str(raw.get("approval_token") or "")
-    if stored_token and not hmac.compare_digest(plan.approval_token(), stored_token):
+    stored_token = str(raw.get("approval_token") or "").strip()
+    if not stored_token:
+        raise PlanError(f"saved plan file missing required approval_token: {target}")
+    actual_token = plan.approval_token()
+    if not hmac.compare_digest(actual_token, stored_token):
         raise PlanError(f"saved plan file tampered (token mismatch): {target}")
+    if expected_token is not None and not hmac.compare_digest(actual_token, expected_token.strip()):
+        raise PlanError(
+            f"saved plan token mismatch against recorded approval (expected {expected_token!r}, got {actual_token!r})"
+        )
     return plan
 
 

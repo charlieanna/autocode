@@ -23,7 +23,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from .lease import WorkerLease, verify_lease
+from .lease import WorkerLease, run_dir_lock, verify_lease
 from .plan import MAX_PLAN_REVIEW_CALLS, ReviewConcern, deserialize_concerns, serialize_concerns
 
 RunStatus = Literal["RUNNING", "NEEDS_INPUT", "DONE", "STOPPED"]
@@ -113,13 +113,17 @@ class RunState:
     base_patch_sha256: str | None = None
     plan_revision: int = 0
     plan_review_calls: int = 0
+    last_reviewed_revision: int = 0
+    pending_approval_token: str | None = None
     approved_plan_token: str | None = None
     needs_input_kind: NeedsInputKind | None = None
     pending_questions: tuple[str, ...] = ()
     open_review_concerns: tuple[ReviewConcern, ...] = ()
     milestone_index: int = 0
+    completed_milestones: tuple[str, ...] = ()
     repair_round: int = 0
     max_repair_rounds: int = 2
+    pending_repair_feedback: str = ""
     verified_tree_sha256: str | None = None
     delivered_commit_sha: str | None = None
     stop_reason: StopReason | None = None
@@ -127,8 +131,11 @@ class RunState:
     recovery_command: str = ""
     primary_backend: str = ""
     primary_model: str = ""
+    primary_effort: str = ""
     verifier_backend: str = ""
     verifier_model: str = ""
+    verifier_effort: str = ""
+    max_cost_usd: float | None = None
     spent_backends: tuple[str, ...] = ()
     usage_by_role: Mapping[str, RoleUsage] = field(default_factory=dict)
     lease_epoch: int = 0
@@ -154,6 +161,8 @@ class RunState:
             if self.mode != "plan_only" and not self.verified_tree_sha256:
                 raise StateTransitionError(f"{self.mode} DONE requires verified_tree_sha256")
         if previous is not None:
+            if previous.status == "DONE" and self.status != "DONE":
+                raise StateTransitionError(f"completed DONE run cannot transition to {self.status!r}")
             if self.plan_review_calls < previous.plan_review_calls:
                 raise StateTransitionError(
                     f"plan_review_calls cannot decrease or reset ({previous.plan_review_calls} -> {self.plan_review_calls})"
@@ -189,6 +198,10 @@ def state_from_dict(data: Mapping[str, Any]) -> RunState:
     concerns = deserialize_concerns(raw_concerns) if isinstance(raw_concerns, list) else ()
     raw_max_repairs = data.get("max_repair_rounds")
     max_repair_rounds = 2 if raw_max_repairs is None else int(raw_max_repairs)
+    raw_max_cost = data.get("max_cost_usd")
+    max_cost = (
+        float(raw_max_cost) if isinstance(raw_max_cost, (int, float)) and type(raw_max_cost) is not bool else None
+    )
     return RunState(
         schema_version=int(data.get("schema_version") or 2),
         run_id=str(data["run_id"]),
@@ -203,13 +216,17 @@ def state_from_dict(data: Mapping[str, Any]) -> RunState:
         base_patch_sha256=str(data["base_patch_sha256"]) if data.get("base_patch_sha256") else None,
         plan_revision=int(data.get("plan_revision") or 0),
         plan_review_calls=int(data.get("plan_review_calls") or 0),
+        last_reviewed_revision=int(data.get("last_reviewed_revision") or 0),
+        pending_approval_token=str(data["pending_approval_token"]) if data.get("pending_approval_token") else None,
         approved_plan_token=str(data["approved_plan_token"]) if data.get("approved_plan_token") else None,
         needs_input_kind=data.get("needs_input_kind"),
         pending_questions=tuple(str(q) for q in (data.get("pending_questions") or ())),
         open_review_concerns=concerns,
         milestone_index=int(data.get("milestone_index") or 0),
+        completed_milestones=tuple(str(m) for m in (data.get("completed_milestones") or ())),
         repair_round=int(data.get("repair_round") or 0),
         max_repair_rounds=max_repair_rounds,
+        pending_repair_feedback=str(data.get("pending_repair_feedback") or ""),
         verified_tree_sha256=str(data["verified_tree_sha256"]) if data.get("verified_tree_sha256") else None,
         delivered_commit_sha=str(data["delivered_commit_sha"]) if data.get("delivered_commit_sha") else None,
         stop_reason=data.get("stop_reason"),
@@ -217,8 +234,11 @@ def state_from_dict(data: Mapping[str, Any]) -> RunState:
         recovery_command=str(data.get("recovery_command") or ""),
         primary_backend=str(data.get("primary_backend") or ""),
         primary_model=str(data.get("primary_model") or ""),
+        primary_effort=str(data.get("primary_effort") or ""),
         verifier_backend=str(data.get("verifier_backend") or ""),
         verifier_model=str(data.get("verifier_model") or ""),
+        verifier_effort=str(data.get("verifier_effort") or ""),
+        max_cost_usd=max_cost,
         spent_backends=tuple(str(b) for b in (data.get("spent_backends") or ())),
         usage_by_role=usage_map,
         lease_epoch=int(data.get("lease_epoch") or 0),
@@ -249,44 +269,45 @@ class StateStore:
         return state_from_dict(raw)
 
     def save(self, state: RunState, *, event: str, detail: Mapping[str, Any] | None = None) -> RunState:
-        """Atomically persist ``state`` after validating invariants and lease fencing."""
-        if self._lease is not None:
-            verify_lease(self.run_dir, self._lease)
-        previous = self.load() if self.exists() else None
-        now = time.time()
-        stamped = RunState(
-            **{
-                **{k: getattr(state, k) for k in RunState.__slots__},
-                "created_at": state.created_at or (previous.created_at if previous else now),
-                "updated_at": now,
-                "lease_epoch": self._lease.lease_epoch if self._lease is not None else state.lease_epoch,
-            }
-        )
-        stamped.validate(previous=previous)
+        """Atomically persist ``state`` serialized under ``run_dir_lock`` with lease fencing."""
+        with run_dir_lock(self.run_dir):
+            if self._lease is not None:
+                verify_lease(self.run_dir, self._lease)
+            previous = self.load() if self.exists() else None
+            now = time.time()
+            stamped = RunState(
+                **{
+                    **{k: getattr(state, k) for k in RunState.__slots__},
+                    "created_at": state.created_at or (previous.created_at if previous else now),
+                    "updated_at": now,
+                    "lease_epoch": self._lease.lease_epoch if self._lease is not None else state.lease_epoch,
+                }
+            )
+            stamped.validate(previous=previous)
 
-        self.run_dir.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(dir=self.run_dir, prefix=".state.", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(json.dumps(stamped.to_dict(), indent=2, sort_keys=True) + "\n")
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp_name, self.state_path)
-        except OSError:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_name)
-            raise
+            self.run_dir.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(dir=self.run_dir, prefix=".state.", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(json.dumps(stamped.to_dict(), indent=2, sort_keys=True) + "\n")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp_name, self.state_path)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name)
+                raise
 
-        self.append_event(
-            event,
-            {
-                "status": stamped.status,
-                "phase": stamped.phase,
-                "lease_epoch": stamped.lease_epoch,
-                **(dict(detail) if detail else {}),
-            },
-        )
-        return stamped
+            self.append_event(
+                event,
+                {
+                    "status": stamped.status,
+                    "phase": stamped.phase,
+                    "lease_epoch": stamped.lease_epoch,
+                    **(dict(detail) if detail else {}),
+                },
+            )
+            return stamped
 
     def append_event(self, event: str, data: Mapping[str, Any] | None = None) -> None:
         """Append one structured JSONL audit row to ``events.jsonl``."""

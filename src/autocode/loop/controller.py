@@ -2,14 +2,15 @@
 
 Serves BOTH unattended runs and interactive outer-agent workflows through one tiny core:
 - Phase 1: ``Architect`` (single scan; optional ``--requirements-file`` skips redundant
-  questions) + second-vendor ``Plan Reviewer`` hard-capped at 2 calls (zero
-  ``stuck-investigation``, zero cap renewal; surfaces open concerns at ``NEEDS_INPUT``).
-- Phase 2: Zero-JSON sequential ``Builder`` (advisory ``affected_paths``, never hard-reverted)
-  + unified ``src/autocode/proof/`` deterministic proof (file-type-aware, ``_effective_base``
-  + ``supersedes``, ``guard:`` pass-to-pass refactors, diff coverage, changed-line mutation)
-  + strictly read-only second-vendor ``Verifier/QA`` fed ``SurvivingMutantMap``.
-- Strict cross-vendor quota failover: tries another signed-in *different* vendor, otherwise
-  transitions honestly to ``STOPPED`` (``quota_exhausted``).
+  questions) + second-vendor ``Plan Reviewer`` hard-capped at 2 durably reserved calls
+  (zero ``stuck-investigation``, zero cap renewal; surfaces open concerns at ``NEEDS_INPUT``).
+- Phase 2: Zero-JSON sequential ``Builder`` (advisory ``affected_paths``, never hard-reverted,
+  per-milestone durable completion tracking) + unified ``src/autocode/proof/`` deterministic proof
+  (file-type-aware, ``_effective_base`` + ``supersedes``, ``guard:`` pass-to-pass refactors,
+  diff coverage & changed-line mutation strictly on ``product_files``) + strictly read-only
+  second-vendor ``Verifier/QA`` fed ``SurvivingMutantMap``.
+- Strict cross-vendor quota & auth failover: tries another signed-in *different* vendor,
+  otherwise transitions honestly to ``STOPPED`` (``quota_exhausted`` / ``auth_failed``).
 
 Zero legacy ``tools/`` imports and zero ``except ImportError:`` shims.
 """
@@ -55,11 +56,12 @@ from autocode.providers import (
     SubscriptionCandidate,
     choose_quota_failover,
     independence_clash,
+    is_auth_failure,
     vendor_for_route,
 )
 from autocode.worktree import (
     DeliveryResult,
-    GapWaiver,
+    DiffSummary,
     PRReceipt,
     ReceiptError,
     TaskWorktree,
@@ -68,12 +70,15 @@ from autocode.worktree import (
     changed_paths_between,
     create_task_worktree,
     deliver_to_branch,
-    diff_workspace_against_commit,
+    diff_directory_against_workspace,
+    run_git,
     snapshot_source_tree,
+    validate_gap_waivers,
     write_pr_receipt,
 )
 
 from .lease import (
+    LeaseKeeper,
     WorkerLease,
     acquire_lease,
     clear_inflight_launch,
@@ -81,6 +86,7 @@ from .lease import (
     reconcile_inflight_launch,
     record_inflight_launch,
     release_lease,
+    run_dir_lock,
 )
 from .plan import (
     MAX_PLAN_REVIEW_CALLS,
@@ -90,7 +96,9 @@ from .plan import (
     RequirementsHandoff,
     ReviewConcern,
     load_plan,
+    load_saved_requirements,
     save_plan,
+    save_requirements_handoff,
     verify_approval_token,
 )
 from .roles import (
@@ -113,8 +121,23 @@ from .state import (
     RunMode,
     RunState,
     StateStore,
+    StateTransitionError,
     StopReason,
 )
+
+
+def _assert_independent_pair(primary: RouteSpec, checker: RouteSpec) -> None:
+    """Fail closed if ``primary`` and ``checker`` share model family or vendor."""
+    clash = independence_clash(primary.model, checker.model)
+    if clash is not None:
+        raise ValueError(f"primary and verifier models must be independent: {clash}")
+    p_vendor = vendor_for_route(primary.backend, primary.model)
+    v_vendor = vendor_for_route(checker.backend, checker.model)
+    if p_vendor == v_vendor:
+        raise ValueError(
+            f"cross-vendor independence required: primary ({primary.backend}/{primary.model}) "
+            f"and verifier ({checker.backend}/{checker.model}) share vendor {p_vendor!r}"
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,6 +150,7 @@ class LoopConfig:
     stage_timeout_seconds: float = 300.0
     proof_timeout_seconds: float = 120.0
     max_mutants_per_file: int = 6
+    max_cost_usd: float | None = None
     which: Callable[[str], str | None] | None = None
     discover_subscriptions: Callable[[ProviderBackend, Path | None], Sequence[SubscriptionCandidate]] | None = None
     environ: Mapping[str, str] | None = None
@@ -134,16 +158,9 @@ class LoopConfig:
     def validate(self) -> None:
         if self.max_repair_rounds < 0 or self.max_repair_rounds > MAX_REPAIR_ROUNDS:
             raise ValueError(f"max_repair_rounds must be in 0..{MAX_REPAIR_ROUNDS}")
-        clash = independence_clash(self.primary_route.model, self.verifier_route.model)
-        if clash is not None:
-            raise ValueError(f"primary and verifier models must be independent: {clash}")
-        p_vendor = vendor_for_route(self.primary_route.backend, self.primary_route.model)
-        v_vendor = vendor_for_route(self.verifier_route.backend, self.verifier_route.model)
-        if p_vendor == v_vendor:
-            raise ValueError(
-                f"cross-vendor independence required: primary ({self.primary_route.backend}/{self.primary_route.model}) "
-                f"and verifier ({self.verifier_route.backend}/{self.verifier_route.model}) share vendor {p_vendor!r}"
-            )
+        if self.max_cost_usd is not None and (type(self.max_cost_usd) is bool or self.max_cost_usd <= 0.0):
+            raise ValueError(f"max_cost_usd must be positive when set, got {self.max_cost_usd!r}")
+        _assert_independent_pair(self.primary_route, self.verifier_route)
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,6 +172,9 @@ class UnifiedProofResult:
     verdict: ProofVerdict
     diff_unified: str
     framework_name: str | None
+    diff_summary: DiffSummary | None = None
+    coverage_status: str = "ok"
+    mutation_status: str = "ok"
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,6 +214,59 @@ def _to_command_receipt(raw: Mapping[str, Any], command: str) -> CommandReceipt:
     )
 
 
+def _persist_base_patch(run_dir: Path, base_patch: bytes) -> str:
+    """Atomically save immutable ``base.patch`` in ``run_dir`` and return its SHA-256 digest."""
+    rdir = Path(run_dir).resolve()
+    rdir.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(base_patch).hexdigest()
+    target = rdir / "base.patch"
+    fd, tmp_name = tempfile.mkstemp(dir=rdir, prefix=".base.patch.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(base_patch)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, target)
+    except OSError:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+    return digest
+
+
+def _load_persisted_base_patch(
+    run_dir: Path,
+    expected_sha256: str | None,
+    override_patch: bytes | None = None,
+) -> bytes | None:
+    """Reload ``base.patch`` and verify its digest against ``expected_sha256``."""
+    patch_bytes: bytes | None = override_patch
+    saved_path = Path(run_dir).resolve() / "base.patch"
+    if patch_bytes is None and saved_path.is_file():
+        patch_bytes = saved_path.read_bytes()
+    if expected_sha256:
+        if patch_bytes is None:
+            raise WorktreeError(
+                f"run recorded base_patch_sha256={expected_sha256} but base.patch is missing from {run_dir}"
+            )
+        actual = hashlib.sha256(patch_bytes).hexdigest()
+        if actual != expected_sha256.strip().lower():
+            raise WorktreeError(f"base_patch digest mismatch (expected {expected_sha256}, actual {actual})")
+    return patch_bytes
+
+
+def _apply_base_patch_to_worktree(workspace: Path, base_patch: bytes) -> None:
+    """Apply baseline overlay patch cleanly onto a freshly created isolated worktree."""
+    if not base_patch:
+        return
+    run_git(
+        Path(workspace).resolve(),
+        ("apply", "--binary", "--whitespace=nowarn", "-"),
+        input_bytes=base_patch,
+        check=True,
+    )
+
+
 def run_unified_proof(
     *,
     workspace: Path,
@@ -211,7 +284,7 @@ def run_unified_proof(
     """
     ws = Path(workspace).resolve()
     snap = snapshot_source_tree(ws)
-    diff_summary = diff_workspace_against_commit(ws, base_commit)
+    resolved_base = run_git(ws, ("rev-parse", "--verify", f"{base_commit}^{{commit}}")).stdout.decode("ascii").strip()
 
     temp_ctx: tempfile.TemporaryDirectory[str] | None = None
     if scratch_dir is None:
@@ -219,15 +292,22 @@ def run_unified_proof(
         work_scratch = Path(temp_ctx.name)
     else:
         work_scratch = Path(scratch_dir).resolve()
+    attempt_id = uuid.uuid4().hex[:8]
     try:
         effective_base = materialize_effective_base(
             ws,
-            base_commit,
-            work_scratch / "base",
+            resolved_base,
+            work_scratch / f"base-{attempt_id}",
             base_patch=base_patch,
             base_patch_sha256=base_patch_sha256,
         )
         changes = diff_against_effective_base(effective_base, ws)
+        # Compute ONE authoritative unified diff against effective_base (aligning coverage, mutation & QA!).
+        diff_summary = diff_directory_against_workspace(
+            effective_base.base_tree,
+            ws,
+            base_commit_label=resolved_base,
+        )
         diff_cls = classify_diff(changes, roots=effective_base.roots)
 
         candidate_blobs: dict[str, bytes] = {}
@@ -250,15 +330,18 @@ def run_unified_proof(
                 verdict=verdict,
                 diff_unified=diff_summary.unified_diff,
                 framework_name=None,
+                diff_summary=diff_summary,
+                coverage_status="skipped_docs",
+                mutation_status="skipped_docs",
             )
 
         replays = build_replay_trees(
             effective_base,
-            work_scratch / "replays",
+            work_scratch / f"replays-{attempt_id}",
             candidate_workspace=ws,
             dependencies_from=ws,
         )
-        ev_dir = work_scratch / "evidence"
+        ev_dir = work_scratch / f"evidence-{attempt_id}"
         ev_dir.mkdir(parents=True, exist_ok=True)
         fw = verify.detect_framework(replays.candidate)
 
@@ -269,6 +352,8 @@ def run_unified_proof(
         guard_cmd_receipts: dict[str, tuple[CommandReceipt, CommandReceipt]] = {}
         mutants: list[MutantRecord] = []
         uncovered_hunks: list[UncoveredHunk] = []
+        coverage_status = "skipped_no_product_diff" if not diff_cls.product_files else "not_run"
+        mutation_status = "skipped_no_product_diff" if not diff_cls.product_files else "not_run"
 
         # Run explicit guard shell commands across effective_base and candidate.
         for g_idx, g in enumerate(plan.guards):
@@ -321,25 +406,37 @@ def run_unified_proof(
                     for item in diff_coverage.hunks(diff_summary.unified_diff)
                     if item["path"] in diff_cls.product_files
                 ]
-                cov_spec = diff_coverage.prepare(fw, fw.suite, replays.candidate, ev_dir / "coverage")
-                if cov_spec is not None and file_hunks:
+                cov_dir = ev_dir / "coverage"
+                cov_spec = diff_coverage.prepare(fw, fw.suite, replays.candidate, cov_dir)
+                if not file_hunks:
+                    coverage_status = "no_product_hunks"
+                elif cov_spec is None:
+                    coverage_status = "unsupported"
+                else:
                     cov_run = verify.run_command(
-                        cov_spec["command"], replays.candidate, ev_dir / "coverage" / "run.log", timeout=timeout_seconds
+                        cov_spec["command"], replays.candidate, cov_dir / "run.log", timeout=timeout_seconds
                     )
-                    if cov_run.get("exit_code") == 0:
+                    if cov_run.get("exit_code") != 0:
+                        coverage_status = "failed"
+                    else:
+                        finalize_ok = True
                         if cov_spec.get("finalize"):
-                            verify.run_command(
+                            fin_run = verify.run_command(
                                 cov_spec["finalize"],
                                 replays.candidate,
-                                ev_dir / "coverage" / "finalize.log",
+                                cov_dir / "finalize.log",
                                 timeout=timeout_seconds,
                             )
+                            finalize_ok = fin_run.get("exit_code") == 0
                         cov_report = Path(cov_spec["report"])
-                        if cov_report.is_file():
+                        if not finalize_ok or not cov_report.is_file():
+                            coverage_status = "failed"
+                        else:
                             executed, missing = diff_coverage.parse(
                                 cov_spec["tool"], cov_report.read_bytes(), replays.candidate
                             )
                             cov_res = diff_coverage.intersect(file_hunks, executed, missing)
+                            coverage_status = "ok"
                             for uncov in cov_res.get("uncovered") or ():
                                 u_path = str(uncov["path"])
                                 b_sha = hashlib.sha256(candidate_blobs.get(u_path, b"")).hexdigest()
@@ -371,7 +468,11 @@ def run_unified_proof(
                     lines = [ln for h in item["hunks"] for ln in range(int(h["start"]), int(h["end"]) + 1)]
                     if lines:
                         changed_lines_by_file[str(item["path"])] = lines
-                if changed_lines_by_file and proving_ids:
+                if not changed_lines_by_file:
+                    mutation_status = "no_product_hunks"
+                elif not proving_ids:
+                    mutation_status = "skipped_no_named_tests"
+                else:
                     mutants = mutation_check.run_mutations(
                         tree=replays.candidate,
                         framework_name=fw.name,
@@ -383,6 +484,7 @@ def run_unified_proof(
                         ),
                         limit_per_file=max_mutants_per_file,
                     )
+                    mutation_status = "ok" if mutants else "no_mutants_generated"
         elif plan.guard_only and guard_cmd_receipts:
             # Guard-only command refactor with no auto-detected suite framework: synthesize candidate receipt from guards.
             all_ok = all(c.completed and c.exit_code == 0 for _, c in guard_cmd_receipts.values())
@@ -414,13 +516,16 @@ def run_unified_proof(
             verdict=verdict,
             diff_unified=diff_summary.unified_diff,
             framework_name=fw.name if fw is not None else None,
+            diff_summary=diff_summary,
+            coverage_status=coverage_status,
+            mutation_status=mutation_status,
         )
     finally:
         if temp_ctx is not None:
             temp_ctx.cleanup()
         else:
-            remove_scratch_tree(work_scratch / "base")
-            remove_scratch_tree(work_scratch / "replays")
+            remove_scratch_tree(work_scratch / f"base-{attempt_id}")
+            remove_scratch_tree(work_scratch / f"replays-{attempt_id}")
 
 
 def _stage_schema_file(run_dir: Path, name: str, schema: Mapping[str, Any]) -> Path:
@@ -443,20 +548,46 @@ def _record_role_usage(state: RunState, role: str, result: RunResult) -> dict[st
     return updated
 
 
+def _total_measured_cost(usage_by_role: Mapping[str, RoleUsage]) -> float:
+    return round(sum(u.cost_usd for u in usage_by_role.values() if u.cost_usd is not None), 6)
+
+
 def _with_state(state: RunState, **updates: Any) -> RunState:
     fields = {slot: getattr(state, slot) for slot in RunState.__slots__}
     fields.update(updates)
     return RunState(**fields)
 
 
-def _check_unresolved_gaps(verdict: ProofVerdict, waivers: Sequence[GapWaiver]) -> tuple[str, ...]:
-    waiver_by_id = {w.gap_id: w for w in waivers if w.reason.strip()}
-    unresolved: list[str] = []
-    for gap in verdict.gap_map.gaps:
-        w = waiver_by_id.get(gap.gap_id)
-        if w is None or (gap.blob_sha256 and w.blob_sha256 != gap.blob_sha256):
-            unresolved.append(f"{gap.gap_id} ({gap.path}:{gap.line} {gap.detail})")
-    return tuple(unresolved)
+def _resolve_primary_route(state: RunState, config: LoopConfig) -> RouteSpec:
+    if state.primary_backend and state.primary_model:
+        return RouteSpec(
+            backend=state.primary_backend,
+            model=state.primary_model,
+            reasoning_effort=state.primary_effort or config.primary_route.reasoning_effort,
+        )
+    return config.primary_route
+
+
+def _resolve_verifier_route(state: RunState, config: LoopConfig) -> RouteSpec:
+    if state.verifier_backend and state.verifier_model:
+        return RouteSpec(
+            backend=state.verifier_backend,
+            model=state.verifier_model,
+            reasoning_effort=state.verifier_effort or config.verifier_route.reasoning_effort,
+        )
+    return config.verifier_route
+
+
+def _deserialize_repair_items(raw: str) -> list[str]:
+    if not raw.strip():
+        return []
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            return [str(x) for x in parsed if str(x).strip()]
+    except ValueError:
+        pass
+    return [raw.strip()]
 
 
 class LoopController:
@@ -475,6 +606,18 @@ class LoopController:
         self.config = config
         self.store = StateStore(self.run_dir)
 
+    def _effective_max_cost(self, state: RunState) -> float | None:
+        return state.max_cost_usd if state.max_cost_usd is not None else self.config.max_cost_usd
+
+    def _budget_exceeded_detail(self, state: RunState) -> str | None:
+        cap = self._effective_max_cost(state)
+        if cap is None:
+            return None
+        spent = _total_measured_cost(state.usage_by_role)
+        if spent >= cap:
+            return f"Cumulative measured spend (${spent:.4f}) reached max_cost_usd (${cap:.4f})."
+        return None
+
     def _run_role(
         self,
         state: RunState,
@@ -487,23 +630,35 @@ class LoopController:
         schema: Mapping[str, Any] | None = None,
         report_name: str | None = None,
         allow_failover: bool = False,
+        milestone_id: str = "",
     ) -> tuple[RunState, RouteSpec, RunResult]:
-        """Execute one provider role under lease fencing, inflight journaling, read-only checks, and failover."""
+        """Execute one provider role under lease fencing, background heartbeat, inflight journaling & failover."""
         ws = Path(state.workspace).resolve()
         schema_path = _stage_schema_file(self.run_dir, role, schema) if schema is not None else None
         reports_dir = self.run_dir / "reports"
         reports_dir.mkdir(parents=True, exist_ok=True)
-        report_path = (reports_dir / f"{report_name}.json") if report_name else None
 
+        primary_route = _resolve_primary_route(state, self.config)
         active_route = route
         cur_state = state
         spent_set = set(cur_state.spent_backends)
 
         while True:
+            # Enforce hard budget ceiling before launching any paid provider stage (audit B2-30).
+            budget_msg = self._budget_exceeded_detail(cur_state)
+            if budget_msg is not None:
+                return cur_state, active_route, RunResult(exit_code=2, error_message=budget_msg)
+
+            # Re-verify strict cross-vendor independence right before every checker launch (audit B2-11).
+            if role in ("plan_reviewer", "verifier"):
+                _assert_independent_pair(primary_route, active_route)
+
             heartbeat_lease(self.run_dir, lease)
             backend = self.registry.get(active_route.backend)
             if not isinstance(backend, RunnableBackend):
                 raise RuntimeError(f"backend {active_route.backend!r} does not implement run()")
+            attempt_id = uuid.uuid4().hex[:8]
+            report_path = (reports_dir / f"{report_name}-{attempt_id}.json") if report_name else None
             before_snap = snapshot_source_tree(ws)
             record_inflight_launch(
                 self.run_dir,
@@ -515,6 +670,7 @@ class LoopController:
                 readonly=readonly,
                 workspace=ws,
                 report_path=report_path,
+                milestone_id=milestone_id,
             )
             req = RunRequest(
                 role=role,
@@ -526,56 +682,69 @@ class LoopController:
                 readonly=readonly,
                 timeout_seconds=self.config.stage_timeout_seconds,
             )
-            try:
-                result = backend.run(req)
-            except Exception as error:  # noqa: BLE001 - capture launch/auth errors cleanly in RunState
-                clear_inflight_launch(self.run_dir, lease)
-                result = RunResult(exit_code=1, error_message=str(error))
-            else:
-                clear_inflight_launch(self.run_dir, lease)
+            with LeaseKeeper(self.run_dir, lease, interval_seconds=30.0) as keeper:
+                try:
+                    result = backend.run(req)
+                except Exception as error:  # noqa: BLE001 - capture launch/auth errors cleanly in RunState
+                    msg = str(error)
+                    result = RunResult(
+                        exit_code=1,
+                        auth_failed=is_auth_failure(msg),
+                        error_message=msg,
+                    )
+            if keeper.fenced_error is not None:
+                raise keeper.fenced_error
 
-            # Enforce strict read-only invariant: a read-only role may NEVER mutate the workspace!
+            # Enforce strict read-only invariant BEFORE clearing journal: a read-only role may NEVER mutate workspace!
             if readonly:
                 after_snap = snapshot_source_tree(ws)
                 if after_snap.sha256 != before_snap.sha256:
                     dirty = changed_paths_between(before_snap, after_snap)
+                    clear_inflight_launch(self.run_dir, lease)
                     raise WorktreeError(
                         f"read-only role {role!r} ({active_route.backend}/{active_route.model}) mutated workspace: {dirty}"
                     )
 
+            # Persist usage & stage completion BEFORE clearing inflight journal (audit B2-03).
             cur_state = self.store.save(
                 _with_state(cur_state, usage_by_role=_record_role_usage(cur_state, role, result)),
                 event=f"role_{role}_finished",
                 detail={
+                    "attempt_id": attempt_id,
                     "backend": active_route.backend,
                     "model": active_route.model,
                     "exit_code": result.exit_code,
                     "quota_exceeded": result.quota_exceeded,
+                    "auth_failed": result.auth_failed,
                 },
             )
+            clear_inflight_launch(self.run_dir, lease)
 
-            if not result.quota_exceeded:
+            if not (result.quota_exceeded or result.auth_failed):
                 return cur_state, active_route, result
 
-            # Quota exhausted: record spent backend and attempt STRICT different-vendor failover.
+            # Quota or auth failure: record spent backend and attempt STRICT different-vendor failover (B2-12).
             spent_set.add(active_route.backend)
+            fail_event = "quota_exceeded" if result.quota_exceeded else "auth_failed"
             cur_state = self.store.save(
                 _with_state(cur_state, spent_backends=tuple(sorted(spent_set))),
-                event="quota_exceeded",
+                event=fail_event,
                 detail={"role": role, "backend": active_route.backend},
             )
             if not allow_failover:
                 return cur_state, active_route, result
 
             roles_map = {
-                "architect": self.config.primary_route,
-                "builder": self.config.primary_route,
-                "plan_reviewer": active_route if role == "plan_reviewer" else self.config.verifier_route,
-                "verifier": active_route if role == "verifier" else self.config.verifier_route,
+                "architect": primary_route,
+                "builder": primary_route,
+                "plan_reviewer": active_route
+                if role == "plan_reviewer"
+                else _resolve_verifier_route(cur_state, self.config),
+                "verifier": active_route if role == "verifier" else _resolve_verifier_route(cur_state, self.config),
             }
             events = [QuotaEvent(from_backend=b) for b in sorted(spent_set)]
             decision = choose_quota_failover(
-                run_backend=self.config.primary_route.backend,
+                run_backend=primary_route.backend,
                 roles=roles_map,
                 role=role,
                 registry=self.registry,
@@ -587,12 +756,14 @@ class LoopController:
             )
             if decision.exhausted or decision.selected is None:
                 return cur_state, active_route, result
+            _assert_independent_pair(primary_route, decision.selected)
             active_route = decision.selected
             cur_state = self.store.save(
                 _with_state(
                     cur_state,
                     verifier_backend=active_route.backend,
                     verifier_model=active_route.model,
+                    verifier_effort=active_route.reasoning_effort or "",
                 ),
                 event="cross_vendor_failover",
                 detail={"role": role, "new_backend": active_route.backend, "new_model": active_route.model},
@@ -628,7 +799,35 @@ class LoopController:
         requirements: RequirementsHandoff | None = None,
         answers: Sequence[str] = (),
     ) -> RunState:
-        """Phase 1: Architect draft + hard 2-call second-vendor Plan Reviewer cap."""
+        """Phase 1: Architect draft + hard 2-call durably reserved second-vendor Plan Reviewer cap."""
+        effective_reqs = requirements or load_saved_requirements(self.run_dir)
+        primary_route = _resolve_primary_route(state, self.config)
+        reviewer_route = _resolve_verifier_route(state, self.config)
+        _assert_independent_pair(primary_route, reviewer_route)
+
+        # If resumed/re-entered already at the 2-call cap with a reviewed revision, surface that EXACT
+        # last reviewed plan + saved concerns instead of drafting a brand-new unreviewed plan (B2-07).
+        if state.plan_review_calls >= MAX_PLAN_REVIEW_CALLS and state.last_reviewed_revision > 0:
+            last_plan = load_plan(self.run_dir, revision=state.last_reviewed_revision)
+            return self.store.save(
+                _with_state(
+                    state,
+                    status="NEEDS_INPUT",
+                    phase="AWAITING_APPROVAL",
+                    plan_revision=last_plan.revision,
+                    pending_approval_token=last_plan.approval_token(),
+                    needs_input_kind="plan_approval_at_cap",
+                ),
+                event="plan_review_cap_reached",
+                detail={"token": last_plan.approval_token()},
+            )
+
+        # Preserve prior reviewed plan & concerns across ambiguity Q&A / crash-resume (B2-07).
+        prior_plan: CanonicalPlan | None = None
+        prior_concerns: tuple[ReviewConcern, ...] = state.open_review_concerns
+        if state.last_reviewed_revision > 0 and prior_concerns:
+            prior_plan = load_plan(self.run_dir, revision=state.last_reviewed_revision)
+
         cur = self.store.save(
             _with_state(
                 state,
@@ -636,72 +835,89 @@ class LoopController:
                 phase="PLANNING",
                 needs_input_kind=None,
                 pending_questions=(),
-                open_review_concerns=(),
             ),
             event="phase1_planning_started",
         )
-        reviewer_route = RouteSpec(
-            backend=cur.verifier_backend or self.config.verifier_route.backend,
-            model=cur.verifier_model or self.config.verifier_route.model,
-            reasoning_effort=self.config.verifier_route.reasoning_effort,
-        )
 
-        # Step 1: Architect initial draft (or gap check with --requirements-file / answers).
-        next_rev = cur.plan_revision + 1
-        arch_prompt = build_architect_prompt(
-            cur.task,
-            requirements=requirements,
-            answers=answers,
-            revision=next_rev,
-        )
-        cur, _, arch_res = self._run_role(
-            cur,
-            lease,
-            role="architect",
-            route=self.config.primary_route,
-            prompt=arch_prompt,
-            readonly=True,
-            schema=ARCHITECT_SCHEMA,
-            report_name=f"architect-r{next_rev}",
-            allow_failover=False,
-        )
-        if arch_res.quota_exceeded:
-            return self._stop(
+        # Check if we already have an unreviewed draft waiting for Plan Reviewer (e.g. crashed after plan_drafted).
+        current_plan: CanonicalPlan | None = None
+        if cur.plan_revision > cur.last_reviewed_revision and not answers:
+            try:
+                current_plan = load_plan(self.run_dir, revision=cur.plan_revision)
+            except PlanError:
+                current_plan = None
+
+        if current_plan is None:
+            next_rev = cur.plan_revision + 1
+            arch_prompt = build_architect_prompt(
+                cur.task,
+                requirements=effective_reqs,
+                answers=answers,
+                prior_plan=prior_plan,
+                review_concerns=prior_concerns,
+                revision=next_rev,
+            )
+            cur, _, arch_res = self._run_role(
                 cur,
-                "quota_exhausted",
-                f"Primary Architect backend {self.config.primary_route.backend!r} hit quota.",
-                recovery_command=f"autocode resume --run-dir {self.run_dir}",
+                lease,
+                role="architect",
+                route=primary_route,
+                prompt=arch_prompt,
+                readonly=True,
+                schema=ARCHITECT_SCHEMA,
+                report_name=f"architect-r{next_rev}",
+                allow_failover=False,
             )
-        if arch_res.exit_code != 0:
-            return self._stop(cur, "provider_error", f"Architect failed: {arch_res.error_message}")
-        try:
-            arch_out: ArchitectOutcome = parse_architect_output(arch_res.final_text, revision=next_rev)
-        except PlanError as error:
-            return self._stop(cur, "provider_error", str(error))
-
-        if arch_out.status == "needs_input":
-            return self.store.save(
-                _with_state(
+            budget_msg = self._budget_exceeded_detail(cur)
+            if arch_res.exit_code == 2 or budget_msg is not None:
+                return self._stop(cur, "budget_exceeded", budget_msg or arch_res.error_message)
+            if arch_res.quota_exceeded:
+                return self._stop(
                     cur,
-                    status="NEEDS_INPUT",
-                    phase="AWAITING_INPUT",
-                    needs_input_kind="ambiguity_questions",
-                    pending_questions=arch_out.questions,
-                ),
-                event="needs_user_answers",
-                detail={"question_count": len(arch_out.questions)},
-            )
+                    "quota_exhausted",
+                    f"Primary Architect backend {primary_route.backend!r} hit quota.",
+                    recovery_command=f"autocode resume --run-dir {self.run_dir}",
+                )
+            if arch_res.auth_failed:
+                return self._stop(
+                    cur,
+                    "auth_failed",
+                    f"Primary Architect backend {primary_route.backend!r} authentication failed: {arch_res.error_message}",
+                )
+            if arch_res.exit_code != 0:
+                return self._stop(cur, "provider_error", f"Architect failed: {arch_res.error_message}")
+            try:
+                arch_out: ArchitectOutcome = parse_architect_output(arch_res.final_text, revision=next_rev)
+            except PlanError as error:
+                return self._stop(cur, "provider_error", str(error))
 
-        assert arch_out.plan is not None
-        current_plan = arch_out.plan
-        save_plan(self.run_dir, current_plan)
-        cur = self.store.save(_with_state(cur, plan_revision=current_plan.revision), event="plan_drafted")
+            if arch_out.status == "needs_input":
+                return self.store.save(
+                    _with_state(
+                        cur,
+                        status="NEEDS_INPUT",
+                        phase="AWAITING_INPUT",
+                        needs_input_kind="ambiguity_questions",
+                        pending_questions=arch_out.questions,
+                    ),
+                    event="needs_user_answers",
+                    detail={"question_count": len(arch_out.questions)},
+                )
 
-        # Step 2: Bounded second-vendor Plan Review (HARD CAP: max 2 calls total across the run!).
-        prior_plan: CanonicalPlan | None = None
-        prior_concerns: tuple[ReviewConcern, ...] = ()
+            assert arch_out.plan is not None
+            current_plan = arch_out.plan
+            save_plan(self.run_dir, current_plan)
+            cur = self.store.save(_with_state(cur, plan_revision=current_plan.revision), event="plan_drafted")
+
+        # Step 2: Bounded second-vendor Plan Review (HARD CAP: max 2 durably reserved calls!).
         while cur.plan_review_calls < MAX_PLAN_REVIEW_CALLS:
             call_num = cur.plan_review_calls + 1
+            # Durably reserve review call slot BEFORE launching provider so crashes/bad JSON cannot exceed cap (B2-06).
+            cur = self.store.save(
+                _with_state(cur, plan_review_calls=call_num),
+                event="plan_review_reserved",
+                detail={"call": call_num, "revision": current_plan.revision},
+            )
             rev_prompt = build_plan_reviewer_prompt(
                 cur.task,
                 current_plan,
@@ -720,6 +936,9 @@ class LoopController:
                 report_name=f"plan-review-{call_num}",
                 allow_failover=True,
             )
+            budget_msg = self._budget_exceeded_detail(cur)
+            if rev_res.exit_code == 2 or budget_msg is not None:
+                return self._stop(cur, "budget_exceeded", budget_msg or rev_res.error_message)
             if rev_res.quota_exceeded:
                 return self._stop(
                     cur,
@@ -727,6 +946,13 @@ class LoopController:
                     "All independent second-vendor providers exhausted quota during Plan Review; "
                     "same-vendor self-approval is strictly forbidden.",
                     recovery_command=f"autocode resume --run-dir {self.run_dir}",
+                )
+            if rev_res.auth_failed:
+                return self._stop(
+                    cur,
+                    "auth_failed",
+                    "All independent second-vendor providers failed authentication during Plan Review; "
+                    "same-vendor self-approval is strictly forbidden.",
                 )
             if rev_res.exit_code != 0:
                 return self._stop(cur, "provider_error", f"Plan Reviewer failed: {rev_res.error_message}")
@@ -743,40 +969,46 @@ class LoopController:
             cur = self.store.save(
                 _with_state(
                     cur,
-                    plan_review_calls=call_num,
+                    last_reviewed_revision=current_plan.revision,
+                    open_review_concerns=verdict.concerns,
                     verifier_backend=reviewer_route.backend,
                     verifier_model=reviewer_route.model,
+                    verifier_effort=reviewer_route.reasoning_effort or "",
                 ),
                 event="plan_review_completed",
                 detail={"call": call_num, "approved": verdict.approved, "blocking": len(verdict.blocking_concerns())},
             )
 
             if verdict.approved:
+                token = current_plan.approval_token()
                 return self.store.save(
                     _with_state(
                         cur,
                         status="NEEDS_INPUT",
                         phase="AWAITING_APPROVAL",
+                        pending_approval_token=token,
                         needs_input_kind="plan_approval",
                         open_review_concerns=verdict.concerns,
                     ),
                     event="awaiting_plan_approval",
-                    detail={"token": current_plan.approval_token()},
+                    detail={"token": token},
                 )
 
             blocking = verdict.blocking_concerns()
             if cur.plan_review_calls >= MAX_PLAN_REVIEW_CALLS:
                 # HARD CAP REACHED: zero stuck-investigation, zero cap renewal -> surface directly to human!
+                token = current_plan.approval_token()
                 return self.store.save(
                     _with_state(
                         cur,
                         status="NEEDS_INPUT",
                         phase="AWAITING_APPROVAL",
+                        pending_approval_token=token,
                         needs_input_kind="plan_approval_at_cap",
                         open_review_concerns=verdict.concerns,
                     ),
                     event="plan_review_cap_reached",
-                    detail={"token": current_plan.approval_token(), "open_blocking": len(blocking)},
+                    detail={"token": token, "open_blocking": len(blocking)},
                 )
 
             # Call 1 had blocking concerns -> Architect revises once (r2), then diff-locked Call 2 checks it.
@@ -785,7 +1017,7 @@ class LoopController:
             rev_next = current_plan.revision + 1
             revise_prompt = build_architect_prompt(
                 cur.task,
-                requirements=requirements,
+                requirements=effective_reqs,
                 answers=answers,
                 prior_plan=prior_plan,
                 review_concerns=prior_concerns,
@@ -795,19 +1027,28 @@ class LoopController:
                 cur,
                 lease,
                 role="architect",
-                route=self.config.primary_route,
+                route=primary_route,
                 prompt=revise_prompt,
                 readonly=True,
                 schema=ARCHITECT_SCHEMA,
                 report_name=f"architect-r{rev_next}",
                 allow_failover=False,
             )
+            budget_msg = self._budget_exceeded_detail(cur)
+            if rev_arch_res.exit_code == 2 or budget_msg is not None:
+                return self._stop(cur, "budget_exceeded", budget_msg or rev_arch_res.error_message)
             if rev_arch_res.quota_exceeded:
                 return self._stop(
                     cur,
                     "quota_exhausted",
-                    f"Primary Architect backend {self.config.primary_route.backend!r} hit quota during revision.",
+                    f"Primary Architect backend {primary_route.backend!r} hit quota during revision.",
                     recovery_command=f"autocode resume --run-dir {self.run_dir}",
+                )
+            if rev_arch_res.auth_failed:
+                return self._stop(
+                    cur,
+                    "auth_failed",
+                    f"Primary Architect backend {primary_route.backend!r} auth failed during revision: {rev_arch_res.error_message}",
                 )
             if rev_arch_res.exit_code != 0:
                 return self._stop(cur, "provider_error", f"Architect revision failed: {rev_arch_res.error_message}")
@@ -830,16 +1071,45 @@ class LoopController:
             save_plan(self.run_dir, current_plan)
             cur = self.store.save(_with_state(cur, plan_revision=current_plan.revision), event="plan_revised")
 
-        # Defensive fallback if resumed with review calls already at cap.
+        token = current_plan.approval_token()
         return self.store.save(
             _with_state(
                 cur,
                 status="NEEDS_INPUT",
                 phase="AWAITING_APPROVAL",
+                pending_approval_token=token,
                 needs_input_kind="plan_approval_at_cap",
             ),
             event="plan_review_cap_reached",
+            detail={"token": token},
         )
+
+    def _run_milestone_smoke_check(self, workspace: Path, milestone_id: str) -> str:
+        """Optional fast post-milestone suite signal for multi-milestone builds (never blocks M1->M2)."""
+        fw = verify.detect_framework(workspace)
+        if fw is None:
+            return ""
+        with tempfile.TemporaryDirectory(prefix="autocode-ms-check-") as tmp_str:
+            res = verify.run_suite(
+                fw,
+                fw.suite,
+                workspace,
+                Path(tmp_str),
+                f"ms-{milestone_id}",
+                timeout=min(self.config.proof_timeout_seconds, 60.0),
+            )
+            exit_code = res.get("exit_code")
+            self.store.append_event(
+                "milestone_smoke_check",
+                {"milestone": milestone_id, "framework": fw.name, "exit_code": exit_code},
+            )
+            if exit_code == 0:
+                return ""
+            raw_res = res.get("results")
+            failed = list(raw_res.get("failed") or ()) if isinstance(raw_res, Mapping) else []
+            if failed:
+                return f"After milestone {milestone_id}, failing tests remain: {', '.join(failed[:8])}"
+            return f"After milestone {milestone_id}, test suite exited {exit_code}"
 
     def _run_phase2_build_and_verify(
         self,
@@ -853,63 +1123,135 @@ class LoopController:
         """Phase 2: Zero-JSON sequential Builder + unified proof + strictly read-only Verifier/QA."""
         cur = state
         ws = Path(cur.workspace).resolve()
-        verifier_route = RouteSpec(
-            backend=cur.verifier_backend or self.config.verifier_route.backend,
-            model=cur.verifier_model or self.config.verifier_route.model,
-            reasoning_effort=self.config.verifier_route.reasoning_effort,
-        )
+        primary_route = _resolve_primary_route(cur, self.config)
+        verifier_route = _resolve_verifier_route(cur, self.config)
+        _assert_independent_pair(primary_route, verifier_route)
 
-        # Step 1: Sequential milestone build (zero JSON self-reports, advisory paths never hard-reverted!).
-        if not skip_initial_build:
+        # Step 1: Sequential milestone build with per-milestone durable completion tracking (audit B2-04, B2-13).
+        completed_set = set(cur.completed_milestones)
+        remaining_milestones = [
+            (idx, ms)
+            for idx, ms in enumerate(plan.milestones)
+            if ms.id not in completed_set and idx >= cur.milestone_index
+        ]
+        if remaining_milestones and not (skip_initial_build and len(plan.milestones) == 1):
             cur = self.store.save(
                 _with_state(cur, status="RUNNING", phase="BUILDING", needs_input_kind=None),
                 event="phase2_building_started",
             )
-            for idx in range(cur.milestone_index, len(plan.milestones)):
-                ms = plan.milestones[idx]
-                prompt = build_builder_prompt(cur.task, plan, ms)
+            carryover_note = ""
+            for idx, ms in remaining_milestones:
+                ms_feedback = (carryover_note,) if carryover_note else ()
+                prompt = build_builder_prompt(cur.task, plan, ms, repair_feedback=ms_feedback)
                 cur, _, build_res = self._run_role(
                     cur,
                     lease,
                     role="builder",
-                    route=self.config.primary_route,
+                    route=primary_route,
                     prompt=prompt,
                     readonly=False,
                     schema=None,
                     report_name=None,
                     allow_failover=False,
+                    milestone_id=ms.id,
                 )
+                budget_msg = self._budget_exceeded_detail(cur)
+                if build_res.exit_code == 2 or budget_msg is not None:
+                    return self._stop(cur, "budget_exceeded", budget_msg or build_res.error_message)
                 if build_res.quota_exceeded:
                     return self._stop(
                         cur,
                         "quota_exhausted",
-                        f"Primary Builder backend {self.config.primary_route.backend!r} hit quota on {ms.id}.",
+                        f"Primary Builder backend {primary_route.backend!r} hit quota on {ms.id}.",
                         recovery_command=f"autocode resume --run-dir {self.run_dir}",
+                    )
+                if build_res.auth_failed:
+                    return self._stop(
+                        cur,
+                        "auth_failed",
+                        f"Primary Builder backend {primary_route.backend!r} auth failed on {ms.id}: {build_res.error_message}",
                     )
                 if build_res.exit_code != 0:
                     return self._stop(cur, "provider_error", f"Builder failed on {ms.id}: {build_res.error_message}")
+                completed_set.add(ms.id)
                 cur = self.store.save(
-                    _with_state(cur, milestone_index=idx + 1), event="milestone_built", detail={"milestone": ms.id}
+                    _with_state(
+                        cur,
+                        milestone_index=idx + 1,
+                        completed_milestones=tuple(m.id for m in plan.milestones if m.id in completed_set),
+                    ),
+                    event="milestone_built",
+                    detail={"milestone": ms.id},
                 )
+                if len(plan.milestones) > 1 and idx + 1 < len(plan.milestones):
+                    carryover_note = self._run_milestone_smoke_check(ws, ms.id)
+
+        # Resume any interrupted repair Builder attempt BEFORE re-running proof so its round isn't wasted (B2-05).
+        if cur.pending_repair_feedback.strip():
+            pending_items = _deserialize_repair_items(cur.pending_repair_feedback)
+            cur = self.store.save(_with_state(cur, status="RUNNING", phase="BUILDING"), event="repair_round_resumed")
+            resume_repair_prompt = build_builder_prompt(
+                cur.task,
+                plan,
+                plan.milestones[-1],
+                repair_feedback=pending_items,
+                all_milestones=plan.milestones,
+            )
+            cur, _, rfix_res = self._run_role(
+                cur,
+                lease,
+                role="builder",
+                route=primary_route,
+                prompt=resume_repair_prompt,
+                readonly=False,
+                schema=None,
+                report_name=None,
+                allow_failover=False,
+                milestone_id=f"repair-{cur.repair_round}",
+            )
+            budget_msg = self._budget_exceeded_detail(cur)
+            if rfix_res.exit_code == 2 or budget_msg is not None:
+                return self._stop(cur, "budget_exceeded", budget_msg or rfix_res.error_message)
+            if rfix_res.quota_exceeded:
+                return self._stop(
+                    cur,
+                    "quota_exhausted",
+                    f"Primary Builder backend {primary_route.backend!r} hit quota during resumed repair round {cur.repair_round}.",
+                    recovery_command=f"autocode resume --run-dir {self.run_dir}",
+                )
+            if rfix_res.auth_failed:
+                return self._stop(
+                    cur,
+                    "auth_failed",
+                    f"Primary Builder backend {primary_route.backend!r} auth failed during resumed repair: {rfix_res.error_message}",
+                )
+            if rfix_res.exit_code != 0:
+                return self._stop(cur, "provider_error", f"Builder resumed repair failed: {rfix_res.error_message}")
+            cur = self.store.save(_with_state(cur, pending_repair_feedback=""), event="repair_round_completed")
 
         # Step 2: Bounded Proof -> Read-Only Verifier/QA -> Builder Repair loop.
         while True:
             cur = self.store.save(_with_state(cur, status="RUNNING", phase="VERIFYING"), event="verification_started")
-            proof_res = run_unified_proof(
-                workspace=ws,
-                plan=plan,
-                base_commit=cur.base_commit,
-                base_patch=base_patch,
-                base_patch_sha256=cur.base_patch_sha256,
-                timeout_seconds=self.config.proof_timeout_seconds,
-                max_mutants_per_file=self.config.max_mutants_per_file,
-            )
+            with LeaseKeeper(self.run_dir, lease, interval_seconds=30.0) as keeper:
+                proof_res = run_unified_proof(
+                    workspace=ws,
+                    plan=plan,
+                    base_commit=cur.base_commit,
+                    base_patch=base_patch,
+                    base_patch_sha256=cur.base_patch_sha256,
+                    timeout_seconds=self.config.proof_timeout_seconds,
+                    max_mutants_per_file=self.config.max_mutants_per_file,
+                )
+            if keeper.fenced_error is not None:
+                raise keeper.fenced_error
             verdict = proof_res.verdict
             self.store.append_event(
                 "deterministic_proof_completed",
                 {
                     "status": verdict.status,
                     "diff_kind": verdict.diff_kind,
+                    "coverage_status": proof_res.coverage_status,
+                    "mutation_status": proof_res.mutation_status,
                     "killed": verdict.gap_map.killed_count,
                     "survived": verdict.gap_map.survived_count,
                     "tree_sha": proof_res.source_tree_sha256,
@@ -921,8 +1263,21 @@ class LoopController:
                 repair_items.extend(verdict.failures)
                 repair_items.extend(verdict.unverified)
             else:
-                diff_summary = diff_workspace_against_commit(ws, cur.base_commit)
-                v_prompt = build_verifier_prompt(cur.task, plan, diff_summary, verdict)
+                diff_summary = proof_res.diff_summary or DiffSummary(
+                    base_commit=cur.base_commit,
+                    added=(),
+                    modified=(),
+                    deleted=(),
+                    unified_diff=proof_res.diff_unified,
+                )
+                v_prompt = build_verifier_prompt(
+                    cur.task,
+                    plan,
+                    diff_summary,
+                    verdict,
+                    coverage_status=proof_res.coverage_status,
+                    mutation_status=proof_res.mutation_status,
+                )
                 try:
                     cur, verifier_route, v_res = self._run_role(
                         cur,
@@ -938,6 +1293,9 @@ class LoopController:
                 except WorktreeError as error:
                     return self._stop(cur, "worktree_error", str(error))
 
+                budget_msg = self._budget_exceeded_detail(cur)
+                if v_res.exit_code == 2 or budget_msg is not None:
+                    return self._stop(cur, "budget_exceeded", budget_msg or v_res.error_message)
                 if v_res.quota_exceeded:
                     return self._stop(
                         cur,
@@ -945,6 +1303,13 @@ class LoopController:
                         "All independent second-vendor providers exhausted quota during Verifier/QA; "
                         "same-vendor self-approval is strictly forbidden.",
                         recovery_command=f"autocode resume --run-dir {self.run_dir}",
+                    )
+                if v_res.auth_failed:
+                    return self._stop(
+                        cur,
+                        "auth_failed",
+                        "All independent second-vendor providers failed authentication during Verifier/QA; "
+                        "same-vendor self-approval is strictly forbidden.",
                     )
                 if v_res.exit_code != 0:
                     return self._stop(cur, "provider_error", f"Verifier/QA failed: {v_res.error_message}")
@@ -957,9 +1322,32 @@ class LoopController:
                 except PlanError as error:
                     return self._stop(cur, "provider_error", str(error))
 
-                unresolved = _check_unresolved_gaps(verdict, v_out.gap_waivers)
+                _, unresolved = validate_gap_waivers(ws, verdict, v_out.gap_waivers)
                 if v_out.approved and not unresolved:
-                    # Deliver verified source snapshot to task branch & write source-pinned PR receipt!
+                    plan_token = cur.approved_plan_token or plan.approval_token()
+                    usage_dict = {r: u.to_dict() for r, u in cur.usage_by_role.items()}
+                    # Pre-validate ALL PR receipt invariants BEFORE publishing branch ref (audit B2-22)!
+                    try:
+                        build_pr_receipt(
+                            workspace=ws,
+                            mode="run",
+                            run_id=cur.run_id,
+                            plan_token=plan_token,
+                            base_commit=cur.base_commit,
+                            head_commit="",
+                            branch_name=cur.branch_name,
+                            source_tree_sha256=proof_res.source_tree_sha256,
+                            proof_verdict=verdict,
+                            verifier_backend=verifier_route.backend,
+                            verifier_model=verifier_route.model,
+                            verifier_approved=True,
+                            changed_files=tuple(proof_res.changes.keys()),
+                            waivers=v_out.gap_waivers,
+                            usage_by_role=usage_dict,
+                        )
+                    except ReceiptError as error:
+                        return self._stop(cur, "worktree_error", str(error))
+
                     task_wt = TaskWorktree(
                         project_root=Path(cur.project_root),
                         worktree_path=ws,
@@ -976,7 +1364,7 @@ class LoopController:
                         workspace=ws,
                         mode="run",
                         run_id=cur.run_id,
-                        plan_token=cur.approved_plan_token or plan.approval_token(),
+                        plan_token=plan_token,
                         base_commit=cur.base_commit,
                         head_commit=delivery.commit_sha,
                         branch_name=cur.branch_name,
@@ -987,7 +1375,7 @@ class LoopController:
                         verifier_approved=True,
                         changed_files=tuple(proof_res.changes.keys()),
                         waivers=v_out.gap_waivers,
-                        usage_by_role={r: u.to_dict() for r, u in cur.usage_by_role.items()},
+                        usage_by_role=usage_dict,
                     )
                     write_pr_receipt(receipt, self.run_dir, title=cur.task[:100], summary=v_out.summary)
                     return self.store.save(
@@ -999,6 +1387,7 @@ class LoopController:
                             delivered_commit_sha=delivery.commit_sha,
                             verifier_backend=verifier_route.backend,
                             verifier_model=verifier_route.model,
+                            verifier_effort=verifier_route.reasoning_effort or "",
                         ),
                         event="run_completed",
                         detail={"commit": delivery.commit_sha, "tree_sha": proof_res.source_tree_sha256},
@@ -1026,7 +1415,13 @@ class LoopController:
 
             next_round = cur.repair_round + 1
             cur = self.store.save(
-                _with_state(cur, status="RUNNING", phase="BUILDING", repair_round=next_round),
+                _with_state(
+                    cur,
+                    status="RUNNING",
+                    phase="BUILDING",
+                    repair_round=next_round,
+                    pending_repair_feedback=json.dumps(repair_items),
+                ),
                 event="repair_round_started",
                 detail={"round": next_round, "items": repair_items[:10]},
             )
@@ -1035,27 +1430,39 @@ class LoopController:
                 plan,
                 plan.milestones[-1],
                 repair_feedback=repair_items,
+                all_milestones=plan.milestones,
             )
             cur, _, fix_res = self._run_role(
                 cur,
                 lease,
                 role="builder",
-                route=self.config.primary_route,
+                route=primary_route,
                 prompt=repair_prompt,
                 readonly=False,
                 schema=None,
                 report_name=None,
                 allow_failover=False,
+                milestone_id=f"repair-{next_round}",
             )
+            budget_msg = self._budget_exceeded_detail(cur)
+            if fix_res.exit_code == 2 or budget_msg is not None:
+                return self._stop(cur, "budget_exceeded", budget_msg or fix_res.error_message)
             if fix_res.quota_exceeded:
                 return self._stop(
                     cur,
                     "quota_exhausted",
-                    f"Primary Builder backend {self.config.primary_route.backend!r} hit quota during repair round {next_round}.",
+                    f"Primary Builder backend {primary_route.backend!r} hit quota during repair round {next_round}.",
                     recovery_command=f"autocode resume --run-dir {self.run_dir}",
+                )
+            if fix_res.auth_failed:
+                return self._stop(
+                    cur,
+                    "auth_failed",
+                    f"Primary Builder backend {primary_route.backend!r} auth failed during repair round {next_round}: {fix_res.error_message}",
                 )
             if fix_res.exit_code != 0:
                 return self._stop(cur, "provider_error", f"Builder repair failed: {fix_res.error_message}")
+            cur = self.store.save(_with_state(cur, pending_repair_feedback=""), event="repair_round_completed")
 
     def start(
         self,
@@ -1071,17 +1478,25 @@ class LoopController:
     ) -> RunState:
         """Start a fresh run in an isolated Git worktree and execute Phase 1 planning."""
         rid = run_id or f"run-{uuid.uuid4().hex[:12]}"
-        task_wt = create_task_worktree(
-            project_root,
-            task,
-            base_ref=base_ref,
-            worktrees_root=worktrees_root,
-            suffix_seed=rid,
-        )
-        patch_sha = hashlib.sha256(base_patch).hexdigest() if base_patch is not None else None
+        # Acquire lease BEFORE creating worktree or checking initialization (audit B2-09).
         lease = acquire_lease(self.run_dir, rid)
         self.store.bind_lease(lease)
         try:
+            if self.store.exists():
+                raise StateTransitionError(f"run directory already initialized: {self.run_dir}")
+            task_wt = create_task_worktree(
+                project_root,
+                task,
+                base_ref=base_ref,
+                worktrees_root=worktrees_root,
+                suffix_seed=rid,
+            )
+            patch_sha: str | None = None
+            if base_patch is not None:
+                patch_sha = _persist_base_patch(self.run_dir, base_patch)
+                _apply_base_patch_to_worktree(task_wt.worktree_path, base_patch)
+            if requirements is not None:
+                save_requirements_handoff(self.run_dir, requirements)
             init_state = RunState(
                 schema_version=2,
                 run_id=rid,
@@ -1097,8 +1512,11 @@ class LoopController:
                 max_repair_rounds=self.config.max_repair_rounds,
                 primary_backend=self.config.primary_route.backend,
                 primary_model=self.config.primary_route.model,
+                primary_effort=self.config.primary_route.reasoning_effort or "",
                 verifier_backend=self.config.verifier_route.backend,
                 verifier_model=self.config.verifier_route.model,
+                verifier_effort=self.config.verifier_route.reasoning_effort or "",
+                max_cost_usd=self.config.max_cost_usd,
                 lease_epoch=lease.lease_epoch,
             )
             saved = self.store.save(
@@ -1116,12 +1534,17 @@ class LoopController:
         requirements: RequirementsHandoff | None = None,
     ) -> RunState:
         """Supply user answers to ``NEEDS_INPUT (ambiguity_questions)`` and resume Phase 1 planning."""
-        cur = self.store.load()
-        if cur.status != "NEEDS_INPUT" or cur.needs_input_kind != "ambiguity_questions":
-            raise PlanError(f"run is not awaiting ambiguity answers (status={cur.status}, kind={cur.needs_input_kind})")
-        lease = acquire_lease(self.run_dir, cur.run_id)
+        peek = self.store.load()
+        lease = acquire_lease(self.run_dir, peek.run_id)
         self.store.bind_lease(lease)
         try:
+            cur = self.store.load()
+            if cur.status != "NEEDS_INPUT" or cur.needs_input_kind != "ambiguity_questions":
+                raise PlanError(
+                    f"run is not awaiting ambiguity answers (status={cur.status}, kind={cur.needs_input_kind})"
+                )
+            if requirements is not None:
+                save_requirements_handoff(self.run_dir, requirements)
             return self._run_phase1_planning(cur, lease, requirements=requirements, answers=answers)
         finally:
             self.store.bind_lease(None)
@@ -1133,71 +1556,110 @@ class LoopController:
         *,
         base_patch: bytes | None = None,
     ) -> RunState:
-        """Verify exact SHA-256 plan approval token and proceed (``DONE`` if ``plan_only``, else Phase 2)."""
-        cur = self.store.load()
-        if cur.status != "NEEDS_INPUT" or cur.needs_input_kind not in ("plan_approval", "plan_approval_at_cap"):
-            raise PlanError(f"run is not awaiting plan approval (status={cur.status}, kind={cur.needs_input_kind})")
-        plan = load_plan(self.run_dir, revision=cur.plan_revision)
-        verified_token = verify_approval_token(plan, submitted_token)
-
-        lease = acquire_lease(self.run_dir, cur.run_id)
+        """Verify exact SHA-256 plan approval token under lease and proceed (``DONE`` if ``plan_only``, else Phase 2)."""
+        peek = self.store.load()
+        lease = acquire_lease(self.run_dir, peek.run_id)
         self.store.bind_lease(lease)
         try:
+            cur = self.store.load()
+            if cur.status != "NEEDS_INPUT" or cur.needs_input_kind not in ("plan_approval", "plan_approval_at_cap"):
+                raise PlanError(f"run is not awaiting plan approval (status={cur.status}, kind={cur.needs_input_kind})")
+            plan = load_plan(
+                self.run_dir,
+                revision=cur.plan_revision,
+                expected_token=cur.pending_approval_token,
+            )
+            verified_token = verify_approval_token(plan, submitted_token)
             save_plan(self.run_dir, plan, approved=True)
+
+            # Single atomic transition to DONE for plan_only mode (audit B2-10).
+            if cur.mode == "plan_only":
+                return self.store.save(
+                    _with_state(
+                        cur,
+                        status="DONE",
+                        phase="COMPLETE",
+                        approved_plan_token=verified_token,
+                        pending_approval_token=None,
+                        needs_input_kind=None,
+                    ),
+                    event="plan_only_completed",
+                    detail={"token": verified_token},
+                )
+
             approved_state = self.store.save(
                 _with_state(
                     cur,
                     status="RUNNING",
                     approved_plan_token=verified_token,
+                    pending_approval_token=None,
                     needs_input_kind=None,
                 ),
                 event="plan_approved",
                 detail={"token": verified_token},
             )
-            if approved_state.mode == "plan_only":
-                return self.store.save(
-                    _with_state(approved_state, status="DONE", phase="COMPLETE"),
-                    event="plan_only_completed",
-                    detail={"token": verified_token},
-                )
-            return self._run_phase2_build_and_verify(approved_state, lease, plan, base_patch=base_patch)
+            loaded_patch = _load_persisted_base_patch(
+                self.run_dir, approved_state.base_patch_sha256, override_patch=base_patch
+            )
+            return self._run_phase2_build_and_verify(approved_state, lease, plan, base_patch=loaded_patch)
         finally:
             self.store.bind_lease(None)
             release_lease(self.run_dir, lease)
 
     def resume(self, *, base_patch: bytes | None = None) -> RunState:
-        """Crash-safe resume: reclaims dead lease, reconciles any interrupted launch, and continues cleanly."""
-        cur = self.store.load()
-        if cur.status in ("DONE", "NEEDS_INPUT"):
-            return cur
-        ws = Path(cur.workspace).resolve()
-        lease = acquire_lease(self.run_dir, cur.run_id)
+        """Crash-safe resume: reclaims dead lease, reloads state under lock, reconciles launch, and continues."""
+        peek = self.store.load()
+        if peek.status in ("DONE", "NEEDS_INPUT"):
+            return peek
+        lease = acquire_lease(self.run_dir, peek.run_id)
         self.store.bind_lease(lease)
         try:
+            cur = self.store.load()
+            if cur.status in ("DONE", "NEEDS_INPUT"):
+                return cur
+            ws = Path(cur.workspace).resolve()
             rec = reconcile_inflight_launch(self.run_dir, ws)
             skip_build = False
             if rec is not None:
                 self.store.append_event(
                     "inflight_reconciled",
-                    {"role": rec.launch.role, "action": rec.action, "detail": rec.detail},
+                    {
+                        "role": rec.launch.role,
+                        "milestone_id": rec.launch.milestone_id,
+                        "action": rec.action,
+                        "detail": rec.detail,
+                    },
                 )
                 clear_inflight_launch(self.run_dir, lease)
                 if rec.action == "resume_verify" and rec.launch.role == "builder":
                     skip_build = True
 
             if cur.approved_plan_token:
-                plan = load_plan(self.run_dir, approved=True)
+                # Honor plan_only mode during recovery without EVER entering Phase 2 (audit B2-10).
+                if cur.mode == "plan_only":
+                    return self.store.save(
+                        _with_state(cur, status="DONE", phase="COMPLETE", stop_reason=None, stop_detail=""),
+                        event="plan_only_completed",
+                        detail={"token": cur.approved_plan_token},
+                    )
+                plan = load_plan(self.run_dir, approved=True, expected_token=cur.approved_plan_token)
+                # Only skip build if single-milestone or ALL milestones already completed (audit B2-04).
+                all_ms_done = set(cur.completed_milestones) >= {m.id for m in plan.milestones}
+                effective_skip = skip_build and (len(plan.milestones) == 1 or all_ms_done)
+                loaded_patch = _load_persisted_base_patch(
+                    self.run_dir, cur.base_patch_sha256, override_patch=base_patch
+                )
                 resumed = self.store.save(
                     _with_state(cur, status="RUNNING", stop_reason=None, stop_detail=""),
                     event="run_resumed",
-                    detail={"skip_initial_build": skip_build},
+                    detail={"skip_initial_build": effective_skip},
                 )
                 return self._run_phase2_build_and_verify(
                     resumed,
                     lease,
                     plan,
-                    skip_initial_build=skip_build,
-                    base_patch=base_patch,
+                    skip_initial_build=effective_skip,
+                    base_patch=loaded_patch,
                 )
             resumed = self.store.save(
                 _with_state(cur, status="RUNNING", stop_reason=None, stop_detail=""),
@@ -1209,11 +1671,14 @@ class LoopController:
             release_lease(self.run_dir, lease)
 
     def stop(self, detail: str = "Stopped by user.") -> RunState:
-        """Transition the run cleanly to ``STOPPED`` (``user_stopped``)."""
-        cur = self.store.load()
-        lease = acquire_lease(self.run_dir, cur.run_id)
+        """Transition a non-DONE run cleanly to ``STOPPED`` (``user_stopped``)."""
+        peek = self.store.load()
+        lease = acquire_lease(self.run_dir, peek.run_id)
         self.store.bind_lease(lease)
         try:
+            cur = self.store.load()
+            if cur.status == "DONE":
+                raise StateTransitionError("cannot stop a run that is already DONE")
             return self._stop(cur, "user_stopped", detail)
         finally:
             self.store.bind_lease(None)
@@ -1235,16 +1700,37 @@ def verify_plan_workspace(
     config.validate()
     rdir = Path(run_dir).resolve()
     ws = Path(workspace).resolve()
-    plan = load_plan(rdir, approved=True)
-    plan_token = plan.approval_token()
+    store = StateStore(rdir)
+    expected_token: str | None = None
+    effective_base_commit = base_commit
+    effective_patch_sha = base_patch_sha256
+    primary_route = config.primary_route
+    active_route = config.verifier_route
     run_id = rdir.name
+
+    # If run_dir holds a saved run state, bind token, immutable base_commit, and base_patch digest (B2-08, B2-29).
+    if store.exists():
+        saved = store.load()
+        run_id = saved.run_id
+        if saved.approved_plan_token:
+            expected_token = saved.approved_plan_token
+        if base_commit == "HEAD" and saved.base_commit:
+            effective_base_commit = saved.base_commit
+        if effective_patch_sha is None and saved.base_patch_sha256:
+            effective_patch_sha = saved.base_patch_sha256
+        primary_route = _resolve_primary_route(saved, config)
+        _assert_independent_pair(primary_route, active_route)
+
+    plan = load_plan(rdir, approved=True, expected_token=expected_token)
+    plan_token = plan.approval_token()
+    loaded_patch = _load_persisted_base_patch(rdir, effective_patch_sha, override_patch=base_patch)
 
     proof_res = run_unified_proof(
         workspace=ws,
         plan=plan,
-        base_commit=base_commit,
-        base_patch=base_patch,
-        base_patch_sha256=base_patch_sha256,
+        base_commit=effective_base_commit,
+        base_patch=loaded_patch,
+        base_patch_sha256=effective_patch_sha,
         timeout_seconds=config.proof_timeout_seconds,
         max_mutants_per_file=config.max_mutants_per_file,
     )
@@ -1259,34 +1745,53 @@ def verify_plan_workspace(
             detail=detail or f"deterministic proof returned {proof_res.verdict.status}",
         )
 
-    # Strictly read-only second-vendor Verifier/QA with strict cross-vendor quota failover!
-    diff_summary = diff_workspace_against_commit(ws, base_commit)
-    v_prompt = build_verifier_prompt(plan.summary, plan, diff_summary, proof_res.verdict)
+    # Strictly read-only second-vendor Verifier/QA with strict cross-vendor quota & auth failover!
+    diff_summary = proof_res.diff_summary or DiffSummary(
+        base_commit=effective_base_commit,
+        added=(),
+        modified=(),
+        deleted=(),
+        unified_diff=proof_res.diff_unified,
+    )
+    v_prompt = build_verifier_prompt(
+        plan.summary,
+        plan,
+        diff_summary,
+        proof_res.verdict,
+        coverage_status=proof_res.coverage_status,
+        mutation_status=proof_res.mutation_status,
+    )
     schema_path = _stage_schema_file(rdir, "verify_plan_verifier", VERIFIER_SCHEMA)
-    report_path = rdir / "reports" / "verify-plan-verifier.json"
-    report_path.parent.mkdir(parents=True, exist_ok=True)
+    reports_dir = rdir / "reports"
+    reports_dir.mkdir(parents=True, exist_ok=True)
 
-    active_route = config.verifier_route
     spent: set[str] = set()
-    usage_by_role: dict[str, dict[str, int | float | None]] = {}
+    verifier_usage = RoleUsage()
 
     while True:
+        _assert_independent_pair(primary_route, active_route)
         before_snap = snapshot_source_tree(ws)
         backend = registry.get(active_route.backend)
         if not isinstance(backend, RunnableBackend):
             raise RuntimeError(f"backend {active_route.backend!r} does not implement run()")
-        res = backend.run(
-            RunRequest(
-                role="verifier",
-                route=active_route,
-                workspace=ws,
-                prompt=v_prompt,
-                schema_path=schema_path,
-                report_path=report_path,
-                readonly=True,
-                timeout_seconds=config.stage_timeout_seconds,
+        attempt_report = reports_dir / f"verify-plan-verifier-{uuid.uuid4().hex[:8]}.json"
+        try:
+            res = backend.run(
+                RunRequest(
+                    role="verifier",
+                    route=active_route,
+                    workspace=ws,
+                    prompt=v_prompt,
+                    schema_path=schema_path,
+                    report_path=attempt_report,
+                    readonly=True,
+                    timeout_seconds=config.stage_timeout_seconds,
+                )
             )
-        )
+        except Exception as error:  # noqa: BLE001
+            msg = str(error)
+            res = RunResult(exit_code=1, auth_failed=is_auth_failure(msg), error_message=msg)
+
         after_snap = snapshot_source_tree(ws)
         if after_snap.sha256 != before_snap.sha256:
             return VerifyPlanResult(
@@ -1298,20 +1803,18 @@ def verify_plan_workspace(
                 stop_reason="worktree_error",
                 detail=f"read-only Verifier mutated workspace: {changed_paths_between(before_snap, after_snap)}",
             )
-        prev = usage_by_role.get("verifier")
-        usage_by_role["verifier"] = {
-            "calls": int(prev["calls"] or 0) + 1 if prev else 1,
-            "input_tokens": int(prev["input_tokens"] or 0) + res.input_tokens if prev else res.input_tokens,
-            "output_tokens": int(prev["output_tokens"] or 0) + res.output_tokens if prev else res.output_tokens,
-            "cached_tokens": int(prev["cached_tokens"] or 0) + res.cached_tokens if prev else res.cached_tokens,
-            "cost_usd": res.cost_usd,
-        }
-        if not res.quota_exceeded:
+        verifier_usage = verifier_usage.add(
+            input_tokens=res.input_tokens,
+            output_tokens=res.output_tokens,
+            cached_tokens=res.cached_tokens,
+            cost_usd=res.cost_usd,
+        )
+        if not (res.quota_exceeded or res.auth_failed):
             break
         spent.add(active_route.backend)
-        roles_map = {"builder": config.primary_route, "verifier": active_route}
+        roles_map = {"builder": primary_route, "verifier": active_route}
         decision = choose_quota_failover(
-            run_backend=config.primary_route.backend,
+            run_backend=primary_route.backend,
             roles=roles_map,
             role="verifier",
             registry=registry,
@@ -1322,15 +1825,17 @@ def verify_plan_workspace(
             environ=config.environ if config.environ is not None else os.environ,
         )
         if decision.exhausted or decision.selected is None:
+            stop_kind: StopReason = "quota_exhausted" if res.quota_exceeded else "auth_failed"
             return VerifyPlanResult(
                 passed=False,
                 source_tree_sha256=proof_res.source_tree_sha256,
                 proof_result=proof_res,
                 verifier_outcome=None,
                 pr_receipt=None,
-                stop_reason="quota_exhausted",
-                detail="All independent second-vendor Verifier backends hit quota.",
+                stop_reason=stop_kind,
+                detail=f"All independent second-vendor Verifier backends failed ({stop_kind}).",
             )
+        _assert_independent_pair(primary_route, decision.selected)
         active_route = decision.selected
 
     if res.exit_code != 0:
@@ -1344,8 +1849,20 @@ def verify_plan_workspace(
             detail=res.error_message,
         )
 
-    v_out = parse_verifier_output(res.final_text, backend=active_route.backend, model=active_route.model)
-    unresolved = _check_unresolved_gaps(proof_res.verdict, v_out.gap_waivers)
+    try:
+        v_out = parse_verifier_output(res.final_text, backend=active_route.backend, model=active_route.model)
+    except PlanError as error:
+        return VerifyPlanResult(
+            passed=False,
+            source_tree_sha256=proof_res.source_tree_sha256,
+            proof_result=proof_res,
+            verifier_outcome=None,
+            pr_receipt=None,
+            stop_reason="provider_error",
+            detail=str(error),
+        )
+
+    _, unresolved = validate_gap_waivers(ws, proof_res.verdict, v_out.gap_waivers)
     if not v_out.approved or unresolved:
         return VerifyPlanResult(
             passed=False,
@@ -1357,34 +1874,35 @@ def verify_plan_workspace(
             detail=v_out.summary or "Verifier did not approve or gaps remain unresolved.",
         )
 
-    try:
-        receipt = build_pr_receipt(
-            workspace=ws,
-            mode="verify_plan",
-            run_id=run_id,
-            plan_token=plan_token,
-            base_commit=diff_summary.base_commit,
-            head_commit="",
-            branch_name=branch_name or "working-tree",
-            source_tree_sha256=proof_res.source_tree_sha256,
-            proof_verdict=proof_res.verdict,
-            verifier_backend=active_route.backend,
-            verifier_model=active_route.model,
-            verifier_approved=True,
-            changed_files=tuple(proof_res.changes.keys()),
-            waivers=v_out.gap_waivers,
-            usage_by_role=usage_by_role,
-        )
-    except ReceiptError as error:
-        return VerifyPlanResult(
-            passed=False,
-            source_tree_sha256=proof_res.source_tree_sha256,
-            proof_result=proof_res,
-            verifier_outcome=v_out,
-            pr_receipt=None,
-            detail=str(error),
-        )
-    write_pr_receipt(receipt, rdir, title=plan.summary[:100], summary=v_out.summary)
+    with run_dir_lock(rdir):
+        try:
+            receipt = build_pr_receipt(
+                workspace=ws,
+                mode="verify_plan",
+                run_id=run_id,
+                plan_token=plan_token,
+                base_commit=diff_summary.base_commit,
+                head_commit="",
+                branch_name=branch_name or "working-tree",
+                source_tree_sha256=proof_res.source_tree_sha256,
+                proof_verdict=proof_res.verdict,
+                verifier_backend=active_route.backend,
+                verifier_model=active_route.model,
+                verifier_approved=True,
+                changed_files=tuple(proof_res.changes.keys()),
+                waivers=v_out.gap_waivers,
+                usage_by_role={"verifier": verifier_usage.to_dict()},
+            )
+        except ReceiptError as error:
+            return VerifyPlanResult(
+                passed=False,
+                source_tree_sha256=proof_res.source_tree_sha256,
+                proof_result=proof_res,
+                verifier_outcome=v_out,
+                pr_receipt=None,
+                detail=str(error),
+            )
+        write_pr_receipt(receipt, rdir, title=plan.summary[:100], summary=v_out.summary)
     return VerifyPlanResult(
         passed=True,
         source_tree_sha256=proof_res.source_tree_sha256,

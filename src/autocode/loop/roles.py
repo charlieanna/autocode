@@ -329,6 +329,7 @@ def build_builder_prompt(
     milestone: PlanMilestone,
     *,
     repair_feedback: Sequence[str] = (),
+    all_milestones: Sequence[PlanMilestone] = (),
 ) -> str:
     """Build a zero-JSON Builder prompt (edits repo files directly, advisory paths only)."""
     parts = [
@@ -337,15 +338,22 @@ def build_builder_prompt(
         "and run the project's tests to verify they pass.",
         f"TASK:\n{task.strip()}",
         f"APPROVED PLAN SUMMARY:\n{plan.summary}",
-        f"CURRENT MILESTONE [{milestone.id}]: {milestone.title}\n{milestone.description}",
     ]
-    if milestone.acceptance_criteria:
-        parts.append("ACCEPTANCE CRITERIA:\n" + "\n".join(f"- {c}" for c in milestone.acceptance_criteria))
-    if milestone.advisory_paths:
-        parts.append(
-            "ADVISORY PATHS (guidance only — you may also update any related test/helper files as needed):\n"
-            + "\n".join(f"- {p}" for p in milestone.advisory_paths)
-        )
+    if repair_feedback and all_milestones:
+        ms_lines: list[str] = []
+        for ms in all_milestones:
+            crit = "; ".join(ms.acceptance_criteria) if ms.acceptance_criteria else ms.description
+            ms_lines.append(f"- [{ms.id}] {ms.title}: {crit}")
+        parts.append("APPROVED PLAN MILESTONES & ACCEPTANCE CRITERIA:\n" + "\n".join(ms_lines))
+    else:
+        parts.append(f"CURRENT MILESTONE [{milestone.id}]: {milestone.title}\n{milestone.description}")
+        if milestone.acceptance_criteria:
+            parts.append("ACCEPTANCE CRITERIA:\n" + "\n".join(f"- {c}" for c in milestone.acceptance_criteria))
+        if milestone.advisory_paths:
+            parts.append(
+                "ADVISORY PATHS (guidance only — you may also update any related test/helper files as needed):\n"
+                + "\n".join(f"- {p}" for p in milestone.advisory_paths)
+            )
     if plan.supersedes:
         parts.append(
             "APPROVED SUPERSEDED TESTS (only these original tests may be updated/replaced):\n"
@@ -365,6 +373,9 @@ def build_verifier_prompt(
     plan: CanonicalPlan,
     diff_summary: DiffSummary,
     proof_verdict: ProofVerdict,
+    *,
+    coverage_status: str = "ok",
+    mutation_status: str = "ok",
 ) -> str:
     """Build a strictly read-only second-vendor Verifier/QA prompt with Surviving Mutant Map."""
     gaps_payload = [
@@ -391,6 +402,8 @@ def build_verifier_prompt(
             {
                 "status": proof_verdict.status,
                 "diff_kind": proof_verdict.diff_kind,
+                "coverage_status": coverage_status,
+                "mutation_status": mutation_status,
                 "fail_to_pass": list(proof_verdict.fail_to_pass),
                 "pass_to_pass": list(proof_verdict.pass_to_pass),
                 "superseded_matched": list(proof_verdict.superseded_matched),
@@ -414,40 +427,80 @@ def build_verifier_prompt(
     return "\n\n".join(parts) + "\n"
 
 
+def _require_bool(raw: Any, *, field_name: str, default: bool | None = None) -> bool:
+    if raw is None and default is not None:
+        return default
+    if type(raw) is not bool:
+        raise PlanError(f"{field_name} must be a JSON boolean, got {type(raw).__name__}")
+    return raw
+
+
+def _require_str_list(raw: Any, *, field_name: str) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise PlanError(f"{field_name} must be a JSON array, got {type(raw).__name__}")
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            raise PlanError(f"{field_name} entries must be strings, got {type(item).__name__}")
+        if item.strip():
+            out.append(item.strip())
+    return tuple(out)
+
+
+def _require_dict_list(raw: Any, *, field_name: str) -> list[dict[str, Any]]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise PlanError(f"{field_name} must be a JSON array, got {type(raw).__name__}")
+    out: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise PlanError(f"{field_name} entries must be JSON objects, got {type(item).__name__}")
+        out.append(item)
+    return out
+
+
 def parse_architect_output(raw_text: str, *, revision: int) -> ArchitectOutcome:
     data = _extract_json_object(raw_text, "Architect")
-    status_raw = str(data.get("status") or "").strip().lower()
-    if status_raw not in ("ready", "needs_input"):
+    status_raw = data.get("status")
+    if not isinstance(status_raw, str) or status_raw.strip().lower() not in ("ready", "needs_input"):
         raise PlanError(f"Architect returned invalid status: {status_raw!r}")
-    questions = tuple(str(q).strip() for q in (data.get("questions") or ()) if str(q).strip())
-    if status_raw == "needs_input":
+    status_norm = status_raw.strip().lower()
+    questions = _require_str_list(data.get("questions"), field_name="Architect.questions")
+    if status_norm == "needs_input":
         if not questions:
             raise PlanError("Architect returned status='needs_input' without any questions")
         return ArchitectOutcome(status="needs_input", questions=questions, plan=None)
     raw_plan = data.get("plan")
     if not isinstance(raw_plan, dict):
         raise PlanError("Architect returned status='ready' without a plan object")
+    raw_milestones = _require_dict_list(raw_plan.get("milestones"), field_name="Architect.plan.milestones")
     milestones = tuple(
         PlanMilestone(
             id=str(m.get("id") or f"M{idx}").strip(),
             title=str(m.get("title") or "").strip(),
             description=str(m.get("description") or "").strip(),
-            acceptance_criteria=tuple(str(x).strip() for x in (m.get("acceptance_criteria") or ()) if str(x).strip()),
-            advisory_paths=tuple(str(x).strip() for x in (m.get("advisory_paths") or ()) if str(x).strip()),
-            guard_only=bool(m.get("guard_only", False)),
+            acceptance_criteria=_require_str_list(
+                m.get("acceptance_criteria"), field_name=f"milestone[{idx}].acceptance_criteria"
+            ),
+            advisory_paths=_require_str_list(m.get("advisory_paths"), field_name=f"milestone[{idx}].advisory_paths"),
+            guard_only=_require_bool(m.get("guard_only"), field_name=f"milestone[{idx}].guard_only", default=False),
         )
-        for idx, m in enumerate(raw_plan.get("milestones") or (), start=1)
-        if isinstance(m, dict)
+        for idx, m in enumerate(raw_milestones, start=1)
     )
+    raw_guards = _require_dict_list(raw_plan.get("guards"), field_name="Architect.plan.guards")
     guards = tuple(
         GuardSpec(
             criterion_id=str(g.get("criterion_id") or "").strip(),
             test_name=str(g.get("test_name") or "").strip() or None,
             command=str(g.get("command") or "").strip() or None,
         )
-        for g in (raw_plan.get("guards") or ())
-        if isinstance(g, dict) and (str(g.get("test_name") or "").strip() or str(g.get("command") or "").strip())
+        for g in raw_guards
+        if str(g.get("test_name") or "").strip() or str(g.get("command") or "").strip()
     )
+    raw_supersedes = _require_dict_list(raw_plan.get("supersedes"), field_name="Architect.plan.supersedes")
     supersedes = tuple(
         SupersedesSpec(
             criterion_id=str(s.get("criterion_id") or "").strip(),
@@ -455,8 +508,8 @@ def parse_architect_output(raw_text: str, *, revision: int) -> ArchitectOutcome:
             test=str(s.get("test") or "").strip(),
             reason=str(s.get("reason") or "").strip(),
         )
-        for s in (raw_plan.get("supersedes") or ())
-        if isinstance(s, dict) and str(s.get("file") or "").strip() and str(s.get("test") or "").strip()
+        for s in raw_supersedes
+        if str(s.get("file") or "").strip() and str(s.get("test") or "").strip()
     )
     plan = CanonicalPlan(
         revision=revision,
@@ -464,11 +517,13 @@ def parse_architect_output(raw_text: str, *, revision: int) -> ArchitectOutcome:
         milestones=milestones,
         guards=guards,
         supersedes=supersedes,
-        assumptions=tuple(str(x).strip() for x in (raw_plan.get("assumptions") or ()) if str(x).strip()),
-        constraints=tuple(str(x).strip() for x in (raw_plan.get("constraints") or ()) if str(x).strip()),
-        exclusions=tuple(str(x).strip() for x in (raw_plan.get("exclusions") or ()) if str(x).strip()),
-        guard_only=bool(raw_plan.get("guard_only", False)),
-        allow_import_seam=bool(raw_plan.get("allow_import_seam", True)),
+        assumptions=_require_str_list(raw_plan.get("assumptions"), field_name="Architect.plan.assumptions"),
+        constraints=_require_str_list(raw_plan.get("constraints"), field_name="Architect.plan.constraints"),
+        exclusions=_require_str_list(raw_plan.get("exclusions"), field_name="Architect.plan.exclusions"),
+        guard_only=_require_bool(raw_plan.get("guard_only"), field_name="Architect.plan.guard_only", default=False),
+        allow_import_seam=_require_bool(
+            raw_plan.get("allow_import_seam"), field_name="Architect.plan.allow_import_seam", default=True
+        ),
     )
     plan.validate()
     return ArchitectOutcome(status="ready", questions=(), plan=plan)
@@ -482,17 +537,17 @@ def parse_plan_review_output(
     model: str = "",
 ) -> PlanReviewVerdict:
     data = _extract_json_object(raw_text, "Plan Reviewer")
-    if type(data.get("approved")) is not bool:
-        raise PlanError("Plan Reviewer response requires boolean 'approved'")
+    approved_raw = _require_bool(data.get("approved"), field_name="Plan Reviewer.approved")
+    raw_concerns = _require_dict_list(data.get("concerns"), field_name="Plan Reviewer.concerns")
     concerns: list[ReviewConcern] = []
-    for idx, item in enumerate(data.get("concerns") or (), start=1):
-        if not isinstance(item, dict):
-            continue
+    for idx, item in enumerate(raw_concerns, start=1):
         sev_raw = str(item.get("severity") or "blocking").strip().lower()
+        if sev_raw not in ("blocking", "advisory"):
+            raise PlanError(f"Plan Reviewer concern[{idx}] has invalid severity {sev_raw!r}")
         sev: ConcernSeverity = "advisory" if sev_raw == "advisory" else "blocking"
         summary = str(item.get("summary") or "").strip()
         if not summary:
-            continue
+            raise PlanError(f"Plan Reviewer concern[{idx}] is missing summary")
         concerns.append(
             ReviewConcern(
                 id=str(item.get("id") or f"C{idx}").strip(),
@@ -503,7 +558,7 @@ def parse_plan_review_output(
             )
         )
     has_blocking = any(c.severity == "blocking" for c in concerns)
-    approved = bool(data["approved"]) and not has_blocking
+    approved = approved_raw and not has_blocking
     return PlanReviewVerdict(
         round_number=round_number,
         approved=approved,
@@ -521,17 +576,17 @@ def parse_verifier_output(
     model: str = "",
 ) -> VerifierOutcome:
     data = _extract_json_object(raw_text, "Verifier/QA")
-    if type(data.get("approved")) is not bool:
-        raise PlanError("Verifier/QA response requires boolean 'approved'")
+    approved_raw = _require_bool(data.get("approved"), field_name="Verifier/QA.approved")
+    raw_findings = _require_dict_list(data.get("findings"), field_name="Verifier/QA.findings")
     findings: list[VerifierFinding] = []
-    for idx, item in enumerate(data.get("findings") or (), start=1):
-        if not isinstance(item, dict):
-            continue
+    for idx, item in enumerate(raw_findings, start=1):
         sev_raw = str(item.get("severity") or "blocking").strip().lower()
+        if sev_raw not in ("blocking", "advisory"):
+            raise PlanError(f"Verifier/QA finding[{idx}] has invalid severity {sev_raw!r}")
         sev: ConcernSeverity = "advisory" if sev_raw == "advisory" else "blocking"
         detail = str(item.get("detail") or "").strip()
         if not detail:
-            continue
+            raise PlanError(f"Verifier/QA finding[{idx}] is missing detail")
         raw_line = item.get("line")
         line_num = int(raw_line) if isinstance(raw_line, int) and type(raw_line) is not bool and raw_line >= 0 else 0
         findings.append(
@@ -544,17 +599,17 @@ def parse_verifier_output(
                 failing_input=str(item.get("failing_input") or "").strip(),
             )
         )
+    raw_waivers = _require_dict_list(data.get("gap_waivers"), field_name="Verifier/QA.gap_waivers")
     waivers: list[GapWaiver] = []
-    for w in data.get("gap_waivers") or ():
-        if not isinstance(w, dict):
-            continue
+    for idx, w in enumerate(raw_waivers, start=1):
         gid = str(w.get("gap_id") or "").strip()
         sha = str(w.get("blob_sha256") or "").strip().lower()
         reason = str(w.get("reason") or "").strip()
-        if gid and reason:
-            waivers.append(GapWaiver(gap_id=gid, blob_sha256=sha, reason=reason))
+        if not gid or not reason:
+            raise PlanError(f"Verifier/QA gap_waivers[{idx}] requires non-empty gap_id and reason")
+        waivers.append(GapWaiver(gap_id=gid, blob_sha256=sha, reason=reason))
     has_blocking = any(f.severity == "blocking" for f in findings)
-    approved = bool(data["approved"]) and not has_blocking
+    approved = approved_raw and not has_blocking
     return VerifierOutcome(
         approved=approved,
         summary=str(data.get("summary") or "").strip(),

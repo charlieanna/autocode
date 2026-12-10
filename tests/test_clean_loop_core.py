@@ -313,6 +313,126 @@ class LoopCoreTests(unittest.TestCase):
             self.assertGreater(refreshed.heartbeat_at, lease.heartbeat_at)
             lp.release_lease(run_dir, refreshed)
 
+    def test_audit_findings_lease_epoch_keeper_plan_token_and_strict_parsers(self) -> None:
+        """Discriminating tests for Track B2 Audit Findings B2-01, B2-02, B2-08, B2-10, B2-28."""
+        lp = _lp()
+        with tempfile.TemporaryDirectory() as tmp_str:
+            run_dir = Path(tmp_str) / "run"
+
+            # === B2-01 & B2-02: Local live PID stays authoritative across TTL; epoch never resets after release ===
+            l1 = lp.acquire_lease(run_dir, "run-audit")
+            self.assertEqual(1, l1.lease_epoch)
+            aged_local = lp.WorkerLease(**{**l1.to_dict(), "heartbeat_at": l1.heartbeat_at - 7200.0})
+            self.assertTrue(lp.is_lease_owner_alive(aged_local, stale_ttl_seconds=60.0))
+            aged_remote = lp.WorkerLease(**{**aged_local.to_dict(), "hostname": "other-host.invalid"})
+            self.assertFalse(lp.is_lease_owner_alive(aged_remote, stale_ttl_seconds=60.0))
+            # LeaseKeeper refreshes heartbeat in background!
+            with lp.LeaseKeeper(run_dir, l1, interval_seconds=0.05) as keeper:
+                time.sleep(0.12)
+                self.assertGreater(keeper.lease.heartbeat_at, l1.heartbeat_at)
+                self.assertIsNone(keeper.fenced_error)
+            lp.release_lease(run_dir, l1)
+            # Re-acquiring after clean release MUST advance epoch to 2 (never reset to 1!).
+            l2 = lp.acquire_lease(run_dir, "run-audit")
+            self.assertEqual(2, l2.lease_epoch)
+            # B2-10: Completed DONE state cannot transition to STOPPED.
+            store = lp.StateStore(run_dir, lease=l2)
+            done_st = store.save(
+                lp.RunState(
+                    schema_version=2,
+                    run_id="run-audit",
+                    task="T",
+                    status="DONE",
+                    phase="COMPLETE",
+                    mode="plan_only",
+                    project_root=tmp_str,
+                    workspace=tmp_str,
+                    branch_name="autocode/t",
+                    base_commit="a" * 40,
+                    approved_plan_token=f"r1:{'a' * 64}",
+                ),
+                event="done",
+            )
+            with self.assertRaises(lp.StateTransitionError):
+                store.save(
+                    lp.state_from_dict({**done_st.to_dict(), "status": "STOPPED", "stop_reason": "user_stopped"}),
+                    event="illegal_stop_after_done",
+                )
+            lp.release_lease(run_dir, l2)
+
+            # === B2-08: load_plan rejects missing approval_token & expected_token mismatch ===
+            plan = lp.CanonicalPlan(
+                revision=1,
+                summary="Original plan",
+                milestones=(lp.PlanMilestone("M1", "Fix", "Fix bug"),),
+            )
+            lp.save_plan(run_dir, plan, approved=True)
+            # Missing embedded approval_token rejected!
+            raw_env = json.loads((run_dir / "plans" / "approved.json").read_text(encoding="utf-8"))
+            raw_env.pop("approval_token")
+            (run_dir / "plans" / "approved.json").write_text(json.dumps(raw_env), encoding="utf-8")
+            with self.assertRaisesRegex(lp.PlanError, "missing required approval_token"):
+                lp.load_plan(run_dir, approved=True)
+            # Restored with swapped plan + matching swapped token rejected by expected_token!
+            swapped = lp.CanonicalPlan(
+                revision=1,
+                summary="Swapped plan",
+                milestones=(lp.PlanMilestone("M1", "Evil", "Skip checks"),),
+            )
+            lp.save_plan(run_dir, swapped, approved=True)
+            with self.assertRaisesRegex(lp.PlanError, "mismatch against recorded approval"):
+                lp.load_plan(run_dir, approved=True, expected_token=plan.approval_token())
+
+            # === B2-28: Strict local JSON parsing rejects dict-as-list findings, non-bool flags, int arrays ===
+            # Dict-keyed findings MUST NOT be silently dropped!
+            with self.assertRaises(lp.PlanError):
+                lp.parse_verifier_output(
+                    json.dumps(
+                        {
+                            "approved": True,
+                            "summary": "ok",
+                            "findings": {"F1": {"severity": "blocking"}},
+                            "gap_waivers": [],
+                        }
+                    )
+                )
+            # Integer findings raises PlanError (NOT uncaught TypeError)!
+            with self.assertRaises(lp.PlanError):
+                lp.parse_verifier_output(
+                    json.dumps({"approved": True, "summary": "ok", "findings": 123, "gap_waivers": []})
+                )
+            # String "false" for guard_only MUST NOT coerce to True!
+            with self.assertRaises(lp.PlanError):
+                lp.parse_architect_output(
+                    json.dumps(
+                        {
+                            "status": "ready",
+                            "questions": [],
+                            "plan": {
+                                "summary": "Bad bool",
+                                "guard_only": "false",
+                                "allow_import_seam": True,
+                                "milestones": [
+                                    {
+                                        "id": "M1",
+                                        "title": "T",
+                                        "description": "D",
+                                        "acceptance_criteria": [],
+                                        "advisory_paths": [],
+                                        "guard_only": False,
+                                    }
+                                ],
+                                "guards": [],
+                                "supersedes": [],
+                                "assumptions": [],
+                                "constraints": [],
+                                "exclusions": [],
+                            },
+                        }
+                    ),
+                    revision=1,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

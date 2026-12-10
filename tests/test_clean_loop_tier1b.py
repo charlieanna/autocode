@@ -806,6 +806,299 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
             # Verify unused helper hash check sanity.
             self.assertEqual(64, len(hashlib.sha256(b"ok").hexdigest()))
 
+    def test_audit_findings_multi_milestone_recovery_auth_failover_budget_base_patch_and_plan_only(self) -> None:
+        """Discriminating Tier 1B proofs for B2-04, B2-05, B2-06, B2-07, B2-09, B2-10, B2-12, B2-14, B2-15, B2-29, B2-30."""
+        lp = _lp()
+        pr = _pr()
+        wt = _wt()
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+
+            # === 1. B2-04 & B2-05: 3-milestone crash mid-M2 does NOT skip M2/M3; interrupted repair resumes cleanly ===
+            repo = tmp / "multi_ms"
+            _make_git_repo(
+                repo,
+                {
+                    "a.py": "def fa(x: int) -> int:\n    return 0\n",
+                    "b.py": "def fb(x: int) -> int:\n    return x\n",
+                    "c.py": "def fc(x: int) -> int:\n    return x\n",
+                    "tests/__init__.py": "",
+                    "tests/test_all.py": (
+                        "import unittest, a, b, c\n"
+                        "class T(unittest.TestCase):\n"
+                        "    def test_base(self):\n"
+                        "        self.assertEqual(0, a.fa(0))\n"
+                    ),
+                },
+            )
+            ms_built: list[str] = []
+            m2_crashed = {"done": False}
+            repair_quotaled = {"done": False}
+            v_calls = {"n": 0}
+
+            def agy_multi(req: Any) -> Any:
+                if req.role == "architect":
+                    return pr.RunResult(
+                        exit_code=0,
+                        final_text=json.dumps(
+                            {
+                                "status": "ready",
+                                "questions": [],
+                                "plan": {
+                                    "summary": "3 milestones",
+                                    "guard_only": False,
+                                    "allow_import_seam": True,
+                                    "milestones": [
+                                        {
+                                            "id": "M1",
+                                            "title": "Fix a",
+                                            "description": "a*2",
+                                            "acceptance_criteria": ["fa(x)=x*2"],
+                                            "advisory_paths": ["a.py"],
+                                            "guard_only": False,
+                                        },
+                                        {
+                                            "id": "M2",
+                                            "title": "Fix b",
+                                            "description": "b+2",
+                                            "acceptance_criteria": ["fb(x)=x+2"],
+                                            "advisory_paths": ["b.py"],
+                                            "guard_only": False,
+                                        },
+                                        {
+                                            "id": "M3",
+                                            "title": "Fix c",
+                                            "description": "c+3",
+                                            "acceptance_criteria": ["fc(x)=x+3"],
+                                            "advisory_paths": ["c.py"],
+                                            "guard_only": False,
+                                        },
+                                    ],
+                                    "guards": [],
+                                    "supersedes": [],
+                                    "assumptions": [],
+                                    "constraints": [],
+                                    "exclusions": [],
+                                },
+                            }
+                        ),
+                    )
+                ws = req.workspace
+                if "CURRENT MILESTONE [M1]" in req.prompt:
+                    ms_built.append("M1")
+                    (ws / "a.py").write_text("def fa(x: int) -> int:\n    return x * 2\n", encoding="utf-8")
+                    (ws / "tests" / "test_all.py").write_text(
+                        "import unittest, a, b, c\n"
+                        "class T(unittest.TestCase):\n"
+                        "    def test_base(self):\n"
+                        "        self.assertEqual(0, a.fa(0))\n"
+                        "    def test_a(self):\n"
+                        "        self.assertEqual(4, a.fa(2))\n",
+                        encoding="utf-8",
+                    )
+                    return pr.RunResult(exit_code=0, final_text="M1 done")
+                if "CURRENT MILESTONE [M2]" in req.prompt:
+                    ms_built.append("M2")
+                    if not m2_crashed["done"]:
+                        m2_crashed["done"] = True
+                        # Partial edit before simulated crash (non-zero exit / worker death)
+                        (ws / "b.py").write_text("def fb(x: int) -> int:\n    return x + 1\n", encoding="utf-8")
+                        return pr.RunResult(exit_code=1, error_message="simulated M2 interruption")
+                    (ws / "b.py").write_text("def fb(x: int) -> int:\n    return x + 2\n", encoding="utf-8")
+                    return pr.RunResult(exit_code=0, final_text="M2 finished")
+                if "CURRENT MILESTONE [M3]" in req.prompt:
+                    ms_built.append("M3")
+                    (ws / "c.py").write_text("def fc(x: int) -> int:\n    return x + 3\n", encoding="utf-8")
+                    (ws / "tests" / "test_all.py").write_text(
+                        "import unittest, a, b, c\n"
+                        "class T(unittest.TestCase):\n"
+                        "    def test_base(self):\n"
+                        "        self.assertEqual(0, a.fa(0))\n"
+                        "    def test_new(self):\n"
+                        "        self.assertEqual(4, a.fa(2))\n"
+                        "        self.assertEqual(3, b.fb(1))\n"
+                        "        self.assertEqual(4, c.fc(1))\n",
+                        encoding="utf-8",
+                    )
+                    return pr.RunResult(exit_code=0, final_text="M3 done")
+                # Repair round: verify ALL milestones appear in prompt (B2-13) and survive a quota stop on first try (B2-05)!
+                self.assertIn("[M1]", req.prompt)
+                self.assertIn("[M2]", req.prompt)
+                self.assertIn("[M3]", req.prompt)
+                if not repair_quotaled["done"]:
+                    repair_quotaled["done"] = True
+                    return pr.RunResult(exit_code=1, quota_exceeded=True, error_message="usage limit")
+                ms_built.append("REPAIR")
+                (ws / "tests" / "test_all.py").write_text(
+                    "import unittest, a, b, c\n"
+                    "class T(unittest.TestCase):\n"
+                    "    def test_base(self):\n"
+                    "        self.assertEqual(0, a.fa(0))\n"
+                    "    def test_new(self):\n"
+                    "        self.assertEqual(4, a.fa(2))\n"
+                    "        self.assertEqual(-6, a.fa(-3))\n"
+                    "        self.assertEqual(3, b.fb(1))\n"
+                    "        self.assertEqual(4, c.fc(1))\n",
+                    encoding="utf-8",
+                )
+                return pr.RunResult(exit_code=0, final_text="repair done")
+
+            def codex_multi(req: Any) -> Any:
+                if req.role == "plan_reviewer":
+                    return pr.RunResult(
+                        exit_code=0, final_text=json.dumps({"approved": True, "summary": "ok", "concerns": []})
+                    )
+                v_calls["n"] += 1
+                if v_calls["n"] == 1:
+                    return pr.RunResult(
+                        exit_code=0,
+                        final_text=json.dumps(
+                            {
+                                "approved": False,
+                                "summary": "Need explicit fa(0) check",
+                                "findings": [
+                                    {
+                                        "id": "F1",
+                                        "severity": "blocking",
+                                        "path": "a.py",
+                                        "line": 2,
+                                        "detail": "Add fa(0) test",
+                                        "failing_input": "fa(0)",
+                                    }
+                                ],
+                                "gap_waivers": [],
+                            }
+                        ),
+                    )
+                marker = "OR produce a blocking finding with a concrete failing_input so Builder adds a test):\n"
+                gaps = json.loads(req.prompt.split(marker, 1)[1].split("\n\nGIT DIFF:", 1)[0])
+                waivers = [{"gap_id": g["gap_id"], "blob_sha256": g["blob_sha256"], "reason": "verified"} for g in gaps]
+                return pr.RunResult(
+                    exit_code=0,
+                    final_text=json.dumps(
+                        {"approved": True, "summary": "all green", "findings": [], "gap_waivers": waivers}
+                    ),
+                )
+
+            reg = pr.BackendRegistry()
+            reg.register(_ScriptedBackend("agy", handler=agy_multi))
+            reg.register(_ScriptedBackend("codex", handler=codex_multi))
+            cfg = lp.LoopConfig(
+                primary_route=pr.RouteSpec("agy", "gemini-4-carbon", "medium"),
+                verifier_route=pr.RouteSpec("codex", "gpt-6.2-sol", "medium"),
+                max_repair_rounds=1,
+            )
+            rdir = tmp / "multi_run"
+            ctrl = lp.LoopController(run_dir=rdir, registry=reg, config=cfg)
+            s_p = ctrl.start(project_root=repo, task="Multi milestone", mode="unattended")
+            self.assertEqual("NEEDS_INPUT", s_p.status)
+            # B2-09: Duplicate start in same run_dir MUST fail closed!
+            with self.assertRaises(lp.StateTransitionError):
+                ctrl.start(project_root=repo, task="Duplicate start", mode="unattended")
+
+            plan = lp.load_plan(rdir, revision=1)
+            s_m2_stop = ctrl.approve_plan(plan.approval_token())
+            self.assertEqual("STOPPED", s_m2_stop.status)
+            self.assertEqual(("M1",), s_m2_stop.completed_milestones)
+
+            # Resume finishes M2 AND runs M3, hits Verifier -> repair round 1 hits quota BEFORE completing!
+            s_rep_q = ctrl.resume()
+            self.assertEqual("STOPPED", s_rep_q.status)
+            self.assertEqual("quota_exhausted", s_rep_q.stop_reason)
+            self.assertEqual(("M1", "M2", "M3"), s_rep_q.completed_milestones)
+            self.assertTrue(bool(s_rep_q.pending_repair_feedback))
+
+            # Resume runs the pending repair round (instead of wasting cap on re-proof!) and reaches DONE!
+            s_done = ctrl.resume()
+            self.assertEqual("DONE", s_done.status, s_done.stop_detail)
+            self.assertIn("REPAIR", ms_built)
+            # B2-10: stop() on DONE refused!
+            with self.assertRaises(lp.StateTransitionError):
+                ctrl.stop("cannot overwrite done")
+
+            # === 2. B2-10: plan_only single atomic DONE & resume never runs Builder ===
+            po_dir = tmp / "plan_only_run"
+            po_ctrl = lp.LoopController(run_dir=po_dir, registry=reg, config=cfg)
+            po_plan_st = po_ctrl.start(project_root=repo, task="Plan only", mode="plan_only")
+            self.assertEqual("NEEDS_INPUT", po_plan_st.status)
+            po_plan = lp.load_plan(po_dir, revision=1)
+            po_done = po_ctrl.approve_plan(po_plan.approval_token())
+            self.assertEqual("DONE", po_done.status)
+            self.assertEqual("DONE", po_ctrl.resume().status)
+
+            # === 3. B2-12 & B2-30: Auth-failure cross-vendor failover + hard max_cost_usd budget_exceeded ===
+            auth_calls = {"claude": 0}
+
+            def claude_backup(req: Any) -> Any:
+                auth_calls["claude"] += 1
+                return pr.RunResult(
+                    exit_code=0,
+                    cost_usd=0.75,
+                    final_text=json.dumps({"approved": True, "summary": "Claude failover ok", "concerns": []}),
+                )
+
+            reg_auth = pr.BackendRegistry()
+            reg_auth.register(
+                _ScriptedBackend(
+                    "agy", handler=lambda _r: pr.RunResult(exit_code=0, cost_usd=0.50, final_text=_plan_json())
+                )
+            )
+            reg_auth.register(
+                _ScriptedBackend(
+                    "codex",
+                    handler=lambda _r: pr.RunResult(
+                        exit_code=1, auth_failed=True, error_message="HTTP 401 unauthorized"
+                    ),
+                )
+            )
+            reg_auth.register(_ScriptedBackend("claude", handler=claude_backup))
+            cfg_auth = lp.LoopConfig(
+                primary_route=pr.RouteSpec("agy", "gemini-4-carbon", "medium"),
+                verifier_route=pr.RouteSpec("codex", "gpt-6.2-sol", "medium"),
+                max_cost_usd=1.00,
+                which=lambda exe: f"/usr/bin/{exe}",
+                environ={},
+            )
+            auth_dir = tmp / "auth_budget_run"
+            auth_ctrl = lp.LoopController(run_dir=auth_dir, registry=reg_auth, config=cfg_auth)
+            s_budget = auth_ctrl.start(project_root=repo, task="Auth failover then budget cap", mode="unattended")
+            # Codex failed auth -> failed over to Claude (0.50 + 0.75 = 1.25 >= 1.00) -> budget_exceeded!
+            self.assertEqual(1, auth_calls["claude"])
+            self.assertEqual("STOPPED", s_budget.status)
+            self.assertEqual("budget_exceeded", s_budget.stop_reason)
+
+            # === 4. B2-14 & B2-15: base_patch persisted & applied to worktree; verify_plan checks approved token (B2-29) ===
+            bp_repo = tmp / "bp_repo"
+            _make_git_repo(
+                bp_repo,
+                {
+                    "mod.py": "VAL = 1\n",
+                    "tests/__init__.py": "",
+                    "tests/test_mod.py": "import unittest, mod\nclass T(unittest.TestCase):\n    def test_v(self):\n        self.assertEqual(1, mod.VAL)\n",
+                },
+            )
+            # Create a real unified diff patch modifying mod.py to VAL = 2
+            patch_bytes = b"diff --git a/mod.py b/mod.py\n--- a/mod.py\n+++ b/mod.py\n@@ -1 +1 @@\n-VAL = 1\n+VAL = 2\n"
+            bp_dir = tmp / "bp_run"
+            bp_ctrl = lp.LoopController(run_dir=bp_dir, registry=reg, config=cfg)
+            s_bp = bp_ctrl.start(
+                project_root=bp_repo, task="Overlay patch test", mode="plan_only", base_patch=patch_bytes
+            )
+            self.assertEqual("NEEDS_INPUT", s_bp.status)
+            self.assertEqual("VAL = 2\n", (Path(s_bp.workspace) / "mod.py").read_text(encoding="utf-8"))
+            self.assertTrue((bp_dir / "base.patch").is_file())
+            bp_plan = lp.load_plan(bp_dir, revision=1)
+            bp_ctrl.approve_plan(bp_plan.approval_token())
+            # Swapping approved.json in bp_dir MUST be rejected by verify_plan_workspace (B2-08 / B2-29)!
+            evil_plan = lp.CanonicalPlan(
+                revision=1, summary="Evil swap", milestones=(lp.PlanMilestone("M1", "X", "X"),)
+            )
+            lp.save_plan(bp_dir, evil_plan, approved=True)
+            with self.assertRaisesRegex(lp.PlanError, "mismatch against recorded approval"):
+                lp.verify_plan_workspace(run_dir=bp_dir, workspace=Path(s_bp.workspace), registry=reg, config=cfg)
+            self.assertIsNotNone(wt.snapshot_source_tree(Path(s_bp.workspace)))
+
 
 if __name__ == "__main__":
     unittest.main()
