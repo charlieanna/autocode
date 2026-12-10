@@ -67,14 +67,16 @@ from .protocol import (
 
 _QUOTA_ERROR_RE = re.compile(
     r"(?:usage limit|rate limit|quota exceeded|weekly cap|out of quota|too many requests|"
-    r"http[/\s]*429\b|(?:status|error|code)(?:[\s_]*code)?[\"']?\s*[:=]\s*[\"']?429\b|error\s+429\b|\b429\s+too\s+many|"
+    r"http(?:/\d+(?:\.\d+)?\s+|[/\s]*)429\b|(?:status|error|code)(?:[\s_]*code)?[\"']?\s*[:=]\s*[\"']?429\b|"
+    r"error\s+429\b|\b429\s+too\s+many|"
     r"resource_exhausted|hit your limit|credit balance|insufficient_quota)",
     re.IGNORECASE,
 )
 _AUTH_ERROR_RE = re.compile(
     r"(?:not signed in|not logged in|signed out|login required|re-?authenticate|authentication_?error|"
     r"authentication failed|invalid_grant|token expired|expired token|no connected login|"
-    r"unauthorized|http[/\s]*401\b|(?:status|error|code)(?:[\s_]*code)?[\"']?\s*[:=]\s*[\"']?401\b|error\s+401\b|"
+    r"unauthorized|http(?:/\d+(?:\.\d+)?\s+|[/\s]*)401\b|"
+    r"(?:status|error|code)(?:[\s_]*code)?[\"']?\s*[:=]\s*[\"']?401\b|error\s+401\b|"
     r"身份验证失败|\\u8eab\\u4efd\\u9a8c\\u8bc1\\u5931\\u8d25)",
     re.IGNORECASE,
 )

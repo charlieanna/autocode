@@ -445,6 +445,7 @@ def matches_superseded(
             directory = str(PurePosixPath(file_path).parent)
             norm_dir = "" if directory in ("", ".") else directory
             expected_pkgs: set[str] = {norm_dir or "."}
+            module_resolved = False
             if go_modules:
                 best_root = ""
                 best_mod: str | None = None
@@ -454,9 +455,10 @@ def matches_superseded(
                     ):
                         best_root, best_mod = mod_root, mod_path
                 if best_mod is not None:
+                    module_resolved = True
                     rel_pkg = norm_dir[len(best_root) :].lstrip("/") if best_root else norm_dir
                     expected_pkgs.add(f"{best_mod}/{rel_pkg}" if rel_pkg else best_mod)
-            if norm_dir:
+            if norm_dir and not module_resolved:
                 dir_match = container in expected_pkgs or container.endswith("/" + norm_dir)
             else:
                 dir_match = container in expected_pkgs
@@ -778,6 +780,8 @@ def judge_proof(
                         failures.append(
                             "the candidate's tests pass on the unfixed effective base (no fail-to-pass proof)"
                         )
+            elif base_t_res is not None and not base_t_res.complete:
+                unverified.append("base_with_candidate_tests replay reported incomplete per-test attribution")
             elif cand_res is None or cand_res.complete:
                 # Exit-code-only fallback when runner cannot report per-test results.
                 if base_with_candidate_tests_receipt.exit_code == 0:
@@ -850,6 +854,8 @@ def judge_proof(
                         f"original test suite passed on effective base and failed on candidate "
                         f"(exit {candidate_with_base_tests_receipt.exit_code})"
                     )
+                elif (eb_res is not None and not eb_res.complete) or (cb_res is not None and not cb_res.complete):
+                    unverified.append("original-test preservation replay reported incomplete per-test attribution")
 
     status: VerdictStatus
     if failures:

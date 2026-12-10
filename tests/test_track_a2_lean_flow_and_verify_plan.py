@@ -899,6 +899,19 @@ class VerifyPlanAndFileTypeTests(unittest.TestCase):
         self.assertEqual(1, code_del)
         self.assertTrue(any("TestSmallOrderPaysFee" in t for t in json.loads(out_del)["lost_tests"]))
 
+    def test_verify_plan_unresolvable_saved_base_commit_fails_closed(self):
+        """Regression test for PR #4611 Bug #8: missing saved plan base_commit must raise CheckError, not fall back to HEAD."""
+        bad_base_run = self.tmp / "bad-base-run"
+        _make_approved_run(
+            bad_base_run,
+            self._superseded_contract(),
+            workspace=self.root,
+            approved=True,
+            base_commit="deadbeef" * 5,
+        )
+        with self.assertRaisesRegex(change_check.CheckError, "base_commit"):
+            change_check.check(self.root, plan=bad_base_run, review=False)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -174,7 +174,10 @@ def create_task_worktree(
     """Create an isolated detached Git worktree at ``base_ref`` without touching ``project_root``."""
     repo_root = _resolve_repo_root(project_root)
     base_commit = run_git(repo_root, ("rev-parse", "--verify", f"{base_ref}^{{commit}}")).stdout.decode("ascii").strip()
-    wt_root = worktrees_root.resolve() if worktrees_root is not None else default_worktrees_root(repo_root)
+    raw_wt_root = worktrees_root if worktrees_root is not None else default_worktrees_root(repo_root)
+    if raw_wt_root.is_symlink() or (worktrees_root is None and (repo_root / ".autocode").is_symlink()):
+        raise WorktreeError(f"refusing symlinked worktrees root: {raw_wt_root}")
+    wt_root = raw_wt_root.resolve()
     _ensure_local_git_exclude(repo_root, wt_root)
     wt_root.mkdir(parents=True, exist_ok=True)
     chosen_slug = slug if slug is not None else slugify_task(task, suffix_seed=suffix_seed)
@@ -349,7 +352,10 @@ def validate_clean_worktree_target(
 ) -> Path:
     """Single canonical eligibility check used by BOTH ``--dry-run`` preview and real worktree removal (B3-06/B3-07)."""
     repo_root = _resolve_repo_root(project_root)
-    wt_root = worktrees_root.resolve() if worktrees_root is not None else default_worktrees_root(repo_root)
+    raw_wt_root = worktrees_root if worktrees_root is not None else default_worktrees_root(repo_root)
+    if raw_wt_root.is_symlink() or (worktrees_root is None and (repo_root / ".autocode").is_symlink()):
+        raise WorktreeError(f"refusing symlinked worktrees root: {raw_wt_root}")
+    wt_root = raw_wt_root.resolve()
     raw_target = Path(worktree_path)
     if raw_target.is_symlink():
         raise WorktreeError(f"refusing to remove symlinked worktree path: {raw_target}")
@@ -388,7 +394,10 @@ def list_task_worktrees(
 ) -> list[WorktreeInfo]:
     """List registered, positively owned managed AutoCode task worktrees under ``worktrees_root``."""
     repo_root = _resolve_repo_root(project_root)
-    wt_root = worktrees_root.resolve() if worktrees_root is not None else default_worktrees_root(repo_root)
+    raw_wt_root = worktrees_root if worktrees_root is not None else default_worktrees_root(repo_root)
+    if raw_wt_root.is_symlink() or (worktrees_root is None and (repo_root / ".autocode").is_symlink()):
+        raise WorktreeError(f"refusing symlinked worktrees root: {raw_wt_root}")
+    wt_root = raw_wt_root.resolve()
     if not wt_root.is_dir():
         return []
     registered = _registered_linked_worktrees(repo_root)

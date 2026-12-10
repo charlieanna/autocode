@@ -450,11 +450,14 @@ def check(
     effective_base = base
     if effective_base is None:
         if plan_ctx and plan_ctx.get("base_commit"):
+            saved_base = str(plan_ctx["base_commit"])
             try:
-                _commit(workspace, plan_ctx["base_commit"])
-                effective_base = plan_ctx["base_commit"]
-            except CheckError:
-                effective_base = "HEAD"
+                _commit(workspace, saved_base)
+            except CheckError as error:
+                raise CheckError(
+                    f"approved plan base_commit {saved_base!r} does not exist in workspace {workspace}: {error}"
+                ) from None
+            effective_base = saved_base
         else:
             effective_base = "HEAD"
     base_commit = _commit(workspace, effective_base)

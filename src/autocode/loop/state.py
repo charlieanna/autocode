@@ -309,6 +309,61 @@ class StateStore:
             )
             return stamped
 
+    def record_role_usage(
+        self,
+        role: str,
+        *,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cached_tokens: int = 0,
+        cost_usd: float | None = None,
+        event: str = "usage_recorded",
+    ) -> RunState:
+        """Atomically accumulate role usage into ``state.json`` under one ``run_dir_lock``."""
+        with run_dir_lock(self.run_dir):
+            if self._lease is not None:
+                verify_lease(self.run_dir, self._lease)
+            previous = self.load()
+            updated_usage = dict(previous.usage_by_role)
+            prev_role = updated_usage.get(role, RoleUsage())
+            updated_usage[role] = prev_role.add(
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                cached_tokens=cached_tokens,
+                cost_usd=cost_usd,
+            )
+            now = time.time()
+            stamped = RunState(
+                **{
+                    **{k: getattr(previous, k) for k in RunState.__slots__},
+                    "usage_by_role": updated_usage,
+                    "updated_at": now,
+                }
+            )
+            stamped.validate(previous=previous)
+            fd, tmp_name = tempfile.mkstemp(dir=self.run_dir, prefix=".state.", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(json.dumps(stamped.to_dict(), indent=2, sort_keys=True) + "\n")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp_name, self.state_path)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name)
+                raise
+            self.append_event(
+                event,
+                {
+                    "status": stamped.status,
+                    "phase": stamped.phase,
+                    "lease_epoch": stamped.lease_epoch,
+                    "role": role,
+                    "cost_usd": cost_usd,
+                },
+            )
+            return stamped
+
     def append_event(self, event: str, data: Mapping[str, Any] | None = None) -> None:
         """Append one structured JSONL audit row to ``events.jsonl``."""
         self.run_dir.mkdir(parents=True, exist_ok=True)

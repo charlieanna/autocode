@@ -1444,6 +1444,44 @@ class Tier1CCLIBoardMCPTests(unittest.TestCase):
             finally:
                 lp.release_lease(live_run, live_lease)
 
+            # === PR #4611 Bug #2 (P0): MCP default worktrees_root=None rejects symlinked .autocode/worktrees ===
+            outside_wt = tmp / "outside_worktrees"
+            outside_wt.mkdir()
+            sym_repo = tmp / "sym_repo"
+            _make_git_repo(sym_repo, {"app.py": "x = 1\n"})
+            (sym_repo / ".autocode").mkdir()
+            (sym_repo / ".autocode" / "worktrees").symlink_to(outside_wt)
+            scoped_svc = cli_mod.AgentStepService(
+                registry=reg,
+                config=cfg,
+                environ={},
+                allowed_roots=(sym_repo.resolve(),),
+            )
+            with self.assertRaises(wt.WorktreeError):
+                scoped_svc.start(project_root=sym_repo, task="Escape via default worktrees", mode="unattended")
+            self.assertEqual([], list(outside_wt.iterdir()))
+
+            # === PR #4611 Bug #7 (P1): setup --primary codex --verifier gemini succeeds with effort=None ===
+            xdg_gem = tmp / "xdg_gemini_setup"
+            c_gem, o_gem, e_gem = _capture_cli(
+                ["setup", "--primary", "codex", "--verifier", "gemini", "--json"],
+                env_patch={"XDG_CONFIG_HOME": str(xdg_gem)},
+            )
+            self.assertEqual(0, c_gem, e_gem)
+            gem_data = json.loads(o_gem)
+            self.assertEqual("codex", gem_data["effective_primary"]["backend"])
+            self.assertEqual("gemini", gem_data["effective_verifier"]["backend"])
+            self.assertEqual("gemini-2.5-pro", gem_data["effective_verifier"]["model"])
+            self.assertIsNone(gem_data["effective_verifier"]["effort"])
+            # Plain-text display also formats cleanly without "(None)".
+            c_gem_txt, o_gem_txt, e_gem_txt = _capture_cli(
+                ["setup"],
+                env_patch={"XDG_CONFIG_HOME": str(xdg_gem)},
+            )
+            self.assertEqual(0, c_gem_txt, e_gem_txt)
+            self.assertIn("gemini/gemini-2.5-pro", o_gem_txt)
+            self.assertNotIn("(None)", o_gem_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

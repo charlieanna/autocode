@@ -350,13 +350,13 @@ def cmd_setup(args: argparse.Namespace) -> int:
     updated = bool(primary_arg or verifier_arg)
 
     if updated:
-        next_primary = parse_route_spec(primary_arg) if primary_arg else cur_primary
+        next_primary = parse_route_spec(primary_arg, role="builder") if primary_arg else cur_primary
         if verifier_arg:
-            next_verifier = parse_route_spec(verifier_arg)
+            next_verifier = parse_route_spec(verifier_arg, role="verifier")
         elif primary_arg and saved_v_backend is None and _pair_clash(next_primary, cur_verifier) is not None:
             # When the operator only sets --primary on a fresh config, pick a default cross-vendor verifier.
             alt_backend = "agy" if next_primary.backend == "codex" else "codex"
-            next_verifier = parse_route_spec(alt_backend)
+            next_verifier = parse_route_spec(alt_backend, role="verifier")
         else:
             next_verifier = cur_verifier
 
@@ -400,10 +400,12 @@ def cmd_setup(args: argparse.Namespace) -> int:
     if args.json:
         _print_json(payload)
     else:
+        p_eff = f" ({primary.reasoning_effort})" if primary.reasoning_effort else ""
+        v_eff = f" ({verifier.reasoning_effort})" if verifier.reasoning_effort else ""
         sys.stdout.write(
             f"Config:   {cfg_path}\n"
-            f"Primary:  {primary.backend}/{primary.model} ({primary.reasoning_effort})\n"
-            f"Verifier: {verifier.backend}/{verifier.model} ({verifier.reasoning_effort})\n"
+            f"Primary:  {primary.backend}/{primary.model}{p_eff}\n"
+            f"Verifier: {verifier.backend}/{verifier.model}{v_eff}\n"
         )
     return 0
 

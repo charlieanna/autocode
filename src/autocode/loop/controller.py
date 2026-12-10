@@ -243,7 +243,7 @@ def _load_persisted_base_patch(
     """Reload ``base.patch`` and verify its digest against ``expected_sha256``."""
     patch_bytes: bytes | None = override_patch
     saved_path = Path(run_dir).resolve() / "base.patch"
-    if patch_bytes is None and saved_path.is_file():
+    if patch_bytes is None and expected_sha256 and saved_path.is_file():
         patch_bytes = saved_path.read_bytes()
     if expected_sha256:
         if patch_bytes is None:
@@ -1773,15 +1773,33 @@ def verify_plan_workspace(
             raise WorktreeError(
                 f"workspace {ws} does not belong to the approved run's Git repository ({saved.project_root})"
             )
-    if effective_patch_sha is None and saved.base_patch_sha256:
-        effective_patch_sha = saved.base_patch_sha256
+    saved_patch_sha = (saved.base_patch_sha256 or "").strip().lower() or None
+    supplied_patch_sha = (base_patch_sha256 or "").strip().lower() or None
+    if saved_patch_sha is not None:
+        if supplied_patch_sha is not None and supplied_patch_sha != saved_patch_sha:
+            raise WorktreeError(
+                f"verify --plan base_patch_sha256 ({supplied_patch_sha}) does not match "
+                f"approved run baseline ({saved_patch_sha})"
+            )
+        effective_patch_sha = saved_patch_sha
+    else:
+        if supplied_patch_sha is not None or base_patch is not None:
+            raise WorktreeError(
+                "verify --plan refuses an explicit base_patch or base_patch_sha256 when the approved run "
+                "recorded a clean baseline (no base_patch_sha256)"
+            )
+        effective_patch_sha = None
     saved_cap: float | None = saved.max_cost_usd
     primary_route = _resolve_primary_route(saved, config)
     _assert_independent_pair(primary_route, active_route)
 
     plan = load_plan(rdir, approved=True, expected_token=expected_token)
     plan_token = plan.approval_token()
-    loaded_patch = _load_persisted_base_patch(rdir, effective_patch_sha, override_patch=base_patch)
+    loaded_patch = (
+        _load_persisted_base_patch(rdir, effective_patch_sha, override_patch=base_patch)
+        if effective_patch_sha is not None
+        else None
+    )
     effective_caps = [c for c in (saved_cap, config.max_cost_usd) if c is not None]
     effective_max_cost = min(effective_caps) if effective_caps else None
 
@@ -1828,9 +1846,10 @@ def verify_plan_workspace(
     spent: set[str] = set()
     dead_accounts_v: set[str] = set()
     verifier_usage = RoleUsage()
+    cumulative_spend = _total_measured_cost(saved.usage_by_role)
 
     while True:
-        if effective_max_cost is not None and (verifier_usage.cost_usd or 0.0) >= effective_max_cost:
+        if effective_max_cost is not None and cumulative_spend >= effective_max_cost:
             return VerifyPlanResult(
                 passed=False,
                 source_tree_sha256=proof_res.source_tree_sha256,
@@ -1838,7 +1857,7 @@ def verify_plan_workspace(
                 verifier_outcome=None,
                 pr_receipt=None,
                 stop_reason="budget_exceeded",
-                detail=f"Standalone verify spend (${verifier_usage.cost_usd or 0.0:.4f}) reached max_cost_usd (${effective_max_cost:.4f}).",
+                detail=f"Cumulative run spend (${cumulative_spend:.4f}) reached max_cost_usd (${effective_max_cost:.4f}).",
             )
         _assert_independent_pair(primary_route, active_route)
         before_snap = snapshot_source_tree(ws)
@@ -1880,6 +1899,15 @@ def verify_plan_workspace(
             cached_tokens=res.cached_tokens,
             cost_usd=res.cost_usd,
         )
+        updated_run_state = store.record_role_usage(
+            "verifier",
+            input_tokens=res.input_tokens,
+            output_tokens=res.output_tokens,
+            cached_tokens=res.cached_tokens,
+            cost_usd=res.cost_usd,
+            event="verify_plan_usage_recorded",
+        )
+        cumulative_spend = _total_measured_cost(updated_run_state.usage_by_role)
         if not (res.quota_exceeded or res.auth_failed):
             break
         if active_route.backend in ("opencode", "kilocode"):

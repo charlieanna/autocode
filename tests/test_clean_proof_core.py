@@ -1303,6 +1303,96 @@ class AuditFindings6To9Tests(unittest.TestCase):
             self.assertTrue(res["complete"])
             self.assertTrue(any("test_answer" in tid for tid in res["passed"]), res)
 
+    def test_pr_self_review_regressions_incomplete_base_go_suffix_and_plusplus_hunks(self) -> None:
+        """Regression tests for PR #4611 AutoCode self-review Bugs #1, #3, and #4."""
+        p = _proof()
+
+        # Bug #1 (P0): incomplete base_with_candidate_tests attribution MUST return UNVERIFIED, never PASS!
+        cand_ok = p.CommandReceipt(
+            "pytest",
+            0,
+            results=p.SuiteResults(passed=("tests/test_app.py::test_fix",), complete=True),
+        )
+        base_incomplete_fail = p.CommandReceipt(
+            "pytest",
+            1,
+            results=p.SuiteResults(passed=(), failed=(), complete=False),
+        )
+        v_incomplete_base = p.judge_proof(
+            changes={"app.py": "modified", "tests/test_app.py": "modified"},
+            candidate_receipt=cand_ok,
+            base_with_candidate_tests_receipt=base_incomplete_fail,
+        )
+        self.assertEqual("UNVERIFIED", v_incomplete_base.status)
+        self.assertEqual((), v_incomplete_base.fail_to_pass)
+        self.assertTrue(any("incomplete" in msg for msg in v_incomplete_base.unverified))
+
+        # Also fail closed (UNVERIFIED) when original-test preservation replay reports complete=False with exit 0!
+        base_fail_ok = p.CommandReceipt(
+            "pytest",
+            1,
+            results=p.SuiteResults(failed=("tests/test_app.py::test_fix",), complete=True),
+        )
+        eb_ok = p.CommandReceipt(
+            "pytest",
+            0,
+            results=p.SuiteResults(passed=("tests/test_app.py::test_old",), complete=True),
+        )
+        cb_incomplete_zero = p.CommandReceipt(
+            "pytest",
+            0,
+            results=p.SuiteResults(passed=(), complete=False),
+        )
+        v_incomplete_pres = p.judge_proof(
+            changes={"app.py": "modified", "tests/test_app.py": "modified"},
+            candidate_receipt=cand_ok,
+            base_with_candidate_tests_receipt=base_fail_ok,
+            effective_base_receipt=eb_ok,
+            candidate_with_base_tests_receipt=cb_incomplete_zero,
+        )
+        self.assertEqual("UNVERIFIED", v_incomplete_pres.status)
+        self.assertTrue(any("incomplete" in msg for msg in v_incomplete_pres.unverified))
+
+        # Bug #3 (P1): when go.mod resolves package path, supersedes on foo/foo_test.go::TestFoo
+        # MUST match example.com/proj/foo::TestFoo and MUST NOT waive example.com/proj/bar/foo::TestFoo!
+        go_mods = {"": "example.com/proj"}
+        sup_foo = p.SupersededTest(file="foo/foo_test.go", test="TestFoo", criterion_id="AC1")
+        self.assertTrue(p.matches_superseded(sup_foo, "example.com/proj/foo::TestFoo", go_modules=go_mods))
+        self.assertFalse(p.matches_superseded(sup_foo, "example.com/proj/bar/foo::TestFoo", go_modules=go_mods))
+        # Without go.mod metadata, suffix fallback still works for synthetic callers.
+        self.assertTrue(p.matches_superseded(sup_foo, "example.com/proj/foo::TestFoo", go_modules=None))
+
+        # Bug #4 (P1): diff_coverage.hunks must preserve added lines starting with `++ ` (rendered as `+++ `)
+        # without dropping them or shifting subsequent line numbers!
+        diff_plusplus = "\n".join(
+            [
+                "diff --git a/counter.c b/counter.c",
+                "--- a/counter.c",
+                "+++ b/counter.c",
+                "@@ -1,2 +1,3 @@",
+                " int bump(int n) {",
+                "+++ n;",
+                "-return n;",
+                "+return n * 2;",
+                "@@ -10 +11 @@",
+                "-old",
+                "+++ b/not_a_header.c",
+                "diff --git a/other.c b/other.c",
+                "--- a/other.c",
+                "+++ b/other.c",
+                "@@ -0,0 +1 @@",
+                "+int x = 1;",
+            ]
+        )
+        parsed_hunks = p.diff_coverage.hunks(diff_plusplus)
+        self.assertEqual(
+            [
+                {"path": "counter.c", "hunks": [{"start": 2, "end": 3}, {"start": 11, "end": 11}]},
+                {"path": "other.c", "hunks": [{"start": 1, "end": 1}]},
+            ],
+            parsed_hunks,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

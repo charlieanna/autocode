@@ -1237,6 +1237,56 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
             self.assertEqual("budget_exceeded", res_cap.stop_reason)
             self.assertEqual(0, claude_called["n"])  # Stopped BEFORE launching paid failover retry!
 
+            # PR #4611 P2-1: repeated verify_plan_workspace shares persisted cumulative spend so second call stops immediately!
+            codex_second = {"n": 0}
+            reg_cap2 = pr.BackendRegistry()
+            reg_cap2.register(_ScriptedBackend("agy"))
+            reg_cap2.register(
+                _ScriptedBackend(
+                    "codex",
+                    handler=lambda _r: (
+                        codex_second.__setitem__("n", codex_second["n"] + 1)
+                        or pr.RunResult(exit_code=0, cost_usd=0.01, final_text="{}")
+                    ),
+                )
+            )
+            res_cap_again = lp.verify_plan_workspace(
+                run_dir=bp_dir, workspace=Path(s_bp.workspace), registry=reg_cap2, config=cfg_cap
+            )
+            self.assertFalse(res_cap_again.passed)
+            self.assertEqual("budget_exceeded", res_cap_again.stop_reason)
+            self.assertEqual(0, codex_second["n"])
+
+            # PR #4611 Bug #6 (P1): verify_plan_workspace refuses overriding saved base_patch_sha256!
+            fake_patch = b"diff --git a/a.py b/a.py\n--- a/a.py\n+++ a/a.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
+            fake_sha = hashlib.sha256(fake_patch).hexdigest()
+            with self.assertRaisesRegex(wt.WorktreeError, "base_patch_sha256"):
+                lp.verify_plan_workspace(
+                    run_dir=bp_dir,
+                    workspace=Path(s_bp.workspace),
+                    registry=reg,
+                    config=cfg,
+                    base_patch=fake_patch,
+                    base_patch_sha256=fake_sha,
+                )
+            # And on a clean-baseline run (no saved base_patch_sha256), explicit base_patch is also refused!
+            clean_dir = tmp / "clean_baseline_plan"
+            clean_repo = tmp / "clean_baseline_repo"
+            _make_git_repo(clean_repo, {"a.py": "x = 1\n"})
+            ctrl_clean = lp.LoopController(run_dir=clean_dir, registry=reg, config=cfg)
+            s_clean = ctrl_clean.start(project_root=clean_repo, task="Clean baseline plan", mode="plan_only")
+            s_clean = ctrl_clean.approve_plan(s_clean.pending_approval_token or "")
+            self.assertIsNone(s_clean.base_patch_sha256)
+            with self.assertRaisesRegex(wt.WorktreeError, "clean baseline"):
+                lp.verify_plan_workspace(
+                    run_dir=clean_dir,
+                    workspace=clean_repo,
+                    registry=reg,
+                    config=cfg,
+                    base_patch=fake_patch,
+                    base_patch_sha256=fake_sha,
+                )
+
             # B3-15: LoopController.start() on existing saved v1 dir fails WITHOUT creating lease.json or .lock!
             v1_dir = tmp / "saved_v1_dir"
             v1_dir.mkdir()

@@ -41,6 +41,7 @@ from autocode.loop import (
 from autocode.providers import (
     APPROVED_BACKEND_SPECS,
     BackendRegistry,
+    BackendSpec,
     RouteSpec,
     StageChoice,
     default_registry,
@@ -188,7 +189,16 @@ def check_allowed_path(
     return resolved
 
 
-def parse_route_spec(raw: str) -> RouteSpec:
+def _default_effort_for_spec(spec: BackendSpec, role: str) -> str | None:
+    if role in spec.default_efforts:
+        raw = spec.default_efforts[role].strip().lower()
+        return raw or None
+    if not spec.effort_levels and not spec.subscription_gateway:
+        return None
+    return "medium"
+
+
+def parse_route_spec(raw: str, *, role: str = "builder") -> RouteSpec:
     """Parse ``backend[:model[:effort]]`` into a validated ``RouteSpec``."""
     text = (raw or "").strip()
     if not text:
@@ -202,13 +212,15 @@ def parse_route_spec(raw: str) -> RouteSpec:
             f"unknown or retired backend {backend!r}; approved: {', '.join(sorted(APPROVED_BACKEND_SPECS))}"
         )
     spec = APPROVED_BACKEND_SPECS[backend]
-    model = parts[1].strip() if len(parts) >= 2 and parts[1].strip() else spec.default_models.get("builder", "")
+    model = (
+        parts[1].strip()
+        if len(parts) >= 2 and parts[1].strip()
+        else (spec.default_models.get(role) or spec.default_models.get("builder", ""))
+    )
     if not model:
         raise ValueError(f"backend {backend!r} requires an explicit model (backend:model[:effort])")
-    effort = (
-        parts[2].strip().lower()
-        if len(parts) == 3 and parts[2].strip()
-        else spec.default_efforts.get("builder", "medium")
+    effort: str | None = (
+        parts[2].strip().lower() if len(parts) == 3 and parts[2].strip() else _default_effort_for_spec(spec, role)
     )
     return RouteSpec(backend=backend, model=model, reasoning_effort=effort)
 
@@ -217,13 +229,16 @@ def _route_for_backend(backend: str, role: str, *, saved: Mapping[str, StageChoi
     spec = next((s for k, s in APPROVED_BACKEND_SPECS.items() if k == backend), None)
     if spec is None:
         raise ValueError(f"unknown backend {backend!r}")
-    defaults = {r: StageChoice(model=m, effort=spec.default_efforts.get(r)) for r, m in spec.default_models.items()}
+    defaults = {
+        r: StageChoice(model=m, effort=_default_effort_for_spec(spec, r)) for r, m in spec.default_models.items()
+    }
     resolved = resolve_stage_routes(spec.name, defaults, saved=saved)
     picked = resolved.get(role) or resolved.get("builder")
     if picked is not None:
-        return RouteSpec(backend=spec.name, model=picked.model, reasoning_effort=picked.effort or "medium")
+        eff = picked.effort if picked.effort else _default_effort_for_spec(spec, role)
+        return RouteSpec(backend=spec.name, model=picked.model, reasoning_effort=eff)
     fallback_model = spec.default_models.get(role) or next(iter(spec.default_models.values()), "")
-    return RouteSpec(backend=spec.name, model=fallback_model, reasoning_effort="medium")
+    return RouteSpec(backend=spec.name, model=fallback_model, reasoning_effort=_default_effort_for_spec(spec, role))
 
 
 def resolve_default_routes(
@@ -238,7 +253,7 @@ def resolve_default_routes(
     saved_primary_backend, saved_verifier_backend = load_default_pair(env=env)
 
     if primary_override:
-        primary = parse_route_spec(primary_override)
+        primary = parse_route_spec(primary_override, role="builder")
     elif saved_primary_backend is not None:
         primary = _route_for_backend(saved_primary_backend, "builder", saved=cfg.for_backend(saved_primary_backend))
     else:
@@ -251,7 +266,7 @@ def resolve_default_routes(
         primary = _route_for_backend(default_primary_backend, "builder", saved=cfg.for_backend(default_primary_backend))
 
     if verifier_override:
-        return primary, parse_route_spec(verifier_override)
+        return primary, parse_route_spec(verifier_override, role="verifier")
 
     p_vendor = vendor_for_route(primary.backend, primary.model)
     if saved_verifier_backend is not None:
@@ -577,7 +592,7 @@ class AgentStepService:
         wt_root = (
             self._validate_path(worktrees_root, label="worktrees_root", allow_missing=True)
             if worktrees_root is not None
-            else None
+            else self._validate_path(root / ".autocode" / "worktrees", label="worktrees_root", allow_missing=True)
         )
         ctrl = LoopController(run_dir=rdir, registry=self.registry, config=self.config)
         ctrl.start(

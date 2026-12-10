@@ -1217,6 +1217,17 @@ class Tier1AStrictCrossVendorFailoverTests(unittest.TestCase):
                 self.assertIn("REQUIRED JSON OUTPUT SCHEMA", stdin_text)
                 self.assertIn('"approved"', stdin_text)
 
+    def test_versioned_http_401_and_429_classification(self) -> None:
+        """Regression test for PR #4611 Bug #5: HTTP/2 and HTTP/1.1 401/429 status lines must classify cleanly."""
+        p = _prov()
+        for auth_msg in ("HTTP/2 401", "HTTP/1.1 401", "HTTP/1.0 401", "HTTP 401", "HTTP/401"):
+            self.assertTrue(p.is_auth_failure(auth_msg), auth_msg)
+        for quota_msg in ("HTTP/2 429", "HTTP/1.1 429", "HTTP/1.0 429", "HTTP 429", "HTTP/429"):
+            self.assertTrue(p.is_quota_failure(quota_msg), quota_msg)
+        for benign in ("HTTP/2 200", "HTTP/1.1 200 OK", "HTTP/2401", "HTTP/2429"):
+            self.assertFalse(p.is_auth_failure(benign), benign)
+            self.assertFalse(p.is_quota_failure(benign), benign)
+
 
 if __name__ == "__main__":
     unittest.main()

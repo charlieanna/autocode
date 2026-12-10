@@ -22,7 +22,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+HUNK_RE = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 GO_COVER_LINE_RE = re.compile(r"(.+):(\d+)\.\d+,(\d+)\.\d+ \d+ (\d+)$")
 LCOV_RECORD_RE = re.compile(rb"^(?:TN|SF):", re.M)
 GO_MODULE_SKIP: frozenset[str] = frozenset({".git", ".autocode", "vendor", "node_modules", "testdata"})
@@ -80,12 +80,14 @@ def hunks(diff_text: str) -> list[dict[str, Any]]:
     current: dict[str, Any] | None = None
     in_hunk = False
     pending_header: tuple[int, int] | None = None
+    old_rem = 0
+    new_rem = 0
     saw_body = False
     new_line = 0
     added_lines: list[int] = []
 
     def _flush_hunk() -> None:
-        nonlocal pending_header, saw_body, added_lines
+        nonlocal pending_header, old_rem, new_rem, saw_body, added_lines
         if current is None or pending_header is None:
             return
         start, count = pending_header
@@ -94,6 +96,8 @@ def hunks(diff_text: str) -> list[dict[str, Any]]:
         elif count > 0:
             current["hunks"].append({"start": start, "end": start + count - 1})
         pending_header = None
+        old_rem = 0
+        new_rem = 0
         saw_body = False
         added_lines = []
 
@@ -116,21 +120,31 @@ def hunks(diff_text: str) -> list[dict[str, Any]]:
             if match:
                 _flush_hunk()
                 in_hunk = True
-                start = int(match.group(1))
-                count = int(match.group(2) if match.group(2) is not None else "1")
+                old_rem = int(match.group(1) if match.group(1) is not None else "1")
+                start = int(match.group(2))
+                count = int(match.group(3) if match.group(3) is not None else "1")
+                new_rem = count
                 pending_header = (start, count)
                 new_line = start
                 saw_body = False
                 added_lines = []
             elif in_hunk and pending_header is not None:
-                if line.startswith("+") and not line.startswith("+++ "):
+                if line.startswith("+") and new_rem > 0:
                     saw_body = True
                     added_lines.append(new_line)
                     new_line += 1
-                elif line.startswith(" "):
+                    new_rem -= 1
+                elif line.startswith(" ") and (old_rem > 0 or new_rem > 0):
                     saw_body = True
                     new_line += 1
-                elif (line.startswith("-") and not line.startswith("--- ")) or line.startswith("\\ No newline"):
+                    if old_rem > 0:
+                        old_rem -= 1
+                    if new_rem > 0:
+                        new_rem -= 1
+                elif line.startswith("-") and old_rem > 0:
+                    saw_body = True
+                    old_rem -= 1
+                elif line.startswith("\\ No newline"):
                     saw_body = True
     _flush_hunk()
     return [item for item in files if item["hunks"]]
