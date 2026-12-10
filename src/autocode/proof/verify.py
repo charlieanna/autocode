@@ -7,11 +7,13 @@ imports and zero ``.zip`` bundles.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -20,6 +22,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
+
+from autocode.providers.env import scrub_env
 
 from .baseline import materialize_effective_base
 from .baseline import remove_tree as _remove_scratch_tree
@@ -81,7 +85,7 @@ def _nested_python_subproject(root: Path) -> Path | None:
 
 
 def _clean_env(extra: Mapping[str, str] | None = None, *, cwd: Path | str | None = None) -> dict[str, str]:
-    env = dict(os.environ)
+    env = scrub_env(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     if extra:
         env.update(extra)
@@ -413,28 +417,52 @@ def run_command(
     exit_code: int | None = None
     output = ""
 
+    def _kill_process_group(pid: int) -> None:
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(pid, signal.SIGTERM)
+        deadline = time.monotonic() + 0.25
+        while time.monotonic() < deadline:
+            try:
+                os.killpg(pid, 0)
+            except ProcessLookupError:
+                return
+            except OSError:
+                break
+            time.sleep(0.02)
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(pid, signal.SIGKILL)
+
+    proc: subprocess.Popen[bytes] | None = None
     try:
-        completed = subprocess.run(
+        proc = subprocess.Popen(
             command,
             shell=True,
             cwd=str(cwd),
             env=_clean_env(env, cwd=cwd),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
         )
-        exit_code = completed.returncode
-        output = (completed.stdout or "") + (completed.stderr or "")
-    except subprocess.TimeoutExpired as exc:
-        timed_out = True
-        raw_out = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-        raw_err = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-        output = raw_out + raw_err
+        try:
+            raw_out, raw_err = proc.communicate(timeout=timeout)
+            exit_code = proc.returncode
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _kill_process_group(proc.pid)
+            try:
+                raw_out, raw_err = proc.communicate(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                raw_out, raw_err = proc.communicate()
+        output = raw_out.decode("utf-8", "replace") + raw_err.decode("utf-8", "replace")
     except OSError as exc:
         error_msg = str(exc)
+    finally:
+        if proc is not None and proc.poll() is None:
+            _kill_process_group(proc.pid)
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                proc.wait(timeout=1.0)
 
     duration = round(time.monotonic() - started, 3)
     log.write_text(output, encoding="utf-8")

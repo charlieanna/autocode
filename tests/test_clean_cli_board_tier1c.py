@@ -1482,6 +1482,111 @@ class Tier1CCLIBoardMCPTests(unittest.TestCase):
             self.assertIn("gemini/gemini-2.5-pro", o_gem_txt)
             self.assertNotIn("(None)", o_gem_txt)
 
+            # === PR #4611 Run #2 P1-2: MCP enforce_route_policy permits legitimate Phase-1 cross-vendor failover ===
+            failover_run = repo / ".autocode" / "runs" / "mcp-failover-run"
+            failover_reg = pr.BackendRegistry()
+            failover_plan_json = json.dumps(
+                {
+                    "status": "ready",
+                    "questions": [],
+                    "plan": {
+                        "summary": "MCP failover plan",
+                        "guard_only": False,
+                        "allow_import_seam": False,
+                        "milestones": [
+                            {
+                                "id": "M1",
+                                "title": "Update app",
+                                "description": "Update app cleanly.",
+                                "acceptance_criteria": ["app works"],
+                                "advisory_paths": ["app.py"],
+                                "guard_only": False,
+                            }
+                        ],
+                        "guards": [],
+                        "supersedes": [],
+                        "assumptions": [],
+                        "constraints": [],
+                        "exclusions": [],
+                    },
+                }
+            )
+            failover_reg.register(
+                _ScriptedBackend(
+                    "claude",
+                    handler=lambda r: pr.RunResult(
+                        exit_code=0, final_text=failover_plan_json if r.role == "architect" else ""
+                    ),
+                )
+            )
+            failover_reg.register(
+                _ScriptedBackend(
+                    "codex",
+                    handler=lambda _r: pr.RunResult(exit_code=1, quota_exceeded=True, error_message="HTTP/2 429"),
+                )
+            )
+            failover_reg.register(
+                _ScriptedBackend(
+                    "agy",
+                    handler=lambda _r: pr.RunResult(
+                        exit_code=0,
+                        final_text=json.dumps(
+                            {"approved": True, "summary": "ok", "concerns": [], "findings": [], "gap_waivers": []}
+                        ),
+                    ),
+                )
+            )
+            failover_cfg = lp.LoopConfig(
+                primary_route=pr.RouteSpec("claude", "claude-sonnet-5-5", "medium"),
+                verifier_route=pr.RouteSpec("codex", "gpt-6.2-sol", "medium"),
+                which=lambda exe: f"/usr/bin/{exe}" if exe in ("claude", "codex", "agy") else None,
+                environ={},
+            )
+            failover_svc = cli_mod.AgentStepService(
+                registry=failover_reg,
+                config=failover_cfg,
+                environ={},
+                allowed_roots=(repo.resolve(),),
+                enforce_route_policy=True,
+            )
+            f_start = failover_svc.start(
+                project_root=repo,
+                task="MCP failover test",
+                mode="plan_only",
+                run_dir=failover_run,
+            )
+            self.assertEqual("NEEDS_INPUT", f_start["status"])
+            self.assertEqual("agy", lp.StateStore(failover_run).load().verifier_backend)
+            # Approving via MCP MUST succeed despite Phase-1 failover from codex -> agy!
+            f_app = failover_svc.respond(
+                failover_run,
+                action="approve_plan",
+                token=f_start["needs"]["token"],
+            )
+            self.assertEqual("DONE", f_app["status"])
+
+            # === PR #4611 Run #2 P1-5 Half B: resolve_default_routes probes installed PATH in owner order ===
+            fake_bin = tmp / "fake_cli_bin"
+            fake_bin.mkdir()
+            for exe_name in ("claude", "gemini"):
+                exe_p = fake_bin / exe_name
+                exe_p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                exe_p.chmod(0o755)
+            p_probe, v_probe = cli_mod.resolve_default_routes(
+                environ={"PATH": str(fake_bin), "XDG_CONFIG_HOME": str(tmp / "xdg_empty_probe")}
+            )
+            self.assertEqual("claude", p_probe.backend)
+            self.assertEqual("gemini", v_probe.backend)
+
+            # === PR #4611 Run #2 P2-3: AUTOCODE_STAGE blocks nested AutoCode start/verify ===
+            nested_svc = cli_mod.AgentStepService(
+                registry=reg,
+                config=cfg,
+                environ={"AUTOCODE_STAGE": "builder"},
+            )
+            with self.assertRaisesRegex(lp.StateTransitionError, "AUTOCODE_STAGE"):
+                nested_svc.start(project_root=repo, task="Nested recursion", mode="plan_only")
+
 
 if __name__ == "__main__":
     unittest.main()

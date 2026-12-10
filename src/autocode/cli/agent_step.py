@@ -45,6 +45,8 @@ from autocode.providers import (
     RouteSpec,
     StageChoice,
     default_registry,
+    is_non_coding_media_model,
+    is_router_model,
     load_stage_config,
     resolve_stage_routes,
     stages_config_path,
@@ -252,6 +254,13 @@ def resolve_default_routes(
     cfg = load_stage_config(env=env)
     saved_primary_backend, saved_verifier_backend = load_default_pair(env=env)
 
+    path_val = env.get("PATH")
+    installed_order = [
+        b
+        for b in ("claude", "codex", "gemini", "agy")
+        if path_val and shutil.which(APPROVED_BACKEND_SPECS[b].executable, path=path_val)
+    ]
+
     if primary_override:
         primary = parse_route_spec(primary_override, role="builder")
     elif saved_primary_backend is not None:
@@ -262,7 +271,9 @@ def resolve_default_routes(
             for b in ("agy", "codex", *sorted(cfg.choices))
             if b in cfg.choices and ("builder" in cfg.choices[b] or "architect" in cfg.choices[b])
         ]
-        default_primary_backend = primary_candidates[0] if primary_candidates else "agy"
+        default_primary_backend = (
+            primary_candidates[0] if primary_candidates else (installed_order[0] if installed_order else "agy")
+        )
         primary = _route_for_backend(default_primary_backend, "builder", saved=cfg.for_backend(default_primary_backend))
 
     if verifier_override:
@@ -274,13 +285,14 @@ def resolve_default_routes(
         if cand.model and vendor_for_route(cand.backend, cand.model) != p_vendor:
             return primary, cand
 
-    # Scan only saved backends that actually have verifier/plan_reviewer stage choices before falling back.
+    # Scan only saved backends that actually have verifier/plan_reviewer stage choices before falling back
+    # to installed single-vendor CLIs in owner precedence order, then static defaults.
     saved_verifiers = [
         b
         for b in sorted(cfg.choices)
         if b in APPROVED_BACKEND_SPECS and ("verifier" in cfg.choices[b] or "plan_reviewer" in cfg.choices[b])
     ]
-    for cand_backend in (*saved_verifiers, "codex", "agy", "claude"):
+    for cand_backend in (*saved_verifiers, *installed_order, "codex", "agy", "claude"):
         if cand_backend not in APPROVED_BACKEND_SPECS:
             continue
         cand = _route_for_backend(cand_backend, "verifier", saved=cfg.for_backend(cand_backend))
@@ -529,9 +541,28 @@ class AgentStepService:
                 f"does not match configured server policy ({cfg_p.backend}/{cfg_p.model})"
             )
         if state.verifier_backend and (state.verifier_backend != cfg_v.backend or state.verifier_model != cfg_v.model):
+            # Permit legitimate cross-vendor failover when the configured verifier backend is recorded in
+            # spent_backends and the active verifier stays strictly approved, non-router, and cross-vendor.
+            failover_ok = (
+                cfg_v.backend in state.spent_backends
+                and state.verifier_backend in APPROVED_BACKEND_SPECS
+                and bool(state.verifier_model)
+                and not is_router_model(state.verifier_model)
+                and not is_non_coding_media_model(state.verifier_model)
+                and vendor_for_route(state.verifier_backend, state.verifier_model)
+                != vendor_for_route(cfg_p.backend, cfg_p.model)
+            )
+            if not failover_ok:
+                raise StateTransitionError(
+                    f"saved run verifier route ({state.verifier_backend}/{state.verifier_model}) "
+                    f"does not match configured server policy ({cfg_v.backend}/{cfg_v.model})"
+                )
+
+    def _refuse_nested_stage(self) -> None:
+        active_stage = (self.environ.get("AUTOCODE_STAGE") or "").strip()
+        if active_stage:
             raise StateTransitionError(
-                f"saved run verifier route ({state.verifier_backend}/{state.verifier_model}) "
-                f"does not match configured server policy ({cfg_v.backend}/{cfg_v.model})"
+                f"refusing nested AutoCode invocation inside active stage {active_stage!r} (AUTOCODE_STAGE is set)"
             )
 
     def _require_v2_run(
@@ -570,6 +601,7 @@ class AgentStepService:
         base_ref: str = "HEAD",
         worktrees_root: Path | None = None,
     ) -> dict[str, Any]:
+        self._refuse_nested_stage()
         root = self._validate_path(project_root, label="workspace")
         rid = f"run-{uuid.uuid4().hex[:12]}"
         rdir = (
@@ -722,6 +754,7 @@ class AgentStepService:
         base_commit: str = "HEAD",
         branch_name: str = "",
     ) -> dict[str, Any]:
+        self._refuse_nested_stage()
         rdir = self._validate_path(plan_run_dir, label="plan_run_dir")
         ws = self._validate_path(workspace, label="workspace")
         saved = self._require_v2_run(rdir, check_routes=True, check_workspace=True)

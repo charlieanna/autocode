@@ -746,7 +746,15 @@ def judge_proof(
         elif candidate_receipt is not None and candidate_receipt.completed and candidate_receipt.exit_code == 0:
             base_t_res = base_with_candidate_tests_receipt.results
             cand_res = candidate_receipt.results
-            if base_t_res is not None and cand_res is not None and base_t_res.complete and cand_res.complete:
+            base_has_structured_collection_errors = (
+                base_t_res is not None and not base_t_res.complete and bool(base_t_res.collection_errors)
+            )
+            if (
+                base_t_res is not None
+                and cand_res is not None
+                and (base_t_res.complete or base_has_structured_collection_errors)
+                and cand_res.complete
+            ):
                 cand_passed = set(cand_res.passed)
                 cand_passed_aliases = _expand_python_aliases(cand_res.passed)
                 base_failed = set(base_t_res.failed)
@@ -842,6 +850,23 @@ def judge_proof(
                     failures.append(f"original tests regressed on candidate: {', '.join(regressed[:20])}")
                 if lost:
                     failures.append(f"original tests lost (removed, renamed, or skipped): {', '.join(lost[:20])}")
+                new_cb_collection_errors = sorted(set(cb_res.collection_errors) - set(eb_res.collection_errors))
+                if new_cb_collection_errors:
+                    failures.append(
+                        f"original test suite had new collection/load errors on candidate: "
+                        f"{', '.join(new_cb_collection_errors[:20])}"
+                    )
+                elif (
+                    effective_base_receipt.exit_code == 0
+                    and candidate_with_base_tests_receipt.exit_code != 0
+                    and not superseded_matched
+                    and not regressed
+                    and not lost
+                ):
+                    failures.append(
+                        f"original test suite exited nonzero ({candidate_with_base_tests_receipt.exit_code}) "
+                        f"on candidate without superseded or attributed test failures"
+                    )
             else:
                 # Without complete per-test results, supersedes CANNOT waive a failing original suite!
                 if superseded and candidate_with_base_tests_receipt.exit_code != 0:

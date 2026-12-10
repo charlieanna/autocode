@@ -1287,6 +1287,138 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
                     base_patch_sha256=fake_sha,
                 )
 
+            # === PR #4611 Run #2 P1-3: Crash recovery consumes reports, keeps r2 (never rolls back to r1), & skips finished repair build ===
+            r2_repo = tmp / "crash_r2_repo"
+            r2_base = _make_git_repo(r2_repo, {"app.py": "x = 1\n"})
+            r2_dir = tmp / "crash_r2_run"
+            r2_dir.mkdir()
+            p1 = lp.parse_architect_output(_plan_json(summary="R1 plan"), revision=1).plan
+            p2 = lp.parse_architect_output(_plan_json(summary="R2 revised plan"), revision=2).plan
+            assert p1 is not None and p2 is not None
+            lp.save_plan(r2_dir, p1)
+            lp.save_plan(r2_dir, p2)
+            # Case A: crashed mid-Call-2 without report -> resume() MUST surface r2 (NOT rejected r1)!
+            lp.StateStore(r2_dir).save(
+                lp.RunState(
+                    schema_version=2,
+                    run_id="crash-r2",
+                    task="Crash R2",
+                    status="RUNNING",
+                    phase="PLANNING",
+                    mode="plan_only",
+                    project_root=str(r2_repo),
+                    workspace=str(r2_repo),
+                    branch_name="",
+                    base_commit=r2_base,
+                    plan_revision=2,
+                    last_reviewed_revision=1,
+                    plan_review_calls=2,
+                ),
+                event="crashed_mid_r2",
+            )
+            r2_res = lp.LoopController(run_dir=r2_dir, registry=reg, config=cfg).resume()
+            self.assertEqual("NEEDS_INPUT", r2_res.status)
+            self.assertEqual(2, r2_res.plan_revision)
+            self.assertEqual(p2.approval_token(), r2_res.pending_approval_token)
+
+            # Case B: crashed AFTER Plan Reviewer Call 2 wrote its approval report -> resume() consumes it directly!
+            r2c_dir = tmp / "crash_r2_consume_run"
+            r2c_dir.mkdir()
+            lp.save_plan(r2c_dir, p1)
+            lp.save_plan(r2c_dir, p2)
+            (r2c_dir / "reports").mkdir()
+            rec_rpt = r2c_dir / "reports" / "plan-review-2-deadbeef.json"
+            rec_rpt.write_text(
+                json.dumps({"approved": True, "summary": "R2 approved", "concerns": []}),
+                encoding="utf-8",
+            )
+            lp.StateStore(r2c_dir).save(
+                lp.RunState(
+                    schema_version=2,
+                    run_id="crash-r2c",
+                    task="Crash R2 consume",
+                    status="RUNNING",
+                    phase="PLANNING",
+                    mode="plan_only",
+                    project_root=str(r2_repo),
+                    workspace=str(r2_repo),
+                    branch_name="",
+                    base_commit=r2_base,
+                    plan_revision=2,
+                    last_reviewed_revision=1,
+                    plan_review_calls=2,
+                ),
+                event="crashed_after_r2_report",
+            )
+            live_for_crash = lp.acquire_lease(r2c_dir, "crash-r2c")
+            lp.record_inflight_launch(
+                r2c_dir,
+                live_for_crash,
+                role="plan_reviewer",
+                phase="PLANNING",
+                backend="codex",
+                model="gpt-6.2-sol",
+                readonly=True,
+                workspace=r2_repo,
+                report_path=rec_rpt,
+            )
+            lp.release_lease(r2c_dir, live_for_crash)
+            r2c_res = lp.LoopController(run_dir=r2c_dir, registry=reg, config=cfg).resume()
+            self.assertEqual("NEEDS_INPUT", r2c_res.status)
+            self.assertEqual("plan_approval", r2c_res.needs_input_kind)
+            self.assertEqual(2, r2c_res.plan_revision)
+            self.assertEqual(2, r2c_res.last_reviewed_revision)
+
+            # === PR #4611 Run #2 P1-5 & P2-2: BackendUnavailableError fails over on checker; Phase-1 WorktreeError stops cleanly ===
+            unavail_reg = pr.BackendRegistry()
+            unavail_reg.register(
+                _ScriptedBackend("agy", handler=lambda _r: pr.RunResult(exit_code=0, final_text=_plan_json()))
+            )
+            unavail_reg.register(
+                _ScriptedBackend(
+                    "codex",
+                    handler=lambda _r: (_ for _ in ()).throw(
+                        pr.BackendUnavailableError("Codex CLI (codex) is not installed on PATH")
+                    ),
+                )
+            )
+            unavail_reg.register(
+                _ScriptedBackend(
+                    "claude",
+                    handler=lambda _r: pr.RunResult(
+                        exit_code=0, final_text=json.dumps({"approved": True, "summary": "claude ok", "concerns": []})
+                    ),
+                )
+            )
+            unavail_cfg = lp.LoopConfig(
+                primary_route=pr.RouteSpec("agy", "gemini-4-carbon", "medium"),
+                verifier_route=pr.RouteSpec("codex", "gpt-6.2-sol", "medium"),
+                which=lambda exe: f"/usr/bin/{exe}" if exe in ("agy", "claude") else None,
+                environ={},
+            )
+            unavail_dir = tmp / "unavail_failover_run"
+            s_unavail = lp.LoopController(run_dir=unavail_dir, registry=unavail_reg, config=unavail_cfg).start(
+                project_root=r2_repo, task="Failover on missing CLI", mode="plan_only"
+            )
+            self.assertEqual("NEEDS_INPUT", s_unavail.status)
+            self.assertEqual("claude", s_unavail.verifier_backend)
+
+            # Phase-1 read-only Architect mutating workspace MUST persist STOPPED (worktree_error), not leave RUNNING!
+            mut_reg = pr.BackendRegistry()
+
+            def _mutating_arch(req: Any) -> Any:
+                (req.workspace / "app.py").write_text("x = 999\n", encoding="utf-8")
+                return pr.RunResult(exit_code=0, final_text=_plan_json())
+
+            mut_reg.register(_ScriptedBackend("agy", handler=_mutating_arch))
+            mut_reg.register(_ScriptedBackend("codex"))
+            mut_dir = tmp / "phase1_mut_run"
+            s_mut = lp.LoopController(run_dir=mut_dir, registry=mut_reg, config=cfg).start(
+                project_root=r2_repo, task="Phase 1 readonly check", mode="unattended"
+            )
+            self.assertEqual("STOPPED", s_mut.status)
+            self.assertEqual("worktree_error", s_mut.stop_reason)
+
             # B3-15: LoopController.start() on existing saved v1 dir fails WITHOUT creating lease.json or .lock!
             v1_dir = tmp / "saved_v1_dir"
             v1_dir.mkdir()

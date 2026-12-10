@@ -47,6 +47,7 @@ from autocode.proof import (
 from autocode.proof.baseline import remove_tree as remove_scratch_tree
 from autocode.providers import (
     BackendRegistry,
+    BackendUnavailableError,
     ProviderBackend,
     QuotaEvent,
     RouteSpec,
@@ -696,7 +697,7 @@ class LoopController:
                     msg = str(error)
                     result = RunResult(
                         exit_code=1,
-                        auth_failed=is_auth_failure(msg),
+                        auth_failed=isinstance(error, BackendUnavailableError) or is_auth_failure(msg),
                         error_message=msg,
                     )
             if keeper.fenced_error is not None:
@@ -809,16 +810,42 @@ class LoopController:
         *,
         requirements: RequirementsHandoff | None = None,
         answers: Sequence[str] = (),
+        recovered_report: tuple[str, str, str, str] | None = None,
     ) -> RunState:
         """Phase 1: Architect draft + hard 2-call durably reserved second-vendor Plan Reviewer cap."""
+        try:
+            return self._run_phase1_planning_inner(
+                state,
+                lease,
+                requirements=requirements,
+                answers=answers,
+                recovered_report=recovered_report,
+            )
+        except WorktreeError as error:
+            cur_latest = self.store.load() if self.store.exists() else state
+            return self._stop(cur_latest, "worktree_error", str(error))
+
+    def _run_phase1_planning_inner(
+        self,
+        state: RunState,
+        lease: WorkerLease,
+        *,
+        requirements: RequirementsHandoff | None = None,
+        answers: Sequence[str] = (),
+        recovered_report: tuple[str, str, str, str] | None = None,
+    ) -> RunState:
         effective_reqs = requirements or load_saved_requirements(self.run_dir)
         primary_route = _resolve_primary_route(state, self.config)
         reviewer_route = _resolve_verifier_route(state, self.config)
         _assert_independent_pair(primary_route, reviewer_route)
 
-        # If resumed/re-entered already at the 2-call cap with a reviewed revision, surface that EXACT
-        # last reviewed plan + saved concerns instead of drafting a brand-new unreviewed plan (B2-07).
-        if state.plan_review_calls >= MAX_PLAN_REVIEW_CALLS and state.last_reviewed_revision > 0:
+        # If resumed/re-entered already at the 2-call cap with no newer unreviewed draft, surface that
+        # EXACT last reviewed plan + saved concerns instead of drafting a brand-new unreviewed plan (B2-07).
+        if (
+            state.plan_review_calls >= MAX_PLAN_REVIEW_CALLS
+            and state.last_reviewed_revision > 0
+            and state.plan_revision <= state.last_reviewed_revision
+        ):
             last_plan = load_plan(self.run_dir, revision=state.last_reviewed_revision)
             return self.store.save(
                 _with_state(
@@ -860,43 +887,47 @@ class LoopController:
 
         if current_plan is None:
             next_rev = cur.plan_revision + 1
-            arch_prompt = build_architect_prompt(
-                cur.task,
-                requirements=effective_reqs,
-                answers=answers,
-                prior_plan=prior_plan,
-                review_concerns=prior_concerns,
-                revision=next_rev,
-            )
-            cur, _, arch_res = self._run_role(
-                cur,
-                lease,
-                role="architect",
-                route=primary_route,
-                prompt=arch_prompt,
-                readonly=True,
-                schema=ARCHITECT_SCHEMA,
-                report_name=f"architect-r{next_rev}",
-                allow_failover=False,
-            )
-            budget_msg = self._budget_exceeded_detail(cur)
-            if arch_res.exit_code == 2 or budget_msg is not None:
-                return self._stop(cur, "budget_exceeded", budget_msg or arch_res.error_message)
-            if arch_res.quota_exceeded:
-                return self._stop(
-                    cur,
-                    "quota_exhausted",
-                    f"Primary Architect backend {primary_route.backend!r} hit quota.",
-                    recovery_command=f"autocode resume --run-dir {self.run_dir}",
+            if recovered_report is not None and recovered_report[0] == "architect" and not answers:
+                arch_res = RunResult(exit_code=0, final_text=recovered_report[3])
+                recovered_report = None
+            else:
+                arch_prompt = build_architect_prompt(
+                    cur.task,
+                    requirements=effective_reqs,
+                    answers=answers,
+                    prior_plan=prior_plan,
+                    review_concerns=prior_concerns,
+                    revision=next_rev,
                 )
-            if arch_res.auth_failed:
-                return self._stop(
+                cur, _, arch_res = self._run_role(
                     cur,
-                    "auth_failed",
-                    f"Primary Architect backend {primary_route.backend!r} authentication failed: {arch_res.error_message}",
+                    lease,
+                    role="architect",
+                    route=primary_route,
+                    prompt=arch_prompt,
+                    readonly=True,
+                    schema=ARCHITECT_SCHEMA,
+                    report_name=f"architect-r{next_rev}",
+                    allow_failover=False,
                 )
-            if arch_res.exit_code != 0:
-                return self._stop(cur, "provider_error", f"Architect failed: {arch_res.error_message}")
+                budget_msg = self._budget_exceeded_detail(cur)
+                if arch_res.exit_code == 2 or budget_msg is not None:
+                    return self._stop(cur, "budget_exceeded", budget_msg or arch_res.error_message)
+                if arch_res.quota_exceeded:
+                    return self._stop(
+                        cur,
+                        "quota_exhausted",
+                        f"Primary Architect backend {primary_route.backend!r} hit quota.",
+                        recovery_command=f"autocode resume --run-dir {self.run_dir}",
+                    )
+                if arch_res.auth_failed:
+                    return self._stop(
+                        cur,
+                        "auth_failed",
+                        f"Primary Architect backend {primary_route.backend!r} authentication failed: {arch_res.error_message}",
+                    )
+                if arch_res.exit_code != 0:
+                    return self._stop(cur, "provider_error", f"Architect failed: {arch_res.error_message}")
             try:
                 arch_out: ArchitectOutcome = parse_architect_output(arch_res.final_text, revision=next_rev)
             except PlanError as error:
@@ -921,52 +952,67 @@ class LoopController:
             cur = self.store.save(_with_state(cur, plan_revision=current_plan.revision), event="plan_drafted")
 
         # Step 2: Bounded second-vendor Plan Review (HARD CAP: max 2 durably reserved calls!).
-        while cur.plan_review_calls < MAX_PLAN_REVIEW_CALLS:
-            call_num = cur.plan_review_calls + 1
-            # Durably reserve review call slot BEFORE launching provider so crashes/bad JSON cannot exceed cap (B2-06).
-            cur = self.store.save(
-                _with_state(cur, plan_review_calls=call_num),
-                event="plan_review_reserved",
-                detail={"call": call_num, "revision": current_plan.revision},
-            )
-            rev_prompt = build_plan_reviewer_prompt(
-                cur.task,
-                current_plan,
-                round_number=call_num,
-                prior_plan=prior_plan,
-                prior_concerns=prior_concerns,
-            )
-            cur, reviewer_route, rev_res = self._run_role(
-                cur,
-                lease,
-                role="plan_reviewer",
-                route=reviewer_route,
-                prompt=rev_prompt,
-                readonly=True,
-                schema=PLAN_REVIEWER_SCHEMA,
-                report_name=f"plan-review-{call_num}",
-                allow_failover=True,
-            )
-            budget_msg = self._budget_exceeded_detail(cur)
-            if rev_res.exit_code == 2 or budget_msg is not None:
-                return self._stop(cur, "budget_exceeded", budget_msg or rev_res.error_message)
-            if rev_res.quota_exceeded:
-                return self._stop(
-                    cur,
-                    "quota_exhausted",
-                    "All independent second-vendor providers exhausted quota during Plan Review; "
-                    "same-vendor self-approval is strictly forbidden.",
-                    recovery_command=f"autocode resume --run-dir {self.run_dir}",
+        while cur.plan_review_calls < MAX_PLAN_REVIEW_CALLS or (
+            recovered_report is not None and recovered_report[0] == "plan_reviewer" and cur.plan_review_calls > 0
+        ):
+            if recovered_report is not None and recovered_report[0] == "plan_reviewer" and cur.plan_review_calls > 0:
+                # Consume completed pre-crash Plan Reviewer report without double-charging plan_review_calls!
+                call_num = cur.plan_review_calls
+                rec_backend, rec_model, rec_text = recovered_report[1], recovered_report[2], recovered_report[3]
+                if rec_backend and rec_model:
+                    reviewer_route = RouteSpec(
+                        backend=rec_backend,
+                        model=rec_model,
+                        reasoning_effort=reviewer_route.reasoning_effort,
+                    )
+                rev_res = RunResult(exit_code=0, final_text=rec_text)
+                recovered_report = None
+            else:
+                call_num = cur.plan_review_calls + 1
+                # Durably reserve review call slot BEFORE launching provider so crashes/bad JSON cannot exceed cap (B2-06).
+                cur = self.store.save(
+                    _with_state(cur, plan_review_calls=call_num),
+                    event="plan_review_reserved",
+                    detail={"call": call_num, "revision": current_plan.revision},
                 )
-            if rev_res.auth_failed:
-                return self._stop(
-                    cur,
-                    "auth_failed",
-                    "All independent second-vendor providers failed authentication during Plan Review; "
-                    "same-vendor self-approval is strictly forbidden.",
+                rev_prompt = build_plan_reviewer_prompt(
+                    cur.task,
+                    current_plan,
+                    round_number=call_num,
+                    prior_plan=prior_plan,
+                    prior_concerns=prior_concerns,
                 )
-            if rev_res.exit_code != 0:
-                return self._stop(cur, "provider_error", f"Plan Reviewer failed: {rev_res.error_message}")
+                cur, reviewer_route, rev_res = self._run_role(
+                    cur,
+                    lease,
+                    role="plan_reviewer",
+                    route=reviewer_route,
+                    prompt=rev_prompt,
+                    readonly=True,
+                    schema=PLAN_REVIEWER_SCHEMA,
+                    report_name=f"plan-review-{call_num}",
+                    allow_failover=True,
+                )
+                budget_msg = self._budget_exceeded_detail(cur)
+                if rev_res.exit_code == 2 or budget_msg is not None:
+                    return self._stop(cur, "budget_exceeded", budget_msg or rev_res.error_message)
+                if rev_res.quota_exceeded:
+                    return self._stop(
+                        cur,
+                        "quota_exhausted",
+                        "All independent second-vendor providers exhausted quota during Plan Review; "
+                        "same-vendor self-approval is strictly forbidden.",
+                        recovery_command=f"autocode resume --run-dir {self.run_dir}",
+                    )
+                if rev_res.auth_failed:
+                    return self._stop(
+                        cur,
+                        "auth_failed",
+                        "All independent second-vendor providers failed authentication during Plan Review; "
+                        "same-vendor self-approval is strictly forbidden.",
+                    )
+                if rev_res.exit_code != 0:
+                    return self._stop(cur, "provider_error", f"Plan Reviewer failed: {rev_res.error_message}")
             try:
                 verdict: PlanReviewVerdict = parse_plan_review_output(
                     rev_res.final_text,
@@ -1209,46 +1255,53 @@ class LoopController:
 
         # Resume any interrupted repair Builder attempt BEFORE re-running proof so its round isn't wasted (B2-05).
         if cur.pending_repair_feedback.strip():
-            pending_items = _deserialize_repair_items(cur.pending_repair_feedback)
-            cur = self.store.save(_with_state(cur, status="RUNNING", phase="BUILDING"), event="repair_round_resumed")
-            resume_repair_prompt = build_builder_prompt(
-                cur.task,
-                plan,
-                plan.milestones[-1],
-                repair_feedback=pending_items,
-                all_milestones=plan.milestones,
-            )
-            cur, _, rfix_res = self._run_role(
-                cur,
-                lease,
-                role="builder",
-                route=primary_route,
-                prompt=resume_repair_prompt,
-                readonly=False,
-                schema=None,
-                report_name=None,
-                allow_failover=False,
-                milestone_id=f"repair-{cur.repair_round}",
-            )
-            budget_msg = self._budget_exceeded_detail(cur)
-            if rfix_res.exit_code == 2 or budget_msg is not None:
-                return self._stop(cur, "budget_exceeded", budget_msg or rfix_res.error_message)
-            if rfix_res.quota_exceeded:
-                return self._stop(
-                    cur,
-                    "quota_exhausted",
-                    f"Primary Builder backend {primary_route.backend!r} hit quota during resumed repair round {cur.repair_round}.",
-                    recovery_command=f"autocode resume --run-dir {self.run_dir}",
+            if skip_initial_build:
+                # Crash happened AFTER Repair Builder already mutated the worktree (reconcile -> resume_verify):
+                # clear pending_repair_feedback and proceed straight to deterministic proof + Verifier.
+                cur = self.store.save(_with_state(cur, pending_repair_feedback=""), event="repair_round_reconciled")
+            else:
+                pending_items = _deserialize_repair_items(cur.pending_repair_feedback)
+                cur = self.store.save(
+                    _with_state(cur, status="RUNNING", phase="BUILDING"), event="repair_round_resumed"
                 )
-            if rfix_res.auth_failed:
-                return self._stop(
-                    cur,
-                    "auth_failed",
-                    f"Primary Builder backend {primary_route.backend!r} auth failed during resumed repair: {rfix_res.error_message}",
+                resume_repair_prompt = build_builder_prompt(
+                    cur.task,
+                    plan,
+                    plan.milestones[-1],
+                    repair_feedback=pending_items,
+                    all_milestones=plan.milestones,
                 )
-            if rfix_res.exit_code != 0:
-                return self._stop(cur, "provider_error", f"Builder resumed repair failed: {rfix_res.error_message}")
-            cur = self.store.save(_with_state(cur, pending_repair_feedback=""), event="repair_round_completed")
+                cur, _, rfix_res = self._run_role(
+                    cur,
+                    lease,
+                    role="builder",
+                    route=primary_route,
+                    prompt=resume_repair_prompt,
+                    readonly=False,
+                    schema=None,
+                    report_name=None,
+                    allow_failover=False,
+                    milestone_id=f"repair-{cur.repair_round}",
+                )
+                budget_msg = self._budget_exceeded_detail(cur)
+                if rfix_res.exit_code == 2 or budget_msg is not None:
+                    return self._stop(cur, "budget_exceeded", budget_msg or rfix_res.error_message)
+                if rfix_res.quota_exceeded:
+                    return self._stop(
+                        cur,
+                        "quota_exhausted",
+                        f"Primary Builder backend {primary_route.backend!r} hit quota during resumed repair round {cur.repair_round}.",
+                        recovery_command=f"autocode resume --run-dir {self.run_dir}",
+                    )
+                if rfix_res.auth_failed:
+                    return self._stop(
+                        cur,
+                        "auth_failed",
+                        f"Primary Builder backend {primary_route.backend!r} auth failed during resumed repair: {rfix_res.error_message}",
+                    )
+                if rfix_res.exit_code != 0:
+                    return self._stop(cur, "provider_error", f"Builder resumed repair failed: {rfix_res.error_message}")
+                cur = self.store.save(_with_state(cur, pending_repair_feedback=""), event="repair_round_completed")
 
         # Step 2: Bounded Proof -> Read-Only Verifier/QA -> Builder Repair loop.
         while True:
@@ -1647,6 +1700,7 @@ class LoopController:
             ws = Path(cur.workspace).resolve()
             rec = reconcile_inflight_launch(self.run_dir, ws)
             skip_build = False
+            recovered_report: tuple[str, str, str, str] | None = None
             if rec is not None:
                 self.store.append_event(
                     "inflight_reconciled",
@@ -1657,6 +1711,15 @@ class LoopController:
                         "detail": rec.detail,
                     },
                 )
+                if rec.action == "consume_report" and rec.launch.report_path:
+                    rp = Path(rec.launch.report_path)
+                    if rp.is_file() and not rp.is_symlink():
+                        try:
+                            text = rp.read_text(encoding="utf-8").strip()
+                            if text:
+                                recovered_report = (rec.launch.role, rec.launch.backend, rec.launch.model, text)
+                        except OSError:
+                            recovered_report = None
                 clear_inflight_launch(self.run_dir, lease)
                 if rec.action == "resume_verify" and rec.launch.role == "builder":
                     skip_build = True
@@ -1670,9 +1733,10 @@ class LoopController:
                         detail={"token": cur.approved_plan_token},
                     )
                 plan = load_plan(self.run_dir, approved=True, expected_token=cur.approved_plan_token)
-                # Only skip build if single-milestone or ALL milestones already completed (audit B2-04).
+                # Skip initial/repair build if single-milestone, all milestones completed, or interrupted repair mutated tree.
                 all_ms_done = set(cur.completed_milestones) >= {m.id for m in plan.milestones}
-                effective_skip = skip_build and (len(plan.milestones) == 1 or all_ms_done)
+                in_repair = bool(cur.pending_repair_feedback.strip())
+                effective_skip = skip_build and (len(plan.milestones) == 1 or all_ms_done or in_repair)
                 loaded_patch = _load_persisted_base_patch(
                     self.run_dir, cur.base_patch_sha256, override_patch=base_patch
                 )
@@ -1692,7 +1756,7 @@ class LoopController:
                 _with_state(cur, status="RUNNING", stop_reason=None, stop_detail=""),
                 event="run_resumed",
             )
-            return self._run_phase1_planning(resumed, lease)
+            return self._run_phase1_planning(resumed, lease, recovered_report=recovered_report)
         finally:
             self.store.bind_lease(None)
             release_lease(self.run_dir, lease)
@@ -1832,7 +1896,7 @@ def verify_plan_workspace(
         unified_diff=proof_res.diff_unified,
     )
     v_prompt = build_verifier_prompt(
-        plan.summary,
+        saved.task or plan.summary,
         plan,
         diff_summary,
         proof_res.verdict,
@@ -1843,10 +1907,11 @@ def verify_plan_workspace(
     reports_dir = rdir / "reports"
     reports_dir.mkdir(parents=True, exist_ok=True)
 
-    spent: set[str] = set()
+    spent: set[str] = set(saved.spent_backends)
     dead_accounts_v: set[str] = set()
     verifier_usage = RoleUsage()
     cumulative_spend = _total_measured_cost(saved.usage_by_role)
+    latest_usage_map: Mapping[str, RoleUsage] = saved.usage_by_role
 
     while True:
         if effective_max_cost is not None and cumulative_spend >= effective_max_cost:
@@ -1880,7 +1945,11 @@ def verify_plan_workspace(
             )
         except Exception as error:  # noqa: BLE001
             msg = str(error)
-            res = RunResult(exit_code=1, auth_failed=is_auth_failure(msg), error_message=msg)
+            res = RunResult(
+                exit_code=1,
+                auth_failed=isinstance(error, BackendUnavailableError) or is_auth_failure(msg),
+                error_message=msg,
+            )
 
         after_snap = snapshot_source_tree(ws)
         if after_snap.sha256 != before_snap.sha256:
@@ -1908,6 +1977,7 @@ def verify_plan_workspace(
             event="verify_plan_usage_recorded",
         )
         cumulative_spend = _total_measured_cost(updated_run_state.usage_by_role)
+        latest_usage_map = updated_run_state.usage_by_role
         if not (res.quota_exceeded or res.auth_failed):
             break
         if active_route.backend in ("opencode", "kilocode"):
@@ -1994,7 +2064,7 @@ def verify_plan_workspace(
                 verifier_approved=True,
                 changed_files=tuple(proof_res.changes.keys()),
                 waivers=v_out.gap_waivers,
-                usage_by_role={"verifier": verifier_usage.to_dict()},
+                usage_by_role={k: v.to_dict() for k, v in latest_usage_map.items()},
             )
         except ReceiptError as error:
             return VerifyPlanResult(

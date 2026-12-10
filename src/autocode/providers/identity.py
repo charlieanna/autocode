@@ -80,6 +80,17 @@ _BACKEND_NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,62}$")
 _MODEL_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@+/-]{0,199}$")
 _OPENAI_REASONING_RE = re.compile(r"^o\d+(?:$|-)")
 _OPENAI_PREFIX_REASONING_RE = re.compile(r"^(?:openai/)?o\d+(?:$|-)")
+_OPENAI_GATEWAY_PREFIXES: frozenset[str] = frozenset(
+    {
+        "openai",
+        "cursor-acp",
+        "github-copilot",
+        "kilo",
+        "kilo-pass",
+        "opencode",
+        "openrouter",
+    }
+)
 _CLAUDE_MINOR_HYPHEN_RE = re.compile(r"(?<=\d)-(?=\d{1,2}(?:-|$))")
 _BEDROCK_VENDOR_RE = re.compile(r"^[a-z]+\.(?=[a-z])")
 _ROUTER_RE = re.compile(r"^(?:auto|gemini-pro-orchestrator)(?:$|-)")
@@ -279,8 +290,16 @@ def model_family(model: object) -> str:
         for label, pattern in FAMILY_PATTERNS:
             if pattern.match(candidate):
                 return label
-    if ident.startswith("gpt-") or _OPENAI_PREFIX_REASONING_RE.match(ident):
+    if ident.startswith(("gpt-", "chatgpt-", "codex-")) or _OPENAI_PREFIX_REASONING_RE.match(ident):
         return "openai"
+    if ident.startswith("openai/"):
+        return "openai"
+    if "/" in ident:
+        prefix, rest = ident.split("/", 1)
+        if prefix in _OPENAI_GATEWAY_PREFIXES and (
+            rest.startswith(("gpt-", "chatgpt-", "codex-")) or _OPENAI_REASONING_RE.match(rest)
+        ):
+            return "openai"
     return model
 
 

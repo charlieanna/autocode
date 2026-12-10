@@ -1393,6 +1393,139 @@ class AuditFindings6To9Tests(unittest.TestCase):
             parsed_hunks,
         )
 
+    def test_pr_self_review_run2_greenfield_import_seam_preservation_and_process_custody(self) -> None:
+        """Regression tests for PR #4611 Run #2 P0-1, P1-4, and P1-6."""
+        p = _proof()
+
+        # P0-1: Greenfield / allow_import_seam feature proofs in Pytest/Go/Vitest/Cargo set
+        # complete=False with non-empty collection_errors on base_with_candidate_tests -> MUST PASS!
+        cand_green = p.CommandReceipt(
+            "go test -json ./...",
+            0,
+            results=p.SuiteResults(passed=("example.com/demo::TestGreet",), complete=True),
+        )
+        base_build_fail = p.CommandReceipt(
+            "go test -json ./...",
+            1,
+            results=p.SuiteResults(
+                passed=(),
+                failed=(),
+                collection_errors=("example.com/demo::[build failed]",),
+                complete=False,
+            ),
+        )
+        v_green = p.judge_proof(
+            changes={"greet.go": "added", "greet_test.go": "added"},
+            candidate_receipt=cand_green,
+            base_with_candidate_tests_receipt=base_build_fail,
+        )
+        self.assertEqual("PASS", v_green.status, (v_green.failures, v_green.unverified))
+        self.assertIn("example.com/demo::TestGreet", v_green.fail_to_pass)
+
+        # And when allow_import_seam=False on a modified file (not greenfield), collection_errors MUST FAIL!
+        v_no_seam = p.judge_proof(
+            changes={"greet.go": "modified", "greet_test.go": "added"},
+            candidate_receipt=cand_green,
+            base_with_candidate_tests_receipt=base_build_fail,
+            allow_import_seam=False,
+        )
+        self.assertEqual("FAIL", v_no_seam.status)
+        self.assertTrue(any("import-seam credit disabled" in msg for msg in v_no_seam.failures))
+
+        # P1-4: candidate_with_base_tests with complete=True + new collection_errors OR nonzero exit without
+        # superseded_matched MUST FAIL, never PASS!
+        cand_ok = p.CommandReceipt(
+            "pytest",
+            0,
+            results=p.SuiteResults(
+                passed=("tests/test_app.py::test_fix", "tests/test_app.py::test_old"), complete=True
+            ),
+        )
+        base_fail_ok = p.CommandReceipt(
+            "pytest",
+            1,
+            results=p.SuiteResults(
+                passed=("tests/test_app.py::test_old",), failed=("tests/test_app.py::test_fix",), complete=True
+            ),
+        )
+        eb_ok = p.CommandReceipt(
+            "pytest",
+            0,
+            results=p.SuiteResults(passed=("tests/test_app.py::test_old",), complete=True),
+        )
+        cb_new_coll_err = p.CommandReceipt(
+            "pytest",
+            1,
+            results=p.SuiteResults(
+                passed=("tests/test_app.py::test_old",),
+                collection_errors=("tests.test_broken_import",),
+                complete=True,
+            ),
+        )
+        v_coll = p.judge_proof(
+            changes={"app.py": "modified", "tests/test_app.py": "modified"},
+            candidate_receipt=cand_ok,
+            base_with_candidate_tests_receipt=base_fail_ok,
+            effective_base_receipt=eb_ok,
+            candidate_with_base_tests_receipt=cb_new_coll_err,
+        )
+        self.assertEqual("FAIL", v_coll.status)
+        self.assertTrue(any("collection/load errors" in msg for msg in v_coll.failures))
+
+        cb_nonzero_teardown = p.CommandReceipt(
+            "node --test",
+            1,
+            results=p.SuiteResults(passed=("tests/test_app.py::test_old",), complete=True),
+        )
+        v_teardown = p.judge_proof(
+            changes={"app.py": "modified", "tests/test_app.py": "modified"},
+            candidate_receipt=cand_ok,
+            base_with_candidate_tests_receipt=base_fail_ok,
+            effective_base_receipt=eb_ok,
+            candidate_with_base_tests_receipt=cb_nonzero_teardown,
+        )
+        self.assertEqual("FAIL", v_teardown.status)
+        self.assertTrue(any("exited nonzero" in msg for msg in v_teardown.failures))
+
+        # P1-6: verify.run_command kills grandchild processes on timeout AND scrubs secret env vars!
+        with tempfile.TemporaryDirectory(prefix="custody-proof-") as td:
+            td_p = Path(td)
+            pid_file = td_p / "child.pid"
+            cmd = (
+                f'{sys.executable} -c "import os, pathlib, time; '
+                f'pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); time.sleep(30)"'
+            )
+            rec = p.verify.run_command(cmd, td_p, td_p / "timeout.log", timeout=0.6)
+            self.assertTrue(rec["timed_out"])
+            if pid_file.is_file():
+                child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child_pid, 0)
+
+            old_key = os.environ.get("OPENAI_API_KEY")
+            old_tok = os.environ.get("GH_TOKEN")
+            try:
+                os.environ["OPENAI_API_KEY"] = "sk-test-secret-must-not-leak"
+                os.environ["GH_TOKEN"] = "ghp_secret_must_not_leak"
+                scrub_rec = p.verify.run_command(
+                    f"{sys.executable} -c \"import os; print(os.environ.get('OPENAI_API_KEY',''), '|', os.environ.get('GH_TOKEN',''))\"",
+                    td_p,
+                    td_p / "scrub.log",
+                    timeout=10,
+                )
+                self.assertEqual(0, scrub_rec["exit_code"])
+                self.assertNotIn("sk-test-secret", scrub_rec["tail"])
+                self.assertNotIn("ghp_secret", scrub_rec["tail"])
+            finally:
+                if old_key is None:
+                    os.environ.pop("OPENAI_API_KEY", None)
+                else:
+                    os.environ["OPENAI_API_KEY"] = old_key
+                if old_tok is None:
+                    os.environ.pop("GH_TOKEN", None)
+                else:
+                    os.environ["GH_TOKEN"] = old_tok
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1228,6 +1228,41 @@ class Tier1AStrictCrossVendorFailoverTests(unittest.TestCase):
             self.assertFalse(p.is_auth_failure(benign), benign)
             self.assertFalse(p.is_quota_failure(benign), benign)
 
+    def test_openai_gateway_family_unavailable_error_and_stage_env(self) -> None:
+        """Regression tests for PR #4611 Run #2 P1-1, P1-5, and P2-3."""
+        p = _prov()
+        # P1-1: OpenAI variants across gateways classify as "openai", while custom/gpt-6-sol stays distinct!
+        for oa_model in (
+            "openai/chatgpt-4o-latest",
+            "openai/codex-mini",
+            "kilo/openai/chatgpt-4o-latest",
+            "kilo-pass/gpt-6.2-sol",
+            "kilo-pass/o3-mini",
+            "cursor-acp/chatgpt-4o",
+            "github-copilot/codex-mini",
+        ):
+            self.assertEqual("openai", p.model_family(oa_model), oa_model)
+            self.assertIsNotNone(p.independence_clash("gpt-6.1-terra", oa_model), oa_model)
+        self.assertEqual("custom/gpt-6-sol", p.model_family("custom/gpt-6-sol"))
+
+        # P1-5: missing CLI raises BackendUnavailableError (subclass of RuntimeError) & matches is_auth_failure!
+        missing = p.CodexBackend(env={"PATH": ""}, executable_override="/nonexistent/codex-missing")
+        with self.assertRaises(p.BackendUnavailableError):
+            missing.resolve_executable()
+        self.assertTrue(p.is_auth_failure("Codex CLI (codex) is not installed on PATH"))
+        self.assertTrue(p.is_auth_failure("Gemini CLI has no saved oauth_creds.json Google sign-in"))
+
+        # P2-3: _execution_env exports AUTOCODE_STAGE=<role> for recursion guard.
+        req = p.RunRequest(
+            role="verifier",
+            route=p.RouteSpec("codex", "gpt-6.2-sol", "high"),
+            workspace=Path("."),
+            prompt="Check.",
+            readonly=True,
+        )
+        exec_env = p.CodexBackend(env={})._execution_env(req)
+        self.assertEqual("verifier", exec_env.get("AUTOCODE_STAGE"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -57,6 +57,7 @@ from .protocol import (
     AuthRouteSpec,
     BackendRegistry,
     BackendSpec,
+    BackendUnavailableError,
     LoginStatus,
     RouteSpec,
     RunRequest,
@@ -75,6 +76,8 @@ _QUOTA_ERROR_RE = re.compile(
 _AUTH_ERROR_RE = re.compile(
     r"(?:not signed in|not logged in|signed out|login required|re-?authenticate|authentication_?error|"
     r"authentication failed|invalid_grant|token expired|expired token|no connected login|"
+    r"no connected auth route|no saved oauth_creds|no chatgpt login|not a first-party subscription|"
+    r"is not installed on path|returned no signed-in models|"
     r"unauthorized|http(?:/\d+(?:\.\d+)?\s+|[/\s]*)401\b|"
     r"(?:status|error|code)(?:[\s_]*code)?[\"']?\s*[:=]\s*[\"']?401\b|error\s+401\b|"
     r"身份验证失败|\\u8eab\\u4efd\\u9a8c\\u8bc1\\u5931\\u8d25)",
@@ -647,15 +650,15 @@ class CLIBackendBase:
         return scrub_env(self.raw_env())
 
     def resolve_executable(self) -> str:
-        """Resolve the CLI executable path via scrubbed ``PATH``; raises ``RuntimeError`` if missing."""
+        """Resolve the CLI executable path via scrubbed ``PATH``; raises ``BackendUnavailableError`` if missing."""
         exe = self.executable
         if Path(exe).is_absolute():
             if os.access(exe, os.X_OK):
                 return exe
-            raise RuntimeError(f"{self.label} executable not found or not executable: {exe}")
+            raise BackendUnavailableError(f"{self.label} executable not found or not executable: {exe}")
         found = shutil.which(exe, path=self.child_env().get("PATH"))
         if not found:
-            raise RuntimeError(f"{self.label} CLI ({exe}) is not installed on PATH")
+            raise BackendUnavailableError(f"{self.label} CLI ({exe}) is not installed on PATH")
         return found
 
     def check_forbidden_env(self, workspace: Path | None = None) -> None:
@@ -718,8 +721,9 @@ class CLIBackendBase:
 
     def _execution_env(self, request: RunRequest) -> dict[str, str]:
         """Scrubbed execution environment for ``request`` (subclasses may layer policy config)."""
-        del request
         env = self.child_env()
+        # Mark active AutoCode stage so child models cannot recursively invoke AutoCode (#4382).
+        env["AUTOCODE_STAGE"] = request.role
         # Prevent Python test runs inside Builder/Verifier turns from polluting the worktree with __pycache__.
         env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
         return env
@@ -908,7 +912,7 @@ class ClaudeBackend(CLIBackendBase):
         self.check_forbidden_env(workspace)
         status = self.login_check(workspace)
         if not status.signed_in:
-            raise RuntimeError(status.reason or "Claude Code is not signed in with a subscription account")
+            raise BackendUnavailableError(status.reason or "Claude Code is not signed in with a subscription account")
         if route.model not in self.spec.listed_models:
             raise RuntimeError(
                 f"Claude Code does not serve model {route.model!r}; allowed: {', '.join(self.spec.listed_models)}"
@@ -1014,7 +1018,7 @@ class CodexBackend(CLIBackendBase):
         self.check_forbidden_env()
         status = self.login_check(workspace)
         if not status.signed_in:
-            raise RuntimeError(status.reason or "Codex is not signed in")
+            raise BackendUnavailableError(status.reason or "Codex is not signed in")
         if status.models and route.model not in status.models:
             raise RuntimeError(f"Codex does not serve model {route.model!r}")
 
@@ -1139,7 +1143,7 @@ class AgyBackend(CLIBackendBase):
     def available_models(self, workspace: Path | None = None) -> dict[str, tuple[str, ...]]:
         receipt = self._run_probe(["models"], workspace=workspace)
         if receipt.timed_out or receipt.exit_code != 0:
-            raise RuntimeError("Antigravity CLI (`agy models`) failed or timed out")
+            raise BackendUnavailableError("Antigravity CLI (`agy models`) failed or timed out")
         return self._parse_models_output(receipt.stdout)
 
     def login_check(self, workspace: Path | None = None) -> LoginStatus:
@@ -1331,7 +1335,7 @@ class GeminiBackend(CLIBackendBase):
         self.check_forbidden_env()
         status = self.login_check(workspace)
         if not status.signed_in:
-            raise RuntimeError(status.reason or "Gemini CLI is not signed in")
+            raise BackendUnavailableError(status.reason or "Gemini CLI is not signed in")
         if route.model not in status.models:
             raise RuntimeError(f"Gemini CLI does not serve model {route.model!r}")
 
@@ -1535,7 +1539,7 @@ class OpenCodeBackend(CLIBackendBase):
         if prefix == "openai/":
             openai_modes = [mode for name, mode in logins if name == "OpenAI"]
             if len(set(openai_modes)) != 1 or openai_modes[0] not in ("oauth", "api"):
-                raise RuntimeError("OpenCode OpenAI models require an unambiguous oauth or api connection")
+                raise BackendUnavailableError("OpenCode OpenAI models require an unambiguous oauth or api connection")
             return
         matched_names = [name for name, (pfx, _kind) in OPENCODE_LOGIN_PREFIXES.items() if pfx == prefix]
         if matched_names:
@@ -1681,11 +1685,11 @@ class KiloBackend(CLIBackendBase):
         for auth_route in KILO_AUTH_ROUTES:
             if route.model.startswith(auth_route.models_prefix):
                 if auth_route.connected_mode(summary) is None:
-                    raise RuntimeError(
+                    raise BackendUnavailableError(
                         f"Kilo route {route.model!r} requires {auth_route.name} ({auth_route.describe_expected()})"
                     )
                 return
-        raise RuntimeError(f"Kilo route {route.model!r} has no declared/connected auth route")
+        raise BackendUnavailableError(f"Kilo route {route.model!r} has no declared/connected auth route")
 
     def build_command(self, request: RunRequest) -> list[str]:
         exe = self.resolve_executable()
