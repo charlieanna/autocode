@@ -873,6 +873,43 @@ class Tier1CCLIBoardMCPTests(unittest.TestCase):
             self.assertEqual(0, c_as, err_as)
             self.assertEqual("DONE", json.loads(o_as)["status"])
 
+    def test_candidate_entrypoint_launch_canary_and_reversible_clean_core_script(self) -> None:
+        """Tier 3 harness prerequisite: --candidate-entrypoint never spawns tools/autocode.py & AUTOCODE_CLEAN_CORE=1 works."""
+        import autocode_arena  # type: ignore[import-not-found]
+
+        from scenarios.harness import build_check  # type: ignore[import-not-found]
+
+        # 1. autocode_arena launch canary: accepts python -m autocode, rejects tools/autocode.py!
+        self.assertEqual(
+            (sys.executable, "-m", "autocode"),
+            autocode_arena.resolve_autocode_command(REPO_ROOT, [sys.executable, "-m", "autocode"]),
+        )
+        with self.assertRaises(autocode_arena.ArenaError):
+            autocode_arena.resolve_autocode_command(REPO_ROOT, [sys.executable, str(REPO_ROOT / "tools/autocode.py")])
+
+        # 2. scenarios/harness/build_check launch canary: accepts python -m autocode, rejects tools/autocode.py!
+        self.assertEqual(
+            [sys.executable, "-m", "autocode"],
+            build_check.resolve_autocode_entrypoint([sys.executable, "-m", "autocode"], None, REPO_ROOT),
+        )
+        with self.assertRaises(ValueError):
+            build_check.resolve_autocode_entrypoint([sys.executable, "tools/autocode.py"], None, REPO_ROOT)
+
+        # 3. scripts/autocode honors AUTOCODE_CLEAN_CORE=1 without importing legacy tools/!
+        res = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "scripts" / "autocode"), "--help"],
+            env={
+                "PATH": os.environ.get("PATH", ""),
+                "PYTHONPATH": str(SRC_DIR),
+                "AUTOCODE_CLEAN_CORE": "1",
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(0, res.returncode, res.stderr)
+        self.assertIn("AutoCode clean-core CLI", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
