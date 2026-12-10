@@ -88,6 +88,13 @@ def cause(stage, status, rationale=None, state: RunState | None = None) -> str:
     account = provider_auth.account_cause(rationale)
     if account:
         return account
+    if status == "PAUSED_PLANNING_BUDGET":
+        planning = (state or {}).get("planning") or {}
+        used = planning.get("plan_review_calls")
+        limit = planning.get("review_call_limit", 2)
+        if isinstance(used, int) and isinstance(limit, int) and limit > 0:
+            return f"The Plan Reviewer step stopped: {used}/{limit} plan-review calls used."
+        return "The Plan Reviewer step stopped: the plan-review call limit was reached."
     said: str | None = None
     if status == "PAUSED_PROVIDER_UNCERTAIN" and provider_auth.helper_timed_out(rationale):
         said = "signing in to its model provider timed out"

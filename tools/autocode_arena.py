@@ -834,8 +834,10 @@ def attempt(args, store: Store):
         base_head = git(workspace, "rev-parse", "HEAD")
         if arm == "autocode":
             env = _attempt_environment(directory, args.fixture, runner)
-            command = resolve_autocode_command(runner, getattr(args, "candidate_entrypoint", None))
-            if getattr(args, "candidate_entrypoint", None):
+            raw_entry = getattr(args, "candidate_entrypoint", None)
+            candidate_entry = raw_entry if isinstance(raw_entry, (list, tuple)) and raw_entry else None
+            command = resolve_autocode_command(runner, candidate_entry)
+            if candidate_entry:
                 src_str = str((runner / "src").resolve())
                 prior = [
                     p
@@ -1015,10 +1017,12 @@ def reconcile(args, store: Store) -> dict:
     runner = args.runner.resolve()
     directory = store.root / "attempts" / args.attempt
     persist_opts, _ = _split_start_options(tuple(row.get("options") or ()))
+    raw_entry = getattr(args, "candidate_entrypoint", None)
+    candidate_entry = raw_entry if isinstance(raw_entry, (list, tuple)) and raw_entry else None
     view = TaskRun(
         workspace,
         run_dir,
-        command=resolve_autocode_command(runner, getattr(args, "candidate_entrypoint", None)),
+        command=resolve_autocode_command(runner, candidate_entry),
         options=persist_opts,
         env=_attempt_environment(directory, row.get("execution_kind") == "fixture", runner),
         timeout=60,

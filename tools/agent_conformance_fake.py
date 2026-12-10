@@ -329,7 +329,10 @@ class ScriptedStep(agent_step.AgentStep):
         wait: float = 0,
         conversation: str | None = None,
         issue: str | None = None,
+        requirements_file: str | Path | None = None,
     ) -> dict:
+        del requirements_file
+
         def call(place: dict, _extra: dict) -> dict:
             agent_step.with_conversation(brief, conversation, context)  # the real step's refusals
             if place["stop"] >= 0:
@@ -659,8 +662,11 @@ class ScriptedStep(agent_step.AgentStep):
         review: bool = True,
         files: list[str] | None = None,
         goal: str | None = None,
+        plan: str | Path | None = None,
         wait: float = 0,
     ) -> dict:
+        del plan
+
         def call(place: dict, _extra: dict) -> dict:
             report = self._script().get("check")
             if not report:

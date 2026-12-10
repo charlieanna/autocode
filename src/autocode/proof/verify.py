@@ -116,7 +116,7 @@ def _python_executable(tree: Path) -> str:
         candidate = tree / rel
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
-    return shutil.which("python3") or sys.executable
+    return sys.executable or shutil.which("python3") or "python3"
 
 
 def _has_python_module(python_exe: str, module: str, cwd: Path) -> bool:

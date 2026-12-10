@@ -148,14 +148,14 @@ except ImportError:
 # Which role and engine run a stage, and the planning cycle, live below this unit so the stage context and the
 # goal lifecycle use them without importing it back; they keep their names here (autocode_planning, autopilot).
 try:
-    from ..autocode_planning_cycle import (
+    from ..autocode_planning_cycle import (  # noqa: F401 - planning API
         admit_requirements,
         draft_waits,
         new_cycle,
         planning_inputs,
         remaining_reviews,
         start,
-    )  # noqa: F401 - planning API
+    )
     from ..autocode_stage_roles import (
         STAGES,
         V2_STAGE_ROLES,
@@ -166,14 +166,14 @@ try:
         role_for,
     )
 except ImportError:
-    from autocode_planning_cycle import (
+    from autocode_planning_cycle import (  # noqa: F401 - planning API
         admit_requirements,
         draft_waits,
         new_cycle,
         planning_inputs,
         remaining_reviews,
         start,
-    )  # noqa: F401 - planning API
+    )
     from autocode_stage_roles import (
         STAGES,
         V2_STAGE_ROLES,

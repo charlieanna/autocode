@@ -630,7 +630,8 @@ class AgentStep:
         if check is not None:
             if base is not None or producer is not None or not review or files or goal or plan is not None:
                 raise StepError(
-                    "check reads a check already started; base, producer, review, files, goal and plan are for a new one"
+                    "check reads a check already started; base, producer and review are for a new one, "
+                    "and so are files, goal and plan"
                 )
         else:
             if refusal := taskrun.stage_refusal():

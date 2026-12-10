@@ -123,9 +123,7 @@ def _forbidden_checker_vendors(settings: dict, role: str) -> tuple[set[str], set
     return forbidden_tools, forbidden_families
 
 
-def _same_vendor_candidate(
-    tool_name: str, model: str, forbidden_tools: set[str], forbidden_families: set[str]
-) -> bool:
+def _same_vendor_candidate(tool_name: str, model: str, forbidden_tools: set[str], forbidden_families: set[str]) -> bool:
     if tool_name in forbidden_tools:
         return True
     tool_fam = _TOOL_FAMILY.get(tool_name)
@@ -153,7 +151,7 @@ def _order(run_tool: str, role: str, *, settings: dict | None = None) -> list[st
     vendors = [name for name, _executable in second_vendor.SECOND_VENDORS.get(run_tool, ())]
     check_like = lookup_role(role) in second_vendor.CHECKERS
     if check_like:
-        ordered = list(vendors)
+        ordered = [*vendors, *([run_tool] if run_tool not in _TOOL_FAMILY else [])]
         if settings is not None:
             for producer in _paired_producers(role):
                 producer_tool = route_backend.provider(settings, producer)
@@ -163,9 +161,7 @@ def _order(run_tool: str, role: str, *, settings: dict | None = None) -> list[st
             settings if settings is not None else {"provider": run_tool}, role
         )
         ordered = [
-            name
-            for name in ordered
-            if name not in forbidden_tools and _TOOL_FAMILY.get(name) not in forbidden_families
+            name for name in ordered if name not in forbidden_tools and _TOOL_FAMILY.get(name) not in forbidden_families
         ]
     else:
         ordered = [run_tool, *vendors]

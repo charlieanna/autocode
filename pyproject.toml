@@ -60,6 +60,7 @@ autocode_cli = ["prompts/*.md", "prompts/fragments/*/*.md", "autocode-schemas/*.
 [tool.ruff]
 target-version = "py311"
 line-length = 120
+src = ["."]
 extend-exclude = [
     ".venv",
     "build",
@@ -102,7 +103,7 @@ ignore = [
 "tools/units/*" = ["TID252"]      # relative imports intentional for try/except fallback
 
 [tool.ruff.lint.isort]
-known-first-party = ["autocode", "autocode_cli", "tools", "tests", "scenarios"]
+known-first-party = ["autocode_cli", "tools", "tests", "scenarios"]
 
 [tool.ruff.format]
 quote-style = "double"
