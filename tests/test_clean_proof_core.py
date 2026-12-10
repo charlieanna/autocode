@@ -1255,6 +1255,36 @@ class AuditFindings6To9Tests(unittest.TestCase):
         self.assertEqual("FAIL", v_sub_fail.status)
         self.assertIn("github.com/pelletier/go-toml/v2/unstable::TestIssue994_OK", v_sub_fail.regressed_tests)
 
+    def test_nested_python_subproject_detection_and_unittest_discovery(self) -> None:
+        """Live-caught docutils/docutils fix: nested Python subproject (e.g. docutils/test) discovers tests cleanly."""
+        v = _proof().verify
+        with tempfile.TemporaryDirectory(prefix="nested-py-") as td:
+            root = Path(td)
+            (root / "sandbox").mkdir()
+            (root / "mypkg" / "mypkg").mkdir(parents=True)
+            (root / "mypkg" / "test").mkdir(parents=True)
+            (root / "mypkg" / "pyproject.toml").write_text("[project]\nname = 'mypkg'\n", encoding="utf-8")
+            (root / "mypkg" / "mypkg" / "__init__.py").write_text("ANSWER = 7\n", encoding="utf-8")
+            (root / "mypkg" / "test" / "test_core.py").write_text(
+                "import unittest, mypkg\n"
+                "class CoreTests(unittest.TestCase):\n"
+                "    def test_answer(self) -> None:\n"
+                "        self.assertEqual(7, mypkg.ANSWER)\n",
+                encoding="utf-8",
+            )
+            fw = v.detect_framework(root)
+            self.assertIsNotNone(fw)
+            assert fw is not None
+            self.assertEqual("unittest", fw.name)
+            self.assertIn("mypkg/test", fw.suite)
+            receipt = v.run_suite(fw, fw.suite, root, root / ".ev", "nested", timeout=30)
+            self.assertEqual(0, receipt["exit_code"], receipt.get("tail"))
+            res = receipt["results"]
+            self.assertIsNotNone(res)
+            assert res is not None
+            self.assertTrue(res["complete"])
+            self.assertTrue(any("test_answer" in tid for tid in res["passed"]), res)
+
 
 if __name__ == "__main__":
     unittest.main()

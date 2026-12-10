@@ -51,6 +51,33 @@ class Framework:
     targeted: bool = True
 
 
+_PY_MANIFESTS: tuple[str, ...] = ("pyproject.toml", "setup.py", "setup.cfg", "pytest.ini")
+_SKIP_SUBDIRS: frozenset[str] = frozenset(
+    {".git", ".autocode", ".venv", "venv", "node_modules", "build", "dist", "vendor", "target"}
+)
+
+
+def _nested_python_subproject(root: Path) -> Path | None:
+    """Detect a single nested Python subproject (e.g. ``docutils/``) when repo root has no Python manifest or tests."""
+    if not root.is_dir():
+        return None
+    if any((root / m).is_file() for m in _PY_MANIFESTS):
+        return None
+    if (root / "tests").is_dir() or (root / "test").is_dir():
+        return None
+    if any(root.glob("test_*.py")) or any(root.glob("*_test.py")):
+        return None
+    candidates: list[Path] = []
+    for child in sorted(root.iterdir()):
+        if not child.is_dir() or child.is_symlink() or child.name in _SKIP_SUBDIRS or child.name.startswith("."):
+            continue
+        has_manifest = any((child / m).is_file() for m in _PY_MANIFESTS)
+        has_test_dir = (child / "tests").is_dir() or (child / "test").is_dir()
+        if has_manifest and has_test_dir:
+            candidates.append(child)
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def _clean_env(extra: Mapping[str, str] | None = None, *, cwd: Path | str | None = None) -> dict[str, str]:
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -62,6 +89,12 @@ def _clean_env(extra: Mapping[str, str] | None = None, *, cwd: Path | str | None
         src_dir = root / "src"
         if src_dir.is_dir() and not src_dir.is_symlink():
             prefixes.append(str(src_dir))
+        nested_sub = _nested_python_subproject(root)
+        if nested_sub is not None:
+            nested_src = nested_sub / "src"
+            if nested_src.is_dir() and not nested_src.is_symlink():
+                prefixes.append(str(nested_src))
+            prefixes.append(str(nested_sub))
         prefixes.append(str(root))
         existing = [p for p in (env.get("PYTHONPATH") or "").split(os.pathsep) if p]
         merged: list[str] = []
@@ -200,11 +233,37 @@ def detect_framework(tree: Path | str) -> Framework | None:
                 targeted=True,
             )
 
-    # 7. Python (pytest / unittest)
+    # 7. Python (pytest / unittest — root or single nested subproject such as docutils/)
+    nested_py = _nested_python_subproject(root)
+    if nested_py is not None:
+        py = _python_executable(nested_py)
+        if py == (shutil.which("python3") or sys.executable):
+            py = _python_executable(root)
+        wants_pytest = (nested_py / "pytest.ini").is_file() or (nested_py / "conftest.py").is_file()
+        if not wants_pytest and (nested_py / "pyproject.toml").is_file():
+            text = (nested_py / "pyproject.toml").read_text(encoding="utf-8", errors="replace")
+            if "[tool.pytest" in text:
+                wants_pytest = True
+        tdir = "tests" if (nested_py / "tests").is_dir() else "test"
+        rel_tdir = f"{nested_py.name}/{tdir}"
+        if wants_pytest and _has_python_module(py, "pytest", nested_py):
+            return Framework(
+                name="pytest",
+                suite=f"{shlex.quote(py)} -m pytest {shlex.quote(rel_tdir)}",
+                per_test=True,
+                targeted=True,
+            )
+        return Framework(
+            name="unittest",
+            suite=f"{shlex.quote(py)} -m unittest discover -s {shlex.quote(rel_tdir)} -t {shlex.quote(rel_tdir)} -v",
+            per_test=True,
+            targeted=True,
+        )
+
     py_tests = (
         _has_files_matching(root, "test_*.py") or _has_files_matching(root, "*_test.py") or (root / "tests").is_dir()
     )
-    if py_tests or any((root / m).is_file() for m in ("pyproject.toml", "setup.py", "setup.cfg", "pytest.ini")):
+    if py_tests or any((root / m).is_file() for m in _PY_MANIFESTS):
         py = _python_executable(root)
         wants_pytest = (root / "pytest.ini").is_file() or (root / "conftest.py").is_file()
         if not wants_pytest and (root / "pyproject.toml").is_file():
