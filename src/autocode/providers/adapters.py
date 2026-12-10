@@ -1204,8 +1204,10 @@ class AgyBackend(CLIBackendBase):
     def check_route(self, role: str, route: RouteSpec, workspace: Path | None = None) -> None:
         self.check_forbidden_env(workspace)
         models = self.available_models(workspace)
+        if not models:
+            raise BackendUnavailableError("Antigravity CLI returned no signed-in models")
         if route.model not in models:
-            raise RuntimeError(f"Antigravity CLI does not serve model {route.model!r}")
+            raise BackendUnavailableError(f"Antigravity CLI does not serve model {route.model!r}")
         if route.reasoning_effort and route.reasoning_effort not in models[route.model]:
             raise RuntimeError(f"Antigravity model {route.model!r} does not accept effort {route.reasoning_effort!r}")
 
@@ -1533,7 +1535,7 @@ class OpenCodeBackend(CLIBackendBase):
     def check_route(self, role: str, route: RouteSpec, workspace: Path | None = None) -> None:
         models = self.available_models(workspace)
         if route.model not in models:
-            raise RuntimeError(f"OpenCode does not list model {route.model!r}")
+            raise BackendUnavailableError(f"OpenCode does not list model {route.model!r}")
         prefix = route.model.split("/", 1)[0].lower() + "/" if "/" in route.model else ""
         logins = self.auth_logins(workspace)
         if prefix == "openai/":
@@ -1545,13 +1547,15 @@ class OpenCodeBackend(CLIBackendBase):
         if matched_names:
             connected = {name for name, _mode in logins}
             if not any(name in connected for name in matched_names):
-                raise RuntimeError(
+                raise BackendUnavailableError(
                     f"OpenCode route {route.model!r} requires a connected {' or '.join(matched_names)} login"
                 )
         elif prefix:
             connected_norm = {name.lower().replace(" ", "-") + "/" for name, _mode in logins}
             if prefix not in connected_norm:
-                raise RuntimeError(f"OpenCode route {route.model!r} has no connected login in `opencode auth list`")
+                raise BackendUnavailableError(
+                    f"OpenCode route {route.model!r} has no connected login in `opencode auth list`"
+                )
 
     def build_command(self, request: RunRequest) -> list[str]:
         exe = self.resolve_executable()

@@ -22,6 +22,8 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from autocode.providers.env import scrub_env
+
 HUNK_RE = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 GO_COVER_LINE_RE = re.compile(r"(.+):(\d+)\.\d+,(\d+)\.\d+ \d+ (\d+)$")
 LCOV_RECORD_RE = re.compile(rb"^(?:TN|SF):", re.M)
@@ -179,7 +181,17 @@ def intersect(
 
 def _probe_ok(command: Sequence[str], tree: Path) -> bool:
     try:
-        return subprocess.run(list(command), cwd=tree, capture_output=True, timeout=20, check=False).returncode == 0
+        return (
+            subprocess.run(
+                list(command),
+                cwd=tree,
+                env=scrub_env(os.environ),
+                capture_output=True,
+                timeout=20,
+                check=False,
+            ).returncode
+            == 0
+        )
     except (OSError, subprocess.TimeoutExpired):
         return False
 
@@ -289,10 +301,14 @@ def prepare(
         if len(words) < 3 or words[1] != "-m" or words[2] not in ("unittest", "pytest"):
             return None
         python_exe = words[0]
-        if not _probe_ok([python_exe, "-c", "import coverage"], root):
+        if not _probe_ok([python_exe, "-I", "-c", "import coverage"], root):
             return None
         tail_args = list(words[1:])
-        if name == "pytest" and "no:cov" not in tail_args and _probe_ok([python_exe, "-c", "import pytest_cov"], root):
+        if (
+            name == "pytest"
+            and "no:cov" not in tail_args
+            and _probe_ok([python_exe, "-I", "-c", "import pytest_cov"], root)
+        ):
             tail_args.extend(["-p", "no:cov"])
         ev.mkdir(parents=True, exist_ok=True)
         data_file = ev / ".coverage"

@@ -1430,6 +1430,85 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
                 ctrl_v1.start(project_root=bp_repo, task="Overwrite v1", mode="plan_only")
             self.assertEqual(["state.json"], sorted(p.name for p in v1_dir.iterdir()))
 
+            # === PR #4611 Run #3 P1-4: verify_plan_workspace lease, spend-on-mutation, & persisted failover reuse ===
+            vp_repo = tmp / "vp_p14_repo"
+            _make_git_repo(vp_repo, {"README.md": "# Init\n"})
+            vp_dir = tmp / "vp_p14_run"
+            ctrl_vp = lp.LoopController(run_dir=vp_dir, registry=reg, config=cfg)
+            s_vp = ctrl_vp.start(project_root=vp_repo, task="Docs update", mode="plan_only")
+            s_vp = ctrl_vp.approve_plan(s_vp.pending_approval_token or "")
+            (vp_repo / "README.md").write_text("# Updated\n", encoding="utf-8")
+
+            # 1. Active lease on vp_dir MUST block concurrent verify_plan_workspace via LeaseError!
+            held_lease = lp.acquire_lease(vp_dir, s_vp.run_id)
+            try:
+                with self.assertRaises(lp.LeaseError):
+                    lp.verify_plan_workspace(run_dir=vp_dir, workspace=vp_repo, registry=reg, config=cfg)
+            finally:
+                lp.release_lease(vp_dir, held_lease)
+
+            # 2. Mutating read-only Verifier MUST still persist its billed spend to state.json!
+            def _mutating_verifier(req: Any) -> Any:
+                (req.workspace / "dirty.txt").write_text("oops\n", encoding="utf-8")
+                return pr.RunResult(exit_code=0, cost_usd=0.45, final_text="{}")
+
+            reg_mut_v = pr.BackendRegistry()
+            reg_mut_v.register(_ScriptedBackend("agy"))
+            reg_mut_v.register(_ScriptedBackend("codex", handler=_mutating_verifier))
+            res_mut_v = lp.verify_plan_workspace(run_dir=vp_dir, workspace=vp_repo, registry=reg_mut_v, config=cfg)
+            self.assertFalse(res_mut_v.passed)
+            self.assertEqual("worktree_error", res_mut_v.stop_reason)
+            (vp_repo / "dirty.txt").unlink()
+            persisted_v_usage = lp.StateStore(vp_dir).load().usage_by_role.get("verifier")
+            assert persisted_v_usage is not None
+            self.assertAlmostEqual(0.45, persisted_v_usage.cost_usd or 0.0, places=4)
+
+            # 3. Failover inside verify_plan_workspace persists spent_backends & verifier_backend and reuses it on next call!
+            calls_p14 = {"codex": 0, "claude": 0}
+            reg_fo_v = pr.BackendRegistry()
+            reg_fo_v.register(_ScriptedBackend("agy"))
+            reg_fo_v.register(
+                _ScriptedBackend(
+                    "codex",
+                    handler=lambda _r: (
+                        calls_p14.__setitem__("codex", calls_p14["codex"] + 1)
+                        or pr.RunResult(exit_code=1, quota_exceeded=True, error_message="HTTP/2 429")
+                    ),
+                )
+            )
+            reg_fo_v.register(
+                _ScriptedBackend(
+                    "claude",
+                    handler=lambda _r: (
+                        calls_p14.__setitem__("claude", calls_p14["claude"] + 1)
+                        or pr.RunResult(
+                            exit_code=0,
+                            final_text=json.dumps(
+                                {"approved": True, "summary": "claude ok", "findings": [], "gap_waivers": []}
+                            ),
+                        )
+                    ),
+                )
+            )
+            cfg_fo_v = lp.LoopConfig(
+                primary_route=pr.RouteSpec("agy", "gemini-4-carbon", "medium"),
+                verifier_route=pr.RouteSpec("codex", "gpt-6.2-sol", "medium"),
+                which=lambda exe: f"/usr/bin/{exe}" if exe in ("agy", "codex", "claude") else None,
+                environ={},
+            )
+            res_fo1 = lp.verify_plan_workspace(run_dir=vp_dir, workspace=vp_repo, registry=reg_fo_v, config=cfg_fo_v)
+            self.assertTrue(res_fo1.passed, res_fo1.detail)
+            self.assertEqual(1, calls_p14["codex"])
+            self.assertEqual(1, calls_p14["claude"])
+            st_after_fo = lp.StateStore(vp_dir).load()
+            self.assertIn("codex", st_after_fo.spent_backends)
+            self.assertEqual("claude", st_after_fo.verifier_backend)
+            # Second verify_plan_workspace starts directly on persisted claude without re-hitting spent codex!
+            res_fo2 = lp.verify_plan_workspace(run_dir=vp_dir, workspace=vp_repo, registry=reg_fo_v, config=cfg_fo_v)
+            self.assertTrue(res_fo2.passed, res_fo2.detail)
+            self.assertEqual(1, calls_p14["codex"])
+            self.assertEqual(2, calls_p14["claude"])
+
 
 if __name__ == "__main__":
     unittest.main()

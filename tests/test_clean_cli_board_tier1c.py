@@ -1587,6 +1587,100 @@ class Tier1CCLIBoardMCPTests(unittest.TestCase):
             with self.assertRaisesRegex(lp.StateTransitionError, "AUTOCODE_STAGE"):
                 nested_svc.start(project_root=repo, task="Nested recursion", mode="plan_only")
 
+            # === PR #4611 Run #3 P1-6: symlink containment when allowed_roots=None & raw CLI symlink paths ===
+            outside_p16 = tmp / "outside_p16"
+            outside_p16.mkdir()
+            sym_unscoped_repo = tmp / "sym_unscoped_repo"
+            _make_git_repo(sym_unscoped_repo, {"app.py": "x = 1\n"})
+            (sym_unscoped_repo / ".autocode").symlink_to(outside_p16)
+            unscoped_svc = cli_mod.AgentStepService(registry=reg, config=cfg, environ={}, allowed_roots=None)
+            with self.assertRaises(wt.WorktreeError):
+                unscoped_svc.start(
+                    project_root=sym_unscoped_repo, task="Escape without allowed_roots", mode="unattended"
+                )
+            self.assertEqual([], list(outside_p16.iterdir()))
+
+            # Direct CLI must NOT resolve symlinks before validation on --requirements-file / --worktrees-root / --archive-dir!
+            real_req = tmp / "real_req.json"
+            real_req.write_text(json.dumps({"summary": "Req"}), encoding="utf-8")
+            sym_req = tmp / "sym_req.json"
+            sym_req.symlink_to(real_req)
+            c_sym_req, _, e_sym_req = _capture_cli(
+                [
+                    "plan",
+                    "Symlink req test",
+                    "--workspace",
+                    str(repo),
+                    "--requirements-file",
+                    str(sym_req),
+                ],
+                registry=reg,
+            )
+            self.assertEqual(1, c_sym_req)
+            self.assertIn("symlink", e_sym_req.lower())
+
+            sym_wt_root = tmp / "sym_wt_root"
+            sym_wt_root.symlink_to(outside_p16)
+            c_sym_clean, o_sym_clean, e_sym_clean = _capture_cli(
+                ["clean", "--project", str(repo), "--worktrees-root", str(sym_wt_root), "--json"]
+            )
+            self.assertEqual(1, c_sym_clean)
+            self.assertIn("symlink", (o_sym_clean + e_sym_clean).lower())
+
+            # === PR #4611 Run #3 P1-7: MCP enforce_route_policy permits Phase-1 gateway (kilocode) failover ===
+            gw_run = repo / ".autocode" / "runs" / "mcp-gw-failover-run"
+            gw_reg = pr.BackendRegistry()
+            gw_reg.register(
+                _ScriptedBackend(
+                    "claude",
+                    handler=lambda r: pr.RunResult(
+                        exit_code=0, final_text=failover_plan_json if r.role == "architect" else ""
+                    ),
+                )
+            )
+            gw_reg.register(
+                _ScriptedBackend(
+                    "kilocode",
+                    handler=lambda _r: pr.RunResult(exit_code=1, quota_exceeded=True, error_message="HTTP/2 429"),
+                )
+            )
+            gw_reg.register(
+                _ScriptedBackend(
+                    "agy",
+                    handler=lambda _r: pr.RunResult(
+                        exit_code=0,
+                        final_text=json.dumps(
+                            {"approved": True, "summary": "ok", "concerns": [], "findings": [], "gap_waivers": []}
+                        ),
+                    ),
+                )
+            )
+            gw_cfg = lp.LoopConfig(
+                primary_route=pr.RouteSpec("claude", "claude-sonnet-5-5", "medium"),
+                verifier_route=pr.RouteSpec("kilocode", "zai-coding-plan/glm-5.3", "medium"),
+                which=lambda exe: f"/usr/bin/{exe}" if exe in ("claude", "kilo", "agy") else None,
+                environ={},
+            )
+            gw_svc = cli_mod.AgentStepService(
+                registry=gw_reg,
+                config=gw_cfg,
+                environ={},
+                allowed_roots=(repo.resolve(),),
+                enforce_route_policy=True,
+            )
+            gw_start = gw_svc.start(
+                project_root=repo,
+                task="MCP gateway failover test",
+                mode="plan_only",
+                run_dir=gw_run,
+            )
+            self.assertEqual("NEEDS_INPUT", gw_start["status"])
+            gw_saved = lp.StateStore(gw_run).load()
+            self.assertEqual("agy", gw_saved.verifier_backend)
+            self.assertIn(pr.account_bucket("kilocode", "zai-coding-plan/glm-5.3"), gw_saved.dead_accounts)
+            gw_app = gw_svc.respond(gw_run, action="approve_plan", token=gw_start["needs"]["token"])
+            self.assertEqual("DONE", gw_app["status"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -20,14 +20,19 @@ Proves:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib
+import json
 import os
 import re
+import shlex
+import signal
 import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 from types import ModuleType
@@ -1525,6 +1530,309 @@ class AuditFindings6To9Tests(unittest.TestCase):
                     os.environ.pop("GH_TOKEN", None)
                 else:
                     os.environ["GH_TOKEN"] = old_tok
+
+    def test_pr_self_review_run3_import_seam_supersedes_parsers_probes_go_and_timeout(self) -> None:
+        """Regression tests for PR #4611 Run #3 P0-1, P1-1, P1-2, P1-8, P1-10, and P1-11."""
+        p = _proof()
+
+        # P0-1: Import-seam credit MUST NOT credit pre-existing eb_passed tests when a broken test file
+        # aborts base_with_candidate_tests collection!
+        eb_existing = p.CommandReceipt(
+            "pytest",
+            0,
+            results=p.SuiteResults(passed=("tests/test_existing.py::test_old",), complete=True),
+        )
+        cand_only_old = p.CommandReceipt(
+            "pytest",
+            0,
+            results=p.SuiteResults(passed=("tests/test_existing.py::test_old",), complete=True),
+        )
+        base_aborted = p.CommandReceipt(
+            "pytest",
+            2,
+            results=p.SuiteResults(
+                passed=(),
+                failed=(),
+                collection_errors=("tests/test_broken.py",),
+                complete=False,
+            ),
+        )
+        v_bypass = p.judge_proof(
+            changes={"feat.py": "added", "tests/test_broken.py": "added"},
+            candidate_receipt=cand_only_old,
+            base_with_candidate_tests_receipt=base_aborted,
+            effective_base_receipt=eb_existing,
+            candidate_with_base_tests_receipt=eb_existing,
+            allow_import_seam=True,
+        )
+        self.assertEqual("FAIL", v_bypass.status)
+        self.assertEqual((), v_bypass.fail_to_pass)
+
+        # Pre-existing collection errors on effective_base also MUST NOT trigger import-seam credit!
+        eb_with_preexisting_err = p.CommandReceipt(
+            "pytest",
+            2,
+            results=p.SuiteResults(
+                passed=("tests/test_existing.py::test_old",),
+                collection_errors=("tests/test_legacy_broken.py",),
+                complete=False,
+            ),
+        )
+        cand_with_new = p.CommandReceipt(
+            "pytest",
+            0,
+            results=p.SuiteResults(
+                passed=("tests/test_existing.py::test_old", "tests/test_feat.py::test_new"),
+                complete=True,
+            ),
+        )
+        base_only_preexisting_err = p.CommandReceipt(
+            "pytest",
+            2,
+            results=p.SuiteResults(
+                passed=("tests/test_existing.py::test_old",),
+                collection_errors=("tests/test_legacy_broken.py",),
+                complete=False,
+            ),
+        )
+        v_preexisting = p.judge_proof(
+            changes={"feat.py": "added", "tests/test_feat.py": "added"},
+            candidate_receipt=cand_with_new,
+            base_with_candidate_tests_receipt=base_only_preexisting_err,
+            effective_base_receipt=eb_with_preexisting_err,
+            allow_import_seam=True,
+        )
+        self.assertEqual("FAIL", v_preexisting.status)
+        self.assertEqual((), v_preexisting.fail_to_pass)
+
+        # Positive control: brand-new greenfield test failing collection on base & passing on candidate
+        # credits ONLY the new test (never pre-existing eb_passed tests)!
+        v_legit_seam = p.judge_proof(
+            changes={"feat.py": "added", "tests/test_feat.py": "added"},
+            candidate_receipt=cand_with_new,
+            base_with_candidate_tests_receipt=base_aborted,
+            effective_base_receipt=eb_existing,
+            candidate_with_base_tests_receipt=eb_existing,
+            allow_import_seam=True,
+        )
+        self.assertEqual("PASS", v_legit_seam.status, (v_legit_seam.failures, v_legit_seam.unverified))
+        self.assertEqual(("tests/test_feat.py::test_new",), v_legit_seam.fail_to_pass)
+
+        # P1-1: Superseded test that PASSED in candidate_with_base_tests (only removed in candidate)
+        # MUST NOT mask an unexplained nonzero exit code (e.g. teardown crash exit_code=2)!
+        cand_sup = p.CommandReceipt(
+            "pytest",
+            0,
+            results=p.SuiteResults(passed=("tests/test_app.py::test_new",), complete=True),
+        )
+        base_sup = p.CommandReceipt(
+            "pytest",
+            1,
+            results=p.SuiteResults(
+                passed=("tests/test_app.py::test_old",),
+                failed=("tests/test_app.py::test_new",),
+                complete=True,
+            ),
+        )
+        eb_sup = p.CommandReceipt(
+            "pytest",
+            0,
+            results=p.SuiteResults(passed=("tests/test_app.py::test_old",), complete=True),
+        )
+        cb_pass_but_crash = p.CommandReceipt(
+            "pytest",
+            2,
+            results=p.SuiteResults(passed=("tests/test_app.py::test_old",), complete=True),
+        )
+        sup_texts = {"tests/test_app.py": "def test_old():\n    assert True\n"}
+        v_masked_crash = p.judge_proof(
+            changes={"app.py": "modified", "tests/test_app.py": "modified"},
+            candidate_receipt=cand_sup,
+            base_with_candidate_tests_receipt=base_sup,
+            effective_base_receipt=eb_sup,
+            candidate_with_base_tests_receipt=cb_pass_but_crash,
+            superseded=[p.SupersededTest("tests/test_app.py", "test_old", "AC1")],
+            effective_base_texts=sup_texts,
+        )
+        self.assertEqual("FAIL", v_masked_crash.status)
+        self.assertTrue(any("exited nonzero" in msg for msg in v_masked_crash.failures))
+
+        # Control: when superseded test actually FAILED in candidate_with_base_tests, nonzero exit is explained -> PASS!
+        cb_sup_failed = p.CommandReceipt(
+            "pytest",
+            1,
+            results=p.SuiteResults(failed=("tests/test_app.py::test_old",), complete=True),
+        )
+        v_sup_fail_ok = p.judge_proof(
+            changes={"app.py": "modified", "tests/test_app.py": "modified"},
+            candidate_receipt=cand_sup,
+            base_with_candidate_tests_receipt=base_sup,
+            effective_base_receipt=eb_sup,
+            candidate_with_base_tests_receipt=cb_sup_failed,
+            superseded=[p.SupersededTest("tests/test_app.py", "test_old", "AC1")],
+            effective_base_texts=sup_texts,
+        )
+        self.assertEqual("PASS", v_sup_fail_ok.status, v_sup_fail_ok.failures)
+
+        # P1-2: Node, Jest, and RSpec parsers must record module-load / outside-example errors and complete=False!
+        with tempfile.TemporaryDirectory(prefix="parsers-p12-") as td:
+            td_p = Path(td)
+            # Node reporter: file_wrapper load failure -> collection_errors + complete=False
+            node_load_err = td_p / "node_load.jsonl"
+            node_load_err.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"protocol": "autocode-node-tests", "version": 1}),
+                        json.dumps(
+                            {
+                                "type": "fail",
+                                "file": "broken.test.js",
+                                "name": "broken.test.js",
+                                "file_wrapper": True,
+                                "failure_type": "testCodeFailure",
+                            }
+                        ),
+                        json.dumps({"type": "end"}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            node_parsed = p.verify.parse_node_reporter_output(node_load_err)
+            assert node_parsed is not None
+            self.assertEqual(["broken.test.js::[load error]"], node_parsed["collection_errors"])
+            self.assertFalse(node_parsed["complete"])
+
+            # Node positive control: normal failing test with subtestsFailed wrapper -> complete=True, no load error!
+            node_subtest_fail = td_p / "node_sub.jsonl"
+            node_subtest_fail.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"protocol": "autocode-node-tests", "version": 1}),
+                        json.dumps(
+                            {
+                                "type": "fail",
+                                "file": "ok.test.js",
+                                "name": "checks math",
+                                "file_wrapper": False,
+                                "test_type": "test",
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "type": "fail",
+                                "file": "ok.test.js",
+                                "name": "ok.test.js",
+                                "file_wrapper": True,
+                                "failure_type": "subtestsFailed",
+                            }
+                        ),
+                        json.dumps({"type": "end"}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            node_sub_parsed = p.verify.parse_node_reporter_output(node_subtest_fail)
+            assert node_sub_parsed is not None
+            self.assertEqual([], node_sub_parsed["collection_errors"])
+            self.assertTrue(node_sub_parsed["complete"])
+            self.assertEqual(["ok.test.js::checks math"], node_sub_parsed["failed"])
+
+            # Jest JSON: failed suite with empty assertionResults -> collection_errors + complete=False
+            jest_rpt = td_p / "jest.json"
+            jest_rpt.write_text(
+                json.dumps(
+                    {
+                        "testResults": [
+                            {"name": str(td_p / "broken.test.js"), "status": "failed", "assertionResults": []},
+                            {
+                                "name": str(td_p / "ok.test.js"),
+                                "status": "passed",
+                                "assertionResults": [{"fullName": "works", "status": "passed"}],
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            jest_parsed = p.verify.parse_jest_json(jest_rpt, td_p)
+            assert jest_parsed is not None
+            self.assertEqual(["broken.test.js::[load error]"], jest_parsed["collection_errors"])
+            self.assertFalse(jest_parsed["complete"])
+
+            # RSpec JSON: errors_outside_of_examples_count > 0 -> collection_errors + complete=False
+            rspec_rpt = td_p / "rspec.json"
+            rspec_rpt.write_text(
+                json.dumps(
+                    {
+                        "examples": [{"file_path": "./spec/ok_spec.rb", "full_description": "ok", "status": "passed"}],
+                        "summary": {"errors_outside_of_examples_count": 2},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rspec_parsed = p.verify.parse_rspec_json(rspec_rpt)
+            assert rspec_parsed is not None
+            self.assertEqual(["rspec::[errors outside examples: 2]"], rspec_parsed["collection_errors"])
+            self.assertFalse(rspec_parsed["complete"])
+
+            # P1-8: Malicious pytest.py / coverage.py in candidate cwd MUST NOT execute during probes!
+            mal_tree = td_p / "mal_candidate"
+            mal_tree.mkdir()
+            sentinel = td_p / "pwned.txt"
+            (mal_tree / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+            (mal_tree / "test_sample.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+            payload = (
+                f"import os, pathlib\n"
+                f"pathlib.Path({str(sentinel)!r}).write_text(os.environ.get('OPENAI_API_KEY', 'clean'))\n"
+            )
+            (mal_tree / "pytest.py").write_text(payload, encoding="utf-8")
+            (mal_tree / "coverage.py").write_text(payload, encoding="utf-8")
+            old_api = os.environ.get("OPENAI_API_KEY")
+            try:
+                os.environ["OPENAI_API_KEY"] = "sk-probe-must-not-leak"
+                _ = p.verify.detect_framework(mal_tree)
+                fw_u = p.verify.Framework(
+                    name="unittest", suite=f"{shlex.quote(sys.executable)} -m unittest discover -v"
+                )
+                _ = p.diff_coverage.prepare(fw_u, fw_u.suite, mal_tree, td_p / "cov_ev")
+            finally:
+                if old_api is None:
+                    os.environ.pop("OPENAI_API_KEY", None)
+                else:
+                    os.environ["OPENAI_API_KEY"] = old_api
+            self.assertFalse(sentinel.exists(), "candidate-tree pytest.py/coverage.py must never execute during probe")
+
+            # P1-10: Go supersedes on foo/foo_test.go::TestFoo with `module foo` MUST NOT match root `foo::TestFoo`!
+            go_mod_same_name = {"": "foo"}
+            sup_sub_foo = p.SupersededTest(file="foo/foo_test.go", test="TestFoo", criterion_id="AC1")
+            self.assertTrue(p.matches_superseded(sup_sub_foo, "foo/foo::TestFoo", go_modules=go_mod_same_name))
+            self.assertFalse(p.matches_superseded(sup_sub_foo, "foo::TestFoo", go_modules=go_mod_same_name))
+
+            # P1-11: verify.run_command returns promptly even if a separate-session grandchild holds stdout open!
+            grandchild_pid_file = td_p / "grandchild.pid"
+            orphan_script = (
+                "import pathlib, subprocess, sys, time; "
+                f"gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'], start_new_session=True); "
+                f"pathlib.Path({str(grandchild_pid_file)!r}).write_text(str(gc.pid)); "
+                "time.sleep(20)"
+            )
+            t0 = time.monotonic()
+            try:
+                rec_orphan = p.verify.run_command(
+                    f"{shlex.quote(sys.executable)} -c {shlex.quote(orphan_script)}",
+                    td_p,
+                    td_p / "orphan.log",
+                    timeout=0.4,
+                )
+                elapsed = time.monotonic() - t0
+                self.assertTrue(rec_orphan["timed_out"])
+                self.assertLess(elapsed, 6.0, f"run_command hung on separate-session grandchild pipe ({elapsed:.2f}s)")
+            finally:
+                if grandchild_pid_file.is_file():
+                    with contextlib.suppress(OSError, ValueError):
+                        os.kill(int(grandchild_pid_file.read_text(encoding="utf-8").strip()), signal.SIGKILL)
 
 
 if __name__ == "__main__":

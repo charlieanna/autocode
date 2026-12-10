@@ -137,6 +137,7 @@ class RunState:
     verifier_effort: str = ""
     max_cost_usd: float | None = None
     spent_backends: tuple[str, ...] = ()
+    dead_accounts: tuple[str, ...] = ()
     usage_by_role: Mapping[str, RoleUsage] = field(default_factory=dict)
     lease_epoch: int = 0
     created_at: float = 0.0
@@ -240,6 +241,7 @@ def state_from_dict(data: Mapping[str, Any]) -> RunState:
         verifier_effort=str(data.get("verifier_effort") or ""),
         max_cost_usd=max_cost,
         spent_backends=tuple(str(b) for b in (data.get("spent_backends") or ())),
+        dead_accounts=tuple(str(a) for a in (data.get("dead_accounts") or ())),
         usage_by_role=usage_map,
         lease_epoch=int(data.get("lease_epoch") or 0),
         created_at=float(data.get("created_at") or 0.0),

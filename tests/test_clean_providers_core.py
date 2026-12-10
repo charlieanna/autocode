@@ -1263,6 +1263,43 @@ class Tier1AStrictCrossVendorFailoverTests(unittest.TestCase):
         exec_env = p.CodexBackend(env={})._execution_env(req)
         self.assertEqual("verifier", exec_env.get("AUTOCODE_STAGE"))
 
+    def test_agy_and_opencode_check_route_raise_backend_unavailable_error(self) -> None:
+        """Regression test for PR #4611 Run #3 P1-9: preflight check_route failures trigger failover cleanly."""
+        p = _prov()
+
+        class _SignedOutAgy(p.AgyBackend):
+            def available_models(self, workspace: Path | None = None) -> dict[str, tuple[str, ...]]:
+                del workspace
+                return {}
+
+        with self.assertRaises(p.BackendUnavailableError):
+            _SignedOutAgy(env={}).check_route("verifier", p.RouteSpec("agy", "gemini-4-carbon", "medium"))
+
+        class _PartialAgy(p.AgyBackend):
+            def available_models(self, workspace: Path | None = None) -> dict[str, tuple[str, ...]]:
+                del workspace
+                return {"gemini-4-other": ("medium",)}
+
+        with self.assertRaises(p.BackendUnavailableError):
+            _PartialAgy(env={}).check_route("verifier", p.RouteSpec("agy", "gemini-4-carbon", "medium"))
+
+        class _DisconnectedOpenCode(p.OpenCodeBackend):
+            def available_models(self, workspace: Path | None = None) -> set[str]:
+                del workspace
+                return {"zai-coding-plan/glm-5.3", "custom-vendor/model-x"}
+
+            def auth_logins(self, workspace: Path | None = None) -> list[tuple[str, str]]:
+                del workspace
+                return []
+
+        oc = _DisconnectedOpenCode(env={})
+        with self.assertRaises(p.BackendUnavailableError):
+            oc.check_route("verifier", p.RouteSpec("opencode", "missing/model"))
+        with self.assertRaises(p.BackendUnavailableError):
+            oc.check_route("verifier", p.RouteSpec("opencode", "zai-coding-plan/glm-5.3"))
+        with self.assertRaises(p.BackendUnavailableError):
+            oc.check_route("verifier", p.RouteSpec("opencode", "custom-vendor/model-x"))
+
 
 if __name__ == "__main__":
     unittest.main()

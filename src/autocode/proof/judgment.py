@@ -457,7 +457,7 @@ def matches_superseded(
                 if best_mod is not None:
                     module_resolved = True
                     rel_pkg = norm_dir[len(best_root) :].lstrip("/") if best_root else norm_dir
-                    expected_pkgs.add(f"{best_mod}/{rel_pkg}" if rel_pkg else best_mod)
+                    expected_pkgs = {f"{best_mod}/{rel_pkg}" if rel_pkg else best_mod}
             if norm_dir and not module_resolved:
                 dir_match = container in expected_pkgs or container.endswith("/" + norm_dir)
             else:
@@ -756,33 +756,49 @@ def judge_proof(
                 and cand_res.complete
             ):
                 cand_passed = set(cand_res.passed)
-                cand_passed_aliases = _expand_python_aliases(cand_res.passed)
                 base_failed = set(base_t_res.failed)
                 base_passed = set(base_t_res.passed)
                 base_uncollected = set(base_t_res.collection_errors)
+                eb_res_f2p = (
+                    effective_base_receipt.results
+                    if (effective_base_receipt is not None and effective_base_receipt.completed)
+                    else None
+                )
+                eb_passed_aliases = _expand_python_aliases(eb_res_f2p.passed) if eb_res_f2p is not None else set()
+                eb_uncollected = set(eb_res_f2p.collection_errors) if eb_res_f2p is not None else set()
+                new_base_uncollected = base_uncollected - eb_uncollected
                 # Direct fail-to-pass: failed on effective base with candidate tests, passes on candidate.
                 for tid in sorted(cand_passed):
                     if tid in base_failed or (_expand_python_aliases([tid]) & base_failed):
                         fail_to_pass.append(tid)
                 # Import-seam / unloadable credit: allowed explicitly via plan OR inherently when
                 # every changed product code file is newly added (greenfield / brand-new modules
-                # that cannot exist on the unfixed base).
+                # that cannot exist on the unfixed base). Strictly requires NEW collection errors
+                # and genuinely NEW candidate-passing tests (never crediting pre-existing eb_passed tests).
                 all_product_added = bool(diff.product_files) and all(
                     changes.get(p) == "added" for p in diff.product_files
                 )
                 effective_import_seam = allow_import_seam or all_product_added
-                if not fail_to_pass and effective_import_seam and base_uncollected and cand_passed - base_passed:
-                    for tid in sorted(cand_passed - base_passed):
-                        if tid in cand_passed_aliases:
-                            fail_to_pass.append(tid)
+                new_cand_passed = [
+                    tid
+                    for tid in sorted(cand_passed - base_passed)
+                    if not (_expand_python_aliases([tid]) & eb_passed_aliases)
+                ]
+                if not fail_to_pass and effective_import_seam and new_base_uncollected and new_cand_passed:
+                    fail_to_pass.extend(new_cand_passed)
                     notes.append(
                         "feature import-seam credit: new tests could not collect on base and pass on candidate"
                     )
                 if not fail_to_pass:
-                    if base_uncollected and not effective_import_seam:
+                    if new_base_uncollected and not effective_import_seam:
                         failures.append(
                             "the candidate's tests failed to collect on the unfixed effective base "
                             "(import-seam credit disabled)"
+                        )
+                    elif new_base_uncollected:
+                        failures.append(
+                            "the candidate's tests failed to collect on the unfixed effective base "
+                            "with no new passing candidate tests"
                         )
                     else:
                         failures.append(
@@ -819,6 +835,7 @@ def judge_proof(
                 )
 
                 go_modules = _parse_go_modules(effective_base_texts)
+                superseded_failed: list[str] = []
                 for orig_test in sorted(eb_passed):
                     orig_aliases = _expand_python_aliases([orig_test])
                     in_cb_pass = bool(orig_aliases & cb_passed_aliases)
@@ -831,6 +848,8 @@ def judge_proof(
                         continue
                     if _matches_any_superseded(effective_superseded, orig_test, go_modules=go_modules):
                         superseded_matched.append(orig_test)
+                        if in_cb_fail or orig_test in cb_failed:
+                            superseded_failed.append(orig_test)
                         continue
                     if in_cb_fail or orig_test in cb_failed:
                         regressed.append(orig_test)
@@ -843,6 +862,8 @@ def judge_proof(
                     if _matches_any_superseded(effective_superseded, failed_test, go_modules=go_modules):
                         if failed_test not in superseded_matched:
                             superseded_matched.append(failed_test)
+                        if failed_test not in superseded_failed:
+                            superseded_failed.append(failed_test)
                     elif failed_test not in regressed:
                         regressed.append(failed_test)
 
@@ -859,7 +880,7 @@ def judge_proof(
                 elif (
                     effective_base_receipt.exit_code == 0
                     and candidate_with_base_tests_receipt.exit_code != 0
-                    and not superseded_matched
+                    and not superseded_failed
                     and not regressed
                     and not lost
                 ):

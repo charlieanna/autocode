@@ -113,11 +113,11 @@ def _build_service(
 def cmd_run(args: argparse.Namespace, *, registry: BackendRegistry | None = None) -> int:
     svc = _build_service(args, registry=registry)
     mode: RunMode = "plan_only" if getattr(args, "plan_only", False) else "unattended"
-    req_file = Path(args.requirements_file).resolve() if getattr(args, "requirements_file", None) else None
-    run_dir = Path(args.run_dir).resolve() if getattr(args, "run_dir", None) else None
-    wt_root = Path(args.worktrees_root).resolve() if getattr(args, "worktrees_root", None) else None
+    req_file = Path(args.requirements_file) if getattr(args, "requirements_file", None) else None
+    run_dir = Path(args.run_dir) if getattr(args, "run_dir", None) else None
+    wt_root = Path(args.worktrees_root) if getattr(args, "worktrees_root", None) else None
     out = svc.start(
-        project_root=Path(args.workspace).resolve(),
+        project_root=Path(args.workspace),
         task=str(args.task),
         mode=mode,
         requirements_file=req_file,
@@ -240,8 +240,8 @@ def cmd_runs(args: argparse.Namespace) -> int:
 def cmd_verify(args: argparse.Namespace, *, registry: BackendRegistry | None = None) -> int:
     svc = _build_service(args, registry=registry)
     out = svc.verify(
-        plan_run_dir=Path(args.plan).resolve(),
-        workspace=Path(args.workspace).resolve(),
+        plan_run_dir=Path(args.plan),
+        workspace=Path(args.workspace),
         base_commit=str(args.base_commit),
         branch_name=str(args.branch or ""),
     )
@@ -578,8 +578,8 @@ def _collect_run_workspace_ownership(
 
 def cmd_clean(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
-    wt_root = Path(args.worktrees_root).resolve() if getattr(args, "worktrees_root", None) else None
-    archive_dir = Path(args.archive_dir).resolve() if getattr(args, "archive_dir", None) else None
+    wt_root = Path(args.worktrees_root) if getattr(args, "worktrees_root", None) else None
+    archive_dir = Path(args.archive_dir) if getattr(args, "archive_dir", None) else None
     allow_dirty = bool(getattr(args, "force", False))
 
     explicit_target = [Path(args.worktree)] if getattr(args, "worktree", None) else []
@@ -646,10 +646,10 @@ def cmd_agent_step(args: argparse.Namespace, *, registry: BackendRegistry | None
     svc = _build_service(args, registry=registry)
     op = str(args.step_command)
     if op == "start":
-        req_file = Path(args.requirements_file).resolve() if args.requirements_file else None
-        rdir = Path(args.run_dir).resolve() if args.run_dir else None
+        req_file = Path(args.requirements_file) if args.requirements_file else None
+        rdir = Path(args.run_dir) if args.run_dir else None
         out = svc.start(
-            project_root=Path(args.workspace).resolve(),
+            project_root=Path(args.workspace),
             task=str(args.task),
             mode="plan_only" if args.plan_only else "unattended",
             requirements_file=req_file,
@@ -657,10 +657,10 @@ def cmd_agent_step(args: argparse.Namespace, *, registry: BackendRegistry | None
             base_ref=str(args.base_ref),
         )
     elif op == "plan":
-        req_file = Path(args.requirements_file).resolve() if args.requirements_file else None
-        rdir = Path(args.run_dir).resolve() if args.run_dir else None
+        req_file = Path(args.requirements_file) if args.requirements_file else None
+        rdir = Path(args.run_dir) if args.run_dir else None
         out = svc.start(
-            project_root=Path(args.workspace).resolve(),
+            project_root=Path(args.workspace),
             task=str(args.task),
             mode="plan_only",
             requirements_file=req_file,
@@ -682,12 +682,12 @@ def cmd_agent_step(args: argparse.Namespace, *, registry: BackendRegistry | None
     elif op == "evidence":
         out = svc.evidence(Path(args.run_dir))
     elif op == "runs":
-        roots = [Path(r).resolve() for r in (args.root or [Path.cwd()])]
+        roots = [Path(r) for r in (args.root or [Path.cwd()])]
         out = svc.runs(roots, needs_only=bool(args.needs), show_all=True)
     elif op == "verify":
         out = svc.verify(
-            plan_run_dir=Path(args.plan).resolve(),
-            workspace=Path(args.workspace).resolve(),
+            plan_run_dir=Path(args.plan),
+            workspace=Path(args.workspace),
             base_commit=str(args.base_commit),
             branch_name=str(args.branch or ""),
         )

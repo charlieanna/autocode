@@ -380,7 +380,10 @@ def validate_clean_worktree_target(
             f"refusing to remove dirty worktree {target} (uncommitted changes present); pass --force to override"
         )
     if archive_dir is not None:
-        arch_root = Path(archive_dir).resolve()
+        raw_arch = Path(archive_dir)
+        if raw_arch.is_symlink():
+            raise WorktreeError(f"refusing symlinked archive_dir: {raw_arch}")
+        arch_root = raw_arch.resolve()
         if arch_root == target or arch_root.is_relative_to(target):
             raise WorktreeError(f"refusing archive_dir inside worktree slated for removal: {arch_root}")
     return target
@@ -467,7 +470,10 @@ def remove_task_worktree(
     )
 
     if archive_dir is not None:
-        arch_root = Path(archive_dir).resolve()
+        raw_arch = Path(archive_dir)
+        if raw_arch.is_symlink():
+            raise WorktreeError(f"refusing symlinked archive_dir: {raw_arch}")
+        arch_root = raw_arch.resolve()
         if arch_root == target or arch_root.is_relative_to(target):
             raise WorktreeError(f"refusing archive_dir inside worktree slated for removal: {arch_root}")
         meta_src = target / ".autocode"

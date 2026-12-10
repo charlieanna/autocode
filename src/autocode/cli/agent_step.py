@@ -44,6 +44,7 @@ from autocode.providers import (
     BackendSpec,
     RouteSpec,
     StageChoice,
+    account_bucket,
     default_registry,
     is_non_coding_media_model,
     is_router_model,
@@ -541,10 +542,15 @@ class AgentStepService:
                 f"does not match configured server policy ({cfg_p.backend}/{cfg_p.model})"
             )
         if state.verifier_backend and (state.verifier_backend != cfg_v.backend or state.verifier_model != cfg_v.model):
-            # Permit legitimate cross-vendor failover when the configured verifier backend is recorded in
-            # spent_backends and the active verifier stays strictly approved, non-router, and cross-vendor.
-            failover_ok = (
+            # Permit legitimate cross-vendor failover when the configured verifier backend or gateway
+            # account bucket is recorded as spent/dead and the active verifier stays strictly approved,
+            # non-router, and cross-vendor.
+            cfg_v_exhausted = (
                 cfg_v.backend in state.spent_backends
+                or account_bucket(cfg_v.backend, cfg_v.model) in state.dead_accounts
+            )
+            failover_ok = (
+                cfg_v_exhausted
                 and state.verifier_backend in APPROVED_BACKEND_SPECS
                 and bool(state.verifier_model)
                 and not is_router_model(state.verifier_model)
@@ -604,11 +610,10 @@ class AgentStepService:
         self._refuse_nested_stage()
         root = self._validate_path(project_root, label="workspace")
         rid = f"run-{uuid.uuid4().hex[:12]}"
-        rdir = (
-            self._validate_path(run_dir, label="run_dir", allow_missing=True)
-            if run_dir is not None
-            else self._validate_path(default_run_dir(root, rid), label="run_dir", allow_missing=True)
-        )
+        raw_rdir = run_dir if run_dir is not None else default_run_dir(root, rid)
+        if _has_symlink_under_root(root, raw_rdir):
+            raise WorktreeError(f"refusing run_dir traversing symlink inside workspace: {raw_rdir}")
+        rdir = self._validate_path(raw_rdir, label="run_dir", allow_missing=True)
         # Reject an already-initialized explicit run_dir BEFORE creating any lease artifacts (B3-15).
         state_file = rdir / "state.json"
         if state_file.exists() or state_file.is_symlink():
@@ -617,15 +622,19 @@ class AgentStepService:
             )
         handoff: RequirementsHandoff | None = None
         if requirements_file is not None:
+            if _has_symlink_under_root(root, requirements_file):
+                raise WorktreeError(
+                    f"refusing requirements_file traversing symlink inside workspace: {requirements_file}"
+                )
             req_path = self._validate_path(requirements_file, label="requirements_file")
             # Ensure requirements_file is a regular non-symlink file before loading.
             read_regular_file_text(req_path, label="requirements_file")
             handoff = load_requirements_handoff(req_path)
-        wt_root = (
-            self._validate_path(worktrees_root, label="worktrees_root", allow_missing=True)
-            if worktrees_root is not None
-            else self._validate_path(root / ".autocode" / "worktrees", label="worktrees_root", allow_missing=True)
-        )
+        raw_wt_root = worktrees_root if worktrees_root is not None else (root / ".autocode" / "worktrees")
+        if _has_symlink_under_root(root, raw_wt_root):
+            raise WorktreeError(f"refusing worktrees_root traversing symlink inside workspace: {raw_wt_root}")
+        validated_wt_root = self._validate_path(raw_wt_root, label="worktrees_root", allow_missing=True)
+        wt_root: Path | None = validated_wt_root if worktrees_root is not None else None
         ctrl = LoopController(run_dir=rdir, registry=self.registry, config=self.config)
         ctrl.start(
             project_root=root,

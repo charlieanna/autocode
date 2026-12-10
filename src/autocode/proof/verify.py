@@ -122,8 +122,9 @@ def _python_executable(tree: Path) -> str:
 def _has_python_module(python_exe: str, module: str, cwd: Path) -> bool:
     try:
         res = subprocess.run(
-            [python_exe, "-c", f"import {module}"],
+            [python_exe, "-I", "-c", f"import {module}"],
             cwd=cwd,
+            env=scrub_env(os.environ),
             capture_output=True,
             timeout=15,
             check=False,
@@ -454,7 +455,13 @@ def run_command(
             except subprocess.TimeoutExpired:
                 with contextlib.suppress(OSError):
                     proc.kill()
-                raw_out, raw_err = proc.communicate()
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        with contextlib.suppress(OSError):
+                            stream.close()
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    proc.wait(timeout=1.0)
+                raw_out, raw_err = b"", b""
         output = raw_out.decode("utf-8", "replace") + raw_err.decode("utf-8", "replace")
     except OSError as exc:
         error_msg = str(exc)
@@ -663,6 +670,8 @@ def parse_node_reporter_output(report_path: Path) -> dict[str, Any] | None:
     passed: list[str] = []
     failed: list[str] = []
     skipped: list[str] = []
+    files_with_tests: set[str] = set()
+    wrapper_failures: list[tuple[str, str | None]] = []
     saw_header = False
     saw_end = False
     for line in report_path.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -681,7 +690,15 @@ def parse_node_reporter_output(report_path: Path) -> dict[str, Any] | None:
         if row.get("type") == "end":
             saw_end = True
             continue
-        if row.get("type") not in ("pass", "fail") or row.get("file_wrapper"):
+        if row.get("type") not in ("pass", "fail"):
+            continue
+        if row.get("file_wrapper"):
+            if row.get("type") == "fail":
+                wrapper_file = str(row.get("file") or row.get("name") or "")
+                raw_ftype = row.get("failure_type")
+                ftype = str(raw_ftype) if raw_ftype is not None else None
+                if wrapper_file:
+                    wrapper_failures.append((wrapper_file, ftype))
             continue
         if row.get("test_type") not in (None, "test"):
             continue
@@ -689,6 +706,8 @@ def parse_node_reporter_output(report_path: Path) -> dict[str, Any] | None:
         name = str(row.get("name") or "")
         if not name:
             continue
+        if file_rel:
+            files_with_tests.add(file_rel)
         tid = f"{file_rel}::{name}" if file_rel else name
         if row.get("skip") or row.get("todo"):
             skipped.append(tid)
@@ -698,12 +717,20 @@ def parse_node_reporter_output(report_path: Path) -> dict[str, Any] | None:
             failed.append(tid)
     if not saw_header:
         return None
+    collection_errors = sorted(
+        {
+            f"{f}::[load error]"
+            for f, ftype in wrapper_failures
+            if ftype != "subtestsFailed"
+            and (f not in files_with_tests or ftype in ("testCodeFailure", "uncaughtException"))
+        }
+    )
     return {
         "passed": sorted(set(passed)),
         "failed": sorted(set(failed)),
         "skipped": sorted(set(skipped)),
-        "collection_errors": [],
-        "complete": saw_end,
+        "collection_errors": collection_errors,
+        "complete": saw_end and not collection_errors,
         "total": len(set(passed)) + len(set(failed)) + len(set(skipped)),
     }
 
@@ -768,6 +795,7 @@ def parse_jest_json(report_path: Path, tree: Path) -> dict[str, Any] | None:
     passed: list[str] = []
     failed: list[str] = []
     skipped: list[str] = []
+    collection_errors: list[str] = []
     root = tree.resolve()
     for suite in data["testResults"]:
         if not isinstance(suite, dict):
@@ -777,7 +805,10 @@ def parse_jest_json(report_path: Path, tree: Path) -> dict[str, Any] | None:
             rel = Path(raw_file).resolve().relative_to(root).as_posix()
         except (OSError, ValueError):
             rel = raw_file
-        for assertion in suite.get("assertionResults") or ():
+        assertions = suite.get("assertionResults") or ()
+        if str(suite.get("status") or "") == "failed" and not assertions:
+            collection_errors.append(f"{rel or 'suite'}::[load error]")
+        for assertion in assertions:
             if not isinstance(assertion, dict):
                 continue
             title = str(assertion.get("fullName") or assertion.get("title") or "").strip()
@@ -793,8 +824,8 @@ def parse_jest_json(report_path: Path, tree: Path) -> dict[str, Any] | None:
         "passed": sorted(set(passed)),
         "failed": sorted(set(failed)),
         "skipped": sorted(set(skipped)),
-        "collection_errors": [],
-        "complete": True,
+        "collection_errors": sorted(set(collection_errors)),
+        "complete": not collection_errors,
         "total": len(set(passed)) + len(set(failed)) + len(set(skipped)),
     }
 
@@ -887,12 +918,19 @@ def parse_rspec_json(report_path: Path) -> dict[str, Any] | None:
             skipped.append(tid)
         else:
             failed.append(tid)
+    summary = data.get("summary")
+    outside_errors = 0
+    if isinstance(summary, dict):
+        raw_outside = summary.get("errors_outside_of_examples_count")
+        if isinstance(raw_outside, int) and not isinstance(raw_outside, bool):
+            outside_errors = raw_outside
+    collection_errors = [f"rspec::[errors outside examples: {outside_errors}]"] if outside_errors > 0 else []
     return {
         "passed": sorted(set(passed)),
         "failed": sorted(set(failed)),
         "skipped": sorted(set(skipped)),
-        "collection_errors": [],
-        "complete": True,
+        "collection_errors": collection_errors,
+        "complete": not collection_errors,
         "total": len(set(passed)) + len(set(failed)) + len(set(skipped)),
     }
 
