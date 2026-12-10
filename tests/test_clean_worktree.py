@@ -407,9 +407,189 @@ class PRReceiptVerificationTests(unittest.TestCase):
             self.assertEqual("", status)
             self.assertFalse((repo / ".gitignore").exists())
 
-            # .git/info/exclude contains exactly one '.autocode/' entry (idempotent across worktrees).
+            # .git/info/exclude contains exactly one root-anchored '/.autocode/' entry (idempotent across worktrees).
             exclude_text = (repo / ".git" / "info" / "exclude").read_text(encoding="utf-8")
-            self.assertEqual(1, [ln.strip() for ln in exclude_text.splitlines()].count(".autocode/"))
+            self.assertEqual(1, [ln.strip() for ln in exclude_text.splitlines()].count("/.autocode/"))
+
+    def test_audit_findings_worktree_waivers_gitlinks_diff_cleanup_and_excludes(self) -> None:
+        """Discriminating regression tests for Track B2 Audit Findings B2-17, B2-19, B2-20, B2-21, B2-23, B2-24, B2-25."""
+        wt = _wt()
+        pr = _pf()
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            repo = tmp / "repo"
+            repo.mkdir()
+            _init_repo(repo)
+            base_sha = wt.run_git(repo, ("rev-parse", "HEAD")).stdout.decode("ascii").strip()
+
+            # === B2-17: Empty gap.blob_sha256, duplicate waivers, unknown waivers rejected; full waiver audit preserved ===
+            snap = wt.snapshot_source_tree(repo)
+            app_blob = snap.entries["app.py"].sha256
+            token = f"r1:{'b' * 64}"
+            empty_hash_gap = pr.GapItem(
+                gap_id="g-empty", kind="surviving_mutant", path="app.py", blob_sha256="", line=1, detail="unhashed"
+            )
+            bad_verdict = pr.ProofVerdict(
+                status="PASS",
+                diff_kind="code",
+                guard_only=False,
+                gap_map=pr.SurvivingMutantMap(gaps=(empty_hash_gap,), killed_count=1, survived_count=1),
+            )
+            with self.assertRaisesRegex(wt.ReceiptError, "missing valid proof blob_sha256"):
+                wt.build_pr_receipt(
+                    workspace=repo,
+                    mode="verify_plan",
+                    run_id="r1",
+                    plan_token=token,
+                    base_commit=base_sha,
+                    head_commit="",
+                    branch_name="feat/x",
+                    source_tree_sha256=snap.sha256,
+                    proof_verdict=bad_verdict,
+                    verifier_backend="codex",
+                    verifier_model="gpt-6.2-sol",
+                    verifier_approved=True,
+                    changed_files=["app.py"],
+                    waivers=[wt.GapWaiver(gap_id="g-empty", blob_sha256=app_blob, reason="no hash")],
+                )
+
+            real_gap = pr.GapItem(
+                gap_id="g-real", kind="surviving_mutant", path="app.py", blob_sha256=app_blob, line=1, detail="noop"
+            )
+            good_verdict = pr.ProofVerdict(
+                status="PASS",
+                diff_kind="code",
+                guard_only=False,
+                gap_map=pr.SurvivingMutantMap(gaps=(real_gap,), killed_count=1, survived_count=1),
+            )
+            # Duplicate waiver rejected!
+            with self.assertRaisesRegex(wt.ReceiptError, "duplicate"):
+                wt.build_pr_receipt(
+                    workspace=repo,
+                    mode="verify_plan",
+                    run_id="r1",
+                    plan_token=token,
+                    base_commit=base_sha,
+                    head_commit="",
+                    branch_name="feat/x",
+                    source_tree_sha256=snap.sha256,
+                    proof_verdict=good_verdict,
+                    verifier_backend="codex",
+                    verifier_model="gpt-6.2-sol",
+                    verifier_approved=True,
+                    changed_files=["app.py"],
+                    waivers=[
+                        wt.GapWaiver(gap_id="g-real", blob_sha256=app_blob, reason="first"),
+                        wt.GapWaiver(gap_id="g-real", blob_sha256=app_blob, reason="second"),
+                    ],
+                )
+            # Unknown waiver rejected!
+            with self.assertRaisesRegex(wt.ReceiptError, "unknown"):
+                wt.build_pr_receipt(
+                    workspace=repo,
+                    mode="verify_plan",
+                    run_id="r1",
+                    plan_token=token,
+                    base_commit=base_sha,
+                    head_commit="",
+                    branch_name="feat/x",
+                    source_tree_sha256=snap.sha256,
+                    proof_verdict=good_verdict,
+                    verifier_backend="codex",
+                    verifier_model="gpt-6.2-sol",
+                    verifier_approved=True,
+                    changed_files=["app.py"],
+                    waivers=[
+                        wt.GapWaiver(gap_id="g-real", blob_sha256=app_blob, reason="ok"),
+                        wt.GapWaiver(gap_id="g-bogus", blob_sha256=app_blob, reason="extra"),
+                    ],
+                )
+            ok_receipt = wt.build_pr_receipt(
+                workspace=repo,
+                mode="verify_plan",
+                run_id="r1",
+                plan_token=token,
+                base_commit=base_sha,
+                head_commit="",
+                branch_name="feat/x",
+                source_tree_sha256=snap.sha256,
+                proof_verdict=good_verdict,
+                verifier_backend="codex",
+                verifier_model="gpt-6.2-sol",
+                verifier_approved=True,
+                changed_files=["app.py"],
+                waivers=[wt.GapWaiver(gap_id="g-real", blob_sha256=app_blob, reason="algebraic equivalence")],
+            )
+            self.assertEqual(1, len(ok_receipt.waived_gaps))
+            self.assertEqual("algebraic equivalence", ok_receipt.waived_gaps[0].reason)
+
+            # === B2-23: assume-unchanged cannot hide edits; untracked exec & symlink rendered by native Git diff ===
+            (repo / "app.py").write_text("def add(a, b):\n    return a + b + 42\n", encoding="utf-8")
+            wt.run_git(repo, ("update-index", "--assume-unchanged", "app.py"))
+            exec_file = repo / "new_exec.sh"
+            exec_file.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+            exec_file.chmod(0o755)
+            link_file = repo / "app_link.py"
+            link_file.symlink_to("app.py")
+            diff = wt.diff_workspace_against_commit(repo, base_sha)
+            self.assertIn("app.py", diff.modified)
+            self.assertIn("new_exec.sh", diff.added)
+            self.assertIn("app_link.py", diff.added)
+            self.assertIn("new file mode 100755", diff.unified_diff)
+            self.assertIn("new file mode 120000", diff.unified_diff)
+            # Clean up repo changes for subsequent checks.
+            wt.run_git(repo, ("update-index", "--no-assume-unchanged", "app.py"))
+            wt.run_git(repo, ("checkout", "--", "app.py"))
+            exec_file.unlink()
+            link_file.unlink()
+
+            # === B2-19 & B2-20: --no-filters preserves exact CRLF bytes; 160000 submodule gitlink preserved on deliver ===
+            # Inject a synthetic 160000 gitlink entry into a new base commit without needing a real remote submodule.
+            fake_sub_sha = base_sha
+            wt.run_git(repo, ("update-index", "--add", "--cacheinfo", f"160000,{fake_sub_sha},vendor/sub"))
+            (repo / ".gitattributes").write_text("*.txt text eol=lf\n", encoding="utf-8")
+            wt.run_git(repo, ("add", ".gitattributes"))
+            wt.run_git(repo, ("commit", "-m", "add gitlink and gitattributes"), env=wt.DEFAULT_GIT_IDENTITY)
+            sub_wt = wt.create_task_worktree(repo, "Edit with gitlink")
+            raw_crlf = b"line1\r\nline2\r\n"
+            (sub_wt.worktree_path / "notes.txt").write_bytes(raw_crlf)
+            sub_snap = wt.snapshot_source_tree(sub_wt.worktree_path)
+            delivery = wt.deliver_to_branch(
+                sub_wt, "Preserve gitlink and exact CRLF", expected_tree_sha256=sub_snap.sha256
+            )
+            delivered_tree = wt.parse_git_ls_tree(wt.run_git(repo, ("ls-tree", "-r", "-z", delivery.commit_sha)).stdout)
+            self.assertEqual(("160000", fake_sub_sha), delivered_tree.get("vendor/sub"))
+            committed_bytes = wt.run_git(repo, ("cat-file", "-p", f"{delivery.commit_sha}:notes.txt")).stdout
+            self.assertEqual(raw_crlf, committed_bytes)
+
+            # === B2-24: remove_task_worktree refuses symlink to sibling, unregistered dir, and repo ancestor ===
+            sib_wt = wt.create_task_worktree(repo, "Sibling worktree")
+            sym_path = wt.default_worktrees_root(repo) / "evil-link"
+            sym_path.symlink_to(sib_wt.worktree_path)
+            with self.assertRaisesRegex(wt.WorktreeError, "symlink"):
+                wt.remove_task_worktree(repo, sym_path)
+            self.assertTrue(sib_wt.worktree_path.is_dir())
+            sym_path.unlink()
+
+            unreg_dir = wt.default_worktrees_root(repo) / "not-a-worktree"
+            unreg_dir.mkdir()
+            (unreg_dir / "keep.txt").write_text("important", encoding="utf-8")
+            with self.assertRaisesRegex(wt.WorktreeError, "unregistered"):
+                wt.remove_task_worktree(repo, unreg_dir)
+            self.assertTrue((unreg_dir / "keep.txt").is_file())
+
+            # Ancestor of repo_root rejected even with custom broad root!
+            with self.assertRaisesRegex(wt.WorktreeError, "refusing to remove"):
+                wt.remove_task_worktree(repo, repo.parent, worktrees_root=repo.parent.parent)
+
+            # === B2-25: custom nested worktrees_root excludes ONLY its exact path, not unrelated sibling files ===
+            custom_root = repo / "tools" / "generated" / "worktrees"
+            (repo / "tools").mkdir(exist_ok=True)
+            (repo / "tools" / "real_code.py").write_text("x = 1\n", encoding="utf-8")
+            wt.create_task_worktree(repo, "Custom root task", worktrees_root=custom_root)
+            porcelain = wt.run_git(repo, ("status", "--porcelain", "-uall")).stdout.decode("utf-8")
+            self.assertIn("tools/real_code.py", porcelain)
+            self.assertNotIn("tools/generated/worktrees", porcelain)
 
 
 if __name__ == "__main__":

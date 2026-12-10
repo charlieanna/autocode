@@ -23,13 +23,14 @@ from typing import Literal
 
 from autocode.proof.judgment import ProofVerdict
 
-from .tree_sha import WorktreeError, verify_tree_pin
+from .tree_sha import WorktreeError, snapshot_source_tree
 
 ReceiptMode = Literal["run", "verify_plan"]
 VerifiedProofStatus = Literal["PASS", "DOCS_ONLY"]
 VerifiedDiffKind = Literal["code", "docs_only", "mixed"]
 
 _PLAN_TOKEN_RE = re.compile(r"^r[1-9]\d*:[0-9a-f]{64}$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 class ReceiptError(WorktreeError):
@@ -70,9 +71,66 @@ class PRReceipt:
     waived_gap_ids: tuple[str, ...]
     changed_files: tuple[str, ...]
     usage_by_role: Mapping[str, Mapping[str, int | float | None]]
+    waived_gaps: tuple[GapWaiver, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
+
+
+def validate_gap_waivers(
+    workspace: Path,
+    proof_verdict: ProofVerdict,
+    waivers: Sequence[GapWaiver],
+) -> tuple[tuple[GapWaiver, ...], tuple[str, ...]]:
+    """Validate source-pinned gap waivers against ``proof_verdict`` and live pinned workspace bytes.
+
+    Enforces:
+    - Unique, known ``gap_id`` values (duplicate or unknown IDs fail closed).
+    - Non-empty rationale.
+    - Valid 64-hex SHA-256 on BOTH the proof gap and the waiver.
+    - Exact equality with BOTH ``gap.blob_sha256`` AND the live workspace blob SHA-256.
+    """
+    snap = snapshot_source_tree(workspace)
+    gaps_by_id = {gap.gap_id: gap for gap in proof_verdict.gap_map.gaps}
+    waiver_by_id: dict[str, GapWaiver] = {}
+    problems: list[str] = []
+
+    for w in waivers:
+        gid = w.gap_id.strip()
+        if not gid:
+            problems.append("waiver missing gap_id")
+            continue
+        if gid in waiver_by_id:
+            problems.append(f"duplicate gap waiver for {gid!r}")
+            continue
+        if gid not in gaps_by_id:
+            problems.append(f"unknown gap waiver {gid!r}")
+            continue
+        if not w.reason.strip():
+            problems.append(f"gap waiver for {gid!r} requires a non-empty reason")
+            continue
+        waiver_sha = w.blob_sha256.strip().lower()
+        if not _SHA256_HEX_RE.fullmatch(waiver_sha):
+            problems.append(f"gap waiver for {gid!r} has invalid blob_sha256 {w.blob_sha256!r}")
+            continue
+        waiver_by_id[gid] = GapWaiver(gap_id=gid, blob_sha256=waiver_sha, reason=w.reason.strip())
+
+    validated: list[GapWaiver] = []
+    for gap in proof_verdict.gap_map.gaps:
+        gap_sha = gap.blob_sha256.strip().lower()
+        if not _SHA256_HEX_RE.fullmatch(gap_sha):
+            problems.append(f"{gap.gap_id} ({gap.path}:{gap.line} missing valid proof blob_sha256)")
+            continue
+        live_entry = snap.entries.get(gap.path)
+        if live_entry is None or live_entry.sha256 != gap_sha:
+            problems.append(f"{gap.gap_id} ({gap.path}:{gap.line} live workspace blob drifted from proof hash)")
+            continue
+        waiver = waiver_by_id.get(gap.gap_id)
+        if waiver is None or waiver.blob_sha256 != gap_sha:
+            problems.append(f"{gap.gap_id} ({gap.path}:{gap.line} {gap.detail})")
+            continue
+        validated.append(waiver)
+    return tuple(validated), tuple(problems)
 
 
 def build_pr_receipt(
@@ -108,30 +166,16 @@ def build_pr_receipt(
         raise ReceiptError("PR receipt refused: diff_kind is 'empty'")
 
     # Verify live workspace matches the exact pinned source_tree_sha256!
-    if not verify_tree_pin(workspace, source_tree_sha256):
+    snap = snapshot_source_tree(workspace)
+    if snap.sha256 != source_tree_sha256.strip().lower():
         raise ReceiptError(
             f"PR receipt refused: workspace drifted since verification (expected source_tree_sha256={source_tree_sha256})"
         )
 
-    # Every surviving mutant / uncovered hunk gap must have a matching source-pinned waiver (gap_id + blob_sha256).
-    waiver_by_id: dict[str, GapWaiver] = {}
-    for w in waivers:
-        if not w.reason.strip():
-            raise ReceiptError(f"gap waiver for {w.gap_id!r} requires a non-empty reason")
-        waiver_by_id[w.gap_id] = w
-
-    waived_ids: list[str] = []
-    unresolved: list[str] = []
-    for gap in proof_verdict.gap_map.gaps:
-        waiver = waiver_by_id.get(gap.gap_id)
-        if waiver is None or (gap.blob_sha256 and waiver.blob_sha256 != gap.blob_sha256):
-            unresolved.append(f"{gap.gap_id} ({gap.path}:{gap.line} {gap.detail})")
-        else:
-            waived_ids.append(gap.gap_id)
+    # Every surviving mutant / uncovered hunk gap must have a unique, source-pinned waiver matching live bytes.
+    validated_waivers, unresolved = validate_gap_waivers(workspace, proof_verdict, waivers)
     if unresolved:
-        raise ReceiptError(
-            f"PR receipt refused: unresolved proof gap(s) lack matching source-pinned waivers: {unresolved}"
-        )
+        raise ReceiptError(f"PR receipt refused: unresolved proof gap(s) or invalid waiver(s): {list(unresolved)}")
 
     proof_status: VerifiedProofStatus = "DOCS_ONLY" if proof_verdict.status == "DOCS_ONLY" else "PASS"
     diff_kind: VerifiedDiffKind = (
@@ -159,9 +203,10 @@ def build_pr_receipt(
         verifier_backend=verifier_backend.strip(),
         verifier_model=verifier_model.strip(),
         verifier_approved=True,
-        waived_gap_ids=tuple(waived_ids),
+        waived_gap_ids=tuple(w.gap_id for w in validated_waivers),
         changed_files=tuple(sorted(set(changed_files))),
         usage_by_role={role: dict(stats) for role, stats in (usage_by_role or {}).items()},
+        waived_gaps=validated_waivers,
     )
 
 

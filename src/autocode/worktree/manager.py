@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
-import os
 import re
 import shutil
 import tempfile
@@ -26,9 +25,8 @@ from pathlib import Path
 from .tree_sha import (
     WorktreeError,
     run_git,
-    should_ignore_source_rel,
     snapshot_source_tree,
-    validate_workspace_rel,
+    stage_verified_snapshot_tree,
 )
 
 _SLUG_CLEAN_RE = re.compile(r"[^a-z0-9]+")
@@ -109,15 +107,34 @@ def _validate_managed_path(worktrees_root: Path, slug: str) -> Path:
     return candidate
 
 
+def _escape_gitignore_pattern(rel_posix: str) -> str:
+    """Escape Git ignore metacharacters so a custom worktree root rule matches literally."""
+    out: list[str] = []
+    for ch in rel_posix:
+        if ch in ("\\", "*", "?", "[", "]"):
+            out.append("\\" + ch)
+        else:
+            out.append(ch)
+    escaped = "".join(out)
+    if escaped.startswith(("#", "!")):
+        escaped = "\\" + escaped
+    return escaped
+
+
 def _ensure_local_git_exclude(repo_root: Path, wt_root: Path) -> None:
-    """Keep local worktree storage invisible to ``git status`` without modifying tracked ``.gitignore``."""
+    """Keep local worktree storage invisible to ``git status`` via a root-anchored ``info/exclude`` rule."""
     if not wt_root.is_relative_to(repo_root) or wt_root == repo_root:
         return
-    rel_parts = wt_root.relative_to(repo_root).parts
-    if not rel_parts:
+    rel = wt_root.relative_to(repo_root)
+    if not rel.parts:
         return
-    entry = f"{rel_parts[0]}/"
-    ignored = run_git(repo_root, ("check-ignore", "-q", entry), check=False)
+    # Default `.autocode/worktrees` excludes `/.autocode/`; custom roots exclude ONLY their exact path.
+    if wt_root == default_worktrees_root(repo_root):
+        rel_target = ".autocode"
+    else:
+        rel_target = rel.as_posix()
+    probe = f"{rel_target}/"
+    ignored = run_git(repo_root, ("check-ignore", "-q", probe), check=False)
     if ignored.returncode == 0:
         return
     raw_common = run_git(repo_root, ("rev-parse", "--git-common-dir")).stdout.decode("utf-8").strip()
@@ -128,13 +145,19 @@ def _ensure_local_git_exclude(repo_root: Path, wt_root: Path) -> None:
         common_dir = (repo_root / common_dir).resolve()
     exclude_path = common_dir / "info" / "exclude"
     exclude_path.parent.mkdir(parents=True, exist_ok=True)
+    entry = f"/{_escape_gitignore_pattern(rel_target)}/"
     existing = exclude_path.read_text(encoding="utf-8") if exclude_path.is_file() else ""
     existing_lines = {ln.strip() for ln in existing.splitlines()}
-    if entry in existing_lines or rel_parts[0] in existing_lines:
-        return
-    prefix = "" if (not existing or existing.endswith("\n")) else "\n"
-    with exclude_path.open("a", encoding="utf-8") as handle:
-        handle.write(f"{prefix}{entry}\n")
+    if entry not in existing_lines:
+        prefix = "" if (not existing or existing.endswith("\n")) else "\n"
+        with exclude_path.open("a", encoding="utf-8") as handle:
+            handle.write(f"{prefix}{entry}\n")
+    # Verify Git actually honors the exclude rule (catches overriding negation rules in .gitignore).
+    recheck = run_git(repo_root, ("check-ignore", "-q", probe), check=False)
+    if recheck.returncode != 0:
+        raise WorktreeError(
+            f"worktree directory {probe!r} is still not ignored by Git (possible negation rule in .gitignore)"
+        )
 
 
 def create_task_worktree(
@@ -192,58 +215,42 @@ def deliver_to_branch(
     if not commit_msg:
         raise WorktreeError("delivery commit message must be non-empty")
 
-    base_snap_raw = run_git(ws, ("ls-tree", "-r", "-z", "--name-only", worktree.base_commit)).stdout
-    base_names = {os.fsdecode(part) for part in base_snap_raw.split(b"\0") if part}
-
     with tempfile.TemporaryDirectory(prefix="autocode-deliver-idx-") as tmp_str:
         index_file = Path(tmp_str) / "index"
         idx_env = {**DEFAULT_GIT_IDENTITY, **(git_identity or {}), "GIT_INDEX_FILE": str(index_file)}
-        run_git(ws, ("read-tree", worktree.base_commit), env=idx_env)
 
-        # Remove tracked files that were deleted in the worktree (excluding ignored metadata paths).
-        removed = sorted(name for name in base_names if not should_ignore_source_rel(name) and name not in snap.entries)
-        if removed:
-            run_git(
-                ws,
-                ("update-index", "--force-remove", "-z", "--stdin"),
-                env=idx_env,
-                input_bytes=b"\0".join(os.fsencode(r) for r in removed) + b"\0",
-            )
+        # Stage ONLY verified raw bytes (--no-filters) & modes, preserving unchanged 160000 submodule gitlinks.
+        tree_sha = stage_verified_snapshot_tree(
+            ws,
+            ws,
+            snap,
+            env=idx_env,
+            preserve_gitlinks_from=worktree.base_commit,
+        )
 
-        # Stage every verified file/symlink entry from the live worktree using explicit blob/link hashes.
-        for rel, entry in sorted(snap.entries.items()):
-            target = validate_workspace_rel(ws, rel)
-            if entry.kind == "symlink":
-                link_bytes = os.fsencode(os.readlink(target))
-                blob_sha = (
-                    run_git(ws, ("hash-object", "-w", "--stdin"), env=idx_env, input_bytes=link_bytes)
-                    .stdout.decode("ascii")
-                    .strip()
-                )
-                mode = "120000"
-            else:
-                blob_sha = (
-                    run_git(ws, ("hash-object", "-w", "--", str(target)), env=idx_env).stdout.decode("ascii").strip()
-                )
-                mode = "100755" if entry.executable else "100644"
-            run_git(ws, ("update-index", "--add", "--cacheinfo", f"{mode},{blob_sha},{rel}"), env=idx_env)
-
-        tree_sha = run_git(ws, ("write-tree",), env=idx_env).stdout.decode("ascii").strip()
-
-        # Check if branch already points to an existing commit with the exact same tree + parent (idempotent!).
+        # Compare-and-swap branch publication: check current ref OID and enforce expected old OID on update-ref.
         ref_name = f"refs/heads/{worktree.branch_name}"
         existing_ref = run_git(worktree.project_root, ("rev-parse", "--verify", "-q", ref_name), check=False)
         parent_commit = worktree.base_commit
+        expected_old_oid = "0" * 40
         if existing_ref.returncode == 0 and existing_ref.stdout.strip():
             prev_commit = existing_ref.stdout.decode("ascii").strip()
+            expected_old_oid = prev_commit
             prev_tree = (
                 run_git(worktree.project_root, ("rev-parse", f"{prev_commit}^{{tree}}")).stdout.decode("ascii").strip()
             )
-            if prev_tree == tree_sha:
+            parents_line = (
+                run_git(worktree.project_root, ("rev-list", "--parents", "-n", "1", prev_commit))
+                .stdout.decode("ascii")
+                .strip()
+                .split()
+            )
+            prev_parents = parents_line[1:]
+            if prev_tree == tree_sha and prev_parents == [worktree.base_commit]:
                 return DeliveryResult(
                     branch_name=worktree.branch_name,
                     commit_sha=prev_commit,
-                    parent_commit=parent_commit,
+                    parent_commit=worktree.base_commit,
                     source_tree_sha256=snap.sha256,
                     changed_file_count=len(snap.entries),
                 )
@@ -258,7 +265,7 @@ def deliver_to_branch(
             .stdout.decode("ascii")
             .strip()
         )
-        run_git(worktree.project_root, ("update-ref", ref_name, commit_sha), env=idx_env)
+        run_git(worktree.project_root, ("update-ref", ref_name, commit_sha, expected_old_oid), env=idx_env)
 
     return DeliveryResult(
         branch_name=worktree.branch_name,
@@ -305,6 +312,18 @@ def list_task_worktrees(
     return found
 
 
+def _registered_linked_worktrees(repo_root: Path) -> set[Path]:
+    """Return resolved paths of all linked worktrees registered for ``repo_root`` (excluding primary checkout)."""
+    raw = run_git(repo_root, ("worktree", "list", "--porcelain")).stdout.decode("utf-8", errors="replace")
+    registered: set[Path] = set()
+    for line in raw.splitlines():
+        if line.startswith("worktree "):
+            wt = Path(line[len("worktree ") :].strip()).resolve()
+            if wt != repo_root:
+                registered.add(wt)
+    return registered
+
+
 def remove_task_worktree(
     project_root: Path,
     worktree_path: Path,
@@ -312,12 +331,23 @@ def remove_task_worktree(
     worktrees_root: Path | None = None,
     archive_dir: Path | None = None,
 ) -> None:
-    """Safely remove one managed task worktree, optionally archiving its ``.autocode/`` run records first."""
+    """Safely remove one registered managed task worktree, optionally archiving its ``.autocode/`` records first."""
     repo_root = _resolve_repo_root(project_root)
     wt_root = worktrees_root.resolve() if worktrees_root is not None else default_worktrees_root(repo_root)
-    target = Path(worktree_path).resolve()
-    if target in (repo_root, wt_root) or not target.is_relative_to(wt_root):
+    raw_target = Path(worktree_path)
+    if raw_target.is_symlink():
+        raise WorktreeError(f"refusing to remove symlinked worktree path: {raw_target}")
+    target = raw_target.resolve()
+    if (
+        target in (repo_root, wt_root)
+        or repo_root.is_relative_to(target)
+        or target.parent != wt_root
+        or not _SAFE_SLUG_RE.fullmatch(target.name)
+    ):
         raise WorktreeError(f"refusing to remove path outside managed worktrees root {wt_root}: {target}")
+    registered = _registered_linked_worktrees(repo_root)
+    if target not in registered:
+        raise WorktreeError(f"refusing to remove unregistered worktree path: {target}")
 
     if archive_dir is not None:
         meta_src = target / ".autocode"
@@ -335,8 +365,6 @@ def remove_task_worktree(
             if dep.is_symlink():
                 dep.unlink()
 
-    run_git(repo_root, ("worktree", "remove", "--force", str(target)), check=False)
-    if target.exists():
-        shutil.rmtree(target, ignore_errors=True)
+    run_git(repo_root, ("worktree", "remove", "--force", str(target)), check=True)
     with contextlib.suppress(WorktreeError):
         run_git(repo_root, ("worktree", "prune"))

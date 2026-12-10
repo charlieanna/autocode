@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import os
 import subprocess
+import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -219,15 +220,162 @@ def changed_paths_between(
     return changes
 
 
-def diff_workspace_against_commit(workspace: Path, base_commit: str) -> DiffSummary:
-    """Compute tracked + untracked changes and unified diff of ``workspace`` against ``base_commit``."""
-    ws = Path(workspace).resolve()
-    resolved_base = run_git(ws, ("rev-parse", "--verify", f"{base_commit}^{{commit}}")).stdout.decode("ascii").strip()
+def snapshot_directory(directory: Path) -> SourceTreeSnapshot:
+    """Compute canonical ``SourceTreeSnapshot`` over a materialized directory tree (no Git index required)."""
+    root = Path(directory).resolve()
+    rels: list[str] = []
+    for cur_dir, dirnames, filenames in os.walk(root, followlinks=False):
+        cur_path = Path(cur_dir)
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            full_d = cur_path / d
+            rel_d = full_d.relative_to(root).as_posix()
+            if should_ignore_source_rel(rel_d):
+                continue
+            if full_d.is_symlink():
+                rels.append(rel_d)
+            else:
+                kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+        for fname in sorted(filenames):
+            rel_f = (cur_path / fname).relative_to(root).as_posix()
+            if not should_ignore_source_rel(rel_f):
+                rels.append(rel_f)
 
-    # Build base entry map from committed tree using git ls-tree + git cat-file? Simpler & exact:
-    # git status/diff against base_commit for tracked, plus ls-files --others for untracked!
-    tracked_raw = run_git(ws, ("diff", "--name-status", "-z", "--no-renames", resolved_base)).stdout
-    parts = [os.fsdecode(tok) for tok in tracked_raw.split(b"\0") if tok]
+    entries: dict[str, SourceEntry] = {}
+    tree_hash = hashlib.sha256()
+    tree_hash.update(b"autocode-source-tree-v1\n")
+    for rel in sorted(set(rels)):
+        target = validate_workspace_rel(root, rel)
+        if not target.exists() and not target.is_symlink():
+            continue
+        if target.is_symlink():
+            link_bytes = os.fsencode(os.readlink(target))
+            digest = hashlib.sha256(link_bytes).hexdigest()
+            entry = SourceEntry(path=rel, kind="symlink", executable=False, sha256=digest, size=len(link_bytes))
+        elif target.is_file():
+            data = target.read_bytes()
+            digest = hashlib.sha256(data).hexdigest()
+            is_exec = bool(target.lstat().st_mode & 0o111)
+            entry = SourceEntry(path=rel, kind="file", executable=is_exec, sha256=digest, size=len(data))
+        else:
+            continue
+        entries[rel] = entry
+        mode_tag = "l" if entry.kind == "symlink" else ("x" if entry.executable else "f")
+        tree_hash.update(f"{mode_tag}\t{entry.sha256}\t{entry.path}\0".encode())
+    return SourceTreeSnapshot(workspace=root, sha256=tree_hash.hexdigest(), entries=entries)
+
+
+def parse_git_ls_tree(raw: bytes) -> dict[str, tuple[str, str]]:
+    """Parse ``git ls-tree -r -z`` output into ``{rel_path: (mode, object_sha)}``."""
+    out: dict[str, tuple[str, str]] = {}
+    for entry in raw.split(b"\0"):
+        if not entry or b"\t" not in entry:
+            continue
+        meta_b, path_b = entry.split(b"\t", 1)
+        parts = meta_b.decode("ascii", errors="strict").split()
+        if len(parts) < 3:
+            continue
+        mode, _kind, obj_sha = parts[0], parts[1], parts[2]
+        out[os.fsdecode(path_b)] = (mode, obj_sha)
+    return out
+
+
+def stage_verified_snapshot_tree(
+    git_cwd: Path,
+    source_root: Path,
+    snap: SourceTreeSnapshot,
+    *,
+    env: Mapping[str, str],
+    preserve_gitlinks_from: str | None = None,
+) -> str:
+    """Stage ``snap``'s exact verified bytes & modes into a private index (``--no-filters``) and return tree SHA."""
+    ws = Path(source_root).resolve()
+    preserved_gitlinks: dict[str, str] = {}
+    if preserve_gitlinks_from is not None:
+        base_entries = parse_git_ls_tree(run_git(git_cwd, ("ls-tree", "-r", "-z", preserve_gitlinks_from)).stdout)
+        for rel, (mode, obj_sha) in sorted(base_entries.items()):
+            if mode == "160000" and rel not in snap.entries:
+                preserved_gitlinks[rel] = obj_sha
+                run_git(
+                    git_cwd,
+                    ("update-index", "--add", "--cacheinfo", f"160000,{obj_sha},{rel}"),
+                    env=env,
+                )
+
+    for rel, entry in sorted(snap.entries.items()):
+        target = validate_workspace_rel(ws, rel)
+        if entry.kind == "symlink":
+            if not target.is_symlink():
+                raise WorktreeError(f"verified snapshot drifted during staging (expected symlink): {rel}")
+            raw_bytes = os.fsencode(os.readlink(target))
+            mode = "120000"
+        else:
+            if target.is_symlink() or not target.is_file():
+                raise WorktreeError(f"verified snapshot drifted during staging (expected file): {rel}")
+            raw_bytes = target.read_bytes()
+            is_exec = bool(target.lstat().st_mode & 0o111)
+            if is_exec != entry.executable:
+                raise WorktreeError(f"verified snapshot mode drifted during staging: {rel}")
+            mode = "100755" if entry.executable else "100644"
+        actual_digest = hashlib.sha256(raw_bytes).hexdigest()
+        if actual_digest != entry.sha256:
+            raise WorktreeError(
+                f"verified snapshot content drifted during staging for {rel} "
+                f"(expected {entry.sha256}, actual {actual_digest})"
+            )
+        blob_sha = (
+            run_git(
+                git_cwd,
+                ("hash-object", "-w", "--no-filters", "--stdin"),
+                env=env,
+                input_bytes=raw_bytes,
+            )
+            .stdout.decode("ascii")
+            .strip()
+        )
+        run_git(git_cwd, ("update-index", "--add", "--cacheinfo", f"{mode},{blob_sha},{rel}"), env=env)
+
+    tree_sha = run_git(git_cwd, ("write-tree",), env=env).stdout.decode("ascii").strip()
+    written = parse_git_ls_tree(run_git(git_cwd, ("ls-tree", "-r", "-z", tree_sha), env=env).stdout)
+    expected_paths = set(snap.entries) | set(preserved_gitlinks)
+    if set(written) != expected_paths:
+        raise WorktreeError(
+            f"staged tree path mismatch: extra={sorted(set(written) - expected_paths)}, "
+            f"missing={sorted(expected_paths - set(written))}"
+        )
+    return tree_sha
+
+
+def _ephemeral_git_object_env(git_cwd: Path, scratch_dir: Path) -> dict[str, str]:
+    """Private scratch object dir + index so read-only diffs never mutate ``.git/objects``."""
+    raw_common = run_git(git_cwd, ("rev-parse", "--git-common-dir")).stdout.decode("utf-8").strip()
+    common_dir = Path(raw_common)
+    if not common_dir.is_absolute():
+        common_dir = (git_cwd / common_dir).resolve()
+    obj_dir = scratch_dir / "objects"
+    obj_dir.mkdir(parents=True, exist_ok=True)
+    return {
+        "GIT_OBJECT_DIRECTORY": str(obj_dir),
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(common_dir / "objects"),
+        "GIT_INDEX_FILE": str(scratch_dir / "index"),
+    }
+
+
+def _diff_two_trees(
+    git_cwd: Path,
+    base_tree: str,
+    cand_tree: str,
+    *,
+    base_commit_label: str,
+    env: Mapping[str, str],
+) -> DiffSummary:
+    raw_names = run_git(
+        git_cwd,
+        ("diff-tree", "-r", "-z", "--name-status", "--no-renames", base_tree, cand_tree),
+        env=env,
+    ).stdout
+    parts = [os.fsdecode(tok) for tok in raw_names.split(b"\0") if tok]
     added: list[str] = []
     modified: list[str] = []
     deleted: list[str] = []
@@ -244,44 +392,79 @@ def diff_workspace_against_commit(workspace: Path, base_commit: str) -> DiffSumm
         else:
             modified.append(rel)
 
-    untracked_raw = run_git(ws, ("ls-files", "-z", "--others", "--exclude-standard")).stdout
-    for raw_rel in untracked_raw.split(b"\0"):
-        if not raw_rel:
-            continue
-        rel = os.fsdecode(raw_rel)
-        if should_ignore_source_rel(rel):
-            continue
-        if rel not in added and rel not in modified:
-            added.append(rel)
-
     diff_text = run_git(
-        ws,
-        ("diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", resolved_base),
+        git_cwd,
+        (
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            base_tree,
+            cand_tree,
+        ),
+        env=env,
     ).stdout.decode("utf-8", errors="replace")
 
-    # Append synthetic unified hunks for untracked text files so diff-coverage & review see them.
-    extra_chunks: list[str] = []
-    for rel in sorted(set(added)):
-        if f"+++ b/{rel}\n" in diff_text:
-            continue
-        target = validate_workspace_rel(ws, rel)
-        if target.is_file() and not target.is_symlink():
-            raw_bytes = target.read_bytes()
-            if b"\0" not in raw_bytes:
-                lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
-                body = "\n".join(f"+{ln}" for ln in lines)
-                extra_chunks.append(
-                    f"diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}\n"
-                    f"@@ -0,0 +1,{len(lines)} @@\n{body}\n"
-                )
-    if extra_chunks:
-        sep = "" if (not diff_text or diff_text.endswith("\n")) else "\n"
-        diff_text = diff_text + sep + "".join(extra_chunks)
-
     return DiffSummary(
-        base_commit=resolved_base,
+        base_commit=base_commit_label,
         added=tuple(sorted(set(added))),
         modified=tuple(sorted(set(modified))),
         deleted=tuple(sorted(set(deleted))),
         unified_diff=diff_text,
     )
+
+
+def diff_workspace_against_commit(workspace: Path, base_commit: str) -> DiffSummary:
+    """Compute exact Git diff of verified ``workspace`` bytes/modes against ``base_commit`` (bypassing live index)."""
+    ws = Path(workspace).resolve()
+    resolved_base = run_git(ws, ("rev-parse", "--verify", f"{base_commit}^{{commit}}")).stdout.decode("ascii").strip()
+    snap = snapshot_source_tree(ws)
+
+    with tempfile.TemporaryDirectory(prefix="autocode-diff-") as tmp_str:
+        tmp = Path(tmp_str)
+        env = _ephemeral_git_object_env(ws, tmp)
+        cand_tree = stage_verified_snapshot_tree(
+            ws,
+            ws,
+            snap,
+            env=env,
+            preserve_gitlinks_from=resolved_base,
+        )
+        # Filter ignored metadata paths out of base_commit into an ephemeral base tree for exact parity.
+        base_idx_env = {**env, "GIT_INDEX_FILE": str(tmp / "base-index")}
+        base_entries = parse_git_ls_tree(run_git(ws, ("ls-tree", "-r", "-z", resolved_base)).stdout)
+        for rel, (mode, obj_sha) in sorted(base_entries.items()):
+            if should_ignore_source_rel(rel):
+                continue
+            run_git(ws, ("update-index", "--add", "--cacheinfo", f"{mode},{obj_sha},{rel}"), env=base_idx_env)
+        base_tree = run_git(ws, ("write-tree",), env=base_idx_env).stdout.decode("ascii").strip()
+        return _diff_two_trees(ws, base_tree, cand_tree, base_commit_label=resolved_base, env=env)
+
+
+def diff_directory_against_workspace(
+    base_dir: Path,
+    candidate_workspace: Path,
+    *,
+    base_commit_label: str = "",
+) -> DiffSummary:
+    """Compute exact Git diff between materialized ``base_dir`` (e.g. effective base) and ``candidate_workspace``."""
+    ws = Path(candidate_workspace).resolve()
+    bdir = Path(base_dir).resolve()
+    base_snap = snapshot_directory(bdir)
+    cand_snap = snapshot_source_tree(ws)
+    label = base_commit_label
+    if not label:
+        head_proc = run_git(ws, ("rev-parse", "HEAD"), check=False)
+        label = head_proc.stdout.decode("ascii").strip() if head_proc.returncode == 0 else "effective-base"
+
+    with tempfile.TemporaryDirectory(prefix="autocode-eb-diff-") as tmp_str:
+        tmp = Path(tmp_str)
+        env = _ephemeral_git_object_env(ws, tmp)
+        base_env = {**env, "GIT_INDEX_FILE": str(tmp / "base-index")}
+        cand_env = {**env, "GIT_INDEX_FILE": str(tmp / "cand-index")}
+        base_tree = stage_verified_snapshot_tree(ws, bdir, base_snap, env=base_env)
+        cand_tree = stage_verified_snapshot_tree(ws, ws, cand_snap, env=cand_env)
+        return _diff_two_trees(ws, base_tree, cand_tree, base_commit_label=label, env=env)
