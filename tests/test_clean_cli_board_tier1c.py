@@ -1733,6 +1733,42 @@ class Tier1CCLIBoardMCPTests(unittest.TestCase):
             with self.assertRaises(wt.WorktreeError):
                 unscoped_svc.evidence(p1b_repo / "link_dir" / "runs" / "r1")
 
+            # Run #5 R5-P1-4 & P2: symlink-free `repo / '..' / repo.name / 'app.py'` MUST return False (no false positive),
+            # while `status` / `evidence` / `verify` / `cmd_status` refuse interior symlinks on workspace/run_dir!
+            self.assertFalse(
+                agent_step_mod._has_symlink_under_root(
+                    resolved_p1b_root, resolved_p1b_root / ".." / resolved_p1b_root.name / "app.py"
+                )
+            )
+            # Symlinked saved workspace refused by status & evidence even when run_dir itself is clean!
+            p1b_clean_run = p1b_repo / ".autocode" / "runs" / "r2"
+            p1b_clean_run.mkdir(parents=True)
+            (p1b_clean_run / "state.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 2,
+                        "run_id": "r2",
+                        "task": "t",
+                        "status": "STOPPED",
+                        "phase": "PLANNING",
+                        "mode": "plan_only",
+                        "project_root": str(resolved_p1b_root),
+                        "workspace": str(p1b_repo / "link_dir" / "ws"),
+                        "branch_name": "",
+                        "base_commit": "0" * 40,
+                        "stop_reason": "user_stopped",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(wt.WorktreeError):
+                unscoped_svc.status(p1b_clean_run)
+            with self.assertRaises(wt.WorktreeError):
+                unscoped_svc.evidence(p1b_clean_run)
+            c_st_sym, _, e_st_sym = _capture_cli(["status", "--run-dir", str(p1b_repo / "link_dir" / "runs" / "r1")])
+            self.assertEqual(1, c_st_sym)
+            self.assertIn("symlink", e_st_sym.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

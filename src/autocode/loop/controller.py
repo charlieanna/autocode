@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from autocode.proof import (
+    BaselineError,
     CommandReceipt,
     MutantRecord,
     ProofVerdict,
@@ -197,6 +198,12 @@ def _to_command_receipt(raw: Mapping[str, Any], command: str) -> CommandReceipt:
     raw_res = raw.get("results")
     suite: SuiteResults | None = None
     if isinstance(raw_res, Mapping):
+        raw_diags = raw_res.get("collection_diagnostics")
+        diags = (
+            {str(k): str(v) for k, v in raw_diags.items() if isinstance(k, str) and isinstance(v, str)}
+            if isinstance(raw_diags, Mapping)
+            else {}
+        )
         suite = SuiteResults(
             passed=tuple(str(x) for x in (raw_res.get("passed") or ())),
             failed=tuple(str(x) for x in (raw_res.get("failed") or ())),
@@ -204,6 +211,7 @@ def _to_command_receipt(raw: Mapping[str, Any], command: str) -> CommandReceipt:
             collection_errors=tuple(str(x) for x in (raw_res.get("collection_errors") or ())),
             complete=bool(raw_res.get("complete", False)),
             aborted=bool(raw_res.get("aborted", False)),
+            collection_diagnostics=diags,
         )
     raw_exit = raw.get("exit_code")
     exit_code = int(raw_exit) if isinstance(raw_exit, int) and type(raw_exit) is not bool else None
@@ -213,6 +221,7 @@ def _to_command_receipt(raw: Mapping[str, Any], command: str) -> CommandReceipt:
         timed_out=bool(raw.get("timed_out", False)),
         error=str(raw.get("error") or ""),
         results=suite,
+        tail=str(raw.get("tail") or ""),
     )
 
 
@@ -1201,6 +1210,27 @@ class LoopController:
         base_patch: bytes | None = None,
     ) -> RunState:
         """Phase 2: Zero-JSON sequential Builder + unified proof + strictly read-only Verifier/QA."""
+        try:
+            return self._run_phase2_build_and_verify_inner(
+                state,
+                lease,
+                plan,
+                skip_initial_build=skip_initial_build,
+                base_patch=base_patch,
+            )
+        except (WorktreeError, BaselineError) as error:
+            cur_latest = self.store.load() if self.store.exists() else state
+            return self._stop(cur_latest, "worktree_error", str(error))
+
+    def _run_phase2_build_and_verify_inner(
+        self,
+        state: RunState,
+        lease: WorkerLease,
+        plan: CanonicalPlan,
+        *,
+        skip_initial_build: bool = False,
+        base_patch: bytes | None = None,
+    ) -> RunState:
         cur = state
         ws = Path(cur.workspace).resolve()
         primary_route = _resolve_primary_route(cur, self.config)
@@ -1681,6 +1711,7 @@ class LoopController:
                     detail={"token": verified_token},
                 )
 
+            loaded_patch = _load_persisted_base_patch(self.run_dir, cur.base_patch_sha256, override_patch=base_patch)
             approved_state = self.store.save(
                 _with_state(
                     cur,
@@ -1691,9 +1722,6 @@ class LoopController:
                 ),
                 event="plan_approved",
                 detail={"token": verified_token},
-            )
-            loaded_patch = _load_persisted_base_patch(
-                self.run_dir, approved_state.base_patch_sha256, override_patch=base_patch
             )
             return self._run_phase2_build_and_verify(approved_state, lease, plan, base_patch=loaded_patch)
         finally:

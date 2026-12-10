@@ -1378,6 +1378,55 @@ class Tier1AStrictCrossVendorFailoverTests(unittest.TestCase):
         with self.assertRaises(p.BackendUnavailableError):
             _UnlistedGemini(env={}).check_route("verifier", p.RouteSpec("gemini", "missing-gemini-model"))
 
+        # Run #5 R5-P1-5, R5-P1-6, and P2 sandbox version:
+        # 1. Directory path passed as executable_override MUST raise BackendUnavailableError (not PermissionError)!
+        with tempfile.TemporaryDirectory() as td_dir:
+            with self.assertRaises(p.BackendUnavailableError):
+                p.CodexBackend(env={}, executable_override=td_dir).resolve_executable()
+        # 2. OSError inside run_managed_command during _run_probe MUST translate to BackendUnavailableError!
+        with (
+            tempfile.TemporaryDirectory() as td_probe,
+            mock.patch("autocode.providers.adapters.run_managed_command", side_effect=PermissionError("EACCES")),
+        ):
+            fake_exe = Path(td_probe) / "fake_bin"
+            fake_exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_exe.chmod(0o755)
+            with self.assertRaises(p.BackendUnavailableError):
+                p.CodexBackend(env={}, executable_override=str(fake_exe)).probe_version()
+
+        # 3. CodexBackend empty model catalog fails login_check (signed_in=False) and check_route (BackendUnavailableError)!
+        class _EmptyCodex(p.CodexBackend):
+            def probe_version(self, workspace: Path | None = None) -> str:
+                del workspace
+                return "codex-cli 0.180.0"
+
+            def available_models(self, workspace: Path | None = None) -> tuple[str, ...]:
+                del workspace
+                return ()
+
+            def _run_probe(self, args: Any, *, workspace: Path | None = None, timeout: float | None = None) -> Any:
+                del args, workspace, timeout
+                return p.ProcessReceipt(
+                    command=("codex", "login", "status"),
+                    cwd=".",
+                    pid=1,
+                    pgid=1,
+                    exit_code=0,
+                    stdout="Logged in using ChatGPT",
+                    stderr="",
+                    timed_out=False,
+                    cancelled=False,
+                    duration_seconds=0.05,
+                )
+
+        empty_codex = _EmptyCodex(env={})
+        self.assertFalse(empty_codex.login_check().signed_in)
+        with self.assertRaises(p.BackendUnavailableError):
+            empty_codex.check_route("verifier", p.RouteSpec("codex", "gpt-6.2-sol"))
+        # 4. Old/unparseable Codex sandbox version raises BackendUnavailableError!
+        with self.assertRaises(p.BackendUnavailableError):
+            p.check_codex_sandbox_version("codex-cli 0.120.0")
+
 
 if __name__ == "__main__":
     unittest.main()

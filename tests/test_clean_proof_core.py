@@ -1938,6 +1938,165 @@ class AuditFindings6To9Tests(unittest.TestCase):
             self.assertEqual("pytest", fw_nested.name)
             self.assertIn(str(venv_py), fw_nested.suite)
 
+            # === PR #4611 Run #5 R5-P1-1, R5-P1-2, R5-P1-3 ===
+            # R5-P1-1: Non-import diagnostic (`RuntimeError`), absent diagnostic with candidate_blobs,
+            # and cross-file diagnostic contamination MUST fail closed!
+            cand_two = p.CommandReceipt(
+                "pytest",
+                0,
+                results=p.SuiteResults(
+                    passed=(
+                        "tests/test_existing.py::test_old",
+                        "tests/test_a.py::test_a",
+                        "tests/test_b.py::test_b",
+                    ),
+                    complete=True,
+                ),
+            )
+            blobs_two = {
+                "feat.py": b"def compute():\n    return 1\n",
+                "tests/test_a.py": b"import feat\ndef test_a():\n    assert feat.compute() == 1\n",
+                "tests/test_b.py": b"import feat\ndef test_b():\n    assert feat.compute() == 1\n",
+            }
+            # Per-file diagnostics: test_a has RuntimeError, test_b has No module named 'feat' -> ONLY test_b credited!
+            base_scoped = p.CommandReceipt(
+                "pytest",
+                2,
+                results=p.SuiteResults(
+                    collection_errors=("tests/test_a.py", "tests/test_b.py"),
+                    complete=False,
+                    collection_diagnostics={
+                        "tests/test_a.py": "RuntimeError: invalid configuration",
+                        "tests/test_b.py": "ModuleNotFoundError: No module named 'feat'",
+                    },
+                ),
+                tail="RuntimeError: invalid configuration\nModuleNotFoundError: No module named 'feat'\n",
+            )
+            v_scoped = p.judge_proof(
+                changes={"feat.py": "added", "tests/test_a.py": "added", "tests/test_b.py": "added"},
+                candidate_receipt=cand_two,
+                base_with_candidate_tests_receipt=base_scoped,
+                effective_base_receipt=eb_existing,
+                candidate_with_base_tests_receipt=eb_existing,
+                allow_import_seam=True,
+                candidate_blobs=blobs_two,
+            )
+            self.assertEqual("PASS", v_scoped.status, v_scoped.failures)
+            self.assertEqual(("tests/test_b.py::test_b",), v_scoped.fail_to_pass)
+
+            # Absent diagnostic with candidate_blobs MUST fail closed (no free credit without missing-symbol evidence)!
+            base_no_diag = p.CommandReceipt(
+                "pytest",
+                2,
+                results=p.SuiteResults(collection_errors=("tests/test_a.py",), complete=False),
+                tail="",
+            )
+            v_no_diag = p.judge_proof(
+                changes={"feat.py": "added", "tests/test_a.py": "added"},
+                candidate_receipt=p.CommandReceipt(
+                    "pytest",
+                    0,
+                    results=p.SuiteResults(passed=("tests/test_existing.py::test_old", "tests/test_a.py::test_a")),
+                ),
+                base_with_candidate_tests_receipt=base_no_diag,
+                effective_base_receipt=eb_existing,
+                candidate_with_base_tests_receipt=eb_existing,
+                allow_import_seam=True,
+                candidate_blobs={
+                    "feat.py": blobs_two["feat.py"],
+                    "tests/test_a.py": blobs_two["tests/test_a.py"],
+                },
+            )
+            self.assertEqual("FAIL", v_no_diag.status)
+
+            # R5-P1-2: Pytest JUnit XML class-method IDs (`tests.test_feat.TestFeature::test_new`)
+            # match module collection error (`tests.test_feat`) and resolve to `tests/test_feat.py`!
+            junit_xml = td_p / "pytest_seam.xml"
+            junit_xml.write_text(
+                '<testsuite><testcase classname="" name="tests.test_feat">'
+                "<error message=\"collection failure\">ModuleNotFoundError: No module named 'feat'</error>"
+                "</testcase></testsuite>",
+                encoding="utf-8",
+            )
+            parsed_junit = p.verify.parse_junit_xml(junit_xml)
+            assert parsed_junit is not None
+            self.assertEqual(["tests.test_feat"], parsed_junit["collection_errors"])
+            self.assertIn("No module named 'feat'", parsed_junit["collection_diagnostics"]["tests.test_feat"])
+            v_cls_seam = p.judge_proof(
+                changes={"feat.py": "added", "tests/test_feat.py": "added"},
+                candidate_receipt=p.CommandReceipt(
+                    "pytest",
+                    0,
+                    results=p.SuiteResults(
+                        passed=("tests/test_existing.py::test_old", "tests.test_feat.TestFeature::test_new"),
+                        complete=True,
+                    ),
+                ),
+                base_with_candidate_tests_receipt=p.CommandReceipt(
+                    "pytest",
+                    2,
+                    results=p.SuiteResults(
+                        collection_errors=tuple(parsed_junit["collection_errors"]),
+                        complete=False,
+                        collection_diagnostics=parsed_junit["collection_diagnostics"],
+                    ),
+                ),
+                effective_base_receipt=eb_existing,
+                candidate_with_base_tests_receipt=eb_existing,
+                allow_import_seam=True,
+                candidate_blobs={
+                    "feat.py": b"def compute():\n    return 1\n",
+                    "tests/test_feat.py": b"import feat\nclass TestFeature:\n    def test_new(self):\n        assert feat.compute() == 1\n",
+                },
+            )
+            self.assertEqual("PASS", v_cls_seam.status, v_cls_seam.failures)
+            self.assertEqual(("tests.test_feat.TestFeature::test_new",), v_cls_seam.fail_to_pass)
+
+            # R5-P1-3: Go 1.25 ImportPath/FailedBuild parsing AND exact per-file _test.go test-name resolution!
+            go125_out = "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "ImportPath": "m/demo [m/demo.test]",
+                            "Action": "build-output",
+                            "Output": "./b_test.go:4:2: undefined: Compute\n",
+                        }
+                    ),
+                    json.dumps({"ImportPath": "m/demo [m/demo.test]", "Action": "build-fail"}),
+                    json.dumps({"Action": "fail", "Package": "m/demo", "FailedBuild": "m/demo [m/demo.test]"}),
+                ]
+            )
+            parsed_go = p.verify.parse_go_json(go125_out)
+            assert parsed_go is not None
+            self.assertEqual(["m/demo::[build failed]"], parsed_go["collection_errors"])
+            self.assertIn("undefined: Compute", parsed_go["collection_diagnostics"]["m/demo::[build failed]"])
+            v_go_multi = p.judge_proof(
+                changes={"feat.go": "added", "a_test.go": "added", "b_test.go": "added"},
+                candidate_receipt=p.CommandReceipt(
+                    "go test ./...",
+                    0,
+                    results=p.SuiteResults(passed=("m/demo::TestOther", "m/demo::TestNew"), complete=True),
+                ),
+                base_with_candidate_tests_receipt=p.CommandReceipt(
+                    "go test ./...",
+                    1,
+                    results=p.SuiteResults(
+                        collection_errors=tuple(parsed_go["collection_errors"]),
+                        complete=False,
+                        collection_diagnostics=parsed_go["collection_diagnostics"],
+                    ),
+                ),
+                effective_base_texts={"go.mod": "module m/demo\n"},
+                allow_import_seam=True,
+                candidate_blobs={
+                    "feat.go": b"package demo\nfunc Compute() int { return 1 }\n",
+                    "a_test.go": b'package demo\nimport "testing"\nfunc TestOther(t *testing.T) {}\n',
+                    "b_test.go": b'package demo\nimport "testing"\nfunc TestNew(t *testing.T) { _ = Compute() }\n',
+                },
+            )
+            self.assertEqual("PASS", v_go_multi.status, v_go_multi.failures)
+            self.assertEqual(("m/demo::TestNew",), v_go_multi.fail_to_pass)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -653,7 +653,7 @@ class CLIBackendBase:
         """Resolve the CLI executable path via scrubbed ``PATH``; raises ``BackendUnavailableError`` if missing."""
         exe = self.executable
         if Path(exe).is_absolute():
-            if os.access(exe, os.X_OK):
+            if os.path.isfile(exe) and os.access(exe, os.X_OK):
                 return exe
             raise BackendUnavailableError(f"{self.label} executable not found or not executable: {exe}")
         found = shutil.which(exe, path=self.child_env().get("PATH"))
@@ -679,12 +679,15 @@ class CLIBackendBase:
         timeout: float | None = None,
     ) -> ProcessReceipt:
         exe = self.resolve_executable()
-        return run_managed_command(
-            [exe, *args],
-            cwd=workspace,
-            env=self.child_env(),
-            timeout_seconds=self._probe_timeout if timeout is None else timeout,
-        )
+        try:
+            return run_managed_command(
+                [exe, *args],
+                cwd=workspace,
+                env=self.child_env(),
+                timeout_seconds=self._probe_timeout if timeout is None else timeout,
+            )
+        except OSError as error:
+            raise BackendUnavailableError(f"{self.label} failed to launch {exe!r}: {error}") from error
 
     def probe_version(self, workspace: Path | None = None) -> str:
         receipt = self._run_probe(["--version"], workspace=workspace)
@@ -745,13 +748,16 @@ class CLIBackendBase:
             request.report_path.unlink()
         with tempfile.TemporaryDirectory(prefix=f"autocode-{self.name}-") as tmp_str:
             cmd = self._prepare_execution(request, Path(tmp_str))
-            receipt = run_managed_command(
-                cmd,
-                cwd=request.workspace,
-                env=self._execution_env(request),
-                stdin_text=self.format_stdin(request),
-                timeout_seconds=request.timeout_seconds,
-            )
+            try:
+                receipt = run_managed_command(
+                    cmd,
+                    cwd=request.workspace,
+                    env=self._execution_env(request),
+                    stdin_text=self.format_stdin(request),
+                    timeout_seconds=request.timeout_seconds,
+                )
+            except OSError as error:
+                raise BackendUnavailableError(f"{self.label} failed to launch executable: {error}") from error
         clean_stderr = strip_ansi(receipt.stderr)
         non_json_stdout_lines = [
             ln.strip()
@@ -1007,6 +1013,11 @@ class CodexBackend(CLIBackendBase):
                 reason="Codex is not logged in using ChatGPT (`codex login status`)",
             )
         models = self.available_models(workspace)
+        if not models:
+            return LoginStatus(
+                signed_in=False,
+                reason="Codex CLI returned no eligible models (`codex debug models`)",
+            )
         return LoginStatus(
             signed_in=True,
             account="ChatGPT (Codex login)",
@@ -1019,7 +1030,9 @@ class CodexBackend(CLIBackendBase):
         status = self.login_check(workspace)
         if not status.signed_in:
             raise BackendUnavailableError(status.reason or "Codex is not signed in")
-        if status.models and route.model not in status.models:
+        if not status.models:
+            raise BackendUnavailableError("Codex CLI returned no eligible models")
+        if route.model not in status.models:
             raise BackendUnavailableError(f"Codex does not serve model {route.model!r}")
 
     def build_command(self, request: RunRequest) -> list[str]:

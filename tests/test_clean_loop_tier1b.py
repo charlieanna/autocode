@@ -1542,6 +1542,72 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
             self.assertIn("verifier", persisted_p2m.usage_by_role)
             self.assertAlmostEqual(1.25, persisted_p2m.usage_by_role["verifier"].cost_usd or 0.0, places=4)
 
+            # === PR #4611 Run #5 R5-P1-1 (_to_command_receipt tail/diags) & R5-P1-7 (Phase-2 BaselineError stop) ===
+            rec_conv = lp.controller._to_command_receipt(
+                {
+                    "exit_code": 2,
+                    "tail": "ModuleNotFoundError: No module named 'feat'",
+                    "results": {
+                        "collection_errors": ["tests.test_feat"],
+                        "collection_diagnostics": {"tests.test_feat": "ModuleNotFoundError: No module named 'feat'"},
+                        "complete": False,
+                    },
+                },
+                "pytest",
+            )
+            self.assertIn("No module named 'feat'", rec_conv.tail)
+            assert rec_conv.results is not None
+            self.assertIn("No module named 'feat'", rec_conv.results.collection_diagnostics["tests.test_feat"])
+
+            # Phase-2 BaselineError/WorktreeError from run_unified_proof MUST stop state.json cleanly (never stuck RUNNING)!
+            p2b_repo = tmp / "p2_base_err_repo"
+            _make_git_repo(p2b_repo, {"app.py": "x = 1\n"})
+            p2b_dir = tmp / "p2_base_err_run"
+            reg_p2b = pr.BackendRegistry()
+            reg_p2b.register(
+                _ScriptedBackend(
+                    "agy",
+                    handler=lambda r: pr.RunResult(
+                        exit_code=0,
+                        final_text=_plan_json(summary="Build app") if r.role == "architect" else "built",
+                    ),
+                )
+            )
+            reg_p2b.register(
+                _ScriptedBackend(
+                    "codex",
+                    handler=lambda _r: pr.RunResult(
+                        exit_code=0,
+                        final_text=json.dumps({"approved": True, "summary": "ok", "concerns": []}),
+                    ),
+                )
+            )
+            ctrl_p2b = lp.LoopController(run_dir=p2b_dir, registry=reg_p2b, config=cfg)
+            s_p2b = ctrl_p2b.start(project_root=p2b_repo, task="Base err test", mode="unattended")
+            # Corrupt base_patch_sha256 in state.json to force a Phase-2 BaselineError/WorktreeError during proof!
+            st_p2b_mod = lp.StateStore(p2b_dir).load()
+            lp.StateStore(p2b_dir).save(
+                lp.controller._with_state(st_p2b_mod, base_patch_sha256="deadbeef" * 8),
+                event="corrupt_patch_sha",
+            )
+            with self.assertRaises(wt.WorktreeError):
+                ctrl_p2b.approve_plan(s_p2b.pending_approval_token or "")
+            # Also test direct BaselineError inside _run_phase2_build_and_verify -> STOPPED (worktree_error)!
+            lp.StateStore(p2b_dir).save(
+                lp.controller._with_state(st_p2b_mod, base_patch_sha256=None),
+                event="restore_patch_sha",
+            )
+            from unittest import mock as _mock
+
+            with _mock.patch(
+                "autocode.loop.controller.run_unified_proof",
+                side_effect=lp.controller.BaselineError("corrupt baseline"),
+            ):
+                s_p2b_done = ctrl_p2b.approve_plan(s_p2b.pending_approval_token or "")
+            self.assertEqual("STOPPED", s_p2b_done.status)
+            self.assertEqual("worktree_error", s_p2b_done.stop_reason)
+            self.assertEqual("STOPPED", lp.StateStore(p2b_dir).load().status)
+
 
 if __name__ == "__main__":
     unittest.main()

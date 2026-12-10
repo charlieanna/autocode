@@ -27,6 +27,8 @@ from pathlib import Path
 
 import psutil
 
+from .protocol import BackendUnavailableError
+
 CODEX_MIN_SANDBOX_VERSION: tuple[int, int, int] = (0, 160, 0)
 _CODEX_VERSION_RE = re.compile(r"codex-cli (\d+)\.(\d+)\.(\d+)(?:[-+][\w.-]+)?")
 
@@ -302,12 +304,12 @@ def check_codex_sandbox_version(version_output: str) -> tuple[int, int, int]:
     """Verify Codex CLI version meets minimum sandbox requirement (>= 0.160.0)."""
     match = _CODEX_VERSION_RE.search((version_output or "").strip())
     if not match:
-        raise RuntimeError(
+        raise BackendUnavailableError(
             f"codex_artifacts requires Codex CLI >= 0.160.0 (found {version_output!r}); no request was launched"
         )
     parsed = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
     if parsed < CODEX_MIN_SANDBOX_VERSION:
-        raise RuntimeError(
+        raise BackendUnavailableError(
             f"codex_artifacts requires Codex CLI >= 0.160.0 (found {parsed[0]}.{parsed[1]}.{parsed[2]}); "
             "no request was launched"
         )

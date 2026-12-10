@@ -172,12 +172,12 @@ def _has_symlink_under_root(root: Path, raw_target: Path) -> bool:
                 if part == ".":
                     continue
                 if part == "..":
+                    if inside_root and cur.is_symlink():
+                        return True
                     cur = cur / part
                     if inside_root:
                         with contextlib.suppress(OSError):
                             res = cur.resolve()
-                            if res != root_resolved and not res.is_relative_to(root_resolved):
-                                return True
                             inside_root = res == root_resolved or res.is_relative_to(root_resolved)
                     elif cur.exists():
                         with contextlib.suppress(OSError):
@@ -697,6 +697,8 @@ class AgentStepService:
         rdir = self._validate_path(run_dir, label="run_dir")
         summary = load_run_summary(rdir)
         self._check_interior_symlink(summary.project_root, run_dir, label="run_dir")
+        if summary.workspace:
+            self._check_interior_symlink(summary.project_root, Path(summary.workspace), label="saved workspace")
         return format_step_summary(rdir, include_plan=include_plan)
 
     def respond(
@@ -763,6 +765,8 @@ class AgentStepService:
         rdir = self._validate_path(run_dir, label="run_dir")
         summary = load_run_summary(rdir)
         self._check_interior_symlink(summary.project_root, run_dir, label="run_dir")
+        if summary.workspace:
+            self._check_interior_symlink(summary.project_root, Path(summary.workspace), label="saved workspace")
         receipt_path = rdir / "pr-receipt.json"
         md_path = rdir / "pr-body.md"
         receipt_data: dict[str, Any] | None = None
@@ -821,6 +825,7 @@ class AgentStepService:
         if _has_symlink_under_root(ws, plan_run_dir):
             raise WorktreeError(f"refusing plan_run_dir traversing symlink inside workspace: {plan_run_dir}")
         saved = self._require_v2_run(plan_run_dir, check_routes=True, check_workspace=True)
+        self._check_interior_symlink(saved.project_root, workspace, label="workspace")
         if not (saved.approved_plan_token or "").strip():
             raise PlanError(f"plan run {rdir} has no recorded approved plan token; approve the plan before verifying")
         res = verify_plan_workspace(

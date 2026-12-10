@@ -63,6 +63,8 @@ from autocode.worktree import (
 from .agent_step import (
     APPROVE_TOKEN_ENV,
     AgentStepService,
+    _has_symlink_under_root,
+    check_allowed_path,
     defaults_config_path,
     export_plan_markdown,
     load_default_pair,
@@ -217,8 +219,15 @@ def cmd_stop(args: argparse.Namespace, *, registry: BackendRegistry | None = Non
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    rdir = Path(args.run_dir).resolve()
+    raw_rdir = Path(args.run_dir)
+    rdir = check_allowed_path(raw_rdir, None, label="run_dir")
     row = load_run_summary(rdir)
+    if row.project_root and Path(row.project_root).is_dir():
+        proj = Path(row.project_root)
+        if _has_symlink_under_root(proj, raw_rdir):
+            raise WorktreeError(f"refusing run_dir traversing symlink inside workspace: {raw_rdir}")
+        if row.workspace and _has_symlink_under_root(proj, Path(row.workspace)):
+            raise WorktreeError(f"refusing saved workspace traversing symlink inside workspace: {row.workspace}")
     if args.json:
         _print_json(row.to_dict())
     else:
@@ -260,7 +269,8 @@ def cmd_verify(args: argparse.Namespace, *, registry: BackendRegistry | None = N
 
 
 def cmd_pr(args: argparse.Namespace) -> int:
-    rdir = Path(args.run_dir).resolve()
+    raw_rdir = Path(args.run_dir)
+    rdir = check_allowed_path(raw_rdir, None, label="run_dir")
     receipt_path = rdir / "pr-receipt.json"
     md_path = rdir / "pr-body.md"
     if not receipt_path.exists() and not receipt_path.is_symlink():
@@ -276,6 +286,11 @@ def cmd_pr(args: argparse.Namespace) -> int:
         return 1
     receipt: dict[str, Any] = parsed_receipt
     summary = load_run_summary(rdir)
+    if summary.project_root and Path(summary.project_root).is_dir():
+        proj = Path(summary.project_root)
+        if _has_symlink_under_root(proj, raw_rdir):
+            sys.stderr.write(f"Refusing PR output: run_dir traverses symlink inside workspace: {raw_rdir}\n")
+            return 1
     expected_sha = str(receipt.get("source_tree_sha256") or "").strip().lower()
     target_ws_raw = str(receipt.get("verified_workspace") or summary.workspace or "").strip()
     skip_pin = bool(getattr(args, "skip_pin_check", False))
@@ -291,7 +306,15 @@ def cmd_pr(args: argparse.Namespace) -> int:
             sys.stderr.write("Refusing PR output: no verified workspace recorded to validate source_tree_sha256 pin.\n")
             return 1
         target_ws = Path(target_ws_raw)
-        if target_ws.is_symlink() or not target_ws.is_dir():
+        if (
+            target_ws.is_symlink()
+            or not target_ws.is_dir()
+            or (
+                summary.project_root
+                and Path(summary.project_root).is_dir()
+                and _has_symlink_under_root(Path(summary.project_root), target_ws)
+            )
+        ):
             sys.stderr.write(
                 f"Refusing PR output: verified workspace does not exist or is invalid: {target_ws_raw!r}\n"
             )

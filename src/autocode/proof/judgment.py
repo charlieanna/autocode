@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Literal
 
-from .classify import DiffClassification, classify_diff, strip_test_parameters
+from .classify import DiffClassification, classify_diff, declared_test_names, strip_test_parameters
 
 VerdictStatus = Literal["PASS", "FAIL", "UNVERIFIED", "DOCS_ONLY"]
 MutantOutcome = Literal["killed", "survived", "timeout", "not_run"]
@@ -46,6 +46,7 @@ class SuiteResults:
     collection_errors: tuple[str, ...] = ()
     complete: bool = True
     aborted: bool = False
+    collection_diagnostics: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -643,9 +644,15 @@ def _collection_error_matches_test(err: str, tid: str) -> bool:
                     return True
         if err_base.endswith(".py"):
             err_mod = ".".join(_python_module_parts(err_base))
-            if err_mod and (tid_base == err_mod or tid_base.endswith("." + err_mod)):
+            if err_mod and (
+                tid_base == err_mod or tid_base.endswith("." + err_mod) or tid_base.startswith(err_mod + ".")
+            ):
                 return True
-        return False
+        # Pytest JUnit class-method IDs emit `tests.test_feat.TestCls::test_new` while collection
+        # errors emit `tests.test_feat` (module prefix without class suffix).
+        return bool(
+            _DOTTED_RE.fullmatch(err_base) and _DOTTED_RE.fullmatch(tid_base) and tid_base.startswith(err_base + ".")
+        )
     if err_base.startswith("unittest.loader._FailedTest."):
         leaf = err_base.rsplit(".", 1)[-1]
         return leaf in tid.split(".")[:-1]
@@ -661,16 +668,25 @@ def _resolve_test_blob_path(
 ) -> str | None:
     """Locate the candidate test file path corresponding to runner test ID ``tid``."""
     if "::" in tid:
-        container = tid.split("::", 1)[0].strip().removeprefix("./")
+        container, raw_rest = tid.split("::", 1)
+        container = container.strip().removeprefix("./")
         if container in candidate_blobs:
             return container
+        best_py_match: tuple[int, str] | None = None
+        go_pkg_files: list[str] = []
         for rel in test_files:
             if rel not in candidate_blobs:
                 continue
             if _same_file(container, rel):
                 return rel
-            if rel.endswith(".py") and ".".join(_python_module_parts(rel)) == container:
-                return rel
+            if rel.endswith(".py"):
+                mod = ".".join(_python_module_parts(rel))
+                if (
+                    mod
+                    and (container == mod or container.startswith(mod + "."))
+                    and (best_py_match is None or len(mod) > best_py_match[0])
+                ):
+                    best_py_match = (len(mod), rel)
             if rel.endswith("_test.go") and go_modules:
                 directory = str(PurePosixPath(rel).parent)
                 norm_dir = "" if directory in ("", ".") else directory
@@ -685,7 +701,19 @@ def _resolve_test_blob_path(
                     rel_pkg = norm_dir[len(best_root) :].lstrip("/") if best_root else norm_dir
                     pkg = f"{best_mod}/{rel_pkg}" if rel_pkg else best_mod
                     if container == pkg:
+                        go_pkg_files.append(rel)
+        if best_py_match is not None:
+            return best_py_match[1]
+        if go_pkg_files:
+            go_test_name = strip_test_parameters(raw_rest).split("/", 1)[0].strip()
+            if go_test_name:
+                for rel in go_pkg_files:
+                    text = candidate_blobs[rel].decode("utf-8", errors="replace")
+                    if go_test_name in declared_test_names(rel, text):
                         return rel
+            if len(go_pkg_files) == 1 and not go_test_name:
+                return go_pkg_files[0]
+            return None
         return None
     parts = tid.split(".")
     for rel in test_files:
@@ -1063,41 +1091,54 @@ def judge_proof(
                         diff.product_files, candidate_blobs, effective_base_texts
                     )
                     base_tail = base_with_candidate_tests_receipt.tail or ""
-                    missing_in_base = _missing_names_from_output(base_tail) if base_tail.strip() else set()
-                    causal_seam_names = product_seam_names
-                    tail_causally_ok = True
-                    if missing_in_base:
-                        causal_seam_names = missing_in_base & product_seam_names
-                        tail_causally_ok = bool(causal_seam_names)
-                    elif base_tail.strip() and _SEAM_SYNTAX_ERROR_RE.search(base_tail):
-                        tail_causally_ok = False
+                    err_diags = base_t_res.collection_diagnostics or {}
+                    suite_wide_errs = [err for err in new_base_uncollected if _is_suite_wide_collection_error(err)]
 
                     attributed_seam_tests: list[str] = []
-                    if tail_causally_ok:
-                        has_suite_wide_err = any(_is_suite_wide_collection_error(err) for err in new_base_uncollected)
-                        for tid in new_cand_passed:
-                            err_match = any(_collection_error_matches_test(err, tid) for err in new_base_uncollected)
-                            blob_path = (
-                                _resolve_test_blob_path(tid, candidate_blobs, diff.test_files, seam_go_modules)
-                                if candidate_blobs is not None
-                                else None
-                            )
-                            if not err_match:
-                                if not has_suite_wide_err:
+                    for tid in new_cand_passed:
+                        matched_errs = [err for err in new_base_uncollected if _collection_error_matches_test(err, tid)]
+                        blob_path = (
+                            _resolve_test_blob_path(tid, candidate_blobs, diff.test_files, seam_go_modules)
+                            if candidate_blobs is not None
+                            else None
+                        )
+                        if not matched_errs:
+                            if not suite_wide_errs:
+                                continue
+                            if candidate_blobs is not None and blob_path is None:
+                                continue
+                            matched_errs = suite_wide_errs
+
+                        # Scope diagnostics to the specific matched collection error(s) before falling back to tail.
+                        scoped_parts = [err_diags[e] for e in matched_errs if e in err_diags and err_diags[e].strip()]
+                        if scoped_parts:
+                            diag_text = "\n".join(scoped_parts)
+                        elif any(e in err_diags for e in matched_errs):
+                            diag_text = ""
+                        else:
+                            diag_text = base_tail
+
+                        causal_seam_names = product_seam_names
+                        if diag_text.strip():
+                            if _SEAM_SYNTAX_ERROR_RE.search(diag_text) and not _missing_names_from_output(diag_text):
+                                continue
+                            missing_in_diag = _missing_names_from_output(diag_text)
+                            causal_seam_names = missing_in_diag & product_seam_names
+                            if not causal_seam_names:
+                                continue
+                        elif candidate_blobs is not None:
+                            # Real replays with candidate_blobs fail closed when diagnostic output is absent.
+                            continue
+
+                        if candidate_blobs is not None and causal_seam_names:
+                            if blob_path is None:
+                                if any(tf in candidate_blobs for tf in diff.test_files):
                                     continue
-                                if candidate_blobs is not None and blob_path is None:
+                            else:
+                                test_words = _seam_tokens(candidate_blobs[blob_path].decode("utf-8", errors="replace"))
+                                if not (test_words & causal_seam_names):
                                     continue
-                            if candidate_blobs is not None and causal_seam_names:
-                                if blob_path is None:
-                                    if any(tf in candidate_blobs for tf in diff.test_files):
-                                        continue
-                                else:
-                                    test_words = _seam_tokens(
-                                        candidate_blobs[blob_path].decode("utf-8", errors="replace")
-                                    )
-                                    if not (test_words & causal_seam_names):
-                                        continue
-                            attributed_seam_tests.append(tid)
+                        attributed_seam_tests.append(tid)
                     if attributed_seam_tests:
                         fail_to_pass.extend(attributed_seam_tests)
                         notes.append(

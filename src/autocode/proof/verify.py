@@ -565,6 +565,19 @@ def parse_unittest_output(output: str) -> dict[str, Any] | None:
 
     summary_m = _UNITTEST_SUMMARY_RE.search(output)
     ran_count = int(summary_m.group(1)) if summary_m else None
+    collection_diagnostics: dict[str, str] = {}
+    if collection_errors:
+        tb_sections = re.split(r"^={5,}\s*$", output, flags=re.M)
+        for sec in tb_sections[1:]:
+            lines = sec.strip().splitlines()
+            if not lines:
+                continue
+            first = lines[0].strip()
+            m_err = re.match(r"^(?:ERROR|FAIL):\s+\S+\s+\(([^)]+)\)", first)
+            if m_err:
+                tid_err = m_err.group(1).strip()
+                if tid_err in collection_errors:
+                    collection_diagnostics[tid_err] = "\n".join(lines[1:]).strip()
     all_seen = passed | failed | skipped | collection_errors
     total = len(passed | failed | skipped)
     if ran_count is None:
@@ -578,6 +591,7 @@ def parse_unittest_output(output: str) -> dict[str, Any] | None:
         "failed": sorted(failed),
         "skipped": sorted(skipped),
         "collection_errors": sorted(collection_errors),
+        "collection_diagnostics": collection_diagnostics,
         "complete": complete,
         "total": total,
     }
@@ -594,6 +608,7 @@ def parse_junit_xml(xml_path: Path) -> dict[str, Any] | None:
     failed: list[str] = []
     skipped: list[str] = []
     collection_errors: list[str] = []
+    collection_diagnostics: dict[str, str] = {}
     for tc in root.iter("testcase"):
         cls = (tc.get("classname") or "").strip()
         name = (tc.get("name") or "").strip()
@@ -604,9 +619,15 @@ def parse_junit_xml(xml_path: Path) -> dict[str, Any] | None:
             skipped.append(tid)
         elif tc.find("failure") is not None:
             failed.append(tid)
-        elif tc.find("error") is not None:
+        elif (err_el := tc.find("error")) is not None:
             if not cls or not name or name == "collection":
                 collection_errors.append(tid)
+                msg = (err_el.get("message") or "").strip()
+                body = (err_el.text or "").strip()
+                diag = "\n".join(part for part in (msg, body) if part)
+                if diag:
+                    prev = collection_diagnostics.get(tid, "")
+                    collection_diagnostics[tid] = f"{prev}\n{diag}".strip() if prev else diag
             else:
                 failed.append(tid)
         else:
@@ -616,9 +637,19 @@ def parse_junit_xml(xml_path: Path) -> dict[str, Any] | None:
         "failed": sorted(set(failed)),
         "skipped": sorted(set(skipped)),
         "collection_errors": sorted(set(collection_errors)),
+        "collection_diagnostics": collection_diagnostics,
         "complete": not collection_errors,
         "total": len(set(passed)) + len(set(failed)) + len(set(skipped)),
     }
+
+
+def _go_event_package(ev: Mapping[str, Any]) -> str:
+    """Extract normalized Go package import path from Package, FailedBuild, or Go 1.25 ImportPath."""
+    for key in ("Package", "FailedBuild", "ImportPath"):
+        raw = ev.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip().split(" [", 1)[0].strip()
+    return "."
 
 
 def parse_go_json(output: str) -> dict[str, Any] | None:
@@ -626,6 +657,7 @@ def parse_go_json(output: str) -> dict[str, Any] | None:
     failed: list[str] = []
     skipped: list[str] = []
     build_errors: list[str] = []
+    pkg_build_output: dict[str, list[str]] = {}
     saw_event = False
     for line in output.splitlines():
         line = line.strip()
@@ -639,11 +671,22 @@ def parse_go_json(output: str) -> dict[str, Any] | None:
             continue
         saw_event = True
         action = ev.get("Action")
-        pkg = str(ev.get("Package") or ".")
+        pkg = _go_event_package(ev)
         test = ev.get("Test")
+        if action in ("build-output", "output") and not test:
+            out_txt = str(ev.get("Output") or "")
+            if out_txt:
+                pkg_build_output.setdefault(pkg, []).append(out_txt)
+            continue
         if action in ("build-fail", "fail") and not test:
-            if action == "build-fail" or "build failed" in str(ev.get("Output") or "").lower():
+            raw_fb = ev.get("FailedBuild")
+            failed_build = bool(raw_fb)
+            if action == "build-fail" or failed_build or "build failed" in str(ev.get("Output") or "").lower():
                 build_errors.append(f"{pkg}::[build failed]")
+                if isinstance(raw_fb, str) and raw_fb.strip():
+                    fb_pkg = raw_fb.strip().split(" [", 1)[0].strip()
+                    if fb_pkg and fb_pkg != pkg and fb_pkg in pkg_build_output:
+                        pkg_build_output.setdefault(pkg, []).extend(pkg_build_output[fb_pkg])
             continue
         if not isinstance(test, str) or not test:
             continue
@@ -656,12 +699,20 @@ def parse_go_json(output: str) -> dict[str, Any] | None:
             skipped.append(tid)
     if not saw_event:
         return None
+    unique_build_errors = sorted(set(build_errors))
+    collection_diagnostics: dict[str, str] = {}
+    for err_key in unique_build_errors:
+        err_pkg = err_key.split("::", 1)[0]
+        joined = "".join(pkg_build_output.get(err_pkg, ())).strip()
+        if joined:
+            collection_diagnostics[err_key] = joined
     return {
         "passed": sorted(set(passed)),
         "failed": sorted(set(failed)),
         "skipped": sorted(set(skipped)),
-        "collection_errors": sorted(set(build_errors)),
-        "complete": not build_errors,
+        "collection_errors": unique_build_errors,
+        "collection_diagnostics": collection_diagnostics,
+        "complete": not unique_build_errors,
         "total": len(set(passed)) + len(set(failed)) + len(set(skipped)),
     }
 
