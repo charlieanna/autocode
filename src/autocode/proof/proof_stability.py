@@ -151,7 +151,11 @@ def narrow(
         names = sorted({_JS_REGEX_META_RE.sub(r"\\\1", tid.split("::")[-1]) for tid in test_ids if tid})
         if not names:
             return None
-        return shlex.join([*words, f"--test-name-pattern={'|'.join(names)}"])
+        pattern_arg = f"--test-name-pattern={'|'.join(names)}"
+        if "--test" in words:
+            idx = words.index("--test") + 1
+            return shlex.join([*words[:idx], pattern_arg, *words[idx:]])
+        return shlex.join([*words, pattern_arg])
 
     if framework_name in ("vitest", "jest", "mocha"):
         filter_flag = "--grep" if framework_name == "mocha" else "-t"

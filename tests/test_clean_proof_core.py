@@ -884,12 +884,18 @@ class AuditFindings6To9Tests(unittest.TestCase):
             assert jacoco_spec is not None
             self.assertEqual("jacoco", jacoco_spec["tool"])
 
-            # AC9: Node narrow escapes JS regex metacharacters cleanly (NO \- or \  invalid under JS /u!).
-            node_cmd = ps.narrow("node", "node --test", ["t.test.js::handles a-b (v1)"])
+            # AC9: Node narrow escapes JS regex metacharacters cleanly (NO \- or \  invalid under JS /u!)
+            # AND inserts --test-name-pattern BEFORE positional test globs so Node actually honors it!
+            node_cmd = ps.narrow("node", "node --test tests/*.test.js", ["t.test.js::handles a-b (v1)"])
             assert node_cmd is not None
             self.assertNotIn("\\-", node_cmd)
             self.assertNotIn("\\ ", node_cmd)
             self.assertIn("\\(v1\\)", node_cmd)
+            self.assertLess(node_cmd.index("--test-name-pattern="), node_cmd.index("tests/*.test.js"))
+            node_rep_cmd = v._insert_node_test_flags(
+                "node --test tests/*.test.js", ("--test-reporter=/r.cjs", "--test-reporter-destination=/o.jsonl")
+            )
+            self.assertLess(node_rep_cmd.index("--test-reporter="), node_rep_cmd.index("tests/*.test.js"))
 
             # AC9: Non-Python mutant whose runner wrote no report (exit_code=1, results=None) is skipped, NOT killed!
             java_dir = root / "java_mut"

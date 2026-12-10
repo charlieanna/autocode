@@ -16,7 +16,7 @@ import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -810,6 +810,14 @@ def parse_minitest_output(output: str) -> dict[str, Any] | None:
     }
 
 
+def _insert_node_test_flags(command: str, flags: Sequence[str]) -> str:
+    """Insert ``node --test`` options immediately after ``--test`` (before positional test file globs)."""
+    flag_str = " ".join(flags)
+    if " --test" in command:
+        return command.replace(" --test", f" --test {flag_str}", 1)
+    return f"{command} {flag_str}"
+
+
 def run_suite(
     framework: Framework,
     command: str,
@@ -837,9 +845,12 @@ def run_suite(
             exec_cmd = command.replace("go test", "go test -json", 1)
     elif framework.name == "node" and NODE_REPORTER.is_file():
         sidecar = ev_dir / f"{label}.node.jsonl"
-        exec_cmd = (
-            f"{command} --test-reporter={shlex.quote(str(NODE_REPORTER))} "
-            f"--test-reporter-destination={shlex.quote(str(sidecar))}"
+        exec_cmd = _insert_node_test_flags(
+            command,
+            (
+                f"--test-reporter={shlex.quote(str(NODE_REPORTER))}",
+                f"--test-reporter-destination={shlex.quote(str(sidecar))}",
+            ),
         )
     elif framework.name == "vitest" and VITEST_REPORTER.is_file():
         sidecar = ev_dir / f"{label}.vitest.json"
