@@ -404,10 +404,16 @@ is broken, and nothing was to be changed), there is no branch or diff: give the
 person the report's **Answer** in full, with the files it cites and anything it
 says it could not settle.
 
-When the run ended at an accepted plan (`--mode plan`, `progress` says
-`Plan accepted`), nothing was built or changed: summarize the accepted plan
+When the run ended at an accepted plan (`--mode plan` or `autocode agent-step plan`,
+`progress` says `Plan accepted`), nothing was built or changed: summarize the accepted plan
 from the evidence report and tell the person they can export it with
-`autocode plan --export PLAN.md`.
+`autocode agent-step plan --run-dir RUN --export PLAN.md` (or `autocode plan --export PLAN.md`),
+or start a plan-only run directly with an outer-agent requirements file:
+
+```sh
+autocode agent-step plan "THE PERSON'S REQUEST" --requirements-file REQUIREMENTS.json
+autocode agent-step plan --run-dir RUN --export PLAN.md
+```
 
 When `pull_request` is offered (the project's remote is on GitHub) and the person asks
 for a pull request, open it: the step pushes the run's branch and opens a draft pull
