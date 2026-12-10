@@ -148,6 +148,55 @@ class ProofVerdict:
     gap_map: SurvivingMutantMap = field(default_factory=SurvivingMutantMap)
 
 
+def _parse_python_superseded_spec(file_path: str, test_name: str) -> tuple[str | None, str] | None:
+    """Parse Python qualified ``supersedes.test`` (``mod.Class.test`` / ``Class::test`` / ``Class.test``).
+
+    Returns ``(class_name_or_none, method_name)`` when valid for ``file_path``, or ``None`` if
+    an explicit module prefix does not match ``file_path``.
+    """
+    if not file_path.endswith(".py"):
+        return None, test_name
+    clean = strip_test_parameters(test_name.strip())
+    if "::" in clean:
+        head, tail = clean.split("::", 1)
+        if head.endswith(".py"):
+            if not _same_file(head, file_path):
+                return None
+            clean = tail
+        clean = clean.replace("::", ".")
+    if "." not in clean:
+        return None, clean
+    parts = clean.split(".")
+    if not all(_IDENT_RE.fullmatch(p) for p in parts):
+        return None
+    method = parts[-1]
+    owner = ".".join(parts[:-1])
+    if len(parts) == 2:
+        # Either `module.test_fn` or `TestClass.test_method`.
+        if python_module_matches(owner, file_path):
+            return None, method
+        return parts[0], method
+    # 3+ segments: `pkg.mod.TestClass.test_method` or `pkg.mod.test_fn`.
+    if python_module_matches(owner, file_path):
+        # Could be `pkg.mod.TestClass` (python_module_matches allows trailing class suffix!) or `pkg.mod`.
+        stem = PurePosixPath(file_path).stem
+        cls_name = parts[-2] if parts[-2] != stem else None
+        return cls_name, method
+    return None
+
+
+def _defines_superseded(text: str, file_path: str, name: str) -> bool:
+    if not file_path.endswith(".py"):
+        return _defines_test(text, name)
+    parsed = _parse_python_superseded_spec(file_path, name)
+    if parsed is None:
+        return False
+    cls_name, method = parsed
+    if not _defines_test(text, method):
+        return False
+    return cls_name is None or _defines_test(text, cls_name)
+
+
 def _defines_test(text: str, name: str) -> bool:
     if _IDENT_RE.fullmatch(name):
         return re.search(rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])", text) is not None
@@ -229,7 +278,7 @@ def validate_supersedes(
         if base_text is None:
             problems.append(f"{file_path}::{test_name} does not name an original test file in effective base")
             continue
-        if not _defines_test(base_text, test_name):
+        if not _defines_superseded(base_text, file_path, test_name):
             problems.append(f"original effective-base {file_path} does not define test {test_name!r}")
             continue
         directory = PurePosixPath(file_path).parent
@@ -237,7 +286,7 @@ def validate_supersedes(
             if (
                 other_path != file_path
                 and PurePosixPath(other_path).parent == directory
-                and _defines_test(other_text, test_name)
+                and _defines_superseded(other_text, other_path, test_name)
             ):
                 problems.append(
                     f"{file_path}::{test_name} is ambiguous: original {other_path} defines {test_name!r} too"
@@ -271,10 +320,24 @@ def matches_superseded(entry: SupersededTest, test_id: str) -> bool:
         own = _own_names(rest)
         if test_name in own or rest == test_name:
             return True
+        if file_path.endswith(".py"):
+            parsed = _parse_python_superseded_spec(file_path, test_name)
+            if parsed is not None:
+                cls_name, method = parsed
+                if method in own and (cls_name is None or cls_name in rest.split("::")):
+                    return True
         return bool(file_path.endswith("_spec.rb") and rest.endswith(" " + test_name))
     if file_path.endswith(".py") and "." in clean_id:
         owner, method = clean_id.rsplit(".", 1)
-        return method == test_name and python_module_matches(owner, file_path)
+        if not python_module_matches(owner, file_path):
+            return False
+        if method == test_name:
+            return True
+        parsed = _parse_python_superseded_spec(file_path, test_name)
+        if parsed is not None:
+            cls_name, exp_method = parsed
+            if method == exp_method and (cls_name is None or owner == cls_name or owner.endswith("." + cls_name)):
+                return True
     return False
 
 
