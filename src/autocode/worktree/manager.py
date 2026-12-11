@@ -283,13 +283,15 @@ def deliver_to_branch(
         index_file = Path(tmp_str) / "index"
         idx_env = {**DEFAULT_GIT_IDENTITY, **(git_identity or {}), "GIT_INDEX_FILE": str(index_file)}
 
-        # Stage ONLY verified raw bytes (--no-filters) & modes, preserving unchanged 160000 submodule gitlinks.
+        # Stage ONLY verified raw bytes (--no-filters) & modes, preserving unchanged 160000 submodule gitlinks
+        # and any pre-existing git-tracked files under ignored prefixes (e.g. tracked venv/ files).
         tree_sha = stage_verified_snapshot_tree(
             ws,
             ws,
             snap,
             env=idx_env,
             preserve_gitlinks_from=worktree.base_commit,
+            preserve_ignored_tracked=True,
         )
 
         # Compare-and-swap branch publication: check current ref OID and enforce expected old OID on update-ref.

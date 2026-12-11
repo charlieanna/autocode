@@ -601,27 +601,57 @@ _HASH_COMMENT_SUFFIXES: frozenset[str] = frozenset({".py", ".rb"})
 _SLASH_COMMENT_SUFFIXES: frozenset[str] = frozenset(
     {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".go", ".rs", ".java", ".kt", ".c", ".cc", ".cpp", ".h", ".php"}
 )
+_BACKTICK_STRING_SUFFIXES: frozenset[str] = frozenset({".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".go"})
+_RUST_CHAR_LITERAL_RE = re.compile(r"'(?:\\(?:u\{[0-9A-Fa-f_]+\}|x[0-9A-Fa-f]{2}|.)|[^'\\\n])'")
 _RUBY_BLOCK_COMMENT_START_RE = re.compile(r"^=begin(?:\s|$)")
 _RUBY_BLOCK_COMMENT_END_RE = re.compile(r"^=end(?:\s|$)")
+_RUBY_HEREDOC_OPEN_RE = re.compile(
+    r"<<(?:(?P<ind>[~-])(?P<q1>['\"]?)(?P<t1>[A-Za-z_][A-Za-z0-9_]*)(?P=q1)"
+    r"|(?P<q2>['\"])(?P<t2>[A-Za-z_][A-Za-z0-9_]*)(?P=q2)"
+    r"|(?P<t3>[A-Z][A-Z0-9_]*))(?![A-Za-z0-9_])"
+)
 _DIAG_FILE_REF_RE = re.compile(
     r"(?:-->\s*|(?<![A-Za-z0-9_./-]))([A-Za-z0-9_./-]+\.(?:rb|rs|py|js|jsx|ts|tsx|mjs|cjs|go|java)):(\d+)"
 )
 
 
-def _strip_slash_comments(text: str, *, nested_blocks: bool) -> str:
-    """Strip ``//`` and ``/* ... */`` comments (supporting nested blocks for Rust) outside string literals."""
+def _match_rust_raw_string_start(text: str, idx: int) -> tuple[int, int] | None:
+    """If ``text[idx:]`` starts a Rust raw string (``r#\"`` / ``br#\"`` / ``cr#\"``), return ``(after_quote_idx, hashes)``."""
+    if idx > 0 and (text[idx - 1].isalnum() or text[idx - 1] == "_"):
+        return None
+    pos = idx
+    if text[pos] in ("b", "c") and pos + 1 < len(text) and text[pos + 1] == "r":
+        pos += 2
+    elif text[pos] == "r":
+        pos += 1
+    else:
+        return None
+    hashes = 0
+    while pos < len(text) and text[pos] == "#":
+        hashes += 1
+        pos += 1
+    if pos < len(text) and text[pos] == '"':
+        return (pos + 1, hashes)
+    return None
+
+
+def _strip_slash_comments(text: str, *, suffix: str) -> str:
+    """Strip ``//`` and ``/* ... */`` comments outside string literals (handling Rust lifetimes/raw/nested blocks)."""
+    is_rust = suffix == ".rs"
+    has_backticks = suffix in _BACKTICK_STRING_SUFFIXES
     out: list[str] = []
     i = 0
     n = len(text)
     in_sq = False
     in_dq = False
+    in_bt = False
     esc = False
     block_depth = 0
     while i < n:
         ch = text[i]
         nxt = text[i + 1] if i + 1 < n else ""
         if block_depth > 0:
-            if nested_blocks and ch == "/" and nxt == "*":
+            if is_rust and ch == "/" and nxt == "*":
                 block_depth += 1
                 i += 2
                 continue
@@ -635,6 +665,16 @@ def _strip_slash_comments(text: str, *, nested_blocks: bool) -> str:
                 out.append("\n")
             i += 1
             continue
+        if in_bt:
+            out.append(ch)
+            if suffix != ".go" and esc:
+                esc = False
+            elif suffix != ".go" and ch == "\\":
+                esc = True
+            elif ch == "`":
+                in_bt = False
+            i += 1
+            continue
         if in_sq or in_dq:
             out.append(ch)
             if esc:
@@ -645,7 +685,7 @@ def _strip_slash_comments(text: str, *, nested_blocks: bool) -> str:
                 in_sq = False
             elif in_dq and ch == '"':
                 in_dq = False
-            elif ch == "\n":
+            elif ch == "\n" and not is_rust:
                 in_sq = False
                 in_dq = False
             i += 1
@@ -659,65 +699,152 @@ def _strip_slash_comments(text: str, *, nested_blocks: bool) -> str:
             block_depth = 1
             i += 2
             continue
+        if is_rust and ch in ("r", "b", "c"):
+            raw_hit = _match_rust_raw_string_start(text, i)
+            if raw_hit is not None:
+                after_open, hashes = raw_hit
+                end_delim = '"' + ("#" * hashes)
+                end_pos = text.find(end_delim, after_open)
+                if end_pos == -1:
+                    out.append(text[i:])
+                    break
+                end_after = end_pos + len(end_delim)
+                out.append(text[i:end_after])
+                i = end_after
+                continue
+        if is_rust and ch == "'":
+            # In Rust, `'a` / `'static` are lifetimes, NOT open single-quoted strings; only consume char literals.
+            char_m = _RUST_CHAR_LITERAL_RE.match(text, i)
+            if char_m is not None:
+                out.append(char_m.group(0))
+                i = char_m.end()
+                continue
+            out.append(ch)
+            i += 1
+            continue
         if ch == "'":
             in_sq = True
         elif ch == '"':
             in_dq = True
+        elif has_backticks and ch == "`":
+            in_bt = True
         out.append(ch)
         i += 1
     return "".join(out)
 
 
-def _strip_ruby_block_comments(text: str) -> str:
-    """Strip Ruby ``=begin`` ... ``=end`` multi-line block comments."""
-    out_lines: list[str] = []
+def _strip_ruby_comments(text: str) -> str:
+    """Single-pass Ruby stripper for ``=begin``/``=end`` and ``#`` comments respecting multiline strings & heredocs."""
+    out: list[str] = []
+    in_sq = False
+    in_dq = False
     in_block = False
+    heredocs: list[tuple[str, bool]] = []
     for line in text.splitlines():
-        if not in_block:
-            if _RUBY_BLOCK_COMMENT_START_RE.match(line):
-                in_block = True
-                out_lines.append("")
-                continue
-            out_lines.append(line)
-        else:
-            out_lines.append("")
+        if heredocs:
+            term, allow_indent = heredocs[0]
+            candidate = line.lstrip() if allow_indent else line
+            out.append(line)
+            if candidate == term:
+                heredocs.pop(0)
+            continue
+        if in_block:
+            out.append("")
             if _RUBY_BLOCK_COMMENT_END_RE.match(line):
                 in_block = False
-    return "\n".join(out_lines)
+            continue
+        if not in_sq and not in_dq and _RUBY_BLOCK_COMMENT_START_RE.match(line):
+            in_block = True
+            out.append("")
+            continue
+        esc = False
+        cut = len(line)
+        i = 0
+        while i < len(line):
+            ch = line[i]
+            if esc:
+                esc = False
+                i += 1
+                continue
+            if ch == "\\" and (in_sq or in_dq):
+                esc = True
+                i += 1
+                continue
+            if ch == "'" and not in_dq:
+                in_sq = not in_sq
+            elif ch == '"' and not in_sq:
+                in_dq = not in_dq
+            elif ch == "#" and not in_sq and not in_dq:
+                cut = i
+                break
+            elif ch == "<" and not in_sq and not in_dq and i + 1 < len(line) and line[i + 1] == "<":
+                hm = _RUBY_HEREDOC_OPEN_RE.match(line, i)
+                if hm is not None:
+                    term = hm.group("t1") or hm.group("t2") or hm.group("t3")
+                    heredocs.append((term, bool(hm.group("ind"))))
+                    i = hm.end()
+                    continue
+            i += 1
+        out.append(line[:cut])
+    return "\n".join(out)
+
+
+def _strip_python_comments(text: str) -> str:
+    """Single-pass Python ``#`` comment stripper respecting single, double, and triple-quoted strings."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    quote: str | None = None
+    esc = False
+    while i < n:
+        ch = text[i]
+        if quote is not None:
+            if esc:
+                out.append(ch)
+                esc = False
+                i += 1
+                continue
+            if ch == "\\":
+                out.append(ch)
+                esc = True
+                i += 1
+                continue
+            if text.startswith(quote, i):
+                out.append(quote)
+                i += len(quote)
+                quote = None
+                continue
+            if ch == "\n" and len(quote) == 1:
+                quote = None
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "#":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if text.startswith('"""', i) or text.startswith("'''", i):
+            quote = text[i : i + 3]
+            out.append(quote)
+            i += 3
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def _strip_comments_for_seam(text: str, rel_path: str) -> str:
     """Strip single-line and block comments so comment-only mentions cannot claim import-seam credit."""
     suffix = PurePosixPath(rel_path).suffix.lower()
-    cleaned = text
     if suffix in _SLASH_COMMENT_SUFFIXES:
-        return _strip_slash_comments(cleaned, nested_blocks=(suffix == ".rs"))
-    if suffix in _HASH_COMMENT_SUFFIXES:
-        if suffix == ".rb":
-            cleaned = _strip_ruby_block_comments(cleaned)
-        out_lines: list[str] = []
-        for line in cleaned.splitlines():
-            in_sq = False
-            in_dq = False
-            esc = False
-            cut = len(line)
-            for idx, ch in enumerate(line):
-                if esc:
-                    esc = False
-                    continue
-                if ch == "\\" and (in_sq or in_dq):
-                    esc = True
-                    continue
-                if ch == "'" and not in_dq:
-                    in_sq = not in_sq
-                elif ch == '"' and not in_sq:
-                    in_dq = not in_dq
-                elif ch == "#" and not in_sq and not in_dq:
-                    cut = idx
-                    break
-            out_lines.append(line[:cut])
-        return "\n".join(out_lines)
-    return cleaned
+        return _strip_slash_comments(text, suffix=suffix)
+    if suffix == ".rb":
+        return _strip_ruby_comments(text)
+    if suffix == ".py":
+        return _strip_python_comments(text)
+    return text
 
 
 def _diag_referenced_files(diag_text: str) -> set[str]:

@@ -754,6 +754,11 @@ class PRReceiptVerificationTests(unittest.TestCase):
 
             task_wt = wt.create_task_worktree(repo, "Update app keeping tracked venv doc")
             (task_wt.worktree_path / "app.py").write_text("X = 2\n", encoding="utf-8")
+            # P2-A: diff_workspace_against_commit stays symmetric and omits untouched tracked venv/README.md.
+            diff_sum = wt.diff_workspace_against_commit(task_wt.worktree_path, task_wt.base_commit)
+            self.assertEqual(("app.py",), diff_sum.all_changed)
+            self.assertNotIn("venv/README.md", diff_sum.unified_diff)
+            # Delivery commit preserves tracked venv/README.md intact.
             delivery = wt.deliver_to_branch(task_wt, "update app")
             ls_tree = subprocess.run(
                 ["git", "ls-tree", "-r", "--name-only", delivery.commit_sha],

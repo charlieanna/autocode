@@ -288,6 +288,7 @@ def stage_verified_snapshot_tree(
     *,
     env: Mapping[str, str],
     preserve_gitlinks_from: str | None = None,
+    preserve_ignored_tracked: bool = False,
 ) -> str:
     """Stage ``snap``'s exact verified bytes & modes into a private index (``--no-filters``) and return tree SHA."""
     ws = Path(source_root).resolve()
@@ -297,7 +298,7 @@ def stage_verified_snapshot_tree(
         for rel, (mode, obj_sha) in sorted(base_entries.items()):
             if rel in snap.entries:
                 continue
-            if mode == "160000" or should_ignore_source_rel(rel):
+            if mode == "160000" or (preserve_ignored_tracked and should_ignore_source_rel(rel)):
                 preserved_gitlinks[rel] = obj_sha
                 run_git(
                     git_cwd,

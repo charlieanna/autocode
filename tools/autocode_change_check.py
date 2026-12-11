@@ -571,6 +571,7 @@ def check(
                     result,
                     plan_ctx["guards"],
                     suppress_suite_fallback=bool(all_guard_cmds) and source != "plan guard",
+                    plan_guard_command=(command if source == "plan guard" else None),
                 )
                 if extra_guard_cmds:
                     cmd_preserved, cmd_missing = verify_plan.run_guard_commands(
@@ -578,6 +579,7 @@ def check(
                         base_commit,
                         extra_guard_cmds,
                         timeout=timeout,
+                        link_dependencies=(refused is None),
                     )
                     preserved = sorted(dict.fromkeys([*preserved, *cmd_preserved]))
                     missing_guards.extend(cmd_missing)

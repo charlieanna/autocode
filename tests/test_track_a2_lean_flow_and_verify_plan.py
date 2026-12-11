@@ -800,7 +800,7 @@ class VerifyPlanAndFileTypeTests(unittest.TestCase):
             encoding="utf-8",
         )
         (py_repo / "tests" / "check.sh").write_text(
-            "#!/bin/sh\ngrep -q \"VALUE = 'ok'\" app.py\n",
+            "#!/bin/sh\ntouch .guard-side-effect.tmp\ngrep -q \"VALUE = 'ok'\" app.py\n",
             encoding="utf-8",
         )
         _git(py_repo, "init", "-q")
@@ -840,13 +840,76 @@ class VerifyPlanAndFileTypeTests(unittest.TestCase):
         self.assertGreaterEqual(rep_bad["defects"], 1)
         self.assertTrue(any("sh tests/check.sh" in f for f in rep_bad["other_failures"]), rep_bad)
 
-        # Candidate preserves the shell invariant -> MUST pass and report preserved_by=['sh tests/check.sh']!
+        # Candidate preserves the shell invariant (and side-effect writes stay inside scratch copy, never live checkout!).
         (py_repo / "app.py").write_text("# comment\nVALUE = 'ok'\n", encoding="utf-8")
         code_ok, out_ok, _ = _run_verify_cli(py_repo, "--plan", str(run_dir), "--no-review", "--json")
         rep_ok = json.loads(out_ok)
         self.assertEqual(0, code_ok, rep_ok)
         self.assertEqual(["sh tests/check.sh"], rep_ok["preserved_by"])
         self.assertFalse(rep_ok["untested"])
+        self.assertFalse((py_repo / ".guard-side-effect.tmp").exists())
+
+    def test_verify_plan_multi_command_guard_fails_closed_when_first_guard_fails_on_base(self):
+        """P1-B & P2-B: No-suite multi-guard plan fails closed if guard 1 fails on base; dependencies link into scratch trees."""
+        sh_repo = self.tmp / "sh-multi-guard-repo"
+        (sh_repo / "tests").mkdir(parents=True)
+        (sh_repo / ".gitignore").write_text(".venv/\n", encoding="utf-8")
+        (sh_repo / "app.sh").write_text("echo old\n", encoding="utf-8")
+        (sh_repo / "tests" / "g1.sh").write_text('#!/bin/sh\n[ "$(sh app.sh)" = "new" ]\n', encoding="utf-8")
+        (sh_repo / "tests" / "g2.sh").write_text("#!/bin/sh\ntest -f .venv/marker\n", encoding="utf-8")
+        _git(sh_repo, "init", "-q")
+        _git(sh_repo, "add", "-A")
+        _git(sh_repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base")
+        base_sha = _git(sh_repo, "rev-parse", "HEAD")
+        # Populate gitignored .venv dependency in workspace (must be linked into base_wt and cand_wt!).
+        (sh_repo / ".venv").mkdir()
+        (sh_repo / ".venv" / "marker").write_text("ok\n", encoding="utf-8")
+
+        contract = fixture_body()
+        contract["intended_outcome"] = "Keep both shell guards green."
+        contract["acceptance_criteria"] = [
+            {
+                "id": "AC1",
+                "criterion": "Guard 1 stays green",
+                "verification_method": "guard: run `sh tests/g1.sh`",
+                "human_review": False,
+            },
+            {
+                "id": "AC2",
+                "criterion": "Guard 2 stays green using linked .venv",
+                "verification_method": "guard: run `sh tests/g2.sh`",
+                "human_review": False,
+            },
+        ]
+        contract["milestones"][0]["acceptance_criteria"] = ["AC1", "AC2"]
+        contract["milestones"][0]["affected_paths"] = ["app.sh", "tests/g1.sh", "tests/g2.sh"]
+        if isinstance(contract.get("initial_task"), dict):
+            contract["initial_task"]["affected_paths"] = ["app.sh", "tests/g1.sh", "tests/g2.sh"]
+        run_dir = self.tmp / "sh-multi-guard-run"
+        _make_approved_run(
+            run_dir,
+            contract,
+            workspace=sh_repo,
+            approved=True,
+            base_commit=base_sha,
+            origin="user_cli_edit",
+        )
+
+        # g1 fails on base (exit 1) and passes on candidate (exit 0); g2 passes on both via linked .venv.
+        # Must STILL fail closed because approved guard 1 did not pass on base!
+        (sh_repo / "app.sh").write_text("echo new\n", encoding="utf-8")
+        code_bad, out_bad, _ = _run_verify_cli(sh_repo, "--plan", str(run_dir), "--no-review", "--json")
+        rep_bad = json.loads(out_bad)
+        self.assertEqual(1, code_bad, rep_bad)
+        self.assertGreaterEqual(rep_bad["defects"], 1)
+        self.assertTrue(any("g1.sh" in f and "base" in f for f in rep_bad["other_failures"]), rep_bad)
+
+        # Also verify P2-B directly: run_guard_commands passes g2.sh on both base and candidate with linked .venv!
+        from tools import autocode_verify_plan as vp
+
+        pres, miss = vp.run_guard_commands(sh_repo, base_sha, ("sh tests/g2.sh",), link_dependencies=True)
+        self.assertEqual(["sh tests/g2.sh"], pres)
+        self.assertEqual([], miss)
 
     def test_verify_plan_config_json_not_doc_only_and_committed_branch_auto_base(self):
         # Config JSON edit must NOT be treated as doc_only; the test suite must still run.

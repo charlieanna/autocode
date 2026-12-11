@@ -12,6 +12,8 @@ test-case markers; imports nothing from the runner or controller.
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path, PurePosixPath
@@ -261,20 +263,70 @@ def load(plan_ref: str | Path) -> dict[str, Any]:
     return _from_export_file(path)
 
 
+_GUARD_DEP_DIRS: Final = (".venv", "venv", "node_modules")
+_GUARD_SKIP_ROOTS: Final = frozenset({".git", ".autocode"})
+
+
+def _copy_candidate_checkout(workspace: Path, dest: Path) -> bool:
+    """Materialize a scratch copy of ``workspace``'s tracked + untracked non-ignored files without touching live tree."""
+    ws = workspace.resolve()
+    listed = subprocess.run(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        cwd=ws,
+        capture_output=True,
+        check=False,
+    )
+    if listed.returncode != 0:
+        return False
+    dest.mkdir(parents=True, exist_ok=True)
+    for raw in listed.stdout.split(b"\0"):
+        if not raw:
+            continue
+        rel = os.fsdecode(raw)
+        parts = PurePosixPath(rel).parts
+        if not parts or parts[0] in _GUARD_SKIP_ROOTS or ".." in parts:
+            continue
+        src = ws / rel
+        if not src.exists() and not src.is_symlink():
+            continue
+        dst = dest / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if src.is_symlink():
+            resolved = src.resolve()
+            if resolved.is_relative_to(ws):
+                os.symlink(os.readlink(src), dst)
+        elif src.is_file():
+            shutil.copy2(src, dst)
+    return True
+
+
+def _link_guard_dependencies(workspace: Path, target_tree: Path) -> None:
+    """Symlink non-symlink workspace dependency directories (``.venv``, ``venv``, ``node_modules``) into scratch tree."""
+    ws = workspace.resolve()
+    for name in _GUARD_DEP_DIRS:
+        src = ws / name
+        dst = target_tree / name
+        if src.is_dir() and not src.is_symlink() and not dst.exists() and not dst.is_symlink():
+            os.symlink(src, dst)
+
+
 def run_guard_commands(
     workspace: Path,
     base_commit: str,
     guard_commands: tuple[str, ...],
     *,
     timeout: int = 300,
+    link_dependencies: bool = True,
 ) -> tuple[list[str], list[str]]:
-    """Run approved ``guard: run ...`` commands on both ``base_commit`` and live ``workspace``."""
+    """Run approved ``guard: run ...`` commands in isolated scratch copies of ``base_commit`` and ``workspace``."""
     if not guard_commands:
         return [], []
     preserved: list[str] = []
     missing: list[str] = []
-    with tempfile.TemporaryDirectory(prefix="autocode-guard-base-") as td:
-        base_wt = Path(td) / "base"
+    with tempfile.TemporaryDirectory(prefix="autocode-guard-replay-") as td:
+        tmp_dir = Path(td)
+        base_wt = tmp_dir / "base"
+        cand_wt = tmp_dir / "candidate"
         added = subprocess.run(
             ["git", "worktree", "add", "--detach", "--quiet", str(base_wt), base_commit],
             cwd=workspace,
@@ -287,6 +339,13 @@ def run_guard_commands(
                 missing.append(f"Approved guard command could not prepare base checkout ({base_commit[:12]}): {gcmd}")
             return [], missing
         try:
+            if not _copy_candidate_checkout(workspace, cand_wt):
+                for gcmd in guard_commands:
+                    missing.append(f"Approved guard command could not prepare candidate scratch tree: {gcmd}")
+                return [], missing
+            if link_dependencies:
+                _link_guard_dependencies(workspace, base_wt)
+                _link_guard_dependencies(workspace, cand_wt)
             for gcmd in guard_commands:
                 try:
                     base_res = subprocess.run(
@@ -305,7 +364,7 @@ def run_guard_commands(
                     cand_res = subprocess.run(
                         gcmd,
                         shell=True,
-                        cwd=workspace,
+                        cwd=cand_wt,
                         capture_output=True,
                         text=True,
                         timeout=timeout,
@@ -336,6 +395,7 @@ def check_guards(
     guards: tuple[str, ...],
     *,
     suppress_suite_fallback: bool = False,
+    plan_guard_command: str | None = None,
 ) -> tuple[list[str], list[str]]:
     """Return ``(preserved_tests, missing_guard_failures)`` for a plan's ``guard:`` criteria."""
     checks = result.get("checks") or {}
@@ -354,6 +414,13 @@ def check_guards(
             matched.extend(hits)
         else:
             missing.append(f"Approved guard test did not pass on both base and candidate: {guard_name}")
+    if plan_guard_command:
+        base_rc = base_receipt.get("exit_code")
+        cand_rc = cand_receipt.get("exit_code")
+        if cand_rc != 0:
+            missing.append(f"Approved guard command failed on candidate (exit {cand_rc}): {plan_guard_command}")
+        elif base_rc != 0:
+            missing.append(f"Approved guard command did not pass on base (exit {base_rc}): {plan_guard_command}")
     if suppress_suite_fallback and not guards:
         preserved: list[str] = []
     else:
@@ -367,7 +434,7 @@ def check_guards(
         and not result.get("failures")
         and not result.get("unverified")
     ):
-        suite_cmd = (result.get("commands") or {}).get("suite") or cand_receipt.get("command")
+        suite_cmd = plan_guard_command or (result.get("commands") or {}).get("suite") or cand_receipt.get("command")
         if suite_cmd:
             preserved = [str(suite_cmd)]
     return preserved, missing

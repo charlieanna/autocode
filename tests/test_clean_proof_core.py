@@ -2658,13 +2658,31 @@ class AuditFindings6To9Tests(unittest.TestCase):
         )
         self.assertEqual("FAIL", v_rb.status)
 
-        # 1b. R7-P1-2-nested-comments: nested Rust /* /* inner */ feature */ block comment is stripped cleanly!
+        # 1b. R7-P1-2-nested-comments & P1-A: Rust lifetimes ('a), raw strings (r#""#), multiline strings,
+        # and Ruby multiline strings / heredocs preserve literals while stripping real comments cleanly!
         stripped_rs = p.judgment._strip_comments_for_seam(
-            '/* outer /* nested */ feature */\nfn ok() { let s = "/* keep */"; }\n',
+            "fn f<'a>(_x: &str) {} /* outer /* nested */ feature */\n"
+            'fn ok() { let a = "line1\n/* keep_multi */\nline3"; let b = r#"/* keep_raw */ " // keep_raw2 "#; }\n',
             "tests/smoke.rs",
         )
         self.assertNotIn("feature", stripped_rs)
-        self.assertIn("keep", stripped_rs)
+        self.assertIn("keep_multi", stripped_rs)
+        self.assertIn("keep_raw", stripped_rs)
+        self.assertIn("keep_raw2", stripped_rs)
+
+        stripped_rb = p.judgment._strip_comments_for_seam(
+            's = "line1\n=begin\nkeep_str\n=end\n# keep_hash\n"\n'
+            "h = <<~TXT\n=begin\nkeep_heredoc\n=end\n# keep_hd_hash\nTXT\n"
+            "=begin\ndrop_block\n=end\n"
+            "x = 1 # drop_line\n",
+            "spec/smoke_spec.rb",
+        )
+        self.assertIn("keep_str", stripped_rb)
+        self.assertIn("keep_hash", stripped_rb)
+        self.assertIn("keep_heredoc", stripped_rb)
+        self.assertIn("keep_hd_hash", stripped_rb)
+        self.assertNotIn("drop_block", stripped_rb)
+        self.assertNotIn("drop_line", stripped_rb)
 
         # 2. R8-P1-2: run_mutations passes strictly decreasing remaining budget to 3-arg run_suite_fn and skips timed_out!
         with tempfile.TemporaryDirectory() as tmp_str:
@@ -2750,9 +2768,14 @@ class AuditFindings6To9Tests(unittest.TestCase):
                     complete=bool(parsed["complete"]),
                 ),
             ),
-            superseded=(p.SupersededTest(criterion_id="C1", file="a_test.go", test="TestOld"),),
+            superseded=(p.SupersededTest(criterion_id="C1", file="a/a_test.go", test="TestOld"),),
+            effective_base_texts={
+                "go.mod": "module example.com\n\ngo 1.21\n",
+                "a/a_test.go": 'package a\nimport "testing"\nfunc TestOld(t *testing.T) {}\n',
+            },
         )
         self.assertEqual("FAIL", v_go.status)
+        self.assertEqual(("example.com/a::TestOld",), v_go.superseded_matched)
         self.assertTrue(any("example.com/b::[package failed]" in f for f in v_go.failures))
 
 
