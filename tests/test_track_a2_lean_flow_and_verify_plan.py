@@ -911,6 +911,47 @@ class VerifyPlanAndFileTypeTests(unittest.TestCase):
         self.assertEqual(["sh tests/g2.sh"], pres)
         self.assertEqual([], miss)
 
+    def test_run_guard_commands_symlink_containment_git_symmetry_and_tracked_dep_children(self):
+        """Run #10 fixes: absolute in-workspace symlinks cannot escape cand_wt, git guards pass symmetrically, and tracked venv/ still links ignored children."""
+        import os as _os
+
+        from tools import autocode_verify_plan as vp
+
+        repo = self.tmp / "guard-containment-repo"
+        (repo / "venv").mkdir(parents=True)
+        (repo / ".gitignore").write_text("venv/bin/\n", encoding="utf-8")
+        (repo / "fixture.json").write_text('{"v": 1}\n', encoding="utf-8")
+        (repo / "abs_link").write_text("base\n", encoding="utf-8")
+        (repo / "venv" / "README.md").write_text("tracked doc\n", encoding="utf-8")
+        _git(repo, "init", "-q")
+        _git(repo, "add", "-A")
+        _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base")
+        base_sha = _git(repo, "rev-parse", "HEAD")
+
+        # Ignored venv/bin/tool alongside tracked venv/README.md (P2-3).
+        (repo / "venv" / "bin").mkdir(parents=True)
+        (repo / "venv" / "bin" / "tool").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (repo / "venv" / "bin" / "tool").chmod(0o755)
+
+        # Replace abs_link in live checkout with an uncommitted absolute symlink pointing to live fixture.json.
+        (repo / "abs_link").unlink()
+        _os.symlink(str((repo / "fixture.json").resolve()), repo / "abs_link")
+
+        pres, miss = vp.run_guard_commands(
+            repo,
+            base_sha,
+            (
+                "printf '{}' > abs_link",
+                "git ls-files --error-unmatch fixture.json",
+                "test -x venv/bin/tool && test -f venv/README.md",
+            ),
+            link_dependencies=True,
+        )
+        self.assertEqual([], miss)
+        self.assertEqual(3, len(pres))
+        # Live fixture.json MUST remain untouched!
+        self.assertEqual('{"v": 1}\n', (repo / "fixture.json").read_text(encoding="utf-8"))
+
     def test_verify_plan_config_json_not_doc_only_and_committed_branch_auto_base(self):
         # Config JSON edit must NOT be treated as doc_only; the test suite must still run.
         (self.root / "config.json").write_text('{"fee": 499}\n', encoding="utf-8")

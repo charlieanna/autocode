@@ -2673,6 +2673,8 @@ class AuditFindings6To9Tests(unittest.TestCase):
         stripped_rb = p.judgment._strip_comments_for_seam(
             's = "line1\n=begin\nkeep_str\n=end\n# keep_hash\n"\n'
             "h = <<~TXT\n=begin\nkeep_heredoc\n=end\n# keep_hd_hash\nTXT\n"
+            "q = <<sql\n# keep_lower_sql\nsql\n"
+            "FLAG = 1\nx = 1<<FLAG\n# drop_after_shift\n"
             "=begin\ndrop_block\n=end\n"
             "x = 1 # drop_line\n",
             "spec/smoke_spec.rb",
@@ -2681,8 +2683,37 @@ class AuditFindings6To9Tests(unittest.TestCase):
         self.assertIn("keep_hash", stripped_rb)
         self.assertIn("keep_heredoc", stripped_rb)
         self.assertIn("keep_hd_hash", stripped_rb)
+        self.assertIn("keep_lower_sql", stripped_rb)
+        self.assertNotIn("drop_after_shift", stripped_rb)
         self.assertNotIn("drop_block", stripped_rb)
         self.assertNotIn("drop_line", stripped_rb)
+
+        # End-to-end judge_proof reproducer for P1-ruby-comment-proof (1<<FLAG must NOT grant comment seam credit!).
+        v_rb_shift = p.judge_proof(
+            changes={"app/feature.rb": "added", "spec/smoke_spec.rb": "added"},
+            candidate_receipt=p.CommandReceipt(
+                "bundle exec rspec",
+                0,
+                results=p.SuiteResults(passed=("spec/smoke_spec.rb::smoke",), complete=True),
+            ),
+            base_with_candidate_tests_receipt=p.CommandReceipt(
+                "bundle exec rspec",
+                1,
+                results=p.SuiteResults(
+                    collection_errors=("spec/smoke_spec.rb",),
+                    collection_diagnostics={
+                        "spec/smoke_spec.rb": "LoadError: cannot load such file -- feature (spec/smoke_spec.rb:1)"
+                    },
+                    complete=False,
+                ),
+            ),
+            candidate_blobs={
+                "app/feature.rb": b"module Feature; end\n",
+                "spec/smoke_spec.rb": b"FLAG = 1\nx = 1<<FLAG\n# feature\nRSpec.describe 's' do\n  it('ok') { expect(1).to eq(1) }\nend\n",
+            },
+            allow_import_seam=True,
+        )
+        self.assertEqual("FAIL", v_rb_shift.status)
 
         # 2. R8-P1-2: run_mutations passes strictly decreasing remaining budget to 3-arg run_suite_fn and skips timed_out!
         with tempfile.TemporaryDirectory() as tmp_str:

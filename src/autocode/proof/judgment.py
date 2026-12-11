@@ -606,10 +606,50 @@ _RUST_CHAR_LITERAL_RE = re.compile(r"'(?:\\(?:u\{[0-9A-Fa-f_]+\}|x[0-9A-Fa-f]{2}
 _RUBY_BLOCK_COMMENT_START_RE = re.compile(r"^=begin(?:\s|$)")
 _RUBY_BLOCK_COMMENT_END_RE = re.compile(r"^=end(?:\s|$)")
 _RUBY_HEREDOC_OPEN_RE = re.compile(
-    r"<<(?:(?P<ind>[~-])(?P<q1>['\"]?)(?P<t1>[A-Za-z_][A-Za-z0-9_]*)(?P=q1)"
-    r"|(?P<q2>['\"])(?P<t2>[A-Za-z_][A-Za-z0-9_]*)(?P=q2)"
-    r"|(?P<t3>[A-Z][A-Z0-9_]*))(?![A-Za-z0-9_])"
+    r"<<(?P<ind>[~-]?)(?P<q>['\"`]?)(?P<term>[A-Za-z_][A-Za-z0-9_]*)(?P=q)(?![A-Za-z0-9_])"
 )
+_RUBY_HEREDOC_PRECEDING_CHARS: frozenset[str] = frozenset("=(,[{:;?!+-*/&|~^%>")
+_RUBY_HEREDOC_PRECEDING_WORDS: frozenset[str] = frozenset(
+    {
+        "return",
+        "yield",
+        "raise",
+        "puts",
+        "print",
+        "warn",
+        "eval",
+        "exec",
+        "system",
+        "and",
+        "or",
+        "not",
+        "then",
+        "else",
+        "when",
+        "do",
+        "in",
+    }
+)
+_RUBY_TRAILING_WORD_RE = re.compile(r"(?:^|[^A-Za-z0-9_])([A-Za-z_][A-Za-z0-9_]*)$")
+
+
+def _can_start_ruby_heredoc(line: str, idx: int) -> bool:
+    """Return True iff ``<<`` at ``idx`` appears in a Ruby heredoc-eligible context (not after a shift operand)."""
+    if idx > 0 and line[idx - 1] == "<":
+        return False
+    raw_prefix = line[:idx]
+    stripped = raw_prefix.rstrip()
+    if not stripped:
+        return True
+    if stripped[-1] in _RUBY_HEREDOC_PRECEDING_CHARS:
+        return True
+    if raw_prefix != stripped:
+        wm = _RUBY_TRAILING_WORD_RE.search(stripped)
+        if wm is not None and wm.group(1) in _RUBY_HEREDOC_PRECEDING_WORDS:
+            return True
+    return False
+
+
 _DIAG_FILE_REF_RE = re.compile(
     r"(?:-->\s*|(?<![A-Za-z0-9_./-]))([A-Za-z0-9_./-]+\.(?:rb|rs|py|js|jsx|ts|tsx|mjs|cjs|go|java)):(\d+)"
 )
@@ -777,11 +817,17 @@ def _strip_ruby_comments(text: str) -> str:
             elif ch == "#" and not in_sq and not in_dq:
                 cut = i
                 break
-            elif ch == "<" and not in_sq and not in_dq and i + 1 < len(line) and line[i + 1] == "<":
+            elif (
+                ch == "<"
+                and not in_sq
+                and not in_dq
+                and i + 1 < len(line)
+                and line[i + 1] == "<"
+                and _can_start_ruby_heredoc(line, i)
+            ):
                 hm = _RUBY_HEREDOC_OPEN_RE.match(line, i)
                 if hm is not None:
-                    term = hm.group("t1") or hm.group("t2") or hm.group("t3")
-                    heredocs.append((term, bool(hm.group("ind"))))
+                    heredocs.append((hm.group("term"), bool(hm.group("ind"))))
                     i = hm.end()
                     continue
             i += 1

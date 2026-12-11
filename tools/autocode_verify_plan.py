@@ -267,9 +267,37 @@ _GUARD_DEP_DIRS: Final = (".venv", "venv", "node_modules")
 _GUARD_SKIP_ROOTS: Final = frozenset({".git", ".autocode"})
 
 
-def _copy_candidate_checkout(workspace: Path, dest: Path) -> bool:
-    """Materialize a scratch copy of ``workspace``'s tracked + untracked non-ignored files without touching live tree."""
+def _unlink_or_rmtree(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
+def _sanitize_worktree_symlinks(workspace: Path, tree: Path) -> None:
+    """Ensure no symlink inside ``tree`` resolves outside ``tree`` (rebasing in-workspace links or removing escapes)."""
     ws = workspace.resolve()
+    root = tree.resolve()
+    for cur_dir, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [d for d in dirnames if d not in _GUARD_SKIP_ROOTS]
+        cur_path = Path(cur_dir)
+        for name in [*dirnames, *filenames]:
+            item = cur_path / name
+            if not item.is_symlink():
+                continue
+            resolved = item.resolve()
+            if resolved.is_relative_to(root):
+                continue
+            item.unlink()
+            if resolved.is_relative_to(ws):
+                target_in_tree = root / resolved.relative_to(ws)
+                os.symlink(os.path.relpath(target_in_tree, start=item.parent), item)
+
+
+def _sync_candidate_worktree(workspace: Path, cand_wt: Path) -> bool:
+    """Overlay ``workspace``'s live tracked + untracked edits/deletions onto detached worktree ``cand_wt``."""
+    ws = workspace.resolve()
+    cand_root = cand_wt.resolve()
     listed = subprocess.run(
         ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
         cwd=ws,
@@ -278,7 +306,16 @@ def _copy_candidate_checkout(workspace: Path, dest: Path) -> bool:
     )
     if listed.returncode != 0:
         return False
-    dest.mkdir(parents=True, exist_ok=True)
+    cand_tracked = subprocess.run(
+        ["git", "ls-files", "-z", "--cached"],
+        cwd=cand_root,
+        capture_output=True,
+        check=False,
+    )
+    if cand_tracked.returncode != 0:
+        return False
+
+    live_paths: set[str] = set()
     for raw in listed.stdout.split(b"\0"):
         if not raw:
             continue
@@ -286,28 +323,61 @@ def _copy_candidate_checkout(workspace: Path, dest: Path) -> bool:
         parts = PurePosixPath(rel).parts
         if not parts or parts[0] in _GUARD_SKIP_ROOTS or ".." in parts:
             continue
-        src = ws / rel
-        if not src.exists() and not src.is_symlink():
+        live_paths.add(rel)
+
+    for raw in cand_tracked.stdout.split(b"\0"):
+        if not raw:
             continue
-        dst = dest / rel
+        rel = os.fsdecode(raw)
+        parts = PurePosixPath(rel).parts
+        if not parts or parts[0] in _GUARD_SKIP_ROOTS or ".." in parts:
+            continue
+        src = ws / rel
+        if rel not in live_paths or (not src.exists() and not src.is_symlink()):
+            dst = cand_root / rel
+            if dst.exists() or dst.is_symlink():
+                _unlink_or_rmtree(dst)
+
+    for rel in sorted(live_paths):
+        src = ws / rel
+        dst = cand_root / rel
+        if not src.exists() and not src.is_symlink():
+            if dst.exists() or dst.is_symlink():
+                _unlink_or_rmtree(dst)
+            continue
         dst.parent.mkdir(parents=True, exist_ok=True)
         if src.is_symlink():
+            if dst.exists() or dst.is_symlink():
+                _unlink_or_rmtree(dst)
             resolved = src.resolve()
             if resolved.is_relative_to(ws):
-                os.symlink(os.readlink(src), dst)
+                target_in_cand = cand_root / resolved.relative_to(ws)
+                os.symlink(os.path.relpath(target_in_cand, start=dst.parent), dst)
         elif src.is_file():
+            if dst.is_symlink() or dst.is_dir():
+                _unlink_or_rmtree(dst)
             shutil.copy2(src, dst)
+    _sanitize_worktree_symlinks(ws, cand_root)
     return True
 
 
 def _link_guard_dependencies(workspace: Path, target_tree: Path) -> None:
-    """Symlink non-symlink workspace dependency directories (``.venv``, ``venv``, ``node_modules``) into scratch tree."""
+    """Symlink non-symlink workspace dependency dirs (or missing children when a tracked dir exists) into scratch tree."""
     ws = workspace.resolve()
     for name in _GUARD_DEP_DIRS:
         src = ws / name
         dst = target_tree / name
-        if src.is_dir() and not src.is_symlink() and not dst.exists() and not dst.is_symlink():
+        if not (src.is_dir() and not src.is_symlink()):
+            continue
+        if not dst.exists() and not dst.is_symlink():
             os.symlink(src, dst)
+        elif dst.is_dir() and not dst.is_symlink():
+            for child in sorted(src.iterdir(), key=lambda p: p.name):
+                if child.is_symlink():
+                    continue
+                child_dst = dst / child.name
+                if not child_dst.exists() and not child_dst.is_symlink():
+                    os.symlink(child, child_dst)
 
 
 def run_guard_commands(
@@ -318,7 +388,7 @@ def run_guard_commands(
     timeout: int = 300,
     link_dependencies: bool = True,
 ) -> tuple[list[str], list[str]]:
-    """Run approved ``guard: run ...`` commands in isolated scratch copies of ``base_commit`` and ``workspace``."""
+    """Run approved ``guard: run ...`` commands in isolated detached Git worktrees of ``base_commit`` and ``workspace``."""
     if not guard_commands:
         return [], []
     preserved: list[str] = []
@@ -327,21 +397,35 @@ def run_guard_commands(
         tmp_dir = Path(td)
         base_wt = tmp_dir / "base"
         cand_wt = tmp_dir / "candidate"
-        added = subprocess.run(
+        added_base = subprocess.run(
             ["git", "worktree", "add", "--detach", "--quiet", str(base_wt), base_commit],
             cwd=workspace,
             capture_output=True,
             text=True,
             check=False,
         )
-        if added.returncode != 0:
+        if added_base.returncode != 0:
             for gcmd in guard_commands:
                 missing.append(f"Approved guard command could not prepare base checkout ({base_commit[:12]}): {gcmd}")
             return [], missing
+        added_cand_ok = False
         try:
-            if not _copy_candidate_checkout(workspace, cand_wt):
+            _sanitize_worktree_symlinks(workspace, base_wt)
+            added_cand = subprocess.run(
+                ["git", "worktree", "add", "--detach", "--quiet", str(cand_wt), "HEAD"],
+                cwd=workspace,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if added_cand.returncode != 0:
                 for gcmd in guard_commands:
-                    missing.append(f"Approved guard command could not prepare candidate scratch tree: {gcmd}")
+                    missing.append(f"Approved guard command could not prepare candidate scratch worktree: {gcmd}")
+                return [], missing
+            added_cand_ok = True
+            if not _sync_candidate_worktree(workspace, cand_wt):
+                for gcmd in guard_commands:
+                    missing.append(f"Approved guard command could not sync candidate scratch worktree: {gcmd}")
                 return [], missing
             if link_dependencies:
                 _link_guard_dependencies(workspace, base_wt)
@@ -380,6 +464,13 @@ def run_guard_commands(
                 else:
                     preserved.append(gcmd)
         finally:
+            if added_cand_ok:
+                subprocess.run(
+                    ["git", "worktree", "remove", "--force", str(cand_wt)],
+                    cwd=workspace,
+                    capture_output=True,
+                    check=False,
+                )
             subprocess.run(
                 ["git", "worktree", "remove", "--force", str(base_wt)],
                 cwd=workspace,
