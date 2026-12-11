@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import shutil
 import subprocess
 import tempfile
@@ -290,6 +291,13 @@ def _ensure_real_parent_dirs(root: Path, dst: Path) -> None:
         cur.mkdir(exist_ok=True)
 
 
+def _safe_resolve(path: Path) -> Path | None:
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        return None
+
+
 def _sanitize_worktree_symlinks(workspace: Path, tree: Path) -> None:
     """Ensure no repo symlink in ``tree`` escapes ``tree`` or targets live-linked dependency dirs."""
     ws = workspace.resolve()
@@ -301,7 +309,10 @@ def _sanitize_worktree_symlinks(workspace: Path, tree: Path) -> None:
             item = cur_path / name
             if not item.is_symlink():
                 continue
-            resolved = item.resolve()
+            resolved = _safe_resolve(item)
+            if resolved is None:
+                item.unlink()
+                continue
             if resolved.is_relative_to(root):
                 if _is_dep_rel(resolved.relative_to(root)):
                     item.unlink()
@@ -330,14 +341,85 @@ def _git_ls_files_set(cwd: Path, args: tuple[str, ...]) -> set[str] | None:
     return out
 
 
+def _is_safe_index_symlink(ws: Path, cand_root: Path, rel: str, raw_target: str) -> bool:
+    """True iff staged symlink ``rel -> raw_target`` stays safely inside repo and outside dependency prefixes."""
+    if not raw_target or "\0" in raw_target or os.path.isabs(raw_target):
+        return False
+    joined = posixpath.join(posixpath.dirname(rel), raw_target)
+    norm = posixpath.normpath(joined)
+    if norm in ("", ".") or norm.startswith("/") or norm == ".." or norm.startswith("../"):
+        return False
+    parts = PurePosixPath(norm).parts
+    if not parts or parts[0] in _GUARD_SKIP_ROOTS or ".." in parts:
+        return False
+    if _is_dep_rel(PurePosixPath(norm)):
+        return False
+    ws_resolved = _safe_resolve((ws / rel).parent / raw_target)
+    if ws_resolved is None or not ws_resolved.is_relative_to(ws) or _is_dep_rel(ws_resolved.relative_to(ws)):
+        return False
+    cand_resolved = _safe_resolve((cand_root / rel).parent / raw_target)
+    if cand_resolved is None or not cand_resolved.is_relative_to(cand_root):
+        return False
+    return not _is_dep_rel(cand_resolved.relative_to(cand_root))
+
+
+def _sync_candidate_index(ws: Path, cand_root: Path) -> bool:
+    """Replicate ``ws``'s live Git index entries (blobs, modes, stages, deletions) into ``cand_root``'s index."""
+    staged = subprocess.run(["git", "ls-files", "--stage", "-z"], cwd=ws, capture_output=True, check=False)
+    if staged.returncode != 0:
+        return False
+    kept: list[bytes] = []
+    for raw in staged.stdout.split(b"\0"):
+        if not raw:
+            continue
+        meta_b, sep, path_b = raw.partition(b"\t")
+        if not sep:
+            return False
+        try:
+            meta_parts = meta_b.decode("ascii").split(" ")
+        except UnicodeDecodeError:
+            return False
+        if len(meta_parts) != 3:
+            return False
+        mode, oid, _stage = meta_parts
+        rel = os.fsdecode(path_b)
+        parts = PurePosixPath(rel).parts
+        if not parts or parts[0] in _GUARD_SKIP_ROOTS or ".." in parts:
+            continue
+        if mode == "120000":
+            blob = subprocess.run(["git", "cat-file", "blob", oid], cwd=ws, capture_output=True, check=False)
+            if blob.returncode != 0:
+                return False
+            if b"\0" in blob.stdout:
+                continue
+            if not _is_safe_index_symlink(ws, cand_root, rel, os.fsdecode(blob.stdout)):
+                continue
+        kept.append(raw)
+
+    empty = subprocess.run(["git", "read-tree", "--empty"], cwd=cand_root, capture_output=True, check=False)
+    if empty.returncode != 0:
+        return False
+    if kept:
+        payload = b"\0".join(kept) + b"\0"
+        upd = subprocess.run(
+            ["git", "update-index", "-z", "--index-info"],
+            cwd=cand_root,
+            input=payload,
+            capture_output=True,
+            check=False,
+        )
+        if upd.returncode != 0:
+            return False
+    return True
+
+
 def _sync_candidate_worktree(workspace: Path, cand_wt: Path) -> bool:
     """Overlay ``workspace``'s live files, deletions, and Git index state onto detached worktree ``cand_wt``."""
     ws = workspace.resolve()
     cand_root = cand_wt.resolve()
-    ws_cached = _git_ls_files_set(ws, ("--cached",))
     live_paths = _git_ls_files_set(ws, ("--cached", "--others", "--exclude-standard"))
     cand_cached = _git_ls_files_set(cand_root, ("--cached",))
-    if ws_cached is None or live_paths is None or cand_cached is None:
+    if live_paths is None or cand_cached is None:
         return False
 
     # Sanitize HEAD symlinks before any overlay write so tracked directory symlinks cannot be traversed.
@@ -361,8 +443,8 @@ def _sync_candidate_worktree(workspace: Path, cand_wt: Path) -> bool:
         if src.is_symlink():
             if dst.exists() or dst.is_symlink():
                 _unlink_or_rmtree(dst)
-            resolved = src.resolve()
-            if resolved.is_relative_to(ws):
+            resolved = _safe_resolve(src)
+            if resolved is not None and resolved.is_relative_to(ws):
                 rel_ws = resolved.relative_to(ws)
                 if not _is_dep_rel(rel_ws):
                     target_in_cand = cand_root / rel_ws
@@ -378,28 +460,8 @@ def _sync_candidate_worktree(workspace: Path, cand_wt: Path) -> bool:
 
     _sanitize_worktree_symlinks(ws, cand_root)
 
-    # Synchronize cand_wt's isolated Git index with live workspace's staged deletions and additions.
-    removed_from_index = sorted(cand_cached - ws_cached)
-    for start in range(0, len(removed_from_index), 500):
-        batch = removed_from_index[start : start + 500]
-        subprocess.run(
-            ["git", "rm", "--cached", "--quiet", "--ignore-unmatch", "-f", "--", *batch],
-            cwd=cand_root,
-            capture_output=True,
-            check=False,
-        )
-    added_to_index = sorted(
-        p for p in (ws_cached - cand_cached) if (cand_root / p).exists() or (cand_root / p).is_symlink()
-    )
-    for start in range(0, len(added_to_index), 500):
-        batch = added_to_index[start : start + 500]
-        subprocess.run(
-            ["git", "add", "-f", "--", *batch],
-            cwd=cand_root,
-            capture_output=True,
-            check=False,
-        )
-    return True
+    # Replicate workspace's exact Git index (staged blobs, modes, additions, deletions) into cand_wt.
+    return _sync_candidate_index(ws, cand_root)
 
 
 def _merge_dep_dir(src_dir: Path, dst_dir: Path) -> None:

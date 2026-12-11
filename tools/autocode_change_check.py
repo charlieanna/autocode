@@ -513,8 +513,11 @@ def check(
         (evidence / change_review.DIFF_FILE).write_text(first["diff"], encoding="utf-8")
         written = proof.stamps(workspace, changes)
         diff_info = verify_plan.classify_diff(changes)
+        all_guard_cmds = tuple(plan_ctx.get("guard_commands") or ()) if plan_ctx else ()
+        named_guards = tuple(plan_ctx.get("guards") or ()) if plan_ctx else ()
+        has_plan_guards = bool(plan_ctx and (all_guard_cmds or named_guards or plan_ctx.get("guard_only")))
         doc_only = diff_info["kind"] == "docs_only" and test_command_given is None
-        if doc_only:
+        if doc_only and not has_plan_guards:
             report = {
                 "base": base_commit,
                 "changed_files": sorted(changes),
@@ -533,19 +536,22 @@ def check(
                 "doc_only": True,
             }
         else:
-            python = proof.python_for(workspace)
-            detect_in = lambda directory: proof.detect_framework(directory, python=python)  # noqa: E731
-            framework = detect_in(workspace)
-            active_paths = [path for path, st in changes.items() if st != "deleted"]
-            changed_test_paths = [path for path in active_paths if proof.is_test_path(path)]
-            if changed_test_paths and (
-                nested := proof.package_scope.for_tests(workspace, framework, changed_test_paths, detect_in)
-            ):
-                framework = nested
-            elif framework is None and active_paths:
-                framework = proof.package_scope.enclosing(workspace, active_paths, detect_in, runs=bool)
-            command, source = test_command(workspace, test_command_given, framework)
-            all_guard_cmds = tuple(plan_ctx.get("guard_commands") or ()) if plan_ctx else ()
+            if doc_only and all_guard_cmds and not named_guards:
+                framework = None
+                command, source = None, None
+            else:
+                python = proof.python_for(workspace)
+                detect_in = lambda directory: proof.detect_framework(directory, python=python)  # noqa: E731
+                framework = detect_in(workspace)
+                active_paths = [path for path, st in changes.items() if st != "deleted"]
+                changed_test_paths = [path for path in active_paths if proof.is_test_path(path)]
+                if changed_test_paths and (
+                    nested := proof.package_scope.for_tests(workspace, framework, changed_test_paths, detect_in)
+                ):
+                    framework = nested
+                elif framework is None and active_paths:
+                    framework = proof.package_scope.enclosing(workspace, active_paths, detect_in, runs=bool)
+                command, source = test_command(workspace, test_command_given, framework)
             if command is None and plan_ctx and all_guard_cmds:
                 # Route ALL plan guard commands through sanitized detached worktrees (never legacy make_tree).
                 command, source = all_guard_cmds[0], "plan guard"

@@ -1164,6 +1164,214 @@ class VerifyPlanAndFileTypeTests(unittest.TestCase):
         self.assertEqual(1, code_del)
         self.assertTrue(any("TestSmallOrderPaysFee" in t for t in json.loads(out_del)["lost_tests"]))
 
+    def test_verify_plan_docs_only_diff_still_runs_approved_command_and_named_guards(self):
+        """Run #12 P1-A: docs-only diffs must still execute approved `guard: run ...` and named `guard:` criteria."""
+        repo = self.tmp / "docs-guard-repo"
+        (repo / "docs").mkdir(parents=True)
+        (repo / "tests").mkdir(parents=True)
+        (repo / "docs" / "guide.md").write_text("# Guide\nREQUIRED_HEADER\n", encoding="utf-8")
+        (repo / "tests" / "check_docs.sh").write_text(
+            "#!/bin/sh\ngrep -q 'REQUIRED_HEADER' docs/guide.md\n", encoding="utf-8"
+        )
+        (repo / "tests" / "test_docs_contract.py").write_text(
+            "from pathlib import Path\nimport unittest\n\n"
+            "class DocsContractTests(unittest.TestCase):\n"
+            "    def test_doc_contract(self):\n"
+            "        self.assertIn('REQUIRED_HEADER', Path('docs/guide.md').read_text(encoding='utf-8'))\n",
+            encoding="utf-8",
+        )
+        _git(repo, "init", "-q")
+        _git(repo, "add", "-A")
+        _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base")
+        base_sha = _git(repo, "rev-parse", "HEAD")
+
+        # 1. Approved plan with `guard: run sh tests/check_docs.sh` on a docs-only diff.
+        cmd_contract = fixture_body()
+        cmd_contract["intended_outcome"] = "Update docs/guide.md while preserving REQUIRED_HEADER."
+        cmd_contract["acceptance_criteria"] = [
+            {
+                "id": "AC1",
+                "criterion": "Docs guard stays green",
+                "verification_method": "guard: run `sh tests/check_docs.sh`",
+                "human_review": False,
+            }
+        ]
+        cmd_contract["milestones"][0]["acceptance_criteria"] = ["AC1"]
+        cmd_contract["milestones"][0]["affected_paths"] = ["docs/guide.md"]
+        if isinstance(cmd_contract.get("initial_task"), dict):
+            cmd_contract["initial_task"]["affected_paths"] = ["docs/guide.md"]
+        cmd_run = self.tmp / "docs-cmd-guard-run"
+        _make_approved_run(
+            cmd_run, cmd_contract, workspace=repo, approved=True, base_commit=base_sha, origin="user_cli_edit"
+        )
+
+        # Breaking the docs guard on a pure .md diff must fail closed (exit 1, defects >= 1)!
+        (repo / "docs" / "guide.md").write_text("# Guide\nBROKEN\n", encoding="utf-8")
+        code_bad, out_bad, _ = _run_verify_cli(repo, "--plan", str(cmd_run), "--no-review", "--json")
+        rep_bad = json.loads(out_bad)
+        self.assertEqual(1, code_bad, rep_bad)
+        self.assertGreaterEqual(rep_bad["defects"], 1)
+        self.assertEqual("defects", rep_bad["test_outcome"])
+        self.assertTrue(any("sh tests/check_docs.sh" in f for f in rep_bad["other_failures"]), rep_bad)
+
+        # Preserving the docs guard on a pure .md diff runs the plan guard and succeeds!
+        (repo / "docs" / "guide.md").write_text("# Guide\nREQUIRED_HEADER\nMore prose.\n", encoding="utf-8")
+        code_ok, out_ok, _ = _run_verify_cli(repo, "--plan", str(cmd_run), "--no-review", "--json")
+        rep_ok = json.loads(out_ok)
+        self.assertEqual(0, code_ok, rep_ok)
+        self.assertEqual(0, rep_ok["defects"])
+        self.assertEqual("sh tests/check_docs.sh", rep_ok["test_command"])
+        self.assertEqual("plan guard", rep_ok["test_command_source"])
+        self.assertEqual(["sh tests/check_docs.sh"], rep_ok["preserved_by"])
+        self.assertFalse(rep_ok["untested"])
+        self.assertEqual("shown", rep_ok["test_outcome"])
+
+        # 2. Approved plan with named `guard: test_doc_contract` on a docs-only diff.
+        named_contract = fixture_body()
+        named_contract["intended_outcome"] = "Update docs/guide.md while keeping test_doc_contract green."
+        named_contract["acceptance_criteria"] = [
+            {
+                "id": "AC1",
+                "criterion": "Named unit test guard stays green",
+                "verification_method": "guard: test_doc_contract",
+                "human_review": False,
+            }
+        ]
+        named_contract["milestones"][0]["acceptance_criteria"] = ["AC1"]
+        named_contract["milestones"][0]["affected_paths"] = ["docs/guide.md"]
+        if isinstance(named_contract.get("initial_task"), dict):
+            named_contract["initial_task"]["affected_paths"] = ["docs/guide.md"]
+        named_run = self.tmp / "docs-named-guard-run"
+        _make_approved_run(
+            named_run, named_contract, workspace=repo, approved=True, base_commit=base_sha, origin="user_cli_edit"
+        )
+
+        (repo / "docs" / "guide.md").write_text("# Guide\nMISSING\n", encoding="utf-8")
+        code_nbad, out_nbad, _ = _run_verify_cli(repo, "--plan", str(named_run), "--no-review", "--json")
+        rep_nbad = json.loads(out_nbad)
+        self.assertEqual(1, code_nbad, rep_nbad)
+        self.assertGreaterEqual(rep_nbad["defects"], 1)
+
+        (repo / "docs" / "guide.md").write_text("# Guide\nREQUIRED_HEADER\nUpdated.\n", encoding="utf-8")
+        code_nok, out_nok, _ = _run_verify_cli(repo, "--plan", str(named_run), "--no-review", "--json")
+        rep_nok = json.loads(out_nok)
+        self.assertEqual(0, code_nok, rep_nok)
+        self.assertTrue(any("test_doc_contract" in t for t in rep_nok.get("preserved_by") or ()), rep_nok)
+        self.assertFalse(rep_nok["untested"])
+        self.assertEqual("shown", rep_nok["test_outcome"])
+
+        # 3. Docs-only diff with an approved plan that has NO guards still takes doc_only no-op.
+        no_guard_contract = fixture_body()
+        no_guard_contract["intended_outcome"] = "Pure prose update."
+        no_guard_contract["acceptance_criteria"] = [
+            {
+                "id": "AC1",
+                "criterion": "Prose is accurate",
+                "verification_method": "review: docs prose check",
+                "human_review": True,
+            }
+        ]
+        no_guard_contract["milestones"][0]["acceptance_criteria"] = ["AC1"]
+        no_guard_contract["milestones"][0]["affected_paths"] = ["docs/guide.md"]
+        if isinstance(no_guard_contract.get("initial_task"), dict):
+            no_guard_contract["initial_task"]["affected_paths"] = ["docs/guide.md"]
+        no_guard_run = self.tmp / "docs-no-guard-run"
+        _make_approved_run(
+            no_guard_run, no_guard_contract, workspace=repo, approved=True, base_commit=base_sha, origin="user_cli_edit"
+        )
+        code_ng, out_ng, _ = _run_verify_cli(repo, "--plan", str(no_guard_run), "--no-review", "--json")
+        rep_ng = json.loads(out_ng)
+        self.assertEqual(0, code_ng, rep_ng)
+        self.assertTrue(rep_ng.get("doc_only"))
+        self.assertIsNone(rep_ng["test_command"])
+        self.assertEqual("not_applicable", rep_ng["test_outcome"])
+
+    def test_run_guard_commands_index_staged_content_fidelity_and_fail_closed(self):
+        """Run #12 P1-B: cand_wt replicates exact staged blobs (MM/AM/AD/D), excludes unsafe staged symlinks, and fails closed on index error."""
+        import os as _os
+        from unittest import mock
+
+        from tools import autocode_verify_plan as vp
+
+        repo = self.tmp / "guard-index-fidelity-repo"
+        repo.mkdir()
+        (repo / "tracked.txt").write_text("base\n", encoding="utf-8")
+        (repo / "deleted.txt").write_text("gone\n", encoding="utf-8")
+        (repo / "safe_target.txt").write_text("target\n", encoding="utf-8")
+        _os.symlink("safe_target.txt", repo / "safe_link")
+        _git(repo, "init", "-q")
+        _git(repo, "add", "-A")
+        _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base")
+        base_sha = _git(repo, "rev-parse", "HEAD")
+
+        # Create partially staged workspace: MM, AM, AD, D, safe staged symlink, and unsafe staged symlink.
+        (repo / "tracked.txt").write_text("staged-bad\n", encoding="utf-8")
+        _git(repo, "add", "tracked.txt")
+        (repo / "tracked.txt").write_text("working-ok\n", encoding="utf-8")  # MM
+
+        (repo / "added_mod.txt").write_text("staged-v1\n", encoding="utf-8")
+        _git(repo, "add", "added_mod.txt")
+        (repo / "added_mod.txt").write_text("working-v2\n", encoding="utf-8")  # AM
+
+        (repo / "added_del.txt").write_text("staged-only\n", encoding="utf-8")
+        _git(repo, "add", "added_del.txt")
+        (repo / "added_del.txt").unlink()  # AD
+
+        _git(repo, "rm", "-q", "deleted.txt")  # D
+
+        _os.symlink("venv/bin/tool", repo / "unsafe_dep_link")
+        _git(repo, "add", "unsafe_dep_link")
+
+        # Guard checking tracked.txt staged blob == base MUST fail on candidate (catches MM staged blob, not stale HEAD!).
+        pres, miss = vp.run_guard_commands(
+            repo,
+            base_sha,
+            (
+                'test "$(git show :tracked.txt)" = "base"',
+                "git ls-files --error-unmatch safe_link",
+                "git ls-files --error-unmatch deleted.txt",
+            ),
+        )
+        self.assertIn("git ls-files --error-unmatch safe_link", pres)
+        self.assertTrue(any('test "$(git show :tracked.txt)" = "base"' in m for m in miss), (pres, miss))
+        self.assertTrue(any("git ls-files --error-unmatch deleted.txt" in m for m in miss), (pres, miss))
+
+        # Verify exact MM/AM/AD/D index vs working-tree separation and unsafe staged symlink exclusion inside cand_wt!
+        cand_wt = self.tmp / "direct-cand-wt"
+        _git(repo, "worktree", "add", "--detach", "--quiet", str(cand_wt), "HEAD")
+        try:
+            self.assertTrue(vp._sync_candidate_worktree(repo, cand_wt))
+            self.assertEqual("staged-bad", _git(cand_wt, "show", ":tracked.txt"))
+            self.assertEqual("working-ok\n", (cand_wt / "tracked.txt").read_text(encoding="utf-8"))
+            self.assertEqual("staged-v1", _git(cand_wt, "show", ":added_mod.txt"))
+            self.assertEqual("working-v2\n", (cand_wt / "added_mod.txt").read_text(encoding="utf-8"))
+            self.assertEqual("staged-only", _git(cand_wt, "show", ":added_del.txt"))
+            self.assertFalse((cand_wt / "added_del.txt").exists())
+            self.assertEqual("safe_target.txt", _git(cand_wt, "show", ":safe_link"))
+            chk_del = subprocess.run(
+                ["git", "ls-files", "--error-unmatch", "deleted.txt"], cwd=cand_wt, capture_output=True, check=False
+            )
+            self.assertNotEqual(0, chk_del.returncode)
+            chk_unsafe = subprocess.run(
+                ["git", "ls-files", "--error-unmatch", "unsafe_dep_link"], cwd=cand_wt, capture_output=True, check=False
+            )
+            self.assertNotEqual(0, chk_unsafe.returncode)
+        finally:
+            _git(repo, "worktree", "remove", "--force", str(cand_wt))
+
+        # Fail closed when index update returns nonzero exit status.
+        real_run = subprocess.run
+
+        def failing_update_index(cmd, *args, **kwargs):
+            if isinstance(cmd, list) and cmd[:2] == ["git", "update-index"]:
+                return subprocess.CompletedProcess(cmd, 1, b"", b"simulated index error")
+            return real_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(vp.subprocess, "run", side_effect=failing_update_index):
+            pres_err, miss_err = vp.run_guard_commands(repo, base_sha, ("true",))
+        self.assertEqual([], pres_err)
+        self.assertTrue(any("could not sync candidate scratch worktree" in m for m in miss_err), miss_err)
+
     def test_verify_plan_unresolvable_saved_base_commit_fails_closed(self):
         """Regression test for PR #4611 Bug #8: missing saved plan base_commit must raise CheckError, not fall back to HEAD."""
         bad_base_run = self.tmp / "bad-base-run"
