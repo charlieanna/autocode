@@ -38,6 +38,29 @@ from .plan import (
 
 _FENCED_RE = re.compile(r"\A```[A-Za-z0-9_-]*\s*\n(.*?)\n```\Z", re.DOTALL)
 
+_MAX_PROMPT_TEST_IDS = 50
+_MAX_PROMPT_PASS_TO_PASS_IDS = 25
+_MAX_PROMPT_ITEM_CHARS = 240
+_MAX_PROMPT_DETAIL_CHARS = 400
+_MAX_PROMPT_DOC_FILES = 50
+_MAX_PROMPT_NOTES = 25
+_MAX_PROMPT_REPAIR_ITEMS = 40
+_MAX_PROMPT_REPAIR_ITEM_CHARS = 800
+_MAX_VERIFIER_DIFF_CHARS = 32_000
+
+
+def _truncate_prompt_text(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    if limit <= 16:
+        return text[:limit]
+    return text[: limit - 15] + "... [truncated]"
+
+
+def _bounded_prompt_list(items: Sequence[str], *, max_items: int, max_item_chars: int) -> list[str]:
+    return [_truncate_prompt_text(item, max_item_chars) for item in items[:max_items]]
+
+
 ARCHITECT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
@@ -392,9 +415,19 @@ def build_builder_prompt(
             + "\n".join(f"- {s.file}::{s.test} ({s.reason})" for s in plan.supersedes)
         )
     if repair_feedback:
+        shown_feedback = _bounded_prompt_list(
+            repair_feedback,
+            max_items=_MAX_PROMPT_REPAIR_ITEMS,
+            max_item_chars=_MAX_PROMPT_REPAIR_ITEM_CHARS,
+        )
+        feedback_lines = [f"- {item}" for item in shown_feedback]
+        if len(repair_feedback) > _MAX_PROMPT_REPAIR_ITEMS:
+            feedback_lines.append(
+                f"- ... ({len(repair_feedback) - _MAX_PROMPT_REPAIR_ITEMS} additional feedback items omitted)"
+            )
         parts.append(
             "REPAIR FEEDBACK FROM DETERMINISTIC PROOF / INDEPENDENT VERIFIER (fix ALL items below):\n"
-            + "\n".join(f"- {item}" for item in repair_feedback)
+            + "\n".join(feedback_lines)
         )
     parts.append("Summarize your edits and test run concisely when finished.")
     return "\n\n".join(parts) + "\n"
@@ -424,13 +457,15 @@ def build_verifier_prompt(
             "path": g.path,
             "blob_sha256": g.blob_sha256,
             "line": g.line,
-            "detail": g.detail,
+            "detail": _truncate_prompt_text(g.detail, _MAX_PROMPT_DETAIL_CHARS),
         }
         for g in proof_verdict.gap_map.gaps
     ]
     diff_excerpt = diff_summary.unified_diff
-    if len(diff_excerpt) > 32_000:
-        diff_excerpt = diff_excerpt[:32_000] + "\n... [diff truncated; inspect repository files directly] ...\n"
+    if len(diff_excerpt) > _MAX_VERIFIER_DIFF_CHARS:
+        diff_excerpt = (
+            diff_excerpt[:_MAX_VERIFIER_DIFF_CHARS] + "\n... [diff truncated; inspect repository files directly] ...\n"
+        )
     parts = [
         "You are AutoCode's independent Verifier/QA (STRICTLY READ-ONLY).",
         "Do NOT create, modify, or delete any repository files.",
@@ -443,13 +478,37 @@ def build_verifier_prompt(
                 "diff_kind": proof_verdict.diff_kind,
                 "coverage_status": coverage_status,
                 "mutation_status": mutation_status,
-                "fail_to_pass": list(proof_verdict.fail_to_pass),
-                "pass_to_pass": list(proof_verdict.pass_to_pass),
-                "superseded_matched": list(proof_verdict.superseded_matched),
+                "fail_to_pass_count": len(proof_verdict.fail_to_pass),
+                "fail_to_pass": _bounded_prompt_list(
+                    proof_verdict.fail_to_pass,
+                    max_items=_MAX_PROMPT_TEST_IDS,
+                    max_item_chars=_MAX_PROMPT_ITEM_CHARS,
+                ),
+                "pass_to_pass_count": len(proof_verdict.pass_to_pass),
+                "pass_to_pass": _bounded_prompt_list(
+                    proof_verdict.pass_to_pass,
+                    max_items=_MAX_PROMPT_PASS_TO_PASS_IDS,
+                    max_item_chars=_MAX_PROMPT_ITEM_CHARS,
+                ),
+                "superseded_matched_count": len(proof_verdict.superseded_matched),
+                "superseded_matched": _bounded_prompt_list(
+                    proof_verdict.superseded_matched,
+                    max_items=_MAX_PROMPT_TEST_IDS,
+                    max_item_chars=_MAX_PROMPT_ITEM_CHARS,
+                ),
                 "mutants_killed": proof_verdict.gap_map.killed_count,
                 "mutants_survived": proof_verdict.gap_map.survived_count,
-                "doc_files": list(proof_verdict.doc_files),
-                "notes": list(proof_verdict.notes),
+                "doc_files_count": len(proof_verdict.doc_files),
+                "doc_files": _bounded_prompt_list(
+                    proof_verdict.doc_files,
+                    max_items=_MAX_PROMPT_DOC_FILES,
+                    max_item_chars=_MAX_PROMPT_ITEM_CHARS,
+                ),
+                "notes": _bounded_prompt_list(
+                    proof_verdict.notes,
+                    max_items=_MAX_PROMPT_NOTES,
+                    max_item_chars=_MAX_PROMPT_DETAIL_CHARS,
+                ),
             },
             indent=2,
         ),
@@ -459,9 +518,14 @@ def build_verifier_prompt(
         f"GIT DIFF:\n{diff_excerpt}",
     ]
     if repair_round > 0:
+        bounded_prior = _bounded_prompt_list(
+            prior_findings,
+            max_items=_MAX_PROMPT_REPAIR_ITEMS,
+            max_item_chars=_MAX_PROMPT_REPAIR_ITEM_CHARS,
+        )
         prior_block = (
-            "\n".join(f"- {item}" for item in prior_findings)
-            if prior_findings
+            "\n".join(f"- {item}" for item in bounded_prior)
+            if bounded_prior
             else "- (See earlier proof/repair edits in the diff above.)"
         )
         parts.append(

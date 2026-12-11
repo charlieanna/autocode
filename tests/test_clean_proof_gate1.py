@@ -109,9 +109,19 @@ class Gate1SetupSweepParityTests(unittest.TestCase):
             tmp = Path(tmp_str)
             repos: list[dict[str, object]] = []
 
-            py_bin = shutil.which("python3") or sys.executable
+            test_env = {
+                **os.environ,
+                "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ.get('PATH', '')}",
+                "PYTHONNOUSERSITE": "1",
+            }
             has_coverage = (
-                subprocess.run([py_bin, "-c", "import coverage"], capture_output=True, check=False).returncode == 0
+                subprocess.run(
+                    [sys.executable, "-I", "-c", "import coverage"],
+                    env=test_env,
+                    capture_output=True,
+                    check=False,
+                ).returncode
+                == 0
             )
             py_uri, py_sha = _make_git_repo(
                 tmp,
@@ -304,6 +314,7 @@ class Gate1SetupSweepParityTests(unittest.TestCase):
                     str(legacy_out),
                 ],
                 cwd=REPO_ROOT,
+                env=test_env,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -312,7 +323,7 @@ class Gate1SetupSweepParityTests(unittest.TestCase):
 
             # 2. Candidate run on clean-core src/autocode with poisoned PYTHONPATH=tools/ + parity gate!
             clean_out = tmp / "clean-out"
-            poison_env = {**os.environ, "PYTHONPATH": str(TOOLS_DIR.resolve())}
+            poison_env = {**test_env, "PYTHONPATH": str(TOOLS_DIR.resolve())}
             cand_proc = subprocess.run(
                 [
                     sys.executable,

@@ -90,6 +90,13 @@ def judge(
     return rows, sorted(unrepeated)
 
 
+_MAX_NARROW_CMD_CHARS = 8_192
+
+
+def _bounded_narrow(cmd: str) -> str | None:
+    return cmd if len(cmd) <= _MAX_NARROW_CMD_CHARS else None
+
+
 def narrow(
     framework_name: str,
     command: str,
@@ -125,14 +132,14 @@ def narrow(
                 idx += 1
             for sel in selectors:
                 filtered.extend(["-k", sel])
-            return shlex.join(filtered)
-        return shlex.join([words[0], "-m", "unittest", "-v", *selectors])
+            return _bounded_narrow(shlex.join(filtered))
+        return _bounded_narrow(shlex.join([words[0], "-m", "unittest", "-v", *selectors]))
 
     if framework_name == "pytest":
         names = sorted({tid.rsplit("::", 1)[-1].split("[", 1)[0] for tid in test_ids})
         if not names:
             return None
-        return shlex.join([*words, "-k", " or ".join(names)])
+        return _bounded_narrow(shlex.join([*words, "-k", " or ".join(names)]))
 
     if framework_name == "go":
         if any(w == "-run" or w.startswith("-run=") for w in words):
@@ -143,7 +150,7 @@ def narrow(
         if not tops or not all(_GO_TEST_NAME_RE.fullmatch(name) for name in tops):
             return None
         pattern = "^(" + "|".join(tops) + ")$"
-        return shlex.join([words[0], words[1], "-run", pattern, *words[2:]])
+        return _bounded_narrow(shlex.join([words[0], words[1], "-run", pattern, *words[2:]]))
 
     if framework_name == "node":
         if any(w == "--test-name-pattern" or w.startswith("--test-name-pattern=") for w in words):
@@ -154,8 +161,8 @@ def narrow(
         pattern_arg = f"--test-name-pattern={'|'.join(names)}"
         if "--test" in words:
             idx = words.index("--test") + 1
-            return shlex.join([*words[:idx], pattern_arg, *words[idx:]])
-        return shlex.join([*words, pattern_arg])
+            return _bounded_narrow(shlex.join([*words[:idx], pattern_arg, *words[idx:]]))
+        return _bounded_narrow(shlex.join([*words, pattern_arg]))
 
     if framework_name in ("vitest", "jest", "mocha"):
         filter_flag = "--grep" if framework_name == "mocha" else "-t"
@@ -167,7 +174,7 @@ def narrow(
         escaped = sorted({_JS_REGEX_META_RE.sub(r"\\\1", name.replace(" > ", " ")) for name in raw_names if name})
         if not escaped:
             return None
-        return shlex.join([*words, *missing_files, filter_flag, "|".join(escaped)])
+        return _bounded_narrow(shlex.join([*words, *missing_files, filter_flag, "|".join(escaped)]))
 
     if framework_name == "cargo":
         if "--" in words:
@@ -176,7 +183,7 @@ def narrow(
         if not names or any(not n or n.startswith("[") for n in names):
             return None
         exact = [] if any(tid.startswith("Doc-tests ") for tid in test_ids) else ["--exact"]
-        return shlex.join([*words, "--", *exact, *names])
+        return _bounded_narrow(shlex.join([*words, "--", *exact, *names]))
 
     if framework_name == "rspec":
         names = sorted({tid.partition("::")[2] if "::" in tid else tid for tid in test_ids})
@@ -185,12 +192,12 @@ def narrow(
         extra: list[str] = []
         for name in names:
             extra.extend(["--example", name])
-        return shlex.join([*words, *extra])
+        return _bounded_narrow(shlex.join([*words, *extra]))
 
     if framework_name == "minitest":
         methods = sorted({re.escape(tid.rsplit("#", 1)[-1]) for tid in test_ids if "#" in tid})
         if not methods:
             return None
-        return shlex.join([*words, "--", f"--name=/^({'|'.join(methods)})$/"])
+        return _bounded_narrow(shlex.join([*words, "--", f"--name=/^({'|'.join(methods)})$/"]))
 
     return None

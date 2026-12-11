@@ -31,6 +31,18 @@ VerifiedDiffKind = Literal["code", "docs_only", "mixed"]
 
 _PLAN_TOKEN_RE = re.compile(r"^r[1-9]\d*:[0-9a-f]{64}$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_MAX_RECEIPT_TEST_IDS = 100
+_MAX_RECEIPT_TEST_ID_CHARS = 240
+
+
+def _bound_receipt_ids(items: Sequence[str]) -> tuple[str, ...]:
+    out: list[str] = []
+    for item in items[:_MAX_RECEIPT_TEST_IDS]:
+        if len(item) > _MAX_RECEIPT_TEST_ID_CHARS:
+            out.append(item[: _MAX_RECEIPT_TEST_ID_CHARS - 3] + "...")
+        else:
+            out.append(item)
+    return tuple(out)
 
 
 class ReceiptError(WorktreeError):
@@ -73,6 +85,9 @@ class PRReceipt:
     usage_by_role: Mapping[str, Mapping[str, int | float | None]]
     waived_gaps: tuple[GapWaiver, ...] = ()
     verified_workspace: str = ""
+    fail_to_pass_count: int = 0
+    pass_to_pass_count: int = 0
+    superseded_matched_count: int = 0
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -196,9 +211,9 @@ def build_pr_receipt(
         source_tree_sha256=source_tree_sha256.strip().lower(),
         proof_status=proof_status,
         diff_kind=diff_kind,
-        fail_to_pass=proof_verdict.fail_to_pass,
-        pass_to_pass=proof_verdict.pass_to_pass,
-        superseded_matched=proof_verdict.superseded_matched,
+        fail_to_pass=_bound_receipt_ids(proof_verdict.fail_to_pass),
+        pass_to_pass=_bound_receipt_ids(proof_verdict.pass_to_pass),
+        superseded_matched=_bound_receipt_ids(proof_verdict.superseded_matched),
         mutants_killed=proof_verdict.gap_map.killed_count,
         mutants_survived=proof_verdict.gap_map.survived_count,
         verifier_backend=verifier_backend.strip(),
@@ -209,6 +224,9 @@ def build_pr_receipt(
         usage_by_role={role: dict(stats) for role, stats in (usage_by_role or {}).items()},
         waived_gaps=validated_waivers,
         verified_workspace=str(Path(workspace).resolve()),
+        fail_to_pass_count=len(proof_verdict.fail_to_pass),
+        pass_to_pass_count=len(proof_verdict.pass_to_pass),
+        superseded_matched_count=len(proof_verdict.superseded_matched),
     )
 
 
@@ -242,16 +260,25 @@ def render_pr_markdown(receipt: PRReceipt, *, title: str = "", summary: str = ""
     )
 
     if receipt.fail_to_pass:
-        lines.append("### Fail-to-Pass Proving Tests")
+        f2p_total = max(receipt.fail_to_pass_count, len(receipt.fail_to_pass))
+        lines.append(f"### Fail-to-Pass Proving Tests ({f2p_total})")
         lines.extend(f"- `{tid}`" for tid in receipt.fail_to_pass[:25])
+        if f2p_total > 25:
+            lines.append(f"- ... ({f2p_total - 25} more)")
         lines.append("")
     if receipt.pass_to_pass:
-        lines.append("### Guard / Pass-to-Pass Tests")
+        p2p_total = max(receipt.pass_to_pass_count, len(receipt.pass_to_pass))
+        lines.append(f"### Guard / Pass-to-Pass Tests ({p2p_total})")
         lines.extend(f"- `{tid}`" for tid in receipt.pass_to_pass[:25])
+        if p2p_total > 25:
+            lines.append(f"- ... ({p2p_total - 25} more)")
         lines.append("")
     if receipt.superseded_matched:
-        lines.append("### Approved Superseded Tests")
+        sup_total = max(receipt.superseded_matched_count, len(receipt.superseded_matched))
+        lines.append(f"### Approved Superseded Tests ({sup_total})")
         lines.extend(f"- `{tid}`" for tid in receipt.superseded_matched[:25])
+        if sup_total > 25:
+            lines.append(f"- ... ({sup_total - 25} more)")
         lines.append("")
     if receipt.changed_files:
         lines.append(f"### Changed Files ({len(receipt.changed_files)})")

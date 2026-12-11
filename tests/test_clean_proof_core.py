@@ -2239,6 +2239,48 @@ class AuditFindings6To9Tests(unittest.TestCase):
                 parsed_abbrev["collection_diagnostics"]["unittest.loader._FailedTest.test_mod"],
             )
 
+    def test_large_suite_judgment_is_linear_and_narrow_bounds_command_length(self) -> None:
+        """25k-test suites must judge in linear time (no O(N^2)) and narrow() must avoid ARG_MAX overflow."""
+        p = _proof()
+        n = 25_000
+        orig_tests = tuple(f"github.com/org/repo/pkg::TestSuite/case_{i:05d}" for i in range(n))
+        new_test = "github.com/org/repo/pkg::TestFixRegression"
+        eb = p.CommandReceipt("go test -json ./...", 0, results=p.SuiteResults(passed=orig_tests, complete=True))
+        cb = p.CommandReceipt("go test -json ./...", 0, results=p.SuiteResults(passed=orig_tests, complete=True))
+        cand = p.CommandReceipt(
+            "go test -json ./...", 0, results=p.SuiteResults(passed=(*orig_tests, new_test), complete=True)
+        )
+        bc = p.CommandReceipt(
+            "go test -json ./...",
+            1,
+            results=p.SuiteResults(passed=orig_tests, failed=(new_test,), complete=True),
+        )
+        t0 = time.monotonic()
+        verdict = p.judge_proof(
+            changes={"pkg/fix.go": "modified", "pkg/fix_test.go": "modified"},
+            candidate_receipt=cand,
+            base_with_candidate_tests_receipt=bc,
+            effective_base_receipt=eb,
+            candidate_with_base_tests_receipt=cb,
+        )
+        elapsed = time.monotonic() - t0
+        self.assertEqual("PASS", verdict.status, verdict.failures)
+        self.assertEqual((new_test,), verdict.fail_to_pass)
+        self.assertEqual(n, len(verdict.pass_to_pass))
+        # O(N^2) took tens of seconds on 25k tests; O(N log N) completes in < 2s (typically ~0.05s).
+        self.assertLess(elapsed, 5.0, f"judge_proof took {elapsed:.2f}s on {n} tests (expected linear time)")
+
+        # proof_stability.narrow() must fall back to None when selector list would produce an oversized CLI command.
+        huge_pytest = [f"tests/test_big.py::test_case_{i:04d}_{'x' * 20}" for i in range(500)]
+        huge_go = [f"example.com/mod::TestCase{i:04d}LongName" for i in range(600)]
+        huge_vitest = [f"tests/big.test.ts::suite > case {i:04d} {'y' * 20}" for i in range(400)]
+        self.assertIsNone(p.proof_stability.narrow("pytest", "pytest", huge_pytest))
+        self.assertIsNone(p.proof_stability.narrow("go", "go test ./...", huge_go))
+        self.assertIsNone(p.proof_stability.narrow("vitest", "npx vitest run", huge_vitest))
+        # Normal small proving-test sets still narrow cleanly.
+        self.assertIsNotNone(p.proof_stability.narrow("pytest", "pytest", huge_pytest[:3]))
+        self.assertIsNotNone(p.proof_stability.narrow("go", "go test ./...", huge_go[:3]))
+
 
 if __name__ == "__main__":
     unittest.main()

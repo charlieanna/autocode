@@ -1608,6 +1608,79 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
             self.assertEqual("worktree_error", s_p2b_done.stop_reason)
             self.assertEqual("STOPPED", lp.StateStore(p2b_dir).load().status)
 
+    def test_large_suite_prompts_stay_bounded_and_preserve_all_gaps(self) -> None:
+        """Real repos with 67k+ tests (e.g. expr-lang/expr) must never overflow Verifier/Builder prompt size."""
+        lp = _lp()
+        pf = importlib.import_module("autocode.proof")
+        wt = _wt()
+
+        long_p2p = tuple(f"github.com/expr-lang/expr/ast::TestEval/case_{i:05d}_{'x' * 60}" for i in range(70_000))
+        long_f2p = tuple(f"github.com/expr-lang/expr/opt::TestFix/sub_{i:04d}_{'y' * 300}" for i in range(500))
+        gap_sha = "a" * 64
+        gaps = tuple(
+            pf.GapItem(
+                gap_id=f"gap-{i:02d}",
+                kind="surviving_mutant",
+                path="opt/pass.go",
+                blob_sha256=gap_sha,
+                line=10 + i,
+                detail="huge mutant detail " + ("z" * 1000),
+            )
+            for i in range(8)
+        )
+        verdict = pf.ProofVerdict(
+            status="PASS",
+            diff_kind="code",
+            guard_only=False,
+            fail_to_pass=long_f2p,
+            pass_to_pass=long_p2p,
+            superseded_matched=tuple(f"pkg::TestOld_{i}" for i in range(200)),
+            doc_files=tuple(f"docs/f{i}.md" for i in range(200)),
+            notes=tuple("note " + ("n" * 600) for _ in range(100)),
+            gap_map=pf.SurvivingMutantMap(gaps=gaps, killed_count=12, survived_count=len(gaps)),
+        )
+        plan = lp.CanonicalPlan(
+            revision=1,
+            summary="Fix predicate optimizer",
+            milestones=(lp.PlanMilestone("M1", "Fix", "Implement structural compare"),),
+        )
+        diff = wt.DiffSummary(
+            base_commit="1" * 40,
+            added=(),
+            modified=("opt/pass.go",),
+            deleted=(),
+            unified_diff="+" + ("d" * 60_000),
+        )
+        v_prompt = lp.build_verifier_prompt(
+            "Fix predicate optimizer",
+            plan,
+            diff,
+            verdict,
+            repair_round=1,
+            prior_findings=[f"finding {i}: " + ("f" * 1500) for i in range(100)],
+        )
+        # Must stay vastly below Codex's 1,048,576-char turn limit even when every section saturates
+        # (70k tests used to produce >5.5M chars!).
+        self.assertLess(len(v_prompt), 120_000)
+        self.assertIn('"pass_to_pass_count": 70000', v_prompt)
+        self.assertIn('"fail_to_pass_count": 500', v_prompt)
+        self.assertIn('"superseded_matched_count": 200', v_prompt)
+        self.assertIn('"doc_files_count": 200', v_prompt)
+        # Every single gap_id + exact blob_sha256 must remain present so waivers can still validate.
+        for g in gaps:
+            self.assertIn(g.gap_id, v_prompt)
+            self.assertIn(gap_sha, v_prompt)
+
+        b_prompt = lp.build_builder_prompt(
+            "Fix predicate optimizer",
+            plan,
+            plan.milestones[0],
+            repair_feedback=[f"err {i}: " + ("e" * 1500) for i in range(100)],
+            all_milestones=plan.milestones,
+        )
+        self.assertLess(len(b_prompt), 50_000)
+        self.assertIn("60 additional feedback items omitted", b_prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -670,6 +670,51 @@ class PRReceiptVerificationTests(unittest.TestCase):
             self.assertEqual("fresh\n", (existing_arch / "new.txt").read_text(encoding="utf-8"))
             self.assertFalse(auto_wt.worktree_path.exists())
 
+    def test_pr_receipt_bounds_large_test_lists_while_preserving_exact_counts(self) -> None:
+        """PRReceipt JSON and Markdown must stay compact even on 70k-test suites while reporting true counts."""
+        wt = _wt()
+        pf = _pf()
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            repo = tmp / "repo"
+            base_sha = _init_repo(repo)
+            (repo / "app.py").write_text("X = 2\n", encoding="utf-8")
+            snap = wt.snapshot_source_tree(repo)
+            verdict = pf.ProofVerdict(
+                status="PASS",
+                diff_kind="code",
+                guard_only=False,
+                fail_to_pass=tuple(f"pkg::TestNew_{i:04d}" for i in range(350)),
+                pass_to_pass=tuple(f"pkg::TestOld_{i:05d}_{'a' * 60}" for i in range(70_000)),
+                superseded_matched=tuple(f"pkg::TestSup_{i:04d}" for i in range(150)),
+            )
+            receipt = wt.build_pr_receipt(
+                workspace=repo,
+                mode="run",
+                run_id="run-large",
+                plan_token=f"r1:{'c' * 64}",
+                base_commit=base_sha,
+                head_commit=base_sha,
+                branch_name="autocode/large",
+                source_tree_sha256=snap.sha256,
+                proof_verdict=verdict,
+                verifier_backend="codex",
+                verifier_model="gpt-6.2-sol",
+                verifier_approved=True,
+                changed_files=["app.py"],
+            )
+            self.assertEqual(70_000, receipt.pass_to_pass_count)
+            self.assertEqual(350, receipt.fail_to_pass_count)
+            self.assertEqual(150, receipt.superseded_matched_count)
+            self.assertEqual(100, len(receipt.pass_to_pass))
+            self.assertEqual(100, len(receipt.fail_to_pass))
+            self.assertEqual(100, len(receipt.superseded_matched))
+            json_p, md_p = wt.write_pr_receipt(receipt, tmp / "out", title="Large suite", summary="Bounded.")
+            self.assertLess(json_p.stat().st_size, 64_000)
+            md = md_p.read_text(encoding="utf-8")
+            self.assertIn("### Guard / Pass-to-Pass Tests (70000)", md)
+            self.assertIn("69975 more", md)
+
 
 if __name__ == "__main__":
     unittest.main()

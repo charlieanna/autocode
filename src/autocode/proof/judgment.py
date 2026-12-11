@@ -1089,7 +1089,7 @@ def judge_proof(
                 new_base_uncollected = base_uncollected - eb_uncollected
                 # Direct fail-to-pass: failed on effective base with candidate tests, passes on candidate.
                 for tid in sorted(cand_passed):
-                    if tid in base_failed or (_expand_python_aliases([tid]) & base_failed):
+                    if tid in base_failed or (base_failed and bool(_expand_python_aliases([tid]) & base_failed)):
                         fail_to_pass.append(tid)
                 # Import-seam / unloadable credit: strictly requires `allow_import_seam=True`, NEW
                 # collection errors attributable to the credited candidate test files/packages, and
@@ -1098,7 +1098,8 @@ def judge_proof(
                 new_cand_passed = [
                     tid
                     for tid in sorted(cand_passed - base_passed)
-                    if not (_expand_python_aliases([tid]) & eb_passed_aliases)
+                    if tid not in eb_passed_aliases
+                    and not (eb_passed_aliases and bool(_expand_python_aliases([tid]) & eb_passed_aliases))
                 ]
                 if not fail_to_pass and allow_import_seam and new_base_uncollected and new_cand_passed:
                     combined_go_texts: dict[str, str] = dict(effective_base_texts or {})
@@ -1216,24 +1217,42 @@ def judge_proof(
                 )
 
                 go_modules = _parse_go_modules(effective_base_texts)
+                pass_to_pass_seen: set[str] = set(pass_to_pass)
+                superseded_matched_seen: set[str] = set(superseded_matched)
                 superseded_failed: list[str] = []
+                superseded_failed_seen: set[str] = set()
+                regressed_seen: set[str] = set(regressed)
                 for orig_test in sorted(eb_passed):
-                    orig_aliases = _expand_python_aliases([orig_test])
-                    in_cb_pass = bool(orig_aliases & cb_passed_aliases)
-                    in_cb_fail = bool(orig_aliases & cb_failed_aliases)
-                    in_cand_pass = bool(orig_aliases & cand_passed_aliases)
-
+                    in_cb_pass = orig_test in cb_passed_aliases
+                    in_cand_pass = orig_test in cand_passed_aliases
                     if in_cb_pass and in_cand_pass:
-                        if orig_test not in pass_to_pass:
+                        if orig_test not in pass_to_pass_seen:
+                            pass_to_pass_seen.add(orig_test)
                             pass_to_pass.append(orig_test)
                         continue
+                    orig_aliases = _expand_python_aliases([orig_test])
+                    if not in_cb_pass:
+                        in_cb_pass = bool(orig_aliases & cb_passed_aliases)
+                    if not in_cand_pass:
+                        in_cand_pass = bool(orig_aliases & cand_passed_aliases)
+                    if in_cb_pass and in_cand_pass:
+                        if orig_test not in pass_to_pass_seen:
+                            pass_to_pass_seen.add(orig_test)
+                            pass_to_pass.append(orig_test)
+                        continue
+                    in_cb_fail = orig_test in cb_failed_aliases or bool(orig_aliases & cb_failed_aliases)
                     if _matches_any_superseded(effective_superseded, orig_test, go_modules=go_modules):
-                        superseded_matched.append(orig_test)
-                        if in_cb_fail or orig_test in cb_failed:
+                        if orig_test not in superseded_matched_seen:
+                            superseded_matched_seen.add(orig_test)
+                            superseded_matched.append(orig_test)
+                        if (in_cb_fail or orig_test in cb_failed) and orig_test not in superseded_failed_seen:
+                            superseded_failed_seen.add(orig_test)
                             superseded_failed.append(orig_test)
                         continue
                     if in_cb_fail or orig_test in cb_failed:
-                        regressed.append(orig_test)
+                        if orig_test not in regressed_seen:
+                            regressed_seen.add(orig_test)
+                            regressed.append(orig_test)
                     else:
                         lost.append(orig_test)
 
@@ -1241,11 +1260,14 @@ def judge_proof(
                 eb_failed = set(eb_res.failed)
                 for failed_test in sorted(cb_failed - eb_failed - eb_passed):
                     if _matches_any_superseded(effective_superseded, failed_test, go_modules=go_modules):
-                        if failed_test not in superseded_matched:
+                        if failed_test not in superseded_matched_seen:
+                            superseded_matched_seen.add(failed_test)
                             superseded_matched.append(failed_test)
-                        if failed_test not in superseded_failed:
+                        if failed_test not in superseded_failed_seen:
+                            superseded_failed_seen.add(failed_test)
                             superseded_failed.append(failed_test)
-                    elif failed_test not in regressed:
+                    elif failed_test not in regressed_seen:
+                        regressed_seen.add(failed_test)
                         regressed.append(failed_test)
 
                 if regressed:
