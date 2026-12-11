@@ -286,13 +286,31 @@ def cmd_pr(args: argparse.Namespace) -> int:
         return 1
     receipt: dict[str, Any] = parsed_receipt
     summary = load_run_summary(rdir)
-    if summary.project_root and Path(summary.project_root).is_dir():
-        proj = Path(summary.project_root)
-        if _has_symlink_under_root(proj, raw_rdir):
+    proj_root_dir = (
+        Path(summary.project_root) if (summary.project_root and Path(summary.project_root).is_dir()) else None
+    )
+    if proj_root_dir is not None:
+        if _has_symlink_under_root(proj_root_dir, raw_rdir):
             sys.stderr.write(f"Refusing PR output: run_dir traverses symlink inside workspace: {raw_rdir}\n")
+            return 1
+        if summary.workspace and (
+            Path(summary.workspace).is_symlink() or _has_symlink_under_root(proj_root_dir, Path(summary.workspace))
+        ):
+            sys.stderr.write(
+                f"Refusing PR output: saved workspace traverses symlink inside workspace: {summary.workspace!r}\n"
+            )
             return 1
     expected_sha = str(receipt.get("source_tree_sha256") or "").strip().lower()
     target_ws_raw = str(receipt.get("verified_workspace") or summary.workspace or "").strip()
+    if target_ws_raw:
+        raw_target_ws = Path(target_ws_raw)
+        if raw_target_ws.is_symlink() or (
+            proj_root_dir is not None and _has_symlink_under_root(proj_root_dir, raw_target_ws)
+        ):
+            sys.stderr.write(
+                f"Refusing PR output: verified workspace does not exist or is invalid: {target_ws_raw!r}\n"
+            )
+            return 1
     skip_pin = bool(getattr(args, "skip_pin_check", False))
     pin_checked = not skip_pin
     pin_valid: bool | None
@@ -306,15 +324,7 @@ def cmd_pr(args: argparse.Namespace) -> int:
             sys.stderr.write("Refusing PR output: no verified workspace recorded to validate source_tree_sha256 pin.\n")
             return 1
         target_ws = Path(target_ws_raw)
-        if (
-            target_ws.is_symlink()
-            or not target_ws.is_dir()
-            or (
-                summary.project_root
-                and Path(summary.project_root).is_dir()
-                and _has_symlink_under_root(Path(summary.project_root), target_ws)
-            )
-        ):
+        if not target_ws.is_dir():
             sys.stderr.write(
                 f"Refusing PR output: verified workspace does not exist or is invalid: {target_ws_raw!r}\n"
             )

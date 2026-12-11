@@ -13,8 +13,12 @@ module.exports = async function* (source) {
         const details = data.details;
         const testType = details && typeof details === 'object' && !Array.isArray(details) && details.type === undefined
           ? 'test' : details?.type;
+        const errObj = details?.error;
+        const errMsg = [errObj?.code, errObj?.message, errObj?.cause?.code, errObj?.cause?.message]
+          .filter(x => typeof x === 'string' && x.length > 0).join(': ');
         Object.assign(row, {test_type: testType, skip: !!data.skip, todo: !!data.todo,
-          failure_type: details?.error?.failureType,
+          failure_type: errObj?.failureType,
+          error_message: errMsg || undefined,
           file_wrapper: data.line === 1 && data.column === 1 && typeof data.name === 'string'
             && path.resolve(data.name) === path.resolve(data.file || '')});
       }

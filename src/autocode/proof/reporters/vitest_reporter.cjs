@@ -23,7 +23,9 @@ module.exports = class AutoCodeVitestReporter {
     let complete = this.started && modules.length === this.expected && reason !== 'interrupted';
     const files = modules.map(module => {
       const suites = [module, ...module.children.allSuites()];
-      const collectionError = suites.some(suite => suite.errors().length > 0);
+      const suiteErrors = suites.flatMap(suite => suite.errors() || []);
+      const collectionError = suiteErrors.length > 0;
+      const collectionErrorMessage = suiteErrors.map(e => String(e?.message || e || '')).filter(Boolean).join('\n');
       const tests = [...module.children.allTests()].map(test => {
         const state = test.result().state;
         if (state === 'pending' || (state !== 'skipped' && !this.finished.has(test.id))) complete = false;
@@ -33,7 +35,12 @@ module.exports = class AutoCodeVitestReporter {
         const hookError = hooks.some(value => value !== 'pass');
         return {name: test.fullName, state, collection_error: collectionError || hookError};
       });
-      return {file: module.moduleId, collection_error: collectionError, tests};
+      return {
+        file: module.moduleId,
+        collection_error: collectionError,
+        collection_error_message: collectionErrorMessage || undefined,
+        tests,
+      };
     });
     const report = {protocol: 'autocode-vitest-tests', version: 1,
       vitest_version: this.ctx.version, complete, reason,

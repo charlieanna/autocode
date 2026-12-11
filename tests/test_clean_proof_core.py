@@ -2097,6 +2097,148 @@ class AuditFindings6To9Tests(unittest.TestCase):
             self.assertEqual("PASS", v_go_multi.status, v_go_multi.failures)
             self.assertEqual(("m/demo::TestNew",), v_go_multi.fail_to_pass)
 
+            # === PR #4611 Run #6 R6-P1-1, R6-P1-2, R6-P1-3, R6-P1-4, R6-P2-2 ===
+            # R6-P1-1(a): Partially populated collection_diagnostics MUST NOT fall back to shared base_tail for missing key!
+            base_partial = p.CommandReceipt(
+                "pytest",
+                2,
+                results=p.SuiteResults(
+                    collection_errors=("tests/test_a.py", "tests/test_b.py"),
+                    complete=False,
+                    collection_diagnostics={"tests/test_b.py": "ModuleNotFoundError: No module named 'feat'"},
+                ),
+                tail="ModuleNotFoundError: No module named 'feat'\n",
+            )
+            v_partial = p.judge_proof(
+                changes={"feat.py": "added", "tests/test_a.py": "added", "tests/test_b.py": "added"},
+                candidate_receipt=cand_two,
+                base_with_candidate_tests_receipt=base_partial,
+                effective_base_receipt=eb_existing,
+                candidate_with_base_tests_receipt=eb_existing,
+                allow_import_seam=True,
+                candidate_blobs=blobs_two,
+            )
+            self.assertEqual("PASS", v_partial.status, v_partial.failures)
+            self.assertEqual(("tests/test_b.py::test_b",), v_partial.fail_to_pass)
+
+            # R6-P1-1(b): Per-test runner crashing before JSON (base_t_res=None while cand_res!=None) MUST return UNVERIFIED!
+            v_pre_json = p.judge_proof(
+                changes={"app.js": "modified", "test/app.test.js": "added"},
+                candidate_receipt=p.CommandReceipt(
+                    "mocha",
+                    0,
+                    results=p.SuiteResults(passed=("test/app.test.js::works",), complete=True),
+                ),
+                base_with_candidate_tests_receipt=p.CommandReceipt("mocha", 1, results=None, tail="SyntaxError"),
+                allow_import_seam=False,
+                candidate_blobs={"app.js": b"export const x = 1;\n", "test/app.test.js": b"it('works', () => {});\n"},
+            )
+            self.assertEqual("UNVERIFIED", v_pre_json.status)
+            self.assertEqual((), v_pre_json.fail_to_pass)
+
+            # R6-P1-2 & R6-P1-3: Sidecar reporters (Node/Vitest/Jest/RSpec) populate collection_diagnostics
+            # and multi-language module-not-found patterns extract missing product modules cleanly!
+            jest_seam = td_p / "jest_seam.json"
+            jest_seam.write_text(
+                json.dumps(
+                    {
+                        "testResults": [
+                            {
+                                "name": str(td_p / "tests/feat.test.js"),
+                                "status": "failed",
+                                "message": "Cannot find module '../src/greet.js' from 'tests/feat.test.js'",
+                                "assertionResults": [],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            jest_p = p.verify.parse_jest_json(jest_seam, td_p)
+            assert jest_p is not None
+            self.assertIn("greet", jest_p["collection_diagnostics"]["tests/feat.test.js::[load error]"])
+            v_jest_seam = p.judge_proof(
+                changes={"src/greet.js": "added", "tests/feat.test.js": "added"},
+                candidate_receipt=p.CommandReceipt(
+                    "jest",
+                    0,
+                    results=p.SuiteResults(passed=("tests/feat.test.js::greets",), complete=True),
+                ),
+                base_with_candidate_tests_receipt=p.CommandReceipt(
+                    "jest",
+                    1,
+                    results=p.SuiteResults(
+                        collection_errors=tuple(jest_p["collection_errors"]),
+                        collection_diagnostics=jest_p["collection_diagnostics"],
+                        complete=False,
+                    ),
+                    tail="Test Suites: 1 failed, 1 total",
+                ),
+                allow_import_seam=True,
+                candidate_blobs={
+                    "src/greet.js": b"export function greet() { return 'hi'; }\n",
+                    "tests/feat.test.js": b"import { greet } from '../src/greet.js';\ntest('greets', () => expect(greet()).toBe('hi'));\n",
+                },
+            )
+            self.assertEqual("PASS", v_jest_seam.status, v_jest_seam.failures)
+            self.assertEqual(("tests/feat.test.js::greets",), v_jest_seam.fail_to_pass)
+
+            # Multi-language missing-module patterns across JS/TS, Go, Rust, Ruby:
+            for sample_err, expected_tok in (
+                ("Failed to resolve import '../src/ledger.ts'", "ledger"),
+                ("ERR_MODULE_NOT_FOUND: Cannot find module '/repo/src/calc.mjs'", "calc"),
+                ('cannot find package "example.com/app/router"', "router"),
+                ("no required module provides package example.com/app/router", "router"),
+                ("unresolved import `crate::engine::planner`", "planner"),
+                ("cannot load such file -- myapp/formatter.rb", "formatter"),
+                ("uninitialized constant MyApp::Formatter", "Formatter"),
+            ):
+                self.assertIn(expected_tok, p.judgment._missing_names_from_output(sample_err), sample_err)
+
+            # R6-P1-4: Nested-subproject pytest JUnit path (`project/tests/test_feat.py`) resolves `tests.test_feat.TestFeature::test_new`!
+            v_nested_cls = p.judge_proof(
+                changes={"project/feat.py": "added", "project/tests/test_feat.py": "added"},
+                candidate_receipt=p.CommandReceipt(
+                    "pytest",
+                    0,
+                    results=p.SuiteResults(passed=("tests.test_feat.TestFeature::test_new",), complete=True),
+                ),
+                base_with_candidate_tests_receipt=p.CommandReceipt(
+                    "pytest",
+                    2,
+                    results=p.SuiteResults(
+                        collection_errors=("tests.test_feat",),
+                        collection_diagnostics={"tests.test_feat": "ModuleNotFoundError: No module named 'feat'"},
+                        complete=False,
+                    ),
+                ),
+                allow_import_seam=True,
+                candidate_blobs={
+                    "project/feat.py": b"def compute():\n    return 1\n",
+                    "project/tests/test_feat.py": b"import feat\nclass TestFeature:\n    def test_new(self):\n        assert feat.compute() == 1\n",
+                },
+            )
+            self.assertEqual("PASS", v_nested_cls.status, v_nested_cls.failures)
+            self.assertEqual(("tests.test_feat.TestFeature::test_new",), v_nested_cls.fail_to_pass)
+
+            # R6-P2-2: Abbreviated unittest `_FailedTest` traceback header normalizes via _unittest_tid!
+            abbrev_u = (
+                "test_mod (unittest.loader._FailedTest) ... ERROR\n"
+                "======================================================================\n"
+                "ERROR: test_mod (unittest.loader._FailedTest)\n"
+                "----------------------------------------------------------------------\n"
+                "ModuleNotFoundError: No module named 'feat'\n"
+                "----------------------------------------------------------------------\n"
+                "Ran 1 test in 0.000s\n"
+            )
+            parsed_abbrev = p.verify.parse_unittest_output(abbrev_u)
+            assert parsed_abbrev is not None
+            self.assertEqual(["unittest.loader._FailedTest.test_mod"], parsed_abbrev["collection_errors"])
+            self.assertIn(
+                "No module named 'feat'",
+                parsed_abbrev["collection_diagnostics"]["unittest.loader._FailedTest.test_mod"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

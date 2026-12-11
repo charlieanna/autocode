@@ -565,7 +565,7 @@ def parse_unittest_output(output: str) -> dict[str, Any] | None:
 
     summary_m = _UNITTEST_SUMMARY_RE.search(output)
     ran_count = int(summary_m.group(1)) if summary_m else None
-    collection_diagnostics: dict[str, str] = {}
+    collection_diagnostics: dict[str, str] = {err: "" for err in sorted(collection_errors)}
     if collection_errors:
         tb_sections = re.split(r"^={5,}\s*$", output, flags=re.M)
         for sec in tb_sections[1:]:
@@ -573,9 +573,9 @@ def parse_unittest_output(output: str) -> dict[str, Any] | None:
             if not lines:
                 continue
             first = lines[0].strip()
-            m_err = re.match(r"^(?:ERROR|FAIL):\s+\S+\s+\(([^)]+)\)", first)
+            m_err = re.match(r"^(?:ERROR|FAIL):\s+(\S+)\s+\(([^)]+)\)", first)
             if m_err:
-                tid_err = m_err.group(1).strip()
+                tid_err = _unittest_tid(m_err.group(1).strip(), m_err.group(2).strip())
                 if tid_err in collection_errors:
                     collection_diagnostics[tid_err] = "\n".join(lines[1:]).strip()
     all_seen = passed | failed | skipped | collection_errors
@@ -625,9 +625,8 @@ def parse_junit_xml(xml_path: Path) -> dict[str, Any] | None:
                 msg = (err_el.get("message") or "").strip()
                 body = (err_el.text or "").strip()
                 diag = "\n".join(part for part in (msg, body) if part)
-                if diag:
-                    prev = collection_diagnostics.get(tid, "")
-                    collection_diagnostics[tid] = f"{prev}\n{diag}".strip() if prev else diag
+                prev = collection_diagnostics.get(tid, "")
+                collection_diagnostics[tid] = f"{prev}\n{diag}".strip() if (prev and diag) else (diag or prev)
             else:
                 failed.append(tid)
         else:
@@ -704,8 +703,7 @@ def parse_go_json(output: str) -> dict[str, Any] | None:
     for err_key in unique_build_errors:
         err_pkg = err_key.split("::", 1)[0]
         joined = "".join(pkg_build_output.get(err_pkg, ())).strip()
-        if joined:
-            collection_diagnostics[err_key] = joined
+        collection_diagnostics[err_key] = joined
     return {
         "passed": sorted(set(passed)),
         "failed": sorted(set(failed)),
@@ -724,7 +722,7 @@ def parse_node_reporter_output(report_path: Path) -> dict[str, Any] | None:
     failed: list[str] = []
     skipped: list[str] = []
     files_with_tests: set[str] = set()
-    wrapper_failures: list[tuple[str, str | None]] = []
+    wrapper_failures: list[tuple[str, str | None, str]] = []
     saw_header = False
     saw_end = False
     for line in report_path.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -750,8 +748,9 @@ def parse_node_reporter_output(report_path: Path) -> dict[str, Any] | None:
                 wrapper_file = str(row.get("file") or row.get("name") or "")
                 raw_ftype = row.get("failure_type")
                 ftype = str(raw_ftype) if raw_ftype is not None else None
+                err_msg = str(row.get("error_message") or "").strip()
                 if wrapper_file:
-                    wrapper_failures.append((wrapper_file, ftype))
+                    wrapper_failures.append((wrapper_file, ftype, err_msg))
             continue
         if row.get("test_type") not in (None, "test"):
             continue
@@ -770,19 +769,21 @@ def parse_node_reporter_output(report_path: Path) -> dict[str, Any] | None:
             failed.append(tid)
     if not saw_header:
         return None
-    collection_errors = sorted(
-        {
-            f"{f}::[load error]"
-            for f, ftype in wrapper_failures
-            if ftype != "subtestsFailed"
-            and (f not in files_with_tests or ftype in ("testCodeFailure", "uncaughtException"))
-        }
-    )
+    node_diags: dict[str, str] = {}
+    for f, ftype, err_msg in wrapper_failures:
+        if ftype != "subtestsFailed" and (
+            f not in files_with_tests or ftype in ("testCodeFailure", "uncaughtException")
+        ):
+            err_key = f"{f}::[load error]"
+            prev = node_diags.get(err_key, "")
+            node_diags[err_key] = f"{prev}\n{err_msg}".strip() if (prev and err_msg) else (err_msg or prev)
+    collection_errors = sorted(node_diags)
     return {
         "passed": sorted(set(passed)),
         "failed": sorted(set(failed)),
         "skipped": sorted(set(skipped)),
         "collection_errors": collection_errors,
+        "collection_diagnostics": node_diags,
         "complete": saw_end and not collection_errors,
         "total": len(set(passed)) + len(set(failed)) + len(set(skipped)),
     }
@@ -801,6 +802,7 @@ def parse_vitest_reporter_output(report_path: Path, tree: Path) -> dict[str, Any
     failed: list[str] = []
     skipped: list[str] = []
     errors: list[str] = []
+    vitest_diags: dict[str, str] = {}
     root = tree.resolve()
     for file_row in data.get("files") or ():
         if not isinstance(file_row, dict):
@@ -811,7 +813,11 @@ def parse_vitest_reporter_output(report_path: Path, tree: Path) -> dict[str, Any
         except (OSError, ValueError):
             rel = raw_file
         if file_row.get("collection_error"):
-            errors.append(f"{rel}::[collection error]")
+            err_key = f"{rel}::[collection error]"
+            errors.append(err_key)
+            err_msg = str(file_row.get("collection_error_message") or "").strip()
+            prev = vitest_diags.get(err_key, "")
+            vitest_diags[err_key] = f"{prev}\n{err_msg}".strip() if (prev and err_msg) else (err_msg or prev)
         for test in file_row.get("tests") or ():
             if not isinstance(test, dict):
                 continue
@@ -831,6 +837,7 @@ def parse_vitest_reporter_output(report_path: Path, tree: Path) -> dict[str, Any
         "failed": sorted(set(failed)),
         "skipped": sorted(set(skipped)),
         "collection_errors": sorted(set(errors)),
+        "collection_diagnostics": vitest_diags,
         "complete": bool(data.get("complete")) and not errors,
         "total": len(set(passed)) + len(set(failed)) + len(set(skipped)),
     }
@@ -849,6 +856,7 @@ def parse_jest_json(report_path: Path, tree: Path) -> dict[str, Any] | None:
     failed: list[str] = []
     skipped: list[str] = []
     collection_errors: list[str] = []
+    jest_diags: dict[str, str] = {}
     root = tree.resolve()
     for suite in data["testResults"]:
         if not isinstance(suite, dict):
@@ -860,7 +868,11 @@ def parse_jest_json(report_path: Path, tree: Path) -> dict[str, Any] | None:
             rel = raw_file
         assertions = suite.get("assertionResults") or ()
         if str(suite.get("status") or "") == "failed" and not assertions:
-            collection_errors.append(f"{rel or 'suite'}::[load error]")
+            err_key = f"{rel or 'suite'}::[load error]"
+            collection_errors.append(err_key)
+            err_msg = str(suite.get("message") or "").strip()
+            prev = jest_diags.get(err_key, "")
+            jest_diags[err_key] = f"{prev}\n{err_msg}".strip() if (prev and err_msg) else (err_msg or prev)
         for assertion in assertions:
             if not isinstance(assertion, dict):
                 continue
@@ -878,6 +890,7 @@ def parse_jest_json(report_path: Path, tree: Path) -> dict[str, Any] | None:
         "failed": sorted(set(failed)),
         "skipped": sorted(set(skipped)),
         "collection_errors": sorted(set(collection_errors)),
+        "collection_diagnostics": jest_diags,
         "complete": not collection_errors,
         "total": len(set(passed)) + len(set(failed)) + len(set(skipped)),
     }
@@ -941,6 +954,7 @@ def parse_cargo_output(output: str) -> dict[str, Any] | None:
         "failed": sorted(set(failed)),
         "skipped": sorted(set(skipped)),
         "collection_errors": build_errors,
+        "collection_diagnostics": {err: output[-4000:].strip() for err in build_errors},
         "complete": not build_errors,
         "total": len(set(passed)) + len(set(failed)) + len(set(skipped)),
     }
@@ -978,11 +992,13 @@ def parse_rspec_json(report_path: Path) -> dict[str, Any] | None:
         if isinstance(raw_outside, int) and not isinstance(raw_outside, bool):
             outside_errors = raw_outside
     collection_errors = [f"rspec::[errors outside examples: {outside_errors}]"] if outside_errors > 0 else []
+    rspec_messages = "\n".join(str(m) for m in (data.get("messages") or ()) if m is not None).strip()
     return {
         "passed": sorted(set(passed)),
         "failed": sorted(set(failed)),
         "skipped": sorted(set(skipped)),
         "collection_errors": collection_errors,
+        "collection_diagnostics": {err: rspec_messages for err in collection_errors},
         "complete": not collection_errors,
         "total": len(set(passed)) + len(set(failed)) + len(set(skipped)),
     }

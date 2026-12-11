@@ -429,18 +429,35 @@ def _parse_go_modules(effective_base_texts: Mapping[str, str] | None) -> dict[st
 _SEAM_WORD_RE = re.compile(r"[A-Za-z_$][\w$]*")
 _SEAM_SYNTAX_ERROR_RE = re.compile(r"\b(?:SyntaxError|IndentationError|TabError)\b")
 _SEAM_MISSING_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"undefined:\s*(?:[A-Za-z_]\w*\.)?([A-Za-z_]\w*)"),  # Go
-    re.compile(r"has no field or method\s+([A-Za-z_]\w*)"),  # Go
-    re.compile(r"cannot import name '([A-Za-z_]\w*)'"),  # Python
-    re.compile(r"has no attribute '([A-Za-z_]\w*)'"),  # Python
-    re.compile(r"does not have the attribute '([A-Za-z_]\w*)'"),  # Python unittest.mock
-    re.compile(r"name '([A-Za-z_]\w*)' is not defined"),  # Python
-    re.compile(r"No module named '(?:[\w.]*\.)?([A-Za-z_]\w*)'"),  # Python
-    re.compile(r"does not provide an export named '([A-Za-z_$][\w$]*)'"),  # JS
-    re.compile(r"ReferenceError:\s*([A-Za-z_$][\w$]*) is not defined"),  # JS
-    re.compile(r"has no exported member '([A-Za-z_$][\w$]*)'"),  # TS
-    re.compile(r"cannot find (?:value|function|type|struct|module|macro) `([A-Za-z_]\w*)`"),  # Rust
-    re.compile(r"symbol:\s+(?:variable|method|class)\s+([A-Za-z_]\w*)"),  # Java
+    # Go symbol & package/module resolution errors
+    re.compile(r"undefined:\s*(?:[A-Za-z_]\w*\.)?([A-Za-z_]\w*)"),
+    re.compile(r"has no field or method\s+([A-Za-z_]\w*)"),
+    re.compile(r"no required module provides package\s+(?:[^\s/]+/)*([A-Za-z0-9_.-]+)"),
+    re.compile(r'cannot find package\s+"(?:[^"]*/)?([A-Za-z0-9_.-]+)"'),
+    re.compile(r"package\s+(?:[^\s/]+/)*([A-Za-z0-9_.-]+)\s+is not in std"),
+    re.compile(r"could not import\s+(?:[^\s/(]+/)*([A-Za-z0-9_.-]+)"),
+    # Python import & attribute resolution errors
+    re.compile(r"cannot import name '([A-Za-z_]\w*)'"),
+    re.compile(r"has no attribute '([A-Za-z_]\w*)'"),
+    re.compile(r"does not have the attribute '([A-Za-z_]\w*)'"),
+    re.compile(r"name '([A-Za-z_]\w*)' is not defined"),
+    re.compile(r"No module named '(?:[\w.]*\.)?([A-Za-z_]\w*)'"),
+    # JavaScript / TypeScript symbol & module resolution errors
+    re.compile(r"does not provide an export named '([A-Za-z_$][\w$]*)'"),
+    re.compile(r"ReferenceError:\s*([A-Za-z_$][\w$]*) is not defined"),
+    re.compile(r"has no exported member '([A-Za-z_$][\w$]*)'"),
+    re.compile(r"""Cannot find module ['"](?:[^'"]*/)?([A-Za-z0-9_.-]+?)(?:\.[a-z]+)?['"]"""),
+    re.compile(r"""ERR_MODULE_NOT_FOUND[^\n]*?['"](?:[^'"]*/)?([A-Za-z0-9_.-]+?)(?:\.[a-z]+)?['"]"""),
+    re.compile(r"""Failed to resolve import ['"](?:[^'"]*/)?([A-Za-z0-9_.-]+?)(?:\.[a-z]+)?['"]"""),
+    # Rust symbol & module resolution errors
+    re.compile(r"cannot find (?:value|function|type|struct|module|macro) `([A-Za-z_]\w*)`"),
+    re.compile(r"unresolved import `(?:[A-Za-z0-9_]+::)*([A-Za-z_]\w*)`"),
+    re.compile(r"could not find `([A-Za-z_]\w*)`"),
+    # Ruby file & constant resolution errors
+    re.compile(r"cannot load such file -- (?:[^\s/]+/)*([A-Za-z0-9_.-]+?)(?:\.rb)?(?:\s|$)"),
+    re.compile(r"uninitialized constant (?:\w+::)*([A-Za-z_]\w*)"),
+    # Java symbol resolution errors
+    re.compile(r"symbol:\s+(?:variable|method|class)\s+([A-Za-z_]\w*)"),
 )
 _GENERIC_PATH_PARTS: frozenset[str] = frozenset({"src", "lib", "pkg", "cmd", "internal", "app", "test", "tests"})
 _SEAM_KEYWORDS: frozenset[str] = frozenset(
@@ -680,13 +697,16 @@ def _resolve_test_blob_path(
             if _same_file(container, rel):
                 return rel
             if rel.endswith(".py"):
-                mod = ".".join(_python_module_parts(rel))
-                if (
-                    mod
-                    and (container == mod or container.startswith(mod + "."))
-                    and (best_py_match is None or len(mod) > best_py_match[0])
-                ):
-                    best_py_match = (len(mod), rel)
+                mod_parts = _python_module_parts(rel)
+                for start in range(len(mod_parts)):
+                    suffix = ".".join(mod_parts[start:])
+                    if (
+                        suffix
+                        and (container == suffix or container.startswith(suffix + "."))
+                        and (best_py_match is None or len(suffix) > best_py_match[0])
+                    ):
+                        best_py_match = (len(suffix), rel)
+                        break
             if rel.endswith("_test.go") and go_modules:
                 directory = str(PurePosixPath(rel).parent)
                 norm_dir = "" if directory in ("", ".") else directory
@@ -1109,12 +1129,12 @@ def judge_proof(
                                 continue
                             matched_errs = suite_wide_errs
 
-                        # Scope diagnostics to the specific matched collection error(s) before falling back to tail.
-                        scoped_parts = [err_diags[e] for e in matched_errs if e in err_diags and err_diags[e].strip()]
-                        if scoped_parts:
-                            diag_text = "\n".join(scoped_parts)
-                        elif any(e in err_diags for e in matched_errs):
-                            diag_text = ""
+                        # Scope diagnostics strictly to matched error(s); never fall back to shared
+                        # base_tail when collection_diagnostics is populated for any error in this replay.
+                        if err_diags:
+                            diag_text = "\n".join(
+                                err_diags.get(e, "").strip() for e in matched_errs if err_diags.get(e)
+                            ).strip()
                         else:
                             diag_text = base_tail
 
@@ -1161,8 +1181,14 @@ def judge_proof(
                         )
             elif base_t_res is not None and not base_t_res.complete:
                 unverified.append("base_with_candidate_tests replay reported incomplete per-test attribution")
-            elif cand_res is None or cand_res.complete:
-                # Exit-code-only fallback when runner cannot report per-test results.
+            elif base_t_res is None and cand_res is not None:
+                # Per-test runner produced structured results on candidate but none on base (e.g. pre-JSON load crash).
+                if base_with_candidate_tests_receipt.exit_code == 0:
+                    failures.append("the candidate's tests pass on the unfixed effective base (exit 0)")
+                else:
+                    unverified.append("base_with_candidate_tests replay failed to produce structured per-test results")
+            elif cand_res is None:
+                # Exit-code-only fallback when runner cannot report per-test results on either tree.
                 if base_with_candidate_tests_receipt.exit_code == 0:
                     failures.append("the candidate's tests pass on the unfixed effective base (exit 0)")
                 else:

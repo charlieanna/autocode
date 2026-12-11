@@ -1769,6 +1769,15 @@ class Tier1CCLIBoardMCPTests(unittest.TestCase):
             self.assertEqual(1, c_st_sym)
             self.assertIn("symlink", e_st_sym.lower())
 
+            # Run #6 R6-P2-1: `cmd_pr` refuses symlinked saved workspace even under `--skip-pin-check`!
+            (p1b_clean_run / "pr-receipt.json").write_text(
+                json.dumps({"source_tree_sha256": "a" * 64, "verified_workspace": str(resolved_p1b_root)}),
+                encoding="utf-8",
+            )
+            c_pr_sym, _, e_pr_sym = _capture_cli(["pr", "--run-dir", str(p1b_clean_run), "--skip-pin-check", "--json"])
+            self.assertEqual(1, c_pr_sym)
+            self.assertIn("symlink", e_pr_sym.lower())
+
 
 if __name__ == "__main__":
     unittest.main()
