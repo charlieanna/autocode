@@ -1680,6 +1680,113 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
         )
         self.assertLess(len(b_prompt), 50_000)
         self.assertIn("60 additional feedback items omitted", b_prompt)
+        # R7-P2-3: notes_count and PRIOR BLOCKING FINDINGS total count are surfaced cleanly.
+        self.assertIn('"notes_count": 100', v_prompt)
+        self.assertIn("PRIOR BLOCKING FINDINGS (100 total):", v_prompt)
+        self.assertIn("60 additional prior findings omitted", v_prompt)
+
+    def test_r7_p1_1_verifier_repair_handoff_no_premature_difflock_and_no_10_item_truncation(self) -> None:
+        """Round-0 proof failures must NOT diff-lock Round-1's first Verifier review, and >10 findings must not truncate."""
+        lp = _lp()
+        pr = _pr()
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            repo = tmp / "repo"
+            _make_git_repo(
+                repo,
+                {
+                    "app.py": "def val():\n    return 1\n",
+                    "tests/__init__.py": "",
+                    "tests/test_app.py": (
+                        "import unittest, app\n"
+                        "class T(unittest.TestCase):\n"
+                        "    def test_v(self):\n"
+                        "        self.assertEqual(1, app.val())\n"
+                    ),
+                },
+            )
+            verifier_prompts: list[str] = []
+            builder_calls = 0
+            verifier_calls = 0
+
+            def _agy_handler(req: Any) -> Any:
+                nonlocal builder_calls
+                if req.role == "architect":
+                    return pr.RunResult(exit_code=0, final_text=_plan_json(summary="Fix app"))
+                builder_calls += 1
+                ws = Path(req.workspace)
+                if builder_calls == 1:
+                    # First build leaves a failing test -> Round 0 deterministic proof FAILS before Verifier ever runs!
+                    (ws / "app.py").write_text("def val():\n    return 999\n", encoding="utf-8")
+                else:
+                    # Repair fixes app.py + adds failing-on-base proving test -> proof PASSES!
+                    (ws / "app.py").write_text(
+                        "def val():\n    return 1\n\ndef extra():\n    return 2\n", encoding="utf-8"
+                    )
+                    (ws / "tests" / "test_extra.py").write_text(
+                        "import unittest, app\n"
+                        "class TExtra(unittest.TestCase):\n"
+                        "    def test_extra(self):\n"
+                        "        self.assertEqual(2, app.extra())\n",
+                        encoding="utf-8",
+                    )
+                return pr.RunResult(exit_code=0, final_text="built")
+
+            def _codex_handler(req: Any) -> Any:
+                nonlocal verifier_calls
+                if req.role == "plan_reviewer":
+                    return pr.RunResult(
+                        exit_code=0, final_text=json.dumps({"approved": True, "summary": "ok", "concerns": []})
+                    )
+                verifier_calls += 1
+                verifier_prompts.append(req.prompt)
+                if verifier_calls == 1:
+                    # First Verifier review rejects with 12 blocking findings -> ALL 12 must reach Verifier call #2!
+                    findings = [
+                        {
+                            "id": f"F{i:02d}",
+                            "severity": "blocking",
+                            "path": "app.py",
+                            "line": 1,
+                            "detail": f"blocking item number {i:02d}",
+                            "failing_input": "",
+                        }
+                        for i in range(1, 13)
+                    ]
+                    return pr.RunResult(
+                        exit_code=0,
+                        final_text=json.dumps(
+                            {"approved": False, "summary": "12 issues", "findings": findings, "gap_waivers": []}
+                        ),
+                    )
+                return pr.RunResult(
+                    exit_code=0,
+                    final_text=json.dumps(
+                        {"approved": True, "summary": "all 12 resolved", "findings": [], "gap_waivers": []}
+                    ),
+                )
+
+            reg = pr.BackendRegistry()
+            reg.register(_ScriptedBackend("agy", handler=_agy_handler))
+            reg.register(_ScriptedBackend("codex", handler=_codex_handler))
+            cfg = lp.LoopConfig(
+                primary_route=pr.RouteSpec("agy", "gemini-4-carbon"),
+                verifier_route=pr.RouteSpec("codex", "gpt-6.2-sol"),
+                max_repair_rounds=2,
+            )
+            run_dir = tmp / "run_r7p11"
+            ctrl = lp.LoopController(run_dir=run_dir, registry=reg, config=cfg)
+            st1 = ctrl.start(project_root=repo, task="Add extra()", mode="unattended")
+            st2 = ctrl.approve_plan(st1.pending_approval_token or "")
+            self.assertEqual("DONE", st2.status, st2.stop_detail)
+            self.assertEqual(2, len(verifier_prompts))
+            # Verifier call #1 ran AFTER a Round-0 proof failure, so it MUST NOT be prematurely diff-locked!
+            self.assertNotIn("DIFF-LOCKED CHECK", verifier_prompts[0])
+            # Verifier call #2 ran AFTER Verifier call #1's 12 findings -> diff-locked with ALL 12 (no [:10] drop!).
+            self.assertIn("DIFF-LOCKED CHECK", verifier_prompts[1])
+            self.assertIn("PRIOR BLOCKING FINDINGS (12 total):", verifier_prompts[1])
+            self.assertIn("[F11]", verifier_prompts[1])
+            self.assertIn("[F12]", verifier_prompts[1])
 
 
 if __name__ == "__main__":

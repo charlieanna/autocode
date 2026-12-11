@@ -157,6 +157,8 @@ class LoopConfig:
     which: Callable[[str], str | None] | None = None
     discover_subscriptions: Callable[[ProviderBackend, Path | None], Sequence[SubscriptionCandidate]] | None = None
     environ: Mapping[str, str] | None = None
+    max_total_mutants: int = 18
+    max_mutation_seconds: float = 180.0
 
     def validate(self) -> None:
         if self.max_repair_rounds < 0 or self.max_repair_rounds > MAX_REPAIR_ROUNDS:
@@ -288,6 +290,8 @@ def run_unified_proof(
     base_patch_sha256: str | None = None,
     timeout_seconds: float = 120.0,
     max_mutants_per_file: int = 6,
+    max_total_mutants: int = 18,
+    max_mutation_seconds: float = 180.0,
 ) -> UnifiedProofResult:
     """Execute unified file-type-aware deterministic proof over ``workspace`` against effective base.
 
@@ -478,7 +482,11 @@ def run_unified_proof(
                             proving_ids = new_cand
                     if not proving_ids:
                         proving_ids = sorted(cand_receipt.results.passed)
-                narrowed = proof_stability.narrow(fw.name, fw.suite, proving_ids) if proving_ids else None
+                narrowed = (
+                    proof_stability.narrow(fw.name, fw.suite, proving_ids, tree=replays.candidate)
+                    if proving_ids
+                    else None
+                )
                 mut_cmd = narrowed or fw.suite
                 changed_lines_by_file: dict[str, list[int]] = {}
                 for item in file_hunks:
@@ -500,6 +508,8 @@ def run_unified_proof(
                             fw, cmd, replays.candidate, ev_dir / "mutants", lbl, timeout=min(timeout_seconds, 60.0)
                         ),
                         limit_per_file=max_mutants_per_file,
+                        max_total_mutants=max_total_mutants,
+                        budget_seconds=max_mutation_seconds,
                     )
                     mutation_status = "ok" if mutants else "no_mutants_generated"
         elif plan.guard_only and guard_cmd_receipts:
@@ -1190,15 +1200,32 @@ class LoopController:
                 return f"After milestone {milestone_id}, failing tests remain: {', '.join(failed[:8])}"
             return f"After milestone {milestone_id}, test suite exited {exit_code}"
 
-    def _last_repair_items(self) -> list[str]:
-        """Recover the most recent repair round's blocking findings from ``events.jsonl`` for diff-locked re-verification."""
-        for ev in reversed(self.store.read_events()):
-            if ev.get("event") == "repair_round_started":
-                raw = ev.get("items")
-                if isinstance(raw, list):
-                    return [str(x) for x in raw if isinstance(x, str) and x.strip()]
-                return []
-        return []
+    def _last_verifier_repair_context(self) -> tuple[int, list[str]]:
+        """Return ``(verifier_repair_rounds, latest_verifier_items)`` from ``events.jsonl``.
+
+        Only repair rounds triggered by an actual Verifier review (not Round-0 deterministic proof
+        failures before Verifier ever ran) count toward diff-locked Verifier re-verification.
+        """
+        events = self.store.read_events()
+        verifier_rounds = 0
+        latest_items: list[str] = []
+        saw_verifier_since_last_repair = False
+        for ev in events:
+            name = ev.get("event")
+            if name == "role_verifier_finished" and ev.get("exit_code") == 0:
+                saw_verifier_since_last_repair = True
+            elif name == "repair_round_started":
+                source = ev.get("source")
+                is_verifier = source == "verifier" or (source is None and saw_verifier_since_last_repair)
+                saw_verifier_since_last_repair = False
+                if is_verifier:
+                    verifier_rounds += 1
+                    raw = ev.get("items")
+                    if isinstance(raw, list):
+                        latest_items = [str(x) for x in raw if isinstance(x, str) and x.strip()]
+                    else:
+                        latest_items = []
+        return verifier_rounds, latest_items
 
     def _run_phase2_build_and_verify(
         self,
@@ -1358,6 +1385,8 @@ class LoopController:
                     base_patch_sha256=cur.base_patch_sha256,
                     timeout_seconds=self.config.proof_timeout_seconds,
                     max_mutants_per_file=self.config.max_mutants_per_file,
+                    max_total_mutants=self.config.max_total_mutants,
+                    max_mutation_seconds=self.config.max_mutation_seconds,
                 )
             if keeper.fenced_error is not None:
                 raise keeper.fenced_error
@@ -1376,10 +1405,12 @@ class LoopController:
             )
 
             repair_items: list[str] = []
+            repair_source = "proof"
             if verdict.status not in ("PASS", "DOCS_ONLY"):
                 repair_items.extend(verdict.failures)
                 repair_items.extend(verdict.unverified)
             else:
+                repair_source = "verifier"
                 diff_summary = proof_res.diff_summary or DiffSummary(
                     base_commit=cur.base_commit,
                     added=(),
@@ -1387,7 +1418,7 @@ class LoopController:
                     deleted=(),
                     unified_diff=proof_res.diff_unified,
                 )
-                prior_findings = self._last_repair_items() if cur.repair_round > 0 else ()
+                verifier_repair_round, prior_findings = self._last_verifier_repair_context()
                 v_prompt = build_verifier_prompt(
                     cur.task,
                     plan,
@@ -1395,7 +1426,7 @@ class LoopController:
                     verdict,
                     coverage_status=proof_res.coverage_status,
                     mutation_status=proof_res.mutation_status,
-                    repair_round=cur.repair_round,
+                    repair_round=verifier_repair_round,
                     prior_findings=prior_findings,
                 )
                 try:
@@ -1544,7 +1575,7 @@ class LoopController:
                     pending_repair_feedback=json.dumps(repair_items),
                 ),
                 event="repair_round_started",
-                detail={"round": next_round, "items": repair_items[:10]},
+                detail={"round": next_round, "source": repair_source, "items": list(repair_items)},
             )
             repair_prompt = build_builder_prompt(
                 cur.task,
@@ -1941,6 +1972,8 @@ def verify_plan_workspace(
             base_patch_sha256=effective_patch_sha,
             timeout_seconds=config.proof_timeout_seconds,
             max_mutants_per_file=config.max_mutants_per_file,
+            max_total_mutants=config.max_total_mutants,
+            max_mutation_seconds=config.max_mutation_seconds,
         )
         if proof_res.verdict.status not in ("PASS", "DOCS_ONLY"):
             detail = "; ".join([*proof_res.verdict.failures, *proof_res.verdict.unverified])

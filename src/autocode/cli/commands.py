@@ -289,17 +289,17 @@ def cmd_pr(args: argparse.Namespace) -> int:
     proj_root_dir = (
         Path(summary.project_root) if (summary.project_root and Path(summary.project_root).is_dir()) else None
     )
-    if proj_root_dir is not None:
-        if _has_symlink_under_root(proj_root_dir, raw_rdir):
-            sys.stderr.write(f"Refusing PR output: run_dir traverses symlink inside workspace: {raw_rdir}\n")
-            return 1
-        if summary.workspace and (
-            Path(summary.workspace).is_symlink() or _has_symlink_under_root(proj_root_dir, Path(summary.workspace))
-        ):
-            sys.stderr.write(
-                f"Refusing PR output: saved workspace traverses symlink inside workspace: {summary.workspace!r}\n"
-            )
-            return 1
+    if proj_root_dir is not None and _has_symlink_under_root(proj_root_dir, raw_rdir):
+        sys.stderr.write(f"Refusing PR output: run_dir traverses symlink inside workspace: {raw_rdir}\n")
+        return 1
+    if summary.workspace and (
+        Path(summary.workspace).is_symlink()
+        or (proj_root_dir is not None and _has_symlink_under_root(proj_root_dir, Path(summary.workspace)))
+    ):
+        sys.stderr.write(
+            f"Refusing PR output: saved workspace traverses symlink inside workspace: {summary.workspace!r}\n"
+        )
+        return 1
     expected_sha = str(receipt.get("source_tree_sha256") or "").strip().lower()
     target_ws_raw = str(receipt.get("verified_workspace") or summary.workspace or "").strip()
     if target_ws_raw:

@@ -504,6 +504,7 @@ def build_verifier_prompt(
                     max_items=_MAX_PROMPT_DOC_FILES,
                     max_item_chars=_MAX_PROMPT_ITEM_CHARS,
                 ),
+                "notes_count": len(proof_verdict.notes),
                 "notes": _bounded_prompt_list(
                     proof_verdict.notes,
                     max_items=_MAX_PROMPT_NOTES,
@@ -523,11 +524,13 @@ def build_verifier_prompt(
             max_items=_MAX_PROMPT_REPAIR_ITEMS,
             max_item_chars=_MAX_PROMPT_REPAIR_ITEM_CHARS,
         )
-        prior_block = (
-            "\n".join(f"- {item}" for item in bounded_prior)
-            if bounded_prior
-            else "- (See earlier proof/repair edits in the diff above.)"
-        )
+        prior_lines = [f"- {item}" for item in bounded_prior]
+        if len(prior_findings) > _MAX_PROMPT_REPAIR_ITEMS:
+            prior_lines.append(
+                f"- ... ({len(prior_findings) - _MAX_PROMPT_REPAIR_ITEMS} additional prior findings omitted; "
+                f"total={len(prior_findings)})"
+            )
+        prior_block = "\n".join(prior_lines) if prior_lines else "- (See earlier proof/repair edits in the diff above.)"
         parts.append(
             f"REPAIR RE-VERIFICATION (ROUND {repair_round}) — DIFF-LOCKED CHECK:\n"
             "Builder has already applied fixes for the prior round's blocking findings below.\n"
@@ -538,7 +541,7 @@ def build_verifier_prompt(
             "     (gap_id, blob_sha256), or flag genuinely untested required behavior).\n"
             "Do NOT move the goalposts by inventing brand-new out-of-spec nitpicks on untouched code that already\n"
             "satisfies the approved plan.\n"
-            f"PRIOR BLOCKING FINDINGS:\n{prior_block}"
+            f"PRIOR BLOCKING FINDINGS ({len(prior_findings)} total):\n{prior_block}"
         )
     parts.append(
         "INSTRUCTIONS:\n"

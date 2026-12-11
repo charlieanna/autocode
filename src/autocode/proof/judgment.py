@@ -453,6 +453,8 @@ _SEAM_MISSING_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"cannot find (?:value|function|type|struct|module|macro) `([A-Za-z_]\w*)`"),
     re.compile(r"unresolved import `(?:[A-Za-z0-9_]+::)*([A-Za-z_]\w*)`"),
     re.compile(r"could not find `([A-Za-z_]\w*)`"),
+    re.compile(r"file not found for module `([A-Za-z_]\w*)`"),
+    re.compile(r"use of undeclared (?:crate or module|type|trait) `([A-Za-z_]\w*)`"),
     # Ruby file & constant resolution errors
     re.compile(r"cannot load such file -- (?:[^\s/]+/)*([A-Za-z0-9_.-]+?)(?:\.rb)?(?:\s|$)"),
     re.compile(r"uninitialized constant (?:\w+::)*([A-Za-z_]\w*)"),
@@ -593,6 +595,80 @@ _SEAM_KEYWORDS: frozenset[str] = frozenset(
         "attr_accessor",
     }
 )
+
+
+_HASH_COMMENT_SUFFIXES: frozenset[str] = frozenset({".py", ".rb"})
+_SLASH_COMMENT_SUFFIXES: frozenset[str] = frozenset(
+    {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".go", ".rs", ".java", ".kt", ".c", ".cc", ".cpp", ".h", ".php"}
+)
+_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_DIAG_FILE_REF_RE = re.compile(
+    r"(?:-->\s*|(?<![A-Za-z0-9_./-]))([A-Za-z0-9_./-]+\.(?:rb|rs|py|js|jsx|ts|tsx|mjs|cjs|go|java)):(\d+)"
+)
+
+
+def _strip_comments_for_seam(text: str, rel_path: str) -> str:
+    """Strip single-line and block comments so comment-only mentions cannot claim import-seam credit."""
+    suffix = PurePosixPath(rel_path).suffix.lower()
+    cleaned = text
+    if suffix in _SLASH_COMMENT_SUFFIXES:
+        cleaned = _BLOCK_COMMENT_RE.sub(" ", cleaned)
+        out_lines: list[str] = []
+        for line in cleaned.splitlines():
+            in_sq = False
+            in_dq = False
+            esc = False
+            cut = len(line)
+            for idx, ch in enumerate(line):
+                if esc:
+                    esc = False
+                    continue
+                if ch == "\\" and (in_sq or in_dq):
+                    esc = True
+                    continue
+                if ch == "'" and not in_dq:
+                    in_sq = not in_sq
+                elif ch == '"' and not in_sq:
+                    in_dq = not in_dq
+                elif ch == "/" and not in_sq and not in_dq and idx + 1 < len(line) and line[idx + 1] == "/":
+                    cut = idx
+                    break
+            out_lines.append(line[:cut])
+        return "\n".join(out_lines)
+    if suffix in _HASH_COMMENT_SUFFIXES:
+        out_lines = []
+        for line in cleaned.splitlines():
+            in_sq = False
+            in_dq = False
+            esc = False
+            cut = len(line)
+            for idx, ch in enumerate(line):
+                if esc:
+                    esc = False
+                    continue
+                if ch == "\\" and (in_sq or in_dq):
+                    esc = True
+                    continue
+                if ch == "'" and not in_dq:
+                    in_sq = not in_sq
+                elif ch == '"' and not in_sq:
+                    in_dq = not in_dq
+                elif ch == "#" and not in_sq and not in_dq:
+                    cut = idx
+                    break
+            out_lines.append(line[:cut])
+        return "\n".join(out_lines)
+    return cleaned
+
+
+def _diag_referenced_files(diag_text: str) -> set[str]:
+    """Extract normalized relative source/test file paths cited with line numbers in compiler/loader diagnostics."""
+    refs: set[str] = set()
+    for match in _DIAG_FILE_REF_RE.finditer(diag_text):
+        raw = match.group(1).strip().removeprefix("./").lstrip("/")
+        if raw:
+            refs.add(raw)
+    return refs
 
 
 def _seam_tokens(text: str) -> set[str]:
@@ -1114,10 +1190,17 @@ def judge_proof(
                     base_tail = base_with_candidate_tests_receipt.tail or ""
                     err_diags = base_t_res.collection_diagnostics or {}
                     suite_wide_errs = [err for err in new_base_uncollected if _is_suite_wide_collection_error(err)]
+                    seam_tokens_cache: dict[str, set[str]] = {}
+                    known_test_files = set(diff.test_files)
+                    if candidate_blobs is not None:
+                        known_test_files.update(
+                            rel for rel in candidate_blobs if classify_diff({rel: "modified"}, roots=roots).test_files
+                        )
 
                     attributed_seam_tests: list[str] = []
                     for tid in new_cand_passed:
                         matched_errs = [err for err in new_base_uncollected if _collection_error_matches_test(err, tid)]
+                        used_suite_wide = False
                         blob_path = (
                             _resolve_test_blob_path(tid, candidate_blobs, diff.test_files, seam_go_modules)
                             if candidate_blobs is not None
@@ -1129,6 +1212,7 @@ def judge_proof(
                             if candidate_blobs is not None and blob_path is None:
                                 continue
                             matched_errs = suite_wide_errs
+                            used_suite_wide = True
 
                         # Scope diagnostics strictly to matched error(s); never fall back to shared
                         # base_tail when collection_diagnostics is populated for any error in this replay.
@@ -1147,6 +1231,16 @@ def judge_proof(
                             causal_seam_names = missing_in_diag & product_seam_names
                             if not causal_seam_names:
                                 continue
+                            if used_suite_wide and blob_path is not None:
+                                cited_files = _diag_referenced_files(diag_text)
+                                cited_test_files = [
+                                    rf
+                                    for rf in cited_files
+                                    if any(_same_file(tf, rf) for tf in known_test_files)
+                                    or classify_diff({rf: "modified"}, roots=roots).test_files
+                                ]
+                                if cited_test_files and not any(_same_file(blob_path, rf) for rf in cited_test_files):
+                                    continue
                         elif candidate_blobs is not None:
                             # Real replays with candidate_blobs fail closed when diagnostic output is absent.
                             continue
@@ -1156,7 +1250,11 @@ def judge_proof(
                                 if any(tf in candidate_blobs for tf in diff.test_files):
                                     continue
                             else:
-                                test_words = _seam_tokens(candidate_blobs[blob_path].decode("utf-8", errors="replace"))
+                                test_words = seam_tokens_cache.get(blob_path)
+                                if test_words is None:
+                                    raw_test_text = candidate_blobs[blob_path].decode("utf-8", errors="replace")
+                                    test_words = _seam_tokens(_strip_comments_for_seam(raw_test_text, blob_path))
+                                    seam_tokens_cache[blob_path] = test_words
                                 if not (test_words & causal_seam_names):
                                     continue
                         attributed_seam_tests.append(tid)
@@ -1188,6 +1286,9 @@ def judge_proof(
                     failures.append("the candidate's tests pass on the unfixed effective base (exit 0)")
                 else:
                     unverified.append("base_with_candidate_tests replay failed to produce structured per-test results")
+            elif cand_res is None and base_t_res is not None:
+                # Per-test runner produced structured results on base but none on candidate (missing sidecar/report).
+                unverified.append("candidate replay failed to produce structured per-test results")
             elif cand_res is None:
                 # Exit-code-only fallback when runner cannot report per-test results on either tree.
                 if base_with_candidate_tests_receipt.exit_code == 0:

@@ -97,6 +97,49 @@ def _bounded_narrow(cmd: str) -> str | None:
     return cmd if len(cmd) <= _MAX_NARROW_CMD_CHARS else None
 
 
+def _narrow_go_packages(words: list[str], test_ids: Sequence[str], tree: Path | str | None) -> list[str]:
+    """When ``tree`` has ``go.mod`` and ``words`` targets ``./...``, narrow to only proving package dirs."""
+    if tree is None or "./..." not in words[2:]:
+        return words[2:]
+    root = Path(tree)
+    gomod = root / "go.mod"
+    if not gomod.is_file() or gomod.is_symlink():
+        return words[2:]
+    mod_path = ""
+    for line in gomod.read_text(encoding="utf-8", errors="replace").splitlines():
+        m = re.match(r"^\s*module\s+(\S+)", line)
+        if m:
+            mod_path = m.group(1).strip().strip('"')
+            break
+    if not mod_path:
+        return words[2:]
+    pkg_dirs: set[str] = set()
+    for tid in test_ids:
+        if "::" not in tid:
+            return words[2:]
+        pkg = tid.split("::", 1)[0].strip()
+        if pkg == mod_path:
+            pkg_dirs.add(".")
+        elif pkg.startswith(mod_path + "/"):
+            rel = pkg[len(mod_path) + 1 :]
+            if not rel or ".." in rel.split("/") or not (root / rel).is_dir():
+                return words[2:]
+            pkg_dirs.add(f"./{rel}")
+        else:
+            return words[2:]
+    if not pkg_dirs:
+        return words[2:]
+    out: list[str] = []
+    replaced = False
+    for w in words[2:]:
+        if w == "./..." and not replaced:
+            out.extend(sorted(pkg_dirs))
+            replaced = True
+        else:
+            out.append(w)
+    return out
+
+
 def narrow(
     framework_name: str,
     command: str,
@@ -106,7 +149,7 @@ def narrow(
     tree: Path | str | None = None,
 ) -> str | None:
     """Build a targeted command selecting only ``test_ids``, or ``None`` if not narrowable."""
-    _ = (directory, tree)
+    _ = directory
     if not command or not test_ids or _has_shell_meta(command):
         return None
     try:
@@ -150,7 +193,8 @@ def narrow(
         if not tops or not all(_GO_TEST_NAME_RE.fullmatch(name) for name in tops):
             return None
         pattern = "^(" + "|".join(tops) + ")$"
-        return _bounded_narrow(shlex.join([words[0], words[1], "-run", pattern, *words[2:]]))
+        tail_args = _narrow_go_packages(words, test_ids, tree)
+        return _bounded_narrow(shlex.join([words[0], words[1], "-run", pattern, *tail_args]))
 
     if framework_name == "node":
         if any(w == "--test-name-pattern" or w.startswith("--test-name-pattern=") for w in words):

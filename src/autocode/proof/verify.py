@@ -896,7 +896,7 @@ def parse_jest_json(report_path: Path, tree: Path) -> dict[str, Any] | None:
     }
 
 
-def parse_mocha_json(output: str) -> dict[str, Any] | None:
+def parse_mocha_json(output: str, tree: Path | None = None) -> dict[str, Any] | None:
     start = output.find("{")
     if start < 0:
         return None
@@ -906,20 +906,37 @@ def parse_mocha_json(output: str) -> dict[str, Any] | None:
         return None
     if not isinstance(data, dict) or "stats" not in data:
         return None
-    passed = [str(t.get("fullTitle") or t.get("title") or "") for t in data.get("passes") or () if isinstance(t, dict)]
-    failed = [
-        str(t.get("fullTitle") or t.get("title") or "") for t in data.get("failures") or () if isinstance(t, dict)
-    ]
-    skipped = [
-        str(t.get("fullTitle") or t.get("title") or "") for t in data.get("pending") or () if isinstance(t, dict)
-    ]
+    resolved_tree = tree.resolve() if tree is not None else None
+
+    def _mocha_tid(entry: Mapping[str, Any]) -> str:
+        title = str(entry.get("fullTitle") or entry.get("title") or "").strip()
+        if not title:
+            return ""
+        raw_file = str(entry.get("file") or "").strip()
+        if not raw_file:
+            return title
+        rel_file = raw_file.replace("\\", "/")
+        if resolved_tree is not None:
+            try:
+                rel_file = Path(raw_file).resolve().relative_to(resolved_tree).as_posix()
+            except (OSError, ValueError):
+                rel_file = rel_file.removeprefix("./")
+        else:
+            rel_file = rel_file.removeprefix("./")
+        return f"{rel_file}::{title}" if rel_file else title
+
+    passed = [_mocha_tid(t) for t in data.get("passes") or () if isinstance(t, dict)]
+    failed = [_mocha_tid(t) for t in data.get("failures") or () if isinstance(t, dict)]
+    skipped = [_mocha_tid(t) for t in data.get("pending") or () if isinstance(t, dict)]
     return {
         "passed": sorted(set(p for p in passed if p)),
         "failed": sorted(set(f for f in failed if f)),
         "skipped": sorted(set(s for s in skipped if s)),
         "collection_errors": [],
         "complete": True,
-        "total": len(set(passed)) + len(set(failed)) + len(set(skipped)),
+        "total": len(set(p for p in passed if p))
+        + len(set(f for f in failed if f))
+        + len(set(s for s in skipped if s)),
     }
 
 
@@ -1086,6 +1103,11 @@ def run_suite(
         sidecar = ev_dir / f"{label}.rspec.json"
         exec_cmd = f"{command} --format json --out {shlex.quote(str(sidecar))}"
 
+    # Always remove stale log/sidecar files before executing so a startup crash can never read an earlier run's output.
+    log_path.unlink(missing_ok=True)
+    if sidecar is not None:
+        sidecar.unlink(missing_ok=True)
+
     receipt = run_command(exec_cmd, root, log_path, timeout=timeout)
     raw_output = log_path.read_text(encoding="utf-8", errors="replace")
 
@@ -1103,7 +1125,7 @@ def run_suite(
     elif framework.name == "jest" and sidecar is not None:
         results = parse_jest_json(sidecar, root)
     elif framework.name == "mocha":
-        results = parse_mocha_json(raw_output)
+        results = parse_mocha_json(raw_output, root)
     elif framework.name == "cargo":
         results = parse_cargo_output(raw_output)
     elif framework.name == "rspec" and sidecar is not None:

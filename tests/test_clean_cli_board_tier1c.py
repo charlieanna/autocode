@@ -1778,6 +1778,36 @@ class Tier1CCLIBoardMCPTests(unittest.TestCase):
             self.assertEqual(1, c_pr_sym)
             self.assertIn("symlink", e_pr_sym.lower())
 
+            # Run #7 R7-P2-1: `cmd_pr --skip-pin-check` still refuses symlinked saved workspace when project_root moved!
+            sym_ws = tmp / "direct_symlink_ws"
+            sym_ws.symlink_to(resolved_p1b_root)
+            moved_run = tmp / "moved_root_run"
+            moved_run.mkdir(parents=True)
+            (moved_run / "state.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 2,
+                        "run_id": "r-moved",
+                        "task": "t",
+                        "status": "DONE",
+                        "phase": "COMPLETE",
+                        "mode": "unattended",
+                        "project_root": str(tmp / "nonexistent_moved_root"),
+                        "workspace": str(sym_ws),
+                        "branch_name": "",
+                        "base_commit": "0" * 40,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (moved_run / "pr-receipt.json").write_text(
+                json.dumps({"source_tree_sha256": "a" * 64, "verified_workspace": str(resolved_p1b_root)}),
+                encoding="utf-8",
+            )
+            c_pr_moved, _, e_pr_moved = _capture_cli(["pr", "--run-dir", str(moved_run), "--skip-pin-check", "--json"])
+            self.assertEqual(1, c_pr_moved)
+            self.assertIn("symlink", e_pr_moved.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -19,7 +19,6 @@ from typing import Any
 
 from .judgment import MutantOutcome, MutantRecord
 from .mutants import Mutant, apply, python_mutants
-from .proof_stability import outcome_of
 from .text_mutants import LANGUAGES as TEXT_LANGUAGES
 from .text_mutants import text_mutants
 
@@ -121,15 +120,22 @@ def _did_not_parse(receipt: Mapping[str, Any] | None) -> bool:
 
 
 def judge(receipt: Mapping[str, Any] | None, tests: Sequence[str]) -> tuple[MutantOutcome, list[str]]:
-    """Classify one mutant run against proving ``tests`` into ``(outcome, surviving_tests)``."""
+    """Classify one mutant run against proving ``tests`` into ``(outcome, surviving_tests)`` in O(N)."""
     if not receipt or receipt.get("error"):
         return "not_run", []
     if receipt.get("timed_out"):
         return "timeout", []
-    seen = [outcome_of(receipt, test) for test in tests]
-    if "fail" in seen or receipt.get("exit_code") not in (0, None):
+    results = receipt.get("results")
+    if not isinstance(results, Mapping):
+        return "not_run", []
+    failed_set = set(results.get("failed") or ())
+    passed_set = set(results.get("passed") or ())
+    collection_errors = results.get("collection_errors") or ()
+    if any(test in failed_set for test in tests):
         return "killed", []
-    passed = [test for test, outcome in zip(tests, seen, strict=True) if outcome == "pass"]
+    if collection_errors or receipt.get("exit_code") not in (0, None):
+        return "killed", []
+    passed = [test for test in tests if test in passed_set]
     if passed and receipt.get("exit_code") == 0:
         return "survived", passed
     return "not_run", []
@@ -144,6 +150,8 @@ def run_mutations(
     changed_lines_by_file: Mapping[str, Sequence[int]],
     run_suite_fn: Callable[[str, str], Mapping[str, Any]],
     limit_per_file: int = 6,
+    max_total_mutants: int | None = None,
+    budget_seconds: float | None = BUDGET_SECONDS,
 ) -> list[MutantRecord]:
     """Generate and execute bounded mutants on changed lines, returning ``MutantRecord`` rows."""
     effective = runner_name(framework_name, command)
@@ -153,8 +161,9 @@ def run_mutations(
     forward = effective in FORWARD_TIME
     run_cmd = _proof_environment(command) if is_python else _uncached(command)
     root = Path(tree).resolve()
-    records: list[MutantRecord] = []
 
+    # Stage candidate mutants per file first so multi-file diffs can be balanced round-robin under max_total_mutants.
+    per_file_plan: list[list[tuple[str, Path, bytes, str, os.stat_result, Mutant]]] = []
     for rel_path in sorted(changed_lines_by_file):
         rel_p = PurePosixPath(rel_path)
         if rel_p.is_absolute() or not rel_p.parts or ".." in rel_p.parts:
@@ -185,35 +194,57 @@ def run_mutations(
             muts, _ = python_mutants(rel_path, source, lines, limit=limit_per_file)
         else:
             muts, _ = text_mutants(rel_path, source, lines, limit=limit_per_file)
+        if muts:
+            per_file_plan.append([(rel_path, target, source, blob_sha, times, m) for m in muts])
 
-        for idx, mut in enumerate(muts, start=1):
-            mutated = apply(source, mut)
-            if mutated == source:
-                continue
-            try:
-                target.write_bytes(mutated)
-                os.utime(
-                    target,
-                    ns=(times.st_atime_ns, _later(target) if forward else times.st_mtime_ns - idx * 1_000_000_000),
-                )
-                receipt = run_suite_fn(run_cmd, f"mutant-{idx:02d}")
-            finally:
-                target.write_bytes(source)
-                os.utime(target, ns=(times.st_atime_ns, _later(target) if forward else times.st_mtime_ns))
+    scheduled: list[tuple[str, Path, bytes, str, os.stat_result, Mutant]] = []
+    if max_total_mutants is not None and max_total_mutants > 0:
+        # Round-robin across files so large multi-file diffs stay bounded while touching every changed file.
+        max_len = max((len(items) for items in per_file_plan), default=0)
+        for pos in range(max_len):
+            for items in per_file_plan:
+                if pos < len(items):
+                    scheduled.append(items[pos])
+                    if len(scheduled) >= max_total_mutants:
+                        break
+            if len(scheduled) >= max_total_mutants:
+                break
+    else:
+        for items in per_file_plan:
+            scheduled.extend(items)
 
-            if not is_python and (_did_not_build(receipt) or _wrote_no_report(receipt)):
-                continue
-            outcome, _passed = judge(receipt, proving_tests)
-            records.append(
-                MutantRecord(
-                    mutant_id=mut.id,
-                    path=rel_path,
-                    line=mut.line,
-                    operator=mut.operator,
-                    before=mut.before,
-                    after=mut.after,
-                    outcome=outcome,
-                    blob_sha256=blob_sha,
-                )
+    records: list[MutantRecord] = []
+    started = time.monotonic()
+    for global_idx, (rel_path, target, source, blob_sha, times, mut) in enumerate(scheduled, start=1):
+        if budget_seconds is not None and (time.monotonic() - started) >= budget_seconds:
+            break
+        mutated = apply(source, mut)
+        if mutated == source:
+            continue
+        try:
+            target.write_bytes(mutated)
+            os.utime(
+                target,
+                ns=(times.st_atime_ns, _later(target) if forward else times.st_mtime_ns - global_idx * 1_000_000_000),
             )
+            receipt = run_suite_fn(run_cmd, f"mutant-{global_idx:03d}")
+        finally:
+            target.write_bytes(source)
+            os.utime(target, ns=(times.st_atime_ns, _later(target) if forward else times.st_mtime_ns))
+
+        if _did_not_build(receipt) or _wrote_no_report(receipt):
+            continue
+        outcome, _passed = judge(receipt, proving_tests)
+        records.append(
+            MutantRecord(
+                mutant_id=mut.id,
+                path=rel_path,
+                line=mut.line,
+                operator=mut.operator,
+                before=mut.before,
+                after=mut.after,
+                outcome=outcome,
+                blob_sha256=blob_sha,
+            )
+        )
     return records

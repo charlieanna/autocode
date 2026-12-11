@@ -2281,6 +2281,297 @@ class AuditFindings6To9Tests(unittest.TestCase):
         self.assertIsNotNone(p.proof_stability.narrow("pytest", "pytest", huge_pytest[:3]))
         self.assertIsNotNone(p.proof_stability.narrow("go", "go test ./...", huge_go[:3]))
 
+    def test_run7_triad_proof_and_mutation_regressions(self) -> None:
+        """Regressions for Run #7 Triad + GLM 5.4 + O1_expr_1029 scaling findings."""
+        p = _proof()
+        v = p.verify
+        mc = p.mutation_check
+        ps = p.proof_stability
+
+        # R7-P1-2 (a): Suite-wide RSpec fallback with backtrace isolates only cited failing spec file.
+        v_rspec_bt = p.judge_proof(
+            changes={
+                "app/feature.rb": "added",
+                "spec/foo_spec.rb": "added",
+                "spec/smoke_spec.rb": "added",
+            },
+            candidate_receipt=p.CommandReceipt(
+                "rspec",
+                0,
+                results=p.SuiteResults(
+                    passed=("spec/foo_spec.rb::Feature runs", "spec/smoke_spec.rb::smoke works"),
+                    complete=True,
+                ),
+            ),
+            base_with_candidate_tests_receipt=p.CommandReceipt(
+                "rspec",
+                1,
+                results=p.SuiteResults(
+                    collection_errors=("rspec::[errors outside examples: 1]",),
+                    collection_diagnostics={
+                        "rspec::[errors outside examples: 1]": (
+                            "LoadError: cannot load such file -- ../app/feature\n"
+                            "# ./spec/foo_spec.rb:1:in `require_relative'"
+                        )
+                    },
+                    complete=False,
+                ),
+            ),
+            allow_import_seam=True,
+            candidate_blobs={
+                "app/feature.rb": b"module Feature; end\n",
+                "spec/foo_spec.rb": b"require_relative '../app/feature'\n",
+                "spec/smoke_spec.rb": b"x = 'feature'\nexpect(x).to eq('feature')\n",
+            },
+        )
+        self.assertEqual("PASS", v_rspec_bt.status, v_rspec_bt.failures)
+        self.assertEqual(("spec/foo_spec.rb::Feature runs",), v_rspec_bt.fail_to_pass)
+
+        # R7-P1-2 (b): Without backtrace, comment-only mention of `feature` in unrelated spec gets ZERO credit.
+        v_rspec_comment = p.judge_proof(
+            changes={"app/feature.rb": "added", "spec/smoke_spec.rb": "added"},
+            candidate_receipt=p.CommandReceipt(
+                "rspec",
+                0,
+                results=p.SuiteResults(passed=("spec/smoke_spec.rb::smoke works",), complete=True),
+            ),
+            base_with_candidate_tests_receipt=p.CommandReceipt(
+                "rspec",
+                1,
+                results=p.SuiteResults(
+                    collection_errors=("rspec::[errors outside examples: 1]",),
+                    collection_diagnostics={
+                        "rspec::[errors outside examples: 1]": "LoadError: cannot load such file -- ../app/feature"
+                    },
+                    complete=False,
+                ),
+            ),
+            allow_import_seam=True,
+            candidate_blobs={
+                "app/feature.rb": b"module Feature; end\n",
+                "spec/smoke_spec.rb": b"# mentions feature only in comment\nexpect(1).to eq(1)\n",
+            },
+        )
+        self.assertEqual("FAIL", v_rspec_comment.status)
+        self.assertEqual((), v_rspec_comment.fail_to_pass)
+
+        # R7-P1-3: Reciprocal absent candidate SuiteResults when base has structured results -> UNVERIFIED (not PASS!).
+        v_cand_none = p.judge_proof(
+            changes={"app.py": "modified", "tests/test_app.py": "modified"},
+            candidate_receipt=p.CommandReceipt("pytest", 0, results=None),
+            base_with_candidate_tests_receipt=p.CommandReceipt(
+                "pytest",
+                1,
+                results=p.SuiteResults(failed=("tests/test_app.py::test_fix",), complete=True),
+            ),
+        )
+        self.assertEqual("UNVERIFIED", v_cand_none.status)
+        self.assertEqual((), v_cand_none.fail_to_pass)
+
+        # R7-P2-2 + V7-A3: Rust E0583 and E0433 patterns + per-parser collection_diagnostics unit tests.
+        self.assertIn(
+            "feature", p.judgment._missing_names_from_output("error[E0583]: file not found for module `feature`")
+        )
+        self.assertIn(
+            "Feature",
+            p.judgment._missing_names_from_output("error[E0433]: failed to resolve: use of undeclared type `Feature`"),
+        )
+        self.assertIn(
+            "feature",
+            p.judgment._missing_names_from_output(
+                "error[E0433]: failed to resolve: use of undeclared crate or module `feature`"
+            ),
+        )
+
+        cargo_res = v.parse_cargo_output(
+            "error[E0583]: file not found for module `feature`\n --> tests/feat.rs:1:1\nerror: could not compile `demo`"
+        )
+        assert cargo_res is not None
+        self.assertEqual(["cargo::[build failed]"], cargo_res["collection_errors"])
+        self.assertIn(
+            "file not found for module `feature`", cargo_res["collection_diagnostics"]["cargo::[build failed]"]
+        )
+
+        # DOC-P1-1: Mocha preserves `file` field so identically titled tests in separate files stay distinct!
+        mocha_json = json.dumps(
+            {
+                "stats": {"tests": 2},
+                "passes": [{"title": "returns expected value", "file": "/repo/test/smoke.test.js"}],
+                "failures": [{"title": "returns expected value", "file": "/repo/test/feature.test.js"}],
+                "pending": [],
+            }
+        )
+        mocha_parsed = v.parse_mocha_json(mocha_json, Path("/repo"))
+        assert mocha_parsed is not None
+        self.assertEqual(["test/smoke.test.js::returns expected value"], mocha_parsed["passed"])
+        self.assertEqual(["test/feature.test.js::returns expected value"], mocha_parsed["failed"])
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            # Node, Vitest, and RSpec collection_diagnostics payloads populated cleanly.
+            node_rep = tmp / "node.jsonl"
+            node_rep.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"protocol": "autocode-node-tests"}),
+                        json.dumps(
+                            {
+                                "type": "fail",
+                                "file": "tests/feat.test.js",
+                                "name": "tests/feat.test.js",
+                                "file_wrapper": True,
+                                "failure_type": "testCodeFailure",
+                                "error_message": "ERR_MODULE_NOT_FOUND: Cannot find module './feat.js'",
+                            }
+                        ),
+                        json.dumps({"type": "end"}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            node_parsed = v.parse_node_reporter_output(node_rep)
+            assert node_parsed is not None
+            self.assertIn(
+                "Cannot find module", node_parsed["collection_diagnostics"]["tests/feat.test.js::[load error]"]
+            )
+
+            vitest_rep = tmp / "vitest.json"
+            vitest_rep.write_text(
+                json.dumps(
+                    {
+                        "protocol": "autocode-vitest-tests",
+                        "complete": True,
+                        "files": [
+                            {
+                                "file": "tests/feat.test.ts",
+                                "collection_error": True,
+                                "collection_error_message": "Failed to resolve import './feat' from 'tests/feat.test.ts'",
+                                "tests": [],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            vitest_parsed = v.parse_vitest_reporter_output(vitest_rep, tmp)
+            assert vitest_parsed is not None
+            self.assertIn(
+                "Failed to resolve import",
+                vitest_parsed["collection_diagnostics"]["tests/feat.test.ts::[collection error]"],
+            )
+
+            rspec_rep = tmp / "rspec.json"
+            rspec_rep.write_text(
+                json.dumps(
+                    {
+                        "examples": [],
+                        "summary": {"errors_outside_of_examples_count": 1},
+                        "messages": ["LoadError: cannot load such file -- ../app/feature"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rspec_parsed = v.parse_rspec_json(rspec_rep)
+            assert rspec_parsed is not None
+            self.assertIn(
+                "cannot load such file",
+                rspec_parsed["collection_diagnostics"]["rspec::[errors outside examples: 1]"],
+            )
+
+            # DOC-P1-2: run_suite removes stale sidecars BEFORE running command so startup crashes never read old output!
+            ev_dir = tmp / "ev"
+            ev_dir.mkdir()
+            stale = ev_dir / "mutant-001.jest.json"
+            stale.write_text(json.dumps({"testResults": [{"name": "a.test.js", "status": "failed"}]}), encoding="utf-8")
+            rec_stale = v.run_suite(
+                v.Framework("jest", "false", True, True),
+                "false",
+                tmp,
+                ev_dir,
+                "mutant-001",
+                timeout=10,
+            )
+            self.assertFalse(stale.exists())
+            self.assertIsNone(rec_stale["results"])
+
+            # R7-P1-4 & R7-P1-5: mutation_check.judge() is O(N) on 25k tests AND never counts results=None as killed!
+            many_ids = [f"pkg::TestBig/case_{i:05d}" for i in range(25_000)]
+            t0 = time.monotonic()
+            out_surv, surv_list = mc.judge(
+                {"exit_code": 0, "results": {"passed": many_ids, "failed": [], "skipped": []}}, many_ids
+            )
+            self.assertEqual("survived", out_surv)
+            self.assertEqual(25_000, len(surv_list))
+            self.assertLess(time.monotonic() - t0, 3.0)
+            self.assertEqual(
+                ("not_run", []), mc.judge({"exit_code": 127, "results": None}, ["tests/test_a.py::test_x"])
+            )
+
+            # DOC-P1-2 + R7-P1-5 + O1_expr_1029 scaling:
+            # unique mutant-001..N labels across files, Python exit-127 missing-report skipped,
+            # round-robin max_total_mutants cap, and budget_seconds stop!
+            py_proj = tmp / "py_mut"
+            py_proj.mkdir()
+            for fname in ("a.py", "b.py", "c.py"):
+                (py_proj / fname).write_text(
+                    "def f(x):\n    if x > 0:\n        return x + 1\n    if x < -5:\n        return -1\n    return 0\n",
+                    encoding="utf-8",
+                )
+            seen_labels: list[str] = []
+
+            def _fake_py_suite(_cmd: str, lbl: str) -> dict[str, object]:
+                seen_labels.append(lbl)
+                return {"exit_code": 127, "results": None, "timed_out": False, "error": ""}
+
+            py_skipped = mc.run_mutations(
+                tree=py_proj,
+                framework_name="pytest",
+                command="pytest",
+                proving_tests=["tests/test_a.py::test_f"],
+                changed_lines_by_file={"a.py": [2, 3, 4], "b.py": [2, 3, 4], "c.py": [2, 3, 4]},
+                run_suite_fn=_fake_py_suite,
+                limit_per_file=4,
+                max_total_mutants=4,
+            )
+            # Exit 127 with results=None is skipped (not killed!), max_total_mutants=4 caps total runs to 4,
+            # and labels are globally unique (never restarting mutant-01 per file!).
+            self.assertEqual([], py_skipped)
+            self.assertEqual(4, len(seen_labels))
+            self.assertEqual(len(seen_labels), len(set(seen_labels)))
+
+            # budget_seconds=0.0 immediately stops cleanly without executing mutants.
+            budget_labels: list[str] = []
+            mc.run_mutations(
+                tree=py_proj,
+                framework_name="pytest",
+                command="pytest",
+                proving_tests=["tests/test_a.py::test_f"],
+                changed_lines_by_file={"a.py": [2, 3]},
+                run_suite_fn=lambda _c, lbl: budget_labels.append(lbl) or {"exit_code": 0, "results": {"passed": []}},
+                budget_seconds=0.0,
+            )
+            self.assertEqual([], budget_labels)
+
+            # Go package-level narrowing converts `./...` -> exact proving subpackage dirs when tree has go.mod!
+            go_proj = tmp / "go_mod"
+            (go_proj / "optimizer").mkdir(parents=True)
+            (go_proj / "ast").mkdir(parents=True)
+            (go_proj / "go.mod").write_text("module github.com/expr-lang/expr\n\ngo 1.18\n", encoding="utf-8")
+            go_narrow = ps.narrow(
+                "go",
+                "go test ./...",
+                [
+                    "github.com/expr-lang/expr/optimizer::TestOpt/sub1",
+                    "github.com/expr-lang/expr/ast::TestAst",
+                ],
+                tree=go_proj,
+            )
+            assert go_narrow is not None
+            self.assertNotIn("./...", go_narrow)
+            self.assertIn("./ast", go_narrow)
+            self.assertIn("./optimizer", go_narrow)
+
 
 if __name__ == "__main__":
     unittest.main()
