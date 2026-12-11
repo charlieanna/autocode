@@ -394,7 +394,7 @@ def _stub_superseded_go_tests(tree: Path, superseded: Sequence[SupersededTest]) 
     return modified
 
 
-_GO_UNUSED_IMPORT_RE = re.compile(r'([^\s:]+?\.go):(\d+):\d+:\s*"([^"]+)"\s+imported and not used')
+_GO_UNUSED_IMPORT_RE = re.compile(r'([^\s:]+?\.go):(\d+):\d+:\s*"([^"]+)"\s+imported(?:\s+as\s+\S+)?\s+and not used')
 
 
 def _blank_unused_go_imports(tree: Path, modified_rel_files: Sequence[str], build_output: str) -> bool:
@@ -710,8 +710,15 @@ def run_unified_proof(
                         command=mut_cmd,
                         proving_tests=proving_ids,
                         changed_lines_by_file=changed_lines_by_file,
-                        run_suite_fn=lambda cmd, lbl: verify.run_suite(
-                            fw, cmd, replays.candidate, ev_dir / "mutants", lbl, timeout=min(timeout_seconds, 60.0)
+                        run_suite_fn=lambda cmd, lbl, rem=None: verify.run_suite(
+                            fw,
+                            cmd,
+                            replays.candidate,
+                            ev_dir / "mutants",
+                            lbl,
+                            timeout=min(timeout_seconds, 60.0)
+                            if rem is None
+                            else max(0.5, min(timeout_seconds, 60.0, rem)),
                         ),
                         limit_per_file=max_mutants_per_file,
                         max_total_mutants=max_total_mutants,

@@ -699,6 +699,7 @@ def parse_go_json(output: str) -> dict[str, Any] | None:
     failed: list[str] = []
     skipped: list[str] = []
     build_errors: list[str] = []
+    pkg_failed: set[str] = set()
     pkg_build_output: dict[str, list[str]] = {}
     saw_event = False
     for line in output.splitlines():
@@ -729,6 +730,8 @@ def parse_go_json(output: str) -> dict[str, Any] | None:
                     fb_pkg = raw_fb.strip().split(" [", 1)[0].strip()
                     if fb_pkg and fb_pkg != pkg and fb_pkg in pkg_build_output:
                         pkg_build_output.setdefault(pkg, []).extend(pkg_build_output[fb_pkg])
+            else:
+                pkg_failed.add(pkg)
             continue
         if not isinstance(test, str) or not test:
             continue
@@ -741,6 +744,13 @@ def parse_go_json(output: str) -> dict[str, Any] | None:
             skipped.append(tid)
     if not saw_event:
         return None
+    failed_set = set(failed)
+    build_error_pkgs = {err.split("::", 1)[0] for err in build_errors}
+    for pkg in sorted(pkg_failed):
+        if pkg in build_error_pkgs:
+            continue
+        if not any(tid.startswith(f"{pkg}::") for tid in failed_set):
+            failed.append(f"{pkg}::[package failed]")
     unique_build_errors = sorted(set(build_errors))
     collection_diagnostics: dict[str, str] = {}
     for err_key in unique_build_errors:

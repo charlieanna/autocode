@@ -741,6 +741,30 @@ class PRReceiptVerificationTests(unittest.TestCase):
             self.assertNotIn(".venv", snap.entries)
             self.assertNotIn("node_modules", snap.entries)
 
+    def test_stage_verified_snapshot_tree_preserves_tracked_files_under_ignored_prefixes(self) -> None:
+        """OSS-1-tracked-files: pre-existing git-tracked files under venv/ are preserved in delivered commits."""
+        wt = _wt()
+        with tempfile.TemporaryDirectory() as tmp_str:
+            repo = Path(tmp_str) / "repo"
+            repo.mkdir()
+            (repo / "app.py").write_text("X = 1\n", encoding="utf-8")
+            (repo / "venv").mkdir()
+            (repo / "venv" / "README.md").write_text("tracked doc\n", encoding="utf-8")
+            _init_repo(repo)
+
+            task_wt = wt.create_task_worktree(repo, "Update app keeping tracked venv doc")
+            (task_wt.worktree_path / "app.py").write_text("X = 2\n", encoding="utf-8")
+            delivery = wt.deliver_to_branch(task_wt, "update app")
+            ls_tree = subprocess.run(
+                ["git", "ls-tree", "-r", "--name-only", delivery.commit_sha],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.splitlines()
+            self.assertIn("app.py", ls_tree)
+            self.assertIn("venv/README.md", ls_tree)
+
 
 if __name__ == "__main__":
     unittest.main()

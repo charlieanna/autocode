@@ -295,11 +295,13 @@ def stage_verified_snapshot_tree(
     if preserve_gitlinks_from is not None:
         base_entries = parse_git_ls_tree(run_git(git_cwd, ("ls-tree", "-r", "-z", preserve_gitlinks_from)).stdout)
         for rel, (mode, obj_sha) in sorted(base_entries.items()):
-            if mode == "160000" and rel not in snap.entries:
+            if rel in snap.entries:
+                continue
+            if mode == "160000" or should_ignore_source_rel(rel):
                 preserved_gitlinks[rel] = obj_sha
                 run_git(
                     git_cwd,
-                    ("update-index", "--add", "--cacheinfo", f"160000,{obj_sha},{rel}"),
+                    ("update-index", "--add", "--cacheinfo", f"{mode},{obj_sha},{rel}"),
                     env=env,
                 )
 

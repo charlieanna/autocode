@@ -601,10 +601,89 @@ _HASH_COMMENT_SUFFIXES: frozenset[str] = frozenset({".py", ".rb"})
 _SLASH_COMMENT_SUFFIXES: frozenset[str] = frozenset(
     {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".go", ".rs", ".java", ".kt", ".c", ".cc", ".cpp", ".h", ".php"}
 )
-_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_RUBY_BLOCK_COMMENT_START_RE = re.compile(r"^=begin(?:\s|$)")
+_RUBY_BLOCK_COMMENT_END_RE = re.compile(r"^=end(?:\s|$)")
 _DIAG_FILE_REF_RE = re.compile(
     r"(?:-->\s*|(?<![A-Za-z0-9_./-]))([A-Za-z0-9_./-]+\.(?:rb|rs|py|js|jsx|ts|tsx|mjs|cjs|go|java)):(\d+)"
 )
+
+
+def _strip_slash_comments(text: str, *, nested_blocks: bool) -> str:
+    """Strip ``//`` and ``/* ... */`` comments (supporting nested blocks for Rust) outside string literals."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_sq = False
+    in_dq = False
+    esc = False
+    block_depth = 0
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if block_depth > 0:
+            if nested_blocks and ch == "/" and nxt == "*":
+                block_depth += 1
+                i += 2
+                continue
+            if ch == "*" and nxt == "/":
+                block_depth -= 1
+                i += 2
+                if block_depth == 0:
+                    out.append(" ")
+                continue
+            if ch == "\n":
+                out.append("\n")
+            i += 1
+            continue
+        if in_sq or in_dq:
+            out.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif in_sq and ch == "'":
+                in_sq = False
+            elif in_dq and ch == '"':
+                in_dq = False
+            elif ch == "\n":
+                in_sq = False
+                in_dq = False
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            block_depth = 1
+            i += 2
+            continue
+        if ch == "'":
+            in_sq = True
+        elif ch == '"':
+            in_dq = True
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _strip_ruby_block_comments(text: str) -> str:
+    """Strip Ruby ``=begin`` ... ``=end`` multi-line block comments."""
+    out_lines: list[str] = []
+    in_block = False
+    for line in text.splitlines():
+        if not in_block:
+            if _RUBY_BLOCK_COMMENT_START_RE.match(line):
+                in_block = True
+                out_lines.append("")
+                continue
+            out_lines.append(line)
+        else:
+            out_lines.append("")
+            if _RUBY_BLOCK_COMMENT_END_RE.match(line):
+                in_block = False
+    return "\n".join(out_lines)
 
 
 def _strip_comments_for_seam(text: str, rel_path: str) -> str:
@@ -612,31 +691,11 @@ def _strip_comments_for_seam(text: str, rel_path: str) -> str:
     suffix = PurePosixPath(rel_path).suffix.lower()
     cleaned = text
     if suffix in _SLASH_COMMENT_SUFFIXES:
-        cleaned = _BLOCK_COMMENT_RE.sub(" ", cleaned)
-        out_lines: list[str] = []
-        for line in cleaned.splitlines():
-            in_sq = False
-            in_dq = False
-            esc = False
-            cut = len(line)
-            for idx, ch in enumerate(line):
-                if esc:
-                    esc = False
-                    continue
-                if ch == "\\" and (in_sq or in_dq):
-                    esc = True
-                    continue
-                if ch == "'" and not in_dq:
-                    in_sq = not in_sq
-                elif ch == '"' and not in_sq:
-                    in_dq = not in_dq
-                elif ch == "/" and not in_sq and not in_dq and idx + 1 < len(line) and line[idx + 1] == "/":
-                    cut = idx
-                    break
-            out_lines.append(line[:cut])
-        return "\n".join(out_lines)
+        return _strip_slash_comments(cleaned, nested_blocks=(suffix == ".rs"))
     if suffix in _HASH_COMMENT_SUFFIXES:
-        out_lines = []
+        if suffix == ".rb":
+            cleaned = _strip_ruby_block_comments(cleaned)
+        out_lines: list[str] = []
         for line in cleaned.splitlines():
             in_sq = False
             in_dq = False

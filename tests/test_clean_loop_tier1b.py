@@ -1892,6 +1892,25 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
         self.assertIn("PASSED on the\n     baseline (or passed before this repair)", v1)
         self.assertIn("pre-existing baseline limitations", v1)
 
+    def test_blank_unused_go_imports_handles_aliased_import_diagnostic(self) -> None:
+        """P2-1: Go compiler diagnostic '\"pkg\" imported as alias and not used' is blanked cleanly."""
+        lp = _lp()
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tree = Path(tmp_str)
+            (tree / "a_test.go").write_text(
+                'package p\nimport (\n\tstr "strings"\n\t"testing"\n)\nfunc TestOld(t *testing.T) { t.Fatal("stub") }\n',
+                encoding="utf-8",
+            )
+            changed = lp.controller._blank_unused_go_imports(
+                tree,
+                ["a_test.go"],
+                './a_test.go:3:2: "strings" imported as str and not used\n',
+            )
+            self.assertTrue(changed)
+            updated = (tree / "a_test.go").read_text(encoding="utf-8")
+            self.assertIn('_ "strings"', updated)
+            self.assertNotIn('str "strings"', updated)
+
 
 if __name__ == "__main__":
     unittest.main()

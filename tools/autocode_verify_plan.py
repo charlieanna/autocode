@@ -12,6 +12,8 @@ test-case markers; imports nothing from the runner or controller.
 from __future__ import annotations
 
 import json
+import subprocess
+import tempfile
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Final, cast
 
@@ -259,7 +261,82 @@ def load(plan_ref: str | Path) -> dict[str, Any]:
     return _from_export_file(path)
 
 
-def check_guards(base_suite: dict | None, result: dict, guards: tuple[str, ...]) -> tuple[list[str], list[str]]:
+def run_guard_commands(
+    workspace: Path,
+    base_commit: str,
+    guard_commands: tuple[str, ...],
+    *,
+    timeout: int = 300,
+) -> tuple[list[str], list[str]]:
+    """Run approved ``guard: run ...`` commands on both ``base_commit`` and live ``workspace``."""
+    if not guard_commands:
+        return [], []
+    preserved: list[str] = []
+    missing: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="autocode-guard-base-") as td:
+        base_wt = Path(td) / "base"
+        added = subprocess.run(
+            ["git", "worktree", "add", "--detach", "--quiet", str(base_wt), base_commit],
+            cwd=workspace,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if added.returncode != 0:
+            for gcmd in guard_commands:
+                missing.append(f"Approved guard command could not prepare base checkout ({base_commit[:12]}): {gcmd}")
+            return [], missing
+        try:
+            for gcmd in guard_commands:
+                try:
+                    base_res = subprocess.run(
+                        gcmd,
+                        shell=True,
+                        cwd=base_wt,
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    missing.append(f"Approved guard command timed out on base: {gcmd}")
+                    continue
+                try:
+                    cand_res = subprocess.run(
+                        gcmd,
+                        shell=True,
+                        cwd=workspace,
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    missing.append(f"Approved guard command timed out on candidate: {gcmd}")
+                    continue
+                if cand_res.returncode != 0:
+                    missing.append(f"Approved guard command failed on candidate (exit {cand_res.returncode}): {gcmd}")
+                elif base_res.returncode != 0:
+                    missing.append(f"Approved guard command did not pass on base (exit {base_res.returncode}): {gcmd}")
+                else:
+                    preserved.append(gcmd)
+        finally:
+            subprocess.run(
+                ["git", "worktree", "remove", "--force", str(base_wt)],
+                cwd=workspace,
+                capture_output=True,
+                check=False,
+            )
+    return preserved, missing
+
+
+def check_guards(
+    base_suite: dict | None,
+    result: dict,
+    guards: tuple[str, ...],
+    *,
+    suppress_suite_fallback: bool = False,
+) -> tuple[list[str], list[str]]:
     """Return ``(preserved_tests, missing_guard_failures)`` for a plan's ``guard:`` criteria."""
     checks = result.get("checks") or {}
     base_receipt = (base_suite or {}).get("receipt") or {}
@@ -277,10 +354,14 @@ def check_guards(base_suite: dict | None, result: dict, guards: tuple[str, ...])
             matched.extend(hits)
         else:
             missing.append(f"Approved guard test did not pass on both base and candidate: {guard_name}")
-    preserved = sorted(dict.fromkeys(matched or pass_to_pass))
+    if suppress_suite_fallback and not guards:
+        preserved: list[str] = []
+    else:
+        preserved = sorted(dict.fromkeys(matched or pass_to_pass))
     if (
         not preserved
         and not guards
+        and not suppress_suite_fallback
         and base_receipt.get("exit_code") == 0
         and cand_receipt.get("exit_code") == 0
         and not result.get("failures")

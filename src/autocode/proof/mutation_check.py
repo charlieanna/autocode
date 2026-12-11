@@ -10,6 +10,7 @@ Zero legacy ``tools/`` imports.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import os
 import shlex
 import time
@@ -141,6 +142,21 @@ def judge(receipt: Mapping[str, Any] | None, tests: Sequence[str]) -> tuple[Muta
     return "not_run", []
 
 
+def _run_suite_accepts_timeout(run_suite_fn: Callable[..., Mapping[str, Any]]) -> bool:
+    """Return True if ``run_suite_fn`` accepts a 3rd positional ``remaining_seconds`` argument."""
+    try:
+        sig = inspect.signature(run_suite_fn)
+    except (TypeError, ValueError):
+        return False
+    positional = 0
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_POSITIONAL:
+            return True
+        if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
+            positional += 1
+    return positional >= 3
+
+
 def run_mutations(
     *,
     tree: Path,
@@ -148,12 +164,13 @@ def run_mutations(
     command: str,
     proving_tests: Sequence[str],
     changed_lines_by_file: Mapping[str, Sequence[int]],
-    run_suite_fn: Callable[[str, str], Mapping[str, Any]],
+    run_suite_fn: Callable[..., Mapping[str, Any]],
     limit_per_file: int = 6,
     max_total_mutants: int | None = None,
     budget_seconds: float | None = BUDGET_SECONDS,
 ) -> list[MutantRecord]:
     """Generate and execute bounded mutants on changed lines, returning ``MutantRecord`` rows."""
+    started = time.monotonic()
     effective = runner_name(framework_name, command)
     if effective not in FRAMEWORKS:
         return []
@@ -214,10 +231,13 @@ def run_mutations(
             scheduled.extend(items)
 
     records: list[MutantRecord] = []
-    started = time.monotonic()
+    pass_remaining = _run_suite_accepts_timeout(run_suite_fn)
     for global_idx, (rel_path, target, source, blob_sha, times, mut) in enumerate(scheduled, start=1):
-        if budget_seconds is not None and (time.monotonic() - started) >= budget_seconds:
-            break
+        remaining: float | None = None
+        if budget_seconds is not None:
+            remaining = budget_seconds - (time.monotonic() - started)
+            if remaining <= 0.0:
+                break
         mutated = apply(source, mut)
         if mutated == source:
             continue
@@ -227,12 +247,15 @@ def run_mutations(
                 target,
                 ns=(times.st_atime_ns, _later(target) if forward else times.st_mtime_ns - global_idx * 1_000_000_000),
             )
-            receipt = run_suite_fn(run_cmd, f"mutant-{global_idx:03d}")
+            if pass_remaining:
+                receipt = run_suite_fn(run_cmd, f"mutant-{global_idx:03d}", remaining)
+            else:
+                receipt = run_suite_fn(run_cmd, f"mutant-{global_idx:03d}")
         finally:
             target.write_bytes(source)
             os.utime(target, ns=(times.st_atime_ns, _later(target) if forward else times.st_mtime_ns))
 
-        if _did_not_build(receipt) or _wrote_no_report(receipt):
+        if _did_not_build(receipt) or _wrote_no_report(receipt) or bool(receipt.get("timed_out")):
             continue
         outcome, _passed = judge(receipt, proving_tests)
         records.append(

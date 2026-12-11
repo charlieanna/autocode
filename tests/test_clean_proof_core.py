@@ -2623,6 +2623,138 @@ class AuditFindings6To9Tests(unittest.TestCase):
             self.assertIn("tests.test_app", joined)
             self.assertIn("No module named 'yaml'", joined)
 
+    def test_run8_triad_ruby_rust_comments_mutation_budget_and_go_pkg_fail(self) -> None:
+        """Regressions for R8-P1-1 (Ruby =begin/=end & nested Rust comments), R8-P1-2 (remaining-budget clamping), and R8-P1-3 (Go package-level fail)."""
+        from unittest import mock
+
+        p = _proof()
+        v = p.verify
+        mc = p.mutation_check
+
+        # 1. R8-P1-1: Ruby =begin/=end block comment cannot claim import-seam credit!
+        v_rb = p.judge_proof(
+            changes={"app/feature.rb": "added", "spec/smoke_spec.rb": "added"},
+            candidate_receipt=p.CommandReceipt(
+                "bundle exec rspec",
+                0,
+                results=p.SuiteResults(passed=("spec/smoke_spec.rb::smoke",), complete=True),
+            ),
+            base_with_candidate_tests_receipt=p.CommandReceipt(
+                "bundle exec rspec",
+                1,
+                results=p.SuiteResults(
+                    collection_errors=("spec/smoke_spec.rb",),
+                    collection_diagnostics={
+                        "spec/smoke_spec.rb": "LoadError: cannot load such file -- feature (spec/smoke_spec.rb:1)"
+                    },
+                    complete=False,
+                ),
+            ),
+            candidate_blobs={
+                "app/feature.rb": b"module Feature; end\n",
+                "spec/smoke_spec.rb": b"=begin\nfeature\n=end\nRSpec.describe 's' do\n  it('ok') { expect(1).to eq(1) }\nend\n",
+            },
+            allow_import_seam=True,
+        )
+        self.assertEqual("FAIL", v_rb.status)
+
+        # 1b. R7-P1-2-nested-comments: nested Rust /* /* inner */ feature */ block comment is stripped cleanly!
+        stripped_rs = p.judgment._strip_comments_for_seam(
+            '/* outer /* nested */ feature */\nfn ok() { let s = "/* keep */"; }\n',
+            "tests/smoke.rs",
+        )
+        self.assertNotIn("feature", stripped_rs)
+        self.assertIn("keep", stripped_rs)
+
+        # 2. R8-P1-2: run_mutations passes strictly decreasing remaining budget to 3-arg run_suite_fn and skips timed_out!
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tree = Path(tmp_str)
+            (tree / "calc.py").write_text(
+                "def f(a, b, c, d):\n    if a > 0 and b > 0:\n        return c + d\n    return 0\n",
+                encoding="utf-8",
+            )
+            fake_clock = [0.0]
+            seen_remaining: list[float | None] = []
+
+            def _fake_suite(cmd: str, label: str, remaining: float | None) -> dict[str, object]:
+                seen_remaining.append(remaining)
+                fake_clock[0] += 59.0
+                if remaining is not None and remaining < 10.0:
+                    return {
+                        "exit_code": 124,
+                        "timed_out": True,
+                        "results": {"passed": [], "failed": [], "skipped": [], "complete": False},
+                    }
+                return {
+                    "exit_code": 1,
+                    "results": {"passed": [], "failed": ["t::test_f"], "skipped": [], "complete": True},
+                }
+
+            with mock.patch.object(mc.time, "monotonic", side_effect=lambda: fake_clock[0]):
+                recs = mc.run_mutations(
+                    tree=tree,
+                    framework_name="pytest",
+                    command="pytest -q",
+                    proving_tests=["t::test_f"],
+                    changed_lines_by_file={"calc.py": [2, 3]},
+                    run_suite_fn=_fake_suite,
+                    limit_per_file=6,
+                    max_total_mutants=6,
+                    budget_seconds=180.0,
+                )
+            # 4 mutants start at t=0, 59, 118, 177 -> remaining = 180, 121, 62, 3 -> 4th times out and is skipped!
+            self.assertEqual(4, len(seen_remaining))
+            self.assertEqual([180.0, 121.0, 62.0, 3.0], seen_remaining)
+            self.assertEqual(3, len(recs))
+
+        # 3. R8-P1-3: parse_go_json records package-level fail without Test/FailedBuild, failing closed under supersedes!
+        go_json = "\n".join(
+            [
+                json.dumps({"Action": "fail", "Package": "example.com/a", "Test": "TestOld"}),
+                json.dumps({"Action": "fail", "Package": "example.com/a"}),
+                json.dumps({"Action": "pass", "Package": "example.com/b", "Test": "TestOk"}),
+                json.dumps({"Action": "fail", "Package": "example.com/b"}),
+            ]
+        )
+        parsed = v.parse_go_json(go_json)
+        assert parsed is not None
+        self.assertIn("example.com/a::TestOld", parsed["failed"])
+        self.assertNotIn("example.com/a::[package failed]", parsed["failed"])
+        self.assertIn("example.com/b::[package failed]", parsed["failed"])
+
+        v_go = p.judge_proof(
+            changes={"a.go": "modified", "a_test.go": "modified"},
+            candidate_receipt=p.CommandReceipt(
+                "go test ./...",
+                0,
+                results=p.SuiteResults(passed=("example.com/a::TestNew", "example.com/b::TestOk"), complete=True),
+            ),
+            base_with_candidate_tests_receipt=p.CommandReceipt(
+                "go test ./...",
+                1,
+                results=p.SuiteResults(
+                    passed=("example.com/b::TestOk",), failed=("example.com/a::TestNew",), complete=True
+                ),
+            ),
+            effective_base_receipt=p.CommandReceipt(
+                "go test ./...",
+                0,
+                results=p.SuiteResults(passed=("example.com/a::TestOld", "example.com/b::TestOk"), complete=True),
+            ),
+            candidate_with_base_tests_receipt=p.CommandReceipt(
+                "go test ./...",
+                1,
+                results=p.SuiteResults(
+                    passed=tuple(parsed["passed"]),
+                    failed=tuple(parsed["failed"]),
+                    complete=bool(parsed["complete"]),
+                ),
+            ),
+            superseded=(p.SupersededTest(criterion_id="C1", file="a_test.go", test="TestOld"),),
+        )
+        self.assertEqual("FAIL", v_go.status)
+        self.assertTrue(any("example.com/b::[package failed]" in f for f in v_go.failures))
+
 
 if __name__ == "__main__":
     unittest.main()

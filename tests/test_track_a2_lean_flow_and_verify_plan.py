@@ -54,6 +54,7 @@ def _make_approved_run(
     workspace: Path,
     approved: bool = True,
     base_commit: str | None = None,
+    origin: str = "test",
 ):
     run_dir.mkdir(parents=True, exist_ok=True)
     protected = protected_oracles.retain(
@@ -80,7 +81,7 @@ def _make_approved_run(
         },
         **({"base_commit": base_commit} if base_commit else {}),
     }
-    lifecycle.install_draft(state, contract_body, origin="test")
+    lifecycle.install_draft(state, contract_body, origin=origin)
     lifecycle.human.evaluate(state)
     lifecycle.present(state)
     if approved:
@@ -788,6 +789,64 @@ class VerifyPlanAndFileTypeTests(unittest.TestCase):
         rep_bad = json.loads(out_bad)
         self.assertEqual(1, code_bad)
         self.assertGreaterEqual(rep_bad["defects"], 1)
+
+    def test_verify_plan_command_guard_still_runs_when_python_suite_detected(self):
+        """R8-P1-4: Approved `guard: run ...` commands execute and fail closed even alongside a passing Python suite."""
+        py_repo = self.tmp / "py-and-sh-repo"
+        (py_repo / "tests").mkdir(parents=True)
+        (py_repo / "app.py").write_text("VALUE = 'ok'\n", encoding="utf-8")
+        (py_repo / "tests" / "test_app.py").write_text(
+            "import unittest\n\nclass AppTests(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n",
+            encoding="utf-8",
+        )
+        (py_repo / "tests" / "check.sh").write_text(
+            "#!/bin/sh\ngrep -q \"VALUE = 'ok'\" app.py\n",
+            encoding="utf-8",
+        )
+        _git(py_repo, "init", "-q")
+        _git(py_repo, "add", "-A")
+        _git(py_repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base")
+        base_sha = _git(py_repo, "rev-parse", "HEAD")
+
+        contract = fixture_body()
+        contract["intended_outcome"] = "Refactor app.py while keeping check.sh invariant green."
+        contract["acceptance_criteria"] = [
+            {
+                "id": "AC1",
+                "criterion": "Shell guard invariant stays green",
+                "verification_method": "guard: run `sh tests/check.sh`",
+                "human_review": False,
+            }
+        ]
+        contract["milestones"][0]["acceptance_criteria"] = ["AC1"]
+        contract["milestones"][0]["affected_paths"] = ["app.py", "tests/check.sh"]
+        if isinstance(contract.get("initial_task"), dict):
+            contract["initial_task"]["affected_paths"] = ["app.py", "tests/check.sh"]
+        run_dir = self.tmp / "py-sh-guard-run"
+        _make_approved_run(
+            run_dir,
+            contract,
+            workspace=py_repo,
+            approved=True,
+            base_commit=base_sha,
+            origin="user_cli_edit",
+        )
+
+        # Candidate breaks the shell invariant while the detected Python unittest suite STILL passes -> MUST fail!
+        (py_repo / "app.py").write_text("VALUE = 'broken'\n", encoding="utf-8")
+        code_bad, out_bad, _ = _run_verify_cli(py_repo, "--plan", str(run_dir), "--no-review", "--json")
+        rep_bad = json.loads(out_bad)
+        self.assertEqual(1, code_bad, rep_bad)
+        self.assertGreaterEqual(rep_bad["defects"], 1)
+        self.assertTrue(any("sh tests/check.sh" in f for f in rep_bad["other_failures"]), rep_bad)
+
+        # Candidate preserves the shell invariant -> MUST pass and report preserved_by=['sh tests/check.sh']!
+        (py_repo / "app.py").write_text("# comment\nVALUE = 'ok'\n", encoding="utf-8")
+        code_ok, out_ok, _ = _run_verify_cli(py_repo, "--plan", str(run_dir), "--no-review", "--json")
+        rep_ok = json.loads(out_ok)
+        self.assertEqual(0, code_ok, rep_ok)
+        self.assertEqual(["sh tests/check.sh"], rep_ok["preserved_by"])
+        self.assertFalse(rep_ok["untested"])
 
     def test_verify_plan_config_json_not_doc_only_and_committed_branch_auto_base(self):
         # Config JSON edit must NOT be treated as doc_only; the test suite must still run.
