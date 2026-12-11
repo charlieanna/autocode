@@ -1356,6 +1356,12 @@ class VerifyPlanAndFileTypeTests(unittest.TestCase):
                 ["git", "ls-files", "--error-unmatch", "unsafe_dep_link"], cwd=cand_wt, capture_output=True, check=False
             )
             self.assertNotEqual(0, chk_unsafe.returncode)
+            # P2-1 stat-cache refresh: unmodified safe_target.txt must NOT show up as dirty in raw git diff-files.
+            diff_files = subprocess.run(
+                ["git", "diff-files", "--name-only"], cwd=cand_wt, capture_output=True, text=True, check=True
+            ).stdout.splitlines()
+            self.assertNotIn("safe_target.txt", diff_files)
+            self.assertIn("tracked.txt", diff_files)
         finally:
             _git(repo, "worktree", "remove", "--force", str(cand_wt))
 
@@ -1371,6 +1377,109 @@ class VerifyPlanAndFileTypeTests(unittest.TestCase):
             pres_err, miss_err = vp.run_guard_commands(repo, base_sha, ("true",))
         self.assertEqual([], pres_err)
         self.assertTrue(any("could not sync candidate scratch worktree" in m for m in miss_err), miss_err)
+
+    def test_verify_plan_index_only_staged_changes_do_not_bypass_guards(self):
+        """Run #13 P1-INDEX-ONLY-GUARD-BYPASS: staged-only changes (MM matching base on disk, or git rm --cached) still run plan guards via CLI."""
+        from tools import autocode_verify as proof
+
+        repo = self.tmp / "index-only-guard-repo"
+        repo.mkdir()
+        (repo / "tracked.txt").write_text("base\n", encoding="utf-8")
+        (repo / "other.txt").write_text("keep\n", encoding="utf-8")
+        _git(repo, "init", "-q")
+        _git(repo, "add", "-A")
+        _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base")
+        base_sha = _git(repo, "rev-parse", "HEAD")
+
+        guard_cmd = 'test "$(git show :tracked.txt)" = "base" && git ls-files --error-unmatch other.txt'
+        contract = fixture_body()
+        contract["intended_outcome"] = "Preserve staged tracked.txt content and tracked other.txt."
+        contract["acceptance_criteria"] = [
+            {
+                "id": "AC1",
+                "criterion": "Staged index guard stays green",
+                "verification_method": f"guard: run `{guard_cmd}`",
+                "human_review": False,
+            }
+        ]
+        contract["milestones"][0]["acceptance_criteria"] = ["AC1"]
+        contract["milestones"][0]["affected_paths"] = ["tracked.txt", "other.txt"]
+        if isinstance(contract.get("initial_task"), dict):
+            contract["initial_task"]["affected_paths"] = ["tracked.txt", "other.txt"]
+        run_dir = self.tmp / "index-only-guard-run"
+        _make_approved_run(
+            run_dir, contract, workspace=repo, approved=True, base_commit=base_sha, origin="user_cli_edit"
+        )
+
+        # 1. MM where staged blob violates guard while working copy matches base_commit -> proof.observe() is empty!
+        (repo / "tracked.txt").write_text("staged-bad\n", encoding="utf-8")
+        _git(repo, "add", "tracked.txt")
+        (repo / "tracked.txt").write_text("base\n", encoding="utf-8")
+        self.assertEqual({}, proof.observe(repo, base_sha)["changes"])
+
+        code_mm, out_mm, _ = _run_verify_cli(repo, "--plan", str(run_dir), "--no-review", "--json")
+        rep_mm = json.loads(out_mm)
+        self.assertEqual(1, code_mm, rep_mm)
+        self.assertFalse(rep_mm["nothing_to_check"])
+        self.assertGreaterEqual(rep_mm["defects"], 1)
+        self.assertIn("tracked.txt", rep_mm["changed_files"])
+        self.assertTrue(any("git show :tracked.txt" in f for f in rep_mm["other_failures"]), rep_mm)
+
+        # 2. Index-only `git rm --cached other.txt` with file still on disk matching base_commit -> must ALSO fail closed!
+        _git(repo, "add", "tracked.txt")
+        _git(repo, "rm", "--cached", "-q", "other.txt")
+        self.assertEqual({}, proof.observe(repo, base_sha)["changes"])
+
+        code_rm, out_rm, _ = _run_verify_cli(repo, "--plan", str(run_dir), "--no-review", "--json")
+        rep_rm = json.loads(out_rm)
+        self.assertEqual(1, code_rm, rep_rm)
+        self.assertFalse(rep_rm["nothing_to_check"])
+        self.assertGreaterEqual(rep_rm["defects"], 1)
+        self.assertIn("other.txt", rep_rm["changed_files"])
+
+        # 3. Restore index to match base_commit -> clean workspace returns nothing_to_check=True, exit 0.
+        _git(repo, "add", "other.txt")
+        code_clean, out_clean, _ = _run_verify_cli(repo, "--plan", str(run_dir), "--no-review", "--json")
+        rep_clean = json.loads(out_clean)
+        self.assertEqual(0, code_clean, rep_clean)
+        self.assertTrue(rep_clean["nothing_to_check"])
+
+    def test_run_guard_commands_blocks_dep_parent_traversal_symlink_escape_in_base_and_candidate(self):
+        """Run #13 P1-DEPENDENCY-LINK-CONTAINMENT: symlinks traversing `<dep_dir>/..` cannot escape via linked venv/ into live checkout."""
+        import os as _os
+
+        from tools import autocode_verify_plan as vp
+
+        repo = self.tmp / "dep-dotdot-escape-repo"
+        (repo / "sub").mkdir(parents=True)
+        (repo / ".gitignore").write_text("venv/\n", encoding="utf-8")
+        (repo / "fixture.json").write_text('{"v": 1}\n', encoding="utf-8")
+        _os.symlink("venv/../fixture.json", repo / "escape")
+        _os.symlink("../venv/sub/../../fixture.json", repo / "sub" / "deep_escape")
+        _git(repo, "init", "-q")
+        _git(repo, "add", "-A")
+        _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base")
+        base_sha = _git(repo, "rev-parse", "HEAD")
+
+        # Create live ignored venv/sub on disk so linking venv/ would otherwise redirect `venv/..` into live repo!
+        (repo / "venv" / "sub").mkdir(parents=True)
+        (repo / "venv" / "marker").write_text("ok\n", encoding="utf-8")
+
+        pres, miss = vp.run_guard_commands(
+            repo,
+            base_sha,
+            (
+                "printf 'CLOBBERED_BASE_OR_CAND' > escape",
+                "printf 'CLOBBERED_DEEP' > sub/deep_escape",
+                "git checkout -- escape 2>/dev/null || true; printf 'CLOBBERED_CHECKOUT' > escape",
+                "test -f venv/marker",
+            ),
+            link_dependencies=True,
+        )
+        self.assertEqual([], miss, (pres, miss))
+        self.assertEqual(4, len(pres))
+        # Live checkout fixture.json MUST remain 100% untouched across both base_wt and cand_wt!
+        self.assertEqual('{"v": 1}\n', (repo / "fixture.json").read_text(encoding="utf-8"))
 
     def test_verify_plan_unresolvable_saved_base_commit_fails_closed(self):
         """Regression test for PR #4611 Bug #8: missing saved plan base_commit must raise CheckError, not fall back to HEAD."""

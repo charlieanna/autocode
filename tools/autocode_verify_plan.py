@@ -11,6 +11,7 @@ test-case markers; imports nothing from the runner or controller.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import posixpath
@@ -298,29 +299,67 @@ def _safe_resolve(path: Path) -> Path | None:
         return None
 
 
-def _sanitize_worktree_symlinks(workspace: Path, tree: Path) -> None:
-    """Ensure no repo symlink in ``tree`` escapes ``tree`` or targets live-linked dependency dirs."""
+def _raw_target_touches_dep_or_escapes(rel: str, raw_target: str) -> bool:
+    """True iff walking ``raw_target`` from ``rel``'s parent ever escapes repo root or enters dep/skip prefixes."""
+    if not raw_target or "\0" in raw_target or os.path.isabs(raw_target):
+        return True
+    rel_parts = PurePosixPath(rel).parts
+    if not rel_parts or rel_parts[0] in _GUARD_SKIP_ROOTS or rel_parts[0] in _GUARD_DEP_DIRS or ".." in rel_parts:
+        return True
+    stack: list[str] = list(rel_parts[:-1])
+    for part in raw_target.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not stack:
+                return True
+            stack.pop()
+        else:
+            stack.append(part)
+        if stack and (stack[0] in _GUARD_DEP_DIRS or stack[0] in _GUARD_SKIP_ROOTS):
+            return True
+    return not stack
+
+
+def _sanitize_worktree_symlinks(workspace: Path, tree: Path, *, skip_dep_roots: bool = False) -> None:
+    """Ensure no repo symlink in ``tree`` escapes ``tree`` or traverses live-linked dependency dirs."""
     ws = workspace.resolve()
     root = tree.resolve()
+    dep_roots = frozenset(_GUARD_DEP_DIRS)
     for cur_dir, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = [d for d in dirnames if d not in _GUARD_SKIP_ROOTS]
         cur_path = Path(cur_dir)
+        skip_dirs = _GUARD_SKIP_ROOTS | (dep_roots if (skip_dep_roots and cur_path == root) else frozenset())
+        dirnames[:] = [d for d in dirnames if d not in skip_dirs]
         for name in [*dirnames, *filenames]:
+            if skip_dep_roots and cur_path == root and name in dep_roots:
+                continue
             item = cur_path / name
             if not item.is_symlink():
+                continue
+            rel_item = item.relative_to(root).as_posix()
+            try:
+                raw_target = os.readlink(item)
+            except OSError:
+                item.unlink()
                 continue
             resolved = _safe_resolve(item)
             if resolved is None:
                 item.unlink()
                 continue
-            if resolved.is_relative_to(root):
-                if _is_dep_rel(resolved.relative_to(root)):
+            if not os.path.isabs(raw_target):
+                if _raw_target_touches_dep_or_escapes(rel_item, raw_target):
                     item.unlink()
+                    continue
+                if resolved.is_relative_to(root):
+                    if _is_dep_rel(resolved.relative_to(root)):
+                        item.unlink()
+                    continue
+                item.unlink()
                 continue
             item.unlink()
             if resolved.is_relative_to(ws):
                 rel_ws = resolved.relative_to(ws)
-                if not _is_dep_rel(rel_ws):
+                if not _is_dep_rel(rel_ws) and not (rel_ws.parts and rel_ws.parts[0] in _GUARD_SKIP_ROOTS):
                     target_in_tree = root / rel_ws
                     os.symlink(os.path.relpath(target_in_tree, start=item.parent), item)
 
@@ -341,76 +380,159 @@ def _git_ls_files_set(cwd: Path, args: tuple[str, ...]) -> set[str] | None:
     return out
 
 
-def _is_safe_index_symlink(ws: Path, cand_root: Path, rel: str, raw_target: str) -> bool:
-    """True iff staged symlink ``rel -> raw_target`` stays safely inside repo and outside dependency prefixes."""
-    if not raw_target or "\0" in raw_target or os.path.isabs(raw_target):
+def staged_index_changes(workspace: Path, base_commit: str) -> dict[str, str] | None:
+    """Return ``{path: status}`` for live Git index entries differing from ``base_commit``, or ``None`` on Git error."""
+    proc = subprocess.run(
+        ["git", "diff", "--cached", "--name-status", "--no-renames", "-z", base_commit],
+        cwd=workspace,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    tokens = proc.stdout.split(b"\0")
+    out: dict[str, str] = {}
+    status_map = {"A": "added", "D": "deleted", "M": "modified", "T": "modified"}
+    idx = 0
+    while idx + 1 < len(tokens):
+        code_b = tokens[idx]
+        path_b = tokens[idx + 1]
+        idx += 2
+        if not code_b or not path_b:
+            continue
+        rel = os.fsdecode(path_b)
+        parts = PurePosixPath(rel).parts
+        if not parts or parts[0] in _GUARD_SKIP_ROOTS or ".." in parts:
+            continue
+        code = code_b.decode("ascii", errors="replace")[:1]
+        out[rel] = status_map.get(code, "modified")
+    return out
+
+
+def staged_index_diff(workspace: Path, base_commit: str) -> str | None:
+    """Return unified staged Git diff against ``base_commit``, or ``None`` on Git error."""
+    proc = subprocess.run(
+        ["git", "diff", "--cached", base_commit],
+        cwd=workspace,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        check=False,
+    )
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def staged_index_signature(workspace: Path) -> str | None:
+    """Return a SHA-256 digest of ``workspace``'s live Git index entries without mutating ``.git/objects``."""
+    proc = subprocess.run(["git", "ls-files", "--stage", "-z"], cwd=workspace, capture_output=True, check=False)
+    if proc.returncode != 0:
+        return None
+    return hashlib.sha256(proc.stdout).hexdigest()
+
+
+def _is_safe_index_symlink(ws: Path, tree_root: Path, rel: str, raw_target: str) -> bool:
+    """True iff staged symlink ``rel -> raw_target`` stays safely inside repo and never traverses dependency prefixes."""
+    if _raw_target_touches_dep_or_escapes(rel, raw_target):
         return False
     joined = posixpath.join(posixpath.dirname(rel), raw_target)
     norm = posixpath.normpath(joined)
     if norm in ("", ".") or norm.startswith("/") or norm == ".." or norm.startswith("../"):
         return False
     parts = PurePosixPath(norm).parts
-    if not parts or parts[0] in _GUARD_SKIP_ROOTS or ".." in parts:
-        return False
-    if _is_dep_rel(PurePosixPath(norm)):
+    if not parts or parts[0] in _GUARD_SKIP_ROOTS or ".." in parts or _is_dep_rel(PurePosixPath(norm)):
         return False
     ws_resolved = _safe_resolve((ws / rel).parent / raw_target)
     if ws_resolved is None or not ws_resolved.is_relative_to(ws) or _is_dep_rel(ws_resolved.relative_to(ws)):
         return False
-    cand_resolved = _safe_resolve((cand_root / rel).parent / raw_target)
-    if cand_resolved is None or not cand_resolved.is_relative_to(cand_root):
+    tree_resolved = _safe_resolve((tree_root / rel).parent / raw_target)
+    if tree_resolved is None or not tree_resolved.is_relative_to(tree_root):
         return False
-    return not _is_dep_rel(cand_resolved.relative_to(cand_root))
+    return not _is_dep_rel(tree_resolved.relative_to(tree_root))
 
 
-def _sync_candidate_index(ws: Path, cand_root: Path) -> bool:
-    """Replicate ``ws``'s live Git index entries (blobs, modes, stages, deletions) into ``cand_root``'s index."""
-    staged = subprocess.run(["git", "ls-files", "--stage", "-z"], cwd=ws, capture_output=True, check=False)
+def _filter_index_entries(source_cwd: Path, ws: Path, target_root: Path) -> tuple[list[bytes], bool] | None:
+    """Read ``git ls-files --stage -z`` from ``source_cwd`` and filter unsafe ``120000`` symlinks."""
+    staged = subprocess.run(["git", "ls-files", "--stage", "-z"], cwd=source_cwd, capture_output=True, check=False)
     if staged.returncode != 0:
-        return False
+        return None
     kept: list[bytes] = []
+    dropped_any = False
     for raw in staged.stdout.split(b"\0"):
         if not raw:
             continue
         meta_b, sep, path_b = raw.partition(b"\t")
         if not sep:
-            return False
+            return None
         try:
             meta_parts = meta_b.decode("ascii").split(" ")
         except UnicodeDecodeError:
-            return False
+            return None
         if len(meta_parts) != 3:
-            return False
+            return None
         mode, oid, _stage = meta_parts
         rel = os.fsdecode(path_b)
         parts = PurePosixPath(rel).parts
         if not parts or parts[0] in _GUARD_SKIP_ROOTS or ".." in parts:
+            dropped_any = True
             continue
         if mode == "120000":
-            blob = subprocess.run(["git", "cat-file", "blob", oid], cwd=ws, capture_output=True, check=False)
+            blob = subprocess.run(["git", "cat-file", "blob", oid], cwd=source_cwd, capture_output=True, check=False)
             if blob.returncode != 0:
-                return False
-            if b"\0" in blob.stdout:
-                continue
-            if not _is_safe_index_symlink(ws, cand_root, rel, os.fsdecode(blob.stdout)):
+                return None
+            if b"\0" in blob.stdout or not _is_safe_index_symlink(ws, target_root, rel, os.fsdecode(blob.stdout)):
+                dropped_any = True
                 continue
         kept.append(raw)
+    return kept, dropped_any
 
-    empty = subprocess.run(["git", "read-tree", "--empty"], cwd=cand_root, capture_output=True, check=False)
+
+def _write_worktree_index(target_root: Path, entries: list[bytes]) -> bool:
+    """Replace ``target_root``'s Git index with ``entries`` and refresh stat cache."""
+    empty = subprocess.run(["git", "read-tree", "--empty"], cwd=target_root, capture_output=True, check=False)
     if empty.returncode != 0:
         return False
-    if kept:
-        payload = b"\0".join(kept) + b"\0"
+    if entries:
+        payload = b"\0".join(entries) + b"\0"
         upd = subprocess.run(
             ["git", "update-index", "-z", "--index-info"],
-            cwd=cand_root,
+            cwd=target_root,
             input=payload,
             capture_output=True,
             check=False,
         )
         if upd.returncode != 0:
             return False
+        ref = subprocess.run(
+            ["git", "update-index", "-q", "--ignore-submodules", "--refresh"],
+            cwd=target_root,
+            capture_output=True,
+            check=False,
+        )
+        if ref.returncode not in (0, 1):
+            return False
     return True
+
+
+def _sanitize_worktree_index(workspace: Path, tree: Path) -> bool:
+    """Strip any unsafe ``120000`` symlinks from ``tree``'s own Git index so ``git checkout`` cannot recreate them."""
+    ws = workspace.resolve()
+    tree_root = tree.resolve()
+    filtered = _filter_index_entries(tree_root, ws, tree_root)
+    if filtered is None:
+        return False
+    kept, dropped_any = filtered
+    if not dropped_any:
+        return True
+    return _write_worktree_index(tree_root, kept)
+
+
+def _sync_candidate_index(ws: Path, cand_root: Path) -> bool:
+    """Replicate ``ws``'s live Git index entries (blobs, modes, stages, deletions) into ``cand_root``'s index."""
+    filtered = _filter_index_entries(ws, ws, cand_root)
+    if filtered is None:
+        return False
+    kept, _dropped_any = filtered
+    return _write_worktree_index(cand_root, kept)
 
 
 def _sync_candidate_worktree(workspace: Path, cand_wt: Path) -> bool:
@@ -443,10 +565,16 @@ def _sync_candidate_worktree(workspace: Path, cand_wt: Path) -> bool:
         if src.is_symlink():
             if dst.exists() or dst.is_symlink():
                 _unlink_or_rmtree(dst)
+            try:
+                raw_target = os.readlink(src)
+            except OSError:
+                continue
+            if not os.path.isabs(raw_target) and _raw_target_touches_dep_or_escapes(rel, raw_target):
+                continue
             resolved = _safe_resolve(src)
             if resolved is not None and resolved.is_relative_to(ws):
                 rel_ws = resolved.relative_to(ws)
-                if not _is_dep_rel(rel_ws):
+                if not _is_dep_rel(rel_ws) and not (rel_ws.parts and rel_ws.parts[0] in _GUARD_SKIP_ROOTS):
                     target_in_cand = cand_root / rel_ws
                     os.symlink(os.path.relpath(target_in_cand, start=dst.parent), dst)
         elif src.is_dir():
@@ -521,6 +649,12 @@ def run_guard_commands(
         added_cand_ok = False
         try:
             _sanitize_worktree_symlinks(workspace, base_wt)
+            if not _sanitize_worktree_index(workspace, base_wt):
+                for gcmd in guard_commands:
+                    missing.append(
+                        f"Approved guard command could not sanitize base scratch index ({base_commit[:12]}): {gcmd}"
+                    )
+                return [], missing
             added_cand = subprocess.run(
                 ["git", "worktree", "add", "--detach", "--quiet", str(cand_wt), "HEAD"],
                 cwd=workspace,
@@ -540,6 +674,9 @@ def run_guard_commands(
             if link_dependencies:
                 _link_guard_dependencies(workspace, base_wt)
                 _link_guard_dependencies(workspace, cand_wt)
+                # Re-validate repo symlinks against the final post-link dependency layout without traversing dep roots.
+                _sanitize_worktree_symlinks(workspace, base_wt, skip_dep_roots=True)
+                _sanitize_worktree_symlinks(workspace, cand_wt, skip_dep_roots=True)
             for gcmd in guard_commands:
                 try:
                     base_res = subprocess.run(

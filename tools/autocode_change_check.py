@@ -468,10 +468,23 @@ def check(
     except SNAPSHOT_ERRORS as error:
         raise CheckError(f"could not take a snapshot of the working tree: {_first_line(error)}") from error
     changes = first["changes"]
+    all_guard_cmds = tuple(plan_ctx.get("guard_commands") or ()) if plan_ctx else ()
+    named_guards = tuple(plan_ctx.get("guards") or ()) if plan_ctx else ()
+    has_plan_guards = bool(plan_ctx and (all_guard_cmds or named_guards or plan_ctx.get("guard_only")))
+    staged_only: dict[str, str] = {}
+    if not changes and has_plan_guards:
+        staged_map = verify_plan.staged_index_changes(workspace, base_commit)
+        if staged_map is None:
+            raise CheckError(f"could not inspect staged Git index against base {base_commit[:12]}")
+        staged_only = staged_map
+    effective_changes = changes or staged_only
+    initial_index_sig = (
+        verify_plan.staged_index_signature(workspace) if (has_plan_guards and effective_changes) else None
+    )
     reviewed: list[str] = []
     for entry in files or ():
         path = posixpath.normpath(entry)
-        matched = [name for name in changes if path == "." or name == path or name.startswith(path + "/")]
+        matched = [name for name in effective_changes if path == "." or name == path or name.startswith(path + "/")]
         if not matched:
             raise CheckError(f"--files {entry}: the change does not touch it")
         reviewed += matched
@@ -488,11 +501,11 @@ def check(
     change = {
         "base": base_commit,
         "snapshot": first["tree"],
-        "files": report_text.files(changes, first["untracked"]),
+        "files": report_text.files(effective_changes, first["untracked"]),
         "check_id": evidence.name,
     }
     result = None
-    if not changes:
+    if not effective_changes:
         report: dict = {
             "base": base_commit,
             "changed_files": [],
@@ -510,17 +523,15 @@ def check(
             "nothing_to_check": True,
         }
     else:
-        (evidence / change_review.DIFF_FILE).write_text(first["diff"], encoding="utf-8")
-        written = proof.stamps(workspace, changes)
-        diff_info = verify_plan.classify_diff(changes)
-        all_guard_cmds = tuple(plan_ctx.get("guard_commands") or ()) if plan_ctx else ()
-        named_guards = tuple(plan_ctx.get("guards") or ()) if plan_ctx else ()
-        has_plan_guards = bool(plan_ctx and (all_guard_cmds or named_guards or plan_ctx.get("guard_only")))
+        diff_text = first["diff"] if changes else (verify_plan.staged_index_diff(workspace, base_commit) or "")
+        (evidence / change_review.DIFF_FILE).write_text(diff_text, encoding="utf-8")
+        written = proof.stamps(workspace, first["changes"])
+        diff_info = verify_plan.classify_diff(effective_changes)
         doc_only = diff_info["kind"] == "docs_only" and test_command_given is None
         if doc_only and not has_plan_guards:
             report = {
                 "base": base_commit,
-                "changed_files": sorted(changes),
+                "changed_files": sorted(effective_changes),
                 "test_command": None,
                 "test_command_source": None,
                 "regressions": [],
@@ -536,14 +547,14 @@ def check(
                 "doc_only": True,
             }
         else:
-            if doc_only and all_guard_cmds and not named_guards:
+            if (doc_only or not changes) and all_guard_cmds and not named_guards:
                 framework = None
                 command, source = None, None
             else:
                 python = proof.python_for(workspace)
                 detect_in = lambda directory: proof.detect_framework(directory, python=python)  # noqa: E731
                 framework = detect_in(workspace)
-                active_paths = [path for path, st in changes.items() if st != "deleted"]
+                active_paths = [path for path, st in effective_changes.items() if st != "deleted"]
                 changed_test_paths = [path for path in active_paths if proof.is_test_path(path)]
                 if changed_test_paths and (
                     nested := proof.package_scope.for_tests(workspace, framework, changed_test_paths, detect_in)
@@ -558,7 +569,7 @@ def check(
                 refused = None
                 report = {
                     "base": base_commit,
-                    "changed_files": sorted(changes),
+                    "changed_files": sorted(effective_changes),
                     "test_command": command,
                     "test_command_source": source,
                     "regressions": [],
@@ -609,6 +620,8 @@ def check(
                     base_suite, result = _replay(workspace, base_commit, evidence, proving, {}, **replay_plan)
                     refused = str(error)
                 report = summarize(base_suite, result) | {"nothing_to_check": False}
+                if not report["changed_files"] and effective_changes:
+                    report["changed_files"] = sorted(effective_changes)
                 if plan_ctx and (plan_ctx.get("guard_only") or plan_ctx.get("guards") or all_guard_cmds):
                     preserved, missing_guards = verify_plan.check_guards(
                         base_suite,
@@ -682,6 +695,10 @@ def check(
         report["unverified"] += _changed_since(
             workspace, base_commit, first, written, result.get("changes") if result else None
         )
+        if initial_index_sig is not None:
+            after_index_sig = verify_plan.staged_index_signature(workspace)
+            if after_index_sig != initial_index_sig and report_text.CHANGED_DURING not in report["unverified"]:
+                report["unverified"].append(report_text.CHANGED_DURING)
     if files:
         report["files_scope"] = list(_scope_key(files) or ())
     report["change"] = change
@@ -691,7 +708,9 @@ def check(
     report["review_ran"] = bool((report.get("review") or {}).get("verdict"))
     report["outcome"] = outcome(report)
     defect_files, defect_ranges = (
-        _defect_locations(workspace, changes, scoped, report, result) if report["outcome"] == "defects" else ([], [])
+        _defect_locations(workspace, effective_changes, scoped, report, result)
+        if report["outcome"] == "defects"
+        else ([], [])
     )
     report["next"] = report_text.verify_next(
         report,
