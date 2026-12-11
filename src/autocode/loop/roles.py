@@ -372,7 +372,9 @@ def build_plan_reviewer_prompt(
         "- Reserve severity='blocking' for concrete defects under the task's stated requirements and declared types.\n"
         "- Do NOT block on extreme IEEE-754/type-abuse edge cases outside the task contract (e.g., 1e308 overflow or\n"
         "  arbitrary-precision Fraction/2**53+1 arithmetic on standard float APIs, or non-standard JSON duplicate-key\n"
-        "  parsers) unless the task explicitly requires them; record optional hardening ideas as severity='advisory'."
+        "  parsers) or require rewriting pre-existing baseline architecture outside the task (such as cross-proxy\n"
+        "  synchronization or internal-API subclass isolation not supported by baseline) unless the task explicitly\n"
+        "  requires them; record optional hardening ideas as severity='advisory'."
     )
     parts.append("Return ONLY valid JSON matching the attached schema.")
     return "\n\n".join(parts) + "\n"
@@ -428,6 +430,8 @@ def build_builder_prompt(
         parts.append(
             "REPAIR FEEDBACK FROM DETERMINISTIC PROOF / INDEPENDENT VERIFIER (fix ALL items below):\n"
             + "\n".join(feedback_lines)
+            + "\nKeep repairs minimal and scoped to the approved plan and the concrete items above; avoid introducing "
+            "new stateful caching/synchronization frameworks or unrelated refactors unless strictly required."
         )
     parts.append("Summarize your edits and test run concisely when finished.")
     return "\n\n".join(parts) + "\n"
@@ -536,13 +540,15 @@ def build_verifier_prompt(
             "Builder has already applied fixes for the prior round's blocking findings below.\n"
             "Focus strictly on:\n"
             "  1. Verifying that EVERY prior blocking finding below is resolved.\n"
-            "  2. Checking whether the repair edits introduced any new correctness regression.\n"
+            "  2. Checking whether the repair edits introduced a genuine regression — an input that PASSED on the\n"
+            "     baseline (or passed before this repair) and now FAILS because of the repair edits.\n"
             "  3. Resolving every remaining entry in the gap map: WAIVE (with exact (gap_id, blob_sha256, reason))\n"
             "     any surviving mutant or uncovered defensive/fallback/corner-case hunk that was NOT part of the\n"
             "     prior blocking findings and does NOT represent a regression or core acceptance-criterion failure.\n"
             "Do NOT move the goalposts by opening brand-new blocking findings on newly sampled surviving mutants,\n"
-            "defensive reflection/type-system/signaling-NaN corners, or untouched code that already satisfies the\n"
-            "approved plan.\n"
+            "pre-existing baseline limitations, synthetic private-API/custom-subclass stress cases outside the\n"
+            "approved plan, defensive reflection/type-system/signaling-NaN corners, or untouched code that already\n"
+            "satisfies the approved plan.\n"
             f"PRIOR BLOCKING FINDINGS ({len(prior_findings)} total):\n{prior_block}"
         )
     parts.append(
@@ -561,6 +567,12 @@ def build_verifier_prompt(
         "  or adversarial type-system/IEEE-754 extremes outside the plan (e.g., Fraction(2**53+1, 1), 2**55/1e308\n"
         "  extremes on standard float APIs, signaling NaN boxed in unexported `any` fields, or custom duplicate-key JSON\n"
         "  parsers when stdlib json.loads satisfies the plan); record optional hardening suggestions as severity='advisory'.\n"
+        "- Do NOT raise severity='blocking' for pre-existing codebase limitations outside the approved plan (for example,\n"
+        "  holding two stale/aliased proxy snapshots across mutations when the baseline proxy class has no cross-proxy\n"
+        "  synchronization, or synthetic custom subclasses invoking internal/private APIs or cloning internal context\n"
+        "  objects in ways unsupported by baseline). If a candidate input already fails or is unsupported for analogous\n"
+        "  baseline constructs and is NOT required by the approved plan's acceptance criteria, record it as\n"
+        "  severity='advisory' (and waive any associated defensive coverage/mutant gap) rather than blocking.\n"
         "- For doc/RFC files, verify factual accuracy against repository code without demanding code tests.\n"
         "- Set approved=true ONLY when there are zero blocking findings and every gap in the gap map is waived with exact (gap_id, blob_sha256).\n"
         "- Return ONLY valid JSON matching the attached schema."

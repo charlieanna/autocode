@@ -1849,6 +1849,49 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
             res_broken = lp.run_unified_proof(workspace=repo, plan=plan, base_commit=base_sha, max_mutants_per_file=1)
             self.assertNotEqual("PASS", res_broken.verdict.status)
 
+    def test_prompts_guard_against_preexisting_baseline_limitations_and_repair_spirals(self) -> None:
+        lp = _lp()
+        pf = importlib.import_module("autocode.proof")
+        plan = lp.CanonicalPlan(
+            revision=1,
+            summary="Fix nested inline table dotted key deletion",
+            milestones=(lp.PlanMilestone("M1", "Fix", "Fix nested dotted key deletion"),),
+        )
+        pr_prompt = lp.build_plan_reviewer_prompt("Fix bug", plan, round_number=1)
+        self.assertIn("pre-existing baseline architecture", pr_prompt)
+
+        bld_prompt = lp.build_builder_prompt(
+            "Fix bug",
+            plan,
+            plan.milestones[0],
+            repair_feedback=("Fix concrete defect X",),
+            all_milestones=plan.milestones,
+        )
+        self.assertIn("Keep repairs minimal and scoped", bld_prompt)
+
+        verdict = pf.ProofVerdict(status="PASS", diff_kind="code", guard_only=False)
+        diff_sum = _wt().DiffSummary(
+            base_commit="HEAD",
+            added=(),
+            modified=("x.py",),
+            deleted=(),
+            unified_diff="--- a/x.py\n+++ b/x.py\n",
+        )
+        v0 = lp.build_verifier_prompt("Fix bug", plan, diff_sum, verdict, repair_round=0)
+        self.assertIn("pre-existing codebase limitations outside the approved plan", v0)
+        self.assertIn("analogous", v0)
+
+        v1 = lp.build_verifier_prompt(
+            "Fix bug",
+            plan,
+            diff_sum,
+            verdict,
+            repair_round=1,
+            prior_findings=("[f1] x.py:10 real bug",),
+        )
+        self.assertIn("PASSED on the\n     baseline (or passed before this repair)", v1)
+        self.assertIn("pre-existing baseline limitations", v1)
+
 
 if __name__ == "__main__":
     unittest.main()
