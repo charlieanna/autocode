@@ -952,6 +952,108 @@ class VerifyPlanAndFileTypeTests(unittest.TestCase):
         # Live fixture.json MUST remain untouched!
         self.assertEqual('{"v": 1}\n', (repo / "fixture.json").read_text(encoding="utf-8"))
 
+    def test_run_guard_commands_run11_containment_and_index_fidelity(self):
+        """Run #11 fixes: overlay symlink ancestors, dep-path symlink escapes, sole-guard containment, staged deletions, and nested tracked dep dirs."""
+        import os as _os
+
+        from tools import autocode_verify_plan as vp
+
+        # 1. P1-guard-overlay-write-through (both external live target and dangling target) + P1-dependencies-reopen-symlink-escape + P2 nested dep merge + P1-guard-index-false-pass!
+        ext_dir = self.tmp / "external_target"
+        ext_dir.mkdir()
+        repo = self.tmp / "guard-run11-repo"
+        (repo / "venv" / "lib").mkdir(parents=True)
+        (repo / ".gitignore").write_text("venv/bin/\nvenv/lib/mod.py\nignored_dir/\n", encoding="utf-8")
+        (repo / "fixture.json").write_text('{"v": 1}\n', encoding="utf-8")
+        (repo / "venv" / "lib" / "README.md").write_text("nested tracked doc\n", encoding="utf-8")
+        _os.symlink(str(ext_dir.resolve()), repo / "dir_link")
+        _os.symlink("ignored_dir", repo / "dangling_link")
+        _os.symlink("venv/bin/tool", repo / "tool_link")
+        _git(repo, "init", "-q")
+        _git(repo, "add", "-A")
+        _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base")
+        base_sha = _git(repo, "rev-parse", "HEAD")
+
+        # Ignored venv/bin/tool and nested venv/lib/mod.py on disk.
+        (repo / "venv" / "bin").mkdir(parents=True)
+        (repo / "venv" / "bin" / "tool").write_text("ORIGINAL_TOOL\n", encoding="utf-8")
+        (repo / "venv" / "bin" / "tool").chmod(0o755)
+        (repo / "venv" / "lib" / "mod.py").write_text("X = 1\n", encoding="utf-8")
+
+        # Replace tracked dir_link and dangling_link with real directories containing payload files.
+        (repo / "dir_link").unlink()
+        (repo / "dir_link").mkdir()
+        (repo / "dir_link" / "payload.txt").write_text("payload\n", encoding="utf-8")
+        (repo / "dangling_link").unlink()
+        (repo / "dangling_link").mkdir()
+        (repo / "dangling_link" / "dangling_payload.txt").write_text("dangling\n", encoding="utf-8")
+
+        # Stage deletion of fixture.json (git rm fixture.json) so cand_wt index MUST drop fixture.json!
+        _git(repo, "rm", "-q", "fixture.json")
+
+        pres, miss = vp.run_guard_commands(
+            repo,
+            base_sha,
+            (
+                "printf 'CLOBBERED' > tool_link",
+                "test -f venv/lib/mod.py && test -f venv/lib/README.md",
+                "git ls-files --error-unmatch fixture.json",
+            ),
+            link_dependencies=True,
+        )
+        # External dir must NOT receive payload.txt; live venv/bin/tool must NOT be clobbered!
+        self.assertFalse((ext_dir / "payload.txt").exists())
+        self.assertEqual("ORIGINAL_TOOL\n", (repo / "venv" / "bin" / "tool").read_text(encoding="utf-8"))
+        # Nested dep merge (venv/lib/mod.py + README.md) and contained tool_link write both pass.
+        self.assertIn("test -f venv/lib/mod.py && test -f venv/lib/README.md", pres)
+        self.assertIn("printf 'CLOBBERED' > tool_link", pres)
+        # Staged deletion of fixture.json MUST cause `git ls-files --error-unmatch fixture.json` to FAIL!
+        self.assertTrue(any("git ls-files --error-unmatch fixture.json" in m for m in miss), (pres, miss))
+
+        # 2. P1-first-guard-bypasses-containment: sole plan guard on no-suite repo stays contained via autocode verify --plan!
+        sh_repo = self.tmp / "sole-guard-containment"
+        sh_repo.mkdir()
+        (sh_repo / "fixture.json").write_text('{"v": 1}\n', encoding="utf-8")
+        (sh_repo / "abs_link").write_text("base\n", encoding="utf-8")
+        _git(sh_repo, "init", "-q")
+        _git(sh_repo, "add", "-A")
+        _git(sh_repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base")
+        sh_base = _git(sh_repo, "rev-parse", "HEAD")
+
+        contract = fixture_body()
+        contract["intended_outcome"] = "Keep sole guard contained."
+        contract["acceptance_criteria"] = [
+            {
+                "id": "AC1",
+                "criterion": "Sole guard writes safely inside scratch tree",
+                "verification_method": "guard: run `printf '{}' > abs_link`",
+                "human_review": False,
+            }
+        ]
+        contract["milestones"][0]["acceptance_criteria"] = ["AC1"]
+        contract["milestones"][0]["affected_paths"] = ["abs_link", "fixture.json"]
+        if isinstance(contract.get("initial_task"), dict):
+            contract["initial_task"]["affected_paths"] = ["abs_link", "fixture.json"]
+        run_dir = self.tmp / "sole-guard-run"
+        _make_approved_run(
+            run_dir,
+            contract,
+            workspace=sh_repo,
+            approved=True,
+            base_commit=sh_base,
+            origin="user_cli_edit",
+        )
+        (sh_repo / "abs_link").unlink()
+        _os.symlink(str((sh_repo / "fixture.json").resolve()), sh_repo / "abs_link")
+
+        code_ok, out_ok, _ = _run_verify_cli(sh_repo, "--plan", str(run_dir), "--no-review", "--json")
+        rep_ok = json.loads(out_ok)
+        self.assertEqual(0, code_ok, rep_ok)
+        self.assertEqual("plan guard", rep_ok["test_command_source"])
+        self.assertEqual(["printf '{}' > abs_link"], rep_ok["preserved_by"])
+        # Live fixture.json MUST remain untouched!
+        self.assertEqual('{"v": 1}\n', (sh_repo / "fixture.json").read_text(encoding="utf-8"))
+
     def test_verify_plan_config_json_not_doc_only_and_committed_branch_auto_base(self):
         # Config JSON edit must NOT be treated as doc_only; the test suite must still run.
         (self.root / "config.json").write_text('{"fee": 499}\n', encoding="utf-8")

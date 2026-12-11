@@ -545,50 +545,89 @@ def check(
             elif framework is None and active_paths:
                 framework = proof.package_scope.enclosing(workspace, active_paths, detect_in, runs=bool)
             command, source = test_command(workspace, test_command_given, framework)
-            if command is None and plan_ctx and (plan_ctx.get("guard_commands") or ()):
-                command, source = plan_ctx["guard_commands"][0], "plan guard"
-            proving = {"framework": framework, "suite_command": command, "timeout": timeout}
-            replay_plan = {
-                "replaced": plan_ctx["replaced"] if plan_ctx else None,
-                "guards": plan_ctx["guards"] if plan_ctx else (),
-            }
-            try:
-                base_suite, result = _replay(
-                    workspace, base_commit, evidence, proving, _dependencies(workspace), **replay_plan
-                )
+            all_guard_cmds = tuple(plan_ctx.get("guard_commands") or ()) if plan_ctx else ()
+            if command is None and plan_ctx and all_guard_cmds:
+                # Route ALL plan guard commands through sanitized detached worktrees (never legacy make_tree).
+                command, source = all_guard_cmds[0], "plan guard"
                 refused = None
-            except ValueError as error:
-                # The engine will not copy dependencies it cannot copy safely (a vendor directory that is a
-                # symlink). The replay then runs with none, as it did before it took any, and the report says so.
-                base_suite, result = _replay(workspace, base_commit, evidence, proving, {}, **replay_plan)
-                refused = str(error)
-            report = summarize(base_suite, result) | {"nothing_to_check": False}
-            if plan_ctx and (plan_ctx.get("guard_only") or plan_ctx.get("guards") or plan_ctx.get("guard_commands")):
-                all_guard_cmds = tuple(plan_ctx.get("guard_commands") or ())
-                extra_guard_cmds = tuple(c for c in all_guard_cmds if not (source == "plan guard" and c == command))
-                preserved, missing_guards = verify_plan.check_guards(
-                    base_suite,
-                    result,
-                    plan_ctx["guards"],
-                    suppress_suite_fallback=bool(all_guard_cmds) and source != "plan guard",
-                    plan_guard_command=(command if source == "plan guard" else None),
+                report = {
+                    "base": base_commit,
+                    "changed_files": sorted(changes),
+                    "test_command": command,
+                    "test_command_source": source,
+                    "regressions": [],
+                    "failing_changed_tests": [],
+                    "lost_tests": [],
+                    "other_failures": [],
+                    "proven_by": [],
+                    "untested": True,
+                    "already_failing": [],
+                    "unverified": [],
+                    "defects": 0,
+                    "nothing_to_check": False,
+                }
+                cmd_preserved, cmd_missing = verify_plan.run_guard_commands(
+                    workspace,
+                    base_commit,
+                    all_guard_cmds,
+                    timeout=timeout,
+                    link_dependencies=True,
                 )
-                if extra_guard_cmds:
-                    cmd_preserved, cmd_missing = verify_plan.run_guard_commands(
-                        workspace,
-                        base_commit,
-                        extra_guard_cmds,
-                        timeout=timeout,
-                        link_dependencies=(refused is None),
-                    )
-                    preserved = sorted(dict.fromkeys([*preserved, *cmd_preserved]))
-                    missing_guards.extend(cmd_missing)
+                named_missing = [
+                    f"Approved guard test did not pass on both base and candidate: {guard_name}"
+                    for guard_name in (plan_ctx.get("guards") or ())
+                ]
+                missing_guards = [*named_missing, *cmd_missing]
                 if missing_guards:
                     report["other_failures"].extend(missing_guards)
                     report["defects"] += len(missing_guards)
-                elif plan_ctx.get("guard_only") and preserved and report["defects"] == 0 and not report["unverified"]:
-                    report["preserved_by"] = preserved
+                elif (
+                    plan_ctx.get("guard_only") and cmd_preserved and report["defects"] == 0 and not report["unverified"]
+                ):
+                    report["preserved_by"] = cmd_preserved
                     report["untested"] = False
+            else:
+                proving = {"framework": framework, "suite_command": command, "timeout": timeout}
+                replay_plan = {
+                    "replaced": plan_ctx["replaced"] if plan_ctx else None,
+                    "guards": plan_ctx["guards"] if plan_ctx else (),
+                }
+                try:
+                    base_suite, result = _replay(
+                        workspace, base_commit, evidence, proving, _dependencies(workspace), **replay_plan
+                    )
+                    refused = None
+                except ValueError as error:
+                    # The engine will not copy dependencies it cannot copy safely (a vendor directory that is a
+                    # symlink). The replay then runs with none, as it did before it took any, and the report says so.
+                    base_suite, result = _replay(workspace, base_commit, evidence, proving, {}, **replay_plan)
+                    refused = str(error)
+                report = summarize(base_suite, result) | {"nothing_to_check": False}
+                if plan_ctx and (plan_ctx.get("guard_only") or plan_ctx.get("guards") or all_guard_cmds):
+                    preserved, missing_guards = verify_plan.check_guards(
+                        base_suite,
+                        result,
+                        plan_ctx["guards"],
+                        suppress_suite_fallback=bool(all_guard_cmds),
+                    )
+                    if all_guard_cmds:
+                        cmd_preserved, cmd_missing = verify_plan.run_guard_commands(
+                            workspace,
+                            base_commit,
+                            all_guard_cmds,
+                            timeout=timeout,
+                            link_dependencies=(refused is None),
+                        )
+                        preserved = sorted(dict.fromkeys([*preserved, *cmd_preserved]))
+                        missing_guards.extend(cmd_missing)
+                    if missing_guards:
+                        report["other_failures"].extend(missing_guards)
+                        report["defects"] += len(missing_guards)
+                    elif (
+                        plan_ctx.get("guard_only") and preserved and report["defects"] == 0 and not report["unverified"]
+                    ):
+                        report["preserved_by"] = preserved
+                        report["untested"] = False
             if refused:
                 report["unverified"].append(
                     f"The checkout's installed dependencies were not given to the scratch copies ({refused}), "

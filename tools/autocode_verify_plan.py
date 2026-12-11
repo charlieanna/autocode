@@ -267,6 +267,11 @@ _GUARD_DEP_DIRS: Final = (".venv", "venv", "node_modules")
 _GUARD_SKIP_ROOTS: Final = frozenset({".git", ".autocode"})
 
 
+def _is_dep_rel(rel: PurePosixPath | Path) -> bool:
+    """Return True iff ``rel`` starts with one of the live-linked dependency directories."""
+    return bool(rel.parts and rel.parts[0] in _GUARD_DEP_DIRS)
+
+
 def _unlink_or_rmtree(path: Path) -> None:
     if path.is_symlink() or path.is_file():
         path.unlink()
@@ -274,8 +279,19 @@ def _unlink_or_rmtree(path: Path) -> None:
         shutil.rmtree(path)
 
 
+def _ensure_real_parent_dirs(root: Path, dst: Path) -> None:
+    """Create ``dst.parent`` under ``root``, replacing any symlink or file ancestor so overlay writes never escape."""
+    rel_parent = dst.parent.relative_to(root)
+    cur = root
+    for part in rel_parent.parts:
+        cur = cur / part
+        if cur.is_symlink() or cur.is_file():
+            cur.unlink()
+        cur.mkdir(exist_ok=True)
+
+
 def _sanitize_worktree_symlinks(workspace: Path, tree: Path) -> None:
-    """Ensure no symlink inside ``tree`` resolves outside ``tree`` (rebasing in-workspace links or removing escapes)."""
+    """Ensure no repo symlink in ``tree`` escapes ``tree`` or targets live-linked dependency dirs."""
     ws = workspace.resolve()
     root = tree.resolve()
     for cur_dir, dirnames, filenames in os.walk(root, followlinks=False):
@@ -287,51 +303,47 @@ def _sanitize_worktree_symlinks(workspace: Path, tree: Path) -> None:
                 continue
             resolved = item.resolve()
             if resolved.is_relative_to(root):
+                if _is_dep_rel(resolved.relative_to(root)):
+                    item.unlink()
                 continue
             item.unlink()
             if resolved.is_relative_to(ws):
-                target_in_tree = root / resolved.relative_to(ws)
-                os.symlink(os.path.relpath(target_in_tree, start=item.parent), item)
+                rel_ws = resolved.relative_to(ws)
+                if not _is_dep_rel(rel_ws):
+                    target_in_tree = root / rel_ws
+                    os.symlink(os.path.relpath(target_in_tree, start=item.parent), item)
+
+
+def _git_ls_files_set(cwd: Path, args: tuple[str, ...]) -> set[str] | None:
+    proc = subprocess.run(["git", "ls-files", "-z", *args], cwd=cwd, capture_output=True, check=False)
+    if proc.returncode != 0:
+        return None
+    out: set[str] = set()
+    for raw in proc.stdout.split(b"\0"):
+        if not raw:
+            continue
+        rel = os.fsdecode(raw)
+        parts = PurePosixPath(rel).parts
+        if not parts or parts[0] in _GUARD_SKIP_ROOTS or ".." in parts:
+            continue
+        out.add(rel)
+    return out
 
 
 def _sync_candidate_worktree(workspace: Path, cand_wt: Path) -> bool:
-    """Overlay ``workspace``'s live tracked + untracked edits/deletions onto detached worktree ``cand_wt``."""
+    """Overlay ``workspace``'s live files, deletions, and Git index state onto detached worktree ``cand_wt``."""
     ws = workspace.resolve()
     cand_root = cand_wt.resolve()
-    listed = subprocess.run(
-        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-        cwd=ws,
-        capture_output=True,
-        check=False,
-    )
-    if listed.returncode != 0:
-        return False
-    cand_tracked = subprocess.run(
-        ["git", "ls-files", "-z", "--cached"],
-        cwd=cand_root,
-        capture_output=True,
-        check=False,
-    )
-    if cand_tracked.returncode != 0:
+    ws_cached = _git_ls_files_set(ws, ("--cached",))
+    live_paths = _git_ls_files_set(ws, ("--cached", "--others", "--exclude-standard"))
+    cand_cached = _git_ls_files_set(cand_root, ("--cached",))
+    if ws_cached is None or live_paths is None or cand_cached is None:
         return False
 
-    live_paths: set[str] = set()
-    for raw in listed.stdout.split(b"\0"):
-        if not raw:
-            continue
-        rel = os.fsdecode(raw)
-        parts = PurePosixPath(rel).parts
-        if not parts or parts[0] in _GUARD_SKIP_ROOTS or ".." in parts:
-            continue
-        live_paths.add(rel)
+    # Sanitize HEAD symlinks before any overlay write so tracked directory symlinks cannot be traversed.
+    _sanitize_worktree_symlinks(ws, cand_root)
 
-    for raw in cand_tracked.stdout.split(b"\0"):
-        if not raw:
-            continue
-        rel = os.fsdecode(raw)
-        parts = PurePosixPath(rel).parts
-        if not parts or parts[0] in _GUARD_SKIP_ROOTS or ".." in parts:
-            continue
+    for rel in sorted(cand_cached):
         src = ws / rel
         if rel not in live_paths or (not src.exists() and not src.is_symlink()):
             dst = cand_root / rel
@@ -345,24 +357,65 @@ def _sync_candidate_worktree(workspace: Path, cand_wt: Path) -> bool:
             if dst.exists() or dst.is_symlink():
                 _unlink_or_rmtree(dst)
             continue
-        dst.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_real_parent_dirs(cand_root, dst)
         if src.is_symlink():
             if dst.exists() or dst.is_symlink():
                 _unlink_or_rmtree(dst)
             resolved = src.resolve()
             if resolved.is_relative_to(ws):
-                target_in_cand = cand_root / resolved.relative_to(ws)
-                os.symlink(os.path.relpath(target_in_cand, start=dst.parent), dst)
+                rel_ws = resolved.relative_to(ws)
+                if not _is_dep_rel(rel_ws):
+                    target_in_cand = cand_root / rel_ws
+                    os.symlink(os.path.relpath(target_in_cand, start=dst.parent), dst)
+        elif src.is_dir():
+            if dst.is_symlink() or dst.is_file():
+                dst.unlink()
+            dst.mkdir(exist_ok=True)
         elif src.is_file():
             if dst.is_symlink() or dst.is_dir():
                 _unlink_or_rmtree(dst)
             shutil.copy2(src, dst)
+
     _sanitize_worktree_symlinks(ws, cand_root)
+
+    # Synchronize cand_wt's isolated Git index with live workspace's staged deletions and additions.
+    removed_from_index = sorted(cand_cached - ws_cached)
+    for start in range(0, len(removed_from_index), 500):
+        batch = removed_from_index[start : start + 500]
+        subprocess.run(
+            ["git", "rm", "--cached", "--quiet", "--ignore-unmatch", "-f", "--", *batch],
+            cwd=cand_root,
+            capture_output=True,
+            check=False,
+        )
+    added_to_index = sorted(
+        p for p in (ws_cached - cand_cached) if (cand_root / p).exists() or (cand_root / p).is_symlink()
+    )
+    for start in range(0, len(added_to_index), 500):
+        batch = added_to_index[start : start + 500]
+        subprocess.run(
+            ["git", "add", "-f", "--", *batch],
+            cwd=cand_root,
+            capture_output=True,
+            check=False,
+        )
     return True
 
 
+def _merge_dep_dir(src_dir: Path, dst_dir: Path) -> None:
+    """Link missing non-symlink children recursively when a tracked dir occupies a dependency prefix."""
+    for child in sorted(src_dir.iterdir(), key=lambda p: p.name):
+        if child.is_symlink():
+            continue
+        child_dst = dst_dir / child.name
+        if not child_dst.exists() and not child_dst.is_symlink():
+            os.symlink(child, child_dst)
+        elif child.is_dir() and child_dst.is_dir() and not child_dst.is_symlink():
+            _merge_dep_dir(child, child_dst)
+
+
 def _link_guard_dependencies(workspace: Path, target_tree: Path) -> None:
-    """Symlink non-symlink workspace dependency dirs (or missing children when a tracked dir exists) into scratch tree."""
+    """Symlink non-symlink workspace dependency dirs (or missing children when tracked dirs exist) into scratch tree."""
     ws = workspace.resolve()
     for name in _GUARD_DEP_DIRS:
         src = ws / name
@@ -372,12 +425,7 @@ def _link_guard_dependencies(workspace: Path, target_tree: Path) -> None:
         if not dst.exists() and not dst.is_symlink():
             os.symlink(src, dst)
         elif dst.is_dir() and not dst.is_symlink():
-            for child in sorted(src.iterdir(), key=lambda p: p.name):
-                if child.is_symlink():
-                    continue
-                child_dst = dst / child.name
-                if not child_dst.exists() and not child_dst.is_symlink():
-                    os.symlink(child, child_dst)
+            _merge_dep_dir(src, dst)
 
 
 def run_guard_commands(
