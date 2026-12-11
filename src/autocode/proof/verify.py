@@ -123,6 +123,57 @@ def _python_executable(tree: Path) -> str:
     return _venv_python(tree) or sys.executable or shutil.which("python3") or "python3"
 
 
+_PYTEST_STYLE_RE = re.compile(
+    r"(?:^\s*(?:import\s+pytest\b|from\s+pytest\b|@pytest\.)|^(?:async\s+)?def\s+test_)",
+    re.MULTILINE,
+)
+
+
+def _wants_pytest(base: Path) -> bool:
+    """True when ``base`` configures or writes tests in pytest style (ini/conftest/pyproject/setup.cfg/test files)."""
+    for rel in ("pytest.ini", "conftest.py", "tests/conftest.py", "test/conftest.py"):
+        if (base / rel).is_file():
+            return True
+    pyproject = base / "pyproject.toml"
+    if pyproject.is_file():
+        text = pyproject.read_text(encoding="utf-8", errors="replace")
+        if "[tool.pytest" in text:
+            return True
+    for cfg in ("setup.cfg", "tox.ini"):
+        cfg_path = base / cfg
+        if cfg_path.is_file():
+            text = cfg_path.read_text(encoding="utf-8", errors="replace")
+            if "[tool:pytest]" in text or "[pytest]" in text:
+                return True
+    # Inspect up to 40 test files for `import pytest` / `@pytest.` / top-level `def test_*` functions.
+    candidates: list[Path] = []
+    for sub in ("tests", "test"):
+        tdir = base / sub
+        if tdir.is_dir():
+            for p in sorted(tdir.rglob("*.py")):
+                if p.name.startswith("test_") or p.name.endswith("_test.py"):
+                    candidates.append(p)
+                    if len(candidates) >= 40:
+                        break
+        if len(candidates) >= 40:
+            break
+    if len(candidates) < 40:
+        for pat in ("test_*.py", "*_test.py"):
+            for p in sorted(base.glob(pat)):
+                if p.is_file() and p not in candidates:
+                    candidates.append(p)
+                    if len(candidates) >= 40:
+                        break
+    for test_file in candidates:
+        try:
+            src = test_file.read_text(encoding="utf-8", errors="replace")[:16_384]
+        except OSError:
+            continue
+        if _PYTEST_STYLE_RE.search(src):
+            return True
+    return False
+
+
 def _has_python_module(python_exe: str, module: str, cwd: Path) -> bool:
     try:
         res = subprocess.run(
@@ -248,11 +299,7 @@ def detect_framework(tree: Path | str) -> Framework | None:
     nested_py = _nested_python_subproject(root)
     if nested_py is not None:
         py = _venv_python(nested_py) or _venv_python(root) or sys.executable or shutil.which("python3") or "python3"
-        wants_pytest = (nested_py / "pytest.ini").is_file() or (nested_py / "conftest.py").is_file()
-        if not wants_pytest and (nested_py / "pyproject.toml").is_file():
-            text = (nested_py / "pyproject.toml").read_text(encoding="utf-8", errors="replace")
-            if "[tool.pytest" in text:
-                wants_pytest = True
+        wants_pytest = _wants_pytest(nested_py)
         tdir = "tests" if (nested_py / "tests").is_dir() else "test"
         rel_tdir = f"{nested_py.name}/{tdir}"
         if wants_pytest and _has_python_module(py, "pytest", nested_py):
@@ -274,11 +321,7 @@ def detect_framework(tree: Path | str) -> Framework | None:
     )
     if py_tests or any((root / m).is_file() for m in _PY_MANIFESTS):
         py = _python_executable(root)
-        wants_pytest = (root / "pytest.ini").is_file() or (root / "conftest.py").is_file()
-        if not wants_pytest and (root / "pyproject.toml").is_file():
-            text = (root / "pyproject.toml").read_text(encoding="utf-8", errors="replace")
-            if "[tool.pytest" in text:
-                wants_pytest = True
+        wants_pytest = _wants_pytest(root)
         if wants_pytest and _has_python_module(py, "pytest", root):
             return Framework(name="pytest", suite=f"{shlex.quote(py)} -m pytest", per_test=True, targeted=True)
         if py_tests:

@@ -1788,6 +1788,67 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
             self.assertIn("[F11]", verifier_prompts[1])
             self.assertIn("[F12]", verifier_prompts[1])
 
+    def test_go_compiled_supersedes_stubs_only_approved_test_and_fails_closed_on_other_breaks(self) -> None:
+        """Go breaking API rename with approved supersedes compiles & runs all non-superseded original tests."""
+        import shutil as _shutil
+
+        if not _shutil.which("go"):
+            self.skipTest("go toolchain not installed")
+        lp = _lp()
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            repo = tmp / "go_sup"
+            base_sha = _make_git_repo(
+                repo,
+                {
+                    "go.mod": "module example.com/gosup\n\ngo 1.21\n",
+                    "lib.go": "package gosup\nfunc OldAPI(n int) int { return n + 1 }\nfunc KeepAPI(n int) int { return n * 2 }\n",
+                    "lib_test.go": (
+                        'package gosup\nimport ("strings"; "testing")\n'
+                        'func TestOldAPI(t *testing.T) {\n\t_ = strings.ToUpper("x")\n\tif OldAPI(1) != 2 { t.Fatal("bad") }\n}\n'
+                        'func TestKeepAPI(t *testing.T) {\n\tif KeepAPI(3) != 6 { t.Fatal("bad") }\n}\n'
+                    ),
+                },
+            )
+            # Candidate renames OldAPI -> NewAPI and replaces TestOldAPI -> TestNewAPI (keeping KeepAPI intact).
+            (repo / "lib.go").write_text(
+                "package gosup\nfunc NewAPI(n int) int { return n + 1 }\nfunc KeepAPI(n int) int { return n * 2 }\n",
+                encoding="utf-8",
+            )
+            (repo / "lib_test.go").write_text(
+                'package gosup\nimport "testing"\n'
+                'func TestNewAPI(t *testing.T) {\n\tif NewAPI(1) != 2 { t.Fatal("bad") }\n}\n'
+                'func TestKeepAPI(t *testing.T) {\n\tif KeepAPI(3) != 6 { t.Fatal("bad") }\n}\n',
+                encoding="utf-8",
+            )
+            plan = lp.CanonicalPlan(
+                revision=1,
+                summary="Rename OldAPI to NewAPI",
+                milestones=(lp.PlanMilestone("M1", "Rename", "Rename OldAPI to NewAPI"),),
+                supersedes=(lp.SupersedesSpec("C1", "lib_test.go", "TestOldAPI", "Renamed OldAPI to NewAPI"),),
+                allow_import_seam=True,
+            )
+            res = lp.run_unified_proof(workspace=repo, plan=plan, base_commit=base_sha, max_mutants_per_file=2)
+            self.assertEqual(
+                "PASS", res.verdict.status, f"failures={res.verdict.failures} unv={res.verdict.unverified}"
+            )
+            self.assertTrue(any("TestOldAPI" in s for s in res.verdict.superseded_matched))
+            self.assertTrue(any("TestKeepAPI" in s for s in res.verdict.pass_to_pass))
+
+            # Fail-closed: if candidate ALSO breaks non-superseded KeepAPI signature, proof MUST fail!
+            (repo / "lib.go").write_text(
+                "package gosup\nfunc NewAPI(n int) int { return n + 1 }\nfunc KeepAPI(n int, extra int) int { return n * extra }\n",
+                encoding="utf-8",
+            )
+            (repo / "lib_test.go").write_text(
+                'package gosup\nimport "testing"\n'
+                'func TestNewAPI(t *testing.T) {\n\tif NewAPI(1) != 2 { t.Fatal("bad") }\n}\n'
+                'func TestKeepAPI(t *testing.T) {\n\tif KeepAPI(3, 2) != 6 { t.Fatal("bad") }\n}\n',
+                encoding="utf-8",
+            )
+            res_broken = lp.run_unified_proof(workspace=repo, plan=plan, base_commit=base_sha, max_mutants_per_file=1)
+            self.assertNotEqual("PASS", res_broken.verdict.status)
+
 
 if __name__ == "__main__":
     unittest.main()

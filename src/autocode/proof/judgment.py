@@ -1058,10 +1058,25 @@ def judge_proof(
             if candidate_receipt.results is not None and candidate_receipt.results.failed
             else []
         )
+        cand_coll = (
+            list(candidate_receipt.results.collection_errors)
+            if candidate_receipt.results is not None and candidate_receipt.results.collection_errors
+            else []
+        )
         if cand_failed:
             failures.append(f"candidate tests failed: {', '.join(cand_failed[:10])}")
+        elif cand_coll:
+            tail_hint = " ".join((candidate_receipt.tail or "").strip().split())[-400:]
+            msg = f"candidate test collection/build failed ({candidate_receipt.command}): {', '.join(cand_coll[:5])}"
+            if tail_hint:
+                msg += f" | output: {tail_hint}"
+            failures.append(msg)
         else:
-            failures.append(f"candidate test command failed with exit code {candidate_receipt.exit_code}")
+            tail_hint = " ".join((candidate_receipt.tail or "").strip().split())[-500:]
+            msg = f"candidate test command failed with exit code {candidate_receipt.exit_code} ({candidate_receipt.command})"
+            if tail_hint:
+                msg += f" | output: {tail_hint}"
+            failures.append(msg)
     elif candidate_receipt.results is not None and not candidate_receipt.results.complete:
         unverified.append("candidate test run reported incomplete per-test attribution")
 

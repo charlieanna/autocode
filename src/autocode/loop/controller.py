@@ -20,12 +20,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from autocode.proof import (
@@ -34,6 +35,7 @@ from autocode.proof import (
     MutantRecord,
     ProofVerdict,
     SuiteResults,
+    SupersededTest,
     UncoveredHunk,
     build_replay_trees,
     classify_diff,
@@ -43,6 +45,7 @@ from autocode.proof import (
     materialize_effective_base,
     mutation_check,
     proof_stability,
+    validate_supersedes,
     verify,
 )
 from autocode.proof.baseline import remove_tree as remove_scratch_tree
@@ -280,6 +283,157 @@ def _apply_base_patch_to_worktree(workspace: Path, base_patch: bytes) -> None:
     )
 
 
+def _stub_go_test_function(source: str, func_name: str) -> str | None:
+    """Replace ONLY the body of top-level Go test ``func <func_name>(...) { ... }`` with a failing stub."""
+    pat = re.compile(rf"^func\s+{re.escape(func_name)}\s*\(([^)]*)\)\s*\{{", re.MULTILINE)
+    m = pat.search(source)
+    if m is None:
+        return None
+    brace_start = m.end() - 1
+    depth = 0
+    in_dq = False
+    in_rq = False
+    in_sq = False
+    in_line_cmt = False
+    in_blk_cmt = False
+    esc = False
+    i = brace_start
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        if in_line_cmt:
+            if ch == "\n":
+                in_line_cmt = False
+        elif in_blk_cmt:
+            if ch == "*" and nxt == "/":
+                in_blk_cmt = False
+                i += 1
+        elif in_rq:
+            if ch == "`":
+                in_rq = False
+        elif in_dq:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_dq = False
+        elif in_sq:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == "'":
+                in_sq = False
+        else:
+            if ch == "/" and nxt == "/":
+                in_line_cmt = True
+                i += 1
+            elif ch == "/" and nxt == "*":
+                in_blk_cmt = True
+                i += 1
+            elif ch == "`":
+                in_rq = True
+            elif ch == '"':
+                in_dq = True
+            elif ch == "'":
+                in_sq = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    params = m.group(1).strip()
+                    p_name = params.split()[0] if params else ""
+                    if p_name and p_name != "_" and not p_name.startswith("*"):
+                        stub = f'func {func_name}({params}) {{\n\t{p_name}.Fatal("superseded by approved plan")\n}}'
+                    else:
+                        stub = f'func {func_name}(t *testing.T) {{\n\tt.Fatal("superseded by approved plan")\n}}'
+                    return source[: m.start()] + stub + source[i + 1 :]
+        i += 1
+    return None
+
+
+def _safe_scratch_file(root: Path, rel: str) -> Path | None:
+    pp = PurePosixPath(rel)
+    if pp.is_absolute() or not pp.parts or ".." in pp.parts:
+        return None
+    cur = root
+    for part in pp.parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            return None
+    target = cur / pp.parts[-1]
+    if target.is_symlink() or not target.is_file():
+        return None
+    resolved = target.resolve()
+    return resolved if resolved.is_relative_to(root) else None
+
+
+def _stub_superseded_go_tests(tree: Path, superseded: Sequence[SupersededTest]) -> list[str]:
+    """Stub ONLY validated superseded Go test functions inside a scratch replay tree; returns modified rel paths."""
+    root = tree.resolve()
+    modified: list[str] = []
+    for item in superseded:
+        rel = item.file.strip().replace("\\", "/").removeprefix("./")
+        if not rel.endswith(".go"):
+            continue
+        target = _safe_scratch_file(root, rel)
+        if target is None:
+            continue
+        func_name = item.test.strip().split("::", 1)[-1].split("/", 1)[0]
+        if not func_name:
+            continue
+        text = target.read_text(encoding="utf-8", errors="replace")
+        replaced = _stub_go_test_function(text, func_name)
+        if replaced is not None and replaced != text:
+            target.write_text(replaced, encoding="utf-8")
+            if rel not in modified:
+                modified.append(rel)
+    return modified
+
+
+_GO_UNUSED_IMPORT_RE = re.compile(r'([^\s:]+?\.go):(\d+):\d+:\s*"([^"]+)"\s+imported and not used')
+
+
+def _blank_unused_go_imports(tree: Path, modified_rel_files: Sequence[str], build_output: str) -> bool:
+    """Silence imports left unused solely inside stubbed superseded Go test files."""
+    root = tree.resolve()
+    allowed = set(modified_rel_files)
+    by_file: dict[str, list[tuple[int, str]]] = {}
+    for m in _GO_UNUSED_IMPORT_RE.finditer(build_output):
+        rel = m.group(1).strip().replace("\\", "/").removeprefix("./")
+        matched = next((a for a in allowed if a == rel or a.endswith("/" + rel)), None)
+        if matched is not None:
+            by_file.setdefault(matched, []).append((int(m.group(2)), m.group(3)))
+    changed = False
+    for rel, entries in by_file.items():
+        target = _safe_scratch_file(root, rel)
+        if target is None:
+            continue
+        lines = target.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+        file_changed = False
+        for ln, pkg in entries:
+            idx = ln - 1
+            quoted = f'"{pkg}"'
+            if 0 <= idx < len(lines) and quoted in lines[idx] and f"_ {quoted}" not in lines[idx]:
+                # Handle aliased (`alias "pkg"`), standalone (`import "pkg"`), or unaliased (`"pkg"`) import entries.
+                updated = re.sub(
+                    rf"(?:\b(?!import\b)[A-Za-z_]\w*\s+)?{re.escape(quoted)}",
+                    f"_ {quoted}",
+                    lines[idx],
+                    count=1,
+                )
+                if updated != lines[idx]:
+                    lines[idx] = updated
+                    file_changed = True
+                    changed = True
+        if file_changed:
+            target.write_text("".join(lines), encoding="utf-8")
+    return changed
+
+
 def run_unified_proof(
     *,
     workspace: Path,
@@ -292,6 +446,7 @@ def run_unified_proof(
     max_mutants_per_file: int = 6,
     max_total_mutants: int = 18,
     max_mutation_seconds: float = 180.0,
+    dependencies_from: Path | Sequence[Path] | None = None,
 ) -> UnifiedProofResult:
     """Execute unified file-type-aware deterministic proof over ``workspace`` against effective base.
 
@@ -350,11 +505,12 @@ def run_unified_proof(
                 mutation_status="skipped_docs",
             )
 
+        dep_sources: Path | Sequence[Path] = dependencies_from if dependencies_from is not None else ws
         replays = build_replay_trees(
             effective_base,
             work_scratch / f"replays-{attempt_id}",
             candidate_workspace=ws,
-            dependencies_from=ws,
+            dependencies_from=dep_sources,
         )
         ev_dir = work_scratch / f"evidence-{attempt_id}"
         ev_dir.mkdir(parents=True, exist_ok=True)
@@ -402,6 +558,56 @@ def run_unified_proof(
                 timeout=timeout_seconds,
             )
             cand_with_base_receipt = _to_command_receipt(cb_raw, fw.suite)
+
+            # In compiled Go packages, a breaking API rename removes a symbol referenced by an approved
+            # superseded test, blocking the entire package from compiling in `candidate_with_base_tests`.
+            # Stub ONLY the validated superseded test function body in the scratch replay so every
+            # non-superseded original test still compiles and runs immutably (100% fail-closed!).
+            sup_specs = plan.proof_supersedes()
+            if (
+                fw.name == "go"
+                and sup_specs
+                and cand_with_base_receipt.results is not None
+                and not cand_with_base_receipt.results.complete
+                and any(e.endswith("::[build failed]") for e in cand_with_base_receipt.results.collection_errors)
+            ):
+                base_test_texts = {
+                    rel: effective_base.files[rel].decode("utf-8", errors="replace")
+                    for rel in effective_base.test_files
+                }
+                if not validate_supersedes(sup_specs, base_test_texts, guards=plan.proof_guards()):
+                    stubbed_files = _stub_superseded_go_tests(replays.candidate_with_base_tests, sup_specs)
+                    if stubbed_files:
+                        cb_retry = verify.run_suite(
+                            fw,
+                            fw.suite,
+                            replays.candidate_with_base_tests,
+                            ev_dir,
+                            "candidate_with_base_tests_superseded",
+                            timeout=timeout_seconds,
+                        )
+                        retry_receipt = _to_command_receipt(cb_retry, fw.suite)
+                        retry_diag = (
+                            "\n".join(retry_receipt.results.collection_diagnostics.values())
+                            if retry_receipt.results is not None and retry_receipt.results.collection_diagnostics
+                            else retry_receipt.tail
+                        )
+                        if (
+                            retry_receipt.results is not None
+                            and not retry_receipt.results.complete
+                            and _blank_unused_go_imports(replays.candidate_with_base_tests, stubbed_files, retry_diag)
+                        ):
+                            cb_retry = verify.run_suite(
+                                fw,
+                                fw.suite,
+                                replays.candidate_with_base_tests,
+                                ev_dir,
+                                "candidate_with_base_tests_superseded_2",
+                                timeout=timeout_seconds,
+                            )
+                            retry_receipt = _to_command_receipt(cb_retry, fw.suite)
+                        if retry_receipt.results is not None and retry_receipt.results.complete:
+                            cand_with_base_receipt = retry_receipt
 
             if not plan.guard_only:
                 bc_raw = verify.run_suite(
@@ -1376,6 +1582,7 @@ class LoopController:
         # Step 2: Bounded Proof -> Read-Only Verifier/QA -> Builder Repair loop.
         while True:
             cur = self.store.save(_with_state(cur, status="RUNNING", phase="VERIFYING"), event="verification_started")
+            dep_roots: tuple[Path, ...] = (ws, Path(cur.project_root)) if cur.project_root else (ws,)
             with LeaseKeeper(self.run_dir, lease, interval_seconds=30.0) as keeper:
                 proof_res = run_unified_proof(
                     workspace=ws,
@@ -1387,6 +1594,7 @@ class LoopController:
                     max_mutants_per_file=self.config.max_mutants_per_file,
                     max_total_mutants=self.config.max_total_mutants,
                     max_mutation_seconds=self.config.max_mutation_seconds,
+                    dependencies_from=dep_roots,
                 )
             if keeper.fenced_error is not None:
                 raise keeper.fenced_error
@@ -1964,6 +2172,7 @@ def verify_plan_workspace(
         effective_caps = [c for c in (saved_cap, config.max_cost_usd) if c is not None]
         effective_max_cost = min(effective_caps) if effective_caps else None
 
+        verify_dep_roots: tuple[Path, ...] = (ws, Path(saved.project_root)) if saved.project_root else (ws,)
         proof_res = run_unified_proof(
             workspace=ws,
             plan=plan,
@@ -1974,6 +2183,7 @@ def verify_plan_workspace(
             max_mutants_per_file=config.max_mutants_per_file,
             max_total_mutants=config.max_total_mutants,
             max_mutation_seconds=config.max_mutation_seconds,
+            dependencies_from=verify_dep_roots,
         )
         if proof_res.verdict.status not in ("PASS", "DOCS_ONLY"):
             detail = "; ".join([*proof_res.verdict.failures, *proof_res.verdict.unverified])

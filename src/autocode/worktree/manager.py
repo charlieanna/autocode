@@ -189,6 +189,7 @@ def create_task_worktree(
     run_git(repo_root, ("worktree", "add", "--detach", str(wt_path), base_commit))
     resolved_wt = wt_path.resolve()
     _mark_managed_worktree(resolved_wt, slug=chosen_slug, branch_name=branch_name)
+    _link_ignored_project_deps(repo_root, resolved_wt)
     return TaskWorktree(
         project_root=repo_root,
         worktree_path=resolved_wt,
@@ -196,6 +197,62 @@ def create_task_worktree(
         base_commit=base_commit,
         slug=chosen_slug,
     )
+
+
+def _is_populated_dep_dir(name: str, path: Path) -> bool:
+    if not path.is_dir():
+        return False
+    if name in (".venv", "venv"):
+        return (
+            (path / "bin" / "python").is_file()
+            or (path / "bin" / "python3").is_file()
+            or (path / "Scripts" / "python.exe").is_file()
+        )
+    if name == "node_modules":
+        if (path / ".bin").is_dir():
+            return True
+        try:
+            return any(not child.name.startswith(".") for child in path.iterdir())
+        except OSError:
+            return False
+    return True
+
+
+def _ensure_local_exclude_entry(repo_root: Path, entry: str) -> None:
+    raw_common = run_git(repo_root, ("rev-parse", "--git-common-dir")).stdout.decode("utf-8").strip()
+    if not raw_common:
+        return
+    common_dir = Path(raw_common)
+    if not common_dir.is_absolute():
+        common_dir = (repo_root / common_dir).resolve()
+    exclude_path = common_dir / "info" / "exclude"
+    exclude_path.parent.mkdir(parents=True, exist_ok=True)
+    existing = exclude_path.read_text(encoding="utf-8") if exclude_path.is_file() else ""
+    existing_lines = {ln.strip() for ln in existing.splitlines()}
+    if entry not in existing_lines:
+        prefix = "" if (not existing or existing.endswith("\n")) else "\n"
+        with exclude_path.open("a", encoding="utf-8") as handle:
+            handle.write(f"{prefix}{entry}\n")
+
+
+def _link_ignored_project_deps(repo_root: Path, worktree_path: Path) -> None:
+    """Symlink populated gitignored dependency dirs (``.venv``, ``node_modules``) into the new worktree."""
+    for name in ("node_modules", ".venv", "venv"):
+        src = repo_root / name
+        dst = worktree_path / name
+        if dst.exists() or dst.is_symlink() or not _is_populated_dep_dir(name, src):
+            continue
+        # Only link inside the worktree when Git already ignores this dependency directory.
+        ignored_dir = run_git(repo_root, ("check-ignore", "-q", f"{name}/"), check=False).returncode == 0
+        ignored_name = run_git(repo_root, ("check-ignore", "-q", name), check=False).returncode == 0
+        if not (ignored_dir or ignored_name):
+            continue
+        with contextlib.suppress(OSError):
+            dst.symlink_to(src.resolve())
+        # A `.gitignore` pattern with trailing slash (e.g. `.venv/`) ignores directories but NOT symlinks;
+        # verify the symlink is ignored inside the worktree and add a local non-tracked `/{name}` exclude if needed.
+        if dst.is_symlink() and run_git(worktree_path, ("check-ignore", "-q", name), check=False).returncode != 0:
+            _ensure_local_exclude_entry(repo_root, f"/{name}")
 
 
 def deliver_to_branch(

@@ -2572,6 +2572,57 @@ class AuditFindings6To9Tests(unittest.TestCase):
             self.assertIn("./ast", go_narrow)
             self.assertIn("./optimizer", go_narrow)
 
+            # Real-world OSS fixes:
+            # 1. Poetry-style pytest repo (no pytest.ini/conftest/[tool.pytest], uses `import pytest` / `def test_*`)
+            #    must detect pytest, while pure unittest.TestCase repo stays unittest!
+            poetry_repo = tmp / "poetry_repo"
+            (poetry_repo / "tests").mkdir(parents=True)
+            (poetry_repo / "pyproject.toml").write_text("[tool.poetry]\nname = 'demo'\n", encoding="utf-8")
+            (poetry_repo / "tests" / "test_items.py").write_text(
+                "import pytest\ndef test_ok():\n    assert True\n", encoding="utf-8"
+            )
+            fw_poetry = v.detect_framework(poetry_repo)
+            assert fw_poetry is not None
+            self.assertEqual("pytest", fw_poetry.name)
+
+            ut_repo = tmp / "ut_repo"
+            (ut_repo / "tests").mkdir(parents=True)
+            (ut_repo / "tests" / "test_calc.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n",
+                encoding="utf-8",
+            )
+            fw_ut = v.detect_framework(ut_repo)
+            assert fw_ut is not None
+            self.assertEqual("unittest", fw_ut.name)
+
+            # 2. build_replay_trees falls through cache-only ws/node_modules/.vite to populated project_root/node_modules!
+            proj_root = tmp / "proj_root"
+            (proj_root / "node_modules" / ".bin").mkdir(parents=True)
+            (proj_root / "node_modules" / ".bin" / "vitest").write_text("#!/bin/sh\n", encoding="utf-8")
+            ws_dir = tmp / "ws_dir"
+            (ws_dir / "node_modules" / ".vite").mkdir(parents=True)
+            dest_tree = tmp / "dest_tree"
+            dest_tree.mkdir()
+            p.baseline._link_dependencies([ws_dir, proj_root], dest_tree)
+            self.assertTrue((dest_tree / "node_modules").is_symlink())
+            self.assertEqual((proj_root / "node_modules").resolve(), (dest_tree / "node_modules").resolve())
+
+            # 3. judge_proof surfaces command, collection_errors, and output tail when candidate fails with empty failed list!
+            v_cand_err = p.judge_proof(
+                changes={"app.py": "modified", "tests/test_app.py": "modified"},
+                candidate_receipt=p.CommandReceipt(
+                    "python -m unittest discover -v",
+                    1,
+                    results=p.SuiteResults(collection_errors=("tests.test_app",), complete=False),
+                    tail="ModuleNotFoundError: No module named 'yaml'",
+                ),
+            )
+            self.assertEqual("FAIL", v_cand_err.status)
+            joined = " ".join(v_cand_err.failures)
+            self.assertIn("unittest discover", joined)
+            self.assertIn("tests.test_app", joined)
+            self.assertIn("No module named 'yaml'", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

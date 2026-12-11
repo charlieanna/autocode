@@ -715,6 +715,32 @@ class PRReceiptVerificationTests(unittest.TestCase):
             self.assertIn("### Guard / Pass-to-Pass Tests (70000)", md)
             self.assertIn("69975 more", md)
 
+    def test_create_task_worktree_links_ignored_project_deps_without_dirtying_git_or_commits(self) -> None:
+        """Populated gitignored .venv and node_modules in project_root are symlinked into task worktrees cleanly."""
+        wt = _wt()
+        with tempfile.TemporaryDirectory() as tmp_str:
+            repo = Path(tmp_str) / "repo"
+            repo.mkdir()
+            (repo / ".gitignore").write_text(".venv/\nnode_modules/\n", encoding="utf-8")
+            (repo / "app.py").write_text("X = 1\n", encoding="utf-8")
+            _init_repo(repo)
+            # Populate real-looking .venv and node_modules in project_root.
+            (repo / ".venv" / "bin").mkdir(parents=True)
+            (repo / ".venv" / "bin" / "python").write_text("#!/bin/sh\n", encoding="utf-8")
+            (repo / "node_modules" / ".bin").mkdir(parents=True)
+            (repo / "node_modules" / ".bin" / "vitest").write_text("#!/bin/sh\n", encoding="utf-8")
+
+            task_wt = wt.create_task_worktree(repo, "Fix app")
+            self.assertTrue((task_wt.worktree_path / ".venv").is_symlink())
+            self.assertTrue((task_wt.worktree_path / "node_modules").is_symlink())
+            self.assertEqual((repo / ".venv").resolve(), (task_wt.worktree_path / ".venv").resolve())
+            self.assertEqual((repo / "node_modules").resolve(), (task_wt.worktree_path / "node_modules").resolve())
+            # Git status stays clean and snapshot_source_tree ignores .venv/node_modules!
+            self.assertFalse(wt.is_worktree_dirty(task_wt.worktree_path))
+            snap = wt.snapshot_source_tree(task_wt.worktree_path)
+            self.assertNotIn(".venv", snap.entries)
+            self.assertNotIn("node_modules", snap.entries)
+
 
 if __name__ == "__main__":
     unittest.main()

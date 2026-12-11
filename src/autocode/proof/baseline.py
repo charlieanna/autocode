@@ -17,7 +17,7 @@ import hashlib
 import os
 import shutil
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Literal
@@ -26,7 +26,7 @@ from .classify import ALL_TEST_PREREQUISITES, CACHE_DIRS, is_test_path, project_
 
 ChangeStatus = Literal["added", "modified", "deleted"]
 
-_IGNORED_PREFIXES: tuple[str, ...] = (".git/", ".autocode/", ".autocode-verify-", ".venv/", "node_modules/")
+_IGNORED_PREFIXES: tuple[str, ...] = (".git/", ".autocode/", ".autocode-verify-", ".venv/", "venv/", "node_modules/")
 _GIT_ENV_STRIP: frozenset[str] = frozenset(
     {
         "GIT_DIR",
@@ -308,13 +308,36 @@ def diff_against_effective_base(
     return changes
 
 
-def _link_dependencies(source: Path, dest: Path) -> None:
-    """Link pre-installed read-only dependency directories (e.g. ``node_modules``) into a scratch tree."""
+def _is_populated_dependency_dir(name: str, path: Path) -> bool:
+    if not path.is_dir():
+        return False
+    if name in (".venv", "venv"):
+        return (
+            (path / "bin" / "python").is_file()
+            or (path / "bin" / "python3").is_file()
+            or (path / "Scripts" / "python.exe").is_file()
+        )
+    if name == "node_modules":
+        if (path / ".bin").is_dir():
+            return True
+        try:
+            return any(not child.name.startswith(".") for child in path.iterdir())
+        except OSError:
+            return False
+    return True
+
+
+def _link_dependencies(sources: Sequence[Path], dest: Path) -> None:
+    """Link pre-installed read-only dependency directories (e.g. ``node_modules``, ``.venv``) into a scratch tree."""
     for name in ("node_modules", ".venv", "venv"):
-        src = source / name
         dst = dest / name
-        if src.is_dir() and not dst.exists() and not dst.is_symlink():
-            os.symlink(src, dst)
+        if dst.exists() or dst.is_symlink():
+            continue
+        for source in sources:
+            src = source / name
+            if _is_populated_dependency_dir(name, src):
+                os.symlink(src.resolve(), dst)
+                break
 
 
 def build_replay_trees(
@@ -322,7 +345,7 @@ def build_replay_trees(
     scratch_dir: Path,
     *,
     candidate_workspace: Path | None = None,
-    dependencies_from: Path | None = None,
+    dependencies_from: Path | Sequence[Path] | None = None,
 ) -> ReplayTrees:
     """Materialize isolated ``candidate``, ``base_with_candidate_tests``, and ``candidate_with_base_tests`` trees.
 
@@ -387,9 +410,14 @@ def build_replay_trees(
                 _copy_entry(src, cb_target, workspace_root=ws)
 
     if dependencies_from is not None:
-        dep_root = Path(dependencies_from).resolve()
+        raw_roots = (dependencies_from,) if isinstance(dependencies_from, Path) else tuple(dependencies_from)
+        dep_roots: list[Path] = []
+        for entry in raw_roots:
+            resolved = Path(entry).resolve()
+            if resolved not in dep_roots:
+                dep_roots.append(resolved)
         for tree in (baseline.base_tree, candidate_tree, base_with_cand_tests, cand_with_base_tests):
-            _link_dependencies(dep_root, tree)
+            _link_dependencies(dep_roots, tree)
 
     return ReplayTrees(
         effective_base=baseline.base_tree,

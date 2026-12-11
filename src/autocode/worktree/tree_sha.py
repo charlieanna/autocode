@@ -22,7 +22,7 @@ from autocode.proof.classify import CACHE_DIRS
 
 EntryKind = Literal["file", "symlink"]
 
-_IGNORED_PREFIXES: tuple[str, ...] = (".git/", ".autocode/", ".autocode-verify-", ".venv/", "node_modules/")
+_IGNORED_PREFIXES: tuple[str, ...] = (".git/", ".autocode/", ".autocode-verify-", ".venv/", "venv/", "node_modules/")
 _GIT_ENV_STRIP: frozenset[str] = frozenset(
     {
         "GIT_DIR",
