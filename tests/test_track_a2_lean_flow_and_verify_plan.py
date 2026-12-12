@@ -515,30 +515,23 @@ class VerifyPlanAndFileTypeTests(unittest.TestCase):
         self.assertTrue(any("test_fifty_dollar_order_ships_free" in t for t in rep_ok["proven_by"]))
         self.assertEqual(1, len(rep_ok["plan"]["superseded"]))
 
-        # Exported approved plan file works identically to a run directory.
+        # Self-signed exported plan Markdown files MUST be refused (exit 2) — only a saved run directory
+        # or its state.json can prove an authenticated user approval event for supersedes/guard waivers.
         export_path = self.tmp / "PLAN.md"
         exported_text = plan_file.export(self._superseded_contract(), revision=1, approved=True)
         export_path.write_text(exported_text, encoding="utf-8")
         code_exp, out_exp, _ = _run_verify_cli(self.root, "--plan", str(export_path), "--no-review", "--json")
-        rep_exp = json.loads(out_exp)
-        self.assertEqual(0, code_exp, rep_exp)
-        self.assertEqual(0, rep_exp["defects"])
-        self.assertEqual([], rep_exp["lost_tests"])
+        self.assertEqual(2, code_exp)
+        self.assertIn("self-signed", json.loads(out_exp)["error"])
 
-        # F1: Tampering an exported approved plan (even keeping approval_status="approved") MUST be refused (exit 2).
-        tampered_path = self.tmp / "PLAN_TAMPERED.md"
-        tampered_text = exported_text.replace("Orders of $50 or more ship free.", "Tampered outcome.")
-        tampered_path.write_text(plan_file.rendered(tampered_text), encoding="utf-8")
-        code_tamp, out_tamp, _ = _run_verify_cli(self.root, "--plan", str(tampered_path), "--no-review", "--json")
-        self.assertEqual(2, code_tamp)
-        self.assertIn("goal_hash mismatch", json.loads(out_tamp)["error"])
-
-        # Stale/edited display prose outside JSON on an exported plan MUST also be refused (exit 2).
-        stale_path = self.tmp / "PLAN_STALE.md"
-        stale_path.write_text(exported_text + "\nInjected prose\n", encoding="utf-8")
-        code_stale, out_stale, _ = _run_verify_cli(self.root, "--plan", str(stale_path), "--no-review", "--json")
-        self.assertEqual(2, code_stale)
-        self.assertIn("stale or edited", json.loads(out_stale)["error"])
+        # Direct state.json path inside an approved run directory works identically to the run directory.
+        code_state, out_state, _ = _run_verify_cli(
+            self.root, "--plan", str(approved_run / "state.json"), "--no-review", "--json"
+        )
+        rep_state = json.loads(out_state)
+        self.assertEqual(0, code_state, rep_state)
+        self.assertEqual(0, rep_state["defects"])
+        self.assertEqual([], rep_state["lost_tests"])
 
         # Unapproved deletion of another original test STILL fails even with --plan.
         (self.root / "tests" / "test_shipping.py").write_text(
@@ -601,16 +594,49 @@ class VerifyPlanAndFileTypeTests(unittest.TestCase):
 
         report = change_check.check(self.root, review=True, producer="claude", reviewer=approving_reviewer)
         self.assertTrue(report["doc_only"])
-        self.assertIsNone(report["test_command"])
+        self.assertIsNotNone(report["test_command"])
         self.assertEqual("not_applicable", report["test_outcome"])
         self.assertFalse(report["untested"])
         self.assertEqual([], report["gaps"])
         self.assertEqual("no_defects", report["outcome"])
         self.assertIn("No defects found by the review.", change_check.render(report))
 
-        # With --no-review on a doc-only diff, neither tests nor review checked it -> not_checked.
+        # With --no-review on a doc-only diff, no test proves the prose and no review ran -> not_checked.
         no_review = change_check.check(self.root, review=False)
         self.assertEqual("not_checked", no_review["outcome"])
+
+    def test_doc_only_diff_still_runs_project_tests_and_catches_broken_doctest(self):
+        """GLM 5.4 Track A2 audit: a docs-only diff that breaks a project's own doc/doctest suite MUST fail verify."""
+        repo = self.tmp / "doctest-repo"
+        (repo / "tests").mkdir(parents=True)
+        (repo / "README.md").write_text("# Demo\n\nEXPECTED_EXAMPLE = 42\n", encoding="utf-8")
+        (repo / "tests" / "test_readme_examples.py").write_text(
+            "from pathlib import Path\nimport unittest\n\n"
+            "class ReadmeTests(unittest.TestCase):\n"
+            "    def test_readme_example(self):\n"
+            "        self.assertIn('EXPECTED_EXAMPLE = 42', Path('README.md').read_text(encoding='utf-8'))\n",
+            encoding="utf-8",
+        )
+        _git(repo, "init", "-q")
+        _git(repo, "add", "-A")
+        _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base")
+
+        # Breaking README.md while touching no code files must still run unittest and catch the regression!
+        (repo / "README.md").write_text("# Demo\n\nEXPECTED_EXAMPLE = 99\n", encoding="utf-8")
+        code_bad, out_bad, _ = _run_verify_cli(repo, "--no-review", "--json")
+        rep_bad = json.loads(out_bad)
+        self.assertEqual(1, code_bad, rep_bad)
+        self.assertEqual("defects", rep_bad["test_outcome"])
+        self.assertTrue(any("test_readme_example" in r for r in rep_bad["regressions"]), rep_bad)
+
+        # Updating README.md while keeping EXPECTED_EXAMPLE = 42 passes with 0 defects and no fake-test gap.
+        (repo / "README.md").write_text("# Demo\n\nMore prose.\n\nEXPECTED_EXAMPLE = 42\n", encoding="utf-8")
+        code_ok, out_ok, _ = _run_verify_cli(repo, "--no-review", "--json")
+        rep_ok = json.loads(out_ok)
+        self.assertEqual(0, code_ok, rep_ok)
+        self.assertTrue(rep_ok.get("doc_only"))
+        self.assertEqual("not_applicable", rep_ok["test_outcome"])
+        self.assertFalse(rep_ok["untested"])
 
     def test_mixed_code_and_doc_diff_runs_tests_and_passes_plan_to_reviewer(self):
         approved_run = self.tmp / "mixed-run"
@@ -1214,14 +1240,12 @@ class VerifyPlanAndFileTypeTests(unittest.TestCase):
         self.assertEqual("defects", rep_bad["test_outcome"])
         self.assertTrue(any("sh tests/check_docs.sh" in f for f in rep_bad["other_failures"]), rep_bad)
 
-        # Preserving the docs guard on a pure .md diff runs the plan guard and succeeds!
+        # Preserving the docs guard on a pure .md diff runs the suite + plan guard and succeeds!
         (repo / "docs" / "guide.md").write_text("# Guide\nREQUIRED_HEADER\nMore prose.\n", encoding="utf-8")
         code_ok, out_ok, _ = _run_verify_cli(repo, "--plan", str(cmd_run), "--no-review", "--json")
         rep_ok = json.loads(out_ok)
         self.assertEqual(0, code_ok, rep_ok)
         self.assertEqual(0, rep_ok["defects"])
-        self.assertEqual("sh tests/check_docs.sh", rep_ok["test_command"])
-        self.assertEqual("plan guard", rep_ok["test_command_source"])
         self.assertEqual(["sh tests/check_docs.sh"], rep_ok["preserved_by"])
         self.assertFalse(rep_ok["untested"])
         self.assertEqual("shown", rep_ok["test_outcome"])
@@ -1260,7 +1284,8 @@ class VerifyPlanAndFileTypeTests(unittest.TestCase):
         self.assertFalse(rep_nok["untested"])
         self.assertEqual("shown", rep_nok["test_outcome"])
 
-        # 3. Docs-only diff with an approved plan that has NO guards still takes doc_only no-op.
+        # 3. Docs-only diff with an approved plan that has NO guards still runs the repo suite (catching regressions)
+        #    while setting doc_only=True, test_outcome="not_applicable", and untested=False when tests stay green.
         no_guard_contract = fixture_body()
         no_guard_contract["intended_outcome"] = "Pure prose update."
         no_guard_contract["acceptance_criteria"] = [
@@ -1283,8 +1308,9 @@ class VerifyPlanAndFileTypeTests(unittest.TestCase):
         rep_ng = json.loads(out_ng)
         self.assertEqual(0, code_ng, rep_ng)
         self.assertTrue(rep_ng.get("doc_only"))
-        self.assertIsNone(rep_ng["test_command"])
+        self.assertIsNotNone(rep_ng["test_command"])
         self.assertEqual("not_applicable", rep_ng["test_outcome"])
+        self.assertFalse(rep_ng["untested"])
 
     def test_run_guard_commands_index_staged_content_fidelity_and_fail_closed(self):
         """Run #12 P1-B: cand_wt replicates exact staged blobs (MM/AM/AD/D), excludes unsafe staged symlinks, and fails closed on index error."""
@@ -1480,6 +1506,41 @@ class VerifyPlanAndFileTypeTests(unittest.TestCase):
         self.assertEqual(4, len(pres))
         # Live checkout fixture.json MUST remain 100% untouched across both base_wt and cand_wt!
         self.assertEqual('{"v": 1}\n', (repo / "fixture.json").read_text(encoding="utf-8"))
+
+    def test_mcp_and_configure_requirements_file_and_plan_wiring(self):
+        """GLM 5.4 Track A2 audit: cover MCP requirements_file/plan forwarding, configure resume refusal, and dispatch roots parity."""
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from tools import autocode_configure as configure
+        from tools import autocode_mcp as mcp
+        from tools import autocode_project_kinds as project_kinds
+        from tools.autocode_assignment import advisory_test_edit
+
+        # 1. MCP tool schemas expose requirements_file on start and plan on verify, and forward them cleanly.
+        schemas = {tool["name"]: tool["inputSchema"]["properties"] for tool in mcp.TOOLS}
+        self.assertIn("requirements_file", schemas["autocode_start"])
+        self.assertIn("plan", schemas["autocode_verify"])
+        fake_step = mock.MagicMock()
+        fake_step.start.return_value = {"status": "ok"}
+        fake_step.verify.return_value = {"status": "ok"}
+        mcp.HANDLERS["autocode_start"](fake_step, {"brief": "Demo", "requirements_file": "/tmp/reqs.json"})
+        self.assertEqual("/tmp/reqs.json", fake_step.start.call_args.kwargs["requirements_file"])
+        mcp.HANDLERS["autocode_verify"](fake_step, {"plan": "/tmp/run-dir"})
+        self.assertEqual("/tmp/run-dir", fake_step.verify.call_args.kwargs["plan"])
+
+        # 2. Resume refusal when --requirements-file is passed against an already-started run.
+        state = {"settings": {}}
+        args = SimpleNamespace(requirements_file=str(self.tmp / "reqs.json"))
+        with self.assertRaisesRegex(ValueError, "--requirements-file"):
+            configure._refuse_new_run_flags(args, state, started=True, single_model=False)
+
+        # 3. Track A3 dispatch roots parity: nested project test like web/test/pager.js is recognized with roots.
+        base_files = {"web/package.json": "sha1", "web/src/pager.js": "sha2"}
+        cur_files = {**base_files, "web/test/pager.js": "sha3"}
+        roots = project_kinds.project_roots(base_files.keys() | cur_files.keys())
+        self.assertIn("web", roots)
+        self.assertTrue(advisory_test_edit("web/test/pager.js", base_files, cur_files, roots=roots))
 
     def test_verify_plan_unresolvable_saved_base_commit_fails_closed(self):
         """Regression test for PR #4611 Bug #8: missing saved plan base_commit must raise CheckError, not fall back to HEAD."""

@@ -224,6 +224,83 @@ class HardPlanningCapTests(unittest.TestCase):
         lifecycle._approve(state, expected_token)
         self.assertTrue(goals.approved(state))
 
+    def test_finalize_at_cap_with_only_plan_defect_and_resolved_decisions_still_surfaces_defect(self):
+        """GLM 5.4 Track A1 audit: when decisions are all resolved and ONLY a plan_defect remains, the defect text MUST appear on both approval_screen and agent_step.person_plan."""
+        state = _make_state(self.workspace, review_calls=2, review_limit=2)
+        defect = {
+            "id": "Q1",
+            "kind": plan_defects.KIND,
+            "category": "technical",
+            "question": "AC1 contradicts M1 milestone output format.",
+            "why": "AC1 requires JSON while M1 writes plain text.",
+            "options": [],
+            "proposed_default": "",
+        }
+        finalize_value = {
+            "summary": "All prior concerns resolved except one plan defect.",
+            "contract": _sample_contract([defect], include_initial_task=True),
+            "contract_changes": [],
+            "requirement_trace": [],
+            "decisions": [
+                {
+                    "concern_id": "C1",
+                    "resolved": True,
+                    "decision": "resolved",
+                    "rationale": "C1 was addressed.",
+                    "acceptance_test": "AC1 passes.",
+                }
+            ],
+        }
+        events_file = self.run_dir / "pf-only-defect.jsonl"
+        output_file = self.run_dir / "pf-only-defect.json"
+        events_file.write_text('{"type":"turn.completed"}\n', encoding="utf-8")
+        output_file.write_text("{}\n", encoding="utf-8")
+        record = {
+            "stage": "finalize_plan",
+            "role": "plan_reviewer",
+            "model": "gpt-6.2-astra",
+            "reasoning_effort": "high",
+            "output": str(output_file),
+            "events": str(events_file),
+            "source_revision": util.snapshot(self.workspace)["revision"],
+        }
+        state["stages"].append(record)
+
+        autopilot.apply_planning(state, "finalize_plan", finalize_value, record)
+        self.assertEqual("escalate", human.evaluate(state))
+        self.assertEqual("AWAITING_GOAL_APPROVAL", state["status"])
+        expected_token = goals.token(state["goal_contract"])
+
+        screen = lifecycle.approval_screen(state)
+        self.assertIn("Open Plan Reviewer concerns", screen)
+        self.assertIn("[Q1]", screen)
+        self.assertIn("AC1 contradicts M1 milestone output format.", screen)
+
+        projected_review = plan_review_view.project(state)
+        self.assertEqual("unresolved", projected_review["verdict"])
+        self.assertIn("Q1", projected_review["blocking"])
+        view = {
+            "needs": {"kind": "approve_plan", "token": expected_token},
+            "displayed_plan": {"token": expected_token, "review_markdown": "# Plan\nBody"},
+            "plan_review": projected_review,
+        }
+        rendered_plan = agent_step.person_plan(view, SimpleNamespace(status=lambda: view))
+        self.assertIn("Open Plan Reviewer concerns (review cap reached)", rendered_plan)
+        self.assertIn("**[Q1]**", rendered_plan)
+        self.assertIn("AC1 contradicts M1 milestone output format.", rendered_plan)
+
+    def test_concrete_plan_body_at_cap_runs_tool_admission_and_base_guard_checks(self):
+        """GLM 5.4 Track A1 audit: assembled plan body at cap must still pass plan_tool_admission and plan_base_guards."""
+        from unittest import mock
+
+        state = _make_state(self.workspace, review_calls=2, review_limit=2)
+        body = _sample_contract([], include_initial_task=True)
+        fake_defect = {"id": "plan-tool-boundary", "kind": plan_defects.KIND, "question": "Disallowed command."}
+        with mock.patch.object(lifecycle.plan_tool_admission, "defect", return_value=fake_defect):
+            self.assertIsNone(lifecycle._concrete_plan_body_at_cap(state, body, origin="finalize_plan"))
+        with mock.patch.object(lifecycle.plan_base_guards, "defect", return_value=fake_defect):
+            self.assertIsNone(lifecycle._concrete_plan_body_at_cap(state, body, origin="finalize_plan"))
+
     def test_finalize_at_cap_with_genuine_human_question_queues_clarification_without_loop(self):
         state = _make_state(self.workspace, review_calls=2, review_limit=2)
         human_q = {

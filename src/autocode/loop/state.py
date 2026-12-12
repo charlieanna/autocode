@@ -23,6 +23,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from autocode.providers import redact_secrets
+
 from .lease import WorkerLease, run_dir_lock, verify_lease
 from .plan import MAX_PLAN_REVIEW_CALLS, ReviewConcern, deserialize_concerns, serialize_concerns
 
@@ -200,9 +202,10 @@ def state_from_dict(data: Mapping[str, Any]) -> RunState:
     raw_max_repairs = data.get("max_repair_rounds")
     max_repair_rounds = 2 if raw_max_repairs is None else int(raw_max_repairs)
     raw_max_cost = data.get("max_cost_usd")
-    max_cost = (
+    parsed_cost = (
         float(raw_max_cost) if isinstance(raw_max_cost, (int, float)) and type(raw_max_cost) is not bool else None
     )
+    max_cost = None if (parsed_cost is not None and parsed_cost == 0.0) else parsed_cost
     return RunState(
         schema_version=int(data.get("schema_version") or 2),
         run_id=str(data["run_id"]),
@@ -280,6 +283,7 @@ class StateStore:
             stamped = RunState(
                 **{
                     **{k: getattr(state, k) for k in RunState.__slots__},
+                    "stop_detail": redact_secrets(state.stop_detail, env=os.environ) if state.stop_detail else "",
                     "created_at": state.created_at or (previous.created_at if previous else now),
                     "updated_at": now,
                     "lease_epoch": self._lease.lease_epoch if self._lease is not None else state.lease_epoch,
@@ -367,11 +371,12 @@ class StateStore:
             return stamped
 
     def append_event(self, event: str, data: Mapping[str, Any] | None = None) -> None:
-        """Append one structured JSONL audit row to ``events.jsonl``."""
+        """Append one structured JSONL audit row to ``events.jsonl`` with secret redaction."""
         self.run_dir.mkdir(parents=True, exist_ok=True)
         row = {"ts": time.time(), "event": event, **(dict(data) if data else {})}
+        serialized = redact_secrets(json.dumps(row, sort_keys=True, separators=(",", ":")), env=os.environ)
         with self.events_path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n")
+            handle.write(serialized + "\n")
             handle.flush()
 
     def read_events(self) -> list[dict[str, Any]]:

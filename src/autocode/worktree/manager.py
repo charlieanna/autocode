@@ -369,19 +369,15 @@ def has_managed_ownership(
     *,
     known_run_workspaces: Collection[Path] = (),
 ) -> bool:
-    """Return True only when ``target`` has positive AutoCode ownership (never an ordinary user linked worktree)."""
+    """Return True ONLY when ``target`` has positive clean-core ownership (never legacy or user linked worktrees)."""
+    del repo_root
     resolved = target.resolve()
     gd = _worktree_git_dir(resolved)
     if gd is not None:
         marker = gd / "autocode-managed"
         if marker.is_file() and not marker.is_symlink():
             return True
-    if resolved.parent == default_worktrees_root(repo_root):
-        return True
-    if resolved in {Path(p).resolve() for p in known_run_workspaces}:
-        return True
-    ref_proc = run_git(repo_root, ("rev-parse", "--verify", "-q", f"refs/heads/autocode/{resolved.name}"), check=False)
-    return ref_proc.returncode == 0 and bool(ref_proc.stdout.strip())
+    return resolved in {Path(p).resolve() for p in known_run_workspaces}
 
 
 def is_worktree_dirty(worktree_path: Path) -> bool:

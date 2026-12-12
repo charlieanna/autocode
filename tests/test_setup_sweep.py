@@ -398,7 +398,7 @@ class Gate1CandidateHarnessTests(unittest.TestCase):
         self.assertEqual(0, seen_mk["mutation_sample"]["executed"])
 
         if not shutil.which("go"):
-            return
+            self.skipTest("go binary not installed")
         go_repo = self.folder / "go-repo"
         go_repo.mkdir()
         (go_repo / "go.mod").write_text("module example.com/pricing\n\ngo 1.21\n", encoding="utf-8")
@@ -448,7 +448,27 @@ class Gate1CandidateHarnessTests(unittest.TestCase):
                 "mutation_sample": {"eligible": False, "executed": 0, "killed": 0, "noop": 0},
             },
         ]
-        ok = setup_sweep.compare_parity(base_rows, base_rows)
+        cand_rows = [
+            {
+                "id": "r1",
+                "runner": "unittest",
+                "base": "passing",
+                "targeted": True,
+                "mutation": True,
+                "coverage": "coverage.py",
+                "mutation_sample": {"eligible": True, "executed": 3, "killed": 2, "noop": 0},
+            },
+            {
+                "id": "r2",
+                "runner": "make",
+                "base": "passing",
+                "targeted": False,
+                "mutation": False,
+                "coverage": None,
+                "mutation_sample": {"eligible": False, "executed": 0, "killed": 0, "noop": 0},
+            },
+        ]
+        ok = setup_sweep.compare_parity(base_rows, cand_rows)
         self.assertTrue(ok["passed"], ok)
         self.assertEqual(1, ok["candidate_counts"]["eligible_mutation_repos"])
         self.assertEqual(1, ok["candidate_counts"]["executed_mutant_repos"])

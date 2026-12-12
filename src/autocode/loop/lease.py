@@ -342,6 +342,51 @@ def release_lease(run_dir: Path, lease: WorkerLease) -> None:
         _lease_path(run_dir).unlink(missing_ok=True)
 
 
+def _stop_request_path(run_dir: Path) -> Path:
+    return Path(run_dir).resolve() / "stop-requested.json"
+
+
+def request_stop(run_dir: Path, detail: str = "Stopped by user.") -> dict[str, Any]:
+    """Record a durable cooperative stop request for a live run."""
+    payload: dict[str, Any] = {"detail": str(detail or "Stopped by user."), "requested_at": time.time()}
+    _atomic_write_json(_stop_request_path(run_dir), payload)
+    return payload
+
+
+def read_stop_request(run_dir: Path) -> dict[str, Any] | None:
+    """Return the pending stop request payload if present, else ``None``."""
+    p = _stop_request_path(run_dir)
+    if not p.is_file() or p.is_symlink():
+        return None
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def clear_stop_request(run_dir: Path) -> None:
+    """Remove any pending stop request marker."""
+    _stop_request_path(run_dir).unlink(missing_ok=True)
+
+
+def signal_live_lease_owner(run_dir: Path) -> bool:
+    """Send ``SIGTERM`` to the verified live lease owner PID (checking birth time against PID reuse)."""
+    existing = read_lease(run_dir)
+    if existing is None or existing.pid == os.getpid():
+        return False
+    if not is_lease_owner_alive(existing):
+        return False
+    try:
+        proc = psutil.Process(existing.pid)
+        if abs(proc.create_time() - existing.birth_time) > 2.0:
+            return False
+        proc.terminate()
+        return True
+    except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+        return False
+
+
 def record_inflight_launch(
     run_dir: Path,
     lease: WorkerLease,

@@ -293,6 +293,7 @@ def stage_verified_snapshot_tree(
     """Stage ``snap``'s exact verified bytes & modes into a private index (``--no-filters``) and return tree SHA."""
     ws = Path(source_root).resolve()
     preserved_gitlinks: dict[str, str] = {}
+    base_entries: dict[str, tuple[str, str]] = {}
     if preserve_gitlinks_from is not None:
         base_entries = parse_git_ls_tree(run_git(git_cwd, ("ls-tree", "-r", "-z", preserve_gitlinks_from)).stdout)
         for rel, (mode, obj_sha) in sorted(base_entries.items()):
@@ -327,16 +328,45 @@ def stage_verified_snapshot_tree(
                 f"verified snapshot content drifted during staging for {rel} "
                 f"(expected {entry.sha256}, actual {actual_digest})"
             )
-        blob_sha = (
-            run_git(
-                git_cwd,
-                ("hash-object", "-w", "--no-filters", "--stdin"),
-                env=env,
-                input_bytes=raw_bytes,
+        reused_oid: str | None = None
+        if preserve_gitlinks_from is not None and rel in base_entries:
+            base_mode, base_oid = base_entries[rel]
+            if base_mode == mode:
+                raw_git_sha1 = hashlib.sha1(f"blob {len(raw_bytes)}\0".encode("ascii") + raw_bytes).hexdigest()
+                if raw_git_sha1 == base_oid:
+                    reused_oid = base_oid
+                elif mode != "120000":
+                    # Preserve untouched Git LFS pointers ONLY when base_oid is a valid LFS pointer whose
+                    # cryptographic sha256 + byte size match the live file exactly (never fooled by --assume-unchanged).
+                    sz_proc = run_git(git_cwd, ("cat-file", "-s", base_oid), check=False)
+                    if sz_proc.returncode == 0:
+                        try:
+                            ptr_size = int(sz_proc.stdout.decode("ascii").strip())
+                        except ValueError:
+                            ptr_size = -1
+                        if 0 < ptr_size <= 1024:
+                            ptr_proc = run_git(git_cwd, ("cat-file", "blob", base_oid), check=False)
+                            if ptr_proc.returncode == 0 and ptr_proc.stdout.startswith(
+                                b"version https://git-lfs.github.com/spec/v1\n"
+                            ):
+                                expected_oid_line = f"oid sha256:{actual_digest}".encode("ascii")
+                                expected_size_line = f"size {len(raw_bytes)}".encode("ascii")
+                                ptr_lines = set(ptr_proc.stdout.splitlines())
+                                if expected_oid_line in ptr_lines and expected_size_line in ptr_lines:
+                                    reused_oid = base_oid
+        if reused_oid is not None:
+            blob_sha = reused_oid
+        else:
+            blob_sha = (
+                run_git(
+                    git_cwd,
+                    ("hash-object", "-w", "--no-filters", "--stdin"),
+                    env=env,
+                    input_bytes=raw_bytes,
+                )
+                .stdout.decode("ascii")
+                .strip()
             )
-            .stdout.decode("ascii")
-            .strip()
-        )
         run_git(git_cwd, ("update-index", "--add", "--cacheinfo", f"{mode},{blob_sha},{rel}"), env=env)
 
     tree_sha = run_git(git_cwd, ("write-tree",), env=env).stdout.decode("ascii").strip()

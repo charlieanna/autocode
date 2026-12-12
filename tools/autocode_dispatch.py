@@ -53,6 +53,7 @@ try:
     from . import autocode_milestones as milestones
     from . import autocode_parallel_retry_admission as parallel_retry_admission
     from . import autocode_process as processes
+    from . import autocode_project_kinds as project_kinds
     from . import autocode_run_spend as run_spend
     from . import autocode_support as s
     from . import autocode_util as util
@@ -71,6 +72,7 @@ except ImportError:
     import autocode_milestones as milestones
     import autocode_parallel_retry_admission as parallel_retry_admission
     import autocode_process as processes
+    import autocode_project_kinds as project_kinds
     import autocode_run_spend as run_spend
     import autocode_support as s
     import autocode_util as util
@@ -849,13 +851,17 @@ def collect(state: RunState, workspace, run_dir, batch):
                 "PAUSED_NO_PROGRESS", "Builder has no source delta; refusing an empty implementation candidate"
             )
         protected = acceptance_tests.protected(state)
+        base_files = batch["baseline"].get("files") or {}
+        cur_files = current.get("files") or {}
+        roots = project_kinds.project_roots(base_files.keys() | cur_files.keys())
         if changed.intersection(paths) or any(
             not any(contains(p, name) for p in row["task"]["affected_paths"])
             and not advisory_test_edit(
                 name,
-                batch["baseline"].get("files"),
-                current.get("files"),
+                base_files,
+                cur_files,
                 protected_tests=protected,
+                roots=roots,
             )
             for name in paths
         ):

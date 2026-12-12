@@ -34,13 +34,13 @@ def files(changes: dict, untracked) -> list[dict]:
 
 
 def test_outcome(report: dict) -> str | None:
-    """None with nothing to check; not_applicable for doc-only diffs; else defects, not_run, shown or not_shown."""
+    """None with nothing to check; defects if any failure; not_applicable for doc-only diffs without proof tests; else not_run, shown or not_shown."""
     if report.get("nothing_to_check"):
         return None
-    if report.get("doc_only") and not report.get("test_command"):
-        return NOT_APPLICABLE
     if any(report.get(key) for key in ("regressions", "failing_changed_tests", "lost_tests", "other_failures")):
         return DEFECTS
+    if report.get("doc_only") and not (report.get("proven_by") or report.get("preserved_by")):
+        return NOT_APPLICABLE
     if not report.get("test_command"):
         return NOT_RUN
     return SHOWN if (report.get("proven_by") or report.get("preserved_by")) else NOT_SHOWN

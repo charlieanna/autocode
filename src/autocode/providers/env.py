@@ -174,6 +174,39 @@ PUBLISH_GUARD_COMMANDS: tuple[str, ...] = (
 )
 
 
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)(\b(?:authorization|proxy-authorization)\s*:\s*(?:bearer|basic|token)\s+)([^\s\"']+)"
+)
+_KNOWN_TOKEN_RE = re.compile(
+    r"\b(?:gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{16,}|sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}|"
+    r"AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[0-9A-Za-z-]{12,}|AKIA[0-9A-Z]{16})\b"
+)
+_URL_CRED_SUB_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@")
+
+
+def redact_secrets(
+    text: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    extra_values: Sequence[str] = (),
+) -> str:
+    """Redact credentials, embedded URL passwords, auth headers, and secret env values from ``text``."""
+    if not text:
+        return text
+    cleaned = _URL_CRED_SUB_RE.sub(r"\1***:***@", text)
+    cleaned = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", cleaned)
+    cleaned = _KNOWN_TOKEN_RE.sub("[REDACTED]", cleaned)
+    secret_vals: set[str] = {v for v in extra_values if isinstance(v, str) and len(v) >= 8}
+    if env is not None:
+        for name, val in env.items():
+            if isinstance(val, str) and len(val) >= 8 and is_secret_env(name, val):
+                secret_vals.add(val)
+    for val in sorted(secret_vals, key=len, reverse=True):
+        if val in cleaned:
+            cleaned = cleaned.replace(val, "[REDACTED]")
+    return cleaned
+
+
 def strip_ansi(text: str) -> str:
     """Remove ANSI CSI terminal escape sequences from CLI output."""
     return _ANSI_ESCAPE_RE.sub("", text)
@@ -200,14 +233,15 @@ def is_secret_env(name: str, value: str) -> bool:
     upper = name.upper()
     if upper in CONTROL_TOKEN_ENV_VARS:
         return True
+    if _URL_WITH_PASSWORD_RE.search(value):
+        return True
     if upper.startswith("AUTOCODE_") or upper in PROXY_NAMES:
         return False
     words = upper.split("_")
-    has_secret_word = any(
+    return any(
         word in SECRET_WORDS or (word.endswith(SECRET_ENDINGS) and not _is_token_count(words, index, value))
         for index, word in enumerate(words)
     )
-    return has_secret_word or bool(_URL_WITH_PASSWORD_RE.search(value))
 
 
 def withheld_env_names(env: Mapping[str, str]) -> list[str]:

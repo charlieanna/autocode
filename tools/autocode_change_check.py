@@ -109,7 +109,7 @@ def parser() -> argparse.ArgumentParser:
     top.add_argument(
         "--plan",
         metavar="RUN",
-        help="accepted plan run directory (or exported plan file): honors approved supersedes, guard: criteria, "
+        help="accepted plan run directory (or its state.json): honors approved supersedes, guard: criteria, "
         "and shows the plan to the second-vendor reviewer",
     )
     top.add_argument(
@@ -528,7 +528,23 @@ def check(
         written = proof.stamps(workspace, first["changes"])
         diff_info = verify_plan.classify_diff(effective_changes)
         doc_only = diff_info["kind"] == "docs_only" and test_command_given is None
-        if doc_only and not has_plan_guards:
+        if (not changes) and all_guard_cmds and not named_guards:
+            framework = None
+            command, source = None, None
+        else:
+            python = proof.python_for(workspace)
+            detect_in = lambda directory: proof.detect_framework(directory, python=python)  # noqa: E731
+            framework = detect_in(workspace)
+            active_paths = [path for path, st in effective_changes.items() if st != "deleted"]
+            changed_test_paths = [path for path in active_paths if proof.is_test_path(path)]
+            if changed_test_paths and (
+                nested := proof.package_scope.for_tests(workspace, framework, changed_test_paths, detect_in)
+            ):
+                framework = nested
+            elif framework is None and active_paths:
+                framework = proof.package_scope.enclosing(workspace, active_paths, detect_in, runs=bool)
+            command, source = test_command(workspace, test_command_given, framework)
+        if doc_only and command is None and not has_plan_guards:
             report = {
                 "base": base_commit,
                 "changed_files": sorted(effective_changes),
@@ -547,22 +563,6 @@ def check(
                 "doc_only": True,
             }
         else:
-            if (doc_only or not changes) and all_guard_cmds and not named_guards:
-                framework = None
-                command, source = None, None
-            else:
-                python = proof.python_for(workspace)
-                detect_in = lambda directory: proof.detect_framework(directory, python=python)  # noqa: E731
-                framework = detect_in(workspace)
-                active_paths = [path for path, st in effective_changes.items() if st != "deleted"]
-                changed_test_paths = [path for path in active_paths if proof.is_test_path(path)]
-                if changed_test_paths and (
-                    nested := proof.package_scope.for_tests(workspace, framework, changed_test_paths, detect_in)
-                ):
-                    framework = nested
-                elif framework is None and active_paths:
-                    framework = proof.package_scope.enclosing(workspace, active_paths, detect_in, runs=bool)
-                command, source = test_command(workspace, test_command_given, framework)
             if command is None and plan_ctx and all_guard_cmds:
                 # Route ALL plan guard commands through sanitized detached worktrees (never legacy make_tree).
                 command, source = all_guard_cmds[0], "plan guard"
@@ -647,6 +647,10 @@ def check(
                     ):
                         report["preserved_by"] = preserved
                         report["untested"] = False
+            if doc_only:
+                report["doc_only"] = True
+                if report["defects"] == 0 and not report.get("proven_by") and not report.get("preserved_by"):
+                    report["untested"] = False
             if refused:
                 report["unverified"].append(
                     f"The checkout's installed dependencies were not given to the scratch copies ({refused}), "
@@ -757,7 +761,12 @@ def outcome(report: dict) -> str:
     if report_text.unchecked(report):
         return "not_checked"
     review_ran = bool((report.get("review") or {}).get("verdict"))
-    tests_show = report["test_command"] and not report["untested"] and not report["unverified"]
+    tests_show = (
+        bool(report["test_command"])
+        and not report["untested"]
+        and not report["unverified"]
+        and not (report.get("doc_only") and report.get("test_outcome") == report_text.NOT_APPLICABLE)
+    )
     if review_ran:
         return "no_defects"
     if tests_show:

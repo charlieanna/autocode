@@ -64,8 +64,8 @@ _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def defaults_config_path(env: Mapping[str, str] | None = None) -> Path:
-    """Path to ``defaults.json`` beside ``stages.toml`` recording the operator's chosen backend pair (B3-18)."""
-    return stages_config_path(env).with_name("defaults.json")
+    """Path to ``clean_defaults.json`` beside ``clean_stages.toml`` recording the clean-core backend pair (B3-18)."""
+    return stages_config_path(env).with_name("clean_defaults.json")
 
 
 def load_default_pair(env: Mapping[str, str] | None = None) -> tuple[str | None, str | None]:

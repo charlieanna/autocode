@@ -14,16 +14,19 @@ Zero legacy ``tools/`` imports.
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import os
 import re
 import signal
 import stat
 import subprocess
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import psutil
 
@@ -31,6 +34,20 @@ from .protocol import BackendUnavailableError
 
 CODEX_MIN_SANDBOX_VERSION: tuple[int, int, int] = (0, 160, 0)
 _CODEX_VERSION_RE = re.compile(r"codex-cli (\d+)\.(\d+)\.(\d+)(?:[-+][\w.-]+)?")
+
+_ACTIVE_LOCK = threading.Lock()
+_ACTIVE_CHILDREN: dict[int, tuple[int | None, float | None]] = {}
+
+
+def _reap_all_active_children() -> None:
+    with _ACTIVE_LOCK:
+        snapshot = list(_ACTIVE_CHILDREN.items())
+    for pid, (pgid, root_birth) in snapshot:
+        with contextlib.suppress(Exception):
+            terminate_process_tree(pid, pgid=pgid, root_birth=root_birth, grace_seconds=0.3)
+
+
+atexit.register(_reap_all_active_children)
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,6 +267,23 @@ def run_managed_command(
     cancelled = False
     reaped: tuple[int, ...] = ()
 
+    with _ACTIVE_LOCK:
+        _ACTIVE_CHILDREN[proc.pid] = (pgid, root_birth)
+
+    prior_sigterm: Any = None
+    installed_sigterm = False
+    if threading.current_thread() is threading.main_thread():
+        try:
+            prior_sigterm = signal.getsignal(signal.SIGTERM)
+
+            def _on_sigterm(_signum: int, _frame: Any) -> None:
+                raise SystemExit(143)
+
+            signal.signal(signal.SIGTERM, _on_sigterm)
+            installed_sigterm = True
+        except (OSError, ValueError):
+            installed_sigterm = False
+
     try:
         stdout, stderr = proc.communicate(input=stdin_text, timeout=timeout_seconds)
         # Reap any lingering background grandchildren left behind after the leader exited.
@@ -279,6 +313,12 @@ def run_managed_command(
         with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=1.0)
         raise
+    finally:
+        with _ACTIVE_LOCK:
+            _ACTIVE_CHILDREN.pop(proc.pid, None)
+        if installed_sigterm:
+            with contextlib.suppress(OSError, ValueError):
+                signal.signal(signal.SIGTERM, prior_sigterm)
 
     duration = max(0.0, time.monotonic() - start)
     receipt = ProcessReceipt(

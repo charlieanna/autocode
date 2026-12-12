@@ -1808,6 +1808,233 @@ class Tier1CCLIBoardMCPTests(unittest.TestCase):
             self.assertEqual(1, c_pr_moved)
             self.assertIn("symlink", e_pr_moved.lower())
 
+    def test_cross_engine_isolation_secrets_cost_cap_stop_and_receipt_preservation(self) -> None:
+        """GLM 5.4 Track B audit regressions: clean_stages.toml isolation, legacy worktree protection, proxy-password & output redaction, --max-cost-usd 0, live stop, and verify --plan receipt preservation."""
+        from unittest import mock
+
+        pr = _pr()
+        wt = _wt()
+        lp = _lp()
+
+        def _make_reg(verifier_reply: str = "") -> Any:
+            def _handle(req: Any) -> Any:
+                return pr.RunResult(exit_code=0, final_text=verifier_reply or '{"approved": true}')
+
+            reg = pr.BackendRegistry()
+            reg.register(_ScriptedBackend("agy", handler=_handle))
+            reg.register(_ScriptedBackend("codex", handler=_handle))
+            return reg
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+
+            # 1. Clean-core `setup` writes ONLY to clean_stages.toml and leaves legacy stages.toml untouched!
+            xdg = tmp / "xdg_iso"
+            legacy_dir = xdg / "autocode"
+            legacy_dir.mkdir(parents=True)
+            legacy_stages = legacy_dir / "stages.toml"
+            legacy_content = '[claude]\nplanner = { model = "claude-opus-5-5", effort = "high" }\n'
+            legacy_stages.write_text(legacy_content, encoding="utf-8")
+            c_setup, o_setup, e_setup = _capture_cli(
+                [
+                    "setup",
+                    "--primary",
+                    "agy:gemini-4-carbon:medium",
+                    "--verifier",
+                    "codex:gpt-6.2-sol:medium",
+                    "--json",
+                ],
+                env_patch={"XDG_CONFIG_HOME": str(xdg)},
+            )
+            self.assertEqual(0, c_setup, e_setup)
+            setup_data = json.loads(o_setup)
+            self.assertTrue(setup_data["stages_config_path"].endswith("clean_stages.toml"))
+            self.assertEqual(legacy_content, legacy_stages.read_text(encoding="utf-8"))
+
+            # 2. Clean-core `clean --all --force` NEVER touches a legacy worktree under .autocode/worktrees/!
+            repo = tmp / "legacy_wt_repo"
+            _make_git_repo(repo, {"app.py": "X = 1\n"})
+            legacy_wt = repo / ".autocode" / "worktrees" / "legacy-job-1"
+            legacy_wt.parent.mkdir(parents=True, exist_ok=True)
+            wt.run_git(repo, ("worktree", "add", "-b", "autocode/legacy-job-1", str(legacy_wt), "HEAD"))
+            (legacy_wt / "wip.txt").write_text("uncommitted legacy work\n", encoding="utf-8")
+            self.assertFalse(wt.has_managed_ownership(repo, legacy_wt))
+            self.assertEqual([], wt.list_task_worktrees(repo))
+            c_clean, o_clean, e_clean = _capture_cli(
+                ["clean", "--project", str(repo), "--all", "--force", "--json"],
+            )
+            self.assertEqual(0, c_clean, e_clean)
+            clean_data = json.loads(o_clean)
+            self.assertEqual([], clean_data["removed"])
+            self.assertEqual("uncommitted legacy work\n", (legacy_wt / "wip.txt").read_text(encoding="utf-8"))
+            # Explicit --worktree targeting the legacy worktree must also be refused!
+            c_clean_exp, _, e_clean_exp = _capture_cli(
+                ["clean", "--project", str(repo), "--worktree", str(legacy_wt), "--force"],
+            )
+            self.assertEqual(1, c_clean_exp)
+            self.assertIn("non-AutoCode", e_clean_exp)
+            self.assertTrue((legacy_wt / "wip.txt").is_file())
+
+            # 3. Proxy URL with embedded password is stripped; plain proxy is kept; redact_secrets scrubs outputs!
+            self.assertTrue(pr.is_secret_env("HTTPS_PROXY", "http://alice:s3cr3tpass@proxy.internal:8080"))
+            self.assertFalse(pr.is_secret_env("HTTPS_PROXY", "http://proxy.internal:8080"))
+            scrubbed = pr.scrub_env(
+                {
+                    "HTTPS_PROXY": "http://alice:s3cr3tpass@proxy.internal:8080",
+                    "HTTP_PROXY": "http://proxy.internal:8080",
+                    "PATH": "/usr/bin",
+                }
+            )
+            self.assertNotIn("HTTPS_PROXY", scrubbed)
+            self.assertIn("HTTP_PROXY", scrubbed)
+            redacted = pr.redact_secrets(
+                "failed via http://alice:s3cr3tpass@proxy.internal:8080 Authorization: Bearer tok_secret_12345678 ghp_AbCdEfGhIjKlMnOpQr my_super_secret_value_99",
+                env={"CUSTOM_API_KEY": "my_super_secret_value_99"},
+            )
+            self.assertNotIn("s3cr3tpass", redacted)
+            self.assertNotIn("tok_secret_12345678", redacted)
+            self.assertNotIn("ghp_AbCdEfGhIjKlMnOpQr", redacted)
+            self.assertNotIn("my_super_secret_value_99", redacted)
+            self.assertIn("[REDACTED]", redacted)
+
+            # 4. --max-cost-usd 0 is accepted as no cap (AGENTS.md), while negative caps still raise ValueError.
+            cfg_zero = lp.LoopConfig(
+                primary_route=pr.RouteSpec("agy", "gemini-4-carbon", "medium"),
+                verifier_route=pr.RouteSpec("codex", "gpt-6.2-sol", "medium"),
+                max_cost_usd=0.0,
+            )
+            cfg_zero.validate()
+            self.assertIsNone(cfg_zero.effective_max_cost_usd())
+            with self.assertRaises(ValueError):
+                lp.LoopConfig(
+                    primary_route=pr.RouteSpec("agy", "gemini-4-carbon", "medium"),
+                    verifier_route=pr.RouteSpec("codex", "gpt-6.2-sol", "medium"),
+                    max_cost_usd=-0.5,
+                ).validate()
+
+            # 5. Live stop: controller.stop() against an actively held lease writes stop-requested.json cleanly!
+            live_run = tmp / "live_stop_run"
+            live_run.mkdir(parents=True)
+            store = lp.StateStore(live_run)
+            base_state = lp.RunState(
+                schema_version=2,
+                run_id="run-live-stop",
+                task="Stop test",
+                status="RUNNING",
+                phase="BUILDING",
+                mode="unattended",
+                project_root=str(repo),
+                workspace=str(repo),
+                branch_name="autocode/stop-test",
+                base_commit=wt.run_git(repo, ("rev-parse", "HEAD")).stdout.decode("ascii").strip(),
+            )
+            store.save(base_state, event="run_started")
+            held_lease = lp.acquire_lease(live_run, "run-live-stop", worker_id="other-live-worker")
+            try:
+                ctrl = lp.LoopController(
+                    run_dir=live_run,
+                    registry=_make_reg(),
+                    config=cfg_zero,
+                )
+                ctrl_mod = importlib.import_module("autocode.loop.controller")
+                lease_mod = importlib.import_module("autocode.loop.lease")
+                calls = {"n": 0}
+                real_mono = time.monotonic
+
+                def fast_mono() -> float:
+                    calls["n"] += 1
+                    return real_mono() + (4.0 if calls["n"] > 2 else 0.0)
+
+                with mock.patch.object(ctrl_mod.time, "monotonic", side_effect=fast_mono):
+                    ctrl.stop("User requested stop while running.")
+                req = lease_mod.read_stop_request(live_run)
+                self.assertIsNotNone(req)
+                assert req is not None
+                self.assertEqual("User requested stop while running.", req["detail"])
+            finally:
+                lp.release_lease(live_run, held_lease)
+
+            # 6. verify_plan_workspace MUST NOT overwrite an existing mode="run" pr-receipt.json!
+            rec_repo = tmp / "receipt_preserve_repo"
+            base_sha = _make_git_repo(rec_repo, {"README.md": "# Base docs\n"})
+            (rec_repo / "README.md").write_text("# Updated docs\n", encoding="utf-8")
+            rec_run = tmp / "receipt_preserve_run"
+            rec_run.mkdir(parents=True)
+            plan = lp.CanonicalPlan(
+                revision=1,
+                summary="Docs update",
+                milestones=(
+                    lp.PlanMilestone(
+                        id="M1",
+                        title="Update docs",
+                        description="Update README",
+                        advisory_paths=("README.md",),
+                        acceptance_criteria=("AC1",),
+                    ),
+                ),
+            )
+            lp.save_plan(rec_run, plan, approved=True)
+            tok = plan.approval_token()
+            rec_store = lp.StateStore(rec_run)
+            rec_store.save(
+                lp.RunState(
+                    schema_version=2,
+                    run_id="run-rec-preserve",
+                    task="Docs update",
+                    status="DONE",
+                    phase="COMPLETE",
+                    mode="unattended",
+                    project_root=str(rec_repo),
+                    workspace=str(rec_repo),
+                    branch_name="autocode/docs",
+                    base_commit=base_sha,
+                    plan_revision=1,
+                    approved_plan_token=tok,
+                    verified_tree_sha256="b" * 64,
+                ),
+                event="run_completed",
+            )
+            orig_receipt = {"mode": "run", "source_tree_sha256": "b" * 64, "sentinel": "keep-original"}
+            (rec_run / "pr-receipt.json").write_text(json.dumps(orig_receipt, indent=2) + "\n", encoding="utf-8")
+            v_reg = _make_reg(
+                verifier_reply=json.dumps({"approved": True, "summary": "Docs OK.", "findings": [], "gap_waivers": []})
+            )
+            v_res = lp.verify_plan_workspace(
+                run_dir=rec_run,
+                workspace=rec_repo,
+                registry=v_reg,
+                config=cfg_zero,
+                base_commit=base_sha,
+            )
+            self.assertTrue(v_res.passed, v_res)
+            self.assertEqual(
+                "keep-original",
+                json.loads((rec_run / "pr-receipt.json").read_text(encoding="utf-8")).get("sentinel"),
+            )
+            self.assertTrue((rec_run / "verify-plan-receipt.json").is_file())
+
+            # 7. Unmodified Git LFS pointer stays an LFS pointer in deliver_to_branch (never rewritten to raw bytes)!
+            import hashlib as _hashlib
+
+            lfs_repo = tmp / "lfs_repo"
+            raw_asset = b"BINARY_ASSET_BYTES_0123456789\n"
+            lfs_ptr = (
+                "version https://git-lfs.github.com/spec/v1\n"
+                f"oid sha256:{_hashlib.sha256(raw_asset).hexdigest()}\n"
+                f"size {len(raw_asset)}\n"
+            )
+            lfs_base = _make_git_repo(lfs_repo, {"asset.bin": lfs_ptr, "app.py": "X = 1\n"})
+            # Simulate smudged LFS working tree while modifying app.py only.
+            tw = wt.create_task_worktree(lfs_repo, "lfs-check", base_ref=lfs_base)
+            (tw.worktree_path / "asset.bin").write_bytes(raw_asset)
+            (tw.worktree_path / "app.py").write_text("X = 2\n", encoding="utf-8")
+            delivered = wt.deliver_to_branch(tw, "update app without rewriting lfs")
+            delivered_asset = wt.run_git(lfs_repo, ("show", f"{delivered.commit_sha}:asset.bin")).stdout.decode("utf-8")
+            self.assertEqual(lfs_ptr, delivered_asset)
+            self.assertEqual(
+                "X = 2\n", wt.run_git(lfs_repo, ("show", f"{delivered.commit_sha}:app.py")).stdout.decode("utf-8")
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

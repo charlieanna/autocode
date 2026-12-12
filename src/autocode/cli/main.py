@@ -144,7 +144,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_board.add_argument("--json", action="store_true", help="Emit structured JSON snapshot")
 
     # 12. setup
-    p_setup = sub.add_parser("setup", help="View or save default primary and verifier routes in stages.toml")
+    p_setup = sub.add_parser("setup", help="View or save default primary and verifier routes in clean_stages.toml")
     p_setup.add_argument("--primary", default=None, help="Save primary route: backend[:model[:effort]]")
     p_setup.add_argument("--verifier", default=None, help="Save verifier route: backend[:model[:effort]]")
     p_setup.add_argument("--json", action="store_true", help="Emit structured JSON output")

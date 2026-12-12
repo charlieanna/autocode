@@ -1,11 +1,12 @@
 """Approved-plan loading and file-type routing for `autocode verify --plan RUN` (Track A2).
 
-Reads either a saved AutoCode run directory (or its ``state.json``) or an exported plan file
-written by ``autocode plan --export PLAN.md``, enforces exact approval status before trusting
-any ``supersedes`` or ``guard:`` declarations, and classifies diffs by file type so pure
-documentation diffs route straight to read-only review instead of demanding fake code tests.
+Reads a saved AutoCode run directory (or its ``state.json``), enforces authenticated approval
+status via recorded user approval events before trusting any ``supersedes`` or ``guard:``
+declarations (refusing self-signed exported Markdown plan files), and classifies diffs by file
+type so pure documentation diffs drop only the "no test shows the change" gap while still running
+existing project tests (such as doctests and doc-example suites).
 
-Layer: runtime helper over contract identity, plan files, project kinds, superseded tests and
+Layer: runtime helper over contract identity, project kinds, superseded tests and
 test-case markers; imports nothing from the runner or controller.
 """
 
@@ -27,14 +28,12 @@ if TYPE_CHECKING:
 try:
     from . import autocode_build_worktree as build_worktree
     from . import autocode_contract_identity as contracts
-    from . import autocode_plan_file as plan_file
     from . import autocode_project_kinds as project_kinds
     from . import autocode_superseded_tests as superseded_tests
     from . import autocode_test_cases as test_cases
 except ImportError:
     import autocode_build_worktree as build_worktree
     import autocode_contract_identity as contracts
-    import autocode_plan_file as plan_file
     import autocode_project_kinds as project_kinds
     import autocode_superseded_tests as superseded_tests
     import autocode_test_cases as test_cases
@@ -212,46 +211,14 @@ def _from_run_state(state_path: Path) -> dict[str, Any]:
 
 
 def _from_export_file(path: Path) -> dict[str, Any]:
-    try:
-        parsed = plan_file.read(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
-        raise ValueError(f"cannot read exported plan file {path}: {error}") from None
-    if parsed.approval_status != "approved":
-        raise ValueError(f"exported plan {path} is {parsed.approval_status!r}, not approved")
-    if not parsed.exported_hash or parsed.exported_hash != parsed.goal_hash:
-        raise ValueError(
-            f"exported plan {path} was edited after approval (goal_hash mismatch); "
-            "re-approve the plan in AutoCode before verifying against it"
-        )
-    if parsed.stale_line is not None:
-        raise ValueError(
-            f"exported plan {path} has stale or edited display text at line {parsed.stale_line}; "
-            "export an unmodified approved plan before verifying against it"
-        )
-    body = parsed.body
-    entries = superseded_tests._entries(body, retired=True)
-    criteria, guards, guard_commands, guard_only = _extract_criteria(body)
-    outcome = str(body.get("intended_outcome") or "").strip()
-    exclusions = [str(item).strip() for item in (body.get("scope_exclusions") or []) if str(item).strip()]
-    return {
-        "source": str(path),
-        "kind": "export",
-        "revision": parsed.revision,
-        "goal_hash": parsed.goal_hash,
-        "intended_outcome": outcome,
-        "criteria": criteria,
-        "superseded": entries,
-        "replaced": _replaced_matcher(entries),
-        "guards": guards,
-        "guard_commands": guard_commands,
-        "guard_only": guard_only,
-        "base_commit": None,
-        "review_prompt_section": _format_review_section(outcome, criteria, entries, exclusions, guard_only),
-    }
+    raise ValueError(
+        f"exported plan file {path} cannot prove independent approval (its approval fields are self-signed); "
+        "pass the saved AutoCode run directory or its state.json to --plan instead"
+    )
 
 
 def load(plan_ref: str | Path) -> dict[str, Any]:
-    """Load and validate an approved plan from a run directory, ``state.json``, or exported plan Markdown file."""
+    """Load and validate an approved plan from a saved AutoCode run directory or its ``state.json``."""
     path = Path(plan_ref).expanduser().resolve()
     if path.is_dir():
         state_path = path / "state.json"

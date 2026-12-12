@@ -23,6 +23,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -84,15 +85,19 @@ from autocode.worktree import (
 )
 
 from .lease import (
+    LeaseConflictError,
     LeaseKeeper,
     WorkerLease,
     acquire_lease,
     clear_inflight_launch,
+    clear_stop_request,
     heartbeat_lease,
     reconcile_inflight_launch,
     record_inflight_launch,
     release_lease,
+    request_stop,
     run_dir_lock,
+    signal_live_lease_owner,
 )
 from .plan import (
     MAX_PLAN_REVIEW_CALLS,
@@ -163,11 +168,17 @@ class LoopConfig:
     max_total_mutants: int = 18
     max_mutation_seconds: float = 180.0
 
+    def effective_max_cost_usd(self) -> float | None:
+        """Normalized cost cap (``0`` / ``0.0`` means no cap, per AGENTS.md)."""
+        if self.max_cost_usd is None or self.max_cost_usd == 0.0:
+            return None
+        return float(self.max_cost_usd)
+
     def validate(self) -> None:
         if self.max_repair_rounds < 0 or self.max_repair_rounds > MAX_REPAIR_ROUNDS:
             raise ValueError(f"max_repair_rounds must be in 0..{MAX_REPAIR_ROUNDS}")
-        if self.max_cost_usd is not None and (type(self.max_cost_usd) is bool or self.max_cost_usd <= 0.0):
-            raise ValueError(f"max_cost_usd must be positive when set, got {self.max_cost_usd!r}")
+        if self.max_cost_usd is not None and (type(self.max_cost_usd) is bool or self.max_cost_usd < 0.0):
+            raise ValueError(f"max_cost_usd must be >= 0 when set (0 disables cap), got {self.max_cost_usd!r}")
         _assert_independent_pair(self.primary_route, self.verifier_route)
 
 
@@ -854,7 +865,7 @@ class LoopController:
 
     def _effective_max_cost(self, state: RunState) -> float | None:
         # Enforce the stricter of saved run cap and operator-configured server cap (B3-02).
-        caps = [c for c in (state.max_cost_usd, self.config.max_cost_usd) if c is not None]
+        caps = [c for c in (state.max_cost_usd, self.config.effective_max_cost_usd()) if c is not None and c > 0.0]
         return min(caps) if caps else None
 
     def _budget_exceeded_detail(self, state: RunState) -> str | None:
@@ -1886,7 +1897,7 @@ class LoopController:
                 verifier_backend=self.config.verifier_route.backend,
                 verifier_model=self.config.verifier_route.model,
                 verifier_effort=self.config.verifier_route.reasoning_effort or "",
-                max_cost_usd=self.config.max_cost_usd,
+                max_cost_usd=self.config.effective_max_cost_usd(),
                 lease_epoch=lease.lease_epoch,
             )
             saved = self.store.save(
@@ -2012,6 +2023,7 @@ class LoopController:
                 if rec.action == "resume_verify" and rec.launch.role == "builder":
                     skip_build = True
 
+            clear_stop_request(self.run_dir)
             if cur.approved_plan_token:
                 # Honor plan_only mode during recovery without EVER entering Phase 2 (audit B2-10).
                 if cur.mode == "plan_only":
@@ -2050,14 +2062,32 @@ class LoopController:
             release_lease(self.run_dir, lease)
 
     def stop(self, detail: str = "Stopped by user.") -> RunState:
-        """Transition a non-DONE run cleanly to ``STOPPED`` (``user_stopped``)."""
+        """Transition a non-DONE run cleanly to ``STOPPED`` (``user_stopped``), even while a worker is live."""
         peek = self.store.load()
-        lease = acquire_lease(self.run_dir, peek.run_id)
+        if peek.status == "DONE":
+            raise StateTransitionError("cannot stop a run that is already DONE")
+        try:
+            lease = acquire_lease(self.run_dir, peek.run_id)
+        except LeaseConflictError:
+            request_stop(self.run_dir, detail)
+            signal_live_lease_owner(self.run_dir)
+            deadline = time.monotonic() + 3.0
+            lease_acquired: WorkerLease | None = None
+            while time.monotonic() < deadline:
+                try:
+                    lease_acquired = acquire_lease(self.run_dir, peek.run_id)
+                    break
+                except LeaseConflictError:
+                    time.sleep(0.05)
+            if lease_acquired is None:
+                return self.store.load()
+            lease = lease_acquired
         self.store.bind_lease(lease)
         try:
             cur = self.store.load()
             if cur.status == "DONE":
                 raise StateTransitionError("cannot stop a run that is already DONE")
+            clear_stop_request(self.run_dir)
             return self._stop(cur, "user_stopped", detail)
         finally:
             self.store.bind_lease(None)
@@ -2176,7 +2206,7 @@ def verify_plan_workspace(
             if effective_patch_sha is not None
             else None
         )
-        effective_caps = [c for c in (saved_cap, config.max_cost_usd) if c is not None]
+        effective_caps = [c for c in (saved_cap, config.effective_max_cost_usd()) if c is not None and c > 0.0]
         effective_max_cost = min(effective_caps) if effective_caps else None
 
         verify_dep_roots: tuple[Path, ...] = (ws, Path(saved.project_root)) if saved.project_root else (ws,)
@@ -2417,7 +2447,24 @@ def verify_plan_workspace(
                     pr_receipt=None,
                     detail=str(error),
                 )
-            write_pr_receipt(receipt, rdir, title=plan.summary[:100], summary=v_out.summary)
+            # Never clobber an existing completed `run` PR receipt when running interactive `verify --plan`.
+            preserve_run_receipt = False
+            existing_receipt_path = rdir / "pr-receipt.json"
+            if existing_receipt_path.is_file() and not existing_receipt_path.is_symlink():
+                try:
+                    existing_raw = json.loads(existing_receipt_path.read_text(encoding="utf-8"))
+                    if isinstance(existing_raw, dict) and existing_raw.get("mode") == "run":
+                        preserve_run_receipt = True
+                except (OSError, ValueError):
+                    pass
+            write_pr_receipt(
+                receipt,
+                rdir,
+                title=plan.summary[:100],
+                summary=v_out.summary,
+                json_filename="verify-plan-receipt.json" if preserve_run_receipt else "pr-receipt.json",
+                md_filename="verify-plan-body.md" if preserve_run_receipt else "pr-body.md",
+            )
         return VerifyPlanResult(
             passed=True,
             source_tree_sha256=proof_res.source_tree_sha256,

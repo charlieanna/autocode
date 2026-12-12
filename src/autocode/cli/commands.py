@@ -602,10 +602,15 @@ def _collect_run_workspace_ownership(
         if not summary.workspace:
             continue
         ws_path = Path(summary.workspace).resolve()
-        known.add(ws_path)
-        lease = read_lease(rdir)
-        if lease is not None and is_lease_owner_alive(lease):
-            active.add(ws_path)
+        if summary.schema_era == "v2":
+            known.add(ws_path)
+            lease = read_lease(rdir)
+            if lease is not None and is_lease_owner_alive(lease):
+                active.add(ws_path)
+        else:
+            # Never claim ownership of legacy (tools/) worktrees; treat non-terminal legacy runs as active.
+            if summary.status not in ("TASK_COMPLETE", "DONE", "STOPPED", "ABORTED"):
+                active.add(ws_path)
     return known, active
 
 

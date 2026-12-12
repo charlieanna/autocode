@@ -102,8 +102,8 @@ def nearest_effort(effort: str, declared: Sequence[str] | None) -> str | None:
 
 
 def stages_config_path(env: Mapping[str, str] | None = None) -> Path:
-    """Path to ``stages.toml`` beside the user's ``config.toml``."""
-    return user_config_path(env).with_name("stages.toml")
+    """Path to clean-core ``clean_stages.toml`` beside ``config.toml`` (isolated from legacy ``stages.toml``)."""
+    return user_config_path(env).with_name("clean_stages.toml")
 
 
 def _read_raw_toml(file: Path) -> dict[str, object]:

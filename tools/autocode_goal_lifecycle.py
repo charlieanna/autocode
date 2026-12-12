@@ -403,7 +403,7 @@ def _concrete_plan_body_at_cap(state: RunState, body: dict, *, origin=None) -> d
             validate_initial_task(state, candidate)
         except (ValueError, KeyError, TypeError):
             return False
-        return True
+        return not (plan_tool_admission.defect(state, candidate) or plan_base_guards.defect(state, candidate))
 
     direct = {**copy.deepcopy(body), "open_blocking_questions": []}
     if _valid(direct):
@@ -772,9 +772,12 @@ def install_draft(
         origin in ("finalize_plan", "plan_finalize")
         and planning_cycle.remaining_reviews(state, state.get("planning") or {}) == 0
     )
+    if isinstance(state.get("planning"), dict):
+        state["planning"].pop("cap_plan_defects", None)
     if at_review_cap and questions:
         non_defect = [q for q in questions if not (isinstance(q, dict) and q.get("kind") == plan_defects.KIND)]
-        has_defect = len(non_defect) != len(questions)
+        defect_questions = [q for q in questions if isinstance(q, dict) and q.get("kind") == plan_defects.KIND]
+        has_defect = bool(defect_questions)
         adopted = _concrete_plan_body_at_cap(state, body, origin=origin) if (has_defect and not non_defect) else None
         if adopted is not None:
             contract["body"] = adopted
@@ -784,6 +787,15 @@ def install_draft(
                 for c in adopted["acceptance_criteria"]
             ]
             state["criteria_revision"] = s.digest(s.criteria_definition(state["acceptance_criteria"]))
+            if isinstance(state.get("planning"), dict):
+                state["planning"]["cap_plan_defects"] = [
+                    {
+                        "id": str(q.get("id") or "?"),
+                        "question": str(q.get("question") or "").strip(),
+                        "why": str(q.get("why") or "").strip(),
+                    }
+                    for q in defect_questions
+                ]
             questions = []
         elif not non_defect:
             first = questions[0] if isinstance(questions[0], dict) else {}
@@ -800,6 +812,15 @@ def install_draft(
             state.pop(human.PRIVATE, None)
             return
         else:
+            if has_defect and isinstance(state.get("planning"), dict):
+                state["planning"]["cap_plan_defects"] = [
+                    {
+                        "id": str(q.get("id") or "?"),
+                        "question": str(q.get("question") or "").strip(),
+                        "why": str(q.get("why") or "").strip(),
+                    }
+                    for q in defect_questions
+                ]
             contract["body"]["open_blocking_questions"] = copy.deepcopy(non_defect)
             contract["hash"] = s.digest({k: contract[k] for k in ("task_id", "revision", "body")})
             queue_goal_approval(state, record, origin=origin, questions=non_defect)
@@ -1419,11 +1440,17 @@ def approval_screen(state: RunState, run_dir=None) -> str:
         open_decisions = [
             row for row in final.get("decisions") or () if isinstance(row, dict) and not row.get("resolved")
         ]
-        if open_decisions:
+        cap_defects = [row for row in state["planning"].get("cap_plan_defects") or () if isinstance(row, dict)]
+        if open_decisions or cap_defects:
             lines += ["", "Open Plan Reviewer concerns (review cap reached — accept as-is, revise, or stop):"]
             for row in open_decisions:
                 detail = str(row.get("rationale") or row.get("decision") or "").strip()
                 lines.append(f"  - [{row.get('concern_id', '?')}] {detail}")
+            for row in cap_defects:
+                q_text = str(row.get("question") or "").strip()
+                why_text = str(row.get("why") or "").strip()
+                detail = f"{q_text} ({why_text})" if q_text and why_text else (q_text or why_text)
+                lines.append(f"  - [{row.get('id', '?')}] {detail}")
     lines += [
         "",
         approval_view.limits(state.get("settings") or {}, state.get("iteration", 0)),

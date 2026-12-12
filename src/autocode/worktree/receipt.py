@@ -323,11 +323,13 @@ def write_pr_receipt(
     *,
     title: str = "",
     summary: str = "",
+    json_filename: str = "pr-receipt.json",
+    md_filename: str = "pr-body.md",
 ) -> tuple[Path, Path]:
-    """Atomically write ``pr-receipt.json`` and ``pr-body.md`` inside ``out_dir``."""
+    """Atomically write PR receipt JSON and Markdown inside ``out_dir``."""
     target_dir = Path(out_dir).resolve()
-    json_path = target_dir / "pr-receipt.json"
-    md_path = target_dir / "pr-body.md"
+    json_path = target_dir / json_filename
+    md_path = target_dir / md_filename
     _write_atomic(json_path, json.dumps(receipt.to_dict(), indent=2, sort_keys=True) + "\n")
     _write_atomic(md_path, render_pr_markdown(receipt, title=title, summary=summary))
     return json_path, md_path
