@@ -42,11 +42,13 @@ try:
     from . import autocode_providers as providers
     from . import autocode_quota_route as quota_route
     from . import autocode_role_route as role_route
+    from . import autocode_route_backend as route_backend
     from . import autocode_route_discovery as route_discovery
     from . import autocode_route_selector as route_selector
     from . import autocode_route_tool as route_tool
     from . import autocode_second_vendor as second_vendor
     from . import autocode_stage_choices as stage_choices
+    from . import autocode_verifier_independence as independence
 except ImportError:
     import autocode_allowed_models as allowed_models
     import autocode_measured_routes as measured_routes
@@ -54,14 +56,23 @@ except ImportError:
     import autocode_providers as providers
     import autocode_quota_route as quota_route
     import autocode_role_route as role_route
+    import autocode_route_backend as route_backend
     import autocode_route_discovery as route_discovery
     import autocode_route_selector as route_selector
     import autocode_route_tool as route_tool
     import autocode_second_vendor as second_vendor
     import autocode_stage_choices as stage_choices
+    import autocode_verifier_independence as independence
 
 TIER = "other_signed_in_tool"
 SUBSCRIPTION_TOOLS: tuple[tuple[str, str], ...] = (("opencode", "opencode"), ("kilocode", "kilo"))
+# Single-vendor built-in tools mapped to their model family (multi-vendor gateways like opencode/kilocode are excluded).
+_TOOL_FAMILY: dict[str, str] = {
+    "claude": "claude",
+    "codex": "openai",
+    "agy": "gemini",
+    "gemini": "gemini",
+}
 _DEFAULT_ROLE_FALLBACKS = {
     "resolver": "task_planner",
     "stuck_investigator": "task_planner",
@@ -76,6 +87,52 @@ def lookup_role(role: str, mapping: dict | None = None) -> str:
     return _DEFAULT_ROLE_FALLBACKS.get(role, role)
 
 
+def _paired_producers(role: str) -> tuple[str, ...]:
+    """Producer roles whose work ``role`` independently verifies."""
+    target = lookup_role(role)
+    return tuple(producer for producer, verifier, _label in independence.PAIRS if verifier == target)
+
+
+def _forbidden_checker_vendors(settings: dict, role: str) -> tuple[set[str], set[str]]:
+    """Single-vendor tools and model families a checking role must never silently fall back onto (Track A1)."""
+    if lookup_role(role) not in second_vendor.CHECKERS:
+        return set(), set()
+    roles_map = settings.get("roles") or {}
+    forbidden_tools: set[str] = set()
+    forbidden_families: set[str] = set()
+    found_producer = False
+    for producer in _paired_producers(role):
+        cfg = roles_map.get(producer)
+        if not isinstance(cfg, dict):
+            continue
+        found_producer = True
+        producer_tool = route_backend.provider(settings, producer)
+        if producer_tool in _TOOL_FAMILY:
+            forbidden_tools.add(producer_tool)
+            forbidden_families.add(_TOOL_FAMILY[producer_tool])
+        producer_model = cfg.get("model")
+        if isinstance(producer_model, str) and producer_model:
+            fam = model_identity.family(producer_model)
+            if fam:
+                forbidden_families.add(fam)
+    if not found_producer:
+        run_tool = settings.get("provider") or "opencode"
+        if run_tool in _TOOL_FAMILY:
+            forbidden_tools.add(run_tool)
+            forbidden_families.add(_TOOL_FAMILY[run_tool])
+    return forbidden_tools, forbidden_families
+
+
+def _same_vendor_candidate(tool_name: str, model: str, forbidden_tools: set[str], forbidden_families: set[str]) -> bool:
+    if tool_name in forbidden_tools:
+        return True
+    tool_fam = _TOOL_FAMILY.get(tool_name)
+    if tool_fam and tool_fam in forbidden_families:
+        return True
+    model_fam = model_identity.family(model) if model else None
+    return bool(model_fam and model_fam in forbidden_families)
+
+
 def _parse_iso(value: object) -> dt.datetime | None:
     if not isinstance(value, str) or not value:
         return None
@@ -86,11 +143,28 @@ def _parse_iso(value: object) -> dt.datetime | None:
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=dt.UTC)
 
 
-def _order(run_tool: str, role: str) -> list[str]:
-    """The tools that may take ``role`` of a run on ``run_tool``, most preferred first."""
+def _order(run_tool: str, role: str, *, settings: dict | None = None) -> list[str]:
+    """The tools that may take ``role`` of a run on ``run_tool``, most preferred first.
+
+    Checking roles never fall back onto the same vendor as their paired producer (Track A1).
+    """
     vendors = [name for name, _executable in second_vendor.SECOND_VENDORS.get(run_tool, ())]
     check_like = lookup_role(role) in second_vendor.CHECKERS
-    ordered = [*vendors, run_tool] if check_like else [run_tool, *vendors]
+    if check_like:
+        ordered = [*vendors, *([run_tool] if run_tool not in _TOOL_FAMILY else [])]
+        if settings is not None:
+            for producer in _paired_producers(role):
+                producer_tool = route_backend.provider(settings, producer)
+                if producer_tool and producer_tool != run_tool:
+                    ordered.extend(name for name, _executable in second_vendor.SECOND_VENDORS.get(producer_tool, ()))
+        forbidden_tools, forbidden_families = _forbidden_checker_vendors(
+            settings if settings is not None else {"provider": run_tool}, role
+        )
+        ordered = [
+            name for name in ordered if name not in forbidden_tools and _TOOL_FAMILY.get(name) not in forbidden_families
+        ]
+    else:
+        ordered = [run_tool, *vendors]
     seen: list[str] = []
     for name in ordered:
         if name and name not in seen:
@@ -162,8 +236,9 @@ def candidates(
     if settings.get("engine") != "opencode":
         return []  # Only a run on the facade engine binds stages to tools; Codex-engine runs keep theirs.
     run_tool = settings.get("provider") or "opencode"
+    forbidden_tools, forbidden_families = _forbidden_checker_vendors(settings, role)
     rows = []
-    for name in _order(run_tool, role):
+    for name in _order(run_tool, role, settings=settings):
         if name in spent or not which(_executable(name)):
             continue
         try:
@@ -174,7 +249,7 @@ def candidates(
             continue
         defaults = getattr(facade, "DEFAULT_MODELS", None) or {}
         model = defaults.get(lookup_role(role, defaults))
-        if not model:
+        if not model or _same_vendor_candidate(name, model, forbidden_tools, forbidden_families):
             continue
         rows.append({"tool": name, "model": model, "facade": facade})
     return rows
@@ -195,6 +270,7 @@ def _subscription_tool_candidates(
     workspace,
     *,
     dead_accounts: set[str],
+    spent: set[str] | frozenset[str] = frozenset(),
     which: Callable[[str], str | None],
     resolve,
     discover=None,
@@ -224,6 +300,7 @@ def _subscription_tool_candidates(
             saved_all = {}
 
     run_tool = settings.get("provider") or "opencode"
+    forbidden_tools, forbidden_families = _forbidden_checker_vendors(settings, role)
     tool_order = sorted(SUBSCRIPTION_TOOLS, key=lambda pair: 0 if pair[0] == run_tool else 1)
     rows: list[dict] = []
     for tool_name, executable in tool_order:
@@ -241,6 +318,8 @@ def _subscription_tool_candidates(
             model = cand.get("model")
             if not isinstance(model, str) or not model or "/" not in model:
                 continue
+            if _same_vendor_candidate(tool_name, model, forbidden_tools, forbidden_families):
+                continue
             if model_identity.router(model):
                 continue
             facts = cand.get("metadata") or {}
@@ -251,6 +330,8 @@ def _subscription_tool_candidates(
             if prefix_billing != "subscription":
                 continue
             if _account_bucket(tool_name, model) in dead_accounts:
+                continue
+            if "codex" in spent and model.startswith("openai/"):
                 continue
             ident = model_identity.identity(model)
             if probe_measured and ident not in qualified_rank:
@@ -368,6 +449,7 @@ def choose(
         role,
         workspace,
         dead_accounts=dead_accounts or set(),
+        spent=spent,
         which=which_fn,
         resolve=resolve_fn,
         discover=discover,

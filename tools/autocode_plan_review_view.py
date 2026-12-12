@@ -62,10 +62,38 @@ def project(state: RunState):
         contract = report.get("contract") if isinstance(report.get("contract"), dict) else {}
         questions = contract.get("open_blocking_questions")
         blocking = [row["id"] for row in concerns if row["blocking"]]
+        concern_ids = {row.get("id") for row in concerns}
         for row in decisions:
             cid = row.get("concern_id")
             if not row.get("resolved") and cid not in blocking:
                 blocking.append(cid)
+            if not row.get("resolved") and cid is not None and cid not in concern_ids:
+                detail = str(row.get("rationale") or row.get("decision") or "").strip()
+                concerns.append({"id": cid, "concern": detail, "blocking": True, "requested_change": ""})
+                concern_ids.add(cid)
+        cap_defects = [row for row in planning.get("cap_plan_defects") or () if isinstance(row, dict)]
+        if not cap_defects and isinstance(questions, list):
+            cap_defects = [
+                {
+                    "id": str(q.get("id") or "?"),
+                    "question": str(q.get("question") or "").strip(),
+                    "why": str(q.get("why") or "").strip(),
+                }
+                for q in questions
+                if isinstance(q, dict) and q.get("kind") == "plan_defect"
+            ]
+        for row in cap_defects:
+            qid = row.get("id")
+            if qid is None:
+                continue
+            q_text = str(row.get("question") or "").strip()
+            why_text = str(row.get("why") or "").strip()
+            detail = f"{q_text} ({why_text})" if q_text and why_text else (q_text or why_text)
+            if qid not in concern_ids:
+                concerns.append({"id": qid, "concern": detail, "blocking": True, "requested_change": ""})
+                concern_ids.add(qid)
+            if qid not in blocking:
+                blocking.append(qid)
         verdict = "unresolved" if blocking or questions else "approved"
     else:
         concerns = _concerns(report)

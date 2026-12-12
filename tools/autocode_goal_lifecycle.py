@@ -102,11 +102,13 @@ try:
     from . import autocode_progressive_state as progressive_state
     from . import autocode_proof_declarations as proof_declarations
     from . import autocode_recovery_context as recovery_context
+    from . import autocode_requirements_file as requirements_file
     from . import autocode_requirements_review as requirements_review
     from . import autocode_resolver_human as human
     from . import autocode_resolver_recommendation as recommendation
     from . import autocode_review_routing as review_routing
     from . import autocode_risk_obligations as risk_obligations
+    from . import autocode_run_status as run_status
     from . import autocode_runner_check as runner_check
     from . import autocode_scope_question as scope_question
     from . import autocode_source_log as source_log
@@ -168,11 +170,13 @@ except ImportError:
     import autocode_progressive_state as progressive_state
     import autocode_proof_declarations as proof_declarations
     import autocode_recovery_context as recovery_context
+    import autocode_requirements_file as requirements_file
     import autocode_requirements_review as requirements_review
     import autocode_resolver_human as human
     import autocode_resolver_recommendation as recommendation
     import autocode_review_routing as review_routing
     import autocode_risk_obligations as risk_obligations
+    import autocode_run_status as run_status
     import autocode_runner_check as runner_check
     import autocode_scope_question as scope_question
     import autocode_source_log as source_log
@@ -380,6 +384,60 @@ def validate_body(state: RunState, body, *, ready=False, allow_legacy=False, ori
         )
     ):
         raise ValueError(refused)
+
+
+def _concrete_plan_body_at_cap(state: RunState, body: dict, *, origin=None) -> dict | None:
+    """At the hard review cap on finalize_plan, ensure the draft presented for approval is a
+    complete, ready, executable plan (adopting missing brief fields, milestones, and initial_task
+    from the prior Planner revision when finalize_plan emitted an empty kind='none' shell beside
+    a plan_defect)."""
+
+    def _valid(candidate: dict) -> bool:
+        first = candidate.get("initial_task")
+        if not isinstance(first, dict) or first.get("kind") not in ("implement", "validate"):
+            return False
+        if not str(first.get("milestone_id") or "").strip():
+            return False
+        try:
+            validate_body(state, candidate, ready=True, origin=origin)
+            validate_initial_task(state, candidate)
+        except (ValueError, KeyError, TypeError):
+            return False
+        return not (plan_tool_admission.defect(state, candidate) or plan_base_guards.defect(state, candidate))
+
+    direct = {**copy.deepcopy(body), "open_blocking_questions": []}
+    if _valid(direct):
+        return direct
+    reports = (state.get("planning") or {}).get("reports") or {}
+    required_fill = (
+        "intended_outcome",
+        "intended_user",
+        "deliverables",
+        "required_behaviors",
+        "permission_boundaries",
+        *BRIEF_FIELDS,
+    )
+    for stage_name in ("revise_plan", "plan_revise", "draft_plan", "plan"):
+        prior = ((reports.get(stage_name) or {}).get("report") or {}).get("contract")
+        if not isinstance(prior, dict):
+            continue
+        prior_task = prior.get("initial_task")
+        if not isinstance(prior_task, dict) or prior_task.get("kind") not in ("implement", "validate"):
+            continue
+        candidate = copy.deepcopy(direct)
+        for key in required_fill:
+            if not candidate.get(key) and prior.get(key):
+                candidate[key] = copy.deepcopy(prior[key])
+        if not candidate.get("milestones") and prior.get("milestones"):
+            candidate["milestones"] = copy.deepcopy(prior["milestones"])
+        candidate["initial_task"] = copy.deepcopy(prior_task)
+        if _valid(candidate):
+            return candidate
+        if prior.get("acceptance_criteria"):
+            candidate["acceptance_criteria"] = copy.deepcopy(prior["acceptance_criteria"])
+            if _valid(candidate):
+                return candidate
+    return None
 
 
 def validate_initial_task(state: RunState, body):
@@ -706,6 +764,67 @@ def install_draft(
     joint = state.get("settings", {}).get("joint_planning")
     if not queue_human:
         return
+    # Track A1: At the hard review cap on finalize_plan / plan_finalize, never bounce back into
+    # another draft_plan + review-cap renewal cycle. Surface remaining plan_defect concerns beside
+    # the plan at AWAITING_GOAL_APPROVAL (when initial_task is present) so the person can accept,
+    # steer, or stop; genuine non-defect human questions still route straight to clarification.
+    at_review_cap = (
+        origin in ("finalize_plan", "plan_finalize")
+        and planning_cycle.remaining_reviews(state, state.get("planning") or {}) == 0
+    )
+    if isinstance(state.get("planning"), dict):
+        state["planning"].pop("cap_plan_defects", None)
+    if at_review_cap and questions:
+        non_defect = [q for q in questions if not (isinstance(q, dict) and q.get("kind") == plan_defects.KIND)]
+        defect_questions = [q for q in questions if isinstance(q, dict) and q.get("kind") == plan_defects.KIND]
+        has_defect = bool(defect_questions)
+        adopted = _concrete_plan_body_at_cap(state, body, origin=origin) if (has_defect and not non_defect) else None
+        if adopted is not None:
+            contract["body"] = adopted
+            contract["hash"] = s.digest({k: contract[k] for k in ("task_id", "revision", "body")})
+            state["acceptance_criteria"] = [
+                {"id": c["id"], "criterion": c["criterion"], "status": "unverified", "evidence": ""}
+                for c in adopted["acceptance_criteria"]
+            ]
+            state["criteria_revision"] = s.digest(s.criteria_definition(state["acceptance_criteria"]))
+            if isinstance(state.get("planning"), dict):
+                state["planning"]["cap_plan_defects"] = [
+                    {
+                        "id": str(q.get("id") or "?"),
+                        "question": str(q.get("question") or "").strip(),
+                        "why": str(q.get("why") or "").strip(),
+                    }
+                    for q in defect_questions
+                ]
+            questions = []
+        elif not non_defect:
+            first = questions[0] if isinstance(questions[0], dict) else {}
+            run_status.pause(
+                state,
+                plan_defects.STALLED_STATUS,
+                f"Planning review cap reached with unresolved plan defect {first.get('id', '?')} and no concrete initial_task: "
+                f"{str(first.get('question') or '').strip()}",
+                next_stage="requirements" if roles.planning_flow(state) == "v2" else "draft_plan",
+                pending_questions=[],
+            )
+            contract["body"]["open_blocking_questions"] = []
+            contract["hash"] = s.digest({k: contract[k] for k in ("task_id", "revision", "body")})
+            state.pop(human.PRIVATE, None)
+            return
+        else:
+            if has_defect and isinstance(state.get("planning"), dict):
+                state["planning"]["cap_plan_defects"] = [
+                    {
+                        "id": str(q.get("id") or "?"),
+                        "question": str(q.get("question") or "").strip(),
+                        "why": str(q.get("why") or "").strip(),
+                    }
+                    for q in defect_questions
+                ]
+            contract["body"]["open_blocking_questions"] = copy.deepcopy(non_defect)
+            contract["hash"] = s.digest({k: contract[k] for k in ("task_id", "revision", "body")})
+            queue_goal_approval(state, record, origin=origin, questions=non_defect)
+            return
     # A question about the plan's own contradiction or unexecutable criterion is the Planner's to
     # correct (#3818); a technical default with read evidence is AutoCode's own (#3603).
     remaining = plan_defects.settle(state, questions, body, token(contract))
@@ -937,17 +1056,26 @@ def migrate(state: RunState, *, fresh=False):
             ],
         )
         install_draft(state, body, origin="migration_draft; no inferred user approval", queue_human=False)
+    outer_handoff = requirements_file.has_outer_handoff(state)
     first_stage = (
-        "requirements"
+        requirements_file.first_stage_for(state)
+        if outer_handoff
+        else "requirements"
         if roles.planning_flow(state) == "v2"
         else "requirements_gather"
         if "requirements" in state.get("settings", {}).get("roles", {})
         else "draft_plan"
     )
     state.update(
-        {"version": 3, "phase": "DISCOVERING", "status": "RUNNING", "pending_questions": [], "next_stage": first_stage}
+        {
+            "version": 3,
+            "phase": "PLANNING" if outer_handoff else "DISCOVERING",
+            "status": "RUNNING",
+            "pending_questions": [],
+            "next_stage": first_stage,
+        }
     )
-    if fresh and workflows.requirements_first(state):
+    if fresh and not outer_handoff and workflows.requirements_first(state):
         # Requirements is the front door of every run that has it: its report names the job (#1860).
         workflows.begin_requirements(state)
     elif fresh:
@@ -1306,6 +1434,23 @@ def approval_screen(state: RunState, run_dir=None) -> str:
         other := open_work.found(state["workspace"], open_work.plan_paths(contract["body"]))
     ):
         lines += ["", *open_work.note(other)]
+    if isinstance(state.get("planning"), dict):
+        reports = state["planning"].get("reports") or {}
+        final = (reports.get("plan_finalize") or reports.get("finalize_plan") or {}).get("report") or {}
+        open_decisions = [
+            row for row in final.get("decisions") or () if isinstance(row, dict) and not row.get("resolved")
+        ]
+        cap_defects = [row for row in state["planning"].get("cap_plan_defects") or () if isinstance(row, dict)]
+        if open_decisions or cap_defects:
+            lines += ["", "Open Plan Reviewer concerns (review cap reached — accept as-is, revise, or stop):"]
+            for row in open_decisions:
+                detail = str(row.get("rationale") or row.get("decision") or "").strip()
+                lines.append(f"  - [{row.get('concern_id', '?')}] {detail}")
+            for row in cap_defects:
+                q_text = str(row.get("question") or "").strip()
+                why_text = str(row.get("why") or "").strip()
+                detail = f"{q_text} ({why_text})" if q_text and why_text else (q_text or why_text)
+                lines.append(f"  - [{row.get('id', '?')}] {detail}")
     lines += [
         "",
         approval_view.limits(state.get("settings") or {}, state.get("iteration", 0)),

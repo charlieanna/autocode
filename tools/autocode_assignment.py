@@ -26,8 +26,10 @@ import subprocess
 from pathlib import Path
 
 try:
+    from . import autocode_project_kinds as project_kinds
     from . import autocode_stray_writes as stray
 except ImportError:
+    import autocode_project_kinds as project_kinds
     import autocode_stray_writes as stray
 
 BUILDER = "builder"
@@ -214,7 +216,7 @@ def check_scope(
     """Return the PAUSED_ASSIGNMENT_SCOPE message when ``record`` left out-of-scope edits, else None."""
     if not owned or not has_contract:
         return None
-    out = outside(owned, stages, record, workspace=workspace, archived=repaired)
+    out = outside(owned, stages, record, workspace=workspace, archived=repaired, protected_tests=archived)
     if out is None:
         return "The assignment's starting snapshot is missing; edits retained for inspection"
     if not out:
@@ -255,19 +257,58 @@ def build_output(workspace, name, stages, record):
     return head.startswith(EXECUTABLE_HEADERS)
 
 
-def outside(owned, stages, record, workspace=None, *, archived=None):
+def advisory_test_edit(
+    name: str,
+    before: dict | None,
+    after: dict | None,
+    *,
+    protected_tests=None,
+    roots=frozenset(),
+) -> bool:
+    """Whether ``name`` is an advisory test/helper edit outside ``affected_paths`` (Track A3).
+
+    Spec-first protected acceptance tests (``protected_tests``) and deletions of pre-existing test
+    files remain enforced; ordinary test and test-helper additions/edits (e.g.
+    ``http2/transport_test.go`` or ``tests/test_greeting.py``) are not hard-reverted mid-build,
+    because original-test preservation and ``supersedes`` verify them deterministically right after.
+    """
+    if isinstance(protected_tests, dict) and name in protected_tests:
+        return False
+    if (
+        before is not None
+        and after is not None
+        and name in before
+        and before.get(name) != "deleted"
+        and (name not in after or after.get(name) == "deleted")
+    ):
+        return False
+    return project_kinds.is_test_path(name, roots)
+
+
+def outside(owned, stages, record, workspace=None, *, archived=None, protected_tests=None):
     """Paths changed outside ``owned`` since the assignment began; None when unprovable.
     With ``workspace``, new compiled executables a build left behind are not counted (``build_output``).
     With ``archived`` (spec-first ``acceptance_tests.protected``), files matching the verified independent
-    Tester archive are owned by ``write_acceptance_tests``, not out-of-scope Builder edits (#3350)."""
+    Tester archive are owned by ``write_acceptance_tests``, not out-of-scope Builder edits (#3350).
+    Ordinary test/helper additions and edits outside ``owned`` are advisory (``advisory_test_edit``) so
+    valid test updates are never hard-reverted mid-build while original-test preservation guards them."""
     changed = retained_changes(stages, record)
     if changed is None:
         return None
-    after = _snapshot(stages, record, "after_ref") if archived else None
+    before = _snapshot(stages, starting_attempt(stages, record), "before_ref")
+    after = _snapshot(stages, record, "after_ref")
+    roots = (
+        project_kinds.project_roots(before.keys() | after.keys())
+        if before is not None and after is not None
+        else frozenset()
+    )
     return [
         name
         for name in changed
         if not any(contains(root, name) for root in owned)
         and not build_output(workspace, name, stages, record)
-        and not (after is not None and _archived_bytes(name, str(after.get(name) or ""), archived) is not None)
+        and not (
+            archived and after is not None and _archived_bytes(name, str(after.get(name) or ""), archived) is not None
+        )
+        and not advisory_test_edit(name, before, after, protected_tests=protected_tests, roots=roots)
     ]

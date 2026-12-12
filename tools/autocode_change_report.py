@@ -21,7 +21,7 @@ GAP_FAILED = "the review gave no usable answer"
 GAP_SAME_VENDOR = "the review was by the same vendor that wrote it"
 GAP_UNKNOWN = "the independence of the reviewer is unknown"
 
-DEFECTS, SHOWN, NOT_SHOWN, NOT_RUN = "defects", "shown", "not_shown", "not_run"
+DEFECTS, SHOWN, NOT_SHOWN, NOT_RUN, NOT_APPLICABLE = "defects", "shown", "not_shown", "not_run", "not_applicable"
 BLOCKING, APPROVED, SKIPPED, UNAVAILABLE, FAILED = "blocking", "approved", "skipped", "unavailable", "failed"
 CHANGED_VERDICT = "The change was not checked: the code tested is not what is in the folder now."
 MAX_FIX_ATTEMPTS = 2
@@ -34,14 +34,16 @@ def files(changes: dict, untracked) -> list[dict]:
 
 
 def test_outcome(report: dict) -> str | None:
-    """None with nothing to check; else defects, not_run, shown or not_shown."""
+    """None with nothing to check; defects if any failure; not_applicable for doc-only diffs without proof tests; else not_run, shown or not_shown."""
     if report.get("nothing_to_check"):
         return None
     if any(report.get(key) for key in ("regressions", "failing_changed_tests", "lost_tests", "other_failures")):
         return DEFECTS
+    if report.get("doc_only") and not (report.get("proven_by") or report.get("preserved_by")):
+        return NOT_APPLICABLE
     if not report.get("test_command"):
         return NOT_RUN
-    return SHOWN if report.get("proven_by") else NOT_SHOWN
+    return SHOWN if (report.get("proven_by") or report.get("preserved_by")) else NOT_SHOWN
 
 
 def review_outcome(review: dict | None) -> str | None:
@@ -61,7 +63,11 @@ def gaps(report: dict) -> list[str]:
     """What the check could not show, in order: the tests, the review, then each unverified item."""
     if report.get("nothing_to_check"):
         return []
-    found = [GAP_NO_TEST] if report.get("test_outcome") in (NOT_SHOWN, NOT_RUN) else []
+    found = (
+        []
+        if report.get("doc_only") and report.get("test_outcome") == NOT_APPLICABLE
+        else ([GAP_NO_TEST] if report.get("test_outcome") in (NOT_SHOWN, NOT_RUN) else [])
+    )
     review = report.get("review") or {}
     outcome = report.get("review_outcome")
     if outcome == SKIPPED:
@@ -132,6 +138,8 @@ def last_line(report: dict) -> str:
         return "Not checked: " + "; ".join(found) + "." if found else "Not checked."
     if found:
         return "No defects found, but this does not show the change is right: " + "; ".join(found) + "."
+    if report.get("doc_only") and report.get("test_outcome") == NOT_APPLICABLE:
+        return "No defects found by the review."
     return "No defects found by the tests or the review."
 
 
@@ -144,6 +152,7 @@ def reverify_command(
     files: list[str] | None,
     goal: str | None,
     review: bool,
+    plan: str | None = None,
 ) -> list[str]:
     """Exact CLI argument array that re-runs the same verify check."""
     command = ["autocode", "verify", "--workspace", workspace, "--base", base]
@@ -157,6 +166,8 @@ def reverify_command(
         command += ["--files", *(f"./{path}" if path.startswith("-") else path for path in files)]
     if goal:
         command += [f"--goal={goal}"] if goal.startswith("-") else ["--goal", goal]
+    if plan:
+        command += ["--plan", plan]
     if not review:
         command.append("--no-review")
     command.append("--json")
@@ -176,6 +187,7 @@ def verify_next(
     prior_failures: int,
     defect_files: list[str],
     defect_ranges: list[dict],
+    plan: str | None = None,
 ) -> dict:
     """Structured continuation directive for `autocode verify` (#4522)."""
     if report.get("outcome") != DEFECTS:
@@ -206,6 +218,7 @@ def verify_next(
             files=files,
             goal=goal,
             review=review,
+            plan=plan,
         ),
     }
 

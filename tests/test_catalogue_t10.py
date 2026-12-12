@@ -91,9 +91,9 @@ class ParallelScenarios(ParallelCase):
         self.finish(summary="RECOVERED_BATCH: existing fixture-level regression rerun green")
 
     def test_par03_edits_outside_owned_paths_detected(self):
-        """PAR-03. Existing: test_assignment_scenarios.test_test_edits_outside_the_assignment_are_rejected."""
+        """PAR-03. Existing: test_assignment_scenarios.test_config_edits_outside_allowed_paths_are_rejected."""
         ok, count = rerun(
-            "tests.test_assignment_scenarios.AssignmentScenarios.test_test_edits_outside_the_assignment_are_rejected"
+            "tests.test_assignment_scenarios.AssignmentScenarios.test_config_edits_outside_allowed_paths_are_rejected"
         )
         self.check("ownership_violation_regression_passes", (True, 1), (ok, count))
         outside = sorted(name for name in ("../escape.txt", "/tmp/escape.txt") if not dispatch.valid_path(name))

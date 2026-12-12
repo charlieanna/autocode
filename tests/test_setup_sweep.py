@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -209,6 +211,282 @@ class Observe(unittest.TestCase):
             results["demo"]["notes"],
         )
         self.assertEqual(results["same"]["notes"], [])
+
+
+class Gate1CandidateHarnessTests(unittest.TestCase):
+    """Gate 1 candidate-package isolation, executed sampled mutants, negative controls, and parity."""
+
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp(prefix="setup-sweep-gate1-"))
+        self.addCleanup(shutil.rmtree, self.folder, ignore_errors=True)
+        self.sweep = ROOT / "tools" / "setup_sweep.py"
+
+    def _build_working_proof_candidate(self, dest: Path) -> Path:
+        """Build a standalone ``cand_autocode/proof/`` package with the real pure Python mutator."""
+        pkg = setup_sweep._build_zero_kill_candidate(dest, mode="noop")
+        shutil.copy2(ROOT / "tools" / "autocode_mutants.py", pkg / "proof" / "mutants.py")
+        return pkg
+
+    def test_negative_controls_cli_passes_all_five_checks(self):
+        out = self.folder / "neg"
+        code = setup_sweep.main(["negative-controls", "--out", str(out)])
+        self.assertEqual(0, code)
+        report = json.loads((out / "negative_controls.json").read_text(encoding="utf-8"))
+        self.assertTrue(report["passed"], report)
+        for name in (
+            "import_broken_candidate",
+            "legacy_tools_leak_candidate",
+            "zero_kill_noop_mutator",
+            "zero_kill_surviving_mutator",
+            "positive_canary",
+        ):
+            self.assertTrue(report["checks"][name]["passed"], report["checks"][name])
+        self.assertGreaterEqual(report["checks"]["positive_canary"]["mutation_sample"]["killed"], 1)
+
+    def test_candidate_package_end_to_end_isolation_sampled_mutants_and_parity(self):
+        canary = setup_sweep._make_canary_repo(self.folder)
+        repos = self.folder / "repos.json"
+        repos.write_text(json.dumps({"repositories": [canary]}), encoding="utf-8")
+
+        # Baseline using legacy tools/ (coverage masked via monkeypatch-free direct baseline rows).
+        base_out = self.folder / "base-out"
+        cand_pkg = self._build_working_proof_candidate(self.folder / "good-cand")
+
+        poison_env = {**os.environ, "PYTHONPATH": str(ROOT / "tools")}
+        r_base = subprocess.run(
+            [sys.executable, str(self.sweep), "run", "--repos", str(repos), "--out", str(base_out)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        base_rows = json.loads((base_out / "results.json").read_text(encoding="utf-8"))
+        # Normalize baseline coverage to None so our minimal candidate (diff_coverage.prepare -> None) matches.
+        for row in base_rows:
+            row["coverage"] = None
+            row["problems"] = []
+        norm_base = self.folder / "base-norm.json"
+        norm_base.write_text(json.dumps(base_rows), encoding="utf-8")
+
+        cand_out = self.folder / "cand-out"
+        r_cand = subprocess.run(
+            [
+                sys.executable,
+                str(self.sweep),
+                "run",
+                "--repos",
+                str(repos),
+                "--out",
+                str(cand_out),
+                "--candidate-package",
+                str(cand_pkg),
+                "--baseline-results",
+                str(norm_base),
+            ],
+            capture_output=True,
+            text=True,
+            env=poison_env,
+            check=False,
+        )
+        self.assertEqual(0, r_cand.returncode, f"stdout={r_cand.stdout}\nstderr={r_cand.stderr}\nbase={r_base.stdout}")
+        cand_rows = json.loads((cand_out / "results.json").read_text(encoding="utf-8"))
+        manifest = json.loads((cand_out / "manifest.json").read_text(encoding="utf-8"))
+        self.assertTrue(manifest["negative_controls"]["passed"])
+        self.assertTrue(manifest["parity"]["passed"])
+        self.assertTrue(manifest["candidate"]["isolated"])
+        self.assertTrue(cand_rows[0]["candidate_tree_sha"])
+        self.assertNotEqual(cand_rows[0]["candidate_tree_sha"], base_rows[0]["candidate_tree_sha"])
+        self.assertTrue(cand_rows[0]["mutation"])
+        self.assertGreaterEqual(cand_rows[0]["mutation_sample"]["executed"], 1)
+        self.assertGreaterEqual(cand_rows[0]["mutation_sample"]["killed"], 1)
+
+    def test_candidate_package_blocks_broken_transitive_leak_and_zero_kill_mutators(self):
+        canary = setup_sweep._make_canary_repo(self.folder)
+        repos = self.folder / "repos.json"
+        repos.write_text(json.dumps({"repositories": [canary]}), encoding="utf-8")
+        poison_env = {**os.environ, "PYTHONPATH": str(ROOT / "tools")}
+
+        # 1. Import-broken candidate.
+        broken = self.folder / "broken"
+        broken.mkdir()
+        (broken / "autocode_verify.py").write_text("def broken(:\n", encoding="utf-8")
+        r_broken = subprocess.run(
+            [
+                sys.executable,
+                str(self.sweep),
+                "run",
+                "--repos",
+                str(repos),
+                "--out",
+                str(self.folder / "out-broken"),
+                "--candidate-package",
+                str(broken),
+            ],
+            capture_output=True,
+            text=True,
+            env=poison_env,
+            check=False,
+        )
+        self.assertEqual(1, r_broken.returncode)
+
+        # 2. Transitive sys.path leakage candidate (manually injects tools/ inside a wrapper module).
+        sneaky = self._build_working_proof_candidate(self.folder / "sneaky")
+        tools_literal = repr(str((ROOT / "tools").resolve()))
+        (sneaky / "proof" / "diff_coverage.py").write_text(
+            f"import sys\nsys.path.insert(0, {tools_literal})\nimport autocode_util\n"
+            "def prepare(*_a, **_k): return None\ndef parse(*_a, **_k): return {}, {}\n",
+            encoding="utf-8",
+        )
+        r_sneaky = subprocess.run(
+            [
+                sys.executable,
+                str(self.sweep),
+                "run",
+                "--repos",
+                str(repos),
+                "--out",
+                str(self.folder / "out-sneaky"),
+                "--candidate-package",
+                str(sneaky),
+                "--skip-negative-controls",
+            ],
+            capture_output=True,
+            text=True,
+            env=poison_env,
+            check=False,
+        )
+        self.assertEqual(1, r_sneaky.returncode)
+        sneaky_rows = json.loads((self.folder / "out-sneaky" / "results.json").read_text(encoding="utf-8"))
+        self.assertIn("transitive legacy tools/ leakage", sneaky_rows[0]["error"])
+
+        # 3. Zero-kill noop and comment-only mutator candidates must both fail Gate 1 pre-checks.
+        for mode in ("noop", "comment"):
+            bad_pkg = setup_sweep._build_zero_kill_candidate(self.folder / f"zero-{mode}", mode=mode)
+            r_bad = subprocess.run(
+                [
+                    sys.executable,
+                    str(self.sweep),
+                    "run",
+                    "--repos",
+                    str(repos),
+                    "--out",
+                    str(self.folder / f"out-{mode}"),
+                    "--candidate-package",
+                    str(bad_pkg),
+                ],
+                capture_output=True,
+                text=True,
+                env=poison_env,
+                check=False,
+            )
+            self.assertEqual(1, r_bad.returncode, f"mode={mode} unexpectedly passed: {r_bad.stdout}")
+
+    def test_sampled_mutants_execute_on_go_and_skip_non_narrowable_make(self):
+        # Non-narrowable make repo -> eligible=False, executed=0, mutation=False.
+        mk_repo = self.folder / "make-repo"
+        mk_repo.mkdir()
+        (mk_repo / "Makefile").write_text("test:\n\t@true\n", encoding="utf-8")
+        git(mk_repo, "init", "-q")
+        git(mk_repo, "config", "uploadpack.allowAnySHA1InWant", "true")
+        git(mk_repo, "add", ".")
+        git(mk_repo, "commit", "-qm", "seed")
+        mk_commit = git(mk_repo, "rev-parse", "HEAD").stdout.strip()
+        seen_mk = setup_sweep.observe(
+            entry(id="mk", language="c", git=mk_repo.as_uri(), commit=mk_commit), self.folder / "mk-out"
+        )
+        self.assertFalse(seen_mk["mutation"])
+        self.assertFalse(seen_mk["mutation_sample"]["eligible"])
+        self.assertEqual(0, seen_mk["mutation_sample"]["executed"])
+
+        if not shutil.which("go"):
+            self.skipTest("go binary not installed")
+        go_repo = self.folder / "go-repo"
+        go_repo.mkdir()
+        (go_repo / "go.mod").write_text("module example.com/pricing\n\ngo 1.21\n", encoding="utf-8")
+        (go_repo / "pricing.go").write_text(
+            "package pricing\n\nfunc Fee(cents int) int {\n\tif cents >= 5000 {\n\t\treturn 0\n\t}\n\treturn 499\n}\n",
+            encoding="utf-8",
+        )
+        (go_repo / "pricing_test.go").write_text(
+            'package pricing\n\nimport "testing"\n\n'
+            'func TestFree(t *testing.T) { if Fee(5000) != 0 { t.Fatal("want 0") } }\n'
+            'func TestPaid(t *testing.T) { if Fee(1000) != 499 { t.Fatal("want 499") } }\n',
+            encoding="utf-8",
+        )
+        git(go_repo, "init", "-q")
+        git(go_repo, "config", "uploadpack.allowAnySHA1InWant", "true")
+        git(go_repo, "add", ".")
+        git(go_repo, "commit", "-qm", "seed")
+        go_commit = git(go_repo, "rev-parse", "HEAD").stdout.strip()
+        seen_go = setup_sweep.observe(
+            entry(id="go-demo", language="go", git=go_repo.as_uri(), commit=go_commit), self.folder / "go-out"
+        )
+        self.assertEqual(
+            ("go", "passing", True, True),
+            (seen_go["runner"], seen_go["base"], seen_go["targeted"], seen_go["mutation"]),
+        )
+        self.assertGreaterEqual(seen_go["mutation_sample"]["executed"], 1)
+        self.assertGreaterEqual(seen_go["mutation_sample"]["killed"], 1)
+
+    def test_compare_parity_gates_eligible_executed_killed_and_per_repo_regressions(self):
+        base_rows = [
+            {
+                "id": "r1",
+                "runner": "unittest",
+                "base": "passing",
+                "targeted": True,
+                "mutation": True,
+                "coverage": "coverage.py",
+                "mutation_sample": {"eligible": True, "executed": 3, "killed": 2, "noop": 0},
+            },
+            {
+                "id": "r2",
+                "runner": "make",
+                "base": "passing",
+                "targeted": False,
+                "mutation": False,
+                "coverage": None,
+                "mutation_sample": {"eligible": False, "executed": 0, "killed": 0, "noop": 0},
+            },
+        ]
+        cand_rows = [
+            {
+                "id": "r1",
+                "runner": "unittest",
+                "base": "passing",
+                "targeted": True,
+                "mutation": True,
+                "coverage": "coverage.py",
+                "mutation_sample": {"eligible": True, "executed": 3, "killed": 2, "noop": 0},
+            },
+            {
+                "id": "r2",
+                "runner": "make",
+                "base": "passing",
+                "targeted": False,
+                "mutation": False,
+                "coverage": None,
+                "mutation_sample": {"eligible": False, "executed": 0, "killed": 0, "noop": 0},
+            },
+        ]
+        ok = setup_sweep.compare_parity(base_rows, cand_rows)
+        self.assertTrue(ok["passed"], ok)
+        self.assertEqual(1, ok["candidate_counts"]["eligible_mutation_repos"])
+        self.assertEqual(1, ok["candidate_counts"]["executed_mutant_repos"])
+        self.assertEqual(1, ok["candidate_counts"]["killed_mutant_repos"])
+
+        regressed = [
+            {
+                **base_rows[0],
+                "mutation": False,
+                "mutation_sample": {"eligible": True, "executed": 0, "killed": 0, "noop": 0},
+            },
+            base_rows[1],
+        ]
+        bad = setup_sweep.compare_parity(base_rows, regressed)
+        self.assertFalse(bad["passed"])
+        self.assertTrue(any("executed_mutant_repos" in msg for msg in bad["regressions"]))
+        self.assertTrue(any("killed_mutant_repos" in msg for msg in bad["regressions"]))
+        self.assertTrue(any("r1: mutation regressed" in msg for msg in bad["regressions"]))
 
 
 if __name__ == "__main__":

@@ -22,6 +22,7 @@ import sys
 import tarfile
 import time
 import uuid
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -743,6 +744,38 @@ def _attempt_environment(directory: Path, fixture: bool, runner: Path) -> dict[s
     return env
 
 
+def resolve_autocode_command(runner: Path, candidate_entrypoint: Sequence[str] | None = None) -> tuple[str, ...]:
+    """Resolve AutoCode CLI command, enforcing a launch canary when ``--candidate-entrypoint`` is set."""
+    if not candidate_entrypoint:
+        return (sys.executable, str(runner / "tools/autocode.py"))
+    resolved = tuple(str(tok) for tok in candidate_entrypoint if str(tok))
+    if not resolved:
+        raise ArenaError("--candidate-entrypoint must not be empty")
+    for tok in resolved:
+        norm = tok.replace("\\", "/")
+        if norm.endswith("tools/autocode.py") or norm == "tools/autocode.py":
+            raise ArenaError(
+                f"launch canary violation: --candidate-entrypoint must never spawn legacy tools/autocode.py ({tok!r})"
+            )
+    return resolved
+
+
+def _apply_candidate_pythonpath(
+    env: dict[str, str], runner: Path, candidate_entry: Sequence[str] | None
+) -> dict[str, str]:
+    if not candidate_entry:
+        return env
+    updated = dict(env)
+    src_str = str((runner / "src").resolve())
+    prior = [
+        p
+        for p in updated.get("PYTHONPATH", "").split(os.pathsep)
+        if p and Path(p).resolve() != (runner / "tools").resolve()
+    ]
+    updated["PYTHONPATH"] = os.pathsep.join([src_str, *prior])
+    return updated
+
+
 def attempt(args, store: Store):
     if not args.fixture and not args.i_authorize_live_model_spend:
         raise ArenaError("live attempts require --i-authorize-live-model-spend")
@@ -817,7 +850,10 @@ def attempt(args, store: Store):
         base_head = git(workspace, "rev-parse", "HEAD")
         if arm == "autocode":
             env = _attempt_environment(directory, args.fixture, runner)
-            command = (sys.executable, str(runner / "tools/autocode.py"))
+            raw_entry = getattr(args, "candidate_entrypoint", None)
+            candidate_entry = raw_entry if isinstance(raw_entry, (list, tuple)) and raw_entry else None
+            command = resolve_autocode_command(runner, candidate_entry)
+            env = _apply_candidate_pythonpath(env, runner, candidate_entry)
             persist_opts, start_opts = _split_start_options(options)
 
             def start(**where):
@@ -990,12 +1026,19 @@ def reconcile(args, store: Store) -> dict:
     runner = args.runner.resolve()
     directory = store.root / "attempts" / args.attempt
     persist_opts, _ = _split_start_options(tuple(row.get("options") or ()))
+    raw_entry = getattr(args, "candidate_entrypoint", None)
+    candidate_entry = raw_entry if isinstance(raw_entry, (list, tuple)) and raw_entry else None
+    env = _apply_candidate_pythonpath(
+        _attempt_environment(directory, row.get("execution_kind") == "fixture", runner),
+        runner,
+        candidate_entry,
+    )
     view = TaskRun(
         workspace,
         run_dir,
-        command=(sys.executable, str(runner / "tools/autocode.py")),
+        command=resolve_autocode_command(runner, candidate_entry),
         options=persist_opts,
-        env=_attempt_environment(directory, row.get("execution_kind") == "fixture", runner),
+        env=env,
         timeout=60,
         cwd=runner,
     ).status()
@@ -1088,6 +1131,12 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--runner", type=Path, default=Path(__file__).resolve().parent.parent, help="autocode checkout to run"
     )
+    run.add_argument(
+        "--candidate-entrypoint",
+        nargs="+",
+        default=None,
+        help="candidate CLI command (e.g. python -m autocode); never spawns tools/autocode.py",
+    )
     run.add_argument("--option", action="append", default=[], help="repeat; use --option=--FLAG for flags")
     run.add_argument("--fixture", action="store_true", help="run on the fake provider")
     run.add_argument("--i-authorize-live-model-spend", action="store_true", help="allow a paid live-model run")
@@ -1100,6 +1149,12 @@ def parser() -> argparse.ArgumentParser:
     reconcile_parser.add_argument("attempt", help="attempt ID")
     reconcile_parser.add_argument(
         "--runner", type=Path, default=Path(__file__).resolve().parent.parent, help="autocode checkout to read with"
+    )
+    reconcile_parser.add_argument(
+        "--candidate-entrypoint",
+        nargs="+",
+        default=None,
+        help="candidate CLI command (e.g. python -m autocode); never spawns tools/autocode.py",
     )
     report = sub.add_parser("report", help="summarize recorded attempts")
     report.add_argument("--cohort", help="only this cohort")

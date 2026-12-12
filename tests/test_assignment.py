@@ -81,6 +81,32 @@ class RetainedChangesTests(unittest.TestCase):
         only = {"stage": "builder", "changed_files": ["src/a.py", "other.txt"]}
         self.assertEqual(["other.txt"], assignment.outside(["src"], [], only))
 
+    def test_track_a3_go_test_file_edit_outside_affected_paths_is_advisory(self):
+        # Reproduces go-http2-hung-reset-health: Builder updates http2/transport_test.go beside http2/transport.go.
+        start = self.snapshot(
+            "go.before",
+            {"http2/transport.go": "1", "http2/transport_test.go": "1", "http2/go.mod": "1"},
+        )
+        after = self.snapshot(
+            "go.after",
+            {"http2/transport.go": "2", "http2/transport_test.go": "2", "http2/go.mod": "1"},
+        )
+        attempt = self.attempt("t1", start, after, changed_files=["http2/transport.go", "http2/transport_test.go"])
+        self.assertEqual([], assignment.outside(["http2/transport.go"], [], attempt))
+        self.assertIsNone(assignment.check_scope(["http2/transport.go"], True, [], attempt, self.dir))
+
+    def test_track_a3_new_test_helper_outside_affected_paths_is_advisory(self):
+        start = self.snapshot("py.before", {"src/a.py": "1"})
+        after = self.snapshot("py.after", {"src/a.py": "2", "tests/conftest.py": "1", "tests/test_a.py": "1"})
+        attempt = self.attempt("t1", start, after)
+        self.assertEqual([], assignment.outside(["src/a.py"], [], attempt))
+
+    def test_track_a3_deleting_an_existing_test_file_outside_affected_paths_still_counts(self):
+        start = self.snapshot("del.before", {"src/a.py": "1", "tests/test_a.py": "1"})
+        after = self.snapshot("del.after", {"src/a.py": "2"})
+        attempt = self.attempt("t1", start, after)
+        self.assertEqual(["tests/test_a.py"], assignment.outside(["src/a.py"], [], attempt))
+
 
 class UndoCreatedTests(RetainedChangesTests):
     """Out-of-scope files the assignment created are removed; anything else is kept for a person (2026-09-30).
@@ -353,6 +379,131 @@ class UndoCreatedTests(RetainedChangesTests):
         stage_incident = SimpleNamespace(id="inc-2", operation="builder", invariant="scope", failure="outside paths")
         stage_outcome = resolver_recovery._no_progress_outcome(stage_incident, "repair", {"path": "p"}, "builder")
         self.assertIn("the Builder step kept failing", stage_outcome["reason"])
+
+    def test_advisory_test_edit_keeps_oracle_replay_and_deleted_test_protection(self):
+        import autocode_protected_oracles as protected_oracles
+        import autocode_stray_writes as stray
+        import autocode_verify as proof
+
+        root, head = self.git_workspace(
+            {
+                "transport.py": "def keep_alive() -> int:\n    return 30\n",
+                "tests/__init__.py": "",
+                "tests/test_transport.py": (
+                    "import unittest\nfrom transport import keep_alive\n\n\n"
+                    "class TransportTests(unittest.TestCase):\n"
+                    "    def test_existing_keep_alive(self):\n"
+                    "        self.assertEqual(keep_alive(), 30)\n"
+                ),
+            }
+        )
+        run_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        framework = proof.detect_framework(root)
+        retained = protected_oracles.retain(
+            root,
+            run_dir,
+            protected_oracles.inventory(root, proof.is_test_path),
+            framework.suite,
+        )
+        base_suite = proof.baseline(
+            root, head, run_dir / "base-evidence", framework=framework, suite_command=framework.suite, timeout=30
+        )
+
+        before = self.snapshot_at(
+            "before",
+            {
+                "transport.py": stray.current(root / "transport.py"),
+                "tests/test_transport.py": stray.current(root / "tests/test_transport.py"),
+            },
+            head,
+        )
+        # 1. Legitimate test edit outside affected_paths=["transport.py"] is advisory (not reverted).
+        (root / "tests/test_transport.py").write_text(
+            "import unittest\nfrom transport import keep_alive\n\n\n"
+            "class TransportTests(unittest.TestCase):\n"
+            "    def test_existing_keep_alive(self):\n"
+            "        self.assertEqual(keep_alive(), 30)\n\n"
+            "    def test_keep_alive_positive(self):\n"
+            "        self.assertGreater(keep_alive(), 0)\n"
+        )
+        after_ok = self.snapshot_at(
+            "after.ok",
+            {
+                "transport.py": stray.current(root / "transport.py"),
+                "tests/test_transport.py": stray.current(root / "tests/test_transport.py"),
+            },
+            head,
+        )
+        self.assertIsNone(
+            assignment.check_scope(["transport.py"], True, [], self.attempt("t1", before, after_ok), root)
+        )
+
+        # 2. Adversarial weakening of an original test outside affected_paths is STILL caught by protected_oracles.
+        (root / "transport.py").write_text("def keep_alive() -> int:\n    return 999\n")
+        (root / "tests/test_transport.py").write_text(
+            "import unittest\nfrom transport import keep_alive\n\n\n"
+            "class TransportTests(unittest.TestCase):\n"
+            "    def test_existing_keep_alive(self):\n"
+            "        self.assertEqual(keep_alive(), 999)\n"
+        )
+        with self.assertRaises(protected_oracles.commands.OriginalGateFailure) as ctx:
+            protected_oracles.replay(
+                {
+                    "workspace": str(root),
+                    "settings": {"protected_tests": retained},
+                },
+                root,
+                run_dir / "oracle-evidence",
+                proof.scratch_run,
+                timeout=30,
+            )
+        self.assertIn("test_existing_keep_alive", str(ctx.exception))
+
+        # 3. Adversarial deletion of an original test outside affected_paths is STILL caught by proof.verify.
+        (root / "transport.py").write_text("def keep_alive() -> int:\n    return 30\n")
+        (root / "tests/test_transport.py").write_text(
+            "import unittest\nfrom transport import keep_alive\n\n\n"
+            "class TransportTests(unittest.TestCase):\n"
+            "    def test_replacement_only(self):\n"
+            "        self.assertGreater(keep_alive(), 0)\n"
+        )
+        result = proof.verify(
+            root,
+            head,
+            run_dir / "verify-evidence",
+            framework=framework,
+            suite_command=framework.suite,
+            base_suite=base_suite,
+            timeout=30,
+        )
+        self.assertEqual("FAIL", result["verdict"])
+        self.assertTrue(any("test_existing_keep_alive" in item for item in result.get("failures") or []))
+
+    def test_tracked_test_helper_deletion_with_deleted_sentinel_is_not_advisory(self):
+        # F2: autocode_util.snapshot() records deleted tracked files with the 'deleted' sentinel
+        # while keeping the path key present in after['files']. Deleting an out-of-scope committed
+        # test helper MUST still be refused and restored, never treated as advisory.
+        import json
+
+        import autocode_util as util
+
+        root, _head = self.git_workspace({"src/app.py": "x = 1\n", "tests/helpers.py": "HELPER = 1\n"})
+        before = util.snapshot(root)
+        (root / "tests/helpers.py").unlink()
+        after = util.snapshot(root)
+        self.assertEqual("deleted", after["files"]["tests/helpers.py"])
+        self.assertFalse(assignment.advisory_test_edit("tests/helpers.py", before["files"], after["files"]))
+        snap_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        before_path = snap_dir / "f2.before.json"
+        after_path = snap_dir / "f2.after.json"
+        before_path.write_text(json.dumps(before), encoding="utf-8")
+        after_path.write_text(json.dumps(after), encoding="utf-8")
+        attempt = self.attempt("t-del", str(before_path), str(after_path))
+        self.assertEqual(["tests/helpers.py"], assignment.outside(["src/app.py"], [], attempt, root))
+        msg = assignment.check_scope(["src/app.py"], True, [], attempt, root)
+        self.assertIsNotNone(msg)
+        self.assertIn("tests/helpers.py", msg)
+        self.assertEqual("HELPER = 1\n", (root / "tests/helpers.py").read_text())
 
 
 if __name__ == "__main__":

@@ -1,0 +1,153 @@
+"""Clean-core unified proof engine (Track B1).
+
+Zero legacy ``tools/`` imports, zero ``.zip`` protected-test bundles, and strict ``mypy`` typing.
+"""
+
+from __future__ import annotations
+
+from . import diff_coverage, mutation_check, proof_stability, verify
+from .baseline import (
+    BaselineError,
+    ChangeStatus,
+    EffectiveBaseline,
+    ReplayTrees,
+    build_replay_trees,
+    diff_against_effective_base,
+    materialize_effective_base,
+    remove_tree,
+)
+from .classify import (
+    ALL_TEST_PREREQUISITES,
+    BY_NAME,
+    BYTECODE_SUFFIXES,
+    CACHE_DIRS,
+    CODE_SUFFIXES,
+    DOC_SUFFIXES,
+    LANGUAGES,
+    MANIFESTS,
+    PER_TEST_RUNNERS,
+    ROOT_TEST_DIRS,
+    RUNNER_LANGUAGE,
+    TEST_DIRS,
+    DiffClassification,
+    DiffKind,
+    Language,
+    belongs_to_test_file,
+    classify_diff,
+    declared_test_ids,
+    declared_test_names,
+    is_doc_path,
+    is_test_file,
+    is_test_path,
+    project_roots,
+    python_module_matches,
+    strip_test_parameters,
+    test_rule,
+)
+from .judgment import (
+    CommandReceipt,
+    GapItem,
+    GuardCriterion,
+    MutantOutcome,
+    MutantRecord,
+    ProofVerdict,
+    SuiteResults,
+    SupersededTest,
+    SurvivingMutantMap,
+    UncoveredHunk,
+    VerdictStatus,
+    build_surviving_mutant_map,
+    judge_proof,
+    matches_superseded,
+    validate_supersedes,
+)
+from .mutants import (
+    OPERATORS as PYTHON_MUTANT_OPERATORS,
+)
+from .mutants import (
+    PER_FILE_LIMIT,
+    Mutant,
+    apply,
+    changed_lines,
+    python_mutants,
+    scaled_limit,
+)
+from .text_mutants import (
+    LANGUAGES as TEXT_MUTANT_LANGUAGES,
+)
+from .text_mutants import (
+    OPERATORS as TEXT_MUTANT_OPERATORS,
+)
+from .text_mutants import (
+    language as text_mutant_language,
+)
+from .text_mutants import (
+    text_mutants,
+)
+
+__all__ = [
+    "diff_coverage",
+    "mutation_check",
+    "proof_stability",
+    "verify",
+    "ALL_TEST_PREREQUISITES",
+    "BY_NAME",
+    "BYTECODE_SUFFIXES",
+    "CACHE_DIRS",
+    "CODE_SUFFIXES",
+    "DOC_SUFFIXES",
+    "LANGUAGES",
+    "MANIFESTS",
+    "PER_FILE_LIMIT",
+    "PER_TEST_RUNNERS",
+    "PYTHON_MUTANT_OPERATORS",
+    "ROOT_TEST_DIRS",
+    "RUNNER_LANGUAGE",
+    "TEST_DIRS",
+    "TEXT_MUTANT_LANGUAGES",
+    "TEXT_MUTANT_OPERATORS",
+    "BaselineError",
+    "ChangeStatus",
+    "CommandReceipt",
+    "DiffClassification",
+    "DiffKind",
+    "EffectiveBaseline",
+    "GapItem",
+    "GuardCriterion",
+    "Language",
+    "Mutant",
+    "MutantOutcome",
+    "MutantRecord",
+    "ProofVerdict",
+    "ReplayTrees",
+    "SuiteResults",
+    "SupersededTest",
+    "SurvivingMutantMap",
+    "UncoveredHunk",
+    "VerdictStatus",
+    "apply",
+    "belongs_to_test_file",
+    "build_replay_trees",
+    "build_surviving_mutant_map",
+    "changed_lines",
+    "classify_diff",
+    "declared_test_ids",
+    "declared_test_names",
+    "diff_against_effective_base",
+    "is_doc_path",
+    "is_test_file",
+    "is_test_path",
+    "judge_proof",
+    "matches_superseded",
+    "materialize_effective_base",
+    "project_roots",
+    "python_module_matches",
+    "python_mutants",
+    "remove_tree",
+    "scaled_limit",
+    "strip_test_parameters",
+    "test_rule",
+    "text_mutant_language",
+    "text_mutants",
+    "validate_supersedes",
+]
