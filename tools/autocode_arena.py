@@ -748,10 +748,16 @@ def _coerce_candidate_entrypoint(raw: Any) -> tuple[str, ...] | None:
     if raw is None:
         return None
     if isinstance(raw, str):
-        return (raw,) if raw.strip() else None
-    if isinstance(raw, (list, tuple)) and raw:
+        if not raw.strip():
+            raise ArenaError("--candidate-entrypoint must not be empty")
+        return (raw,)
+    if isinstance(raw, (list, tuple)):
+        if not raw:
+            return None
         tokens = tuple(str(tok) for tok in raw if str(tok).strip())
-        return tokens or None
+        if not tokens:
+            raise ArenaError("--candidate-entrypoint must not be empty")
+        return tokens
     return None
 
 

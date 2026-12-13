@@ -277,6 +277,18 @@ def _redact_concerns(concerns: tuple[ReviewConcern, ...], *, env: Mapping[str, s
     )
 
 
+def _redact_repair_feedback_json(raw: str, *, env: Mapping[str, str]) -> str:
+    if not raw:
+        return ""
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return redact_secrets(raw, env=env)
+    if isinstance(parsed, (list, dict)):
+        return json.dumps(_redact_nested(parsed, env=env))
+    return redact_secrets(raw, env=env)
+
+
 class StateStore:
     """Single durable transition owner for ``run_dir/state.json`` and ``run_dir/events.jsonl``."""
 
@@ -309,10 +321,8 @@ class StateStore:
                 **{
                     **{k: getattr(state, k) for k in RunState.__slots__},
                     "task": redact_secrets(state.task, env=os.environ) if state.task else "",
-                    "pending_repair_feedback": (
-                        redact_secrets(state.pending_repair_feedback, env=os.environ)
-                        if state.pending_repair_feedback
-                        else ""
+                    "pending_repair_feedback": _redact_repair_feedback_json(
+                        state.pending_repair_feedback, env=os.environ
                     ),
                     "pending_questions": tuple(redact_secrets(q, env=os.environ) for q in state.pending_questions),
                     "open_review_concerns": _redact_concerns(state.open_review_concerns, env=os.environ),

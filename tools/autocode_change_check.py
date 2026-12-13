@@ -500,7 +500,9 @@ def check(
     evidence.mkdir(parents=True, exist_ok=False)
     change = {
         "base": base_commit,
-        "snapshot": first["tree"],
+        "snapshot": first["tree"] if changes else (initial_index_sig or first["tree"]),
+        "snapshot_kind": "working_tree" if changes else "staged_index",
+        **({"index_signature": initial_index_sig} if initial_index_sig is not None else {}),
         "files": report_text.files(effective_changes, first["untracked"]),
         "check_id": evidence.name,
     }

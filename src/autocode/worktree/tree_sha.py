@@ -349,10 +349,12 @@ def stage_verified_snapshot_tree(
                         if ptr_proc.returncode == 0 and ptr_proc.stdout.startswith(
                             b"version https://git-lfs.github.com/spec/v1\n"
                         ):
+                            ptr_lines = ptr_proc.stdout.splitlines()
+                            oid_lines = [ln for ln in ptr_lines if ln.startswith(b"oid ")]
+                            size_lines = [ln for ln in ptr_lines if ln.startswith(b"size ")]
                             expected_oid_line = f"oid sha256:{actual_digest}".encode("ascii")
                             expected_size_line = f"size {len(raw_bytes)}".encode("ascii")
-                            ptr_lines = set(ptr_proc.stdout.splitlines())
-                            if expected_oid_line in ptr_lines and expected_size_line in ptr_lines:
+                            if oid_lines == [expected_oid_line] and size_lines == [expected_size_line]:
                                 reused_oid = base_oid
         if reused_oid is not None:
             blob_sha = reused_oid

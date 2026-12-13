@@ -30,6 +30,7 @@ from typing import Any, Literal
 
 import psutil
 
+from autocode.providers import redact_secrets
 from autocode.worktree.tree_sha import snapshot_source_tree
 
 ReconcileAction = Literal["consume_report", "resume_verify", "retry_stage"]
@@ -347,8 +348,9 @@ def _stop_request_path(run_dir: Path) -> Path:
 
 
 def request_stop(run_dir: Path, detail: str = "Stopped by user.") -> dict[str, Any]:
-    """Record a durable cooperative stop request for a live run."""
-    payload: dict[str, Any] = {"detail": str(detail or "Stopped by user."), "requested_at": time.time()}
+    """Record a durable cooperative stop request for a live run (redacting any secret values)."""
+    cleaned_detail = redact_secrets(str(detail or "Stopped by user."), env=os.environ)
+    payload: dict[str, Any] = {"detail": cleaned_detail, "requested_at": time.time()}
     _atomic_write_json(_stop_request_path(run_dir), payload)
     return payload
 

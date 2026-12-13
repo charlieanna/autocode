@@ -395,7 +395,7 @@ TOOLS: tuple[dict[str, Any], ...] = (
                 },
                 "plan": {
                     "type": "string",
-                    "description": "Path to an accepted plan run directory (or exported plan file): honors "
+                    "description": "Path to an accepted plan run directory (or its state.json): honors "
                     "approved supersedes and guard: criteria and shares the plan with the reviewer.",
                 },
                 "wait_seconds": _WAIT,

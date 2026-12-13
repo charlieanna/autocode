@@ -1456,6 +1456,9 @@ class VerifyPlanAndFileTypeTests(unittest.TestCase):
         self.assertFalse(rep_mm["nothing_to_check"])
         self.assertGreaterEqual(rep_mm["defects"], 1)
         self.assertIn("tracked.txt", rep_mm["changed_files"])
+        self.assertEqual("staged_index", rep_mm["change"].get("snapshot_kind"))
+        self.assertTrue(rep_mm["change"].get("index_signature"))
+        self.assertEqual(rep_mm["change"]["index_signature"], rep_mm["change"]["snapshot"])
         self.assertTrue(any("git show :tracked.txt" in f for f in rep_mm["other_failures"]), rep_mm)
 
         # 2. Index-only `git rm --cached other.txt` with file still on disk matching base_commit -> must ALSO fail closed!

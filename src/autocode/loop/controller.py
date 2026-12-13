@@ -64,6 +64,7 @@ from autocode.providers import (
     choose_quota_failover,
     independence_clash,
     is_auth_failure,
+    redact_secrets,
     vendor_for_route,
 )
 from autocode.worktree import (
@@ -445,6 +446,140 @@ def _blank_unused_go_imports(tree: Path, modified_rel_files: Sequence[str], buil
     return changed
 
 
+def _sync_guard_worktree_tree_and_index(ws: Path, cand_wt: Path) -> bool:
+    """Mirror live files, deletions, and exact Git index from ``ws`` into detached worktree ``cand_wt``."""
+    ws_root = ws.resolve()
+    cand_root = cand_wt.resolve()
+    live_proc = run_git(ws_root, ("ls-files", "-z", "--cached", "--others", "--exclude-standard"), check=False)
+    cand_proc = run_git(cand_root, ("ls-files", "-z", "--cached"), check=False)
+    stage_proc = run_git(ws_root, ("ls-files", "--stage", "-z"), check=False)
+    if live_proc.returncode != 0 or cand_proc.returncode != 0 or stage_proc.returncode != 0:
+        return False
+    live_paths = {
+        os.fsdecode(raw)
+        for raw in live_proc.stdout.split(b"\0")
+        if raw and PurePosixPath(os.fsdecode(raw)).parts[0] not in (".git", ".autocode")
+    }
+    cand_paths = {
+        os.fsdecode(raw)
+        for raw in cand_proc.stdout.split(b"\0")
+        if raw and PurePosixPath(os.fsdecode(raw)).parts[0] not in (".git", ".autocode")
+    }
+    for rel in sorted(cand_paths - live_paths):
+        dst = cand_root / rel
+        if dst.is_symlink() or dst.is_file():
+            dst.unlink()
+        elif dst.is_dir():
+            shutil.rmtree(dst)
+    for rel in sorted(live_paths):
+        src = ws_root / rel
+        dst = cand_root / rel
+        if not src.exists() and not src.is_symlink():
+            if dst.is_symlink() or dst.is_file():
+                dst.unlink()
+            elif dst.is_dir():
+                shutil.rmtree(dst)
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if src.is_symlink():
+            if dst.is_symlink() or dst.is_file():
+                dst.unlink()
+            elif dst.is_dir():
+                shutil.rmtree(dst)
+            resolved = src.resolve()
+            if resolved.is_relative_to(ws_root):
+                rel_ws = resolved.relative_to(ws_root)
+                if not (rel_ws.parts and rel_ws.parts[0] in (".venv", "venv", "node_modules", ".git", ".autocode")):
+                    dst.symlink_to(os.path.relpath(cand_root / rel_ws, start=dst.parent))
+        elif src.is_file():
+            if dst.is_symlink() or dst.is_dir():
+                if dst.is_symlink():
+                    dst.unlink()
+                else:
+                    shutil.rmtree(dst)
+            shutil.copy2(src, dst)
+    if run_git(cand_root, ("read-tree", "--empty"), check=False).returncode != 0:
+        return False
+    entries = [
+        raw
+        for raw in stage_proc.stdout.split(b"\0")
+        if raw and PurePosixPath(os.fsdecode(raw.partition(b"\t")[2])).parts[0] not in (".git", ".autocode")
+    ]
+    if entries:
+        upd = run_git(
+            cand_root,
+            ("update-index", "-z", "--index-info"),
+            input_bytes=b"\0".join(entries) + b"\0",
+            check=False,
+        )
+        if upd.returncode != 0:
+            return False
+        run_git(cand_root, ("update-index", "-q", "--ignore-submodules", "--refresh"), check=False)
+    return True
+
+
+def _link_clean_guard_deps(dep_sources: Path | Sequence[Path], tree: Path) -> None:
+    src_list = [Path(dep_sources)] if isinstance(dep_sources, (str, Path)) else [Path(p) for p in dep_sources]
+    for dep_root in src_list:
+        resolved_root = dep_root.resolve()
+        for name in (".venv", "venv", "node_modules"):
+            src = resolved_root / name
+            dst = tree / name
+            if src.is_dir() and not src.is_symlink() and not dst.exists() and not dst.is_symlink():
+                dst.symlink_to(src)
+
+
+def _run_guard_commands_in_git_worktrees(
+    ws: Path,
+    base_commit: str,
+    guard_commands: Sequence[tuple[int, str]],
+    *,
+    dep_sources: Path | Sequence[Path],
+    ev_dir: Path,
+    timeout_seconds: float,
+) -> dict[str, tuple[CommandReceipt, CommandReceipt]]:
+    """Run command guards in isolated detached Git worktrees so Git-aware guards see real base & staged candidate state."""
+    receipts: dict[str, tuple[CommandReceipt, CommandReceipt]] = {}
+    if not guard_commands:
+        return receipts
+    with tempfile.TemporaryDirectory(prefix="autocode-clean-guards-") as td:
+        tmp_dir = Path(td)
+        base_wt = tmp_dir / "base"
+        cand_wt = tmp_dir / "candidate"
+        base_ok = run_git(ws, ("worktree", "add", "--detach", "--quiet", str(base_wt), base_commit), check=False)
+        cand_ok = False
+        try:
+            if base_ok.returncode != 0:
+                for _g_idx, cmd in guard_commands:
+                    err = CommandReceipt(command=cmd, exit_code=1, tail="failed to prepare base git worktree")
+                    receipts[cmd] = (err, err)
+                return receipts
+            c_add = run_git(ws, ("worktree", "add", "--detach", "--quiet", str(cand_wt), "HEAD"), check=False)
+            if c_add.returncode != 0:
+                for _g_idx, cmd in guard_commands:
+                    err = CommandReceipt(command=cmd, exit_code=1, tail="failed to prepare candidate git worktree")
+                    receipts[cmd] = (err, err)
+                return receipts
+            cand_ok = True
+            if not _sync_guard_worktree_tree_and_index(ws, cand_wt):
+                for _g_idx, cmd in guard_commands:
+                    err = CommandReceipt(command=cmd, exit_code=1, tail="failed to sync candidate git worktree index")
+                    receipts[cmd] = (err, err)
+                return receipts
+            _link_clean_guard_deps(dep_sources, base_wt)
+            _link_clean_guard_deps(dep_sources, cand_wt)
+            for g_idx, cmd in guard_commands:
+                b_raw = verify.run_command(cmd, base_wt, ev_dir / f"guard-base-{g_idx}.log", timeout=timeout_seconds)
+                c_raw = verify.run_command(cmd, cand_wt, ev_dir / f"guard-cand-{g_idx}.log", timeout=timeout_seconds)
+                receipts[cmd] = (_to_command_receipt(b_raw, cmd), _to_command_receipt(c_raw, cmd))
+        finally:
+            if cand_ok:
+                run_git(ws, ("worktree", "remove", "--force", str(cand_wt)), check=False)
+            if base_ok.returncode == 0:
+                run_git(ws, ("worktree", "remove", "--force", str(base_wt)), check=False)
+    return receipts
+
+
 def run_unified_proof(
     *,
     workspace: Path,
@@ -538,19 +673,17 @@ def run_unified_proof(
         coverage_status = "skipped_no_product_diff" if not diff_cls.product_files else "not_run"
         mutation_status = "skipped_no_product_diff" if not diff_cls.product_files else "not_run"
 
-        # Run explicit guard shell commands across effective_base and candidate.
-        for g_idx, g in enumerate(plan.guards):
-            if g.command:
-                b_raw = verify.run_command(
-                    g.command, replays.effective_base, ev_dir / f"guard-base-{g_idx}.log", timeout=timeout_seconds
-                )
-                c_raw = verify.run_command(
-                    g.command, replays.candidate, ev_dir / f"guard-cand-{g_idx}.log", timeout=timeout_seconds
-                )
-                guard_cmd_receipts[g.command] = (
-                    _to_command_receipt(b_raw, g.command),
-                    _to_command_receipt(c_raw, g.command),
-                )
+        # Run explicit guard shell commands inside isolated detached Git worktrees (so Git-aware guards work).
+        cmd_guards = [(g_idx, g.command) for g_idx, g in enumerate(plan.guards) if g.command]
+        if cmd_guards:
+            guard_cmd_receipts = _run_guard_commands_in_git_worktrees(
+                ws,
+                effective_base.base_commit,
+                cmd_guards,
+                dep_sources=dep_sources,
+                ev_dir=ev_dir,
+                timeout_seconds=timeout_seconds,
+            )
 
         named_test_guards = any(g.test_name is not None for g in plan.guards)
         docs_cmd_only_guards = diff_cls.kind == "docs_only" and not named_test_guards
@@ -1795,16 +1928,17 @@ class LoopController:
                 )
 
             next_round = cur.repair_round + 1
+            safe_repair_items = [redact_secrets(str(item), env=os.environ) for item in repair_items]
             cur = self.store.save(
                 _with_state(
                     cur,
                     status="RUNNING",
                     phase="BUILDING",
                     repair_round=next_round,
-                    pending_repair_feedback=json.dumps(repair_items),
+                    pending_repair_feedback=json.dumps(safe_repair_items),
                 ),
                 event="repair_round_started",
-                detail={"round": next_round, "source": repair_source, "items": list(repair_items)},
+                detail={"round": next_round, "source": repair_source, "items": safe_repair_items},
             )
             repair_prompt = build_builder_prompt(
                 cur.task,
