@@ -350,8 +350,9 @@ TOOLS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "autocode_verify",
-        "description": "Check a change already made in the workspace, with no plan and no run: everything that "
-        "differs from base (default HEAD), uncommitted and untracked files included. It runs the project's tests on "
+        "description": "Check a change already made in the workspace, optionally bound to an accepted plan "
+        "(or with no plan and no run): everything that differs from base (default HEAD), uncommitted and untracked "
+        "files included. It runs the project's tests on "
         "the base and on the change in scratch copies, then has another vendor's model review the diff, and changes "
         "nothing but its evidence. It works in the background: the call returns its check id with working true; "
         "call again with that check (and wait_seconds) until working is false. Then report holds the tests the "

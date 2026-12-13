@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import posixpath
 import re
 import shutil
 import tempfile
@@ -446,15 +447,132 @@ def _blank_unused_go_imports(tree: Path, modified_rel_files: Sequence[str], buil
     return changed
 
 
+def _raw_guard_link_touches_dep_or_escapes(rel: str, raw_target: str) -> bool:
+    if not raw_target or "\0" in raw_target or os.path.isabs(raw_target):
+        return True
+    rel_parts = PurePosixPath(rel).parts
+    if not rel_parts or rel_parts[0] in (".git", ".autocode", ".venv", "venv", "node_modules") or ".." in rel_parts:
+        return True
+    stack: list[str] = list(rel_parts[:-1])
+    for part in raw_target.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not stack:
+                return True
+            stack.pop()
+        else:
+            stack.append(part)
+        if stack and stack[0] in (".git", ".autocode", ".venv", "venv", "node_modules"):
+            return True
+    return not stack
+
+
+def _ensure_clean_real_parent_dirs(root: Path, dst: Path) -> None:
+    cur = root
+    for part in dst.parent.relative_to(root).parts:
+        cur = cur / part
+        if cur.is_symlink() or cur.is_file():
+            cur.unlink()
+        cur.mkdir(exist_ok=True)
+
+
+def _sanitize_clean_symlinks(ws: Path, tree: Path, *, skip_dep_roots: bool = False) -> None:
+    ws_root = ws.resolve()
+    root = tree.resolve()
+    dep_roots = frozenset({".venv", "venv", "node_modules"})
+    for cur_dir, dirnames, filenames in os.walk(root, followlinks=False):
+        cur_path = Path(cur_dir)
+        is_root = cur_path == root
+        skip_dirs = (
+            {".git"} | ({".autocode"} if is_root else set()) | (dep_roots if (skip_dep_roots and is_root) else set())
+        )
+        dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+        for name in [*dirnames, *filenames]:
+            if skip_dep_roots and is_root and name in dep_roots:
+                continue
+            item = cur_path / name
+            if not item.is_symlink():
+                continue
+            rel_item = item.relative_to(root).as_posix()
+            try:
+                raw_target = os.readlink(item)
+            except OSError:
+                item.unlink()
+                continue
+            try:
+                resolved = item.resolve()
+            except (OSError, RuntimeError):
+                item.unlink()
+                continue
+            if not os.path.isabs(raw_target):
+                if _raw_guard_link_touches_dep_or_escapes(rel_item, raw_target):
+                    item.unlink()
+                    continue
+                if resolved.is_relative_to(root):
+                    rel_r = resolved.relative_to(root)
+                    if rel_r.parts and rel_r.parts[0] in dep_roots:
+                        item.unlink()
+                    continue
+                item.unlink()
+                continue
+            item.unlink()
+            if resolved.is_relative_to(ws_root):
+                rel_ws = resolved.relative_to(ws_root)
+                if not (rel_ws.parts and rel_ws.parts[0] in (".venv", "venv", "node_modules", ".git", ".autocode")):
+                    item.symlink_to(os.path.relpath(root / rel_ws, start=item.parent))
+
+
+def _filter_clean_index_entries(source_cwd: Path) -> tuple[list[bytes], bool] | None:
+    stage_proc = run_git(source_cwd, ("ls-files", "--stage", "-z"), check=False)
+    if stage_proc.returncode != 0:
+        return None
+    kept: list[bytes] = []
+    dropped = False
+    for raw in stage_proc.stdout.split(b"\0"):
+        if not raw:
+            continue
+        meta_b, sep, path_b = raw.partition(b"\t")
+        if not sep:
+            return None
+        meta_parts = meta_b.decode("ascii", errors="replace").split(" ")
+        if len(meta_parts) != 3:
+            return None
+        mode, oid, _stage = meta_parts
+        rel = os.fsdecode(path_b)
+        parts = PurePosixPath(rel).parts
+        if not parts or parts[0] in (".git", ".autocode") or ".." in parts:
+            dropped = True
+            continue
+        if mode == "120000":
+            blob = run_git(source_cwd, ("cat-file", "blob", oid), check=False)
+            if blob.returncode != 0:
+                return None
+            if b"\0" in blob.stdout:
+                dropped = True
+                continue
+            raw_target = os.fsdecode(blob.stdout)
+            if _raw_guard_link_touches_dep_or_escapes(rel, raw_target):
+                dropped = True
+                continue
+            norm = posixpath.normpath(posixpath.join(posixpath.dirname(rel), raw_target))
+            n_parts = PurePosixPath(norm).parts
+            if not n_parts or n_parts[0] in (".git", ".autocode", ".venv", "venv", "node_modules") or ".." in n_parts:
+                dropped = True
+                continue
+        kept.append(raw)
+    return kept, dropped
+
+
 def _sync_guard_worktree_tree_and_index(ws: Path, cand_wt: Path) -> bool:
     """Mirror live files, deletions, and exact Git index from ``ws`` into detached worktree ``cand_wt``."""
     ws_root = ws.resolve()
     cand_root = cand_wt.resolve()
     live_proc = run_git(ws_root, ("ls-files", "-z", "--cached", "--others", "--exclude-standard"), check=False)
     cand_proc = run_git(cand_root, ("ls-files", "-z", "--cached"), check=False)
-    stage_proc = run_git(ws_root, ("ls-files", "--stage", "-z"), check=False)
-    if live_proc.returncode != 0 or cand_proc.returncode != 0 or stage_proc.returncode != 0:
+    if live_proc.returncode != 0 or cand_proc.returncode != 0:
         return False
+    _sanitize_clean_symlinks(ws_root, cand_root)
     live_paths = {
         os.fsdecode(raw)
         for raw in live_proc.stdout.split(b"\0")
@@ -480,17 +598,27 @@ def _sync_guard_worktree_tree_and_index(ws: Path, cand_wt: Path) -> bool:
             elif dst.is_dir():
                 shutil.rmtree(dst)
             continue
-        dst.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_clean_real_parent_dirs(cand_root, dst)
         if src.is_symlink():
             if dst.is_symlink() or dst.is_file():
                 dst.unlink()
             elif dst.is_dir():
                 shutil.rmtree(dst)
-            resolved = src.resolve()
+            try:
+                raw_target = os.readlink(src)
+                resolved = src.resolve()
+            except (OSError, RuntimeError):
+                continue
+            if not os.path.isabs(raw_target) and _raw_guard_link_touches_dep_or_escapes(rel, raw_target):
+                continue
             if resolved.is_relative_to(ws_root):
                 rel_ws = resolved.relative_to(ws_root)
                 if not (rel_ws.parts and rel_ws.parts[0] in (".venv", "venv", "node_modules", ".git", ".autocode")):
                     dst.symlink_to(os.path.relpath(cand_root / rel_ws, start=dst.parent))
+        elif src.is_dir():
+            if dst.is_symlink() or dst.is_file():
+                dst.unlink()
+            dst.mkdir(exist_ok=True)
         elif src.is_file():
             if dst.is_symlink() or dst.is_dir():
                 if dst.is_symlink():
@@ -498,13 +626,13 @@ def _sync_guard_worktree_tree_and_index(ws: Path, cand_wt: Path) -> bool:
                 else:
                     shutil.rmtree(dst)
             shutil.copy2(src, dst)
+    _sanitize_clean_symlinks(ws_root, cand_root)
+    filtered = _filter_clean_index_entries(ws_root)
+    if filtered is None:
+        return False
+    entries, _ = filtered
     if run_git(cand_root, ("read-tree", "--empty"), check=False).returncode != 0:
         return False
-    entries = [
-        raw
-        for raw in stage_proc.stdout.split(b"\0")
-        if raw and PurePosixPath(os.fsdecode(raw.partition(b"\t")[2])).parts[0] not in (".git", ".autocode")
-    ]
     if entries:
         upd = run_git(
             cand_root,
@@ -515,6 +643,40 @@ def _sync_guard_worktree_tree_and_index(ws: Path, cand_wt: Path) -> bool:
         if upd.returncode != 0:
             return False
         run_git(cand_root, ("update-index", "-q", "--ignore-submodules", "--refresh"), check=False)
+    return True
+
+
+def _apply_effective_base_files_to_worktree(ws: Path, base_wt: Path, effective_files: Mapping[str, bytes]) -> bool:
+    """Overlay pinned ``effective_base.files`` onto ``base_wt`` when ``base_patch`` altered the baseline."""
+    base_root = base_wt.resolve()
+    _sanitize_clean_symlinks(ws, base_root)
+    cur_proc = run_git(base_root, ("ls-files", "-z", "--cached"), check=False)
+    if cur_proc.returncode != 0:
+        return False
+    cur_paths = {
+        os.fsdecode(raw)
+        for raw in cur_proc.stdout.split(b"\0")
+        if raw and PurePosixPath(os.fsdecode(raw)).parts[0] not in (".git", ".autocode")
+    }
+    for rel in sorted(cur_paths - set(effective_files)):
+        dst = base_root / rel
+        if dst.is_symlink() or dst.is_file():
+            dst.unlink()
+        elif dst.is_dir():
+            shutil.rmtree(dst)
+    for rel, content in sorted(effective_files.items()):
+        parts = PurePosixPath(rel).parts
+        if not parts or parts[0] in (".git", ".autocode") or ".." in parts:
+            continue
+        dst = base_root / rel
+        _ensure_clean_real_parent_dirs(base_root, dst)
+        if dst.is_symlink() or dst.is_dir():
+            if dst.is_symlink():
+                dst.unlink()
+            else:
+                shutil.rmtree(dst)
+        dst.write_bytes(content)
+    _sanitize_clean_symlinks(ws, base_root)
     return True
 
 
@@ -534,6 +696,8 @@ def _run_guard_commands_in_git_worktrees(
     base_commit: str,
     guard_commands: Sequence[tuple[int, str]],
     *,
+    effective_base_files: Mapping[str, bytes] | None = None,
+    has_base_patch: bool = False,
     dep_sources: Path | Sequence[Path],
     ev_dir: Path,
     timeout_seconds: float,
@@ -554,6 +718,33 @@ def _run_guard_commands_in_git_worktrees(
                     err = CommandReceipt(command=cmd, exit_code=1, tail="failed to prepare base git worktree")
                     receipts[cmd] = (err, err)
                 return receipts
+            _sanitize_clean_symlinks(ws, base_wt)
+            filtered_base = _filter_clean_index_entries(base_wt)
+            if filtered_base is None:
+                for _g_idx, cmd in guard_commands:
+                    err = CommandReceipt(command=cmd, exit_code=1, tail="failed to sanitize base git worktree index")
+                    receipts[cmd] = (err, err)
+                return receipts
+            kept_base, dropped_base = filtered_base
+            if dropped_base:
+                if run_git(base_wt, ("read-tree", "--empty"), check=False).returncode != 0:
+                    return receipts
+                if kept_base:
+                    run_git(
+                        base_wt,
+                        ("update-index", "-z", "--index-info"),
+                        input_bytes=b"\0".join(kept_base) + b"\0",
+                        check=False,
+                    )
+            if (
+                has_base_patch
+                and effective_base_files is not None
+                and not _apply_effective_base_files_to_worktree(ws, base_wt, effective_base_files)
+            ):
+                for _g_idx, cmd in guard_commands:
+                    err = CommandReceipt(command=cmd, exit_code=1, tail="failed to apply effective base patch")
+                    receipts[cmd] = (err, err)
+                return receipts
             c_add = run_git(ws, ("worktree", "add", "--detach", "--quiet", str(cand_wt), "HEAD"), check=False)
             if c_add.returncode != 0:
                 for _g_idx, cmd in guard_commands:
@@ -568,6 +759,8 @@ def _run_guard_commands_in_git_worktrees(
                 return receipts
             _link_clean_guard_deps(dep_sources, base_wt)
             _link_clean_guard_deps(dep_sources, cand_wt)
+            _sanitize_clean_symlinks(ws, base_wt, skip_dep_roots=True)
+            _sanitize_clean_symlinks(ws, cand_wt, skip_dep_roots=True)
             for g_idx, cmd in guard_commands:
                 b_raw = verify.run_command(cmd, base_wt, ev_dir / f"guard-base-{g_idx}.log", timeout=timeout_seconds)
                 c_raw = verify.run_command(cmd, cand_wt, ev_dir / f"guard-cand-{g_idx}.log", timeout=timeout_seconds)
@@ -617,13 +810,33 @@ def run_unified_proof(
             base_patch=base_patch,
             base_patch_sha256=base_patch_sha256,
         )
-        changes = diff_against_effective_base(effective_base, ws)
+        changes = dict(diff_against_effective_base(effective_base, ws))
         # Compute ONE authoritative unified diff against effective_base (aligning coverage, mutation & QA!).
         diff_summary = diff_directory_against_workspace(
             effective_base.base_tree,
             ws,
             base_commit_label=resolved_base,
         )
+        has_plan_guards = bool(plan.guards or plan.guard_only)
+        if not changes and has_plan_guards:
+            staged_proc = run_git(
+                ws, ("diff", "--cached", "--name-status", "--no-renames", "-z", effective_base.base_commit), check=False
+            )
+            if staged_proc.returncode == 0 and staged_proc.stdout:
+                tokens = staged_proc.stdout.split(b"\0")
+                s_idx = 0
+                while s_idx + 1 < len(tokens):
+                    code_b, path_b = tokens[s_idx], tokens[s_idx + 1]
+                    s_idx += 2
+                    if code_b and path_b:
+                        rel_s = os.fsdecode(path_b)
+                        code_s = code_b.decode("ascii", errors="replace")[:1]
+                        if code_s == "A":
+                            changes[rel_s] = "added"
+                        elif code_s == "D":
+                            changes[rel_s] = "deleted"
+                        else:
+                            changes[rel_s] = "modified"
         diff_cls = classify_diff(changes, roots=effective_base.roots)
 
         candidate_blobs: dict[str, bytes] = {}
@@ -632,7 +845,6 @@ def run_unified_proof(
             if p.is_file() and not p.is_symlink():
                 candidate_blobs[rel] = p.read_bytes()
 
-        has_plan_guards = bool(plan.guards or plan.guard_only)
         if diff_cls.kind == "empty" or (diff_cls.kind == "docs_only" and not has_plan_guards):
             verdict = judge_proof(
                 changes=changes,
@@ -680,6 +892,8 @@ def run_unified_proof(
                 ws,
                 effective_base.base_commit,
                 cmd_guards,
+                effective_base_files=effective_base.files,
+                has_base_patch=bool(base_patch),
                 dep_sources=dep_sources,
                 ev_dir=ev_dir,
                 timeout_seconds=timeout_seconds,
@@ -1944,7 +2158,7 @@ class LoopController:
                 cur.task,
                 plan,
                 plan.milestones[-1],
-                repair_feedback=repair_items,
+                repair_feedback=safe_repair_items,
                 all_milestones=plan.milestones,
             )
             cur, _, fix_res = self._run_role(

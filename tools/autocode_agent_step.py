@@ -643,7 +643,10 @@ class AgentStep:
             if plan is not None:
                 if not isinstance(plan, (str, Path)) or not str(plan).strip():
                     raise StepError("plan must be a path to an accepted plan run directory or its state.json")
-                plan_args = ["--plan", str(Path(plan).expanduser().resolve())]
+                raw_plan = Path(plan).expanduser()
+                if raw_plan.is_symlink() or (raw_plan.parent != raw_plan and raw_plan.parent.is_symlink()):
+                    raise StepError(f"refusing symlinked plan path: {raw_plan}")
+                plan_args = ["--plan", str(raw_plan.resolve())]
             command = [*taskrun.AUTOCODE, "verify", "--workspace", str(self.workspace), "--json"]
             command += [*(("--base", base) if base else ()), *(("--producer", producer) if producer else ())]
             command += [] if review else ["--no-review"]

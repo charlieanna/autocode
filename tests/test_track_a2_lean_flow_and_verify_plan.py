@@ -540,6 +540,17 @@ class VerifyPlanAndFileTypeTests(unittest.TestCase):
         self.assertEqual(2, code_forged)
         self.assertIn("self-signed", json.loads(out_forged)["error"])
 
+        # Symlinked state.json, symlinked run dir, and symlinked parent/state.json MUST all be refused (exit 2).
+        sym_run = self.tmp / "sym-run"
+        sym_run.mkdir(parents=True, exist_ok=True)
+        (sym_run / "state.json").symlink_to(approved_run / "state.json")
+        sym_dir = self.tmp / "sym-dir"
+        sym_dir.symlink_to(approved_run, target_is_directory=True)
+        for sym_target in (sym_run / "state.json", sym_dir, sym_dir / "state.json"):
+            code_sym, out_sym, _ = _run_verify_cli(self.root, "--plan", str(sym_target), "--no-review", "--json")
+            self.assertEqual(2, code_sym)
+            self.assertIn("symlink", json.loads(out_sym)["error"].lower())
+
         # Unapproved deletion of another original test STILL fails even with --plan.
         (self.root / "tests" / "test_shipping.py").write_text(
             "import unittest\n\nfrom shipping import shipping_fee\n\n\n"

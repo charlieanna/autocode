@@ -1954,17 +1954,28 @@ class Tier1CCLIBoardMCPTests(unittest.TestCase):
                 self.assertEqual("User requested stop while running.", req["detail"])
                 secret_val = 'my"quoted\\secret_99'
                 with mock.patch.dict(os.environ, {"MY_QUOTED_SECRET": secret_val}):
+                    with mock.patch.object(ctrl_mod.time, "monotonic", side_effect=fast_mono):
+                        with self.assertRaises(lp.lease.LeaseConflictError):
+                            ctrl.stop(f"Stop {secret_val}")
+                    req_redacted = lease_mod.read_stop_request(live_run)
+                    self.assertIsNotNone(req_redacted)
+                    assert req_redacted is not None
+                    self.assertNotIn("quoted\\secret", req_redacted["detail"])
+                    self.assertIn("[REDACTED]", req_redacted["detail"])
                     store.save(
                         lp.RunState(
                             **{
                                 **{k: getattr(base_state, k) for k in lp.RunState.__slots__},
                                 "task": f"Fix {secret_val}",
+                                "pending_repair_feedback": json.dumps([{"summary": f"repair {secret_val}"}]),
                             }
                         ),
                         event="quoted_secret_test",
                         detail={"note": f"bad={secret_val}"},
                     )
-                self.assertNotIn("quoted\\secret", (live_run / "state.json").read_text(encoding="utf-8"))
+                state_raw = (live_run / "state.json").read_text(encoding="utf-8")
+                self.assertNotIn("quoted\\secret", state_raw)
+                self.assertIn("repair [REDACTED]", state_raw)
                 self.assertNotIn("quoted\\\\secret", (live_run / "events.jsonl").read_text(encoding="utf-8"))
                 self.assertIn("[REDACTED]", (live_run / "events.jsonl").read_text(encoding="utf-8"))
             finally:
@@ -2083,6 +2094,57 @@ class Tier1CCLIBoardMCPTests(unittest.TestCase):
                 plan=doc_plan,
             )
             self.assertEqual("PASS", doc_proof_ok.verdict.status)
+
+            # 9. Duplicate LFS oid/size lines are NOT reused as pointers; blank Arena entrypoint is refused.
+            dup_lfs_ptr = lfs_ptr + f"oid sha256:{_hashlib.sha256(raw_asset).hexdigest()}\n"
+            dup_repo = tmp / "dup_lfs_repo"
+            dup_base = _make_git_repo(dup_repo, {"asset.bin": dup_lfs_ptr, "app.py": "X = 1\n"})
+            dup_tw = wt.create_task_worktree(dup_repo, "dup-lfs-check", base_ref=dup_base)
+            (dup_tw.worktree_path / "asset.bin").write_bytes(raw_asset)
+            (dup_tw.worktree_path / "app.py").write_text("X = 2\n", encoding="utf-8")
+            dup_delivered = wt.deliver_to_branch(dup_tw, "update app with malformed dup lfs ptr")
+            dup_asset = wt.run_git(dup_repo, ("show", f"{dup_delivered.commit_sha}:asset.bin")).stdout
+            self.assertEqual(raw_asset, dup_asset)
+
+            import autocode_arena  # type: ignore[import-not-found]
+
+            with self.assertRaises(autocode_arena.ArenaError):
+                autocode_arena.resolve_autocode_command(REPO_ROOT, "   ")
+
+            # 10. Clean-core run_unified_proof applies base_patch, catches staged-only guard changes,
+            # and sanitizes escaping/ancestor symlinks without failing or escaping.
+            idx_repo = tmp / "idx_guard_repo"
+            idx_base = _make_git_repo(idx_repo, {"README.md": "# Title\nINIT\n"})
+            # Create an effective_base with base_patch setting MUST_KEEP in README.md, plus an index-only change.
+            (idx_repo / "README.md").write_text("# Title\nMUST_KEEP\n", encoding="utf-8")
+            base_patch_bytes = wt.run_git(idx_repo, ("diff", idx_base)).stdout
+            base_patch_sha = _hashlib.sha256(base_patch_bytes).hexdigest()
+            # Stage a broken README change in index only, and also stage an escaping symlink (mode 120000).
+            (idx_repo / "README.md").write_text("# Title\nSTAGED_ONLY\n", encoding="utf-8")
+            wt.run_git(idx_repo, ("add", "README.md"))
+            (idx_repo / "escape_link").symlink_to("/etc/passwd")
+            wt.run_git(idx_repo, ("add", "escape_link"))
+            (idx_repo / "escape_link").unlink()
+            # Keep working tree clean vs HEAD for README.md (index-only difference!).
+            (idx_repo / "README.md").write_text("# Title\nINIT\n", encoding="utf-8")
+            idx_proof_fail = lp.controller.run_unified_proof(
+                workspace=idx_repo,
+                base_commit=idx_base,
+                plan=doc_plan,
+                base_patch=base_patch_bytes,
+                base_patch_sha256=base_patch_sha,
+            )
+            self.assertEqual("FAIL", idx_proof_fail.verdict.status)
+            (idx_repo / "README.md").write_text("# Title\nMUST_KEEP\nUpdated\n", encoding="utf-8")
+            wt.run_git(idx_repo, ("add", "README.md"))
+            idx_proof_ok = lp.controller.run_unified_proof(
+                workspace=idx_repo,
+                base_commit=idx_base,
+                plan=doc_plan,
+                base_patch=base_patch_bytes,
+                base_patch_sha256=base_patch_sha,
+            )
+            self.assertEqual("PASS", idx_proof_ok.verdict.status)
 
 
 if __name__ == "__main__":

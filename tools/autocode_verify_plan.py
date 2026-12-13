@@ -161,6 +161,15 @@ def _replaced_matcher(entries: list[dict[str, Any]]):
     return matches_approved
 
 
+def _has_symlink_component(path: Path) -> bool:
+    """True if ``path`` or its immediate parent directory is a symlink (before resolving)."""
+    cur = path if path.is_absolute() else (Path.cwd() / path)
+    if cur.is_symlink():
+        return True
+    parent = cur.parent
+    return parent != cur and parent.is_symlink()
+
+
 def _from_run_state(state_path: Path) -> dict[str, Any]:
     if state_path.is_symlink() or state_path.parent.is_symlink():
         raise ValueError(f"refusing symlinked plan state path: {state_path}")
@@ -222,7 +231,7 @@ def _from_export_file(path: Path) -> dict[str, Any]:
 def load(plan_ref: str | Path) -> dict[str, Any]:
     """Load and validate an approved plan from a saved AutoCode run directory or its ``state.json``."""
     raw_path = Path(plan_ref).expanduser()
-    if raw_path.is_symlink():
+    if _has_symlink_component(raw_path):
         raise ValueError(f"refusing symlinked plan path: {raw_path}")
     path = raw_path.resolve()
     if path.is_dir():
