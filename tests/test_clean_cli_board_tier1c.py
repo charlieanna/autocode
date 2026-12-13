@@ -2259,12 +2259,13 @@ class Tier1CCLIBoardMCPTests(unittest.TestCase):
             )
             self.assertEqual("FAIL", ignored_fail.verdict.status)
 
-            # Run #21 P1: clean-core guard replay uses stage_verified_snapshot_tree() so LFS pointer reuse
-            # (with chmod +x) and absolute internal symlink target bytes match deliver_to_branch() identically!
+            # Run #21/#23 P1: clean-core guard replay & deliver_to_branch() both use stage_verified_snapshot_tree(ws_root),
+            # rejecting absolute internal symlinks before crediting proof or delivery, while relative symlinks + LFS
+            # pointer reuse (with chmod +x) + newly git-add -f ignored files stay in strict parity!
             lfs_guard_repo = tmp / "lfs_guard_parity_repo"
             lfs_guard_base = _make_git_repo(
                 lfs_guard_repo,
-                {"asset.bin": lfs_ptr, "target.txt": "ok\n", "app.py": "X = 1\n"},
+                {".gitignore": "new_ignored.txt\n", "asset.bin": lfs_ptr, "target.txt": "ok\n", "app.py": "X = 1\n"},
             )
             (lfs_guard_repo / "asset.bin").write_bytes(raw_asset)
             (lfs_guard_repo / "asset.bin").chmod(0o755)
@@ -2277,9 +2278,9 @@ class Tier1CCLIBoardMCPTests(unittest.TestCase):
                 milestones=(
                     lp.PlanMilestone(
                         id="M1",
-                        title="Keep LFS pointer and exact symlink target",
+                        title="Keep LFS pointer and contained relative symlink target",
                         description="Candidate guard index must match delivered tree",
-                        advisory_paths=("asset.bin", "internal", "app.py"),
+                        advisory_paths=("asset.bin", "internal", "app.py", "new_ignored.txt"),
                         acceptance_criteria=("AC1",),
                     ),
                 ),
@@ -2294,12 +2295,13 @@ class Tier1CCLIBoardMCPTests(unittest.TestCase):
                     ),
                 ),
             )
-            lfs_guard_proof = lp.controller.run_unified_proof(
-                workspace=lfs_guard_repo,
-                base_commit=lfs_guard_base,
-                plan=lfs_guard_plan,
-            )
-            self.assertEqual("PASS", lfs_guard_proof.verdict.status)
+            # Absolute internal symlink is refused with WorktreeError before crediting proof OR delivery.
+            with self.assertRaisesRegex(wt.WorktreeError, "refusing absolute symlink"):
+                lp.controller.run_unified_proof(
+                    workspace=lfs_guard_repo,
+                    base_commit=lfs_guard_base,
+                    plan=lfs_guard_plan,
+                )
             # Run #22 P1: build_replay_trees remaps newly added absolute internal symlinks to relative scratch links.
             proof_mod = importlib.import_module("autocode.proof")
             eb_replay = proof_mod.materialize_effective_base(lfs_guard_repo, lfs_guard_base, tmp / "replay_base_tmp")
@@ -2309,6 +2311,17 @@ class Tier1CCLIBoardMCPTests(unittest.TestCase):
                 candidate_workspace=lfs_guard_repo,
             )
             self.assertFalse(os.path.isabs(os.readlink(trees_replay.candidate / "internal")))
+            # Replacing with a relative symlink + newly force-added ignored file passes with exact parity!
+            (lfs_guard_repo / "internal").unlink()
+            (lfs_guard_repo / "internal").symlink_to("target.txt")
+            (lfs_guard_repo / "new_ignored.txt").write_text("FORCED\n", encoding="utf-8")
+            wt.run_git(lfs_guard_repo, ("add", "-f", "new_ignored.txt"))
+            lfs_guard_proof = lp.controller.run_unified_proof(
+                workspace=lfs_guard_repo,
+                base_commit=lfs_guard_base,
+                plan=lfs_guard_plan,
+            )
+            self.assertEqual("PASS", lfs_guard_proof.verdict.status)
 
 
 if __name__ == "__main__":

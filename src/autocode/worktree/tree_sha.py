@@ -312,7 +312,10 @@ def stage_verified_snapshot_tree(
         if entry.kind == "symlink":
             if not target.is_symlink():
                 raise WorktreeError(f"verified snapshot drifted during staging (expected symlink): {rel}")
-            raw_bytes = os.fsencode(os.readlink(target))
+            raw_link = os.readlink(target)
+            if os.path.isabs(raw_link):
+                raise WorktreeError(f"refusing absolute symlink in verified snapshot/delivery: {rel} -> {raw_link}")
+            raw_bytes = os.fsencode(raw_link)
             mode = "120000"
         else:
             if target.is_symlink() or not target.is_file():

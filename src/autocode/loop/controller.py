@@ -637,11 +637,11 @@ def _sync_guard_worktree_tree_and_index(
     if stage_working_tree:
         with tempfile.TemporaryDirectory(prefix="autocode-guard-stage-") as idx_td:
             idx_file = Path(idx_td) / "index"
-            snap = snapshot_source_tree(cand_root)
+            snap = snapshot_source_tree(ws_root)
             try:
                 tree_sha = stage_verified_snapshot_tree(
                     ws_root,
-                    cand_root,
+                    ws_root,
                     snap,
                     env={"GIT_INDEX_FILE": str(idx_file)},
                     preserve_gitlinks_from=base_commit,

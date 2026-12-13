@@ -1506,7 +1506,7 @@ class VerifyPlanAndFileTypeTests(unittest.TestCase):
         rep_suite_split = json.loads(out_suite_split)
         self.assertEqual(1, code_suite_split, rep_suite_split)
         self.assertEqual("working_tree", rep_suite_split["change"]["snapshot_kind"])
-        self.assertIsNotNone(rep_suite_split["test_command"])
+        self.assertTrue(str(rep_suite_split.get("test_command_source") or "").startswith("detected:"), rep_suite_split)
 
     def test_run_guard_commands_blocks_dep_parent_traversal_symlink_escape_in_base_and_candidate(self):
         """Run #13 P1-DEPENDENCY-LINK-CONTAINMENT: symlinks traversing `<dep_dir>/..` cannot escape via linked venv/ into live checkout."""
