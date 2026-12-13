@@ -501,7 +501,7 @@ def check(
     change = {
         "base": base_commit,
         "snapshot": first["tree"] if changes else (initial_index_sig or first["tree"]),
-        "snapshot_kind": "working_tree" if changes else "staged_index",
+        **({"snapshot_kind": "working_tree" if changes else "staged_index"} if effective_changes else {}),
         **({"index_signature": initial_index_sig} if initial_index_sig is not None else {}),
         "files": report_text.files(effective_changes, first["untracked"]),
         "check_id": evidence.name,
