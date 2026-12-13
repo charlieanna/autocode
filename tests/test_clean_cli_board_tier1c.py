@@ -2095,42 +2095,65 @@ class Tier1CCLIBoardMCPTests(unittest.TestCase):
             )
             self.assertEqual("PASS", doc_proof_ok.verdict.status)
 
-            # 9. Duplicate LFS oid/size lines are NOT reused as pointers; blank Arena entrypoint is refused.
-            dup_lfs_ptr = lfs_ptr + f"oid sha256:{_hashlib.sha256(raw_asset).hexdigest()}\n"
-            dup_repo = tmp / "dup_lfs_repo"
-            dup_base = _make_git_repo(dup_repo, {"asset.bin": dup_lfs_ptr, "app.py": "X = 1\n"})
-            dup_tw = wt.create_task_worktree(dup_repo, "dup-lfs-check", base_ref=dup_base)
-            (dup_tw.worktree_path / "asset.bin").write_bytes(raw_asset)
-            (dup_tw.worktree_path / "app.py").write_text("X = 2\n", encoding="utf-8")
-            dup_delivered = wt.deliver_to_branch(dup_tw, "update app with malformed dup lfs ptr")
-            dup_asset = wt.run_git(dup_repo, ("show", f"{dup_delivered.commit_sha}:asset.bin")).stdout
-            self.assertEqual(raw_asset, dup_asset)
+            # 9. Duplicate LFS oid or size lines are NOT reused as pointers; blank Arena entrypoint is refused.
+            for dup_extra in (
+                f"oid sha256:{_hashlib.sha256(raw_asset).hexdigest()}\n",
+                f"size {len(raw_asset)}\n",
+            ):
+                dup_lfs_ptr = lfs_ptr + dup_extra
+                dup_repo = tmp / f"dup_lfs_{'oid' if 'oid' in dup_extra else 'size'}"
+                dup_base = _make_git_repo(dup_repo, {"asset.bin": dup_lfs_ptr, "app.py": "X = 1\n"})
+                dup_tw = wt.create_task_worktree(dup_repo, "dup-lfs-check", base_ref=dup_base)
+                (dup_tw.worktree_path / "asset.bin").write_bytes(raw_asset)
+                (dup_tw.worktree_path / "app.py").write_text("X = 2\n", encoding="utf-8")
+                dup_delivered = wt.deliver_to_branch(dup_tw, "update app with malformed dup lfs ptr")
+                dup_asset = wt.run_git(dup_repo, ("show", f"{dup_delivered.commit_sha}:asset.bin")).stdout
+                self.assertEqual(raw_asset, dup_asset)
 
             import autocode_arena  # type: ignore[import-not-found]
 
             with self.assertRaises(autocode_arena.ArenaError):
                 autocode_arena.resolve_autocode_command(REPO_ROOT, "   ")
 
-            # 10. Clean-core run_unified_proof applies base_patch, catches staged-only guard changes,
-            # and sanitizes escaping/ancestor symlinks without failing or escaping.
+            # 10. Clean-core run_unified_proof applies base_patch to BOTH worktree & index (preserving exec bit +
+            # symlink filtering), catches staged-only guard changes against the pinned baseline, and runs Git-aware guards!
             idx_repo = tmp / "idx_guard_repo"
             idx_base = _make_git_repo(idx_repo, {"README.md": "# Title\nINIT\n"})
-            # Create an effective_base with base_patch setting MUST_KEEP in README.md, plus an index-only change.
+            # Create a base_patch that changes README.md to MUST_KEEP and adds an executable run.sh.
             (idx_repo / "README.md").write_text("# Title\nMUST_KEEP\n", encoding="utf-8")
-            base_patch_bytes = wt.run_git(idx_repo, ("diff", idx_base)).stdout
+            (idx_repo / "run.sh").write_text(
+                "#!/bin/sh\ntest -x run.sh && git show :README.md | grep -q MUST_KEEP\n", encoding="utf-8"
+            )
+            (idx_repo / "run.sh").chmod(0o755)
+            wt.run_git(idx_repo, ("add", "README.md", "run.sh"))
+            base_patch_bytes = wt.run_git(idx_repo, ("diff", "--cached", idx_base)).stdout
             base_patch_sha = _hashlib.sha256(base_patch_bytes).hexdigest()
-            # Stage a broken README change in index only, and also stage an escaping symlink (mode 120000).
-            (idx_repo / "README.md").write_text("# Title\nSTAGED_ONLY\n", encoding="utf-8")
+            # Candidate keeps disk matching base_patch README.md & run.sh, but stages stale INIT in index ONLY,
+            # plus an escaping symlink (mode 120000) in index that must be filtered cleanly.
+            (idx_repo / "README.md").write_text("# Title\nSTALE_INDEX\n", encoding="utf-8")
             wt.run_git(idx_repo, ("add", "README.md"))
             (idx_repo / "escape_link").symlink_to("/etc/passwd")
             wt.run_git(idx_repo, ("add", "escape_link"))
             (idx_repo / "escape_link").unlink()
-            # Keep working tree clean vs HEAD for README.md (index-only difference!).
-            (idx_repo / "README.md").write_text("# Title\nINIT\n", encoding="utf-8")
+            (idx_repo / "README.md").write_text("# Title\nMUST_KEEP\n", encoding="utf-8")
+            idx_plan = lp.CanonicalPlan(
+                revision=1,
+                summary="Git-aware staged + exec-bit guard check",
+                milestones=(
+                    lp.PlanMilestone(
+                        id="M1",
+                        title="Update README cleanly",
+                        description="Keep MUST_KEEP in staged index and run.sh executable",
+                        advisory_paths=("README.md",),
+                        acceptance_criteria=("AC1",),
+                    ),
+                ),
+                guards=(lp.GuardSpec(criterion_id="AC1", command="sh -c './run.sh'"),),
+            )
             idx_proof_fail = lp.controller.run_unified_proof(
                 workspace=idx_repo,
                 base_commit=idx_base,
-                plan=doc_plan,
+                plan=idx_plan,
                 base_patch=base_patch_bytes,
                 base_patch_sha256=base_patch_sha,
             )
@@ -2140,7 +2163,7 @@ class Tier1CCLIBoardMCPTests(unittest.TestCase):
             idx_proof_ok = lp.controller.run_unified_proof(
                 workspace=idx_repo,
                 base_commit=idx_base,
-                plan=doc_plan,
+                plan=idx_plan,
                 base_patch=base_patch_bytes,
                 base_patch_sha256=base_patch_sha,
             )

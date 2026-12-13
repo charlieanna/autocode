@@ -646,40 +646,6 @@ def _sync_guard_worktree_tree_and_index(ws: Path, cand_wt: Path) -> bool:
     return True
 
 
-def _apply_effective_base_files_to_worktree(ws: Path, base_wt: Path, effective_files: Mapping[str, bytes]) -> bool:
-    """Overlay pinned ``effective_base.files`` onto ``base_wt`` when ``base_patch`` altered the baseline."""
-    base_root = base_wt.resolve()
-    _sanitize_clean_symlinks(ws, base_root)
-    cur_proc = run_git(base_root, ("ls-files", "-z", "--cached"), check=False)
-    if cur_proc.returncode != 0:
-        return False
-    cur_paths = {
-        os.fsdecode(raw)
-        for raw in cur_proc.stdout.split(b"\0")
-        if raw and PurePosixPath(os.fsdecode(raw)).parts[0] not in (".git", ".autocode")
-    }
-    for rel in sorted(cur_paths - set(effective_files)):
-        dst = base_root / rel
-        if dst.is_symlink() or dst.is_file():
-            dst.unlink()
-        elif dst.is_dir():
-            shutil.rmtree(dst)
-    for rel, content in sorted(effective_files.items()):
-        parts = PurePosixPath(rel).parts
-        if not parts or parts[0] in (".git", ".autocode") or ".." in parts:
-            continue
-        dst = base_root / rel
-        _ensure_clean_real_parent_dirs(base_root, dst)
-        if dst.is_symlink() or dst.is_dir():
-            if dst.is_symlink():
-                dst.unlink()
-            else:
-                shutil.rmtree(dst)
-        dst.write_bytes(content)
-    _sanitize_clean_symlinks(ws, base_root)
-    return True
-
-
 def _link_clean_guard_deps(dep_sources: Path | Sequence[Path], tree: Path) -> None:
     src_list = [Path(dep_sources)] if isinstance(dep_sources, (str, Path)) else [Path(p) for p in dep_sources]
     for dep_root in src_list:
@@ -696,8 +662,7 @@ def _run_guard_commands_in_git_worktrees(
     base_commit: str,
     guard_commands: Sequence[tuple[int, str]],
     *,
-    effective_base_files: Mapping[str, bytes] | None = None,
-    has_base_patch: bool = False,
+    base_patch: bytes | None = None,
     dep_sources: Path | Sequence[Path],
     ev_dir: Path,
     timeout_seconds: float,
@@ -718,6 +683,18 @@ def _run_guard_commands_in_git_worktrees(
                     err = CommandReceipt(command=cmd, exit_code=1, tail="failed to prepare base git worktree")
                     receipts[cmd] = (err, err)
                 return receipts
+            if base_patch:
+                apply_proc = run_git(
+                    base_wt,
+                    ("apply", "--index", "--whitespace=nowarn", "-"),
+                    input_bytes=base_patch,
+                    check=False,
+                )
+                if apply_proc.returncode != 0:
+                    for _g_idx, cmd in guard_commands:
+                        err = CommandReceipt(command=cmd, exit_code=1, tail="failed to apply effective base patch")
+                        receipts[cmd] = (err, err)
+                    return receipts
             _sanitize_clean_symlinks(ws, base_wt)
             filtered_base = _filter_clean_index_entries(base_wt)
             if filtered_base is None:
@@ -728,23 +705,26 @@ def _run_guard_commands_in_git_worktrees(
             kept_base, dropped_base = filtered_base
             if dropped_base:
                 if run_git(base_wt, ("read-tree", "--empty"), check=False).returncode != 0:
+                    for _g_idx, cmd in guard_commands:
+                        err = CommandReceipt(
+                            command=cmd, exit_code=1, tail="failed to sanitize base git worktree index"
+                        )
+                        receipts[cmd] = (err, err)
                     return receipts
                 if kept_base:
-                    run_git(
+                    upd_base = run_git(
                         base_wt,
                         ("update-index", "-z", "--index-info"),
                         input_bytes=b"\0".join(kept_base) + b"\0",
                         check=False,
                     )
-            if (
-                has_base_patch
-                and effective_base_files is not None
-                and not _apply_effective_base_files_to_worktree(ws, base_wt, effective_base_files)
-            ):
-                for _g_idx, cmd in guard_commands:
-                    err = CommandReceipt(command=cmd, exit_code=1, tail="failed to apply effective base patch")
-                    receipts[cmd] = (err, err)
-                return receipts
+                    if upd_base.returncode != 0:
+                        for _g_idx, cmd in guard_commands:
+                            err = CommandReceipt(
+                                command=cmd, exit_code=1, tail="failed to sanitize base git worktree index"
+                            )
+                            receipts[cmd] = (err, err)
+                        return receipts
             c_add = run_git(ws, ("worktree", "add", "--detach", "--quiet", str(cand_wt), "HEAD"), check=False)
             if c_add.returncode != 0:
                 for _g_idx, cmd in guard_commands:
@@ -819,8 +799,30 @@ def run_unified_proof(
         )
         has_plan_guards = bool(plan.guards or plan.guard_only)
         if not changes and has_plan_guards:
+            base_tree_ref = effective_base.base_commit
+            if base_patch:
+                tmp_base_idx = work_scratch / f"base-idx-{attempt_id}"
+                idx_env = {"GIT_INDEX_FILE": str(tmp_base_idx)}
+                try:
+                    tmp_base_idx.unlink(missing_ok=True)
+                    if (
+                        run_git(ws, ("read-tree", effective_base.base_commit), env=idx_env, check=False).returncode == 0
+                        and run_git(
+                            ws,
+                            ("apply", "--cached", "--whitespace=nowarn", "-"),
+                            env=idx_env,
+                            input_bytes=base_patch,
+                            check=False,
+                        ).returncode
+                        == 0
+                    ):
+                        wt_proc = run_git(ws, ("write-tree",), env=idx_env, check=False)
+                        if wt_proc.returncode == 0 and wt_proc.stdout.strip():
+                            base_tree_ref = wt_proc.stdout.decode("ascii").strip()
+                finally:
+                    tmp_base_idx.unlink(missing_ok=True)
             staged_proc = run_git(
-                ws, ("diff", "--cached", "--name-status", "--no-renames", "-z", effective_base.base_commit), check=False
+                ws, ("diff", "--cached", "--name-status", "--no-renames", "-z", base_tree_ref), check=False
             )
             if staged_proc.returncode == 0 and staged_proc.stdout:
                 tokens = staged_proc.stdout.split(b"\0")
@@ -892,8 +894,7 @@ def run_unified_proof(
                 ws,
                 effective_base.base_commit,
                 cmd_guards,
-                effective_base_files=effective_base.files,
-                has_base_patch=bool(base_patch),
+                base_patch=base_patch,
                 dep_sources=dep_sources,
                 ev_dir=ev_dir,
                 timeout_seconds=timeout_seconds,
