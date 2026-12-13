@@ -639,6 +639,7 @@ def check(
                             all_guard_cmds,
                             timeout=timeout,
                             link_dependencies=(refused is None),
+                            stage_working_tree=bool(changes),
                         )
                         preserved = sorted(dict.fromkeys([*preserved, *cmd_preserved]))
                         missing_guards.extend(cmd_missing)

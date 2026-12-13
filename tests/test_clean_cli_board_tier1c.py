@@ -2300,6 +2300,15 @@ class Tier1CCLIBoardMCPTests(unittest.TestCase):
                 plan=lfs_guard_plan,
             )
             self.assertEqual("PASS", lfs_guard_proof.verdict.status)
+            # Run #22 P1: build_replay_trees remaps newly added absolute internal symlinks to relative scratch links.
+            proof_mod = importlib.import_module("autocode.proof")
+            eb_replay = proof_mod.materialize_effective_base(lfs_guard_repo, lfs_guard_base, tmp / "replay_base_tmp")
+            trees_replay = proof_mod.build_replay_trees(
+                eb_replay,
+                tmp / "replay_trees_tmp",
+                candidate_workspace=lfs_guard_repo,
+            )
+            self.assertFalse(os.path.isabs(os.readlink(trees_replay.candidate / "internal")))
 
 
 if __name__ == "__main__":

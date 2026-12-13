@@ -1491,14 +1491,22 @@ class VerifyPlanAndFileTypeTests(unittest.TestCase):
         self.assertEqual(0, code_clean, rep_clean)
         self.assertTrue(rep_clean["nothing_to_check"])
 
-        # 4. Run #21 P1: disk edit removes 'base' while index still has 'base' staged -> working_tree guard
-        # MUST inspect disk bytes (and NOT pass against stale staged index), failing closed!
+        # 4. Run #21/#22 P1: disk edit removes 'base' while index still has 'base' staged -> working_tree guard
+        # MUST inspect disk bytes (both without a suite and with a passing detected suite), failing closed!
         (repo / "tracked.txt").write_text("changed_on_disk\n", encoding="utf-8")
         code_split, out_split, _ = _run_verify_cli(repo, "--plan", str(run_dir), "--no-review", "--json")
         rep_split = json.loads(out_split)
         self.assertEqual(1, code_split, rep_split)
         self.assertEqual("working_tree", rep_split["change"]["snapshot_kind"])
         self.assertIn("tracked.txt", rep_split["changed_files"])
+
+        (repo / "test_pass.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+        _git(repo, "add", "test_pass.py")
+        code_suite_split, out_suite_split, _ = _run_verify_cli(repo, "--plan", str(run_dir), "--no-review", "--json")
+        rep_suite_split = json.loads(out_suite_split)
+        self.assertEqual(1, code_suite_split, rep_suite_split)
+        self.assertEqual("working_tree", rep_suite_split["change"]["snapshot_kind"])
+        self.assertIsNotNone(rep_suite_split["test_command"])
 
     def test_run_guard_commands_blocks_dep_parent_traversal_symlink_escape_in_base_and_candidate(self):
         """Run #13 P1-DEPENDENCY-LINK-CONTAINMENT: symlinks traversing `<dep_dir>/..` cannot escape via linked venv/ into live checkout."""

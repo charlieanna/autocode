@@ -161,7 +161,7 @@ def _entry_state(path: Path) -> tuple[str, bool]:
     return ("file", bool(mode & 0o111))
 
 
-def _copy_entry(src: Path, dst: Path, *, workspace_root: Path) -> None:
+def _copy_entry(src: Path, dst: Path, *, workspace_root: Path, tree_root: Path | None = None) -> None:
     _assert_inside_root(workspace_root, src)
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.is_symlink() or dst.is_file():
@@ -169,7 +169,11 @@ def _copy_entry(src: Path, dst: Path, *, workspace_root: Path) -> None:
     elif dst.is_dir():
         shutil.rmtree(dst)
     if src.is_symlink():
-        os.symlink(os.readlink(src), dst)
+        raw_target = os.readlink(src)
+        if os.path.isabs(raw_target) and tree_root is not None:
+            rel_target = src.resolve().relative_to(workspace_root.resolve())
+            raw_target = os.path.relpath(tree_root / rel_target, start=dst.parent)
+        os.symlink(raw_target, dst)
     else:
         shutil.copy2(src, dst)
 
@@ -383,7 +387,7 @@ def build_replay_trees(
             if cand_target.exists() or cand_target.is_symlink():
                 cand_target.unlink()
         else:
-            _copy_entry(src, cand_target, workspace_root=ws)
+            _copy_entry(src, cand_target, workspace_root=ws, tree_root=candidate_tree)
 
         # 2. base_with_candidate_tests overlays ONLY test/support/prerequisite changes onto effective base.
         if is_test or is_prereq:
@@ -392,7 +396,7 @@ def build_replay_trees(
                 if bt_target.exists() or bt_target.is_symlink():
                     bt_target.unlink()
             else:
-                _copy_entry(src, bt_target, workspace_root=ws)
+                _copy_entry(src, bt_target, workspace_root=ws, tree_root=base_with_cand_tests)
 
         # 3. candidate_with_base_tests overlays ONLY non-test product changes; effective-base tests stay immutable!
         if not is_test:
@@ -407,7 +411,7 @@ def build_replay_trees(
                         raise BaselineError(
                             f"non-test candidate path {rel!r} collides with directory holding effective-base tests"
                         )
-                _copy_entry(src, cb_target, workspace_root=ws)
+                _copy_entry(src, cb_target, workspace_root=ws, tree_root=cand_with_base_tests)
 
     if dependencies_from is not None:
         raw_roots = (dependencies_from,) if isinstance(dependencies_from, Path) else tuple(dependencies_from)
