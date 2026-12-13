@@ -513,8 +513,51 @@ def _sanitize_worktree_index(workspace: Path, tree: Path) -> bool:
     return _write_worktree_index(tree_root, kept)
 
 
-def _sync_candidate_index(ws: Path, cand_root: Path) -> bool:
-    """Replicate ``ws``'s live Git index entries (blobs, modes, stages, deletions) into ``cand_root``'s index."""
+def _sync_candidate_index(
+    ws: Path,
+    cand_root: Path,
+    *,
+    stage_working_tree: bool = False,
+    live_paths: set[str] | None = None,
+) -> bool:
+    """Replicate either sanitized working-tree bytes (``stage_working_tree``) or filtered live index into ``cand_root``."""
+    if stage_working_tree:
+        paths = (
+            live_paths
+            if live_paths is not None
+            else (_git_ls_files_set(ws, ("--cached", "--others", "--exclude-standard")) or set())
+        )
+        entries: list[bytes] = []
+        for rel in sorted(paths):
+            parts = PurePosixPath(rel).parts
+            if not parts or parts[0] in _GUARD_SKIP_ROOTS or ".." in parts:
+                continue
+            dst = cand_root / rel
+            if dst.is_symlink():
+                raw_link = os.fsencode(os.readlink(dst))
+                blob = subprocess.run(
+                    ["git", "hash-object", "-w", "--no-filters", "--stdin"],
+                    cwd=cand_root,
+                    input=raw_link,
+                    capture_output=True,
+                    check=False,
+                )
+                if blob.returncode != 0:
+                    return False
+                entries.append(f"120000 {blob.stdout.decode('ascii').strip()} 0\t{rel}".encode())
+            elif dst.is_file():
+                blob = subprocess.run(
+                    ["git", "hash-object", "-w", "--no-filters", "--stdin"],
+                    cwd=cand_root,
+                    input=dst.read_bytes(),
+                    capture_output=True,
+                    check=False,
+                )
+                if blob.returncode != 0:
+                    return False
+                mode = "100755" if (os.lstat(dst).st_mode & 0o111) else "100644"
+                entries.append(f"{mode} {blob.stdout.decode('ascii').strip()} 0\t{rel}".encode())
+        return _write_worktree_index(cand_root, entries)
     filtered = _filter_index_entries(ws, ws, cand_root)
     if filtered is None:
         return False
@@ -522,7 +565,7 @@ def _sync_candidate_index(ws: Path, cand_root: Path) -> bool:
     return _write_worktree_index(cand_root, kept)
 
 
-def _sync_candidate_worktree(workspace: Path, cand_wt: Path) -> bool:
+def _sync_candidate_worktree(workspace: Path, cand_wt: Path, *, stage_working_tree: bool = False) -> bool:
     """Overlay ``workspace``'s live files, deletions, and Git index state onto detached worktree ``cand_wt``."""
     ws = workspace.resolve()
     cand_root = cand_wt.resolve()
@@ -575,8 +618,8 @@ def _sync_candidate_worktree(workspace: Path, cand_wt: Path) -> bool:
 
     _sanitize_worktree_symlinks(ws, cand_root)
 
-    # Replicate workspace's exact Git index (staged blobs, modes, additions, deletions) into cand_wt.
-    return _sync_candidate_index(ws, cand_root)
+    # Replicate either working tree bytes or workspace's staged Git index into cand_wt.
+    return _sync_candidate_index(ws, cand_root, stage_working_tree=stage_working_tree, live_paths=live_paths)
 
 
 def _merge_dep_dir(src_dir: Path, dst_dir: Path) -> None:
@@ -612,6 +655,7 @@ def run_guard_commands(
     *,
     timeout: int = 300,
     link_dependencies: bool = True,
+    stage_working_tree: bool = False,
 ) -> tuple[list[str], list[str]]:
     """Run approved ``guard: run ...`` commands in isolated detached Git worktrees of ``base_commit`` and ``workspace``."""
     if not guard_commands:
@@ -654,7 +698,7 @@ def run_guard_commands(
                     missing.append(f"Approved guard command could not prepare candidate scratch worktree: {gcmd}")
                 return [], missing
             added_cand_ok = True
-            if not _sync_candidate_worktree(workspace, cand_wt):
+            if not _sync_candidate_worktree(workspace, cand_wt, stage_working_tree=stage_working_tree):
                 for gcmd in guard_commands:
                     missing.append(f"Approved guard command could not sync candidate scratch worktree: {gcmd}")
                 return [], missing

@@ -1491,6 +1491,15 @@ class VerifyPlanAndFileTypeTests(unittest.TestCase):
         self.assertEqual(0, code_clean, rep_clean)
         self.assertTrue(rep_clean["nothing_to_check"])
 
+        # 4. Run #21 P1: disk edit removes 'base' while index still has 'base' staged -> working_tree guard
+        # MUST inspect disk bytes (and NOT pass against stale staged index), failing closed!
+        (repo / "tracked.txt").write_text("changed_on_disk\n", encoding="utf-8")
+        code_split, out_split, _ = _run_verify_cli(repo, "--plan", str(run_dir), "--no-review", "--json")
+        rep_split = json.loads(out_split)
+        self.assertEqual(1, code_split, rep_split)
+        self.assertEqual("working_tree", rep_split["change"]["snapshot_kind"])
+        self.assertIn("tracked.txt", rep_split["changed_files"])
+
     def test_run_guard_commands_blocks_dep_parent_traversal_symlink_escape_in_base_and_candidate(self):
         """Run #13 P1-DEPENDENCY-LINK-CONTAINMENT: symlinks traversing `<dep_dir>/..` cannot escape via linked venv/ into live checkout."""
         import os as _os

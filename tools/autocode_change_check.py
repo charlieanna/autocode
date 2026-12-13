@@ -591,6 +591,7 @@ def check(
                     all_guard_cmds,
                     timeout=timeout,
                     link_dependencies=True,
+                    stage_working_tree=bool(changes),
                 )
                 named_missing = [
                     f"Approved guard test did not pass on both base and candidate: {guard_name}"

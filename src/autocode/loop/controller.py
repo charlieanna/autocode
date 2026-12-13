@@ -85,6 +85,7 @@ from autocode.worktree import (
     validate_gap_waivers,
     write_pr_receipt,
 )
+from autocode.worktree.tree_sha import stage_verified_snapshot_tree
 
 from .lease import (
     LeaseConflictError,
@@ -564,8 +565,14 @@ def _filter_clean_index_entries(source_cwd: Path) -> tuple[list[bytes], bool] | 
     return kept, dropped
 
 
-def _sync_guard_worktree_tree_and_index(ws: Path, cand_wt: Path, *, stage_working_tree: bool = False) -> bool:
-    """Mirror live files and deletions into ``cand_wt``, staging either working tree or filtered live index."""
+def _sync_guard_worktree_tree_and_index(
+    ws: Path,
+    cand_wt: Path,
+    *,
+    stage_working_tree: bool = False,
+    base_commit: str = "HEAD",
+) -> bool:
+    """Mirror live files and deletions into ``cand_wt``, staging either delivery-identical snapshot or live index."""
     ws_root = ws.resolve()
     cand_root = cand_wt.resolve()
     live_proc = run_git(ws_root, ("ls-files", "-z", "--cached", "--others", "--exclude-standard"), check=False)
@@ -628,45 +635,23 @@ def _sync_guard_worktree_tree_and_index(ws: Path, cand_wt: Path, *, stage_workin
             shutil.copy2(src, dst)
     _sanitize_clean_symlinks(ws_root, cand_root)
     if stage_working_tree:
-        staged_entries: list[bytes] = []
-        for rel in sorted(live_paths):
-            dst = cand_root / rel
-            if dst.is_symlink():
-                raw_link = os.fsencode(os.readlink(dst))
-                blob_proc = run_git(
-                    cand_root,
-                    ("hash-object", "-w", "--no-filters", "--stdin"),
-                    input_bytes=raw_link,
-                    check=False,
+        with tempfile.TemporaryDirectory(prefix="autocode-guard-stage-") as idx_td:
+            idx_file = Path(idx_td) / "index"
+            snap = snapshot_source_tree(ws_root)
+            try:
+                tree_sha = stage_verified_snapshot_tree(
+                    ws_root,
+                    ws_root,
+                    snap,
+                    env={"GIT_INDEX_FILE": str(idx_file)},
+                    preserve_gitlinks_from=base_commit,
+                    preserve_ignored_tracked=True,
                 )
-                if blob_proc.returncode != 0:
-                    return False
-                blob_sha = blob_proc.stdout.decode("ascii").strip()
-                staged_entries.append(f"120000 {blob_sha} 0\t{rel}".encode())
-            elif dst.is_file():
-                blob_proc = run_git(
-                    cand_root,
-                    ("hash-object", "-w", "--no-filters", "--stdin"),
-                    input_bytes=dst.read_bytes(),
-                    check=False,
-                )
-                if blob_proc.returncode != 0:
-                    return False
-                blob_sha = blob_proc.stdout.decode("ascii").strip()
-                mode = "100755" if (os.lstat(dst).st_mode & 0o111) else "100644"
-                staged_entries.append(f"{mode} {blob_sha} 0\t{rel}".encode())
-        if run_git(cand_root, ("read-tree", "--empty"), check=False).returncode != 0:
-            return False
-        if staged_entries:
-            upd = run_git(
-                cand_root,
-                ("update-index", "-z", "--index-info"),
-                input_bytes=b"\0".join(staged_entries) + b"\0",
-                check=False,
-            )
-            if upd.returncode != 0:
+            except WorktreeError:
                 return False
-            run_git(cand_root, ("update-index", "-q", "--ignore-submodules", "--refresh"), check=False)
+        if run_git(cand_root, ("read-tree", tree_sha), check=False).returncode != 0:
+            return False
+        run_git(cand_root, ("update-index", "-q", "--ignore-submodules", "--refresh"), check=False)
         return True
     filtered = _filter_clean_index_entries(ws_root)
     if filtered is None:
@@ -775,7 +760,9 @@ def _run_guard_commands_in_git_worktrees(
                     receipts[cmd] = (err, err)
                 return receipts
             cand_ok = True
-            if not _sync_guard_worktree_tree_and_index(ws, cand_wt, stage_working_tree=stage_working_tree):
+            if not _sync_guard_worktree_tree_and_index(
+                ws, cand_wt, stage_working_tree=stage_working_tree, base_commit=base_commit
+            ):
                 for _g_idx, cmd in guard_commands:
                     err = CommandReceipt(command=cmd, exit_code=1, tail="failed to sync candidate git worktree index")
                     receipts[cmd] = (err, err)

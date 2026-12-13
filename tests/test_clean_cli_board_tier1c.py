@@ -2204,7 +2204,18 @@ class Tier1CCLIBoardMCPTests(unittest.TestCase):
             )
             (crlf_repo / "tracked_ignored.txt").write_text("CLEAN\n", encoding="utf-8")
             wt.run_git(crlf_repo, ("add", "-f", "tracked_ignored.txt"))
-            wt.run_git(crlf_repo, ("commit", "-m", "add tracked ignored file"))
+            wt.run_git(
+                crlf_repo,
+                (
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "-m",
+                    "add tracked ignored file",
+                ),
+            )
             crlf_base = wt.run_git(crlf_repo, ("rev-parse", "HEAD")).stdout.decode("ascii").strip()
             wt.run_git(crlf_repo, ("config", "core.autocrlf", "true"))
             # Guard rejects CRLF in :README.md and rejects FORBIDDEN in :tracked_ignored.txt.
@@ -2247,6 +2258,48 @@ class Tier1CCLIBoardMCPTests(unittest.TestCase):
                 plan=crlf_plan,
             )
             self.assertEqual("FAIL", ignored_fail.verdict.status)
+
+            # Run #21 P1: clean-core guard replay uses stage_verified_snapshot_tree() so LFS pointer reuse
+            # (with chmod +x) and absolute internal symlink target bytes match deliver_to_branch() identically!
+            lfs_guard_repo = tmp / "lfs_guard_parity_repo"
+            lfs_guard_base = _make_git_repo(
+                lfs_guard_repo,
+                {"asset.bin": lfs_ptr, "target.txt": "ok\n", "app.py": "X = 1\n"},
+            )
+            (lfs_guard_repo / "asset.bin").write_bytes(raw_asset)
+            (lfs_guard_repo / "asset.bin").chmod(0o755)
+            (lfs_guard_repo / "internal").symlink_to(str((lfs_guard_repo / "target.txt").resolve()))
+            (lfs_guard_repo / "app.py").write_text("X = 2\n", encoding="utf-8")
+            lfs_guard_plan = lp.CanonicalPlan(
+                revision=1,
+                summary="LFS pointer and internal symlink delivery parity",
+                guard_only=True,
+                milestones=(
+                    lp.PlanMilestone(
+                        id="M1",
+                        title="Keep LFS pointer and exact symlink target",
+                        description="Candidate guard index must match delivered tree",
+                        advisory_paths=("asset.bin", "internal", "app.py"),
+                        acceptance_criteria=("AC1",),
+                    ),
+                ),
+                guards=(
+                    lp.GuardSpec(
+                        criterion_id="AC1",
+                        command=(
+                            'python3 -c "import subprocess, sys; '
+                            "b = subprocess.check_output(['git', 'show', ':asset.bin']); "
+                            "sys.exit(0 if b.startswith(b'version https://git-lfs.github.com/spec/v1') else 1)\""
+                        ),
+                    ),
+                ),
+            )
+            lfs_guard_proof = lp.controller.run_unified_proof(
+                workspace=lfs_guard_repo,
+                base_commit=lfs_guard_base,
+                plan=lfs_guard_plan,
+            )
+            self.assertEqual("PASS", lfs_guard_proof.verdict.status)
 
 
 if __name__ == "__main__":
