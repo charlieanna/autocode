@@ -744,11 +744,28 @@ def _attempt_environment(directory: Path, fixture: bool, runner: Path) -> dict[s
     return env
 
 
-def resolve_autocode_command(runner: Path, candidate_entrypoint: Sequence[str] | None = None) -> tuple[str, ...]:
+def _coerce_candidate_entrypoint(raw: Any) -> tuple[str, ...] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        return (raw,) if raw.strip() else None
+    if isinstance(raw, (list, tuple)) and raw:
+        tokens = tuple(str(tok) for tok in raw if str(tok).strip())
+        return tokens or None
+    return None
+
+
+def resolve_autocode_command(runner: Path, candidate_entrypoint: Sequence[str] | str | None = None) -> tuple[str, ...]:
     """Resolve AutoCode CLI command, enforcing a launch canary when ``--candidate-entrypoint`` is set."""
     if not candidate_entrypoint:
         return (sys.executable, str(runner / "tools/autocode.py"))
-    resolved = tuple(str(tok) for tok in candidate_entrypoint if str(tok))
+    raw = _coerce_candidate_entrypoint(candidate_entrypoint)
+    if not raw:
+        raise ArenaError("--candidate-entrypoint must not be empty")
+    if len(raw) == 1 and any(ch.isspace() for ch in raw[0]):
+        resolved = tuple(shlex.split(raw[0]))
+    else:
+        resolved = raw
     if not resolved:
         raise ArenaError("--candidate-entrypoint must not be empty")
     for tok in resolved:
@@ -850,8 +867,7 @@ def attempt(args, store: Store):
         base_head = git(workspace, "rev-parse", "HEAD")
         if arm == "autocode":
             env = _attempt_environment(directory, args.fixture, runner)
-            raw_entry = getattr(args, "candidate_entrypoint", None)
-            candidate_entry = raw_entry if isinstance(raw_entry, (list, tuple)) and raw_entry else None
+            candidate_entry = _coerce_candidate_entrypoint(getattr(args, "candidate_entrypoint", None))
             command = resolve_autocode_command(runner, candidate_entry)
             env = _apply_candidate_pythonpath(env, runner, candidate_entry)
             persist_opts, start_opts = _split_start_options(options)
@@ -1026,8 +1042,7 @@ def reconcile(args, store: Store) -> dict:
     runner = args.runner.resolve()
     directory = store.root / "attempts" / args.attempt
     persist_opts, _ = _split_start_options(tuple(row.get("options") or ()))
-    raw_entry = getattr(args, "candidate_entrypoint", None)
-    candidate_entry = raw_entry if isinstance(raw_entry, (list, tuple)) and raw_entry else None
+    candidate_entry = _coerce_candidate_entrypoint(getattr(args, "candidate_entrypoint", None))
     env = _apply_candidate_pythonpath(
         _attempt_environment(directory, row.get("execution_kind") == "fixture", runner),
         runner,
@@ -1133,9 +1148,8 @@ def parser() -> argparse.ArgumentParser:
     )
     run.add_argument(
         "--candidate-entrypoint",
-        nargs="+",
         default=None,
-        help="candidate CLI command (e.g. python -m autocode); never spawns tools/autocode.py",
+        help="candidate CLI command (e.g. 'python -m autocode'); never spawns tools/autocode.py",
     )
     run.add_argument("--option", action="append", default=[], help="repeat; use --option=--FLAG for flags")
     run.add_argument("--fixture", action="store_true", help="run on the fake provider")
@@ -1152,9 +1166,8 @@ def parser() -> argparse.ArgumentParser:
     )
     reconcile_parser.add_argument(
         "--candidate-entrypoint",
-        nargs="+",
         default=None,
-        help="candidate CLI command (e.g. python -m autocode); never spawns tools/autocode.py",
+        help="candidate CLI command (e.g. 'python -m autocode'); never spawns tools/autocode.py",
     )
     report = sub.add_parser("report", help="summarize recorded attempts")
     report.add_argument("--cohort", help="only this cohort")

@@ -335,25 +335,25 @@ def stage_verified_snapshot_tree(
                 raw_git_sha1 = hashlib.sha1(f"blob {len(raw_bytes)}\0".encode("ascii") + raw_bytes).hexdigest()
                 if raw_git_sha1 == base_oid:
                     reused_oid = base_oid
-                elif mode != "120000":
-                    # Preserve untouched Git LFS pointers ONLY when base_oid is a valid LFS pointer whose
-                    # cryptographic sha256 + byte size match the live file exactly (never fooled by --assume-unchanged).
-                    sz_proc = run_git(git_cwd, ("cat-file", "-s", base_oid), check=False)
-                    if sz_proc.returncode == 0:
-                        try:
-                            ptr_size = int(sz_proc.stdout.decode("ascii").strip())
-                        except ValueError:
-                            ptr_size = -1
-                        if 0 < ptr_size <= 1024:
-                            ptr_proc = run_git(git_cwd, ("cat-file", "blob", base_oid), check=False)
-                            if ptr_proc.returncode == 0 and ptr_proc.stdout.startswith(
-                                b"version https://git-lfs.github.com/spec/v1\n"
-                            ):
-                                expected_oid_line = f"oid sha256:{actual_digest}".encode("ascii")
-                                expected_size_line = f"size {len(raw_bytes)}".encode("ascii")
-                                ptr_lines = set(ptr_proc.stdout.splitlines())
-                                if expected_oid_line in ptr_lines and expected_size_line in ptr_lines:
-                                    reused_oid = base_oid
+            if reused_oid is None and mode != "120000" and base_mode != "120000":
+                # Preserve untouched Git LFS pointers even if mode changed (e.g. +x) when cryptographic
+                # sha256 + byte size match the live file exactly (never fooled by --assume-unchanged).
+                sz_proc = run_git(git_cwd, ("cat-file", "-s", base_oid), check=False)
+                if sz_proc.returncode == 0:
+                    try:
+                        ptr_size = int(sz_proc.stdout.decode("ascii").strip())
+                    except ValueError:
+                        ptr_size = -1
+                    if 0 < ptr_size <= 1024:
+                        ptr_proc = run_git(git_cwd, ("cat-file", "blob", base_oid), check=False)
+                        if ptr_proc.returncode == 0 and ptr_proc.stdout.startswith(
+                            b"version https://git-lfs.github.com/spec/v1\n"
+                        ):
+                            expected_oid_line = f"oid sha256:{actual_digest}".encode("ascii")
+                            expected_size_line = f"size {len(raw_bytes)}".encode("ascii")
+                            ptr_lines = set(ptr_proc.stdout.splitlines())
+                            if expected_oid_line in ptr_lines and expected_size_line in ptr_lines:
+                                reused_oid = base_oid
         if reused_oid is not None:
             blob_sha = reused_oid
         else:

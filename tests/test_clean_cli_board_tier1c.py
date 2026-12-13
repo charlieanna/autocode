@@ -1946,11 +1946,27 @@ class Tier1CCLIBoardMCPTests(unittest.TestCase):
                     return real_mono() + (4.0 if calls["n"] > 2 else 0.0)
 
                 with mock.patch.object(ctrl_mod.time, "monotonic", side_effect=fast_mono):
-                    ctrl.stop("User requested stop while running.")
+                    with self.assertRaises(lp.lease.LeaseConflictError):
+                        ctrl.stop("User requested stop while running.")
                 req = lease_mod.read_stop_request(live_run)
                 self.assertIsNotNone(req)
                 assert req is not None
                 self.assertEqual("User requested stop while running.", req["detail"])
+                secret_val = 'my"quoted\\secret_99'
+                with mock.patch.dict(os.environ, {"MY_QUOTED_SECRET": secret_val}):
+                    store.save(
+                        lp.RunState(
+                            **{
+                                **{k: getattr(base_state, k) for k in lp.RunState.__slots__},
+                                "task": f"Fix {secret_val}",
+                            }
+                        ),
+                        event="quoted_secret_test",
+                        detail={"note": f"bad={secret_val}"},
+                    )
+                self.assertNotIn("quoted\\secret", (live_run / "state.json").read_text(encoding="utf-8"))
+                self.assertNotIn("quoted\\\\secret", (live_run / "events.jsonl").read_text(encoding="utf-8"))
+                self.assertIn("[REDACTED]", (live_run / "events.jsonl").read_text(encoding="utf-8"))
             finally:
                 lp.release_lease(live_run, held_lease)
 
@@ -2013,7 +2029,7 @@ class Tier1CCLIBoardMCPTests(unittest.TestCase):
             )
             self.assertTrue((rec_run / "verify-plan-receipt.json").is_file())
 
-            # 7. Unmodified Git LFS pointer stays an LFS pointer in deliver_to_branch (never rewritten to raw bytes)!
+            # 7. Unmodified Git LFS pointer stays an LFS pointer in deliver_to_branch EVEN if chmod +x changed!
             import hashlib as _hashlib
 
             lfs_repo = tmp / "lfs_repo"
@@ -2024,9 +2040,10 @@ class Tier1CCLIBoardMCPTests(unittest.TestCase):
                 f"size {len(raw_asset)}\n"
             )
             lfs_base = _make_git_repo(lfs_repo, {"asset.bin": lfs_ptr, "app.py": "X = 1\n"})
-            # Simulate smudged LFS working tree while modifying app.py only.
+            # Simulate smudged LFS working tree with executable bit changed while modifying app.py only.
             tw = wt.create_task_worktree(lfs_repo, "lfs-check", base_ref=lfs_base)
             (tw.worktree_path / "asset.bin").write_bytes(raw_asset)
+            (tw.worktree_path / "asset.bin").chmod(0o755)
             (tw.worktree_path / "app.py").write_text("X = 2\n", encoding="utf-8")
             delivered = wt.deliver_to_branch(tw, "update app without rewriting lfs")
             delivered_asset = wt.run_git(lfs_repo, ("show", f"{delivered.commit_sha}:asset.bin")).stdout.decode("utf-8")
@@ -2034,6 +2051,38 @@ class Tier1CCLIBoardMCPTests(unittest.TestCase):
             self.assertEqual(
                 "X = 2\n", wt.run_git(lfs_repo, ("show", f"{delivered.commit_sha}:app.py")).stdout.decode("utf-8")
             )
+
+            # 8. Clean-core docs_only with declared guard command still executes & fails closed when broken!
+            doc_guard_repo = tmp / "doc_guard_clean_repo"
+            doc_base = _make_git_repo(doc_guard_repo, {"README.md": "# Title\nMUST_KEEP\n"})
+            (doc_guard_repo / "README.md").write_text("# Title\nBROKEN\n", encoding="utf-8")
+            doc_plan = lp.CanonicalPlan(
+                revision=1,
+                summary="Docs guard check",
+                milestones=(
+                    lp.PlanMilestone(
+                        id="M1",
+                        title="Update README",
+                        description="Update README cleanly",
+                        advisory_paths=("README.md",),
+                        acceptance_criteria=("AC1",),
+                    ),
+                ),
+                guards=(lp.GuardSpec(criterion_id="AC1", command="grep -q MUST_KEEP README.md"),),
+            )
+            doc_proof = lp.controller.run_unified_proof(
+                workspace=doc_guard_repo,
+                base_commit=doc_base,
+                plan=doc_plan,
+            )
+            self.assertEqual("FAIL", doc_proof.verdict.status)
+            (doc_guard_repo / "README.md").write_text("# Title\nMUST_KEEP\nUpdated\n", encoding="utf-8")
+            doc_proof_ok = lp.controller.run_unified_proof(
+                workspace=doc_guard_repo,
+                base_commit=doc_base,
+                plan=doc_plan,
+            )
+            self.assertEqual("PASS", doc_proof_ok.verdict.status)
 
 
 if __name__ == "__main__":

@@ -252,6 +252,31 @@ def state_from_dict(data: Mapping[str, Any]) -> RunState:
     )
 
 
+def _redact_nested(value: Any, *, env: Mapping[str, str]) -> Any:
+    if isinstance(value, str):
+        return redact_secrets(value, env=env)
+    if isinstance(value, dict):
+        return {k: _redact_nested(v, env=env) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_nested(v, env=env) for v in value]
+    if isinstance(value, tuple):
+        return [_redact_nested(v, env=env) for v in value]
+    return value
+
+
+def _redact_concerns(concerns: tuple[ReviewConcern, ...], *, env: Mapping[str, str]) -> tuple[ReviewConcern, ...]:
+    return tuple(
+        ReviewConcern(
+            id=c.id,
+            severity=c.severity,
+            summary=redact_secrets(c.summary, env=env) if c.summary else "",
+            file_ref=redact_secrets(c.file_ref, env=env) if c.file_ref else "",
+            requested_change=redact_secrets(c.requested_change, env=env) if c.requested_change else "",
+        )
+        for c in concerns
+    )
+
+
 class StateStore:
     """Single durable transition owner for ``run_dir/state.json`` and ``run_dir/events.jsonl``."""
 
@@ -283,6 +308,14 @@ class StateStore:
             stamped = RunState(
                 **{
                     **{k: getattr(state, k) for k in RunState.__slots__},
+                    "task": redact_secrets(state.task, env=os.environ) if state.task else "",
+                    "pending_repair_feedback": (
+                        redact_secrets(state.pending_repair_feedback, env=os.environ)
+                        if state.pending_repair_feedback
+                        else ""
+                    ),
+                    "pending_questions": tuple(redact_secrets(q, env=os.environ) for q in state.pending_questions),
+                    "open_review_concerns": _redact_concerns(state.open_review_concerns, env=os.environ),
                     "stop_detail": redact_secrets(state.stop_detail, env=os.environ) if state.stop_detail else "",
                     "created_at": state.created_at or (previous.created_at if previous else now),
                     "updated_at": now,
@@ -371,10 +404,12 @@ class StateStore:
             return stamped
 
     def append_event(self, event: str, data: Mapping[str, Any] | None = None) -> None:
-        """Append one structured JSONL audit row to ``events.jsonl`` with secret redaction."""
+        """Append one structured JSONL audit row to ``events.jsonl`` with pre-serialization secret redaction."""
         self.run_dir.mkdir(parents=True, exist_ok=True)
-        row = {"ts": time.time(), "event": event, **(dict(data) if data else {})}
-        serialized = redact_secrets(json.dumps(row, sort_keys=True, separators=(",", ":")), env=os.environ)
+        row: dict[str, Any] = {"ts": time.time(), "event": event}
+        if data:
+            row.update(_redact_nested(dict(data), env=os.environ))
+        serialized = json.dumps(row, sort_keys=True, separators=(",", ":"))
         with self.events_path.open("a", encoding="utf-8") as handle:
             handle.write(serialized + "\n")
             handle.flush()

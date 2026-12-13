@@ -769,6 +769,12 @@ class AgentStepService:
             self._check_interior_symlink(summary.project_root, Path(summary.workspace), label="saved workspace")
         receipt_path = rdir / "pr-receipt.json"
         md_path = rdir / "pr-body.md"
+        if not receipt_path.exists() and not receipt_path.is_symlink():
+            vp_receipt = rdir / "verify-plan-receipt.json"
+            vp_md = rdir / "verify-plan-body.md"
+            if vp_receipt.exists() or vp_receipt.is_symlink():
+                receipt_path = vp_receipt
+                md_path = vp_md
         receipt_data: dict[str, Any] | None = None
         if receipt_path.exists() or receipt_path.is_symlink():
             raw_receipt = json.loads(read_regular_file_text(receipt_path, label="pr-receipt.json"))

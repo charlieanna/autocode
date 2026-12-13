@@ -1241,7 +1241,8 @@ def judge_proof(
             gap_map=gap_map,
         )
 
-    if diff.kind == "docs_only":
+    has_declared_guards = bool(guard_only or guards or guard_command_receipts)
+    if diff.kind == "docs_only" and not has_declared_guards:
         return ProofVerdict(
             status="DOCS_ONLY",
             diff_kind="docs_only",

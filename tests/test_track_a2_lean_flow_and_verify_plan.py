@@ -533,6 +533,13 @@ class VerifyPlanAndFileTypeTests(unittest.TestCase):
         self.assertEqual(0, rep_state["defects"])
         self.assertEqual([], rep_state["lost_tests"])
 
+        # Arbitrary non-state .json filename MUST be refused (exit 2), even with copied state.json contents.
+        forged_json = self.tmp / "forged-plan.json"
+        forged_json.write_text((approved_run / "state.json").read_text(encoding="utf-8"), encoding="utf-8")
+        code_forged, out_forged, _ = _run_verify_cli(self.root, "--plan", str(forged_json), "--no-review", "--json")
+        self.assertEqual(2, code_forged)
+        self.assertIn("self-signed", json.loads(out_forged)["error"])
+
         # Unapproved deletion of another original test STILL fails even with --plan.
         (self.root / "tests" / "test_shipping.py").write_text(
             "import unittest\n\nfrom shipping import shipping_fee\n\n\n"

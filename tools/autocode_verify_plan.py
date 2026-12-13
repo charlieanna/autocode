@@ -227,7 +227,7 @@ def load(plan_ref: str | Path) -> dict[str, Any]:
         return _from_run_state(state_path)
     if not path.is_file():
         raise ValueError(f"plan path does not exist: {path}")
-    if path.name == "state.json" or path.suffix.lower() == ".json":
+    if path.name == "state.json":
         return _from_run_state(path)
     return _from_export_file(path)
 
@@ -295,10 +295,14 @@ def _sanitize_worktree_symlinks(workspace: Path, tree: Path, *, skip_dep_roots: 
     dep_roots = frozenset(_GUARD_DEP_DIRS)
     for cur_dir, dirnames, filenames in os.walk(root, followlinks=False):
         cur_path = Path(cur_dir)
-        skip_dirs = _GUARD_SKIP_ROOTS | (dep_roots if (skip_dep_roots and cur_path == root) else frozenset())
+        is_root = cur_path == root
+        # Prune .git everywhere and root-level .autocode, plus root-level dep dirs after linking.
+        skip_dirs = (
+            {".git"} | ({".autocode"} if is_root else set()) | (dep_roots if (skip_dep_roots and is_root) else set())
+        )
         dirnames[:] = [d for d in dirnames if d not in skip_dirs]
         for name in [*dirnames, *filenames]:
-            if skip_dep_roots and cur_path == root and name in dep_roots:
+            if skip_dep_roots and is_root and name in dep_roots:
                 continue
             item = cur_path / name
             if not item.is_symlink():

@@ -497,7 +497,8 @@ def run_unified_proof(
             if p.is_file() and not p.is_symlink():
                 candidate_blobs[rel] = p.read_bytes()
 
-        if diff_cls.kind in ("empty", "docs_only"):
+        has_plan_guards = bool(plan.guards or plan.guard_only)
+        if diff_cls.kind == "empty" or (diff_cls.kind == "docs_only" and not has_plan_guards):
             verdict = judge_proof(
                 changes=changes,
                 guard_only=plan.guard_only,
@@ -551,7 +552,9 @@ def run_unified_proof(
                     _to_command_receipt(c_raw, g.command),
                 )
 
-        if fw is not None:
+        named_test_guards = any(g.test_name is not None for g in plan.guards)
+        docs_cmd_only_guards = diff_cls.kind == "docs_only" and not named_test_guards
+        if fw is not None and not docs_cmd_only_guards:
             cand_raw = verify.run_suite(fw, fw.suite, replays.candidate, ev_dir, "candidate", timeout=timeout_seconds)
             cand_receipt = _to_command_receipt(cand_raw, fw.suite)
 
@@ -620,7 +623,7 @@ def run_unified_proof(
                         if retry_receipt.results is not None and retry_receipt.results.complete:
                             cand_with_base_receipt = retry_receipt
 
-            if not plan.guard_only:
+            if not plan.guard_only and diff_cls.kind != "docs_only":
                 bc_raw = verify.run_suite(
                     fw,
                     fw.suite,
@@ -736,8 +739,8 @@ def run_unified_proof(
                         budget_seconds=max_mutation_seconds,
                     )
                     mutation_status = "ok" if mutants else "no_mutants_generated"
-        elif plan.guard_only and guard_cmd_receipts:
-            # Guard-only command refactor with no auto-detected suite framework: synthesize candidate receipt from guards.
+        elif (plan.guard_only or docs_cmd_only_guards) and guard_cmd_receipts:
+            # Guard-only command refactor (or docs-only command guard) with no suite run: synthesize candidate receipt from guards.
             all_ok = all(c.completed and c.exit_code == 0 for _, c in guard_cmd_receipts.values())
             cand_receipt = CommandReceipt(command="guard-commands", exit_code=0 if all_ok else 1)
 
@@ -759,7 +762,7 @@ def run_unified_proof(
             superseded=plan.proof_supersedes(),
             guards=plan.proof_guards(),
             guard_command_receipts=guard_cmd_receipts or None,
-            guard_only=plan.guard_only,
+            guard_only=plan.guard_only or (diff_cls.kind == "docs_only" and has_plan_guards),
             allow_import_seam=plan.allow_import_seam,
             effective_base_texts=effective_base_texts,
             mutants=mutants,
@@ -2080,7 +2083,9 @@ class LoopController:
                 except LeaseConflictError:
                     time.sleep(0.05)
             if lease_acquired is None:
-                return self.store.load()
+                raise LeaseConflictError(
+                    f"cooperative stop requested for run {peek.run_id!r}, but live worker still holds lease after 3.0s"
+                ) from None
             lease = lease_acquired
         self.store.bind_lease(lease)
         try:
