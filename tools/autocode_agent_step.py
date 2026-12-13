@@ -614,7 +614,7 @@ class AgentStep:
         A check is not a run: it plans nothing, edits nothing and asks the person nothing (AGENTS.md,
         "Verify a change" needs no plan). It replays the project's tests on ``base`` (default ``HEAD``) and
         on the change, then has another vendor's model review it: ``producer`` is the tool that wrote the
-        when ``plan`` names an accepted plan run (or its ``state.json``), the proof engine honors its approved
+        when ``plan`` names an accepted plan run, the proof engine honors its approved
         ``supersedes`` and ``guard:`` pass-to-pass criteria and the reviewer checks the diff against the plan. It works in a
         process of its own (autocode_agent_check) and the call returns at once, or after up to ``wait``
         seconds, with ``working`` true until it ends; then ``report`` is the check's report, ``outcome`` what it
@@ -642,7 +642,7 @@ class AgentStep:
             plan_args: list[str] = []
             if plan is not None:
                 if not isinstance(plan, (str, Path)) or not str(plan).strip():
-                    raise StepError("plan must be a path to an accepted plan run directory or its state.json")
+                    raise StepError("plan must be a path to an accepted plan run directory")
                 raw_plan = Path(plan).expanduser()
                 if raw_plan.is_symlink() or (raw_plan.parent != raw_plan and raw_plan.parent.is_symlink()):
                     raise StepError(f"refusing symlinked plan path: {raw_plan}")
@@ -1555,7 +1555,7 @@ def parser() -> argparse.ArgumentParser:
     verify.add_argument(
         "--plan",
         metavar="RUN",
-        help="accepted plan run directory (or its state.json): honors supersedes and guard criteria",
+        help="accepted plan run directory: honors supersedes and guard criteria",
     )
     for working in (start, plan, status, approve, revise, follow, answer, proceed, pause, resume, verify):
         working.add_argument(
