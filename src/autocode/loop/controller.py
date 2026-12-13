@@ -564,8 +564,8 @@ def _filter_clean_index_entries(source_cwd: Path) -> tuple[list[bytes], bool] | 
     return kept, dropped
 
 
-def _sync_guard_worktree_tree_and_index(ws: Path, cand_wt: Path) -> bool:
-    """Mirror live files, deletions, and exact Git index from ``ws`` into detached worktree ``cand_wt``."""
+def _sync_guard_worktree_tree_and_index(ws: Path, cand_wt: Path, *, stage_working_tree: bool = False) -> bool:
+    """Mirror live files and deletions into ``cand_wt``, staging either working tree or filtered live index."""
     ws_root = ws.resolve()
     cand_root = cand_wt.resolve()
     live_proc = run_git(ws_root, ("ls-files", "-z", "--cached", "--others", "--exclude-standard"), check=False)
@@ -627,6 +627,13 @@ def _sync_guard_worktree_tree_and_index(ws: Path, cand_wt: Path) -> bool:
                     shutil.rmtree(dst)
             shutil.copy2(src, dst)
     _sanitize_clean_symlinks(ws_root, cand_root)
+    if stage_working_tree:
+        if run_git(cand_root, ("read-tree", "--empty"), check=False).returncode != 0:
+            return False
+        if run_git(cand_root, ("add", "-A"), check=False).returncode != 0:
+            return False
+        run_git(cand_root, ("update-index", "-q", "--ignore-submodules", "--refresh"), check=False)
+        return True
     filtered = _filter_clean_index_entries(ws_root)
     if filtered is None:
         return False
@@ -663,6 +670,7 @@ def _run_guard_commands_in_git_worktrees(
     guard_commands: Sequence[tuple[int, str]],
     *,
     base_patch: bytes | None = None,
+    stage_working_tree: bool = False,
     dep_sources: Path | Sequence[Path],
     ev_dir: Path,
     timeout_seconds: float,
@@ -725,6 +733,7 @@ def _run_guard_commands_in_git_worktrees(
                             )
                             receipts[cmd] = (err, err)
                         return receipts
+                    run_git(base_wt, ("update-index", "-q", "--ignore-submodules", "--refresh"), check=False)
             c_add = run_git(ws, ("worktree", "add", "--detach", "--quiet", str(cand_wt), "HEAD"), check=False)
             if c_add.returncode != 0:
                 for _g_idx, cmd in guard_commands:
@@ -732,7 +741,7 @@ def _run_guard_commands_in_git_worktrees(
                     receipts[cmd] = (err, err)
                 return receipts
             cand_ok = True
-            if not _sync_guard_worktree_tree_and_index(ws, cand_wt):
+            if not _sync_guard_worktree_tree_and_index(ws, cand_wt, stage_working_tree=stage_working_tree):
                 for _g_idx, cmd in guard_commands:
                     err = CommandReceipt(command=cmd, exit_code=1, tail="failed to sync candidate git worktree index")
                     receipts[cmd] = (err, err)
@@ -791,6 +800,7 @@ def run_unified_proof(
             base_patch_sha256=base_patch_sha256,
         )
         changes = dict(diff_against_effective_base(effective_base, ws))
+        has_disk_changes = bool(changes)
         # Compute ONE authoritative unified diff against effective_base (aligning coverage, mutation & QA!).
         diff_summary = diff_directory_against_workspace(
             effective_base.base_tree,
@@ -895,6 +905,7 @@ def run_unified_proof(
                 effective_base.base_commit,
                 cmd_guards,
                 base_patch=base_patch,
+                stage_working_tree=has_disk_changes,
                 dep_sources=dep_sources,
                 ev_dir=ev_dir,
                 timeout_seconds=timeout_seconds,

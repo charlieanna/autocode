@@ -2169,6 +2169,29 @@ class Tier1CCLIBoardMCPTests(unittest.TestCase):
             )
             self.assertEqual("PASS", idx_proof_ok.verdict.status)
 
+            # Run #19 P1: staging MUST_KEEP in index while disk has Changed (without MUST_KEEP) MUST fail
+            # both for docs-only diffs and code diffs so proof cannot certify different bytes from delivery!
+            (idx_repo / "README.md").write_text("# Title\nMUST_KEEP\nStaged\n", encoding="utf-8")
+            wt.run_git(idx_repo, ("add", "README.md"))
+            (idx_repo / "README.md").write_text("# Title\nChanged\n", encoding="utf-8")
+            idx_proof_split_docs = lp.controller.run_unified_proof(
+                workspace=idx_repo,
+                base_commit=idx_base,
+                plan=idx_plan,
+                base_patch=base_patch_bytes,
+                base_patch_sha256=base_patch_sha,
+            )
+            self.assertEqual("FAIL", idx_proof_split_docs.verdict.status)
+            (idx_repo / "app.py").write_text("X = 1\n", encoding="utf-8")
+            idx_proof_split_code = lp.controller.run_unified_proof(
+                workspace=idx_repo,
+                base_commit=idx_base,
+                plan=idx_plan,
+                base_patch=base_patch_bytes,
+                base_patch_sha256=base_patch_sha,
+            )
+            self.assertEqual("FAIL", idx_proof_split_code.verdict.status)
+
 
 if __name__ == "__main__":
     unittest.main()
