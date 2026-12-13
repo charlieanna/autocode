@@ -628,11 +628,45 @@ def _sync_guard_worktree_tree_and_index(ws: Path, cand_wt: Path, *, stage_workin
             shutil.copy2(src, dst)
     _sanitize_clean_symlinks(ws_root, cand_root)
     if stage_working_tree:
+        staged_entries: list[bytes] = []
+        for rel in sorted(live_paths):
+            dst = cand_root / rel
+            if dst.is_symlink():
+                raw_link = os.fsencode(os.readlink(dst))
+                blob_proc = run_git(
+                    cand_root,
+                    ("hash-object", "-w", "--no-filters", "--stdin"),
+                    input_bytes=raw_link,
+                    check=False,
+                )
+                if blob_proc.returncode != 0:
+                    return False
+                blob_sha = blob_proc.stdout.decode("ascii").strip()
+                staged_entries.append(f"120000 {blob_sha} 0\t{rel}".encode())
+            elif dst.is_file():
+                blob_proc = run_git(
+                    cand_root,
+                    ("hash-object", "-w", "--no-filters", "--stdin"),
+                    input_bytes=dst.read_bytes(),
+                    check=False,
+                )
+                if blob_proc.returncode != 0:
+                    return False
+                blob_sha = blob_proc.stdout.decode("ascii").strip()
+                mode = "100755" if (os.lstat(dst).st_mode & 0o111) else "100644"
+                staged_entries.append(f"{mode} {blob_sha} 0\t{rel}".encode())
         if run_git(cand_root, ("read-tree", "--empty"), check=False).returncode != 0:
             return False
-        if run_git(cand_root, ("add", "-A"), check=False).returncode != 0:
-            return False
-        run_git(cand_root, ("update-index", "-q", "--ignore-submodules", "--refresh"), check=False)
+        if staged_entries:
+            upd = run_git(
+                cand_root,
+                ("update-index", "-z", "--index-info"),
+                input_bytes=b"\0".join(staged_entries) + b"\0",
+                check=False,
+            )
+            if upd.returncode != 0:
+                return False
+            run_git(cand_root, ("update-index", "-q", "--ignore-submodules", "--refresh"), check=False)
         return True
     filtered = _filter_clean_index_entries(ws_root)
     if filtered is None:

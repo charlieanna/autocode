@@ -2192,6 +2192,62 @@ class Tier1CCLIBoardMCPTests(unittest.TestCase):
             )
             self.assertEqual("FAIL", idx_proof_split_code.verdict.status)
 
+            # Run #20 P1: core.autocrlf=true clean conversion and tracked-but-ignored files must match
+            # deliver_to_branch() (--no-filters raw bytes & tracked paths preserved in guard replay index).
+            crlf_repo = tmp / "crlf_ignored_guard_repo"
+            _make_git_repo(
+                crlf_repo,
+                {
+                    ".gitignore": "tracked_ignored.txt\n",
+                    "README.md": "line one\nline two\n",
+                },
+            )
+            (crlf_repo / "tracked_ignored.txt").write_text("CLEAN\n", encoding="utf-8")
+            wt.run_git(crlf_repo, ("add", "-f", "tracked_ignored.txt"))
+            wt.run_git(crlf_repo, ("commit", "-m", "add tracked ignored file"))
+            crlf_base = wt.run_git(crlf_repo, ("rev-parse", "HEAD")).stdout.decode("ascii").strip()
+            wt.run_git(crlf_repo, ("config", "core.autocrlf", "true"))
+            # Guard rejects CRLF in :README.md and rejects FORBIDDEN in :tracked_ignored.txt.
+            crlf_plan = lp.CanonicalPlan(
+                revision=1,
+                summary="CRLF and tracked-ignored parity",
+                milestones=(
+                    lp.PlanMilestone(
+                        id="M1",
+                        title="Keep LF and clean tracked_ignored.txt",
+                        description="Guard index must match delivered raw bytes",
+                        advisory_paths=("README.md", "tracked_ignored.txt"),
+                        acceptance_criteria=("AC1",),
+                    ),
+                ),
+                guards=(
+                    lp.GuardSpec(
+                        criterion_id="AC1",
+                        command=(
+                            'python3 -c "import subprocess, sys; '
+                            "b1 = subprocess.check_output(['git', 'show', ':README.md']); "
+                            "b2 = subprocess.check_output(['git', 'show', ':tracked_ignored.txt']); "
+                            "sys.exit(1 if (b'\\r' in b1 or b'FORBIDDEN' in b2) else 0)\""
+                        ),
+                    ),
+                ),
+            )
+            (crlf_repo / "README.md").write_bytes(b"line one\r\nline two\r\n")
+            crlf_fail = lp.controller.run_unified_proof(
+                workspace=crlf_repo,
+                base_commit=crlf_base,
+                plan=crlf_plan,
+            )
+            self.assertEqual("FAIL", crlf_fail.verdict.status)
+            (crlf_repo / "README.md").write_bytes(b"line one\nline two\n")
+            (crlf_repo / "tracked_ignored.txt").write_text("FORBIDDEN\n", encoding="utf-8")
+            ignored_fail = lp.controller.run_unified_proof(
+                workspace=crlf_repo,
+                base_commit=crlf_base,
+                plan=crlf_plan,
+            )
+            self.assertEqual("FAIL", ignored_fail.verdict.status)
+
 
 if __name__ == "__main__":
     unittest.main()
