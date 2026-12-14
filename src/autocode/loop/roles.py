@@ -245,7 +245,11 @@ class VerifierOutcome:
         return tuple(f for f in self.findings if f.severity == "blocking")
 
 
-def _extract_json_object(raw_text: str, role_label: str) -> dict[str, Any]:
+class MalformedRoleJSON(PlanError):
+    """The provider did not return a parseable JSON report."""
+
+
+def extract_json_object(raw_text: str, role_label: str) -> dict[str, Any]:
     text = (raw_text or "").strip()
     m = _FENCED_RE.match(text)
     if m:
@@ -275,9 +279,9 @@ def _extract_json_object(raw_text: str, role_label: str) -> dict[str, Any]:
                 except ValueError:
                     pass
     if last_err is not None:
-        raise PlanError(f"{role_label} did not return valid JSON: {last_err}") from None
+        raise MalformedRoleJSON(f"{role_label} did not return valid JSON: {last_err}") from None
     if not isinstance(parsed, dict):
-        raise PlanError(f"{role_label} response must be a JSON object")
+        raise MalformedRoleJSON(f"{role_label} response must be a JSON object")
     return parsed
 
 
@@ -340,7 +344,8 @@ def build_architect_prompt(
         "- Set allow_import_seam=true whenever the plan introduces new modules, classes, functions, or symbols\n"
         "  (including all greenfield and new-feature tasks whose tests import newly added code); set\n"
         "  allow_import_seam=false only for in-place fixes to existing symbols.\n"
-        "- Return ONLY valid JSON matching the attached schema."
+        "- Return exactly one complete JSON object matching the schema. Escape quotes and line breaks in string "
+        "values. End the response after the closing brace without a checkpoint, explanation or second object."
     )
     return "\n\n".join(parts) + "\n"
 
@@ -624,7 +629,7 @@ def _require_dict_list(raw: Any, *, field_name: str) -> list[dict[str, Any]]:
 
 
 def parse_architect_output(raw_text: str, *, revision: int) -> ArchitectOutcome:
-    data = _extract_json_object(raw_text, "Architect")
+    data = extract_json_object(raw_text, "Architect")
     status_raw = data.get("status")
     if not isinstance(status_raw, str) or status_raw.strip().lower() not in ("ready", "needs_input"):
         raise PlanError(f"Architect returned invalid status: {status_raw!r}")
@@ -697,7 +702,7 @@ def parse_plan_review_output(
     backend: str = "",
     model: str = "",
 ) -> PlanReviewVerdict:
-    data = _extract_json_object(raw_text, "Plan Reviewer")
+    data = extract_json_object(raw_text, "Plan Reviewer")
     approved_raw = _require_bool(data.get("approved"), field_name="Plan Reviewer.approved")
     raw_concerns = _require_dict_list(data.get("concerns"), field_name="Plan Reviewer.concerns")
     concerns: list[ReviewConcern] = []
@@ -736,7 +741,7 @@ def parse_verifier_output(
     backend: str = "",
     model: str = "",
 ) -> VerifierOutcome:
-    data = _extract_json_object(raw_text, "Verifier/QA")
+    data = extract_json_object(raw_text, "Verifier/QA")
     approved_raw = _require_bool(data.get("approved"), field_name="Verifier/QA.approved")
     raw_findings = _require_dict_list(data.get("findings"), field_name="Verifier/QA.findings")
     findings: list[VerifierFinding] = []

@@ -211,6 +211,81 @@ def _plan_json(
 
 
 class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
+    def test_malformed_architect_reports_repair_once_on_the_same_route(self) -> None:
+        lp, pr = _lp(), _pr()
+        valid = _plan_json(summary="Fix pagination and preserve the original tests.")
+        malformed = (
+            valid[:-1],
+            valid.replace('"summary":', '"summary"', 1),
+            valid + '\nCheckpoint: {"status":"ready"}',
+        )
+
+        for name, replies, expected, expected_reviews, cost_limit in (
+            ("draft", [malformed[0], valid], "NEEDS_INPUT", 1, 1.0),
+            ("revision", [valid, malformed[2], valid], "NEEDS_INPUT", 2, 1.0),
+            ("twice", [malformed[0], malformed[1]], "STOPPED", 0, 1.0),
+            ("budget", [malformed[1]], "STOPPED", 0, 0.01),
+        ):
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as workspace:
+                tmp = Path(workspace)
+                repo = tmp / "repo"
+                _make_git_repo(repo, {"calc.py": "answer = 1\n"})
+                reports = iter(replies)
+                reviews = iter(
+                    [
+                        '{"approved":false,"summary":"Revise","concerns":[{"id":"C1","severity":"blocking",'
+                        '"summary":"Clarify the guard","file_ref":"calc.py","requested_change":"Keep the original test"}]}',
+                        '{"approved":true,"summary":"Approved","concerns":[]}',
+                    ]
+                    if name == "revision"
+                    else ['{"approved":true,"summary":"Approved","concerns":[]}']
+                )
+                primary = _ScriptedBackend(
+                    "kilocode",
+                    handler=lambda _: pr.RunResult(
+                        exit_code=0, final_text=next(reports), input_tokens=11, output_tokens=7, cost_usd=0.01
+                    ),
+                )
+                reviewer = _ScriptedBackend(
+                    "agy",
+                    handler=lambda _: pr.RunResult(exit_code=0, final_text=next(reviews), cost_usd=0.01),
+                )
+                registry = pr.BackendRegistry()
+                registry.register(primary)
+                registry.register(reviewer)
+                route = pr.RouteSpec("kilocode", "alibaba-token-plan/glm-5.4", "high")
+                ctrl = lp.LoopController(
+                    run_dir=tmp / "run",
+                    registry=registry,
+                    config=lp.LoopConfig(
+                        primary_route=route,
+                        verifier_route=pr.RouteSpec("agy", "gemini-4-neon", "high"),
+                        max_cost_usd=cost_limit,
+                        which=lambda exe: f"/usr/bin/{exe}",
+                    ),
+                )
+                state = ctrl.start(project_root=repo, task="Fix pagination", mode="plan_only")
+                self.assertEqual(expected, state.status, state.stop_detail)
+                self.assertEqual(expected_reviews, len(reviewer.calls))
+                self.assertEqual(len(replies), len(primary.calls))
+                self.assertTrue(all(q.route == route and q.readonly for q in primary.calls))
+                self.assertEqual(7 * len(replies), state.usage_by_role["architect"].output_tokens)
+                self.assertEqual(sorted(replies), sorted(q.report_path.read_text() for q in primary.calls))
+                repairs = [row for row in ctrl.store.read_events() if row["event"] == "architect_report_repair"]
+                self.assertEqual(1, len(repairs))
+                if name != "budget":
+                    self.assertIn("REPORT REPAIR", primary.calls[-1].prompt)
+                    self.assertNotIn(malformed[2], primary.calls[-1].prompt)
+                if expected_reviews:
+                    self.assertEqual("plan_approval", state.needs_input_kind)
+                    self.assertEqual(expected_reviews, state.plan_review_calls)
+                    self.assertEqual(expected_reviews, state.plan_revision)
+                    token = lp.load_plan(tmp / "run", revision=expected_reviews).approval_token()
+                    self.assertEqual(token, ctrl.approve_plan(token).approved_plan_token)
+                else:
+                    self.assertIsNone(state.approved_plan_token)
+                    self.assertEqual(0, state.plan_revision)
+
     def test_hard_2_call_plan_review_cap_stale_token_and_ambiguity_flow(self) -> None:
         lp, pr = _lp(), _pr()
         with tempfile.TemporaryDirectory() as tmp_str:

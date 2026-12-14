@@ -122,11 +122,13 @@ from .roles import (
     PLAN_REVIEWER_SCHEMA,
     VERIFIER_SCHEMA,
     ArchitectOutcome,
+    MalformedRoleJSON,
     VerifierOutcome,
     build_architect_prompt,
     build_builder_prompt,
     build_plan_reviewer_prompt,
     build_verifier_prompt,
+    extract_json_object,
     parse_architect_output,
     parse_plan_review_output,
     parse_verifier_output,
@@ -1455,6 +1457,7 @@ class LoopController:
         cur_state = state
         spent_set = set(cur_state.spent_backends)
         dead_accounts: set[str] = set(cur_state.dead_accounts)
+        repairing_architect_report = False
 
         while True:
             # Enforce hard budget ceiling before launching any paid provider stage (audit B2-30).
@@ -1534,6 +1537,23 @@ class LoopController:
             clear_inflight_launch(self.run_dir, lease)
 
             if not (result.quota_exceeded or result.auth_failed):
+                if role == "architect" and result.exit_code == 0 and not repairing_architect_report:
+                    try:
+                        extract_json_object(result.final_text, "Architect")
+                    except MalformedRoleJSON as error:
+                        repairing_architect_report = True
+                        self.store.append_event(
+                            "architect_report_repair",
+                            {"report": report_name, "attempt_id": attempt_id, "reason": str(error)},
+                        )
+                        prompt += (
+                            "\nREPORT REPAIR:\n"
+                            f"The previous response was rejected by the JSON parser. {error}\n"
+                            "Use the same task, requirements and revision above. Return one complete JSON "
+                            "object. Escape code and shell text inside JSON strings. Keep criteria concise "
+                            "so the report fits. End after the closing brace. No follow-up or checkpoint.\n"
+                        )
+                        continue
                 return cur_state, active_route, result
 
             # Quota or auth failure: record spent backend/account and attempt STRICT different-vendor failover (B2-12).
