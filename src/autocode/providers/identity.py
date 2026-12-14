@@ -58,7 +58,7 @@ BACKEND_EXECUTABLES: dict[str, str] = {
     "agy": "agy",
 }
 
-# Single-vendor built-in backends mapped to their canonical model family.
+# Default families for built-in backends. Resolve a concrete route through vendor_for_route.
 # Multi-vendor gateways (opencode, kilocode) are intentionally excluded because
 # their vendor depends on the concrete model route.
 SINGLE_VENDOR_FAMILIES: dict[str, str] = {
@@ -365,10 +365,12 @@ def independence_clash(
 def vendor_for_route(backend: str, model: str = "") -> str:
     """Resolve the canonical vendor family for a ``(backend, model)`` route.
 
-    Single-vendor built-in tools (``agy``/``gemini`` -> ``gemini``, ``codex`` -> ``openai``,
+    Antigravity serves Gemini and Claude. Single-vendor tools (``gemini`` -> ``gemini``, ``codex`` -> ``openai``,
     ``claude`` -> ``claude``) always resolve to their lab family; multi-vendor gateways
     (``opencode``, ``kilocode``) resolve from ``model``.
     """
+    if backend == "agy" and model_family(model) == "claude":
+        return "claude"
     if backend in SINGLE_VENDOR_FAMILIES:
         return SINGLE_VENDOR_FAMILIES[backend]
     return model_family(model) if model else backend

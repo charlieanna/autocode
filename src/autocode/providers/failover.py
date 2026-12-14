@@ -43,6 +43,7 @@ from .identity import (
     model_family,
     model_identity,
     paired_producers,
+    vendor_for_route,
     verifiers_for,
 )
 from .protocol import (
@@ -170,7 +171,7 @@ def forbidden_checker_vendors(
 
     Inspects every paired producer role (e.g. ``planner`` and ``architect`` for ``plan_reviewer``;
     ``builder`` for ``tester``, ``completion``, and ``verifier``), forbidding both the producer's
-    single-vendor backend AND its model family (so ``agy`` forbids both ``agy`` and ``gemini``,
+    backend and its actual model family (so Gemini via ``agy`` forbids both ``agy`` and ``gemini``,
     and ``google/gemini-*`` subscription routes).
     """
     if not is_checker_role(role):
@@ -185,7 +186,7 @@ def forbidden_checker_vendors(
         found_producer = True
         if route.backend in SINGLE_VENDOR_FAMILIES:
             forbidden_tools.add(route.backend)
-            forbidden_families.add(SINGLE_VENDOR_FAMILIES[route.backend])
+            forbidden_families.add(vendor_for_route(route.backend, route.model))
         if route.model:
             fam = model_family(route.model)
             if fam:
@@ -217,7 +218,7 @@ def forbidden_counterpart_vendors(
             continue
         if route.backend in SINGLE_VENDOR_FAMILIES:
             forbidden_tools.add(route.backend)
-            forbidden_families.add(SINGLE_VENDOR_FAMILIES[route.backend])
+            forbidden_families.add(vendor_for_route(route.backend, route.model))
         if route.model:
             fam = model_family(route.model)
             if fam:
@@ -234,7 +235,7 @@ def is_same_vendor_candidate(
     """True if ``(backend, model)`` shares a forbidden counterpart backend or lab family."""
     if backend in forbidden_tools:
         return True
-    tool_fam = SINGLE_VENDOR_FAMILIES.get(backend)
+    tool_fam = vendor_for_route(backend, model)
     if tool_fam and tool_fam in forbidden_families:
         return True
     model_fam = model_family(model) if model else ""

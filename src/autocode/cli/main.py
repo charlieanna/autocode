@@ -40,7 +40,12 @@ def _add_route_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--max-repair-rounds", type=int, default=2, help="Bounded Builder rework cap (0..3)")
     parser.add_argument("--stage-timeout", type=float, default=300.0, help="Per-stage provider timeout seconds")
     parser.add_argument("--proof-timeout", type=float, default=120.0, help="Per-suite proof timeout seconds")
-    parser.add_argument("--max-cost-usd", type=float, default=None, help="Optional hard cumulative USD spend cap")
+    parser.add_argument(
+        "--max-cost-usd",
+        type=float,
+        default=None,
+        help="Cumulative USD limit checked at call boundaries. Positive limits exclude unmetered Antigravity calls.",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -193,10 +198,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp_resp = step_sub.add_parser("respond")
     sp_resp.add_argument("--run-dir", required=True)
-    sp_resp.add_argument("--action", required=True, choices=["approve_plan", "answer", "resume", "stop"])
+    sp_resp.add_argument("--action", required=True, choices=["approve_plan", "revise_plan", "answer", "resume", "stop"])
     sp_resp.add_argument("--token", default=None)
     sp_resp.add_argument("--answers", nargs="*", default=None)
-    sp_resp.add_argument("--detail", default="")
+    sp_resp.add_argument(
+        "--detail", default="", help="Required revision feedback for revise_plan or an optional stop note"
+    )
     _add_route_flags(sp_resp)
 
     sp_chg = step_sub.add_parser("changes")

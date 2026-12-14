@@ -473,6 +473,10 @@ def format_step_summary(run_dir: Path, *, include_plan: bool = True) -> dict[str
                 "detail_kind": summary.needs_input_kind,
                 "token": summary.pending_approval_token,
                 "open_concerns_count": summary.open_concerns_count,
+                "open_concerns": list(summary.open_concerns),
+                "last_reviewed_revision": summary.last_reviewed_revision,
+                "current_revision_reviewed": summary.last_reviewed_revision == summary.plan_revision,
+                "actions": ["approve_plan", "revise_plan"],
             }
         elif summary.needs_input_kind == "ambiguity_questions":
             needs = {
@@ -513,6 +517,7 @@ def format_step_summary(run_dir: Path, *, include_plan: bool = True) -> dict[str
             "output_tokens": summary.total_output_tokens,
             "cached_tokens": summary.total_cached_tokens,
             "cost_usd": summary.total_cost_usd,
+            "unpriced_calls": summary.unpriced_calls,
             "by_role": dict(summary.usage_by_role),
         },
     }
@@ -714,16 +719,16 @@ class AgentStepService:
         rdir = self._validate_path(run_dir, label="run_dir")
         self._require_v2_run(run_dir, check_routes=(act not in ("stop", "stop_now", "pause")), check_workspace=True)
         ctrl = LoopController(run_dir=rdir, registry=self.registry, config=self.config)
-        if act == "approve_plan":
+        if act in ("approve_plan", "revise_plan"):
             tok = (token or "").strip()
             if tok == "-":
                 raise PlanError(
-                    "approve_plan requires an explicit SHA-256 plan approval token "
+                    f"{act} requires an explicit SHA-256 plan approval token "
                     "(dash '-' environment expansion is supported only by the direct CLI `autocode approve`)"
                 )
             if not tok:
-                raise PlanError("approve_plan requires an explicit SHA-256 plan approval token")
-            ctrl.approve_plan(tok)
+                raise PlanError(f"{act} requires an explicit SHA-256 plan approval token")
+            ctrl.approve_plan(tok, revision_feedback=(detail or "") if act == "revise_plan" else None)
         elif act == "answer":
             if not answers:
                 raise PlanError("answer requires at least one answer string")
@@ -733,7 +738,9 @@ class AgentStepService:
         elif act in ("stop", "stop_now", "pause"):
             ctrl.stop(detail=detail or "Stopped by user.")
         else:
-            raise ValueError(f"unsupported action {action!r}; expected approve_plan, answer, resume, or stop")
+            raise ValueError(
+                f"unsupported action {action!r}; expected approve_plan, revise_plan, answer, resume, or stop"
+            )
         return format_step_summary(rdir)
 
     def changes(self, run_dir: Path) -> dict[str, Any]:
@@ -803,6 +810,7 @@ class AgentStepService:
             "status": summary.status,
             "schema_era": summary.schema_era,
             "pin_valid": pin_valid,
+            "stage_history": StateStore(rdir).stage_history() if summary.schema_era == "v2" else [],
             "pr_receipt": receipt_data,
             "pr_markdown": markdown,
         }
@@ -851,6 +859,7 @@ class AgentStepService:
             "mutation_status": res.proof_result.mutation_status,
             "mutants_killed": res.proof_result.verdict.gap_map.killed_count,
             "mutants_survived": res.proof_result.verdict.gap_map.survived_count,
+            "proof_notes": list(res.proof_result.verdict.notes),
             "unresolved_gaps": list(res.unresolved_gaps),
             "stop_reason": res.stop_reason,
             "detail": res.detail,

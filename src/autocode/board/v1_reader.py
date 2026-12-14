@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from autocode.loop.lease import is_lease_owner_alive, read_lease
+from autocode.loop.plan import serialize_concerns
 from autocode.loop.state import RunStatus, StateStore
 
 BoardBucket = Literal["needs you", "working", "settled", "unreadable"]
@@ -43,6 +44,8 @@ class UnifiedRunSummary:
     pending_approval_token: str | None = None
     pending_questions: tuple[str, ...] = ()
     open_concerns_count: int = 0
+    last_reviewed_revision: int = 0
+    open_concerns: tuple[dict[str, str], ...] = ()
     completed_milestones: tuple[str, ...] = ()
     repair_round: int = 0
     verified_tree_sha256: str | None = None
@@ -55,6 +58,7 @@ class UnifiedRunSummary:
     total_output_tokens: int = 0
     total_cached_tokens: int = 0
     total_cost_usd: float | None = None
+    unpriced_calls: int = 0
     worker_alive: bool = False
     updated_at: float = 0.0
     next_command: str = ""
@@ -242,7 +246,8 @@ def load_run_summary(run_dir: Path, *, include_sensitive_tokens: bool = False) -
     out_tok = sum(u.output_tokens for u in st.usage_by_role.values())
     cache_tok = sum(u.cached_tokens for u in st.usage_by_role.values())
     costs = [u.cost_usd for u in st.usage_by_role.values() if u.cost_usd is not None]
-    total_cost = round(sum(costs), 6) if costs else None
+    unpriced = sum(u.unpriced_calls for u in st.usage_by_role.values())
+    total_cost = round(sum(costs), 6) if costs and not unpriced else None
     primary = f"{st.primary_backend}/{st.primary_model}" if st.primary_backend else ""
     verifier = f"{st.verifier_backend}/{st.verifier_model}" if st.verifier_backend else ""
     return UnifiedRunSummary(
@@ -263,6 +268,8 @@ def load_run_summary(run_dir: Path, *, include_sensitive_tokens: bool = False) -
         pending_approval_token=st.pending_approval_token if include_sensitive_tokens else None,
         pending_questions=st.pending_questions,
         open_concerns_count=len(st.open_review_concerns),
+        last_reviewed_revision=st.last_reviewed_revision,
+        open_concerns=tuple(serialize_concerns(st.open_review_concerns)),
         completed_milestones=st.completed_milestones,
         repair_round=st.repair_round,
         verified_tree_sha256=st.verified_tree_sha256,
@@ -275,6 +282,7 @@ def load_run_summary(run_dir: Path, *, include_sensitive_tokens: bool = False) -
         total_output_tokens=out_tok,
         total_cached_tokens=cache_tok,
         total_cost_usd=total_cost,
+        unpriced_calls=unpriced,
         worker_alive=worker_alive,
         updated_at=st.updated_at or state_path.stat().st_mtime,
         next_command=_next_command_v2(

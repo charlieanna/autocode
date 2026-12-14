@@ -29,6 +29,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from types import ModuleType
 from typing import Any
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
@@ -303,15 +304,382 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
             # Verify Round 2 prompt was diff-locked!
             self.assertIn("ROUND-2 DIFF-LOCKED CHECK", codex_b.calls[1].prompt)
 
-            # 3. Stale r1 token is refused; exact r2 token completes plan_only run cleanly -> DONE!
+            # A revision request must bind to r2 and cannot approve the resulting draft.
             r1 = lp.load_plan(tmp / "run", revision=1)
             r2 = lp.load_plan(tmp / "run", revision=2)
             with self.assertRaises(lp.StaleTokenError):
                 ctrl.approve_plan(r1.approval_token())
 
-            s3 = ctrl.approve_plan(r2.approval_token())
+            cli = importlib.import_module("autocode.cli.agent_step")
+            mcp = importlib.import_module("autocode.cli.mcp_server")
+            svc = cli.AgentStepService(registry=reg, config=cfg)
+            server = mcp.MCPServer(service=svc, default_workspace=tmp)
+            gate = svc.status(tmp / "run")["needs"]
+            self.assertEqual("Specify NaN behavior", gate["open_concerns"][0]["requested_change"])
+            self.assertTrue(gate["current_revision_reviewed"])
+            self.assertIn("revise_plan", gate["actions"])
+            with self.assertRaises(lp.StaleTokenError):
+                svc.respond(tmp / "run", action="revise_plan", token=r1.approval_token(), detail="Change it")
+            with self.assertRaisesRegex(lp.PlanError, "feedback"):
+                svc.respond(tmp / "run", action="revise_plan", token=gate["token"], detail="  ")
+            self.assertEqual(3, len(agy_b.calls))
+            server.handle_message(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
+            )
+            server.handle_message({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            msg = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "autocode_respond",
+                        "arguments": {
+                            "run_dir": str(tmp / "run"),
+                            "action": "revise_plan",
+                            "token": gate["token"],
+                            "detail": "Reject NaN at the public boundary",
+                        },
+                    },
+                }
+            )
+            response = msg["result"]
+            self.assertFalse(response["isError"], response)
+            revised = response["structuredContent"]
+            self.assertEqual("NEEDS_INPUT", revised["status"])
+            self.assertEqual(3, revised["plan_revision"])
+            self.assertFalse(revised["needs"]["current_revision_reviewed"])
+            self.assertEqual(2, revised["needs"]["last_reviewed_revision"])
+            self.assertIn("Reject NaN at the public boundary", agy_b.calls[-1].prompt)
+            self.assertIn("Specify NaN behavior", agy_b.calls[-1].prompt)
+            self.assertIn(r2.summary, agy_b.calls[-1].prompt)
+            board = importlib.import_module("autocode.board")
+            lines = board.render_run_lines(board.load_run_summary(tmp / "run"))
+            self.assertIn("Revision 3 has not been reviewed.", [line for _, line in lines])
+            self.assertTrue(any("Specify NaN behavior" in line for _, line in lines))
+            self.assertEqual(2, len(codex_b.calls))
+            with self.assertRaises(lp.StaleTokenError):
+                ctrl.approve_plan(r2.approval_token())
+            s3 = ctrl.approve_plan(revised["needs"]["token"])
             self.assertEqual("DONE", s3.status)
-            self.assertEqual(r2.approval_token(), s3.approved_plan_token)
+            self.assertEqual(lp.load_plan(tmp / "run", revision=3).approval_token(), s3.approved_plan_token)
+            self.assertEqual(
+                ["requirements_gather", "draft_plan", "review_plan", "revise_plan", "finalize_plan", "revise_plan"],
+                svc.evidence(tmp / "run")["stage_history"],
+            )
+
+    def test_nine_stage_evidence_with_two_vendors_on_antigravity(self) -> None:
+        lp, pr = _lp(), _pr()
+        cli = importlib.import_module("autocode.cli.agent_step")
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            repo, run = tmp / "repo", tmp / "run"
+            _make_git_repo(
+                repo,
+                {
+                    "calc.py": "answer = 1\n",
+                    "tests/__init__.py": "",
+                    "tests/test_answer.py": "import unittest, calc\nclass Test(unittest.TestCase):\n"
+                    "    def test_type(self):\n        self.assertIsInstance(calc.answer, int)\n",
+                },
+            )
+
+            def handle(req: Any) -> Any:
+                checking = req.role in ("plan_reviewer", "verifier")
+                self.assertEqual("gemini-4-neon" if checking else "claude-opus-5-5", req.route.model)
+                self.assertEqual(req.role != "builder", req.readonly)
+                if req.role == "architect":
+                    return pr.RunResult(exit_code=0, final_text=_plan_json(summary="Change answer to two"))
+                if req.role == "plan_reviewer":
+                    final = "ROUND-2 DIFF-LOCKED CHECK" in req.prompt
+                    return pr.RunResult(
+                        exit_code=0,
+                        final_text=json.dumps(
+                            {
+                                "approved": final,
+                                "summary": "Review",
+                                "concerns": []
+                                if final
+                                else [
+                                    {
+                                        "id": "C1",
+                                        "severity": "blocking",
+                                        "summary": "Cover the type too",
+                                        "file_ref": "calc.py",
+                                        "requested_change": "Keep test_type",
+                                    }
+                                ],
+                            }
+                        ),
+                    )
+                if req.role == "builder":
+                    (req.workspace / "calc.py").write_text("answer = 2\n")
+                    with (req.workspace / "tests/test_answer.py").open("a") as f:
+                        f.write("    def test_two(self):\n        self.assertEqual(2, calc.answer)\n")
+                    return pr.RunResult(exit_code=0)
+                self.assertIn("test_two", req.prompt)
+                return pr.RunResult(
+                    exit_code=0,
+                    final_text=json.dumps({"approved": True, "summary": "Verified", "findings": [], "gap_waivers": []}),
+                )
+
+            registry = pr.BackendRegistry()
+            agy = _ScriptedBackend("agy", handler=handle)
+            registry.register(agy)
+            cfg = lp.LoopConfig(
+                primary_route=pr.RouteSpec("agy", "claude-opus-5-5", "high"),
+                verifier_route=pr.RouteSpec("agy", "gemini-4-neon", "high"),
+            )
+            svc = cli.AgentStepService(registry=registry, config=cfg)
+            gate = svc.start(project_root=repo, task="Correct answer", run_dir=run)
+            self.assertEqual(2, gate["plan_review_calls"])
+            self.assertTrue(gate["needs"]["current_revision_reviewed"])
+            self.assertEqual(4, len(agy.calls))
+            done = svc.respond(run, action="approve_plan", token=gate["needs"]["token"])
+            self.assertTrue(done["done"], done)
+            self.assertEqual(6, len(agy.calls))
+            self.assertEqual(6, done["usage"]["unpriced_calls"])
+            evidence = svc.evidence(run)
+            self.assertTrue(evidence["pin_valid"])
+            self.assertEqual(
+                [
+                    "requirements_gather",
+                    "draft_plan",
+                    "review_plan",
+                    "revise_plan",
+                    "finalize_plan",
+                    "plan_task",
+                    "builder",
+                    "tester",
+                    "review_completion",
+                ],
+                evidence["stage_history"],
+            )
+
+    def test_uncosted_calls_stop_capped_runs_and_keep_partial_usage(self) -> None:
+        lp, pr = _lp(), _pr()
+        cli = importlib.import_module("autocode.cli.agent_step")
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            _make_git_repo(tmp / "repo", {"calc.py": "value = 1\n"})
+            cfg = lp.LoopConfig(
+                primary_route=pr.RouteSpec("agy", "claude-opus-5-5", "high"),
+                verifier_route=pr.RouteSpec("codex", "gpt-6.2-sol", "high"),
+                max_cost_usd=5.0,
+            )
+            registry = pr.BackendRegistry()
+            # A known unmetered transport must be refused before the first provider launch.
+            real = pr.AgyBackend()
+            registry.register(real)
+            with patch.object(real, "run", side_effect=AssertionError("unexpected model launch")) as launch:
+                run = lp.LoopController(run_dir=tmp / "blocked", registry=registry, config=cfg)
+                stopped = run.start(project_root=tmp / "repo", task="Refuse unmetered provider", mode="plan_only")
+                self.assertEqual("budget_exceeded", stopped.stop_reason)
+                self.assertIn("Antigravity", stopped.stop_detail)
+                launch.assert_not_called()
+            registry = pr.BackendRegistry()
+            fake = _ScriptedBackend(
+                "agy", handler=lambda _: pr.RunResult(exit_code=0, input_tokens=100, final_text=_plan_json())
+            )
+            registry.register(fake)
+            ctrl = lp.LoopController(run_dir=tmp / "run", registry=registry, config=cfg)
+            stopped = ctrl.start(project_root=tmp / "repo", task="Refuse missing receipt", mode="plan_only")
+            self.assertEqual("budget_exceeded", stopped.stop_reason)
+            self.assertEqual(1, len(fake.calls))
+            ctrl.store.record_role_usage("architect", cost_usd=0.25)
+            self.assertEqual("budget_exceeded", ctrl.resume().stop_reason)
+            self.assertEqual(1, len(fake.calls))
+            usage = cli.format_step_summary(tmp / "run")["usage"]
+            self.assertIsNone(usage["cost_usd"])
+            self.assertEqual(1, usage["unpriced_calls"])
+            self.assertEqual(0.25, usage["by_role"]["architect"]["cost_usd"])
+            self.assertEqual(100, usage["input_tokens"])
+
+    def test_interactive_unpriced_verifier_blocks_receipt_and_paid_retry(self) -> None:
+        lp, pr = _lp(), _pr()
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            repo, run = tmp / "repo", tmp / "run"
+            _make_git_repo(repo, {"README.md": "Original"})
+            cfg = lp.LoopConfig(
+                primary_route=pr.RouteSpec("claude", "claude-opus-5-5", "high"),
+                verifier_route=pr.RouteSpec("codex", "gpt-6.2-sol", "high"),
+                max_cost_usd=5,
+            )
+            registry = pr.BackendRegistry()
+            registry.register(
+                _ScriptedBackend(
+                    "claude", handler=lambda _: pr.RunResult(exit_code=0, cost_usd=0.2, final_text=_plan_json())
+                )
+            )
+            checker = _ScriptedBackend(
+                "codex",
+                handler=lambda req: pr.RunResult(
+                    exit_code=0,
+                    output_tokens=100,
+                    cost_usd=0.1 if req.role == "plan_reviewer" else None,
+                    final_text=json.dumps(
+                        {"approved": True, "summary": "OK", "concerns": []}
+                        if req.role == "plan_reviewer"
+                        else {"approved": True, "summary": "OK", "findings": [], "gap_waivers": []}
+                    ),
+                ),
+            )
+            registry.register(checker)
+            ctrl = lp.LoopController(run_dir=run, registry=registry, config=cfg)
+            gate = ctrl.start(project_root=repo, task="Update docs", mode="plan_only")
+            ctrl.approve_plan(gate.pending_approval_token)
+            (repo / "README.md").write_text("Updated")
+            for _ in range(2):
+                result = lp.verify_plan_workspace(run_dir=run, workspace=repo, registry=registry, config=cfg)
+                self.assertEqual("budget_exceeded", result.stop_reason, result.detail)
+                self.assertFalse(result.passed)
+                self.assertIsNone(result.pr_receipt)
+                self.assertEqual(["plan_reviewer", "verifier"], [r.role for r in checker.calls])
+            self.assertFalse((run / "verify-plan-receipt.json").exists())
+
+    def test_shared_collection_failure_stops_without_builder_repair(self) -> None:
+        lp, pr = _lp(), _pr()
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            repo = tmp / "repo"
+            _make_git_repo(
+                repo,
+                {
+                    "calc.py": "value = 1\n",
+                    "tests/__init__.py": "",
+                    "tests/test_calc.py": "import missing_test_support_4611\nimport unittest, calc\n"
+                    "class T(unittest.TestCase):\n    def test_value(self):\n        self.assertEqual(calc.value, 2)\n",
+                },
+            )
+
+            def build(req: Any) -> Any:
+                if req.role == "architect":
+                    return pr.RunResult(exit_code=0, final_text=_plan_json())
+                (req.workspace / "calc.py").write_text("value = 2\n")
+                return pr.RunResult(exit_code=0)
+
+            registry = pr.BackendRegistry()
+            producer = _ScriptedBackend("agy", handler=build)
+            registry.register(producer)
+            registry.register(
+                _ScriptedBackend(
+                    "codex",
+                    handler=lambda _: pr.RunResult(
+                        exit_code=0, final_text=json.dumps({"approved": True, "summary": "OK", "concerns": []})
+                    ),
+                )
+            )
+            cfg = lp.LoopConfig(
+                primary_route=pr.RouteSpec("agy", "gemini-4-neon", "high"),
+                verifier_route=pr.RouteSpec("codex", "gpt-6.2-sol", "high"),
+            )
+            ctrl = lp.LoopController(run_dir=tmp / "run", registry=registry, config=cfg)
+            plan = ctrl.start(project_root=repo, task="Correct value", mode="unattended")
+            stopped = ctrl.approve_plan(plan.pending_approval_token)
+            self.assertEqual("environment_error", stopped.stop_reason, stopped.stop_detail)
+            self.assertIn("missing_test_support_4611", stopped.stop_detail)
+            self.assertEqual(0, stopped.repair_round)
+            self.assertEqual(["architect", "builder"], [r.role for r in producer.calls])
+            interactive = lp.verify_plan_workspace(
+                run_dir=tmp / "run", workspace=Path(stopped.workspace), registry=registry, config=cfg
+            )
+            self.assertEqual("environment_error", interactive.stop_reason)
+            self.assertFalse(interactive.passed)
+
+    def test_generated_import_built_from_each_source_and_candidate_only_error_is_not_setup(self) -> None:
+        lp = _lp()
+        verify = importlib.import_module("autocode.proof.verify")
+        with tempfile.TemporaryDirectory() as tmp_str:
+            repo = Path(tmp_str) / "repo"
+            base = _make_git_repo(
+                repo,
+                {
+                    "pyproject.toml": "[build-system]\nbuild-backend = 'local.backend'\nrequires=[]\n",
+                    "src/samplepkg/__init__.py": "from .generated import value\n",
+                    "src/samplepkg/constants.py": "value = 1\n",
+                    "tests/__init__.py": "",
+                    "tests/test_check.py": "import unittest, samplepkg\nclass Test(unittest.TestCase):\n"
+                    "    def test_number(self):\n        self.assertIsInstance(samplepkg.value, int)\n",
+                },
+            )
+            plan = lp.parse_architect_output(_plan_json(), revision=1).plan
+            (repo / "src/samplepkg/constants.py").write_text("value = 2\n")
+            with (repo / "tests/test_check.py").open("a") as f:
+                f.write("    def test_new(self):\n        self.assertEqual(2, samplepkg.value)\n")
+            original = verify.run_command
+            builds = []
+
+            def command(cmd: str, cwd: Path, log: Path, **kwargs: Any) -> Any:
+                if " -m build " in cmd:
+                    self.assertIn("--no-isolation", cmd)
+                    self.assertNotEqual(repo.resolve(), cwd.resolve())
+                    src = cwd / "src/samplepkg"
+                    generated = (src / "constants.py").read_text()
+                    builds.append(generated)
+                    (src / "generated.py").write_text(generated)
+                    return {"exit_code": 0}
+                return original(cmd, cwd, log, **kwargs)
+
+            with patch.object(verify, "run_command", side_effect=command):
+                result = lp.run_unified_proof(workspace=repo, plan=plan, base_commit=base)
+                self.assertEqual(["value = 1\n", "value = 2\n"], builds)
+                self.assertEqual("PASS", result.verdict.status, result.verdict)
+                self.assertEqual(1, len(result.verdict.fail_to_pass))
+                self.assertFalse((repo / "src/samplepkg/generated.py").exists())
+                (repo / "src/samplepkg/__init__.py").write_text("import broken_candidate_only_4611\n")
+                broken = lp.run_unified_proof(workspace=repo, plan=plan, base_commit=base)
+                self.assertFalse(broken.environment_error)
+                self.assertNotEqual("PASS", broken.verdict.status)
+                self.assertEqual(2, len(builds))
+
+    def test_surviving_mutant_rechecked_against_existing_tests(self) -> None:
+        lp = _lp()
+        with tempfile.TemporaryDirectory() as tmp_str:
+            repo = Path(tmp_str) / "repo"
+            base = _make_git_repo(
+                repo,
+                {
+                    "calc.py": "def clamp(n):\n    return max(n, 0)\n",
+                    "tests/__init__.py": "",
+                    "tests/test_calc.py": "import unittest, calc\nclass T(unittest.TestCase):\n"
+                    "    def test_negative(self):\n        self.assertEqual(calc.clamp(-1), 0)\n",
+                },
+            )
+            (repo / "calc.py").write_text("def clamp(n):\n    if n < 0:\n        return 0\n    return min(n, 10)\n")
+            with (repo / "tests/test_calc.py").open("a") as f:
+                f.write("    def test_high(self):\n        self.assertEqual(10, calc.clamp(11))\n")
+            plan = lp.parse_architect_output(_plan_json(), revision=1).plan
+            result = lp.run_unified_proof(workspace=repo, plan=plan, base_commit=base)
+            self.assertIn("test_negative", " ".join(result.verdict.notes))
+            self.assertGreater(result.verdict.gap_map.killed_count, 0)
+
+    def test_star_import_preserves_previously_implicit_bindings(self) -> None:
+        lp = _lp()
+        with tempfile.TemporaryDirectory() as tmp_str:
+            repo = Path(tmp_str) / "repo"
+            base = _make_git_repo(
+                repo,
+                {
+                    "pkg/__init__.py": "from .ops import *\n",
+                    "pkg/ops.py": "old = 1\n",
+                    "tests/__init__.py": "",
+                    "tests/test_api.py": "import unittest, pkg\nclass Test(unittest.TestCase):\n"
+                    "    def test_old(self):\n        self.assertEqual(1, pkg.old)\n",
+                },
+            )
+            plan = lp.parse_architect_output(_plan_json(), revision=1).plan
+            with (repo / "tests/test_api.py").open("a") as f:
+                f.write("    def test_new(self):\n        self.assertEqual(2, pkg.new)\n")
+            for keep in (False, True):
+                names = ["old", "new"] + (["ops"] if keep else [])
+                (repo / "pkg/__init__.py").write_text(f"from .ops import *\nnew = 2\n__all__ = {names!r}\n")
+                verdict = lp.run_unified_proof(workspace=repo, plan=plan, base_commit=base).verdict
+                if keep:
+                    self.assertEqual("PASS", verdict.status, verdict)
+                else:
+                    self.assertIn("pkg/__init__.py: star import lost ops", verdict.failures)
+                    self.assertEqual("FAIL", verdict.status)
 
     def test_strict_cross_vendor_quota_failover_and_honest_stop_when_no_vendor_remains(self) -> None:
         lp, pr = _lp(), _pr()
@@ -538,6 +906,21 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
             s_done = ctrl.approve_plan(plan.approval_token())
             self.assertEqual("DONE", s_done.status)
             self.assertEqual(1, s_done.repair_round)
+            self.assertEqual(
+                [
+                    "requirements_gather",
+                    "draft_plan",
+                    "review_plan",
+                    "plan_task",
+                    "builder",
+                    "tester",
+                    "review_completion",
+                    "builder",
+                    "tester",
+                    "review_completion",
+                ],
+                ctrl.store.stage_history(),
+            )
             self.assertIsNotNone(s_done.verified_tree_sha256)
             self.assertIsNotNone(s_done.delivered_commit_sha)
             # Unlisted test file tests/test_extra.py was NOT reverted and IS in delivered branch commit!

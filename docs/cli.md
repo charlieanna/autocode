@@ -655,6 +655,32 @@ so such a server ends `start` with exit status 1 instead.
 A run started before its project named `serve` has none: name it in
 `.autocode/config.toml` and start a new run.
 
+## Revising an opt-in clean-core plan
+
+With `AUTOCODE_CLEAN_CORE=1`, `agent-step status` and MCP `autocode_status`
+show each open concern with its requested change and the revision that received
+the review. To request a change, send `revise_plan` to `autocode_respond` with
+the current token and feedback in `detail`. The equivalent CLI command is
+
+```sh
+autocode agent-step respond --run-dir RUN --action revise_plan --token TOKEN --detail "Keep all existing public exports"
+```
+
+The Architect receives the current draft, the concerns and the feedback. The
+two-call review allowance stays fixed. Once it is exhausted, the next draft
+shows `current_revision_reviewed=false`. The previous concerns stay visible and
+approval requires the new token.
+
+`agent-step evidence` and `autocode_evidence` report the logical stages in
+`stage_history`. A stage can repeat during repair. Revision and final review
+appear only when performed. A plan-only run ends at approval. The history
+includes attempts, so check the outcome and pinned receipt for completion.
+
+A run with unpriced calls reports the count as `usage.unpriced_calls` and leaves
+the total dollar cost unknown. A positive dollar limit prevents launching
+Antigravity because its receipts can omit prices. Other providers are checked at
+call boundaries. An individual call may exceed the remaining allowance.
+
 ## Subcommand options
 
 These options belong to the command in the first column. A shared spelling can

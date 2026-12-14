@@ -391,6 +391,12 @@ def parse_jsonl_usage(text: str) -> tuple[int, int, int, float | None]:
                     cached_tokens += cached
                 if out is not None:
                     output_tokens += out
+            for source in (obj["result"], agy_usage, obj):
+                if isinstance(source, dict):
+                    cost_val = _finite_float(source.get("total_cost_usd", source.get("cost_usd")))
+                    if cost_val is not None and cost_val >= 0:
+                        cost_total = cost_val
+                        break
             continue
 
         # 2. Gemini CLI (`{"type": "result", "stats": {"input_tokens": N, "cached": C, "output_tokens": O}}`).

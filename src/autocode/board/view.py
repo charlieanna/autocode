@@ -124,6 +124,15 @@ def render_run_lines(row: UnifiedRunSummary, *, width: int = 100) -> list[Line]:
         lines.append(("plain", f"Commit SHA:  {row.delivered_commit_sha}"[:width]))
     if row.needs_input_kind:
         lines.append(("alert", f"Needs input: {row.needs_input_kind}"))
+    if row.needs_input_kind in ("plan_approval", "plan_approval_at_cap"):
+        if row.plan_revision != row.last_reviewed_revision:
+            lines.append(("alert", f"Revision {row.plan_revision} has not been reviewed."))
+        for concern in row.open_concerns:
+            lines.append(
+                ("alert", f"  {concern['severity']} on r{row.last_reviewed_revision}: {concern['summary']}"[:width])
+            )
+            if concern["requested_change"]:
+                lines.append(("plain", f"  {concern['requested_change']}"[:width]))
     if row.pending_questions:
         lines.append(("head", "Questions:"))
         for idx, q in enumerate(row.pending_questions, start=1):

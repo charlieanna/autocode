@@ -873,6 +873,9 @@ print(json.dumps({"type": "step_finish", "usage": {"input_tokens": 60, "output_t
             ]
         )
         self.assertEqual((26850, 352, 11195, None), p.parse_jsonl_usage(agy_stream))
+        for field in ({"cost_usd": 0.25}, {"usage": {"total_cost_usd": 0.25}}):
+            metered = json.dumps({"event": "result", "result": field})
+            self.assertEqual(0.25, p.parse_jsonl_usage(metered)[3])
         agy_text, agy_err = p.extract_stream_outcome(agy_stream)
         self.assertEqual("", agy_err)
         self.assertEqual({"approved": True}, json.loads(agy_text))

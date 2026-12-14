@@ -28,7 +28,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -53,6 +53,7 @@ from autocode.proof import (
 )
 from autocode.proof.baseline import remove_tree as remove_scratch_tree
 from autocode.providers import (
+    AgyBackend,
     BackendRegistry,
     BackendUnavailableError,
     ProviderBackend,
@@ -209,6 +210,7 @@ class UnifiedProofResult:
     diff_summary: DiffSummary | None = None
     coverage_status: str = "ok"
     mutation_status: str = "ok"
+    environment_error: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -959,15 +961,72 @@ def run_unified_proof(
                 timeout_seconds=timeout_seconds,
             )
 
+        proof_notes: list[str] = []
         named_test_guards = any(g.test_name is not None for g in plan.guards)
         docs_cmd_only_guards = diff_cls.kind == "docs_only" and not named_test_guards
         if fw is not None and not docs_cmd_only_guards:
             cand_raw = verify.run_suite(fw, fw.suite, replays.candidate, ev_dir, "candidate", timeout=timeout_seconds)
-            cand_receipt = _to_command_receipt(cand_raw, fw.suite)
-
             eb_raw = verify.run_suite(
                 fw, fw.suite, replays.effective_base, ev_dir, "effective_base", timeout=timeout_seconds
             )
+            missing_modules = verify.missing_imports(eb_raw) & verify.missing_imports(cand_raw)
+            if missing_modules and fw.name in ("pytest", "unittest"):
+                generated = verify.build_missing_modules(
+                    ws,
+                    resolved_base,
+                    replays.effective_base,
+                    replays.base_with_candidate_tests,
+                    missing_modules,
+                    ev_dir,
+                    timeout_seconds,
+                )
+                if generated and generated == verify.build_missing_modules(
+                    ws,
+                    resolved_base,
+                    replays.candidate,
+                    replays.candidate_with_base_tests,
+                    missing_modules,
+                    ev_dir,
+                    timeout_seconds,
+                ):
+                    proof_notes.append(
+                        "Built missing modules separately for base and candidate: " + ", ".join(sorted(generated))
+                    )
+                    eb_raw = verify.run_suite(
+                        fw, fw.suite, replays.effective_base, ev_dir, "effective_base_built", timeout=timeout_seconds
+                    )
+                    cand_raw = verify.run_suite(
+                        fw, fw.suite, replays.candidate, ev_dir, "candidate_built", timeout=timeout_seconds
+                    )
+                    missing_modules = verify.missing_imports(eb_raw) & verify.missing_imports(cand_raw)
+            setup_error = ""
+            if missing_modules:
+                setup_error = "Base and candidate cannot collect tests. Missing modules: " + ", ".join(
+                    sorted(missing_modules)
+                )
+            elif eb_raw.get("timed_out") and cand_raw.get("timed_out"):
+                setup_error = f"Base and candidate test suites both timed out after {timeout_seconds:g}s."
+            elif eb_raw.get("error") and eb_raw["error"] == cand_raw.get("error"):
+                setup_error = f"Base and candidate test commands could not start: {eb_raw['error']}"
+            if setup_error:
+                return UnifiedProofResult(
+                    source_tree_sha256=snap.sha256,
+                    changes=changes,
+                    diff_unified=diff_summary.unified_diff,
+                    framework_name=fw.name,
+                    diff_summary=diff_summary,
+                    environment_error=setup_error,
+                    coverage_status=coverage_status,
+                    mutation_status=mutation_status,
+                    verdict=ProofVerdict(
+                        status="UNVERIFIED",
+                        diff_kind=diff_cls.kind,
+                        guard_only=plan.guard_only,
+                        unverified=(setup_error,),
+                        notes=tuple(proof_notes),
+                    ),
+                )
+            cand_receipt = _to_command_receipt(cand_raw, fw.suite)
             eb_receipt = _to_command_receipt(eb_raw, fw.suite)
 
             cb_raw = verify.run_suite(
@@ -1125,22 +1184,46 @@ def run_unified_proof(
                 elif not proving_ids:
                     mutation_status = "skipped_no_named_tests"
                 else:
+                    candidate_passes = set(cand_receipt.results.passed) if cand_receipt.results else set()
+
+                    def run_mutant(cmd: str, label: str, remaining: float | None) -> Mapping[str, Any]:
+                        started = time.monotonic()
+                        limit = min(timeout_seconds, 60.0, remaining if remaining is not None else 60.0)
+                        observed = verify.run_suite(
+                            fw, cmd, replays.candidate, ev_dir / "mutants", label, timeout=limit
+                        )
+                        # A new regression test can miss an existing behavior on the same changed line.
+                        left = limit - (time.monotonic() - started)
+                        if (
+                            narrowed
+                            and narrowed != fw.suite
+                            and left > cand_raw.get("duration_seconds", 0)
+                            and mutation_check.judge(observed, proving_ids)[0] == "survived"
+                        ):
+                            full = verify.run_suite(
+                                fw, fw.suite, replays.candidate, ev_dir / "mutants", label + "-full", timeout=left
+                            )
+                            results = full.get("results") or {}
+                            caught = candidate_passes.intersection(results.get("failed", ()))
+                            if (
+                                caught
+                                and results.get("complete")
+                                and not results.get("collection_errors")
+                                and not full.get("timed_out")
+                                and not full.get("error")
+                                and full.get("exit_code")
+                            ):
+                                proof_notes.append(f"{label} caught by existing test {min(caught)} in the full suite")
+                                return full
+                        return observed
+
                     mutants = mutation_check.run_mutations(
                         tree=replays.candidate,
                         framework_name=fw.name,
                         command=mut_cmd,
                         proving_tests=proving_ids,
                         changed_lines_by_file=changed_lines_by_file,
-                        run_suite_fn=lambda cmd, lbl, rem=None: verify.run_suite(
-                            fw,
-                            cmd,
-                            replays.candidate,
-                            ev_dir / "mutants",
-                            lbl,
-                            timeout=min(timeout_seconds, 60.0)
-                            if rem is None
-                            else max(0.5, min(timeout_seconds, 60.0, rem)),
-                        ),
+                        run_suite_fn=run_mutant,
                         limit_per_file=max_mutants_per_file,
                         max_total_mutants=max_total_mutants,
                         budget_seconds=max_mutation_seconds,
@@ -1177,6 +1260,32 @@ def run_unified_proof(
             candidate_blobs=candidate_blobs,
             roots=effective_base.roots,
         )
+        if proof_notes:
+            verdict = replace(verdict, notes=(*verdict.notes, *proof_notes))
+        if verdict.status == "PASS":
+            for index, rel in enumerate(diff_cls.product_files):
+                if not rel.endswith(".py") or rel not in effective_base.files or rel not in candidate_blobs:
+                    continue
+                if b"__all__" not in effective_base.files[rel] and b"__all__" not in candidate_blobs[rel]:
+                    continue
+                original = verify.star_exports(
+                    replays.effective_base, rel, ev_dir / f"exports-{index}-base.log", timeout_seconds
+                )
+                current = verify.star_exports(
+                    replays.candidate, rel, ev_dir / f"exports-{index}-candidate.log", timeout_seconds
+                )
+                if original is None or current is None:
+                    verdict = replace(
+                        verdict,
+                        status="FAIL" if verdict.failures else "UNVERIFIED",
+                        unverified=(*verdict.unverified, f"{rel}: could not verify star imports"),
+                    )
+                elif lost := sorted(original - current):
+                    verdict = replace(
+                        verdict,
+                        status="FAIL",
+                        failures=(*verdict.failures, f"{rel}: star import lost {', '.join(lost)}"),
+                    )
         return UnifiedProofResult(
             source_tree_sha256=snap.sha256,
             changes=changes,
@@ -1210,13 +1319,34 @@ def _record_role_usage(state: RunState, role: str, result: RunResult) -> dict[st
         input_tokens=result.input_tokens,
         output_tokens=result.output_tokens,
         cached_tokens=result.cached_tokens,
-        cost_usd=result.cost_usd,
+        cost_usd=_reported_cost(result),
     )
     return updated
 
 
-def _total_measured_cost(usage_by_role: Mapping[str, RoleUsage]) -> float:
-    return round(sum(u.cost_usd for u in usage_by_role.values() if u.cost_usd is not None), 6)
+def _reported_cost(result: RunResult) -> float | None:
+    if (
+        result.cost_usd is None
+        and result.auth_failed
+        and not (result.input_tokens or result.output_tokens or result.cached_tokens)
+    ):
+        return 0.0  # Sign-in refused before inference.
+    return result.cost_usd
+
+
+def _spend_stop(
+    usage: Mapping[str, RoleUsage], cap: float | None, backend: ProviderBackend | None = None
+) -> str | None:
+    if cap is None:
+        return None
+    if any(u.unpriced_calls for u in usage.values()):
+        return "Cannot enforce max_cost_usd because a provider did not report a valid dollar cost."
+    spent = round(sum(u.cost_usd for u in usage.values() if u.cost_usd is not None), 6)
+    if spent >= cap:
+        return f"Cumulative measured spend (${spent:.4f}) reached max_cost_usd (${cap:.4f})."
+    if isinstance(backend, AgyBackend):
+        return "Antigravity does not reliably report dollar costs. Cannot enforce max_cost_usd on this route."
+    return None
 
 
 def _with_state(state: RunState, **updates: Any) -> RunState:
@@ -1279,13 +1409,7 @@ class LoopController:
         return min(caps) if caps else None
 
     def _budget_exceeded_detail(self, state: RunState) -> str | None:
-        cap = self._effective_max_cost(state)
-        if cap is None:
-            return None
-        spent = _total_measured_cost(state.usage_by_role)
-        if spent >= cap:
-            return f"Cumulative measured spend (${spent:.4f}) reached max_cost_usd (${cap:.4f})."
-        return None
+        return _spend_stop(state.usage_by_role, self._effective_max_cost(state))
 
     def _run_role(
         self,
@@ -1315,7 +1439,8 @@ class LoopController:
 
         while True:
             # Enforce hard budget ceiling before launching any paid provider stage (audit B2-30).
-            budget_msg = self._budget_exceeded_detail(cur_state)
+            backend = self.registry.get(active_route.backend)
+            budget_msg = _spend_stop(cur_state.usage_by_role, self._effective_max_cost(cur_state), backend)
             if budget_msg is not None:
                 return cur_state, active_route, RunResult(exit_code=2, error_message=budget_msg)
 
@@ -1324,7 +1449,6 @@ class LoopController:
                 _assert_independent_pair(primary_route, active_route)
 
             heartbeat_lease(self.run_dir, lease)
-            backend = self.registry.get(active_route.backend)
             if not isinstance(backend, RunnableBackend):
                 raise RuntimeError(f"backend {active_route.backend!r} does not implement run()")
             attempt_id = uuid.uuid4().hex[:8]
@@ -1530,6 +1654,7 @@ class LoopController:
         if (
             state.plan_review_calls >= MAX_PLAN_REVIEW_CALLS
             and state.last_reviewed_revision > 0
+            and not state.pending_plan_feedback
             and state.plan_revision <= state.last_reviewed_revision
         ):
             last_plan = load_plan(self.run_dir, revision=state.last_reviewed_revision)
@@ -1549,7 +1674,10 @@ class LoopController:
         # Preserve prior reviewed plan & concerns across ambiguity Q&A / crash-resume (B2-07).
         prior_plan: CanonicalPlan | None = None
         prior_concerns: tuple[ReviewConcern, ...] = state.open_review_concerns
-        if state.last_reviewed_revision > 0 and prior_concerns:
+        if state.pending_plan_feedback:
+            prior_plan = load_plan(self.run_dir, revision=state.plan_revision)
+            prior_concerns += (ReviewConcern("operator", "blocking", state.pending_plan_feedback),)
+        elif state.last_reviewed_revision > 0 and prior_concerns:
             prior_plan = load_plan(self.run_dir, revision=state.last_reviewed_revision)
 
         cur = self.store.save(
@@ -1565,7 +1693,7 @@ class LoopController:
 
         # Check if we already have an unreviewed draft waiting for Plan Reviewer (e.g. crashed after plan_drafted).
         current_plan: CanonicalPlan | None = None
-        if cur.plan_revision > cur.last_reviewed_revision and not answers:
+        if cur.plan_revision > cur.last_reviewed_revision and not answers and not cur.pending_plan_feedback:
             try:
                 current_plan = load_plan(self.run_dir, revision=cur.plan_revision)
             except PlanError:
@@ -1635,7 +1763,10 @@ class LoopController:
             assert arch_out.plan is not None
             current_plan = arch_out.plan
             save_plan(self.run_dir, current_plan)
-            cur = self.store.save(_with_state(cur, plan_revision=current_plan.revision), event="plan_drafted")
+            cur = self.store.save(
+                _with_state(cur, plan_revision=current_plan.revision, pending_plan_feedback=""),
+                event="plan_revised" if cur.pending_plan_feedback else "plan_drafted",
+            )
 
         # Step 2: Bounded second-vendor Plan Review (HARD CAP: max 2 durably reserved calls!).
         while cur.plan_review_calls < MAX_PLAN_REVIEW_CALLS or (
@@ -1934,6 +2065,7 @@ class LoopController:
             for idx, ms in remaining_milestones:
                 ms_feedback = (carryover_note,) if carryover_note else ()
                 prompt = build_builder_prompt(cur.task, plan, ms, repair_feedback=ms_feedback)
+                self.store.append_event("milestone_selected", {"milestone_id": ms.id, "revision": plan.revision})
                 cur, _, build_res = self._run_role(
                     cur,
                     lease,
@@ -2058,8 +2190,12 @@ class LoopController:
                     "killed": verdict.gap_map.killed_count,
                     "survived": verdict.gap_map.survived_count,
                     "tree_sha": proof_res.source_tree_sha256,
+                    "notes": list(verdict.notes),
                 },
             )
+
+            if proof_res.environment_error:
+                return self._stop(cur, "environment_error", proof_res.environment_error)
 
             repair_items: list[str] = []
             repair_source = "proof"
@@ -2368,8 +2504,9 @@ class LoopController:
         submitted_token: str,
         *,
         base_patch: bytes | None = None,
+        revision_feedback: str | None = None,
     ) -> RunState:
-        """Verify exact SHA-256 plan approval token under lease and proceed (``DONE`` if ``plan_only``, else Phase 2)."""
+        """Apply either revision feedback or approval to the exact draft under the worker lease."""
         peek = self.store.load()
         lease = acquire_lease(self.run_dir, peek.run_id)
         self.store.bind_lease(lease)
@@ -2383,6 +2520,22 @@ class LoopController:
                 expected_token=cur.pending_approval_token,
             )
             verified_token = verify_approval_token(plan, submitted_token)
+            if revision_feedback is not None:
+                if not revision_feedback.strip():
+                    raise PlanError("revise_plan requires non-empty feedback in detail")
+                cur = self.store.save(
+                    _with_state(
+                        cur,
+                        status="RUNNING",
+                        phase="PLANNING",
+                        needs_input_kind=None,
+                        pending_approval_token=None,
+                        pending_plan_feedback=revision_feedback.strip(),
+                    ),
+                    event="plan_revision_requested",
+                    detail={"revision": plan.revision, "token": verified_token},
+                )
+                return self._run_phase1_planning(cur, lease)
             save_plan(self.run_dir, plan, approved=True)
 
             # Single atomic transition to DONE for plan_only mode (audit B2-10).
@@ -2656,6 +2809,14 @@ def verify_plan_workspace(
             max_mutation_seconds=config.max_mutation_seconds,
             dependencies_from=verify_dep_roots,
         )
+        store.append_event(
+            "deterministic_proof_completed",
+            {
+                "status": proof_res.verdict.status,
+                "tree_sha": proof_res.source_tree_sha256,
+                "notes": list(proof_res.verdict.notes),
+            },
+        )
         if proof_res.verdict.status not in ("PASS", "DOCS_ONLY"):
             detail = "; ".join([*proof_res.verdict.failures, *proof_res.verdict.unverified])
             return VerifyPlanResult(
@@ -2664,6 +2825,7 @@ def verify_plan_workspace(
                 proof_result=proof_res,
                 verifier_outcome=None,
                 pr_receipt=None,
+                stop_reason="environment_error" if proof_res.environment_error else None,
                 detail=detail or f"deterministic proof returned {proof_res.verdict.status}",
             )
 
@@ -2690,12 +2852,13 @@ def verify_plan_workspace(
         spent: set[str] = set(saved.spent_backends)
         dead_accounts_v: set[str] = set(saved.dead_accounts)
         verifier_usage = RoleUsage()
-        cumulative_spend = _total_measured_cost(saved.usage_by_role)
         latest_usage_map: Mapping[str, RoleUsage] = saved.usage_by_role
         latest_state = saved
 
         while True:
-            if effective_max_cost is not None and cumulative_spend >= effective_max_cost:
+            backend = registry.get(active_route.backend)
+            budget_msg = _spend_stop(latest_state.usage_by_role, effective_max_cost, backend)
+            if budget_msg:
                 return VerifyPlanResult(
                     passed=False,
                     source_tree_sha256=proof_res.source_tree_sha256,
@@ -2703,12 +2866,11 @@ def verify_plan_workspace(
                     verifier_outcome=None,
                     pr_receipt=None,
                     stop_reason="budget_exceeded",
-                    detail=f"Cumulative run spend (${cumulative_spend:.4f}) reached max_cost_usd (${effective_max_cost:.4f}).",
+                    detail=budget_msg,
                 )
             _assert_independent_pair(primary_route, active_route)
             heartbeat_lease(rdir, lease)
             before_snap = snapshot_source_tree(ws)
-            backend = registry.get(active_route.backend)
             if not isinstance(backend, RunnableBackend):
                 raise RuntimeError(f"backend {active_route.backend!r} does not implement run()")
             attempt_report = reports_dir / f"verify-plan-verifier-{uuid.uuid4().hex[:8]}.json"
@@ -2740,17 +2902,16 @@ def verify_plan_workspace(
                 input_tokens=res.input_tokens,
                 output_tokens=res.output_tokens,
                 cached_tokens=res.cached_tokens,
-                cost_usd=res.cost_usd,
+                cost_usd=_reported_cost(res),
             )
             latest_state = store.record_role_usage(
                 "verifier",
                 input_tokens=res.input_tokens,
                 output_tokens=res.output_tokens,
                 cached_tokens=res.cached_tokens,
-                cost_usd=res.cost_usd,
+                cost_usd=_reported_cost(res),
                 event="verify_plan_usage_recorded",
             )
-            cumulative_spend = _total_measured_cost(latest_state.usage_by_role)
             latest_usage_map = latest_state.usage_by_role
 
             after_snap = snapshot_source_tree(ws)
@@ -2765,7 +2926,8 @@ def verify_plan_workspace(
                     detail=f"read-only Verifier mutated workspace: {changed_paths_between(before_snap, after_snap)}",
                 )
             if not (res.quota_exceeded or res.auth_failed):
-                if effective_max_cost is not None and cumulative_spend >= effective_max_cost:
+                budget_msg = _spend_stop(latest_state.usage_by_role, effective_max_cost)
+                if budget_msg:
                     return VerifyPlanResult(
                         passed=False,
                         source_tree_sha256=proof_res.source_tree_sha256,
@@ -2773,7 +2935,7 @@ def verify_plan_workspace(
                         verifier_outcome=None,
                         pr_receipt=None,
                         stop_reason="budget_exceeded",
-                        detail=f"Cumulative run spend (${cumulative_spend:.4f}) reached max_cost_usd (${effective_max_cost:.4f}).",
+                        detail=budget_msg,
                     )
                 break
             if active_route.backend in ("opencode", "kilocode"):

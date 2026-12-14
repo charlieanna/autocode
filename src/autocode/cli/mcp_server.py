@@ -38,7 +38,8 @@ MCP_INSTRUCTIONS = (
     "AutoCode clean-core MCP server. Start a run with autocode_start (unattended or plan_only; "
     "pass requirements_file if an outer agent already settled requirements). Check progress with "
     "autocode_status. Pass exact user decisions (approve_plan with the exact SHA-256 token, "
-    "answer, resume, or stop) through autocode_respond. Inspect diffs via autocode_changes, "
+    "revise_plan with that token and feedback in detail, answer, resume, or stop) through autocode_respond. "
+    "Inspect diffs via autocode_changes, "
     "verified PR receipts via autocode_evidence, or verify an edited workspace against an "
     "approved plan via autocode_verify."
 )
@@ -79,14 +80,14 @@ TOOL_DEFINITIONS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "autocode_respond",
-        "description": "Submit a user decision (approve_plan, answer, resume, stop) to a clean-core run.",
+        "description": "Submit a user decision (approve_plan, revise_plan with the current token and feedback in detail, answer, resume, stop) to a clean-core run.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
             "required": ["run_dir", "action"],
             "properties": {
                 "run_dir": {"type": "string"},
-                "action": {"type": "string", "enum": ["approve_plan", "answer", "resume", "stop"]},
+                "action": {"type": "string", "enum": ["approve_plan", "revise_plan", "answer", "resume", "stop"]},
                 "token": {"type": "string"},
                 "answers": {"type": "array", "items": {"type": "string"}},
                 "detail": {"type": "string"},

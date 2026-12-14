@@ -16,7 +16,9 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
+import tomllib
 import xml.etree.ElementTree as ET
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -544,6 +546,116 @@ def run_command(
         "tail": output[-2000:],
         "results": None,
     }
+
+
+def missing_imports(receipt: Mapping[str, Any]) -> set[str]:
+    """Consider only collection failures, never output printed by a passing test."""
+    results = receipt.get("results") or {}
+    if not results.get("collection_errors"):
+        return set()
+    diagnostics = "\n".join((results.get("collection_diagnostics") or {}).values())
+    return set(re.findall(r"ModuleNotFoundError: No module named ['\"]([\w.]+)['\"]", diagnostics))
+
+
+def build_missing_modules(
+    workspace: Path, commit: str, tree: Path, paired: Path, missing: set[str], evidence: Path, timeout: float
+) -> set[str]:
+    """Build this replay's wheel without installing anything or running build hooks on the tested tree."""
+    project = _nested_python_subproject(tree) or tree
+    manifest = project / "pyproject.toml"
+    if not manifest.is_file() or manifest.is_symlink():
+        return set()
+    try:
+        backend = tomllib.loads(manifest.read_text(encoding="utf-8")).get("build-system")
+    except (ValueError, OSError):
+        return set()
+    if not isinstance(backend, dict) or not backend.get("build-backend"):
+        return set()
+    targets: dict[str, tuple[Path, Path]] = {}
+    for name in missing:
+        parts = name.split(".")
+        if len(parts) < 2 or not all(p.isidentifier() for p in parts):
+            continue
+        for root in (project / "src", project):
+            path = root.joinpath(*parts).with_suffix(".py")
+            other = paired / path.relative_to(tree)
+            if all(p.parent.is_dir() and p.resolve() == p and not p.exists() for p in (path, other)):
+                targets[name] = path, other
+                break
+    if not targets:
+        return set()
+    with tempfile.TemporaryDirectory(prefix="autocode-wheel-") as tmp:
+        scratch = Path(tmp).resolve()
+        source = scratch / "source"
+        # Give VCS-aware build backends an independent index and the pinned commit, including on shallow repos.
+        clone = shlex.join(["git", "clone", "--no-checkout", "--no-local", "--", str(workspace), "source"])
+        reset = shlex.join(["git", "-C", "source", "reset", "--quiet", "--mixed", commit])
+        cloned = run_command(f"{clone} && {reset}", scratch, evidence / f"{tree.name}-clone.log", timeout=timeout)
+        if cloned["exit_code"] != 0:
+            return set()
+        shutil.copytree(
+            tree,
+            source,
+            symlinks=True,
+            dirs_exist_ok=True,
+            ignore=shutil.ignore_patterns(".git", ".venv", "venv", "__pycache__"),
+        )
+        cmd = shlex.join(
+            [_python_executable(tree), "-I", "-m", "build", "--no-isolation", "--wheel", "--outdir", str(scratch)]
+        )
+        receipt = run_command(
+            cmd, source / project.relative_to(tree), evidence / f"{tree.name}-build.log", timeout=timeout
+        )
+        if receipt["exit_code"] != 0:
+            return set()
+        restored: set[str] = set()
+        for name, paths in targets.items():
+            generated = source / paths[0].relative_to(tree)
+            if generated.is_file() and generated.resolve() == generated:
+                data = generated.read_bytes()
+                for path in paths:
+                    with path.open("xb") as output:
+                        output.write(data)
+                restored.add(name)
+        return restored
+
+
+_EXPORT_PROBE = """
+import importlib, json, sys
+from pathlib import Path
+root, name, path = sys.argv[1:]
+sys.path.insert(0, root)
+module = importlib.import_module(name)
+if Path(module.__file__).resolve() != Path(path):
+    raise ImportError("module resolved outside the replay")
+names = {}
+exec("from " + name + " import *", names)
+print("AUTOCODE_EXPORTS=" + json.dumps(sorted(set(names) - {"__builtins__"})))
+"""
+
+
+def star_exports(tree: Path, rel: str, log: Path, timeout: float) -> set[str] | None:
+    """Observe actual bindings in a fresh interpreter, including implicit submodule exports."""
+    path = tree / rel
+    root = path.parent
+    parts = [] if path.name == "__init__.py" else [path.stem]
+    while root != tree and (root / "__init__.py").is_file():
+        parts.insert(0, root.name)
+        root = root.parent
+    if not parts or not all(p.isidentifier() for p in parts) or path.resolve() != path:
+        return None
+    cmd = shlex.join([_python_executable(tree), "-c", _EXPORT_PROBE, str(root), ".".join(parts), str(path)])
+    result = run_command(cmd, tree, log, timeout=timeout)
+    if result["exit_code"] != 0:
+        return None
+    try:
+        payload = log.read_text(encoding="utf-8").rpartition("AUTOCODE_EXPORTS=")[2]
+        names = json.loads(payload.splitlines()[0])
+        if isinstance(names, list) and all(isinstance(n, str) for n in names):
+            return set(names)
+    except (ValueError, IndexError):
+        pass
+    return None
 
 
 def _unittest_tid(method: str, cls_path: str) -> str:

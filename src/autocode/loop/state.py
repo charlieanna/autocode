@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import tempfile
 import time
@@ -49,6 +50,7 @@ StopReason = Literal[
     "user_stopped",
     "worktree_error",
     "provider_error",
+    "environment_error",
 ]
 
 PUBLIC_STATES: frozenset[str] = frozenset({"RUNNING", "NEEDS_INPUT", "DONE", "STOPPED"})
@@ -68,6 +70,7 @@ class RoleUsage:
     output_tokens: int = 0
     cached_tokens: int = 0
     cost_usd: float | None = None
+    unpriced_calls: int = 0
 
     def add(
         self,
@@ -78,7 +81,8 @@ class RoleUsage:
         cost_usd: float | None = None,
     ) -> RoleUsage:
         next_cost: float | None = self.cost_usd
-        if cost_usd is not None:
+        unpriced = cost_usd is None or type(cost_usd) is bool or not math.isfinite(cost_usd) or cost_usd < 0
+        if not unpriced and cost_usd is not None:
             next_cost = cost_usd if next_cost is None else round(next_cost + cost_usd, 6)
         return RoleUsage(
             calls=self.calls + 1,
@@ -86,6 +90,7 @@ class RoleUsage:
             output_tokens=self.output_tokens + max(0, output_tokens),
             cached_tokens=self.cached_tokens + max(0, cached_tokens),
             cost_usd=next_cost,
+            unpriced_calls=self.unpriced_calls + int(unpriced),
         )
 
     def to_dict(self) -> dict[str, int | float | None]:
@@ -95,6 +100,7 @@ class RoleUsage:
             "output_tokens": self.output_tokens,
             "cached_tokens": self.cached_tokens,
             "cost_usd": self.cost_usd,
+            "unpriced_calls": self.unpriced_calls,
         }
 
 
@@ -116,6 +122,7 @@ class RunState:
     plan_revision: int = 0
     plan_review_calls: int = 0
     last_reviewed_revision: int = 0
+    pending_plan_feedback: str = ""
     pending_approval_token: str | None = None
     approved_plan_token: str | None = None
     needs_input_kind: NeedsInputKind | None = None
@@ -190,12 +197,17 @@ def state_from_dict(data: Mapping[str, Any]) -> RunState:
             if isinstance(stats, Mapping):
                 raw_cost = stats.get("cost_usd")
                 cost = float(raw_cost) if isinstance(raw_cost, (int, float)) and type(raw_cost) is not bool else None
+                if cost is not None and (not math.isfinite(cost) or cost < 0):
+                    cost = None
                 usage_map[str(role)] = RoleUsage(
                     calls=int(stats.get("calls") or 0),
                     input_tokens=int(stats.get("input_tokens") or 0),
                     output_tokens=int(stats.get("output_tokens") or 0),
                     cached_tokens=int(stats.get("cached_tokens") or 0),
                     cost_usd=cost,
+                    unpriced_calls=int(stats.get("unpriced_calls") or 0)
+                    if cost is not None
+                    else int(stats.get("calls") or 0),
                 )
     raw_concerns = data.get("open_review_concerns") or ()
     concerns = deserialize_concerns(raw_concerns) if isinstance(raw_concerns, list) else ()
@@ -221,6 +233,7 @@ def state_from_dict(data: Mapping[str, Any]) -> RunState:
         plan_revision=int(data.get("plan_revision") or 0),
         plan_review_calls=int(data.get("plan_review_calls") or 0),
         last_reviewed_revision=int(data.get("last_reviewed_revision") or 0),
+        pending_plan_feedback=str(data.get("pending_plan_feedback") or ""),
         pending_approval_token=str(data["pending_approval_token"]) if data.get("pending_approval_token") else None,
         approved_plan_token=str(data["approved_plan_token"]) if data.get("approved_plan_token") else None,
         needs_input_kind=data.get("needs_input_kind"),
@@ -324,6 +337,7 @@ class StateStore:
                     "pending_repair_feedback": _redact_repair_feedback_json(
                         state.pending_repair_feedback, env=os.environ
                     ),
+                    "pending_plan_feedback": redact_secrets(state.pending_plan_feedback, env=os.environ),
                     "pending_questions": tuple(redact_secrets(q, env=os.environ) for q in state.pending_questions),
                     "open_review_concerns": _redact_concerns(state.open_review_concerns, env=os.environ),
                     "stop_detail": redact_secrets(state.stop_detail, env=os.environ) if state.stop_detail else "",
@@ -423,6 +437,28 @@ class StateStore:
         with self.events_path.open("a", encoding="utf-8") as handle:
             handle.write(serialized + "\n")
             handle.flush()
+
+    def stage_history(self) -> list[str]:
+        """Logical stages observed, in order. A recorded attempt does not imply success."""
+        stages = {
+            "run_started": "requirements_gather",
+            "plan_drafted": "draft_plan",
+            "plan_review_completed": "review_plan",
+            "plan_revised": "revise_plan",
+            "milestone_selected": "plan_task",
+            "role_builder_finished": "builder",
+            "deterministic_proof_completed": "tester",
+            "role_verifier_finished": "review_completion",
+            "verify_plan_usage_recorded": "review_completion",
+        }
+        history: list[str] = []
+        for row in self.read_events():
+            stage = stages.get(str(row.get("event")))
+            if stage:
+                if stage == "review_plan" and "revise_plan" in history:
+                    stage = "finalize_plan"
+                history.append(stage)
+        return history
 
     def read_events(self) -> list[dict[str, Any]]:
         if not self.events_path.is_file():

@@ -480,6 +480,17 @@ class IdentityAndParityTests(unittest.TestCase):
         self.assertIsNotNone(p.independence_clash("claude-opus-5-5", "claude-opus-5.5", same_vendor_engine=True))
         # vendor_for_route resolves both single-vendor tools and gateways.
         self.assertEqual("gemini", p.vendor_for_route("agy"))
+        self.assertEqual("claude", p.vendor_for_route("agy", "claude-opus-5-5"))
+        for role, counterpart in (("verifier", "builder"), ("builder", "verifier")):
+            tools, families = p.forbidden_counterpart_vendors(
+                "agy", {counterpart: p.RouteSpec("agy", "claude-opus-5-5")}, role
+            )
+            self.assertIn("agy", tools)
+            self.assertIn("claude", families)
+            self.assertNotIn("gemini", families)
+            self.assertFalse(p.is_same_vendor_candidate("gemini", "gemini-4-neon", tools, families))
+            self.assertTrue(p.is_same_vendor_candidate("claude", "claude-sonnet-5-5", tools, families))
+        self.assertEqual("gemini", p.vendor_for_route("agy", "gemini-4-neon"))
         self.assertEqual("gemini", p.vendor_for_route("gemini"))
         self.assertEqual("openai", p.vendor_for_route("codex"))
         self.assertEqual("claude", p.vendor_for_route("claude"))
