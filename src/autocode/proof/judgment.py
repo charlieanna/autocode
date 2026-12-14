@@ -1215,6 +1215,7 @@ def judge_proof(
     superseded: Sequence[SupersededTest] = (),
     guards: Sequence[GuardCriterion] = (),
     guard_command_receipts: Mapping[str, tuple[CommandReceipt, CommandReceipt]] | None = None,
+    acceptance_command_receipts: Mapping[str, CommandReceipt] | None = None,
     guard_only: bool = False,
     allow_import_seam: bool = True,
     effective_base_texts: Mapping[str, str] | None = None,
@@ -1237,7 +1238,7 @@ def judge_proof(
             gap_map=gap_map,
         )
 
-    has_declared_guards = bool(guard_only or guards or guard_command_receipts)
+    has_declared_guards = bool(guard_only or guards or guard_command_receipts or acceptance_command_receipts)
     if diff.kind == "docs_only" and not has_declared_guards:
         return ProofVerdict(
             status="DOCS_ONLY",
@@ -1308,6 +1309,15 @@ def judge_proof(
             failures.append(msg)
     elif candidate_receipt.results is not None and not candidate_receipt.results.complete:
         unverified.append("candidate test run reported incomplete per-test attribution")
+
+    for command, receipt in (acceptance_command_receipts or {}).items():
+        if not receipt.completed:
+            unverified.append(f"acceptance check `{command}` did not finish cleanly ({receipt.error or 'timeout'})")
+        elif receipt.exit_code != 0:
+            tail = " ".join(receipt.tail.split())[-400:]
+            failures.append(f"acceptance check `{command}` failed (exit {receipt.exit_code}): {tail}")
+        else:
+            notes.append(f"acceptance check passed: {command}")
 
     # 2. Evaluate declared guard criteria (for BOTH guard-only refactors AND code diffs with attached guards).
     cmd_receipts = guard_command_receipts or {}

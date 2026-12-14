@@ -139,6 +139,9 @@ class CanonicalPlan:
             if ms.id in seen_ids:
                 raise PlanError(f"duplicate milestone id: {ms.id!r}")
             seen_ids.add(ms.id)
+        for milestone in self.milestones:
+            if any(criterion.strip() == "check: run" for criterion in milestone.acceptance_criteria):
+                raise PlanError("check: run requires a command")
         for guard in self.guards:
             if not guard.test_name and not guard.command:
                 raise PlanError(f"guard {guard.criterion_id!r} must specify test_name or command")
@@ -156,6 +159,17 @@ class CanonicalPlan:
         """Exact SHA-256 lock token ``r{revision}:{sha256}`` for human approval."""
         digest = hashlib.sha256(self.canonical_bytes()).hexdigest()
         return f"r{self.revision}:{digest}"
+
+    def acceptance_commands(self) -> tuple[str, ...]:
+        prefix = "check: run "
+        return tuple(
+            dict.fromkeys(
+                criterion.removeprefix(prefix).strip()
+                for milestone in self.milestones
+                for criterion in milestone.acceptance_criteria
+                if criterion.startswith(prefix)
+            )
+        )
 
     def proof_guards(self) -> tuple[GuardCriterion, ...]:
         return tuple(g.to_criterion() for g in self.guards)

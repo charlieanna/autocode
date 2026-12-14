@@ -721,6 +721,7 @@ def _run_guard_commands_in_git_worktrees(
     dep_sources: Path | Sequence[Path],
     ev_dir: Path,
     timeout_seconds: float,
+    candidate_only: frozenset[str] = frozenset(),
 ) -> dict[str, tuple[CommandReceipt, CommandReceipt]]:
     """Run command guards in isolated detached Git worktrees so Git-aware guards see real base & staged candidate state."""
     receipts: dict[str, tuple[CommandReceipt, CommandReceipt]] = {}
@@ -799,9 +800,16 @@ def _run_guard_commands_in_git_worktrees(
             _link_clean_guard_deps(dep_sources, cand_wt)
             _sanitize_clean_symlinks(ws, base_wt, skip_dep_roots=True)
             _sanitize_clean_symlinks(ws, cand_wt, skip_dep_roots=True)
+            acceptance_tree = snapshot_source_tree(cand_wt).sha256 if candidate_only else None
             for g_idx, cmd in guard_commands:
-                b_raw = verify.run_command(cmd, base_wt, ev_dir / f"guard-base-{g_idx}.log", timeout=timeout_seconds)
+                b_raw = (
+                    verify.run_command(cmd, base_wt, ev_dir / f"guard-base-{g_idx}.log", timeout=timeout_seconds)
+                    if cmd not in candidate_only
+                    else {}
+                )
                 c_raw = verify.run_command(cmd, cand_wt, ev_dir / f"guard-cand-{g_idx}.log", timeout=timeout_seconds)
+                if acceptance_tree is not None and snapshot_source_tree(cand_wt).sha256 != acceptance_tree:
+                    c_raw["error"] = "verification command changed the candidate checkout"
                 receipts[cmd] = (_to_command_receipt(b_raw, cmd), _to_command_receipt(c_raw, cmd))
         finally:
             if cand_ok:
@@ -857,7 +865,8 @@ def run_unified_proof(
             ws,
             base_commit_label=resolved_base,
         )
-        has_plan_guards = bool(plan.guards or plan.guard_only)
+        acceptance_commands = plan.acceptance_commands()
+        has_plan_guards = bool(plan.guards or plan.guard_only or acceptance_commands)
         if allow_staged_only and not changes and has_plan_guards:
             base_tree_ref = effective_base.base_commit
             if base_patch:
@@ -949,6 +958,13 @@ def run_unified_proof(
 
         # Run explicit guard shell commands inside isolated detached Git worktrees (so Git-aware guards work).
         cmd_guards = [(g_idx, g.command) for g_idx, g in enumerate(plan.guards) if g.command]
+        guard_commands = {command for _, command in cmd_guards}
+        acceptance_only = frozenset(acceptance_commands) - guard_commands
+        cmd_guards.extend(
+            (index, command)
+            for index, command in enumerate(acceptance_commands, start=len(plan.guards))
+            if command in acceptance_only
+        )
         if cmd_guards:
             guard_cmd_receipts = _run_guard_commands_in_git_worktrees(
                 ws,
@@ -956,6 +972,7 @@ def run_unified_proof(
                 cmd_guards,
                 base_patch=base_patch,
                 stage_working_tree=has_disk_changes,
+                candidate_only=acceptance_only,
                 dep_sources=dep_sources,
                 ev_dir=ev_dir,
                 timeout_seconds=timeout_seconds,
@@ -1251,7 +1268,8 @@ def run_unified_proof(
             candidate_with_base_tests_receipt=cand_with_base_receipt,
             superseded=plan.proof_supersedes(),
             guards=plan.proof_guards(),
-            guard_command_receipts=guard_cmd_receipts or None,
+            guard_command_receipts={cmd: pair for cmd, pair in guard_cmd_receipts.items() if cmd in guard_commands},
+            acceptance_command_receipts={cmd: guard_cmd_receipts[cmd][1] for cmd in acceptance_commands},
             guard_only=plan.guard_only or (diff_cls.kind == "docs_only" and has_plan_guards),
             allow_import_seam=plan.allow_import_seam,
             effective_base_texts=effective_base_texts,

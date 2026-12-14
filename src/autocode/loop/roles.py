@@ -329,8 +329,14 @@ def build_architect_prompt(
         "- Inspect the relevant files in this repository before drafting.\n"
         "- Return status='needs_input' with concise questions ONLY if genuine product ambiguity blocks planning.\n"
         "- Otherwise return status='ready' with one canonical plan: clear sequential milestones, concrete acceptance criteria,\n"
-        "  advisory_paths (guidance only), optional guards (for behavior-preserving refactors), and optional supersedes\n"
+        "  advisory_paths (guidance only), pass-to-pass guards, and optional supersedes\n"
         "  (only if an existing test's behavior is intentionally replaced).\n"
+        "- Turn explicit file boundaries into pass-to-pass Git diff guards. Do not infer a hard boundary from advisory_paths.\n"
+        "- For explicit examples, edge cases and public entrypoints, add a milestone acceptance criterion of the form\n"
+        "  'check: run COMMAND' when a short independent executable check is possible. The command runs on the candidate\n"
+        "  in an isolated checkout and does not replace normal regression proof. Embed expected values from the task or\n"
+        "  read immutable reference data. Exercise the actual public interface and avoid using candidate-authored\n"
+        "  expectations or fixtures for these checks. Do not edit tracked files from these commands.\n"
         "- Set allow_import_seam=true whenever the plan introduces new modules, classes, functions, or symbols\n"
         "  (including all greenfield and new-feature tasks whose tests import newly added code); set\n"
         "  allow_import_seam=false only for in-place fixes to existing symbols.\n"
@@ -365,7 +371,9 @@ def build_plan_reviewer_prompt(
     else:
         parts.append(
             "Verify the plan against the actual repository source and tests. Flag ONLY concrete correctness,\n"
-            "containment, missing edge-case, or test-preservation defects as severity='blocking'."
+            "containment, missing edge-case, or test-preservation defects as severity='blocking'. "
+            "Require an executable guard for explicit path boundaries. Inspect whether acceptance commands check "
+            "stated edge cases and the requested entrypoint with independent expected values."
         )
     parts.append(
         "PROPORTIONALITY RULE:\n"

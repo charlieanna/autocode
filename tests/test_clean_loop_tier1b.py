@@ -633,6 +633,39 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
                 self.assertNotEqual("PASS", broken.verdict.status)
                 self.assertEqual(2, len(builds))
 
+    def test_approved_acceptance_commands_check_behavior_independently(self) -> None:
+        lp = _lp()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            base = _make_git_repo(repo, {"README.md": "Project\n"})
+            test_file = repo / "test_policy.py"
+            test_file.write_text(
+                "import unittest, policy\nclass T(unittest.TestCase):\n"
+                "    def test_lowercase(self): self.assertEqual(policy.days('de'), 7)\n"
+            )
+            source = repo / "policy.py"
+            source.write_text("def days(value): return 7 if value.lower() == 'de' else 30\n")
+            cmd = "python3 -c \"from policy import days; assert days('DE') == 30\""
+            data = json.loads(_plan_json())
+            data["plan"]["milestones"][0]["acceptance_criteria"].append("check: run " + cmd)
+            plan = lp.parse_architect_output(json.dumps(data), revision=1).plan
+            unchecked = lp.parse_architect_output(_plan_json(), revision=1).plan
+            self.assertNotEqual(unchecked.approval_token(), plan.approval_token())
+            broken = lp.run_unified_proof(workspace=repo, plan=plan, base_commit=base)
+            self.assertEqual("FAIL", broken.verdict.status, broken.verdict)
+            self.assertIn("acceptance check", broken.verdict.failures[0])
+            self.assertEqual(("test_policy.T.test_lowercase",), broken.verdict.fail_to_pass)
+            source.write_text("def days(value): return 7 if value == 'de' else 30\n")
+            correct = lp.run_unified_proof(workspace=repo, plan=plan, base_commit=base)
+            self.assertEqual("PASS", correct.verdict.status, correct.verdict)
+            self.assertIn(f"acceptance check passed: {cmd}", correct.verdict.notes)
+            data["plan"]["milestones"][0]["acceptance_criteria"].append("check: run echo altered > policy.py")
+            tampering = lp.parse_architect_output(json.dumps(data), revision=1).plan
+            refused = lp.run_unified_proof(workspace=repo, plan=tampering, base_commit=base)
+            self.assertEqual("UNVERIFIED", refused.verdict.status, refused.verdict)
+            self.assertIn("changed the candidate checkout", refused.verdict.unverified[0])
+            self.assertIn("value == 'de'", source.read_text())
+
     def test_nested_suites_keep_duplicate_names_and_replay_original_tests(self) -> None:
         lp = _lp()
         plan = lp.parse_architect_output(_plan_json(), revision=1).plan
