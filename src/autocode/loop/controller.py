@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import posixpath
 import re
@@ -180,8 +181,19 @@ class LoopConfig:
     def validate(self) -> None:
         if self.max_repair_rounds < 0 or self.max_repair_rounds > MAX_REPAIR_ROUNDS:
             raise ValueError(f"max_repair_rounds must be in 0..{MAX_REPAIR_ROUNDS}")
-        if self.max_cost_usd is not None and (type(self.max_cost_usd) is bool or self.max_cost_usd < 0.0):
-            raise ValueError(f"max_cost_usd must be >= 0 when set (0 disables cap), got {self.max_cost_usd!r}")
+        if self.max_cost_usd is not None and (
+            type(self.max_cost_usd) is bool or not math.isfinite(self.max_cost_usd) or self.max_cost_usd < 0.0
+        ):
+            raise ValueError(
+                f"max_cost_usd must be a finite number >= 0 when set (0 disables cap), got {self.max_cost_usd!r}"
+            )
+        for field_name, val in (
+            ("stage_timeout_seconds", self.stage_timeout_seconds),
+            ("proof_timeout_seconds", self.proof_timeout_seconds),
+            ("max_mutation_seconds", self.max_mutation_seconds),
+        ):
+            if type(val) is bool or not math.isfinite(val) or val <= 0.0:
+                raise ValueError(f"{field_name} must be a finite positive number, got {val!r}")
         _assert_independent_pair(self.primary_route, self.verifier_route)
 
 
@@ -668,6 +680,20 @@ def _sync_guard_worktree_tree_and_index(
         )
         if upd.returncode != 0:
             return False
+        # Materialize the filtered staged index onto cand_root disk so file-based guards also see staged bytes!
+        staged_paths_proc = run_git(cand_root, ("ls-files", "-z", "--cached"), check=False)
+        if staged_paths_proc.returncode != 0:
+            return False
+        staged_paths = {os.fsdecode(raw) for raw in staged_paths_proc.stdout.split(b"\0") if raw}
+        for rel in sorted(cand_paths - staged_paths):
+            dst = cand_root / rel
+            if dst.is_symlink() or dst.is_file():
+                dst.unlink()
+            elif dst.is_dir():
+                shutil.rmtree(dst)
+        if run_git(cand_root, ("checkout-index", "--all", "--force"), check=False).returncode != 0:
+            return False
+        _sanitize_clean_symlinks(ws_root, cand_root)
         run_git(cand_root, ("update-index", "-q", "--ignore-submodules", "--refresh"), check=False)
     return True
 
@@ -796,6 +822,7 @@ def run_unified_proof(
     max_total_mutants: int = 18,
     max_mutation_seconds: float = 180.0,
     dependencies_from: Path | Sequence[Path] | None = None,
+    allow_staged_only: bool = True,
 ) -> UnifiedProofResult:
     """Execute unified file-type-aware deterministic proof over ``workspace`` against effective base.
 
@@ -829,7 +856,7 @@ def run_unified_proof(
             base_commit_label=resolved_base,
         )
         has_plan_guards = bool(plan.guards or plan.guard_only)
-        if not changes and has_plan_guards:
+        if allow_staged_only and not changes and has_plan_guards:
             base_tree_ref = effective_base.base_commit
             if base_patch:
                 tmp_base_idx = work_scratch / f"base-idx-{attempt_id}"
@@ -1408,17 +1435,37 @@ class LoopController:
             if decision.exhausted or decision.selected is None:
                 return cur_state, active_route, result
             _assert_independent_pair(primary_route, decision.selected)
-            active_route = decision.selected
-            cur_state = self.store.save(
-                _with_state(
-                    cur_state,
-                    verifier_backend=active_route.backend,
-                    verifier_model=active_route.model,
-                    verifier_effort=active_route.reasoning_effort or "",
-                ),
-                event="cross_vendor_failover",
-                detail={"role": role, "new_backend": active_route.backend, "new_model": active_route.model},
-            )
+            if role == "plan_reviewer":
+                if cur_state.plan_review_calls >= MAX_PLAN_REVIEW_CALLS:
+                    return cur_state, active_route, result
+                cur_state = self.store.save(
+                    _with_state(
+                        cur_state,
+                        plan_review_calls=cur_state.plan_review_calls + 1,
+                        verifier_backend=decision.selected.backend,
+                        verifier_model=decision.selected.model,
+                        verifier_effort=decision.selected.reasoning_effort or "",
+                    ),
+                    event="cross_vendor_failover",
+                    detail={
+                        "role": role,
+                        "new_backend": decision.selected.backend,
+                        "new_model": decision.selected.model,
+                    },
+                )
+                active_route = decision.selected
+            else:
+                active_route = decision.selected
+                cur_state = self.store.save(
+                    _with_state(
+                        cur_state,
+                        verifier_backend=active_route.backend,
+                        verifier_model=active_route.model,
+                        verifier_effort=active_route.reasoning_effort or "",
+                    ),
+                    event="cross_vendor_failover",
+                    detail={"role": role, "new_backend": active_route.backend, "new_model": active_route.model},
+                )
 
     def _stop(
         self,
@@ -1996,6 +2043,7 @@ class LoopController:
                     max_total_mutants=self.config.max_total_mutants,
                     max_mutation_seconds=self.config.max_mutation_seconds,
                     dependencies_from=dep_roots,
+                    allow_staged_only=False,
                 )
             if keeper.fenced_error is not None:
                 raise keeper.fenced_error
@@ -2717,6 +2765,16 @@ def verify_plan_workspace(
                     detail=f"read-only Verifier mutated workspace: {changed_paths_between(before_snap, after_snap)}",
                 )
             if not (res.quota_exceeded or res.auth_failed):
+                if effective_max_cost is not None and cumulative_spend >= effective_max_cost:
+                    return VerifyPlanResult(
+                        passed=False,
+                        source_tree_sha256=proof_res.source_tree_sha256,
+                        proof_result=proof_res,
+                        verifier_outcome=None,
+                        pr_receipt=None,
+                        stop_reason="budget_exceeded",
+                        detail=f"Cumulative run spend (${cumulative_spend:.4f}) reached max_cost_usd (${effective_max_cost:.4f}).",
+                    )
                 break
             if active_route.backend in ("opencode", "kilocode"):
                 dead_accounts_v.add(account_bucket(active_route.backend, active_route.model))

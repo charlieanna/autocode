@@ -1508,6 +1508,49 @@ class VerifyPlanAndFileTypeTests(unittest.TestCase):
         self.assertEqual("working_tree", rep_suite_split["change"]["snapshot_kind"])
         self.assertTrue(str(rep_suite_split.get("test_command_source") or "").startswith("detected:"), rep_suite_split)
 
+        # 5. Astra 6.3 / Run #24 P1: file-reading guard MUST catch a staged-only regression (disk unchanged),
+        # and --base HEAD after committing a broken change MUST be refused rather than overriding plan base_commit!
+        file_guard_contract = fixture_body()
+        file_guard_contract["intended_outcome"] = "Keep tracked.txt content equal to base."
+        file_guard_contract["acceptance_criteria"] = [
+            {
+                "id": "AC1",
+                "criterion": "File-based guard stays green",
+                "verification_method": "guard: run `grep -qx base tracked.txt`",
+                "human_review": False,
+            }
+        ]
+        file_guard_contract["milestones"][0]["acceptance_criteria"] = ["AC1"]
+        file_guard_contract["milestones"][0]["affected_paths"] = ["tracked.txt"]
+        if isinstance(file_guard_contract.get("initial_task"), dict):
+            file_guard_contract["initial_task"]["affected_paths"] = ["tracked.txt"]
+        file_guard_run = self.tmp / "file-guard-staged-run"
+        _make_approved_run(
+            file_guard_run,
+            file_guard_contract,
+            workspace=repo,
+            approved=True,
+            base_commit=base_sha,
+            origin="user_cli_edit",
+        )
+        _git(repo, "reset", "--hard", base_sha)
+        (repo / "tracked.txt").write_text("broken_staged\n", encoding="utf-8")
+        _git(repo, "add", "tracked.txt")
+        (repo / "tracked.txt").write_text("base\n", encoding="utf-8")
+        code_file_staged, out_file_staged, _ = _run_verify_cli(
+            repo, "--plan", str(file_guard_run), "--no-review", "--json"
+        )
+        rep_file_staged = json.loads(out_file_staged)
+        self.assertEqual(1, code_file_staged, rep_file_staged)
+        self.assertEqual("staged_index", rep_file_staged["change"]["snapshot_kind"])
+
+        _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "commit broken staged")
+        code_base_override, out_base_override, _ = _run_verify_cli(
+            repo, "--plan", str(file_guard_run), "--base", "HEAD", "--no-review", "--json"
+        )
+        self.assertEqual(2, code_base_override, out_base_override)
+        self.assertIn("does not match approved plan base_commit", json.loads(out_base_override)["error"])
+
     def test_run_guard_commands_blocks_dep_parent_traversal_symlink_escape_in_base_and_candidate(self):
         """Run #13 P1-DEPENDENCY-LINK-CONTAINMENT: symlinks traversing `<dep_dir>/..` cannot escape via linked venv/ into live checkout."""
         import os as _os

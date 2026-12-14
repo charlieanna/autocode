@@ -447,19 +447,51 @@ def check(
         except ValueError as error:
             raise CheckError(str(error)) from None
     workspace = _toplevel(Path(workspace))
+    if plan_ctx:
+        saved_ws = plan_ctx.get("workspace")
+        if isinstance(saved_ws, str) and saved_ws.strip():
+            saved_ws_path = Path(saved_ws)
+            if saved_ws_path.exists():
+                ws_common_proc = subprocess.run(
+                    ["git", "rev-parse", "--git-common-dir"],
+                    cwd=workspace,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                plan_common_proc = subprocess.run(
+                    ["git", "rev-parse", "--git-common-dir"],
+                    cwd=saved_ws_path,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if ws_common_proc.returncode == 0 and plan_common_proc.returncode == 0:
+                    ws_common = (workspace / ws_common_proc.stdout.strip()).resolve()
+                    plan_common = (saved_ws_path / plan_common_proc.stdout.strip()).resolve()
+                    if ws_common != plan_common:
+                        raise CheckError(
+                            f"approved plan in {plan_ctx['source']} belongs to a different Git repository ({saved_ws})"
+                        )
     effective_base = base
-    if effective_base is None:
-        if plan_ctx and plan_ctx.get("base_commit"):
-            saved_base = str(plan_ctx["base_commit"])
-            try:
-                _commit(workspace, saved_base)
-            except CheckError as error:
+    if plan_ctx and plan_ctx.get("base_commit"):
+        saved_base = str(plan_ctx["base_commit"])
+        try:
+            saved_base_commit = _commit(workspace, saved_base)
+        except CheckError as error:
+            raise CheckError(
+                f"approved plan base_commit {saved_base!r} does not exist in workspace {workspace}: {error}"
+            ) from None
+        if effective_base is not None:
+            requested_commit = _commit(workspace, effective_base)
+            if requested_commit != saved_base_commit:
                 raise CheckError(
-                    f"approved plan base_commit {saved_base!r} does not exist in workspace {workspace}: {error}"
-                ) from None
-            effective_base = saved_base
-        else:
-            effective_base = "HEAD"
+                    f"--base {effective_base!r} ({requested_commit[:12]}) does not match approved plan "
+                    f"base_commit {saved_base_commit[:12]}"
+                )
+        effective_base = saved_base_commit
+    elif effective_base is None:
+        effective_base = "HEAD"
     base_commit = _commit(workspace, effective_base)
     with contextlib.suppress(OSError, subprocess.CalledProcessError):
         git_staging.ensure_git_excludes(workspace, ("/.autocode/",))
@@ -592,6 +624,7 @@ def check(
                     timeout=timeout,
                     link_dependencies=True,
                     stage_working_tree=bool(changes),
+                    materialize_staged_index=not bool(changes),
                 )
                 named_missing = [
                     f"Approved guard test did not pass on both base and candidate: {guard_name}"
@@ -640,6 +673,7 @@ def check(
                             timeout=timeout,
                             link_dependencies=(refused is None),
                             stage_working_tree=bool(changes),
+                            materialize_staged_index=not bool(changes),
                         )
                         preserved = sorted(dict.fromkeys([*preserved, *cmd_preserved]))
                         missing_guards.extend(cmd_missing)

@@ -146,26 +146,36 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
         raise
 
 
-def _current_pid_birth(pid: int) -> float | None:
+def _probe_pid_birth(pid: int) -> tuple[str, float | None]:
     try:
         proc = psutil.Process(pid)
         if proc.status() == psutil.STATUS_ZOMBIE:
-            return None
-        return float(proc.create_time())
-    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-        return None
+            return ("dead", None)
+        return ("alive", float(proc.create_time()))
+    except psutil.AccessDenied:
+        return ("access_denied", None)
+    except (psutil.NoSuchProcess, psutil.ZombieProcess):
+        return ("dead", None)
+
+
+def _current_pid_birth(pid: int) -> float | None:
+    _state, birth = _probe_pid_birth(pid)
+    return birth
 
 
 def is_lease_owner_alive(lease: WorkerLease, *, stale_ttl_seconds: float | None = None) -> bool:
     """Return True iff the process owning ``lease`` is still live.
 
     On the local host, a live PID with matching ``psutil`` birth time is authoritative (so a
-    long stage never loses its lease solely because a heartbeat was delayed). For remote host
-    leases whose PID cannot be probed locally, ``stale_ttl_seconds`` governs expiration.
+    long stage never loses its lease solely because a heartbeat was delayed). If probing a local
+    PID fails with ``AccessDenied``, or for remote host leases whose PID cannot be probed locally,
+    ``stale_ttl_seconds`` governs expiration so a live worker is never misclassified as dead.
     """
     if lease.hostname and lease.hostname != socket.gethostname():
         return not (stale_ttl_seconds is not None and (time.time() - lease.heartbeat_at) > stale_ttl_seconds)
-    actual_birth = _current_pid_birth(lease.pid)
+    probe_state, actual_birth = _probe_pid_birth(lease.pid)
+    if probe_state == "access_denied":
+        return not (stale_ttl_seconds is not None and (time.time() - lease.heartbeat_at) > stale_ttl_seconds)
     if actual_birth is None:
         return False
     return abs(actual_birth - lease.birth_time) < 1e-3

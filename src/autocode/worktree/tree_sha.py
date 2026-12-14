@@ -300,6 +300,12 @@ def stage_verified_snapshot_tree(
             if rel in snap.entries:
                 continue
             if mode == "160000" or (preserve_ignored_tracked and should_ignore_source_rel(rel)):
+                if mode == "120000":
+                    link_proc = run_git(git_cwd, ("cat-file", "blob", obj_sha), check=False)
+                    if link_proc.returncode == 0 and os.path.isabs(os.fsdecode(link_proc.stdout)):
+                        raise WorktreeError(
+                            f"refusing absolute symlink in preserved base entry: {rel} -> {os.fsdecode(link_proc.stdout)}"
+                        )
                 preserved_gitlinks[rel] = obj_sha
                 run_git(
                     git_cwd,

@@ -263,6 +263,18 @@ class MCPServer:
                     if "workspace" in args and args["workspace"].strip()
                     else self.default_workspace
                 )
+                if self.allowed_roots:
+                    import subprocess
+
+                    top_proc = subprocess.run(
+                        ["git", "rev-parse", "--show-toplevel"],
+                        cwd=ws,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if top_proc.returncode == 0 and top_proc.stdout.strip():
+                        check_allowed_path(Path(top_proc.stdout.strip()), self.allowed_roots, label="git_root")
                 mode_raw = str(args.get("mode", "unattended"))
                 req_file = (
                     check_allowed_path(Path(args["requirements_file"]), self.allowed_roots, label="requirements_file")
@@ -329,6 +341,18 @@ class MCPServer:
                     if "workspace" in args and args["workspace"].strip()
                     else self.default_workspace
                 )
+                if self.allowed_roots:
+                    import subprocess
+
+                    top_proc = subprocess.run(
+                        ["git", "rev-parse", "--show-toplevel"],
+                        cwd=ws,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if top_proc.returncode == 0 and top_proc.stdout.strip():
+                        check_allowed_path(Path(top_proc.stdout.strip()), self.allowed_roots, label="git_root")
                 needs_only = bool(args.get("needs_only", False))
                 show_all = bool(args.get("show_all", True))
                 return _tool_result(self.service.runs([ws], needs_only=needs_only, show_all=show_all))
@@ -343,6 +367,18 @@ class MCPServer:
                     if "workspace" in args and args["workspace"].strip()
                     else self.default_workspace
                 )
+                if self.allowed_roots:
+                    import subprocess
+
+                    top_proc = subprocess.run(
+                        ["git", "rev-parse", "--show-toplevel"],
+                        cwd=ws,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if top_proc.returncode == 0 and top_proc.stdout.strip():
+                        check_allowed_path(Path(top_proc.stdout.strip()), self.allowed_roots, label="git_root")
                 base_commit = str(args.get("base_commit") or "HEAD")
                 branch_name = str(args.get("branch_name") or "")
                 out = self.service.verify(

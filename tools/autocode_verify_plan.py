@@ -204,6 +204,7 @@ def _from_run_state(state_path: Path) -> dict[str, Any]:
     outcome = str(body.get("intended_outcome") or "").strip()
     exclusions = [str(item).strip() for item in (body.get("scope_exclusions") or []) if str(item).strip()]
     base_commit = state.get("base_commit")
+    saved_workspace = state.get("workspace")
     return {
         "source": str(state_path.parent),
         "kind": "run",
@@ -217,6 +218,7 @@ def _from_run_state(state_path: Path) -> dict[str, Any]:
         "guard_commands": guard_commands,
         "guard_only": guard_only,
         "base_commit": base_commit if isinstance(base_commit, str) and base_commit.strip() else None,
+        "workspace": saved_workspace if isinstance(saved_workspace, str) and saved_workspace.strip() else None,
         "review_prompt_section": _format_review_section(outcome, criteria, entries, exclusions, guard_only),
     }
 
@@ -565,7 +567,13 @@ def _sync_candidate_index(
     return _write_worktree_index(cand_root, kept)
 
 
-def _sync_candidate_worktree(workspace: Path, cand_wt: Path, *, stage_working_tree: bool = False) -> bool:
+def _sync_candidate_worktree(
+    workspace: Path,
+    cand_wt: Path,
+    *,
+    stage_working_tree: bool = False,
+    materialize_staged_index: bool = False,
+) -> bool:
     """Overlay ``workspace``'s live files, deletions, and Git index state onto detached worktree ``cand_wt``."""
     ws = workspace.resolve()
     cand_root = cand_wt.resolve()
@@ -576,6 +584,27 @@ def _sync_candidate_worktree(workspace: Path, cand_wt: Path, *, stage_working_tr
 
     # Sanitize HEAD symlinks before any overlay write so tracked directory symlinks cannot be traversed.
     _sanitize_worktree_symlinks(ws, cand_root)
+
+    if materialize_staged_index and not stage_working_tree:
+        if not _sync_candidate_index(ws, cand_root, stage_working_tree=False):
+            return False
+        cand_indexed = _git_ls_files_set(cand_root, ("--cached",))
+        if cand_indexed is None:
+            return False
+        for rel in sorted(cand_cached - cand_indexed):
+            dst = cand_root / rel
+            if dst.exists() or dst.is_symlink():
+                _unlink_or_rmtree(dst)
+        chk = subprocess.run(
+            ["git", "checkout-index", "--all", "--force"],
+            cwd=cand_root,
+            capture_output=True,
+            check=False,
+        )
+        if chk.returncode != 0:
+            return False
+        _sanitize_worktree_symlinks(ws, cand_root)
+        return True
 
     for rel in sorted(cand_cached):
         src = ws / rel
@@ -656,6 +685,7 @@ def run_guard_commands(
     timeout: int = 300,
     link_dependencies: bool = True,
     stage_working_tree: bool = False,
+    materialize_staged_index: bool = False,
 ) -> tuple[list[str], list[str]]:
     """Run approved ``guard: run ...`` commands in isolated detached Git worktrees of ``base_commit`` and ``workspace``."""
     if not guard_commands:
@@ -698,7 +728,12 @@ def run_guard_commands(
                     missing.append(f"Approved guard command could not prepare candidate scratch worktree: {gcmd}")
                 return [], missing
             added_cand_ok = True
-            if not _sync_candidate_worktree(workspace, cand_wt, stage_working_tree=stage_working_tree):
+            if not _sync_candidate_worktree(
+                workspace,
+                cand_wt,
+                stage_working_tree=stage_working_tree,
+                materialize_staged_index=materialize_staged_index,
+            ):
                 for gcmd in guard_commands:
                     missing.append(f"Approved guard command could not sync candidate scratch worktree: {gcmd}")
                 return [], missing

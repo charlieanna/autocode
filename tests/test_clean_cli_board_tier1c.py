@@ -2323,6 +2323,53 @@ class Tier1CCLIBoardMCPTests(unittest.TestCase):
             )
             self.assertEqual("PASS", lfs_guard_proof.verdict.status)
 
+            # Astra 6.3 / Run #24 regressions:
+            # (a) psutil.AccessDenied in is_lease_owner_alive() treats live worker as alive unless stale_ttl expired.
+            import psutil as _psutil
+
+            fake_lease = lp.lease.WorkerLease(
+                run_id="run-perm",
+                worker_id="w-perm",
+                pid=999999,
+                birth_time=1234.0,
+                lease_epoch=1,
+                acquired_at=time.time(),
+                heartbeat_at=time.time(),
+                hostname=lp.lease.socket.gethostname(),
+            )
+            with mock.patch.object(_psutil, "Process", side_effect=_psutil.AccessDenied(999999)):
+                self.assertTrue(lp.lease.is_lease_owner_alive(fake_lease, stale_ttl_seconds=60.0))
+                stale_lease = lp.lease.WorkerLease(
+                    **{**{k: getattr(fake_lease, k) for k in lp.lease.WorkerLease.__slots__}, "heartbeat_at": 0.0}
+                )
+                self.assertFalse(lp.lease.is_lease_owner_alive(stale_lease, stale_ttl_seconds=60.0))
+
+            # (b) NaN / inf max_cost_usd and non-positive/NaN timeouts are rejected by LoopConfig.validate().
+            p_route = pr.RouteSpec(backend="agy", model="gemini-4-carbon", reasoning_effort="medium")
+            v_route = pr.RouteSpec(backend="codex", model="gpt-6.2-sol", reasoning_effort="medium")
+            for bad_cost in (float("nan"), float("inf"), float("-inf")):
+                with self.assertRaises(ValueError):
+                    lp.LoopConfig(primary_route=p_route, verifier_route=v_route, max_cost_usd=bad_cost).validate()
+            for bad_timeout in (0.0, -5.0, float("nan"), float("inf")):
+                with self.assertRaises(ValueError):
+                    lp.LoopConfig(
+                        primary_route=p_route, verifier_route=v_route, stage_timeout_seconds=bad_timeout
+                    ).validate()
+
+            # (c) Unattended allow_staged_only=False does not certify staged-only edits absent from disk.
+            unatt_repo = tmp / "unatt_staged_only_repo"
+            unatt_base = _make_git_repo(unatt_repo, {"README.md": "BASE\n"})
+            (unatt_repo / "README.md").write_text("STAGED_ONLY\n", encoding="utf-8")
+            wt.run_git(unatt_repo, ("add", "README.md"))
+            (unatt_repo / "README.md").write_text("BASE\n", encoding="utf-8")
+            unatt_res = lp.controller.run_unified_proof(
+                workspace=unatt_repo,
+                base_commit=unatt_base,
+                plan=doc_plan,
+                allow_staged_only=False,
+            )
+            self.assertEqual("UNVERIFIED", unatt_res.verdict.status)
+
 
 if __name__ == "__main__":
     unittest.main()

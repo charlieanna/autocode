@@ -478,7 +478,11 @@ def run_command(
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             os.killpg(pid, signal.SIGKILL)
 
+    import threading
+
     proc: subprocess.Popen[bytes] | None = None
+    prev_sigterm = None
+    installed_sigterm = False
     try:
         proc = subprocess.Popen(
             command,
@@ -489,6 +493,15 @@ def run_command(
             stderr=subprocess.PIPE,
             start_new_session=True,
         )
+        if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+            active_pid = proc.pid
+
+            def _on_sigterm(_signum: int, _frame: Any) -> None:
+                _kill_process_group(active_pid)
+                raise SystemExit(143)
+
+            prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+            installed_sigterm = True
         try:
             raw_out, raw_err = proc.communicate(timeout=timeout)
             exit_code = proc.returncode
@@ -511,6 +524,9 @@ def run_command(
     except OSError as exc:
         error_msg = str(exc)
     finally:
+        if installed_sigterm and prev_sigterm is not None:
+            with contextlib.suppress(ValueError, OSError):
+                signal.signal(signal.SIGTERM, prev_sigterm)
         if proc is not None and proc.poll() is None:
             _kill_process_group(proc.pid)
             with contextlib.suppress(OSError, subprocess.TimeoutExpired):
