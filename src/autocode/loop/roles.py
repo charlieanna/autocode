@@ -269,6 +269,28 @@ def extract_json_object(raw_text: str, role_label: str) -> dict[str, Any]:
                 break
             except ValueError:
                 continue
+        if (
+            last_err is not None
+            and role_label == "Architect"
+            and isinstance(error, json.JSONDecodeError)
+            and error.pos == len(text)
+            and text.startswith("{")
+            and text.endswith("}")
+        ):
+            # Some providers stop after closing the complete inner plan. Recover only the outer
+            # delimiter, and only when every required field is already present in the response.
+            try:
+                closed = json.loads(text + "}")
+            except ValueError:
+                pass
+            else:
+                inner = closed.get("plan")
+                if (
+                    set(closed) == set(ARCHITECT_SCHEMA["required"])
+                    and isinstance(inner, dict)
+                    and set(inner) == set(ARCHITECT_SCHEMA["properties"]["plan"]["required"])
+                ):
+                    parsed, last_err = closed, None
         if last_err is not None:
             start = text.find("{")
             end = text.rfind("}")

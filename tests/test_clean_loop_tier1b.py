@@ -215,12 +215,13 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
         lp, pr = _lp(), _pr()
         valid = _plan_json(summary="Fix pagination and preserve the original tests.")
         malformed = (
-            valid[:-1],
+            valid[:-2],
             valid.replace('"summary":', '"summary"', 1),
             valid + '\nCheckpoint: {"status":"ready"}',
         )
 
         for name, replies, expected, expected_reviews, cost_limit in (
+            ("outer_brace", [valid[:-1]], "NEEDS_INPUT", 1, 1.0),
             ("draft", [malformed[0], valid], "NEEDS_INPUT", 1, 1.0),
             ("revision", [valid, malformed[2], valid], "NEEDS_INPUT", 2, 1.0),
             ("twice", [malformed[0], malformed[1]], "STOPPED", 0, 1.0),
@@ -272,8 +273,8 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
                 self.assertEqual(7 * len(replies), state.usage_by_role["architect"].output_tokens)
                 self.assertEqual(sorted(replies), sorted(q.report_path.read_text() for q in primary.calls))
                 repairs = [row for row in ctrl.store.read_events() if row["event"] == "architect_report_repair"]
-                self.assertEqual(1, len(repairs))
-                if name != "budget":
+                self.assertEqual(0 if name == "outer_brace" else 1, len(repairs))
+                if name not in ("budget", "outer_brace"):
                     self.assertIn("REPORT REPAIR", primary.calls[-1].prompt)
                     self.assertNotIn(malformed[2], primary.calls[-1].prompt)
                 if expected_reviews:
