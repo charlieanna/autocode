@@ -30,7 +30,7 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Literal
 
 from autocode.proof import (
     BaselineError,
@@ -213,6 +213,7 @@ class UnifiedProofResult:
     coverage_status: str = "ok"
     mutation_status: str = "ok"
     environment_error: str = ""
+    snapshot_kind: Literal["working_tree", "staged_index"] = "working_tree"
 
 
 @dataclass(frozen=True, slots=True)
@@ -581,6 +582,30 @@ def _filter_clean_index_entries(source_cwd: Path) -> tuple[list[bytes], bool] | 
     return kept, dropped
 
 
+def _staged_index_sha256(source_cwd: Path) -> str | None:
+    proc = run_git(source_cwd, ("ls-files", "--stage", "-z"), check=False)
+    if proc.returncode != 0:
+        return None
+    return hashlib.sha256(proc.stdout).hexdigest()
+
+
+def _materialize_clean_staged_workspace(ws: Path, target_dir: Path) -> tuple[set[str] | None, bool]:
+    """Create a detached Git worktree at ``target_dir`` whose index and disk materialize ``ws``'s filtered index."""
+    ws_root = ws.resolve()
+    added = run_git(ws_root, ("worktree", "add", "--detach", "--quiet", str(target_dir), "HEAD"), check=False)
+    if added.returncode != 0:
+        return None, False
+    if not _sync_guard_worktree_tree_and_index(ws_root, target_dir, stage_working_tree=False):
+        run_git(ws_root, ("worktree", "remove", "--force", str(target_dir)), check=False)
+        return None, False
+    cached = run_git(target_dir, ("ls-files", "-z", "--cached"), check=False)
+    if cached.returncode != 0:
+        run_git(ws_root, ("worktree", "remove", "--force", str(target_dir)), check=False)
+        return None, False
+    kept_paths = {os.fsdecode(raw) for raw in cached.stdout.split(b"\0") if raw}
+    return kept_paths, True
+
+
 def _sync_guard_worktree_tree_and_index(
     ws: Path,
     cand_wt: Path,
@@ -667,6 +692,19 @@ def _sync_guard_worktree_tree_and_index(
                 return False
         if run_git(cand_root, ("read-tree", tree_sha), check=False).returncode != 0:
             return False
+        staged_paths_proc = run_git(cand_root, ("ls-files", "-z", "--cached"), check=False)
+        if staged_paths_proc.returncode != 0:
+            return False
+        staged_paths = {os.fsdecode(raw) for raw in staged_paths_proc.stdout.split(b"\0") if raw}
+        for rel in sorted((cand_paths | live_paths) - staged_paths):
+            dst = cand_root / rel
+            if dst.is_symlink() or dst.is_file():
+                dst.unlink()
+            elif dst.is_dir():
+                shutil.rmtree(dst)
+        if staged_paths and run_git(cand_root, ("checkout-index", "--all", "--force"), check=False).returncode != 0:
+            return False
+        _sanitize_clean_symlinks(ws_root, cand_root)
         run_git(cand_root, ("update-index", "-q", "--ignore-submodules", "--refresh"), check=False)
         return True
     filtered = _filter_clean_index_entries(ws_root)
@@ -675,6 +713,7 @@ def _sync_guard_worktree_tree_and_index(
     entries, _ = filtered
     if run_git(cand_root, ("read-tree", "--empty"), check=False).returncode != 0:
         return False
+    staged_paths_idx: set[str] = set()
     if entries:
         upd = run_git(
             cand_root,
@@ -684,17 +723,18 @@ def _sync_guard_worktree_tree_and_index(
         )
         if upd.returncode != 0:
             return False
-        # Materialize the filtered staged index onto cand_root disk so file-based guards also see staged bytes!
         staged_paths_proc = run_git(cand_root, ("ls-files", "-z", "--cached"), check=False)
         if staged_paths_proc.returncode != 0:
             return False
-        staged_paths = {os.fsdecode(raw) for raw in staged_paths_proc.stdout.split(b"\0") if raw}
-        for rel in sorted(cand_paths - staged_paths):
-            dst = cand_root / rel
-            if dst.is_symlink() or dst.is_file():
-                dst.unlink()
-            elif dst.is_dir():
-                shutil.rmtree(dst)
+        staged_paths_idx = {os.fsdecode(raw) for raw in staged_paths_proc.stdout.split(b"\0") if raw}
+    # Materialize the filtered staged index onto cand_root disk so file-based guards also see staged bytes!
+    for rel in sorted((cand_paths | live_paths) - staged_paths_idx):
+        dst = cand_root / rel
+        if dst.is_symlink() or dst.is_file():
+            dst.unlink()
+        elif dst.is_dir():
+            shutil.rmtree(dst)
+    if entries:
         if run_git(cand_root, ("checkout-index", "--all", "--force"), check=False).returncode != 0:
             return False
         _sanitize_clean_symlinks(ws_root, cand_root)
@@ -851,6 +891,8 @@ def run_unified_proof(
     else:
         work_scratch = Path(scratch_dir).resolve()
     attempt_id = uuid.uuid4().hex[:8]
+    staged_ws = work_scratch / f"staged-ws-{attempt_id}"
+    staged_ws_created = False
     try:
         effective_base = materialize_effective_base(
             ws,
@@ -861,15 +903,17 @@ def run_unified_proof(
         )
         changes = dict(diff_against_effective_base(effective_base, ws))
         has_disk_changes = bool(changes)
+        eval_ws = ws
+        snapshot_kind: Literal["working_tree", "staged_index"] = "working_tree"
         # Compute ONE authoritative unified diff against effective_base (aligning coverage, mutation & QA!).
         diff_summary = diff_directory_against_workspace(
             effective_base.base_tree,
-            ws,
+            eval_ws,
             base_commit_label=resolved_base,
         )
         acceptance_commands = plan.acceptance_commands()
         has_plan_guards = bool(plan.guards or plan.guard_only or acceptance_commands)
-        if allow_staged_only and not changes and has_plan_guards:
+        if allow_staged_only and not changes:
             base_tree_ref = effective_base.base_commit
             if base_patch:
                 tmp_base_idx = work_scratch / f"base-idx-{attempt_id}"
@@ -895,6 +939,7 @@ def run_unified_proof(
             staged_proc = run_git(
                 ws, ("diff", "--cached", "--name-status", "--no-renames", "-z", base_tree_ref), check=False
             )
+            raw_staged_changes: dict[str, Literal["added", "modified", "deleted"]] = {}
             if staged_proc.returncode == 0 and staged_proc.stdout:
                 tokens = staged_proc.stdout.split(b"\0")
                 s_idx = 0
@@ -903,18 +948,43 @@ def run_unified_proof(
                     s_idx += 2
                     if code_b and path_b:
                         rel_s = os.fsdecode(path_b)
+                        parts_s = PurePosixPath(rel_s).parts
+                        if not parts_s or parts_s[0] in (".git", ".autocode") or ".." in parts_s:
+                            continue
                         code_s = code_b.decode("ascii", errors="replace")[:1]
                         if code_s == "A":
-                            changes[rel_s] = "added"
+                            raw_staged_changes[rel_s] = "added"
                         elif code_s == "D":
-                            changes[rel_s] = "deleted"
+                            raw_staged_changes[rel_s] = "deleted"
                         else:
-                            changes[rel_s] = "modified"
+                            raw_staged_changes[rel_s] = "modified"
+            if raw_staged_changes:
+                kept_paths, staged_ws_created = _materialize_clean_staged_workspace(ws, staged_ws)
+                if kept_paths is None:
+                    raise WorktreeError("failed to materialize staged Git index for unified proof")
+                filtered_staged: dict[str, Literal["added", "modified", "deleted"]] = {
+                    rel_s: st_s
+                    for rel_s, st_s in raw_staged_changes.items()
+                    if st_s == "deleted" or rel_s in kept_paths
+                }
+                if filtered_staged:
+                    eval_ws = staged_ws
+                    snapshot_kind = "staged_index"
+                    snap = snapshot_source_tree(eval_ws)
+                    eval_changes = dict(diff_against_effective_base(effective_base, eval_ws))
+                    for rel_s, st_s in filtered_staged.items():
+                        eval_changes.setdefault(rel_s, st_s)
+                    changes = eval_changes
+                    diff_summary = diff_directory_against_workspace(
+                        effective_base.base_tree,
+                        eval_ws,
+                        base_commit_label=resolved_base,
+                    )
         diff_cls = classify_diff(changes, roots=effective_base.roots)
 
         candidate_blobs: dict[str, bytes] = {}
         for rel in changes:
-            p = ws / rel
+            p = eval_ws / rel
             if p.is_file() and not p.is_symlink():
                 candidate_blobs[rel] = p.read_bytes()
 
@@ -935,13 +1005,14 @@ def run_unified_proof(
                 diff_summary=diff_summary,
                 coverage_status="skipped_docs",
                 mutation_status="skipped_docs",
+                snapshot_kind=snapshot_kind,
             )
 
         dep_sources: Path | Sequence[Path] = dependencies_from if dependencies_from is not None else ws
         replays = build_replay_trees(
             effective_base,
             work_scratch / f"replays-{attempt_id}",
-            candidate_workspace=ws,
+            candidate_workspace=eval_ws,
             dependencies_from=dep_sources,
         )
         ev_dir = work_scratch / f"evidence-{attempt_id}"
@@ -1037,6 +1108,7 @@ def run_unified_proof(
                     environment_error=setup_error,
                     coverage_status=coverage_status,
                     mutation_status=mutation_status,
+                    snapshot_kind=snapshot_kind,
                     verdict=ProofVerdict(
                         status="UNVERIFIED",
                         diff_kind=diff_cls.kind,
@@ -1316,13 +1388,17 @@ def run_unified_proof(
             diff_summary=diff_summary,
             coverage_status=coverage_status,
             mutation_status=mutation_status,
+            snapshot_kind=snapshot_kind,
         )
     finally:
+        if staged_ws_created:
+            run_git(ws, ("worktree", "remove", "--force", str(staged_ws)), check=False)
         if temp_ctx is not None:
             temp_ctx.cleanup()
         else:
             remove_scratch_tree(work_scratch / f"base-{attempt_id}")
             remove_scratch_tree(work_scratch / f"replays-{attempt_id}")
+            remove_scratch_tree(staged_ws)
 
 
 def _stage_schema_file(run_dir: Path, name: str, schema: Mapping[str, Any]) -> Path:
@@ -2836,6 +2912,7 @@ def verify_plan_workspace(
         effective_max_cost = min(effective_caps) if effective_caps else None
 
         verify_dep_roots: tuple[Path, ...] = (ws, Path(saved.project_root)) if saved.project_root else (ws,)
+        initial_index_sha = _staged_index_sha256(ws)
         proof_res = run_unified_proof(
             workspace=ws,
             plan=plan,
@@ -2868,104 +2945,61 @@ def verify_plan_workspace(
                 detail=detail or f"deterministic proof returned {proof_res.verdict.status}",
             )
 
-        # Strictly read-only second-vendor Verifier/QA with strict cross-vendor quota & auth failover!
-        diff_summary = proof_res.diff_summary or DiffSummary(
-            base_commit=effective_base_commit,
-            added=(),
-            modified=(),
-            deleted=(),
-            unified_diff=proof_res.diff_unified,
-        )
-        v_prompt = build_verifier_prompt(
-            saved.task or plan.summary,
-            plan,
-            diff_summary,
-            proof_res.verdict,
-            coverage_status=proof_res.coverage_status,
-            mutation_status=proof_res.mutation_status,
-        )
-        schema_path = _stage_schema_file(rdir, "verify_plan_verifier", VERIFIER_SCHEMA)
-        reports_dir = rdir / "reports"
-        reports_dir.mkdir(parents=True, exist_ok=True)
-
-        spent: set[str] = set(saved.spent_backends)
-        dead_accounts_v: set[str] = set(saved.dead_accounts)
-        verifier_usage = RoleUsage()
-        latest_usage_map: Mapping[str, RoleUsage] = saved.usage_by_role
-        latest_state = saved
-
-        while True:
-            backend = registry.get(active_route.backend)
-            budget_msg = _spend_stop(latest_state.usage_by_role, effective_max_cost, backend)
-            if budget_msg:
-                return VerifyPlanResult(
-                    passed=False,
-                    source_tree_sha256=proof_res.source_tree_sha256,
-                    proof_result=proof_res,
-                    verifier_outcome=None,
-                    pr_receipt=None,
-                    stop_reason="budget_exceeded",
-                    detail=budget_msg,
-                )
-            _assert_independent_pair(primary_route, active_route)
-            heartbeat_lease(rdir, lease)
-            before_snap = snapshot_source_tree(ws)
-            if not isinstance(backend, RunnableBackend):
-                raise RuntimeError(f"backend {active_route.backend!r} does not implement run()")
-            attempt_report = reports_dir / f"verify-plan-verifier-{uuid.uuid4().hex[:8]}.json"
-            with LeaseKeeper(rdir, lease, interval_seconds=30.0) as keeper:
-                try:
-                    res = backend.run(
-                        RunRequest(
-                            role="verifier",
-                            route=active_route,
-                            workspace=ws,
-                            prompt=v_prompt,
-                            schema_path=schema_path,
-                            report_path=attempt_report,
-                            readonly=True,
-                            timeout_seconds=config.stage_timeout_seconds,
-                        )
+        staged_eval_ctx: tempfile.TemporaryDirectory[str] | None = None
+        staged_eval_ws: Path | None = None
+        staged_eval_created = False
+        try:
+            eval_ws = ws
+            if proof_res.snapshot_kind == "staged_index":
+                staged_eval_ctx = tempfile.TemporaryDirectory(prefix="autocode-verify-staged-")
+                staged_tmp = Path(staged_eval_ctx.name)
+                staged_eval_ws = staged_tmp / "workspace"
+                kept, staged_eval_created = _materialize_clean_staged_workspace(ws, staged_eval_ws)
+                if (
+                    kept is None
+                    or _staged_index_sha256(ws) != initial_index_sha
+                    or snapshot_source_tree(staged_eval_ws).sha256 != proof_res.source_tree_sha256
+                ):
+                    return VerifyPlanResult(
+                        passed=False,
+                        source_tree_sha256=proof_res.source_tree_sha256,
+                        proof_result=proof_res,
+                        verifier_outcome=None,
+                        pr_receipt=None,
+                        stop_reason="worktree_error",
+                        detail="staged Git index drifted before Verifier review",
                     )
-                except Exception as error:  # noqa: BLE001
-                    msg = str(error)
-                    res = RunResult(
-                        exit_code=1,
-                        auth_failed=isinstance(error, BackendUnavailableError) or is_auth_failure(msg),
-                        error_message=msg,
-                    )
-            if keeper.fenced_error is not None:
-                raise keeper.fenced_error
+                eval_ws = staged_eval_ws
 
-            verifier_usage = verifier_usage.add(
-                input_tokens=res.input_tokens,
-                output_tokens=res.output_tokens,
-                cached_tokens=res.cached_tokens,
-                cost_usd=_reported_cost(res),
+            # Strictly read-only second-vendor Verifier/QA with strict cross-vendor quota & auth failover!
+            diff_summary = proof_res.diff_summary or DiffSummary(
+                base_commit=effective_base_commit,
+                added=(),
+                modified=(),
+                deleted=(),
+                unified_diff=proof_res.diff_unified,
             )
-            latest_state = store.record_role_usage(
-                "verifier",
-                input_tokens=res.input_tokens,
-                output_tokens=res.output_tokens,
-                cached_tokens=res.cached_tokens,
-                cost_usd=_reported_cost(res),
-                event="verify_plan_usage_recorded",
+            v_prompt = build_verifier_prompt(
+                saved.task or plan.summary,
+                plan,
+                diff_summary,
+                proof_res.verdict,
+                coverage_status=proof_res.coverage_status,
+                mutation_status=proof_res.mutation_status,
             )
-            latest_usage_map = latest_state.usage_by_role
+            schema_path = _stage_schema_file(rdir, "verify_plan_verifier", VERIFIER_SCHEMA)
+            reports_dir = rdir / "reports"
+            reports_dir.mkdir(parents=True, exist_ok=True)
 
-            after_snap = snapshot_source_tree(ws)
-            if after_snap.sha256 != before_snap.sha256:
-                return VerifyPlanResult(
-                    passed=False,
-                    source_tree_sha256=proof_res.source_tree_sha256,
-                    proof_result=proof_res,
-                    verifier_outcome=None,
-                    pr_receipt=None,
-                    stop_reason="worktree_error",
-                    detail=f"read-only Verifier mutated workspace: {changed_paths_between(before_snap, after_snap)}",
-                )
-            if not (res.quota_exceeded or res.auth_failed):
-                budget_msg = _spend_stop(latest_state.usage_by_role, effective_max_cost)
+            spent: set[str] = set(saved.spent_backends)
+            dead_accounts_v: set[str] = set(saved.dead_accounts)
+            verifier_usage = RoleUsage()
+            latest_usage_map: Mapping[str, RoleUsage] = saved.usage_by_role
+            latest_state = saved
+
+            while True:
+                backend = registry.get(active_route.backend)
+                budget_msg = _spend_stop(latest_state.usage_by_role, effective_max_cost, backend)
                 if budget_msg:
                     return VerifyPlanResult(
                         passed=False,
@@ -2976,148 +3010,237 @@ def verify_plan_workspace(
                         stop_reason="budget_exceeded",
                         detail=budget_msg,
                     )
-                break
-            if active_route.backend in ("opencode", "kilocode"):
-                dead_accounts_v.add(account_bucket(active_route.backend, active_route.model))
-            else:
-                spent.add(active_route.backend)
-            fail_event = "quota_exceeded" if res.quota_exceeded else "auth_failed"
-            latest_state = store.save(
-                _with_state(
-                    latest_state,
-                    spent_backends=tuple(sorted(spent)),
-                    dead_accounts=tuple(sorted(dead_accounts_v)),
-                ),
-                event=fail_event,
-                detail={"role": "verifier", "backend": active_route.backend, "model": active_route.model},
-            )
-            roles_map = {"builder": primary_route, "verifier": active_route}
-            decision = choose_quota_failover(
-                run_backend=primary_route.backend,
-                roles=roles_map,
-                role="verifier",
-                registry=registry,
-                quota_events=[QuotaEvent(from_backend=b) for b in sorted(spent)],
-                dead_accounts=frozenset(dead_accounts_v),
-                which=config.which or shutil.which,
-                discover=config.discover_subscriptions,
-                workspace=ws,
-                environ=config.environ if config.environ is not None else os.environ,
-            )
-            if decision.exhausted or decision.selected is None:
-                stop_kind: StopReason = "quota_exhausted" if res.quota_exceeded else "auth_failed"
+                _assert_independent_pair(primary_route, active_route)
+                heartbeat_lease(rdir, lease)
+                before_snap = snapshot_source_tree(eval_ws)
+                before_ws_snap = snapshot_source_tree(ws)
+                if not isinstance(backend, RunnableBackend):
+                    raise RuntimeError(f"backend {active_route.backend!r} does not implement run()")
+                attempt_report = reports_dir / f"verify-plan-verifier-{uuid.uuid4().hex[:8]}.json"
+                with LeaseKeeper(rdir, lease, interval_seconds=30.0) as keeper:
+                    try:
+                        res = backend.run(
+                            RunRequest(
+                                role="verifier",
+                                route=active_route,
+                                workspace=eval_ws,
+                                prompt=v_prompt,
+                                schema_path=schema_path,
+                                report_path=attempt_report,
+                                readonly=True,
+                                timeout_seconds=config.stage_timeout_seconds,
+                            )
+                        )
+                    except Exception as error:  # noqa: BLE001
+                        msg = str(error)
+                        res = RunResult(
+                            exit_code=1,
+                            auth_failed=isinstance(error, BackendUnavailableError) or is_auth_failure(msg),
+                            error_message=msg,
+                        )
+                if keeper.fenced_error is not None:
+                    raise keeper.fenced_error
+
+                verifier_usage = verifier_usage.add(
+                    input_tokens=res.input_tokens,
+                    output_tokens=res.output_tokens,
+                    cached_tokens=res.cached_tokens,
+                    cost_usd=_reported_cost(res),
+                )
+                latest_state = store.record_role_usage(
+                    "verifier",
+                    input_tokens=res.input_tokens,
+                    output_tokens=res.output_tokens,
+                    cached_tokens=res.cached_tokens,
+                    cost_usd=_reported_cost(res),
+                    event="verify_plan_usage_recorded",
+                )
+                latest_usage_map = latest_state.usage_by_role
+
+                after_snap = snapshot_source_tree(eval_ws)
+                after_ws_snap = snapshot_source_tree(ws)
+                if after_snap.sha256 != before_snap.sha256 or after_ws_snap.sha256 != before_ws_snap.sha256:
+                    drifted = changed_paths_between(before_snap, after_snap) or changed_paths_between(
+                        before_ws_snap, after_ws_snap
+                    )
+                    return VerifyPlanResult(
+                        passed=False,
+                        source_tree_sha256=proof_res.source_tree_sha256,
+                        proof_result=proof_res,
+                        verifier_outcome=None,
+                        pr_receipt=None,
+                        stop_reason="worktree_error",
+                        detail=f"read-only Verifier mutated workspace: {drifted}",
+                    )
+                if proof_res.snapshot_kind == "staged_index" and _staged_index_sha256(ws) != initial_index_sha:
+                    return VerifyPlanResult(
+                        passed=False,
+                        source_tree_sha256=proof_res.source_tree_sha256,
+                        proof_result=proof_res,
+                        verifier_outcome=None,
+                        pr_receipt=None,
+                        stop_reason="worktree_error",
+                        detail="staged Git index changed while Verifier was running",
+                    )
+                if not (res.quota_exceeded or res.auth_failed):
+                    budget_msg = _spend_stop(latest_state.usage_by_role, effective_max_cost)
+                    if budget_msg:
+                        return VerifyPlanResult(
+                            passed=False,
+                            source_tree_sha256=proof_res.source_tree_sha256,
+                            proof_result=proof_res,
+                            verifier_outcome=None,
+                            pr_receipt=None,
+                            stop_reason="budget_exceeded",
+                            detail=budget_msg,
+                        )
+                    break
+                if active_route.backend in ("opencode", "kilocode"):
+                    dead_accounts_v.add(account_bucket(active_route.backend, active_route.model))
+                else:
+                    spent.add(active_route.backend)
+                fail_event = "quota_exceeded" if res.quota_exceeded else "auth_failed"
+                latest_state = store.save(
+                    _with_state(
+                        latest_state,
+                        spent_backends=tuple(sorted(spent)),
+                        dead_accounts=tuple(sorted(dead_accounts_v)),
+                    ),
+                    event=fail_event,
+                    detail={"role": "verifier", "backend": active_route.backend, "model": active_route.model},
+                )
+                roles_map = {"builder": primary_route, "verifier": active_route}
+                decision = choose_quota_failover(
+                    run_backend=primary_route.backend,
+                    roles=roles_map,
+                    role="verifier",
+                    registry=registry,
+                    quota_events=[QuotaEvent(from_backend=b) for b in sorted(spent)],
+                    dead_accounts=frozenset(dead_accounts_v),
+                    which=config.which or shutil.which,
+                    discover=config.discover_subscriptions,
+                    workspace=ws,
+                    environ=config.environ if config.environ is not None else os.environ,
+                )
+                if decision.exhausted or decision.selected is None:
+                    stop_kind: StopReason = "quota_exhausted" if res.quota_exceeded else "auth_failed"
+                    return VerifyPlanResult(
+                        passed=False,
+                        source_tree_sha256=proof_res.source_tree_sha256,
+                        proof_result=proof_res,
+                        verifier_outcome=None,
+                        pr_receipt=None,
+                        stop_reason=stop_kind,
+                        detail=f"All independent second-vendor Verifier backends failed ({stop_kind}).",
+                    )
+                _assert_independent_pair(primary_route, decision.selected)
+                active_route = decision.selected
+                latest_state = store.save(
+                    _with_state(
+                        latest_state,
+                        verifier_backend=active_route.backend,
+                        verifier_model=active_route.model,
+                        verifier_effort=active_route.reasoning_effort or "",
+                    ),
+                    event="cross_vendor_failover",
+                    detail={"role": "verifier", "backend": active_route.backend, "model": active_route.model},
+                )
+
+            if res.exit_code != 0:
                 return VerifyPlanResult(
                     passed=False,
                     source_tree_sha256=proof_res.source_tree_sha256,
                     proof_result=proof_res,
                     verifier_outcome=None,
                     pr_receipt=None,
-                    stop_reason=stop_kind,
-                    detail=f"All independent second-vendor Verifier backends failed ({stop_kind}).",
+                    stop_reason="provider_error",
+                    detail=res.error_message,
                 )
-            _assert_independent_pair(primary_route, decision.selected)
-            active_route = decision.selected
-            latest_state = store.save(
-                _with_state(
-                    latest_state,
-                    verifier_backend=active_route.backend,
-                    verifier_model=active_route.model,
-                    verifier_effort=active_route.reasoning_effort or "",
-                ),
-                event="cross_vendor_failover",
-                detail={"role": "verifier", "backend": active_route.backend, "model": active_route.model},
-            )
 
-        if res.exit_code != 0:
-            return VerifyPlanResult(
-                passed=False,
-                source_tree_sha256=proof_res.source_tree_sha256,
-                proof_result=proof_res,
-                verifier_outcome=None,
-                pr_receipt=None,
-                stop_reason="provider_error",
-                detail=res.error_message,
-            )
-
-        try:
-            v_out = parse_verifier_output(res.final_text, backend=active_route.backend, model=active_route.model)
-        except PlanError as error:
-            return VerifyPlanResult(
-                passed=False,
-                source_tree_sha256=proof_res.source_tree_sha256,
-                proof_result=proof_res,
-                verifier_outcome=None,
-                pr_receipt=None,
-                stop_reason="provider_error",
-                detail=str(error),
-            )
-
-        _, unresolved = validate_gap_waivers(ws, proof_res.verdict, v_out.gap_waivers)
-        if not v_out.approved or unresolved:
-            return VerifyPlanResult(
-                passed=False,
-                source_tree_sha256=proof_res.source_tree_sha256,
-                proof_result=proof_res,
-                verifier_outcome=v_out,
-                pr_receipt=None,
-                unresolved_gaps=unresolved,
-                detail=v_out.summary or "Verifier did not approve or gaps remain unresolved.",
-            )
-
-        with run_dir_lock(rdir):
             try:
-                receipt = build_pr_receipt(
-                    workspace=ws,
-                    mode="verify_plan",
-                    run_id=run_id,
-                    plan_token=plan_token,
-                    base_commit=diff_summary.base_commit,
-                    head_commit="",
-                    branch_name=branch_name or "working-tree",
+                v_out = parse_verifier_output(res.final_text, backend=active_route.backend, model=active_route.model)
+            except PlanError as error:
+                return VerifyPlanResult(
+                    passed=False,
                     source_tree_sha256=proof_res.source_tree_sha256,
-                    proof_verdict=proof_res.verdict,
-                    verifier_backend=active_route.backend,
-                    verifier_model=active_route.model,
-                    verifier_approved=True,
-                    changed_files=tuple(proof_res.changes.keys()),
-                    waivers=v_out.gap_waivers,
-                    usage_by_role={k: v.to_dict() for k, v in latest_usage_map.items()},
+                    proof_result=proof_res,
+                    verifier_outcome=None,
+                    pr_receipt=None,
+                    stop_reason="provider_error",
+                    detail=str(error),
                 )
-            except ReceiptError as error:
+
+            _, unresolved = validate_gap_waivers(eval_ws, proof_res.verdict, v_out.gap_waivers)
+            if not v_out.approved or unresolved:
                 return VerifyPlanResult(
                     passed=False,
                     source_tree_sha256=proof_res.source_tree_sha256,
                     proof_result=proof_res,
                     verifier_outcome=v_out,
                     pr_receipt=None,
-                    detail=str(error),
+                    unresolved_gaps=unresolved,
+                    detail=v_out.summary or "Verifier did not approve or gaps remain unresolved.",
                 )
-            # Never clobber an existing completed `run` PR receipt when running interactive `verify --plan`.
-            preserve_run_receipt = False
-            existing_receipt_path = rdir / "pr-receipt.json"
-            if existing_receipt_path.is_file() and not existing_receipt_path.is_symlink():
+
+            with run_dir_lock(rdir):
                 try:
-                    existing_raw = json.loads(existing_receipt_path.read_text(encoding="utf-8"))
-                    if isinstance(existing_raw, dict) and existing_raw.get("mode") == "run":
-                        preserve_run_receipt = True
-                except (OSError, ValueError):
-                    pass
-            write_pr_receipt(
-                receipt,
-                rdir,
-                title=plan.summary[:100],
-                summary=v_out.summary,
-                json_filename="verify-plan-receipt.json" if preserve_run_receipt else "pr-receipt.json",
-                md_filename="verify-plan-body.md" if preserve_run_receipt else "pr-body.md",
+                    receipt = build_pr_receipt(
+                        workspace=eval_ws,
+                        mode="verify_plan",
+                        run_id=run_id,
+                        plan_token=plan_token,
+                        base_commit=diff_summary.base_commit,
+                        head_commit="",
+                        branch_name=branch_name or "working-tree",
+                        source_tree_sha256=proof_res.source_tree_sha256,
+                        proof_verdict=proof_res.verdict,
+                        verifier_backend=active_route.backend,
+                        verifier_model=active_route.model,
+                        verifier_approved=True,
+                        changed_files=tuple(proof_res.changes.keys()),
+                        waivers=v_out.gap_waivers,
+                        usage_by_role={k: v.to_dict() for k, v in latest_usage_map.items()},
+                    )
+                except ReceiptError as error:
+                    return VerifyPlanResult(
+                        passed=False,
+                        source_tree_sha256=proof_res.source_tree_sha256,
+                        proof_result=proof_res,
+                        verifier_outcome=v_out,
+                        pr_receipt=None,
+                        detail=str(error),
+                    )
+                # Never clobber an existing completed `run` PR receipt when running interactive `verify --plan`.
+                preserve_run_receipt = False
+                existing_receipt_path = rdir / "pr-receipt.json"
+                if existing_receipt_path.is_file() and not existing_receipt_path.is_symlink():
+                    try:
+                        existing_raw = json.loads(existing_receipt_path.read_text(encoding="utf-8"))
+                        if isinstance(existing_raw, dict) and existing_raw.get("mode") == "run":
+                            preserve_run_receipt = True
+                    except (OSError, ValueError):
+                        pass
+                write_pr_receipt(
+                    receipt,
+                    rdir,
+                    title=plan.summary[:100],
+                    summary=v_out.summary,
+                    json_filename="verify-plan-receipt.json" if preserve_run_receipt else "pr-receipt.json",
+                    md_filename="verify-plan-body.md" if preserve_run_receipt else "pr-body.md",
+                )
+            return VerifyPlanResult(
+                passed=True,
+                source_tree_sha256=proof_res.source_tree_sha256,
+                proof_result=proof_res,
+                verifier_outcome=v_out,
+                pr_receipt=receipt,
+                detail=v_out.summary,
             )
-        return VerifyPlanResult(
-            passed=True,
-            source_tree_sha256=proof_res.source_tree_sha256,
-            proof_result=proof_res,
-            verifier_outcome=v_out,
-            pr_receipt=receipt,
-            detail=v_out.summary,
-        )
+        finally:
+            if staged_eval_created and staged_eval_ws is not None:
+                run_git(ws, ("worktree", "remove", "--force", str(staged_eval_ws)), check=False)
+            if staged_eval_ctx is not None:
+                staged_eval_ctx.cleanup()
     finally:
         store.bind_lease(None)
         release_lease(rdir, lease)

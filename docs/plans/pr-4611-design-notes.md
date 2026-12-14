@@ -27,7 +27,7 @@ PR #4611 delivers two coordinated tracks:
      a strict non-extendable 2-call cap).
    - At the review cap, the runner assembles an approvable draft, runs tool-admission checks on
      the assembled plan, and surfaces any unresolved `cap_plan_defects` beside the plan at
-     `AWAITING_GOAL_APPROVAL` (or pauses `PAUSED_PLAN_DEFECT` when no approvable plan can be
+     `AWAITING_GOAL_APPROVAL` (or pauses `PAUSED_PLANNING_STALLED` when no approvable plan can be
      assembled) rather than looping through `stuck-investigation`.
 2. **Strict cross-vendor quota failover (`tools/autocode_quota_fallback.py`):**
    - Checking roles filter both built-in and subscription failover candidates against the paired
@@ -42,10 +42,11 @@ PR #4611 delivers two coordinated tracks:
    `tools/autocode_change_check.py`, `tools/autocode_agent_step.py`, `tools/autocode_mcp.py`):**
    - **Approval authenticity & baseline binding:** Exported Markdown or arbitrary JSON files are
      refused because their approval fields are self-signed. Only a saved AutoCode run directory (or
-     its `state.json` on the CLI) from the same Git repository is accepted; symlinked plan paths,
-     symlinked `state.json`, symlinked immediate parent run directories, and explicit `--base`
-     revisions that differ from the approved plan's `base_commit` are all refused (while permitting
-     macOS OS root symlinks such as `/var` -> `/private/var`).
+     its `state.json` on the CLI) from the same existing Git repository is accepted; missing or
+     non-Git saved workspaces, symlinked plan paths, symlinked `state.json`, symlinked immediate
+     parent run directories, and explicit `--base` revisions that differ from the approved plan's
+     `base_commit` are all refused (while permitting macOS OS root symlinks such as `/var` ->
+     `/private/var`).
    - **Thin-client boundary:** `tools/autocode_agent_step.py` and `tools/autocode_mcp.py` never
      reference `state.json` directly (enforced by `tests/test_agent_step.py`).
    - **Docs-only test execution:** Docs-only diffs still run the project's test suite so broken
@@ -56,9 +57,9 @@ PR #4611 delivers two coordinated tracks:
      `tools/autocode_change_check.py` (no-suite and detected-suite) pass
      `stage_working_tree=bool(changes)` and `materialize_staged_index=not bool(changes)`. When disk
      changes exist (`working_tree`), candidate guards stage sanitized working-tree bytes with
-     `git hash-object -w --no-filters --stdin`; when disk matches base (`staged_index`), candidate
-     guards replicate the filtered live index and materialize it onto candidate disk so both
-     file-based and index-based guards see staged bytes.
+     `git hash-object -w --no-filters --stdin`; when disk matches base (`staged_index`), interactive
+     verification materializes the filtered live index into a scratch worktree for suite replay,
+     file-based and index-based command guards, and read-only review.
 
 ## 3. Track B Architecture & Cross-Engine Isolation (`src/autocode/`)
 
@@ -67,7 +68,8 @@ PR #4611 delivers two coordinated tracks:
 - **Config isolation:** Clean-core `setup` writes only `clean_stages.toml` and
   `clean_defaults.json` (`src/autocode/cli/commands.py`), never touching legacy `stages.toml`.
 - **Worktree isolation:** Clean-core `clean` (`src/autocode/worktree/manager.py`) validates
-  positive `autocode-managed` ownership and never deletes legacy `.autocode/worktrees/` directories.
+  positive clean-core ownership (`autocode-managed` marker or recorded v2 `known_run_workspaces`)
+  and never deletes legacy `.autocode/worktrees/` directories.
 - **Secrets & stop handling:** Proxy URLs with embedded credentials are stripped by `scrub_env()`,
   `redact_secrets()` scrubs persisted state, events, `stop-requested.json`, and immediate Builder
   repair prompts (`src/autocode/providers/env.py`, `src/autocode/loop/state.py`,
@@ -77,13 +79,18 @@ PR #4611 delivers two coordinated tracks:
   both unattended runs (`allow_staged_only=False`) and clean-core `verify --plan` (which writes
   `verify-plan-receipt.json` when `pr-receipt.json` already exists so a finished run's PR receipt
   is never overwritten).
-- **Lease, process, budget, and MCP hardening (Run #24 & Astra 6.3):** `is_lease_owner_alive()`
-  treats `psutil.AccessDenied` as uninspectable-alive (governed by `stale_ttl_seconds`) rather than
-  dead; `run_command()` reaps its active proof child process group on `SIGTERM`; Plan Reviewer
-  failover counts against `MAX_PLAN_REVIEW_CALLS`; `LoopConfig.validate()` rejects non-finite
-  (`NaN`/`inf`) `max_cost_usd` and timeouts; `verify_plan_workspace()` re-checks cumulative spend
-  after Verifier completion; and clean-core MCP validates the resolved Git repository root against
-  `allowed_roots`.
+- **Lease, process, budget, pilot, and MCP hardening (Runs #24–#25, Astra 6.3, and pilot validation):**
+  `is_lease_owner_alive()` treats `psutil.AccessDenied` as uninspectable-alive (governed by
+  `stale_ttl_seconds`) rather than dead; `run_command()` reaps its active proof child process group
+  on `SIGTERM`; Plan Reviewer failover counts against `MAX_PLAN_REVIEW_CALLS`; malformed Architect
+  JSON retries once on the same model; `revise_plan` allows iterative plan feedback; independent
+  Python test discovery, module attribution, first-Go-module replay, and approved acceptance checks
+  run independently of candidate test edits; `LoopConfig.validate()` rejects non-finite (`NaN`/`inf`)
+  `max_cost_usd` and timeouts; `verify_plan_workspace()` re-checks cumulative spend after Verifier
+  completion; disk-backed guard worktrees check out the exact `stage_verified_snapshot_tree()` onto
+  disk; interactive staged-only `verify --plan` materializes the staged index across proof, Verifier,
+  and PR receipt pinning; and clean-core MCP validates `--show-toplevel`, `--git-dir`, and
+  `--git-common-dir` against `allowed_roots`.
 
 ## 4. Guard-Index vs. Delivery Parity Invariant (Why It Is Built This Way)
 

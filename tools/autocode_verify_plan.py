@@ -12,6 +12,7 @@ test-case markers; imports nothing from the runner or controller.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -19,6 +20,7 @@ import posixpath
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Iterator, Sequence
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Final, cast
 
@@ -398,10 +400,18 @@ def staged_index_changes(workspace: Path, base_commit: str) -> dict[str, str] | 
     return out
 
 
-def staged_index_diff(workspace: Path, base_commit: str) -> str | None:
+def staged_index_diff(
+    workspace: Path,
+    base_commit: str,
+    *,
+    files: Sequence[str] | None = None,
+) -> str | None:
     """Return unified staged Git diff against ``base_commit``, or ``None`` on Git error."""
+    cmd = ["git", "diff", "--cached", "--no-color", "--no-ext-diff", base_commit]
+    if files:
+        cmd.extend(["--", *files])
     proc = subprocess.run(
-        ["git", "diff", "--cached", base_commit],
+        cmd,
         cwd=workspace,
         capture_output=True,
         text=True,
@@ -649,6 +659,38 @@ def _sync_candidate_worktree(
 
     # Replicate either working tree bytes or workspace's staged Git index into cand_wt.
     return _sync_candidate_index(ws, cand_root, stage_working_tree=stage_working_tree, live_paths=live_paths)
+
+
+@contextlib.contextmanager
+def staged_worktree(workspace: Path) -> Iterator[Path]:
+    """Yield an isolated detached Git worktree whose index and disk materialize ``workspace``'s filtered staged index."""
+    with tempfile.TemporaryDirectory(prefix="autocode-staged-replay-") as td:
+        staged_wt = Path(td) / "staged"
+        added = subprocess.run(
+            ["git", "worktree", "add", "--detach", "--quiet", str(staged_wt), "HEAD"],
+            cwd=workspace,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if added.returncode != 0:
+            raise ValueError(f"could not prepare scratch worktree for staged index: {added.stderr.strip()}")
+        try:
+            if not _sync_candidate_worktree(
+                workspace,
+                staged_wt,
+                stage_working_tree=False,
+                materialize_staged_index=True,
+            ):
+                raise ValueError("could not materialize staged Git index into scratch worktree")
+            yield staged_wt
+        finally:
+            subprocess.run(
+                ["git", "worktree", "remove", "--force", str(staged_wt)],
+                cwd=workspace,
+                capture_output=True,
+                check=False,
+            )
 
 
 def _merge_dep_dir(src_dir: Path, dst_dir: Path) -> None:

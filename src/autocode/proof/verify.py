@@ -1303,16 +1303,16 @@ def run_suite(
                 return part
             output.append(f"[{rel}]\n" + Path(part["output"]).read_text(encoding="utf-8"))
             exit_code = exit_code or part["exit_code"]
-            results = part.get("results") or {}
-            merged["complete"] &= bool(results.get("complete"))
+            part_results = part.get("results") or {}
+            merged["complete"] &= bool(part_results.get("complete"))
             prefix = "" if rel == "." else rel.replace("/", ".") + "."
             for group in groups:
-                for tid in results.get(group, ()):
+                for tid in part_results.get(group, ()):
                     loader = "unittest.loader._FailedTest."
                     name = loader + prefix + tid[len(loader) :] if tid.startswith(loader) else prefix + tid
                     merged[group].append(name)
                     if group == "collection_errors":
-                        merged["collection_diagnostics"][name] = results["collection_diagnostics"].get(tid, "")
+                        merged["collection_diagnostics"][name] = part_results["collection_diagnostics"].get(tid, "")
         merged["total"] = sum(len(merged[k]) for k in ("passed", "failed", "skipped"))
         combined = "\n".join(output)
         log_path.write_text(combined, encoding="utf-8")

@@ -386,21 +386,23 @@ speculative pass on assumed answers, in any client.
   applies when accepted revision evidence exists, whereas clean-core `src/autocode/` enforces a
   strict non-extendable 2-call cap). At the cap the runner assembles an approvable plan, runs
   tool-admission checks on the assembled draft, and surfaces any remaining `cap_plan_defects` beside
-  the plan at `AWAITING_GOAL_APPROVAL`, or pauses `PAUSED_PLAN_DEFECT` when no approvable plan can
-  be assembled.
+  the plan at `AWAITING_GOAL_APPROVAL`, or pauses `PAUSED_PLANNING_STALLED` when no approvable plan
+  can be assembled.
 - **Failover and advisory test edits:** Quota/auth failover (`tools/autocode_quota_fallback.py`)
   strictly requires another signed-in vendor family. Out-of-scope Builder test edits are advisory
   at both assignment and dispatch gates (`tools/autocode_assignment.py`, `tools/autocode_dispatch.py`).
 - **`verify --plan`:** Accepts only a saved AutoCode run directory (or its `state.json` directly on
-  the CLI) from the same Git repository; refuses self-signed exported `.md`/arbitrary `.json` files,
-  symlinked plan paths or immediate parent directories, and `--base` revisions that differ from the
-  approved plan's `base_commit` (`tools/autocode_verify_plan.py`, `tools/autocode_change_check.py`,
-  `tools/autocode_agent_step.py`). Docs-only diffs still run the project's test suite (to catch
-  broken doctests) and drop only the "no test shows the change" gap. Both `run_guard_commands()`
-  call sites in `tools/autocode_change_check.py` (no-suite and detected-suite) pass
+  the CLI) from the same existing Git repository; refuses self-signed exported `.md`/arbitrary `.json`
+  files, missing or non-Git saved workspaces, symlinked plan paths or immediate parent directories,
+  and `--base` revisions that differ from the approved plan's `base_commit`
+  (`tools/autocode_verify_plan.py`, `tools/autocode_change_check.py`, `tools/autocode_agent_step.py`).
+  Docs-only diffs still run the project's test suite (to catch broken doctests) and drop only the
+  "no test shows the change" gap. Both `run_guard_commands()` call sites in
+  `tools/autocode_change_check.py` (no-suite and detected-suite) pass
   `stage_working_tree=bool(changes)` and `materialize_staged_index=not bool(changes)` so
-  `working_tree` diffs never pass against a stale staged index and `staged_index` diffs materialize
-  staged bytes onto candidate disk for both file-based and index-based guards.
+  `working_tree` diffs never pass against a stale staged index, while interactive `staged_index`
+  diffs materialize staged bytes into a scratch worktree for suite replay, command guards, and
+  read-only review.
 
 **Outer-agent PR-review briefs (owner lesson, PR #4611).** When an outer agent invokes AutoCode to
 review or re-review a pull request after fixes, always ask for an open, unanchored audit of the full
@@ -412,19 +414,22 @@ budget on the last 30 lines and miss unrelated defects elsewhere in the PR.
 - **Package invariants:** `src/autocode/` must contain zero `tools/` imports, zero `# type: ignore`,
   and zero `zipfile` imports, and must pass `mypy src/autocode`.
 - **Cross-engine isolation:** Clean-core `setup` writes only `clean_stages.toml` and
-  `clean_defaults.json` (never legacy `stages.toml`). Clean-core `clean` touches only positively
-  marked `autocode-managed` worktrees and never removes legacy `.autocode/worktrees/` directories.
-  Clean-core MCP validates both the supplied workspace and its resolved Git repository root against
+  `clean_defaults.json` (never legacy `stages.toml`). Clean-core `clean` touches only worktrees with
+  positive clean-core ownership (`autocode-managed` marker or recorded v2 `known_run_workspaces`) and
+  never removes legacy `.autocode/worktrees/` directories. Clean-core MCP validates the supplied
+  workspace together with its resolved `--show-toplevel`, `--git-dir`, and `--git-common-dir` against
   `allowed_roots`.
 - **Guard-index and delivery parity invariant:** When disk changes exist (`stage_working_tree=True`),
   clean-core candidate guard staging (`src/autocode/loop/controller.py`) MUST stage via the exact
   same `stage_verified_snapshot_tree()` helper (`src/autocode/worktree/tree_sha.py`) used by
-  `deliver_to_branch()` (`preserve_gitlinks_from=base_commit`, `preserve_ignored_tracked=True`).
-  Unattended runs pass `allow_staged_only=False` so proof never certifies staged-only bytes that
-  delivery would not publish; interactive staged-only verification materializes staged bytes onto
-  candidate disk. `stage_verified_snapshot_tree()` refuses absolute symlinks (both live and
-  preserved base entries) with `WorktreeError`, and `build_replay_trees()` remaps absolute internal
-  symlinks to relative scratch links (`src/autocode/proof/baseline.py`).
+  `deliver_to_branch()` (`preserve_gitlinks_from=base_commit`, `preserve_ignored_tracked=True`) and
+  check that tree out onto candidate guard disk so ignored-prefix edits cannot leak past preserved
+  tracked files. Unattended runs pass `allow_staged_only=False` so proof never certifies staged-only
+  bytes that delivery would not publish; interactive staged-only verification materializes staged
+  bytes into a scratch workspace across unified proof, command guards, Verifier review, and PR receipt
+  pinning. `stage_verified_snapshot_tree()` refuses absolute symlinks (both live and preserved base
+  entries) with `WorktreeError`, and `build_replay_trees()` remaps absolute internal symlinks to
+  relative scratch links (`src/autocode/proof/baseline.py`).
 - **Safety & budget invariants:** `is_lease_owner_alive()` (`src/autocode/loop/lease.py`) treats
   `psutil.AccessDenied` as uninspectable-alive (governed by `stale_ttl_seconds`), never dead;
   `run_command()` (`src/autocode/proof/verify.py`) reaps its active proof child process group on

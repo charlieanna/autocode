@@ -1636,6 +1636,86 @@ class VerifyPlanAndFileTypeTests(unittest.TestCase):
         with self.assertRaisesRegex(change_check.CheckError, "base_commit"):
             change_check.check(self.root, plan=bad_base_run, review=False)
 
+    def test_run25_staged_only_suite_replay_diff_scoping_and_missing_saved_workspace(self):
+        """Run #25 P1-1, P2-2, P2-3: staged-only verify --plan runs detected suites on staged bytes, scopes staged_index_diff, and fails closed on missing saved workspace."""
+        # 1. Missing saved workspace in approved plan state.json must fail closed (CheckError).
+        from tools import autocode_verify_plan as vp
+
+        missing_ws_run = self.tmp / "missing-ws-run"
+        _make_approved_run(
+            missing_ws_run,
+            self._superseded_contract(),
+            workspace=self.root,
+            approved=True,
+            base_commit=self.base_sha,
+        )
+        saved_state = json.loads((missing_ws_run / "state.json").read_text(encoding="utf-8"))
+        saved_state["workspace"] = str(self.tmp / "nonexistent-git-workspace")
+        (missing_ws_run / "state.json").write_text(json.dumps(saved_state), encoding="utf-8")
+        with self.assertRaisesRegex(change_check.CheckError, "no longer exists"):
+            change_check.check(self.root, plan=missing_ws_run, review=False)
+
+        # 2. Staged-only docs/code regression in a repo WITH a detected test suite AND a command guard:
+        #    detected suite MUST run against materialized staged bytes (never skipped and never reading unchanged disk!).
+        repo = self.tmp / "run25-staged-suite-repo"
+        (repo / "docs").mkdir(parents=True)
+        (repo / "tests").mkdir(parents=True)
+        (repo / "docs" / "guide.md").write_text("# Guide\nREQUIRED_TOKEN\n", encoding="utf-8")
+        (repo / "other.md").write_text("other\n", encoding="utf-8")
+        (repo / "tests" / "test_docs.py").write_text(
+            "import pathlib, unittest\n\n"
+            "class DocTest(unittest.TestCase):\n"
+            "    def test_guide_token(self):\n"
+            "        text = (pathlib.Path(__file__).resolve().parents[1] / 'docs' / 'guide.md').read_text(encoding='utf-8')\n"
+            "        self.assertIn('REQUIRED_TOKEN', text)\n",
+            encoding="utf-8",
+        )
+        _git(repo, "init", "-q")
+        _git(repo, "add", ".")
+        _git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "base")
+        base_sha = _git(repo, "rev-parse", "HEAD").strip()
+
+        contract = fixture_body()
+        contract["intended_outcome"] = "Update docs/guide.md while keeping doc tests and command guard green."
+        contract["acceptance_criteria"] = [
+            {
+                "id": "AC1",
+                "criterion": "Trivial guard passes while suite guards REQUIRED_TOKEN",
+                "verification_method": "guard: run `test -f docs/guide.md`",
+                "human_review": False,
+            }
+        ]
+        contract["milestones"][0]["acceptance_criteria"] = ["AC1"]
+        contract["milestones"][0]["affected_paths"] = ["docs/guide.md"]
+        if isinstance(contract.get("initial_task"), dict):
+            contract["initial_task"]["affected_paths"] = ["docs/guide.md"]
+        run_dir = self.tmp / "run25-staged-suite-run"
+        _make_approved_run(
+            run_dir, contract, workspace=repo, approved=True, base_commit=base_sha, origin="user_cli_edit"
+        )
+
+        # Stage broken guide.md + harmless other.md in index ONLY, then restore disk back to base_sha!
+        (repo / "docs" / "guide.md").write_text("# Guide\nBROKEN_NO_TOKEN\n", encoding="utf-8")
+        (repo / "other.md").write_text("other-updated\n", encoding="utf-8")
+        _git(repo, "add", "docs/guide.md", "other.md")
+        (repo / "docs" / "guide.md").write_text("# Guide\nREQUIRED_TOKEN\n", encoding="utf-8")
+        (repo / "other.md").write_text("other\n", encoding="utf-8")
+
+        # Scoped staged_index_diff only includes requested path.
+        scoped_diff = vp.staged_index_diff(repo, base_sha, files=("docs/guide.md",))
+        assert scoped_diff is not None
+        self.assertIn("BROKEN_NO_TOKEN", scoped_diff)
+        self.assertNotIn("other-updated", scoped_diff)
+
+        # verify --plan must run the detected test suite against staged guide.md and catch the regression!
+        code_bad, out_bad, _ = _run_verify_cli(repo, "--plan", str(run_dir), "--no-review", "--json")
+        rep_bad = json.loads(out_bad)
+        self.assertEqual(1, code_bad, rep_bad)
+        self.assertEqual("staged_index", rep_bad["change"]["snapshot_kind"])
+        self.assertTrue(str(rep_bad.get("test_command_source") or "").startswith("detected:"), rep_bad)
+        self.assertGreaterEqual(rep_bad["defects"], 1)
+        self.assertEqual([], rep_bad["unverified"])
+
 
 if __name__ == "__main__":
     unittest.main()

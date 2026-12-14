@@ -2370,6 +2370,167 @@ class Tier1CCLIBoardMCPTests(unittest.TestCase):
             )
             self.assertEqual("UNVERIFIED", unatt_res.verdict.status)
 
+            # Run #25 regressions:
+            # (d) P1-1: Interactive staged-only verify_plan_workspace (disk == base, index != base) runs suite replay,
+            #     Verifier workspace inspection, and PR receipt pinning against the materialized staged bytes!
+            staged_py_repo = tmp / "staged_py_verify_repo"
+            staged_py_base = _make_git_repo(
+                staged_py_repo,
+                {
+                    "calc.py": "def double(x: int) -> int:\n    return x\n",
+                    "test_calc.py": "import unittest\nimport calc\n\nclass T(unittest.TestCase):\n    def test_base(self) -> None:\n        self.assertEqual(calc.double(0), 0)\n",
+                },
+            )
+            staged_py_run = tmp / "staged_py_run"
+            staged_py_plan = lp.CanonicalPlan(
+                revision=1,
+                summary="Fix double(x) in calc.py",
+                milestones=(
+                    lp.PlanMilestone(
+                        id="M1",
+                        title="Fix double",
+                        description="Return x * 2 and add fail-to-pass test",
+                        advisory_paths=("calc.py", "test_calc.py"),
+                        acceptance_criteria=("AC1",),
+                    ),
+                ),
+            )
+            lp.save_plan(staged_py_run, staged_py_plan, approved=True)
+            staged_py_tok = staged_py_plan.approval_token()
+            lp.StateStore(staged_py_run).save(
+                lp.RunState(
+                    schema_version=2,
+                    run_id="run-staged-py",
+                    task="Fix double",
+                    status="DONE",
+                    phase="COMPLETE",
+                    mode="plan_only",
+                    project_root=str(staged_py_repo),
+                    workspace=str(staged_py_repo),
+                    branch_name="autocode/fix-double",
+                    base_commit=staged_py_base,
+                    plan_revision=1,
+                    approved_plan_token=staged_py_tok,
+                ),
+                event="plan_approved",
+            )
+            # Stage a broken regression in index ONLY while keeping disk identical to base -> must FAIL!
+            (staged_py_repo / "calc.py").write_text("def double(x: int) -> int:\n    return 999\n", encoding="utf-8")
+            wt.run_git(staged_py_repo, ("add", "calc.py"))
+            (staged_py_repo / "calc.py").write_text("def double(x: int) -> int:\n    return x\n", encoding="utf-8")
+            bad_staged_proof = lp.controller.run_unified_proof(
+                workspace=staged_py_repo,
+                base_commit=staged_py_base,
+                plan=staged_py_plan,
+            )
+            self.assertEqual("staged_index", bad_staged_proof.snapshot_kind)
+            self.assertEqual("FAIL", bad_staged_proof.verdict.status, bad_staged_proof.verdict)
+
+            # Now stage the valid fix + fail-to-pass test in index ONLY while reverting disk back to base -> must PASS!
+            (staged_py_repo / "calc.py").write_text("def double(x: int) -> int:\n    return x * 2\n", encoding="utf-8")
+            (staged_py_repo / "test_calc.py").write_text(
+                "import unittest\nimport calc\n\nclass T(unittest.TestCase):\n"
+                "    def test_base(self) -> None:\n        self.assertEqual(calc.double(0), 0)\n"
+                "    def test_two(self) -> None:\n        self.assertEqual(calc.double(2), 4)\n",
+                encoding="utf-8",
+            )
+            wt.run_git(staged_py_repo, ("add", "calc.py", "test_calc.py"))
+            (staged_py_repo / "calc.py").write_text("def double(x: int) -> int:\n    return x\n", encoding="utf-8")
+            (staged_py_repo / "test_calc.py").write_text(
+                "import unittest\nimport calc\n\nclass T(unittest.TestCase):\n    def test_base(self) -> None:\n        self.assertEqual(calc.double(0), 0)\n",
+                encoding="utf-8",
+            )
+            saw_staged_in_verifier: list[str] = []
+
+            def _staged_verifier(req: pr.RunRequest) -> pr.RunResult:
+                saw_staged_in_verifier.append((req.workspace / "calc.py").read_text(encoding="utf-8"))
+                return pr.RunResult(
+                    exit_code=0,
+                    final_text=json.dumps(
+                        {"approved": True, "summary": "Staged fix verified.", "findings": [], "gap_waivers": []}
+                    ),
+                )
+
+            staged_v_reg = pr.BackendRegistry()
+            staged_v_reg.register(_ScriptedBackend("agy", handler=lambda _r: pr.RunResult(exit_code=0)))
+            staged_v_reg.register(_ScriptedBackend("codex", handler=_staged_verifier))
+            staged_v_res = lp.verify_plan_workspace(
+                run_dir=staged_py_run,
+                workspace=staged_py_repo,
+                registry=staged_v_reg,
+                config=cfg_zero,
+                base_commit=staged_py_base,
+            )
+            self.assertTrue(staged_v_res.passed, staged_v_res)
+            self.assertEqual("staged_index", staged_v_res.proof_result.snapshot_kind)
+            self.assertTrue(saw_staged_in_verifier and "x * 2" in saw_staged_in_verifier[0], saw_staged_in_verifier)
+            self.assertIsNotNone(staged_v_res.pr_receipt)
+
+            # (e) P1-2: Tracked file under excluded dependency prefix (`venv/README.md`) edited on live disk alongside
+            #     normal disk edits must check out preserved base `tree_sha` bytes onto candidate guard disk!
+            venv_tracked_repo = tmp / "venv_tracked_guard_repo"
+            venv_tracked_base = _make_git_repo(
+                venv_tracked_repo,
+                {
+                    "venv/README.md": "BASE_VENV\n",
+                    "README.md": "# Title\nINIT\n",
+                },
+            )
+            (venv_tracked_repo / "venv" / "README.md").write_text("LIVE_DRIFT\n", encoding="utf-8")
+            (venv_tracked_repo / "README.md").write_text("# Title\nUPDATED\n", encoding="utf-8")
+            venv_guard_plan = lp.CanonicalPlan(
+                revision=1,
+                summary="Verify guard disk matches delivered tree_sha on tracked venv/ path",
+                milestones=(
+                    lp.PlanMilestone(
+                        id="M1",
+                        title="Update README",
+                        description="Keep preserved tracked venv/README.md",
+                        advisory_paths=("README.md",),
+                        acceptance_criteria=("AC1",),
+                    ),
+                ),
+                guards=(lp.GuardSpec(criterion_id="AC1", command="grep -qx BASE_VENV venv/README.md"),),
+            )
+            venv_guard_proof = lp.controller.run_unified_proof(
+                workspace=venv_tracked_repo,
+                base_commit=venv_tracked_base,
+                plan=venv_guard_plan,
+            )
+            self.assertEqual("PASS", venv_guard_proof.verdict.status, venv_guard_proof.verdict)
+
+            # (f) P1-3: Clean-core MCP refuses a linked worktree inside allowed_roots whose --git-common-dir is outside!
+            outside_main_repo = tmp / "outside_main_repo"
+            _make_git_repo(outside_main_repo, {"README.md": "outside\n"})
+            allowed_sandbox = tmp / "allowed_mcp_sandbox"
+            allowed_sandbox.mkdir()
+            linked_inside = allowed_sandbox / "linked_wt"
+            wt.run_git(outside_main_repo, ("worktree", "add", "--detach", "--quiet", str(linked_inside), "HEAD"))
+            cli_mod = _cli()
+            mcp_srv = cli_mod.MCPServer(
+                service=cli_mod.AgentStepService(registry=staged_v_reg, config=cfg_zero, environ={}),
+                default_workspace=allowed_sandbox,
+                allowed_roots=(allowed_sandbox,),
+            )
+            mcp_srv.handle_message(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}
+            )
+            mcp_srv.handle_message({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            linked_resp = mcp_srv.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "autocode_start",
+                        "arguments": {"brief": "Test linked worktree escape", "workspace": str(linked_inside)},
+                    },
+                }
+            )
+            assert linked_resp is not None
+            self.assertTrue(linked_resp["result"]["isError"], linked_resp)
+            self.assertIn("escapes configured server workspace root(s)", linked_resp["result"]["content"][0]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()
