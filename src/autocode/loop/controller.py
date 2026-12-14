@@ -935,7 +935,7 @@ def run_unified_proof(
         )
         ev_dir = work_scratch / f"evidence-{attempt_id}"
         ev_dir.mkdir(parents=True, exist_ok=True)
-        fw = verify.detect_framework(replays.candidate)
+        fw = verify.detect_framework(replays.candidate, original=replays.effective_base)
 
         cand_receipt: CommandReceipt | None = None
         base_with_cand_receipt: CommandReceipt | None = None
@@ -1255,6 +1255,7 @@ def run_unified_proof(
             guard_only=plan.guard_only or (diff_cls.kind == "docs_only" and has_plan_guards),
             allow_import_seam=plan.allow_import_seam,
             effective_base_texts=effective_base_texts,
+            effective_base_paths=effective_base.files.keys(),
             mutants=mutants,
             uncovered_hunks=uncovered_hunks,
             candidate_blobs=candidate_blobs,

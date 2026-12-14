@@ -633,6 +633,83 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
                 self.assertNotEqual("PASS", broken.verdict.status)
                 self.assertEqual(2, len(builds))
 
+    def test_nested_suites_keep_duplicate_names_and_replay_original_tests(self) -> None:
+        lp = _lp()
+        plan = lp.parse_architect_output(_plan_json(), revision=1).plan
+        test = (
+            "import unittest, local_calc\nclass T(unittest.TestCase):\n"
+            "    def test_old(self): self.assertEqual(local_calc.value(1), 1)\n"
+        )
+        for roots in [("one",), ("a/b/c", "other team/lib")]:
+            with self.subTest(roots=roots), tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp) / "repo"
+                files = {f"{d}/test_calc.py": test for d in roots}
+                files.update({f"{d}/local_calc.py": "def value(x): return 1\n" for d in roots})
+                base = _make_git_repo(repo, files)
+                first = repo / roots[0]
+                (first / "local_calc.py").write_text("def value(x): return x\n")
+                (first / "test_calc.py").write_text(
+                    test + "    def test_two(self): self.assertEqual(local_calc.value(2), 2)\n"
+                )
+                proof = lp.run_unified_proof(workspace=repo, plan=plan, base_commit=base)
+                self.assertEqual("PASS", proof.verdict.status, proof.verdict)
+                self.assertEqual(len(roots), len(proof.verdict.pass_to_pass))
+                self.assertEqual(1, len(proof.verdict.fail_to_pass))
+                self.assertGreater(proof.verdict.gap_map.killed_count, 0)
+                if len(roots) > 1:
+                    sibling = repo / roots[1]
+                    (sibling / "local_calc.py").write_text("def value(x): return 0\n")
+                    broken = lp.run_unified_proof(workspace=repo, plan=plan, base_commit=base)
+                    self.assertEqual("FAIL", broken.verdict.status)
+                    (sibling / "test_calc.py").unlink()
+                    lost = lp.run_unified_proof(workspace=repo, plan=plan, base_commit=base)
+                    self.assertNotEqual("PASS", lost.verdict.status)
+
+    def test_package_import_proof_uses_the_test_module(self) -> None:
+        lp = _lp()
+        plan = lp.parse_architect_output(_plan_json(), revision=1).plan
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            base = _make_git_repo(repo, {"README.md": "A new library\n"})
+            (repo / "tests").mkdir()
+            (repo / "tests/__init__.py").write_text("")
+            (repo / "tests/test_values.py").write_text(
+                "import unittest, new_values\nclass T(unittest.TestCase):\n"
+                "    def test_two(self): self.assertEqual(new_values.answer, 2)\n"
+            )
+            (repo / "new_values.py").write_text("answer = 2\n")
+            result = lp.run_unified_proof(workspace=repo, plan=plan, base_commit=base)
+            self.assertEqual("PASS", result.verdict.status, result.verdict)
+            self.assertEqual(("tests.test_values.T.test_two",), result.verdict.fail_to_pass)
+
+    def test_first_go_module_requires_a_real_regression_and_no_prior_suite(self) -> None:
+        import shutil
+
+        if not shutil.which("go"):
+            self.skipTest("go toolchain not installed")
+        lp = _lp()
+        plan = lp.parse_architect_output(_plan_json(), revision=1).plan
+        for prior in ({}, {"other_test.go": "package calc\n"}, {"go.mod": "invalid module\n"}):
+            with self.subTest(prior=prior), tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp) / "repo"
+                base = _make_git_repo(repo, {"legacy/Data.cs": "class Data {}\n", **prior})
+                (repo / "go.mod").write_text("module example.com/calc\n\ngo 1.21\n")
+                (repo / "calc.go").write_text("package calc\nfunc Answer() int { return 2 }\n")
+                test_file = repo / "calc_test.go"
+                test_file.write_text(
+                    'package calc\nimport "testing"\nfunc TestValue(t *testing.T) { if Answer() != 2 { t.Fatal() } }\n'
+                )
+                result = lp.run_unified_proof(workspace=repo, plan=plan, base_commit=base)
+                if prior:
+                    self.assertNotEqual("PASS", result.verdict.status, result.verdict)
+                else:
+                    self.assertEqual("PASS", result.verdict.status, result.verdict)
+                    self.assertEqual(("example.com/calc::TestValue",), result.verdict.fail_to_pass)
+                    self.assertFalse(result.verdict.pass_to_pass)
+                    test_file.write_text('package calc\nimport "testing"\nfunc TestValue(t *testing.T) {}\n')
+                    empty = lp.run_unified_proof(workspace=repo, plan=plan, base_commit=base)
+                    self.assertEqual("FAIL", empty.verdict.status)
+
     def test_surviving_mutant_rechecked_against_existing_tests(self) -> None:
         lp = _lp()
         with tempfile.TemporaryDirectory() as tmp_str:

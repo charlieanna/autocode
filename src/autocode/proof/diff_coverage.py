@@ -287,39 +287,60 @@ def prepare(
     evidence_dir: Path | str,
 ) -> dict[str, Any] | None:
     """Return a coverage-wrapped command specification, or ``None`` if no coverage tool is installed."""
-    if not command or framework is None or _has_unquoted_shell_meta(command):
+    if not command or framework is None:
+        return None
+    components = getattr(framework, "components", ())
+    if components and command != framework.suite:
+        return None
+    if not components and _has_unquoted_shell_meta(command):
         return None
     root = Path(tree).resolve()
     ev = Path(evidence_dir).resolve()
     name = getattr(framework, "name", None)
 
     if name in ("unittest", "pytest"):
-        try:
-            words = shlex.split(command)
-        except ValueError:
-            return None
-        if len(words) < 3 or words[1] != "-m" or words[2] not in ("unittest", "pytest"):
-            return None
-        python_exe = words[0]
-        if not _probe_ok([python_exe, "-I", "-c", "import coverage"], root):
-            return None
-        tail_args = list(words[1:])
-        if (
-            name == "pytest"
-            and "no:cov" not in tail_args
-            and _probe_ok([python_exe, "-I", "-c", "import pytest_cov"], root)
-        ):
-            tail_args.extend(["-p", "no:cov"])
-        ev.mkdir(parents=True, exist_ok=True)
         data_file = ev / ".coverage"
         report_file = ev / "coverage.json"
-        wrapped = shlex.join(
-            [python_exe, "-m", "coverage", "run", f"--data-file={data_file}", "--source=.", *tail_args]
-        )
+        commands: list[str] = []
+        for rel, runner in components or ((".", framework),):
+            suite = runner.suite if components else command
+            if components and _has_unquoted_shell_meta(suite):
+                return None
+            try:
+                words = shlex.split(suite)
+            except ValueError:
+                return None
+            if len(words) < 3 or words[1] != "-m" or words[2] not in ("unittest", "pytest"):
+                return None
+            python_exe = words[0]
+            if not _probe_ok([python_exe, "-I", "-c", "import coverage"], root):
+                return None
+            tail_args = list(words[1:])
+            if (
+                runner.name == "pytest"
+                and "no:cov" not in tail_args
+                and _probe_ok([python_exe, "-I", "-c", "import pytest_cov"], root)
+            ):
+                tail_args.extend(["-p", "no:cov"])
+            # Keep one database and report repository-relative paths even
+            # when the individual runners execute in different directories.
+            args = [
+                python_exe,
+                "-m",
+                "coverage",
+                "run",
+                f"--data-file={data_file}",
+                f"--source={root}" if components else "--source=.",
+            ]
+            if commands:
+                args.append("--append")
+            wrapped = shlex.join([*args, *tail_args])
+            commands.append(f"({framework.component_command(rel, wrapped)})" if components else wrapped)
+        ev.mkdir(parents=True, exist_ok=True)
         finalize = shlex.join(
             [python_exe, "-m", "coverage", "json", f"--data-file={data_file}", "-o", str(report_file)]
         )
-        return {"tool": "coverage.py", "command": wrapped, "finalize": finalize, "report": report_file}
+        return {"tool": "coverage.py", "command": " && ".join(commands), "finalize": finalize, "report": report_file}
 
     if name == "go" and command.strip().startswith("go test"):
         ev.mkdir(parents=True, exist_ok=True)

@@ -1286,6 +1286,51 @@ class AuditFindings6To9Tests(unittest.TestCase):
         self.assertEqual("FAIL", v_sub_fail.status)
         self.assertIn("github.com/pelletier/go-toml/v2/unstable::TestIssue994_OK", v_sub_fail.regressed_tests)
 
+    def test_module_resolution_is_specific_and_order_independent(self) -> None:
+        resolve = importlib.import_module("autocode.proof.judgment")._resolve_test_blob_path
+        module = "billing/specs/test_value.py"
+        files = {p: b"" for p in ("billing/specs/__init__.py", "other/specs/test_value.py", module)}
+        for paths in (list(files), list(reversed(files))):
+            for tid in ("billing.specs.test_value.T.test_x", "billing.specs.test_value.T::test_x"):
+                self.assertEqual(module, resolve(tid, files, paths, {}))
+            self.assertEqual("billing/specs/__init__.py", resolve("billing.specs.T.test_x", files, paths, {}))
+            self.assertIsNone(resolve("specs.test_value.T.test_x", files, paths, {}))
+            self.assertIsNone(resolve("test_value.T::test_x", files, paths, {}))
+            self.assertIsNone(resolve("unrelated.test_value.T.test_x", files, paths, {}))
+
+    def test_nested_runners_keep_imports_coverage_and_errors_separate(self) -> None:
+        from unittest.mock import patch
+
+        p = _proof()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for name, value in (("a/b", 1), ("c d", 2)):
+                folder = root / name
+                (folder / "tests").mkdir(parents=True)
+                (folder / "calc.py").write_text(f"value = {value}\n")
+                (folder / "tests/test_piece.py").write_text(
+                    "import unittest, calc\nclass T(unittest.TestCase):\n"
+                    f"    def test_num(self): self.assertEqual(calc.value, {value})\n"
+                )
+            fw = p.verify.detect_framework(root)
+            ev = root / ".ev"
+            receipt = p.verify.run_suite(fw, fw.suite, root, ev, "suites")
+            self.assertEqual(0, receipt["exit_code"], receipt["tail"])
+            self.assertEqual(2, len(set(receipt["results"]["passed"])))
+            with patch.object(p.diff_coverage, "_probe_ok", return_value=True):
+                spec = p.diff_coverage.prepare(fw, fw.suite, root, ev)
+            self.assertEqual(1, spec["command"].count("--append"))
+            self.assertEqual(2, spec["command"].count("-m unittest"))
+            (root / "c d/tests/test_piece.py").write_text("import absent_test_dependency_4611\n")
+            bad = p.verify.run_suite(fw, fw.suite, root, ev, "broken")
+            self.assertNotEqual(0, bad["exit_code"])
+            diagnostics = bad["results"]["collection_diagnostics"]
+            self.assertIn(
+                "absent_test_dependency_4611", diagnostics["unittest.loader._FailedTest.c d.tests.test_piece"]
+            )
+            self.assertEqual(1, len(bad["results"]["passed"]))
+            self.assertTrue(p.verify.run_suite(fw, fw.suite, root, ev, "expired", timeout=0)["timed_out"])
+
     def test_nested_python_subproject_detection_and_unittest_discovery(self) -> None:
         """Live-caught docutils/docutils fix: nested Python subproject (e.g. docutils/test) discovers tests cleanly."""
         v = _proof().verify

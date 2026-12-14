@@ -21,12 +21,12 @@ from __future__ import annotations
 import ast
 import hashlib
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Literal
 
-from .classify import DiffClassification, classify_diff, declared_test_names, strip_test_parameters
+from .classify import DiffClassification, classify_diff, declared_test_names, is_test_path, strip_test_parameters
 
 VerdictStatus = Literal["PASS", "FAIL", "UNVERIFIED", "DOCS_ONLY"]
 MutantOutcome = Literal["killed", "survived", "timeout", "not_run"]
@@ -979,8 +979,7 @@ def _collection_error_matches_test(err: str, tid: str) -> bool:
             _DOTTED_RE.fullmatch(err_base) and _DOTTED_RE.fullmatch(tid_base) and tid_base.startswith(err_base + ".")
         )
     if err_base.startswith("unittest.loader._FailedTest."):
-        leaf = err_base.rsplit(".", 1)[-1]
-        return leaf in tid.split(".")[:-1]
+        return tid.startswith(err_base.removeprefix("unittest.loader._FailedTest.") + ".")
     err_mod = ".".join(_python_module_parts(err_base)) if err_base.endswith(".py") else err_base
     return bool(err_mod) and tid.startswith(err_mod + ".")
 
@@ -992,29 +991,34 @@ def _resolve_test_blob_path(
     go_modules: Mapping[str, str],
 ) -> str | None:
     """Locate the candidate test file path corresponding to runner test ID ``tid``."""
-    if "::" in tid:
-        container, raw_rest = tid.split("::", 1)
-        container = container.strip().removeprefix("./")
-        if container in candidate_blobs:
-            return container
-        best_py_match: tuple[int, str] | None = None
+    container, sep, raw_rest = tid.partition("::")
+    container = container.strip().removeprefix("./")
+    if sep and container in candidate_blobs:
+        return container
+    # Both unittest and pytest can omit parent directories. Match the longest
+    # module prefix and refuse ambiguous ties, regardless of file order.
+    owners = tuple(container.split(".")) if sep else tuple(container.split(".")[:-1])
+    matches: dict[str, tuple[int, bool]] = {}
+    for rel in test_files:
+        if rel not in candidate_blobs or not rel.endswith(".py"):
+            continue
+        if container.endswith(".py"):
+            if _same_file(container, rel):
+                matches[rel] = (0, False)
+        elif (remaining := _strip_matching_module_prefix(owners, rel)) is not None:
+            length = len(owners) - len(remaining)
+            matches[rel] = (length, length == len(_python_module_parts(rel)))
+    if matches:
+        best = max(matches.values())
+        paths = [path for path, score in matches.items() if score == best]
+        return paths[0] if len(paths) == 1 else None
+    if sep:
         go_pkg_files: list[str] = []
         for rel in test_files:
             if rel not in candidate_blobs:
                 continue
             if _same_file(container, rel):
                 return rel
-            if rel.endswith(".py"):
-                mod_parts = _python_module_parts(rel)
-                for start in range(len(mod_parts)):
-                    suffix = ".".join(mod_parts[start:])
-                    if (
-                        suffix
-                        and (container == suffix or container.startswith(suffix + "."))
-                        and (best_py_match is None or len(suffix) > best_py_match[0])
-                    ):
-                        best_py_match = (len(suffix), rel)
-                        break
             if rel.endswith("_test.go") and go_modules:
                 directory = str(PurePosixPath(rel).parent)
                 norm_dir = "" if directory in ("", ".") else directory
@@ -1030,8 +1034,6 @@ def _resolve_test_blob_path(
                     pkg = f"{best_mod}/{rel_pkg}" if rel_pkg else best_mod
                     if container == pkg:
                         go_pkg_files.append(rel)
-        if best_py_match is not None:
-            return best_py_match[1]
         if go_pkg_files:
             go_test_name = strip_test_parameters(raw_rest).split("/", 1)[0].strip()
             if go_test_name:
@@ -1043,13 +1045,6 @@ def _resolve_test_blob_path(
                 return go_pkg_files[0]
             return None
         return None
-    parts = tid.split(".")
-    for rel in test_files:
-        if rel not in candidate_blobs or not rel.endswith(".py"):
-            continue
-        mod = ".".join(_python_module_parts(rel))
-        if (mod and tid.startswith(mod + ".")) or PurePosixPath(rel).stem in parts[:-1]:
-            return rel
     return None
 
 
@@ -1223,6 +1218,7 @@ def judge_proof(
     guard_only: bool = False,
     allow_import_seam: bool = True,
     effective_base_texts: Mapping[str, str] | None = None,
+    effective_base_paths: Collection[str] | None = None,
     mutants: Sequence[MutantRecord] = (),
     uncovered_hunks: Sequence[UncoveredHunk] = (),
     candidate_blobs: Mapping[str, bytes] | None = None,
@@ -1640,6 +1636,26 @@ def judge_proof(
                         f"original test suite exited nonzero ({candidate_with_base_tests_receipt.exit_code}) "
                         f"on candidate without superseded or attributed test failures"
                     )
+            elif (
+                changes.get("go.mod") == "added"
+                and not guard_only
+                and effective_base_paths is not None
+                and not any(
+                    path.endswith(".go")
+                    or PurePosixPath(path).name in ("go.mod", "go.work")
+                    or is_test_path(path, roots)
+                    for path in effective_base_paths
+                )
+                and effective_base_receipt.exit_code == 1
+                and eb_res is not None
+                and not eb_res.aborted
+                and eb_res.collection_errors == ("./...::[build failed]",)
+                and "does not contain main module" in eb_res.collection_diagnostics.get("./...::[build failed]", "")
+                and not (eb_res.passed or eb_res.failed or eb_res.skipped)
+                and candidate_with_base_tests_receipt.exit_code == 0
+                and cb_res == SuiteResults()
+            ):
+                notes.append("First Go module: no original tests on disk or in the original-test replay.")
             else:
                 # Without complete per-test results, supersedes CANNOT waive a failing original suite!
                 if superseded and candidate_with_base_tests_receipt.exit_code != 0:

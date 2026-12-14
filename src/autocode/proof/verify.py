@@ -57,6 +57,15 @@ class Framework:
     suite: str
     per_test: bool = True
     targeted: bool = True
+    components: tuple[tuple[str, Framework], ...] = ()
+
+    @staticmethod
+    def component_command(rel: str, command: str) -> str:
+        if rel == ".":
+            return command
+        # The test directory and its parent may contain local imports. Keep
+        # the replay's own project path after them, never a sibling suite.
+        return f'cd {shlex.quote("./" + rel)} && PYTHONPATH=".:..:$PYTHONPATH" {command}'
 
 
 _PY_MANIFESTS: tuple[str, ...] = ("pyproject.toml", "setup.py", "setup.cfg", "pytest.ini")
@@ -212,7 +221,7 @@ def _has_files_matching(tree: Path, pattern: str) -> bool:
     return False
 
 
-def detect_framework(tree: Path | str) -> Framework | None:
+def detect_framework(tree: Path | str, *, original: Path | None = None) -> Framework | None:
     """Detect the primary test framework of ``tree`` across 10 languages."""
     root = Path(tree).resolve()
 
@@ -327,12 +336,32 @@ def detect_framework(tree: Path | str) -> Framework | None:
         if wants_pytest and _has_python_module(py, "pytest", root):
             return Framework(name="pytest", suite=f"{shlex.quote(py)} -m pytest", per_test=True, targeted=True)
         if py_tests:
-            return Framework(
-                name="unittest",
-                suite=f"{shlex.quote(py)} -m unittest discover -v",
-                per_test=True,
-                targeted=True,
-            )
+            # unittest only descends through importable packages. Keep every
+            # independent discovery root, including suites deleted by the edit.
+            roots: set[str] = set()
+            for tree_root in (root, original):
+                if tree_root is None:
+                    continue
+                for folder, dirs, files in os.walk(tree_root):
+                    dirs[:] = [d for d in dirs if not d.startswith(".") and d not in _SKIP_SUBDIRS]
+                    if not any(f.startswith("test") and f.endswith(".py") or f.endswith("_test.py") for f in files):
+                        continue
+                    start = Path(folder)
+                    while start != tree_root and (start / "__init__.py").is_file():
+                        start = start.parent
+                    roots.add(start.relative_to(tree_root).as_posix())
+            unit = Framework(name="unittest", suite=f"{shlex.quote(py)} -m unittest discover -v")
+            if not roots or roots == {"."}:
+                return unit
+            components = []
+            for rel in sorted(roots):
+                directory = root / rel
+                runner = unit
+                if _wants_pytest(directory) and _has_python_module(py, "pytest", directory):
+                    runner = Framework(name="pytest", suite=f"{shlex.quote(py)} -m pytest")
+                components.append((rel, runner))
+            suite = " && ".join(f"({Framework.component_command(rel, fw.suite)})" for rel, fw in components)
+            return Framework(name=components[0][1].name, suite=suite, targeted=False, components=tuple(components))
 
     # 8. C / C++ (CMake / CTest)
     if (root / "CMakeLists.txt").is_file() and (root / "build").is_dir():
@@ -1252,6 +1281,52 @@ def run_suite(
     ev_dir.mkdir(parents=True, exist_ok=True)
     log_path = ev_dir / f"{label}.log"
 
+    if framework.components and command == framework.suite:
+        # Run in separate interpreters so sibling modules cannot shadow one
+        # another. Share the deadline and preserve each runner's diagnostics.
+        started = time.monotonic()
+        groups = ("passed", "failed", "skipped", "collection_errors")
+        merged: dict[str, Any] = {group: [] for group in groups}
+        merged.update(complete=True, collection_diagnostics={})
+        exit_code = 0
+        output = []
+        for index, (rel, runner) in enumerate(framework.components):
+            directory = root / rel
+            if directory.resolve() != directory:
+                return {"command": command, "exit_code": None, "error": f"symlink in test directory: {rel}"}
+            remaining = timeout - (time.monotonic() - started)
+            if remaining <= 0:
+                return {"command": command, "timed_out": True, "exit_code": None}
+            child = framework.component_command(rel, runner.suite)
+            part = run_suite(runner, child, root, ev_dir, f"{label}-{index}", timeout=remaining)
+            if part.get("timed_out") or part.get("error"):
+                return part
+            output.append(f"[{rel}]\n" + Path(part["output"]).read_text(encoding="utf-8"))
+            exit_code = exit_code or part["exit_code"]
+            results = part.get("results") or {}
+            merged["complete"] &= bool(results.get("complete"))
+            prefix = "" if rel == "." else rel.replace("/", ".") + "."
+            for group in groups:
+                for tid in results.get(group, ()):
+                    loader = "unittest.loader._FailedTest."
+                    name = loader + prefix + tid[len(loader) :] if tid.startswith(loader) else prefix + tid
+                    merged[group].append(name)
+                    if group == "collection_errors":
+                        merged["collection_diagnostics"][name] = results["collection_diagnostics"].get(tid, "")
+        merged["total"] = sum(len(merged[k]) for k in ("passed", "failed", "skipped"))
+        combined = "\n".join(output)
+        log_path.write_text(combined, encoding="utf-8")
+        return {
+            "command": command,
+            "exit_code": exit_code,
+            "timed_out": False,
+            "error": None,
+            "duration_seconds": round(time.monotonic() - started, 3),
+            "output": str(log_path),
+            "tail": combined[-2000:],
+            "results": merged,
+        }
+
     exec_cmd = command
     sidecar: Path | None = None
 
@@ -1299,6 +1374,9 @@ def run_suite(
         results = parse_junit_xml(sidecar)
     elif framework.name == "go":
         results = parse_go_json(raw_output)
+        if results is None and receipt["exit_code"] != 0:
+            # A malformed module can fail before the first JSON event.
+            results = {"complete": False}
     elif framework.name == "node" and sidecar is not None:
         results = parse_node_reporter_output(sidecar)
     elif framework.name == "vitest" and sidecar is not None:
