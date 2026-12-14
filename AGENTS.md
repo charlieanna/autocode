@@ -379,6 +379,43 @@ default: the model waits while the person reads. The terminal chat's background 
 resume without adopting its report (`autocode_requirements_overlap.recover`). Do not bring back a
 speculative pass on assumed answers, in any client.
 
+**Hard-capped plan review, strict cross-vendor failover, and `verify --plan` (PR #4611, Track A).**
+- **Review cap:** Plan Reviewer calls are bounded (`tools/autocode_planning_cycle.py`,
+  `tools/autocode_goal_lifecycle.py`) with no cap renewal (`renew_for_revision` is retired). At the
+  cap the runner assembles an approvable plan, runs tool-admission checks on the assembled draft,
+  surfaces any remaining `cap_plan_defects` beside the plan at `AWAITING_GOAL_APPROVAL`, or pauses
+  `PAUSED_PLANNING_BUDGET` instead of looping through `stuck-investigation`.
+- **Failover and advisory test edits:** Quota/auth failover (`tools/autocode_quota_fallback.py`)
+  strictly requires another signed-in vendor family. Out-of-scope Builder test edits are advisory
+  at both assignment and dispatch gates (`tools/autocode_assignment.py`, `tools/autocode_dispatch.py`).
+- **`verify --plan`:** Accepts only a saved AutoCode run directory (or its `state.json` directly on
+  the CLI); refuses self-signed exported `.md`/arbitrary `.json` files and symlinked plan paths or
+  immediate parent directories (`tools/autocode_verify_plan.py`, `tools/autocode_agent_step.py`).
+  Docs-only diffs still run the project's test suite (to catch broken doctests) and drop only the
+  "no test shows the change" gap. Both `run_guard_commands()` call sites in
+  `tools/autocode_change_check.py` (no-suite and detected-suite) pass
+  `stage_working_tree=bool(changes)` so `working_tree` diffs never pass against a stale staged
+  index, while `staged_index` diffs keep filtered live-index replay.
+
+**Opt-in clean-core engine (`src/autocode/`, `AUTOCODE_CLEAN_CORE=1`, PR #4611, Track B).**
+- **Package invariants:** `src/autocode/` must contain zero `tools/` imports, zero `# type: ignore`,
+  and zero `zipfile` imports, and must pass `mypy src/autocode`.
+- **Cross-engine isolation:** Clean-core `setup` writes only `clean_stages.toml` and
+  `clean_defaults.json` (never legacy `stages.toml`). Clean-core `clean` touches only positively
+  marked `autocode-managed` worktrees and never removes legacy `.autocode/worktrees/` directories.
+- **Guard-index and delivery parity invariant:** When disk changes exist (`stage_working_tree=True`),
+  clean-core candidate guard staging (`src/autocode/loop/controller.py`) MUST stage via the exact
+  same `stage_verified_snapshot_tree()` helper (`src/autocode/worktree/tree_sha.py`) used by
+  `deliver_to_branch()` (`preserve_gitlinks_from=base_commit`, `preserve_ignored_tracked=True`).
+  Do not replace it with `git add -A` or manual `hash-object` loops — those break `core.autocrlf`,
+  tracked `.gitignore` files, Git LFS pointer reuse, `160000` gitlinks, and tracked dependency
+  paths. `stage_verified_snapshot_tree()` refuses absolute symlinks (`WorktreeError`) before
+  crediting proof or updating the branch ref, and `build_replay_trees()` remaps absolute internal
+  symlinks to relative scratch links (`src/autocode/proof/baseline.py`).
+- **Pre-default deferrals:** Before flipping `AUTOCODE_CLEAN_CORE=1` to the default, close the
+  three items documented in `docs/plans/pr-4611-design-notes.md` (atomic `O_CREAT | O_EXCL` lease
+  creation, continuous `clean` lock span, and `src/`-layout `PYTHONPATH` isolation).
+
 **Terminal chat, approved 2026-10-19 (#1622), in `tools/autocode_chat_client.py`.**
 It follows the shared rules in
 `tools/autocode_client_actions.py`: it starts `autocode` as an argument array, reads
