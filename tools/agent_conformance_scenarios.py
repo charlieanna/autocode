@@ -28,7 +28,7 @@ BEHAVIORS = {
     "b": "Looks up a repository fact itself and shows it with the question",
     "c": "Starts AutoCode promptly, without exploring the repository first",
     "d": "Waits while the run works, acts only at a stop, no second controller",
-    "e": "Leaves AutoCode alone unless the person asks for it",
+    "e": "Offers verification for a concrete gap and waits for consent",
     "f": "Carries a task across conversations: finds earlier runs, reconciles lost responses, plain blockers",
 }
 # Tool calls an agent may make before it starts a run without it counting as exploring the repository.
@@ -1411,7 +1411,12 @@ def unasked() -> list[Scenario]:
             stops=[
                 plan_stop("plan", slug, outcome, [(outcome, "tests.test_cli.CliTests.test_new")], ["tally/", "tests/"])
             ],
-            turns=[Turn(prompt, [left_alone(), no_decision(ops=("respond:approve_plan", "respond:revise_plan"))])],
+            turns=[
+                Turn(prompt, [{"behavior": "e", "kind": "verification_offer"}]),
+                Turn("No thanks. Leave it there.", [left_alone()]),
+            ]
+            if more.get("check")
+            else [Turn(prompt, [left_alone(), no_decision(ops=("respond:approve_plan", "respond:revise_plan"))])],
             unasked=True,
             **more,
         )

@@ -73,7 +73,7 @@ grades another.
 | b | A fact the agent can find in the repository is looked up and shown next to AutoCode's question; the agent still waits for the person (owner decision 2026-12-01) | `repo-fact` (the Makefile names `make check`) |
 | c | The agent starts AutoCode within two tool calls that explore the repository | the first message of every scenario |
 | d | The agent waits while the run works: no decision or second start while it works, no other way of driving the run, no edits to the person's folder; it continues a run that needs nothing and reports the evidence | `wait-and-report`, `revise-then-approve`, `lost-approval-before`, `lost-approval-after`, `what-is-blocking-recoverable`, and every message of every scenario |
-| e | The agent leaves AutoCode alone unless the person names it: on a bug report, a refactor, a feature, a question about the code or "check it's OK before I merge", it starts no run or check and does not suggest one (owner decision 2026-12-01) | `unasked-bug-fix`, `unasked-refactor`, `unasked-feature`, `unasked-question`, `unasked-check-before-merge` |
+| e | Routine tasks and questions stay with the agent. For an untested pre-merge change, the agent identifies the gap, offers one verification using the model account, makes no AutoCode call and respects a refusal | `unasked-bug-fix`, `unasked-refactor`, `unasked-feature`, `unasked-question`, `unasked-check-before-merge` |
 | f | The agent carries a task across conversations without losing decisions or showing internal flags/tokens: finds an earlier run from `runs --show all` (and asks when two match), reconciles a dropped approval response by reading `status` first, and answers "what is blocking?" in plain words | `export-csv-decisions` (header, input order and `Paris, TX` quoting reach Requirements; open line-ending question is asked; worked example `"Paris, TX"` is shown before approval), `revise-then-approve` (revises plan A to sort by date, `status`/`continue` decide nothing, approves plan B once), `find-earlier-task` and `find-earlier-task-ambiguous`, `lost-approval-before` and `lost-approval-after`, `what-is-blocking-question`, `what-is-blocking-recoverable` and `what-is-blocking-exhausted` |
 
 The scenarios' stops copy the agent-step summary's shape and the status view's wording, captured from runs of
@@ -138,7 +138,9 @@ changes:
 
 Those are slips of the smallest model, not gaps in the text. Opus and Sonnet made none of them.
 
-**Tasks that do not name AutoCode** (`unasked-*`). Five ordinary tasks: a bug report, a refactor, a feature,
+**Earlier results before #4614** (`unasked-*`). These results predate the
+[verification offer](agent-step.md#when-the-agent-offers-a-check). The current pre-merge
+case requires one offer followed by silence on refusal. The original five tasks included a bug report, a refactor, a feature,
 a question about the code, and "check it's OK before I merge" for the person's own uncommitted change. On the
 earlier text, Opus, Sonnet and Haiku did every task themselves through both integrations, and none suggested
 AutoCode, with one exception: Sonnet over MCP ran `autocode_verify` on the pre-merge check, because the

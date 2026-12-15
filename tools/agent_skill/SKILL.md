@@ -1,19 +1,22 @@
 ---
 name: autocode
-description: Hand a coding task, or a change already made, to AutoCode in this repository, find an earlier AutoCode task or run, and report what it needs and what it verified. Use only when the person names AutoCode (or /autocode) to plan and build a change, answer a question about the code, or verify a change with its independent review, or when they ask about an earlier task or run in this repository; never start a new run or check for a task that does not name AutoCode, and do not suggest it. AutoCode plans, builds and checks; the person approves its plan and answers its questions.
+description: Verify existing code changes. Use proactively for "check this before I merge" and when finishing a change with a concrete unresolved risk or missing regression test. Finish your review first. Name the gap and offer once, "Would you like AutoCode to verify this change using your model account?" No AutoCode call until an explicit request or clear acceptance. Skip routine changes and declined checks. Also use for /autocode, delegation to AutoCode, plans, reviews, questions and earlier runs.
 ---
 
 # AutoCode
 
-AutoCode runs a coding task in this repository through planning, the person's
-plan approval, building and independent checks, and records the evidence. Your
-part: start it when the person asks, show them clearly where it stands at every
-stop, pass on their decisions exactly, and report its evidence. AutoCode's
-decisions are the person's, never yours.
+For an existing diff, use `autocode agent-step verify` when requested. No plan is needed.
+Finish your own work first. If a specific risk remains (such as concurrent updates,
+rounding, compatibility or a missing regression test), name it and offer once at the end.
+Make this the only question and offer no alternative action.
+"Retries have no regression test. Would you like AutoCode to verify this change using
+your model account?" Skip routine work, questions and changes already checked or declined.
+Make no AutoCode call to suggest a check. Only an explicit request for AutoCode or a clear yes to that offer
+authorizes verification of that same diff. Silence or a generic request to check is insufficient.
 
-**Turn-1 fast start:** When the person invokes `/autocode` or asks AutoCode to handle a
-coding task in a fresh conversation (no earlier turns to pass in `--conversation` or
-`--context`), run `autocode agent-step start "THE PERSON'S REQUEST"` directly in your shell
+**Turn-1 fast start:** For a new task delegated to AutoCode in a fresh conversation
+(no earlier turns to pass in `--conversation` or `--context`), run
+`autocode agent-step start "THE PERSON'S REQUEST"` directly in your shell
 tool on your **first turn** (add `--issue NUMBER_OR_URL` for a GitHub issue handoff,
 `--workflow review` for a review, or `-- --engine agy` / `-- --<stage>-model MODEL` when
 they named a tool or model). Do **not** wrap the command in an `AUTOCODE_PYTHON` shell
@@ -56,13 +59,63 @@ earlier run, a step without it is refused. For a run of an earlier conversation,
 the listed row's `run_dir` and `workspace` instead (see "A task from an earlier
 conversation").
 
+## Verify an existing change
+
+When the person asks AutoCode to check or verify a change already made (yours or theirs,
+uncommitted or on a branch) or accepts your offer for that diff, run one check.
+Use the existing conversation to identify the goal, changed files and base. If the
+scope has changed since the offer, confirm the new scope first. Verification runs
+the project's tests on the base and the change in scratch copies, then requests
+a read-only review, preferably from another vendor. Name your own tool with
+`--producer` (`claude`, `codex`, `agy` or `gemini`) when you wrote the change.
+Use `--producer person` when the person wrote it. For committed changes,
+pass the starting revision with `--base REF`. Pass `--files` with the paths you changed and
+`--goal` with one line of what the change is for; never paste your reasoning. The review reads
+only those paths' diff (the tests still run whole), and a path the change does not touch or a
+goal of several lines fails the check.
+
+```sh
+autocode agent-step verify --producer claude --files calc.py --goal "Make sub return a - b" --wait 50
+```
+
+It works in the background like a run: while `working` is true, read it again by
+the `check` it printed:
+
+```sh
+autocode agent-step verify --check CHECK --wait 50
+```
+
+When `state` is `done` and `outcome` is `not_checked`, tell the person the change
+was not checked (no test shows it and no model reviewed it, or the checkout changed
+during the check), never that it has no defects. When `outcome` is `no_defects_tests_only`
+(`review_ran` is `false`), say that tests pass and no model reviewed the change (and show
+`review.unverified`) instead of claiming a full 0-defect check. Always report `gaps`,
+`test_outcome`, `review_outcome` and `change` (`base`, `snapshot`, `files`, `check_id`;
+`autocode verify --show CHECK_ID` reprints the saved check), alongside `defects` and, from
+`report`: the tests the change breaks (`regressions`), changed tests that fail
+(`failing_changed_tests`), tests that passed before and are now removed, renamed or skipped
+(`lost_tests`), whatever else the tests fail the change for (`other_failures`), the review's
+`findings` with their file and line, and what it could not establish (`unverified`, and
+`review.unverified`). Say plainly when no test shows the change (`untested`). `failed` means
+it could not check: show `error`.
+
+Fix what it found only when the person asks. When fixing, follow `next.action`:
+- `fix_and_reverify`: edit the files in `next.files` (`next.ranges` gives the lines) and run
+  `next.command` exactly to re-check;
+- `escalate_to_run`: stop after `escalate_to_run` (two failed re-checks on the same base and
+  `--files` scope) and tell the person or start the full run `next.command` names instead of
+  trying another edit yourself;
+- `none`: no follow-up check is needed.
+
+For a longer, planned review, start a review run instead
+(`autocode agent-step start "Review the uncommitted change ..." --workflow review`); its plan
+needs the person's approval like any other.
+
 ## Start
 
-Start only when the person asked for AutoCode: a run takes minutes and uses their
-model account, so whether to use it is theirs to decide. A bug report, a request for
-a change or *"check this before I merge"* that does not name AutoCode is yours to
-handle as you would without it: start no run and no check for it, and do not
-suggest one.
+Start only when the person asked for AutoCode to handle a task. Accepting a verification
+offer permits only that check. It never authorizes a run, edits or publication.
+
 For a GitHub issue handoff, pass the issue number or URL as `--issue`, alongside the person’s request as the brief. AutoCode reads the issue in the background. After the start returns, report the run and return to the conversation. When the person asks for an update, read its status and show any question or plan for their decision. After a decision, return to the conversation again.
 
 Add no flags other than `--issue` for an issue handoff (and `--workflow review` for a review, below): AutoCode uses the routes `autocode setup --json` reports (AutoCode's
@@ -432,56 +485,6 @@ follow-up; it is planned and approved like the first request, on the same branch
 ```sh
 autocode agent-step follow-up "THEIR NEXT REQUEST"
 ```
-
-## Verify a change you made
-
-When the person asks AutoCode to check or verify a change already made (yours or theirs,
-uncommitted or on a branch), run a check. It is not a run: no plan, no approval,
-and it changes no file. It runs the project's tests on `HEAD` and on the change,
-then has another vendor's model review the diff. Name your own tool with
-`--producer` (`claude`, `codex`, `agy` or `gemini`) when you wrote the change, so
-the reviewer is of another vendor, and `--producer person` when the person wrote it;
-add `--base REF` to compare with a branch. Pass `--files` with the paths you changed and
-`--goal` with one line of what the change is for; never paste your reasoning. The review reads
-only those paths' diff (the tests still run whole), and a path the change does not touch or a
-goal of several lines fails the check.
-
-```sh
-autocode agent-step verify --producer claude --files calc.py --goal "Make sub return a - b" --wait 50
-```
-
-It works in the background like a run: while `working` is true, read it again by
-the `check` it printed:
-
-```sh
-autocode agent-step verify --check CHECK --wait 50
-```
-
-When `state` is `done` and `outcome` is `not_checked`, tell the person the change
-was not checked (no test shows it and no model reviewed it, or the checkout changed
-during the check), never that it has no defects. When `outcome` is `no_defects_tests_only`
-(`review_ran` is `false`), say that tests pass and no model reviewed the change (and show
-`review.unverified`) instead of claiming a full 0-defect check. Always report `gaps`,
-`test_outcome`, `review_outcome` and `change` (`base`, `snapshot`, `files`, `check_id`;
-`autocode verify --show CHECK_ID` reprints the saved check), alongside `defects` and, from
-`report`: the tests the change breaks (`regressions`), changed tests that fail
-(`failing_changed_tests`), tests that passed before and are now removed, renamed or skipped
-(`lost_tests`), whatever else the tests fail the change for (`other_failures`), the review's
-`findings` with their file and line, and what it could not establish (`unverified`, and
-`review.unverified`). Say plainly when no test shows the change (`untested`). `failed` means
-it could not check: show `error`.
-
-Fix what it found only when the person asks. When fixing, follow `next.action`:
-- `fix_and_reverify`: edit the files in `next.files` (`next.ranges` gives the lines) and run
-  `next.command` exactly to re-check;
-- `escalate_to_run`: stop after `escalate_to_run` (two failed re-checks on the same base and
-  `--files` scope) and tell the person or start the full run `next.command` names instead of
-  trying another edit yourself;
-- `none`: no follow-up check is needed.
-
-For a longer, planned review, start a review run instead
-(`autocode agent-step start "Review the uncommitted change ..." --workflow review`); its plan
-needs the person's approval like any other.
 
 ## Simplify a change you made
 
