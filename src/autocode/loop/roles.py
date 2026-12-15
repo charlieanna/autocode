@@ -260,6 +260,17 @@ def extract_json_object(raw_text: str, role_label: str) -> dict[str, Any]:
         parsed = json.loads(text)
     except ValueError as error:
         last_err = error
+        if role_label == "Architect" and isinstance(error, json.JSONDecodeError) and error.msg == "Extra data":
+            # Some gateways emit the same whole report twice. Conflicting reports still need a repair.
+            decoder = json.JSONDecoder()
+            try:
+                first, end = decoder.raw_decode(text)
+                second = decoder.decode(text[end:].lstrip())
+            except ValueError:
+                pass
+            else:
+                if isinstance(first, dict) and json.dumps(first, sort_keys=True) == json.dumps(second, sort_keys=True):
+                    parsed, last_err = first, None
         # Fallback for gateway CLIs (opencode/kilo/gemini) that emit brief preamble around a fenced JSON object.
         fenced = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.IGNORECASE | re.DOTALL)
         for candidate in reversed(fenced):
@@ -360,7 +371,8 @@ def build_architect_prompt(
         "- Turn explicit file boundaries into pass-to-pass Git diff guards. Do not infer a hard boundary from advisory_paths.\n"
         "- For explicit examples, edge cases and public entrypoints, add a milestone acceptance criterion of the form\n"
         "  'check: run COMMAND' when a short independent executable check is possible. The command runs on the candidate\n"
-        "  in an isolated checkout and does not replace normal regression proof. Embed expected values from the task or\n"
+        "  in an isolated checkout and does not replace normal regression proof. Write plain shell syntax without\n"
+        "  Markdown or trailing descriptions. Put expected output assertions inside the command. Embed expected values from the task or\n"
         "  read immutable reference data. Exercise the actual public interface and avoid using candidate-authored\n"
         "  expectations or fixtures for these checks. Do not edit tracked files from these commands.\n"
         "- Set allow_import_seam=true whenever the plan introduces new modules, classes, functions, or symbols\n"
@@ -714,6 +726,8 @@ def parse_architect_output(raw_text: str, *, revision: int) -> ArchitectOutcome:
         ),
     )
     plan.validate()
+    if any(command.startswith("`") for command in plan.acceptance_commands()):
+        raise PlanError("Write check: run commands as plain shell without Markdown or trailing explanations")
     return ArchitectOutcome(status="ready", questions=(), plan=plan)
 
 

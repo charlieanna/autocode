@@ -488,6 +488,24 @@ class Gate1CandidateHarnessTests(unittest.TestCase):
         self.assertTrue(any("killed_mutant_repos" in msg for msg in bad["regressions"]))
         self.assertTrue(any("r1: mutation regressed" in msg for msg in bad["regressions"]))
 
+    def test_sampled_mutation_kills_require_a_reported_failure(self):
+        chosen = ["suite::test_changed"]
+        for receipt, expected in (
+            ({"exit_code": 2, "results": None}, "not_run"),
+            ({"exit_code": 1, "results": {"failed": ["suite::test_other"]}}, "not_run"),
+            ({"exit_code": 1, "results": {"failed": chosen}}, "killed"),
+            ({"exit_code": 0, "results": {"passed": chosen}}, "survived"),
+            ({"exit_code": None, "timed_out": True}, "timeout"),
+        ):
+            with self.subTest(receipt=receipt):
+                self.assertEqual(expected, setup_sweep._sample_outcome(receipt, chosen))
+
+    def test_parity_accepts_identical_surviving_samples(self):
+        row = {"id": "demo", "mutation": True, "mutation_sample": {"executed": 3, "killed": 0}}
+        self.assertTrue(setup_sweep.compare_parity([row], [row])["passed"])
+        killed = {**row, "mutation_sample": {"executed": 3, "killed": 1}}
+        self.assertFalse(setup_sweep.compare_parity([killed], [row])["passed"])
+
     def test_bounded_python_mutant_memory_sets_and_restores_linux_rlimit_as(self):
         import resource
 

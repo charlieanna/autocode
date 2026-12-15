@@ -122,13 +122,11 @@ from .roles import (
     PLAN_REVIEWER_SCHEMA,
     VERIFIER_SCHEMA,
     ArchitectOutcome,
-    MalformedRoleJSON,
     VerifierOutcome,
     build_architect_prompt,
     build_builder_prompt,
     build_plan_reviewer_prompt,
     build_verifier_prompt,
-    extract_json_object,
     parse_architect_output,
     parse_plan_review_output,
     parse_verifier_output,
@@ -1534,6 +1532,7 @@ class LoopController:
         spent_set = set(cur_state.spent_backends)
         dead_accounts: set[str] = set(cur_state.dead_accounts)
         repairing_architect_report = False
+        retried_timeout = False
 
         while True:
             # Enforce hard budget ceiling before launching any paid provider stage (audit B2-30).
@@ -1598,6 +1597,7 @@ class LoopController:
                     "exit_code": result.exit_code,
                     "quota_exceeded": result.quota_exceeded,
                     "auth_failed": result.auth_failed,
+                    "timed_out": result.timed_out,
                 },
             )
 
@@ -1612,11 +1612,20 @@ class LoopController:
                     )
             clear_inflight_launch(self.run_dir, lease)
 
+            if (
+                result.timed_out
+                and not retried_timeout
+                and (readonly or snapshot_source_tree(ws).sha256 == before_snap.sha256)
+            ):
+                retried_timeout = True
+                self.store.append_event("provider_timeout_retry", {"role": role, "attempt_id": attempt_id})
+                continue
+
             if not (result.quota_exceeded or result.auth_failed):
                 if role == "architect" and result.exit_code == 0 and not repairing_architect_report:
                     try:
-                        extract_json_object(result.final_text, "Architect")
-                    except MalformedRoleJSON as error:
+                        parse_architect_output(result.final_text, revision=1)
+                    except PlanError as error:
                         repairing_architect_report = True
                         self.store.append_event(
                             "architect_report_repair",
@@ -1624,7 +1633,7 @@ class LoopController:
                         )
                         prompt += (
                             "\nREPORT REPAIR:\n"
-                            f"The previous response was rejected by the JSON parser. {error}\n"
+                            f"The previous plan report was rejected. {error}\n"
                             "Use the same task, requirements and revision above. Return one complete JSON "
                             "object. Escape code and shell text inside JSON strings. Keep criteria concise "
                             "so the report fits. End after the closing brace. No follow-up or checkpoint.\n"

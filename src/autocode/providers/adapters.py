@@ -815,6 +815,7 @@ class CLIBackendBase:
             auth_failed=auth_hit,
             error_message=error_msg,
             final_text=final_text,
+            timed_out=receipt.timed_out,
         )
 
     def login_check(self, workspace: Path | None = None) -> LoginStatus:

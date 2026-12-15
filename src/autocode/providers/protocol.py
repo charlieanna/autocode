@@ -182,6 +182,7 @@ class RunResult:
     auth_failed: bool = False
     error_message: str = ""
     final_text: str = ""
+    timed_out: bool = False
 
 
 @dataclass(frozen=True, slots=True)

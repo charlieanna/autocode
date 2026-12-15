@@ -222,6 +222,15 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
 
         for name, replies, expected, expected_reviews, cost_limit in (
             ("outer_brace", [valid[:-1]], "NEEDS_INPUT", 1, 1.0),
+            ("duplicate", [valid + "\n" + valid], "NEEDS_INPUT", 1, 1.0),
+            ("conflict", [valid + "\n" + valid.replace("pagination", "sorting"), valid], "NEEDS_INPUT", 1, 1.0),
+            (
+                "formatted_command",
+                [valid.replace("clamp(11, 0, 10) == 10", "check: run `python test.py` exits 0."), valid],
+                "NEEDS_INPUT",
+                1,
+                1.0,
+            ),
             ("draft", [malformed[0], valid], "NEEDS_INPUT", 1, 1.0),
             ("revision", [valid, malformed[2], valid], "NEEDS_INPUT", 2, 1.0),
             ("twice", [malformed[0], malformed[1]], "STOPPED", 0, 1.0),
@@ -273,8 +282,8 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
                 self.assertEqual(7 * len(replies), state.usage_by_role["architect"].output_tokens)
                 self.assertEqual(sorted(replies), sorted(q.report_path.read_text() for q in primary.calls))
                 repairs = [row for row in ctrl.store.read_events() if row["event"] == "architect_report_repair"]
-                self.assertEqual(0 if name == "outer_brace" else 1, len(repairs))
-                if name not in ("budget", "outer_brace"):
+                self.assertEqual(0 if name in ("outer_brace", "duplicate") else 1, len(repairs))
+                if name not in ("budget", "outer_brace", "duplicate"):
                     self.assertIn("REPORT REPAIR", primary.calls[-1].prompt)
                     self.assertNotIn(malformed[2], primary.calls[-1].prompt)
                 if expected_reviews:
@@ -286,6 +295,47 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
                 else:
                     self.assertIsNone(state.approved_plan_token)
                     self.assertEqual(0, state.plan_revision)
+
+    def test_timeout_retries_the_same_role_once_within_budget(self) -> None:
+        lp, pr = _lp(), _pr()
+        timeout = pr.RunResult(exit_code=-1, timed_out=True, cost_usd=0.01)
+        valid = pr.RunResult(exit_code=0, final_text=_plan_json(summary="Fix pagination."), cost_usd=0.01)
+        for results, budget, status, calls in (
+            ([timeout, valid], 1.0, "NEEDS_INPUT", 2),
+            ([timeout, timeout], 1.0, "STOPPED", 2),
+            ([timeout], 0.01, "STOPPED", 1),
+        ):
+            with self.subTest(status=status, budget=budget), tempfile.TemporaryDirectory() as workspace:
+                tmp = Path(workspace)
+                repo = tmp / "repo"
+                _make_git_repo(repo, {"calc.py": "answer = 1\n"})
+                replies = iter(results)
+                primary = _ScriptedBackend("kilocode", handler=lambda _: next(replies))
+                reviewer = _ScriptedBackend(
+                    "agy",
+                    handler=lambda _: pr.RunResult(
+                        exit_code=0, final_text='{"approved":true,"summary":"OK","concerns":[]}'
+                    ),
+                )
+                registry = pr.BackendRegistry()
+                registry.register(primary)
+                registry.register(reviewer)
+                ctrl = lp.LoopController(
+                    run_dir=tmp / "run",
+                    registry=registry,
+                    config=lp.LoopConfig(
+                        primary_route=pr.RouteSpec("kilocode", "alibaba-token-plan/glm-5.4", "high"),
+                        verifier_route=pr.RouteSpec("agy", "gemini-4-neon", "high"),
+                        max_cost_usd=budget,
+                        which=lambda exe: f"/usr/bin/{exe}",
+                    ),
+                )
+                state = ctrl.start(project_root=repo, task="Fix pagination", mode="plan_only")
+                self.assertEqual(status, state.status, state.stop_detail)
+                self.assertEqual(calls, len(primary.calls))
+                self.assertEqual(1, len({call.route for call in primary.calls}))
+                events = ctrl.store.read_events()
+                self.assertEqual(1, sum(row["event"] == "provider_timeout_retry" for row in events))
 
     def test_hard_2_call_plan_review_cap_stale_token_and_ambiguity_flow(self) -> None:
         lp, pr = _lp(), _pr()

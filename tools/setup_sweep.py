@@ -544,6 +544,24 @@ def _bounded_python_mutant_memory(*, enabled: bool) -> Any:
                 resource.setrlimit(resource.RLIMIT_AS, (soft, hard))
 
 
+def _sample_outcome(receipt: dict | None, chosen: list[str]) -> str:
+    """Compare both engines using their observed tests, independent of their advisory judges."""
+    if not receipt or receipt.get("error") or receipt.get("interrupted"):
+        return "not_run"
+    if receipt.get("timed_out"):
+        return "timeout"
+    results = receipt.get("results") or {}
+    if results.get("collection_errors") or results.get("setup_errors"):
+        return "not_run"
+    selected = set(chosen)
+    code = receipt.get("exit_code")
+    if code not in (0, None) and selected.intersection(results.get("failed") or ()):
+        return "killed"
+    if code == 0 and selected.issubset(results.get("passed") or ()):
+        return "survived"
+    return "not_run"
+
+
 def _sample_mutations(
     framework,
     narrowed: str | None,
@@ -683,7 +701,7 @@ def _sample_mutations(
             sample["build_skipped"] += 1
             continue
 
-        outcome, _ = mc.judge(receipt, chosen)
+        outcome = _sample_outcome(receipt, chosen)
         sample["executed"] += 1
         if outcome in ("killed", "survived", "timeout", "not_run"):
             sample[outcome] += 1
@@ -1400,9 +1418,9 @@ def compare_parity(baseline_rows: list[dict[str, Any]], candidate_rows: list[dic
             regressions.append(f"{repo_id}: targeted regressed (True -> {c.get('targeted')!r})")
         if b.get("mutation") is True and c.get("mutation") is not True:
             regressions.append(f"{repo_id}: mutation regressed (True -> {c.get('mutation')!r})")
-        elif b.get("mutation") is True:
+        elif (b.get("mutation_sample") or {}).get("killed", 0) > 0:
             c_sample = c.get("mutation_sample")
-            if isinstance(c_sample, dict) and c_sample.get("killed", 0) < 1:
+            if (c_sample or {}).get("killed", 0) < 1:
                 regressions.append(f"{repo_id}: mutation_sample killed 0 mutants (expected >= 1)")
         if b.get("coverage") and not c.get("coverage"):
             regressions.append(f"{repo_id}: coverage regressed ({b.get('coverage')!r} -> {c.get('coverage')!r})")
