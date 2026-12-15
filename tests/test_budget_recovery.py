@@ -489,16 +489,12 @@ class PlanningBudgetRecoveryTests(unittest.TestCase):
         self.assertFalse(recover(state, kind=PLANNING_KIND, now=NOW))
         self.assertEqual(before, json.dumps(state, sort_keys=True))
 
-    def test_default_two_extends_once_with_only_declared_delta(self):
+    def test_default_two_does_not_extend_on_unapproved_revision_evidence(self):
+        # Track A1 (#4612-10): default 2-call initial planning cap is strict and non-extendable.
         state = planning_fixture()
-        before = json.dumps(state, sort_keys=True)
-        self.assertTrue(recover(state, kind=PLANNING_KIND, now=NOW))
-        self.assertEqual(4, state["planning"].pop("review_call_limit"))
-        (entry,) = state["resolver"].pop("budget_extensions")
-        self.assertEqual((PLANNING_KIND, 2, 4, 2), (entry["kind"], entry["from"], entry["to"], entry["used"]))
-        self.assertEqual("accepted_revised_plan", entry["evidence"]["source"])
-        self.assertNotEqual(entry["evidence"]["body_from"], entry["evidence"]["body_to"])
-        self.assertEqual(before, json.dumps(state, sort_keys=True))
+        self.denied(state)
+        self.assertEqual(2, state["planning"]["plan_review_calls"])
+        self.assertNotIn("review_call_limit", state["planning"])
 
     def test_present_unmarked_explicit_and_malformed_limits_protected(self):
         for origin in (None, "user_explicit", "persisted", "unknown", True, {}, []):
@@ -517,7 +513,7 @@ class PlanningBudgetRecoveryTests(unittest.TestCase):
             self.denied(state)
         state = planning_fixture()
         state["planning"].update(review_call_limit=2, review_call_limit_origin="runner_default")
-        self.assertTrue(recover(state, kind=PLANNING_KIND, now=NOW))
+        self.denied(state)
 
     def test_narrative_reordering_and_self_reported_resolution_not_progress(self):
         for mode in ("summary", "reorder", "whitespace", "audience", "resolved_claim"):
@@ -663,7 +659,7 @@ class PlanningBudgetRecoveryTests(unittest.TestCase):
 
     def test_restart_new_cycle_and_limit_reset_do_not_repeat(self):
         state = planning_fixture()
-        self.assertTrue(recover(state, kind=PLANNING_KIND, now=NOW))
+        self.denied(state)
         state = json.loads(json.dumps(state))
         self.denied(state)
         state["planning"] = planning_fixture()["planning"]
@@ -671,7 +667,17 @@ class PlanningBudgetRecoveryTests(unittest.TestCase):
 
     def test_existing_four_kind_api_accepts_planning_ledger(self):
         state = planning_fixture()
-        self.assertTrue(recover(state, kind=PLANNING_KIND, now=NOW))
+        saved_entry = {
+            "kind": PLANNING_KIND,
+            "from": 2,
+            "to": 4,
+            "evidence": {"source": "accepted_corrective_plan"},
+            "at": NOW,
+            "cause": "runner_default_exhausted_with_progress",
+            "used": 2,
+            "idempotency_key": "budget-extension:v1:" + PLANNING_KIND,
+        }
+        state["resolver"]["budget_extensions"] = [copy.deepcopy(saved_entry)]
         first = json.dumps(state["resolver"]["budget_extensions"][0])
         state["status"] = "RUNNING"
         row = copy.deepcopy(fixture()["stages"][0])

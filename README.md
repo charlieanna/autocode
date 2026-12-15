@@ -299,6 +299,17 @@ for the architecture format, approvals and integration.
 - [Experimental OSS Arena and controlled improvement gates](docs/arena.md)
 
 
+### Clean-core engine (opt-in) and PR #4611 changes
+
+By default, `autocode` continues to run the standard engine in `tools/`, which now includes:
+
+- **Hard-capped plan review and strict cross-vendor failover:** Plan Reviewer calls are bounded without hidden cap renewals; quota/auth exhaustion fails over only to another signed-in vendor family rather than reusing the producer's vendor.
+- **Advisory Builder test edits and requirements handoff:** Out-of-scope test edits are advisory instead of hard-reverted, and `--requirements-file` passes pre-gathered requirements cleanly.
+- **Plan-bound verification (`autocode verify --plan RUN`):** Honors approved `supersedes` and `guard:` criteria from a saved AutoCode run directory (rejecting self-signed exported files and symlinked plan paths), keeps running the project's test suite on docs-only diffs (to catch broken doctests), and stages working-tree bytes for Git-aware guards when disk changes exist.
+
+An opt-in 4-role (`Architect`, `Plan Reviewer`, `Builder`, `Verifier/QA`), 4-state (`RUNNING`, `NEEDS_INPUT`, `STOPPED`, `DONE`) clean-core package also lives in `src/autocode/` behind `AUTOCODE_CLEAN_CORE=1`. It keeps its own `clean_stages.toml` and `clean_defaults.json` (never modifying legacy `stages.toml`) and its own positively owned worktrees (`autocode-managed` marker or recorded v2 run workspaces, so clean-core `clean` never touches legacy worktrees). Note that clean-core `agent-step` and `clean` are minimal v2 surfaces and do not yet mirror every legacy subcommand. See `docs/plans/pr-4611-design-notes.md` for the full architectural rationale, invariants, and tracked pre-default items.
+
+
 ### Role names
 
 AutoCode uses the same job names across clients: Requirements, Planner,

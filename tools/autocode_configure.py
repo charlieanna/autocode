@@ -49,6 +49,7 @@ try:
     from . import autocode_planner_routes as planner_routes
     from . import autocode_planning_calls as planning_calls
     from . import autocode_quota_route as quota_route
+    from . import autocode_requirements_file as requirements_file
     from . import autocode_requirements_review as requirements_review
     from . import autocode_requirements_triage as requirements_triage
     from . import autocode_retired_token_budget as retired_token_budget
@@ -94,6 +95,7 @@ except ImportError:
     import autocode_planning_calls as planning_calls
     import autocode_providers
     import autocode_quota_route as quota_route
+    import autocode_requirements_file as requirements_file
     import autocode_requirements_review as requirements_review
     import autocode_requirements_triage as requirements_triage
     import autocode_retired_token_budget as retired_token_budget
@@ -528,6 +530,8 @@ def _refuse_new_run_flags(args, state: RunState, *, started, single_model):
         raise ValueError(f"{plan_only.FLAG} is chosen when a run starts; a saved run keeps its choice")
     if started and review_only.resume_refused(state.get("settings") or {}, args):
         raise ValueError(f"{review_only.FLAG} is chosen when a run starts; a saved run keeps its choice")
+    if started and requirements_file.resume_refused(state.get("settings") or {}, args):
+        raise ValueError(f"{requirements_file.FLAG} starts a new run; a saved run keeps its requirements")
 
 
 def _new_run_policy_settings(settings, args, joint: bool, v2: bool, *, task: str | None) -> None:
@@ -540,6 +544,7 @@ def _new_run_policy_settings(settings, args, joint: bool, v2: bool, *, task: str
     if requirements_review.new_run_agent_setting():
         settings[requirements_review.AGENT_SETTING] = True
     agent_context.configure_new_run(settings, args)
+    requirements_file.configure_new_run(settings, args)
     if plan_only.new_run_setting(args, joint):
         settings[plan_only.SETTING] = True
     if review_only.new_run_setting(args, joint):

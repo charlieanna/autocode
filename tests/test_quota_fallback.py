@@ -173,14 +173,13 @@ class QuotaFallbackTests(unittest.TestCase):
         self.assertEqual(("agy", "gemini-4-neon"), (moved["tool"], moved["model"]))
         self.assertEqual({"provider": "agy", "identity": identity("agy")}, moved["binding"])
 
-    def test_a_tool_that_is_missing_or_signed_out_is_passed_over_and_the_run_tool_comes_last(self):
+    def test_a_tool_that_is_missing_or_signed_out_is_passed_over_and_same_vendor_is_never_taken(self):
+        # Track A1: Strict cross-vendor failover — when every different-vendor checker is missing
+        # or signed out, quota_fallback refuses to silently downgrade plan_reviewer back onto the
+        # run's own vendor (claude reviewing claude) and returns None so the run stops honestly.
         self.installed.discard("agy")
         self.tools["gemini"] = facade("gemini", TOOLS["gemini"].DEFAULT_MODELS, refuse=True)
-        moved = self.choose({"settings": settings()})
-        # Back on the run's own tool: no second identity, Claude Code's own reviewer model.
-        self.assertEqual(
-            ("claude", "claude-fable-5-2", None), (moved["tool"], moved["model"], moved["binding"]["identity"])
-        )
+        self.assertIsNone(self.choose({"settings": settings()}))
 
     def test_a_producing_stage_tries_the_run_tool_first(self):
         state = {"settings": settings()}
@@ -827,19 +826,17 @@ class ProbeQuotaRecoveryTests(unittest.TestCase):
         self.assertEqual(producers, route_pairs(self.state, "planner", "builder"))
         self.assertEqual(("RUNNING", "PLANNING"), (self.state["status"], self.state["phase"]))
 
-    def test_ac16_a_fallback_that_is_independent_only_once_bound_is_taken(self):
+    def test_ac16_a_checker_never_falls_back_silently_onto_its_producers_vendor(self):
+        # Track A1: planner is on claude; when codex hits quota and only claude remains installed,
+        # plan_reviewer refuses to downgrade silently onto claude and stops honestly.
         self.installed = {"codex", "claude"}
         self.state["phase"] = "PLANNING"
         set_route(self.state, "completion", "claude", "claude-fable-5-2")
         blocking_probe(self.state, ["plan_reviewer"])
 
-        self.assertTrue(self.recover())
-        self.assert_moves(self.state, ["plan_reviewer"], "codex", "claude", "claude-fable-5-2")
-        saved = json.loads((self.root / "state.json").read_text())
-        self.assertNotIn("role:plan_reviewer", saved["settings"]["transport_identities"])
-        self.assertFalse(independence.violations(saved["settings"]))
-        self.assertEqual(("RUNNING", "PLANNING"), (self.state["status"], self.state["phase"]))
-        self.assertFalse(self.state["pending_questions"])
+        self.assertFalse(self.recover())
+        self.assertEqual({"plan_reviewer": ("codex", "gpt-6.2-sol")}, route_pairs(self.state, "plan_reviewer"))
+        self.assertEqual([], assignments(self.state))
 
     def test_ac17_a_probe_stop_takes_the_next_signed_in_tool_not_another_model_on_its_own(self):
         self.state["phase"] = "PLANNING"
@@ -872,12 +869,15 @@ class ProbeQuotaRecoveryTests(unittest.TestCase):
         self.assertNotIn(same_tool_model, [route["model"] for route in self.state["settings"]["roles"].values()])
 
     def test_ac19_a_fallback_sharing_the_drafted_plan_family_is_passed_over(self):
+        # When planner/draft_plan used agy (gemini family) and codex hits quota, agy is passed over
+        # and plan_reviewer moves cleanly to a different vendor (claude).
         self.installed = {"codex", "agy", "claude"}
         self.state.update(
             phase="PLANNING",
             next_stage="review_plan",
             goal_contract={"approval_status": "draft"},
         )
+        set_route(self.state, "planner", "agy", "gemini-4-hydrogen")
         set_route(self.state, "completion", "claude", "claude-fable-5-2")
         self.state["stages"].append(
             {

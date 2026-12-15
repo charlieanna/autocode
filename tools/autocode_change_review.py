@@ -389,11 +389,23 @@ def diff_text(workspace, base: str, limit: int = MAX_DIFF, files: list[str] | No
 
 
 def prompt(
-    tests: dict, base: str, diff: str, cut: bool, *, files: list[str] | None = None, goal: str | None = None
+    tests: dict,
+    base: str,
+    diff: str,
+    cut: bool,
+    *,
+    files: list[str] | None = None,
+    goal: str | None = None,
+    plan_context: str | None = None,
 ) -> str:
     shown = {key: tests.get(key) for key in ("test_command", "regressions", "failing_changed_tests", "lost_tests")}
     shown |= {key: tests.get(key) for key in ("other_failures", "proven_by")}
     shown |= {key: tests.get(key) for key in ("untested", "already_failing", "unverified")}
+    if tests.get("preserved_by"):
+        shown["preserved_by"] = tests["preserved_by"]
+    if tests.get("doc_only"):
+        shown["doc_only"] = True
+    goal_block = (f"## The requirement\n\n{goal}\n\n" if goal else "") + (plan_context or "")
     return prompts.get("verify-review.md").format(
         tests=json.dumps(shown, indent=2),
         base=base,
@@ -405,7 +417,7 @@ def prompt(
             if cut
             else ""
         ),
-        goal=f"## The requirement\n\n{goal}\n\n" if goal else "",
+        goal=goal_block,
     )
 
 
@@ -440,6 +452,7 @@ def review(
     environ: Mapping[str, str] | None = None,
     files: list[str] | None = None,
     goal: str | None = None,
+    plan_context: str | None = None,
     timeout: int = TIMEOUT_SECONDS,
     choose_reviewer: Callable = choose,
     execute: Callable = transport.execute,
@@ -473,7 +486,7 @@ def review(
     )
     directory = evidence / "review"
     adapter = transport.adapter_for(reviewer["provider"]) if execute is transport.execute else None
-    review_prompt = prompt(tests, base, diff, cut, files=files, goal=goal)
+    review_prompt = prompt(tests, base, diff, cut, files=files, goal=goal, plan_context=plan_context)
     if _needs_inline_schema(adapter):
         review_prompt += (
             "\n\nReturn only one JSON object (no markdown fences, no commentary) matching this JSON Schema:\n"

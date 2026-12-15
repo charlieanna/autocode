@@ -22,11 +22,13 @@ try:
     from . import autocode_plan_defects as plan_defects
     from . import autocode_plan_revision_scope as revision_scope
     from . import autocode_roles as role_names
+    from . import autocode_run_status as run_status
     from . import autocode_stage_gate as stage_gate
 except ImportError:
     import autocode_plan_defects as plan_defects
     import autocode_plan_revision_scope as revision_scope
     import autocode_roles as role_names
+    import autocode_run_status as run_status
     import autocode_stage_gate as stage_gate
 
 
@@ -62,9 +64,7 @@ def draft_waits(state: RunState, body) -> bool:
 def internal_answer_restart(state: RunState):
     """Planning restarts because AutoCode settled a reviewer's technical question itself, not the person.
 
-    Under the small-brief total (#1564) the next cycle would carry a spent allowance into a plan that still
-    needs its review; ``new_cycle`` renews it once per run for this cause. Any other cycle that already holds
-    the Plan Reviewer's first review carries that review and its charges into the next one (inherits_review)."""
+    The new cycle retains the review charges and does not renew the allowance."""
     planning = state.get("planning")
     if isinstance(planning, dict):
         planning["internal_answer_restart"] = True
@@ -73,11 +73,7 @@ def internal_answer_restart(state: RunState):
 def source_change_restart(state: RunState):
     """Planning restarts because the checkout changed after the Plan Reviewer's final review, not the plan.
 
-    The plan was reviewed against source that is no longer there (a pull or commit in the workspace), so
-    the next cycle reviews the same plan against the current source. Under the small-brief total (#1564)
-    the reviews spent on the old source would leave that re-check no allowance, and the run would ask the
-    person to raise a limit for a review AutoCode itself required; ``new_cycle`` renews it for this cause.
-    The deferred-approval restart bound (autocode_run_records) still limits how often it can recur."""
+    A change of source does not renew the allowance. At the cap, approval is deferred."""
     planning = state.get("planning")
     if isinstance(planning, dict):
         planning["source_change_restart"] = True
@@ -166,26 +162,7 @@ def _inherit_review(state: RunState, archived):
         "plan_review_calls": planning["plan_review_calls"],
         "reports": sorted(planning["reports"]),
     }
-    explicit = planning.get("review_call_limit_origin") == "user_explicit" or bool(
-        (state.get("settings") or {}).get("planning_review_call_limit_origin")
-    )
-    round_ = person_rounds(state)
-    renewed = planning.get("internal_answer_renewals") and planning.get("internal_answer_renewal_round", 0) >= round_
-    if remaining_reviews(state, planning) == 0 and not renewed and not explicit:
-        # The final review asked the question, so the allowance is spent: one more call, once per round of the
-        # person's input, so the redraft gets its final review instead of a budget pause nobody can answer. Once
-        # per run was not enough: after the person approved the corrected plan, the tool boundary refused one of
-        # its commands, and that second correction paused asking the person to raise the review limit (#4015).
-        # A round needs the person, so AutoCode never loops here. A limit the person chose (a flag or
-        # config.toml) is never raised here.
-        limit = review_limit(state, planning)
-        planning.update(
-            review_call_limit=limit + 1,
-            review_call_limit_origin="runner_default",
-            internal_answer_renewals=int(planning.get("internal_answer_renewals") or 0) + 1,
-            internal_answer_renewal_round=round_,
-        )
-        planning["inherited_review"]["renewed"] = {"from": limit, "to": limit + 1}
+    # Track A1: Never silently renew review_call_limit past the configured cap on internal restarts.
 
 
 def person_rounds(state: RunState) -> int:
@@ -217,6 +194,17 @@ def new_cycle(state: RunState, *, new_turn=False):
         state["planning"].update(review_call_limit=2, review_call_limit_origin="runner_default")
     if inherits_review(archived):
         _inherit_review(state, archived)
+    elif (
+        archived and not new_turn and (archived.get("source_change_restart") or archived.get("internal_answer_restart"))
+    ):
+        state["planning"]["plan_review_calls"] = archived.get("plan_review_calls", 0)
+        if archived.get("review_charges"):
+            state["planning"]["review_charges"] = list(archived["review_charges"])
+        if archived.get("review_call_limit_origin") in ("user_explicit", "runner_default"):
+            state["planning"].update(
+                review_call_limit=archived["review_call_limit"],
+                review_call_limit_origin=archived["review_call_limit_origin"],
+            )
     # Scope default depth-policy history to this human turn, not the whole chat.
     # Internal replans keep the same event; model output cannot create one.
     turn = (state.get("turns") or [{}])[-1]
@@ -235,16 +223,6 @@ def new_cycle(state: RunState, *, new_turn=False):
         state["planning"]["internal_answer_renewals"] = renewals
         if archived.get("revision_review_renewals"):  # once per run (#1815), as the internal-answer renewal
             state["planning"]["revision_review_renewals"] = archived["revision_review_renewals"]
-        if archived.get("source_change_restart"):
-            # The carried charges reviewed source that changed; the re-check of the same plan starts afresh.
-            state["planning"].update(
-                plan_review_calls=0, source_change_renewal={"from": archived.get("plan_review_calls", 0), "to": 0}
-            )
-        elif archived.get("internal_answer_restart") and not renewals:
-            # AutoCode settled the reviewer's technical question itself and planning restarted, so the
-            # redrafted plan needs a review the carried total had already spent: a live run dead-ended at
-            # 2/2 with nobody to ask. One fresh allowance per run; a second internal restart still stops.
-            state["planning"].update(plan_review_calls=0, internal_answer_renewals=1)
         if archived.get("review_call_limit_origin") in ("user_explicit", "runner_default"):
             # Carry the saved bound with the same-turn charges it limits. A
             # runner-default renewal is no new allowance on this restart; a new
@@ -277,6 +255,13 @@ def new_cycle(state: RunState, *, new_turn=False):
     saved_review_limit = state.get("settings", {}).get("planning_review_call_limit")
     if type(saved_review_limit) is int and saved_review_limit == 0:
         state["planning"].update(review_call_limit=0, review_call_limit_origin="user_explicit")
+    if (
+        archived
+        and not new_turn
+        and archived.get("source_change_restart")
+        and remaining_reviews(state, state["planning"]) == 0
+    ):
+        state["planning"]["source_change_exhausted"] = True
     # The first legacy correction draft must also be distinguishable from a
     # later machine-only restart in the same clarification episode.
     state["planning"]["inputs"] = planning_inputs(state)
@@ -317,6 +302,22 @@ def start(state: RunState):
     state.pop(human.PUBLIC, None)
     state.pop("user_request", None)
     next_stage = "plan_review" if role_names.planning_flow(state) == "v2" else "review_plan"
+    if planning.get("source_change_exhausted") and remaining_reviews(state, planning) == 0:
+        # Track A1 (#4612-11): Source changed after the review cap was exhausted. Never reset charges,
+        # never approve a stale plan, and never tell the person to pass internal budget flags.
+        state.pop("displayed_goal", None)
+        limit = review_limit(state, planning)
+        used = planning.get("plan_review_calls", 0)
+        run_status.pause(
+            state,
+            "PAUSED_APPROVAL_DEFERRED",
+            f"The checkout changed after the plan used its review allowance ({used}/{limit} calls), "
+            "so the previous review is stale and no approval is implied. "
+            "Inspect the workspace changes or provide direction with --feedback TEXT to review against the current checkout.",
+            next_stage=next_stage,
+            pending_questions=[],
+        )
+        return
     if next_stage == "review_plan" and planning.get("inherited_review"):
         remaining = remaining_reviews(state, planning)
         if remaining is not None and remaining <= 1:

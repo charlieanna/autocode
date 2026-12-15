@@ -690,17 +690,19 @@ class StageRepairCLI(unittest.TestCase):
 
     def test_investigator_repairs_archive_name_and_event_citation_then_runs_scratch(self):
         fixture = self.fixture_for("investigator")
-        _, state, view, trace = self.plan(fixture)
-        self.assert_approval_boundary(fixture, state, view, trace)
-        # The first diagnosis retries the malformed report while retaining the
-        # two spent review calls. A second, distinct budget diagnosis grants
-        # exactly the one final review still needed. Neither diagnosis approves.
-        identities = ["finalize_plan:PAUSED_REPEATED_FAILURE", "finalize_plan:PAUSED_PLANNING_BUDGET"]
+        run, state, view, trace = self.plan(fixture)
+        # Track A1: the first diagnosis repairs the malformed report (PAUSED_REPEATED_FAILURE) while
+        # retaining the two spent review calls; PAUSED_PLANNING_BUDGET stops directly for the human
+        # at 2/2 without launching a second Investigator to silently raise review_call_limit.
+        self.assertEqual("PAUSED_PLANNING_BUDGET", state["status"], state.get("stop_reason"))
+        self.assertEqual(2, state["planning"]["plan_review_calls"])
+        self.assertEqual(2, autoplanner.review_call_limit(state))
+        identities = ["finalize_plan:PAUSED_REPEATED_FAILURE"]
         diagnoses = state["stuck_investigations"]
         observed = json.dumps({"investigations": diagnoses, "trace": trace}, indent=2)
         self.assertEqual(identities, [row["identity"] for row in diagnoses], observed)
         originals = [row for row in state["stages"] if row["stage"] == "investigate_stuck" and row.get("rejected")]
-        self.assertEqual(2, len(originals), observed)
+        self.assertEqual(1, len(originals), observed)
         for original in originals:
             self.assertIn("did not exit 0", original["rejection_reason"])
             self.assertTrue(Path(original["output"]).parent.name.startswith("archived-"))
@@ -710,9 +712,9 @@ class StageRepairCLI(unittest.TestCase):
             self.assertTrue(stuck.cited_files(rejected, fixture.project, fixture.saved()[0]))
             self.assertFalse(any(ref.startswith("event:") for ref in rejected["evidence_refs"]))
         investigation_calls = [row for row in trace if row["stage"] == "investigate_stuck"]
-        self.assertEqual([False, True, False, True], [row["repair"] for row in investigation_calls], observed)
+        self.assertEqual([False, True], [row["repair"] for row in investigation_calls], observed)
         self.assertEqual(
-            [identities[0], identities[0], identities[1], identities[1]],
+            [identities[0], identities[0]],
             [row["stuck_identity"] for row in investigation_calls],
             observed,
         )
@@ -724,6 +726,13 @@ class StageRepairCLI(unittest.TestCase):
             self.assertEqual(0, diagnosis["probe_result"]["exit_code"])
             self.assertIn("diagnosed missing concern decisions", diagnosis["probe_result"]["tail"])
             self.assertEqual(repair["probe"], diagnosis["probe"])
+        # Explicitly raising the limit resumes with the retained Investigator correction to approval.
+        fixture.launch(["--run-dir", str(run), "--planning-review-call-limit", "3", "--no-chat"], 0)
+        fixture.launch(["--run-dir", str(run), "--resume-paused", "--no-chat"], 2)
+        run, state = fixture.saved()
+        view = json.loads(fixture.launch(["--run-dir", str(run), "--status"], 0).stdout)["view"]
+        trace = [json.loads(line) for line in (fixture.root / "stage-repair-trace.jsonl").read_text().splitlines()]
+        self.assert_approval_boundary(fixture, state, view, trace)
         self.assertEqual(3, state["planning"]["plan_review_calls"])
         self.assertEqual(3, autoplanner.review_call_limit(state))
 

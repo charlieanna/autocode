@@ -77,6 +77,7 @@ try:
     from . import autocode_recovery_view as recovery_view
     from . import autocode_registry as registry
     from . import autocode_regression as regression
+    from . import autocode_requirements_file as requirements_file
     from . import autocode_requirements_overlap_input as overlap_input
     from . import autocode_resolver_human as resolver_human
     from . import autocode_resolver_recovery as resolver_recovery
@@ -135,6 +136,7 @@ except ImportError:
     import autocode_recovery_view as recovery_view
     import autocode_registry as registry
     import autocode_regression as regression
+    import autocode_requirements_file as requirements_file
     import autocode_requirements_overlap_input as overlap_input
     import autocode_resolver_human as resolver_human
     import autocode_resolver_recovery as resolver_recovery
@@ -777,7 +779,9 @@ def load_locked(runner, args, parser, state: RunState, state_path, run_dir, work
             inventory=getattr(args, "_model_inventory", None),
             named_strong=getattr(args, "builder_strong_model", None),
         )
-        if roles.planning_flow(settings) == "v2":
+        if requirements_file.install_new_run(state, run_dir):
+            pass
+        elif roles.planning_flow(settings) == "v2":
             # v2 moves where the build pipeline starts.
             state["next_stage"] = planning.entry_stage(state)
             if isinstance(state.get("workflow"), dict) and "then" in state["workflow"]:

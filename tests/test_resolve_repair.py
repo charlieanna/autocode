@@ -911,11 +911,17 @@ class ResolveRepairTests(unittest.TestCase):
         # 1 original draft_plan + 1 repair_record (not double-counted) = 2
         self.assertEqual(2, planning_calls.used(self.state))
 
-        # Non-repair resolve_repair on planning stage counts via resolve_repair_history
+        # PAUSED_PLANNING_BUDGET is never intercepted by resolve_repair (Track A1 hard cap),
+        # while a non-repair resolve_repair on a planning stage (PAUSED_REPEATED_FAILURE) still counts.
         self.state["next_stage"] = "draft_plan"
-        self.assertTrue(
+        self.assertFalse(
             resolve_repair_job.intercept_stall(
                 self.state, "PAUSED_PLANNING_BUDGET", "Planning budget", before_investigator=False
+            )
+        )
+        self.assertTrue(
+            resolve_repair_job.intercept_stall(
+                self.state, "PAUSED_REPORT_REPAIR_LIMIT", "Report repair limit on draft_plan", before_investigator=True
             )
         )
         resolve_repair_job.apply(

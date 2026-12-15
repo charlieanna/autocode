@@ -274,6 +274,9 @@ def normalize_human_boundary(state: RunState, run_dir):
             if reason == resolver_human.SOURCE_MOVED:
                 planning_cycle.source_change_restart(state)
             planning.start(state)
+            if state.get("status") == "PAUSED_APPROVAL_DEFERRED":
+                state.pop(resolver_human.PRIVATE, None)
+                return
             if restarts.get(identity, 0) >= MAX_DEFERRED_APPROVAL_RESTARTS:
                 # The new cycle is ready, so an explicit resume runs exactly one more.
                 state.pop(resolver_human.PRIVATE, None)

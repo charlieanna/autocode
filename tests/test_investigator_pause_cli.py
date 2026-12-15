@@ -74,7 +74,7 @@ class InvestigatorPauseCLI(unittest.TestCase):
         self.assertEqual(1, source.count(anchor))
         hook = """    row["active_guidance"] = "INVESTIGATOR GUIDANCE" in prompt.split("CURRENT HANDOFF DATA\\n", 1)[0]
     marker = Path(os.environ["PAUSE_GUIDANCE_MARKER"])
-    if stage == "investigate_stuck" and repair and row.get("stuck_status") == "PAUSED_PLANNING_BUDGET" and not marker.exists():
+    if stage == "investigate_stuck" and repair and row.get("stuck_status") == "PAUSED_REPEATED_FAILURE" and not marker.exists():
         import socket
         marker.write_text("ready")
         with socket.socket(socket.AF_UNIX) as gate:
@@ -148,6 +148,13 @@ class InvestigatorPauseCLI(unittest.TestCase):
         before = trace()
         self.assertFalse(any(row["stage"] == "builder" for row in before))
         fixture.launch(["--run-dir", str(run), "--resume-paused", "--no-chat"], 2)
+        cur_st = status()
+        if (
+            cur_st.get("status") == "PAUSED_PLANNING_BUDGET"
+            or ((cur_st.get("view") or {}).get("recovery") or {}).get("cause") == "PAUSED_PLANNING_BUDGET"
+        ):
+            fixture.launch(["--run-dir", str(run), "--planning-review-call-limit", "3", "--no-chat"], 0)
+            fixture.launch(["--run-dir", str(run), "--resume-paused", "--no-chat"], 2)
         resumed = trace()[len(before) :]
         finalizers = [row for row in resumed if row["stage"] == "finalize_plan" and not row["repair"]]
         self.assertTrue(finalizers, {"calls": resumed, "view": status()["view"]})

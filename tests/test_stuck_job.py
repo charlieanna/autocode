@@ -625,103 +625,47 @@ class ApplyTests(unittest.TestCase):
                 {"engine": "codex"}, SimpleNamespace(investigator_model=None, investigator_reasoning_effort="high")
             )
 
-    def test_retry_grants_exactly_one_more_review_round_or_batch(self):
-        for stage, used, expected in (("review_plan", 2, 4), ("finalize_plan", 2, 3)):
-            state = self.investigated(
-                "PAUSED_PLANNING_BUDGET", stage=stage, planning={"review_call_limit": 2, "plan_review_calls": used}
+    def test_retry_grants_batch_for_no_progress_and_never_investigates_planning_cap(self):
+        for stage in ("review_plan", "finalize_plan"):
+            state = state_for(
+                next_stage=stage, phase="PLANNING", planning={"review_call_limit": 2, "plan_review_calls": 2}
             )
-            stuck.apply(state, report(), {}, state["workspace"])
-            self.assertEqual((expected, "PLANNING"), (state["planning"]["review_call_limit"], state["phase"]), stage)
+            self.addCleanup(shutil.rmtree, state["workspace"])
+            self.assertFalse(stuck.intercept(state, "PAUSED_PLANNING_BUDGET", "2/2 reviews used"), stage)
+            self.assertFalse(stuck.intercept(state, "PAUSED_PLANNING_STALLED", "stalled"), stage)
         state = self.investigated("PAUSED_NO_PROGRESS", no_progress_batches=3)
         stuck.apply(state, report(), {}, state["workspace"])
         self.assertEqual(2, state["no_progress_batches"])
 
-    def test_investigator_review_round_survives_same_turn_replanning_without_refilling(self):
-        from units import autoplanner as planning
-
-        for origin in ("absent", None):
+    def test_planning_budget_pauses_without_investigator_for_all_origins(self):
+        # Track A1: PAUSED_PLANNING_BUDGET and PAUSED_PLANNING_STALLED never launch investigate_stuck
+        # or silently raise review_call_limit, regardless of review_call_limit_origin.
+        for origin in ("user_explicit", "runner_default", None):
             with self.subTest(origin=origin):
-                state = state_for(
-                    next_stage="review_plan",
-                    planning={
-                        "plan_review_calls": 2,
-                        "review_call_limit": 2,
-                        "review_depth_reduced": True,
-                        "reports": {},
-                        "final_token": None,
-                    },
-                )
-                self.addCleanup(shutil.rmtree, state["workspace"])
-                state["settings"].update(joint_planning=True, adaptive_planning=True)
-                state["workflow"] = {"clarity": "clear", "brief_size": "small"}
-                if origin != "absent":
-                    state["planning"]["review_call_limit_origin"] = origin
-                settings = copy.deepcopy(state["settings"])
-                self.assertTrue(stuck.intercept(state, "PAUSED_PLANNING_BUDGET", "2/2 reviews used"))
-                stuck.apply(state, report(), {}, state["workspace"])
-                planning.charge(state, "review_plan", {"stage": "review_plan", "output": "review-3"})
-                planning.new_cycle(state)
-                self.assertEqual(4, planning.review_call_limit(state), "Keep the round the core already granted")
-                planning.charge(state, "finalize_plan", {"stage": "finalize_plan", "output": "review-4"})
-                planning.new_cycle(state)
-                with self.assertRaises(planning.s.Paused) as paused:
-                    planning.charge(state, "review_plan", {"stage": "review_plan", "output": "review-5"})
-                self.assertEqual("PAUSED_PLANNING_BUDGET", paused.exception.status)
-                self.assertEqual(4, state["planning"]["plan_review_calls"])
-                self.assertEqual(settings, state["settings"])
-
-    def test_a_review_total_the_person_chose_pauses_without_an_investigation(self):
-        # #3094: the person raised the allowance to 3; at 3/3 the run spent an Investigator call to "find" why
-        # the counter it keeps itself reached the person's own number, then paused for the person anyway.
-        for origin, investigated in (("user_explicit", False), ("runner_default", True), (None, True)):
-            with self.subTest(origin=origin):
-                planning = {"plan_review_calls": 3, "review_call_limit": 3, "reports": {}}
+                planning = {"plan_review_calls": 2, "review_call_limit": 2, "reports": {}}
                 if origin:
                     planning["review_call_limit_origin"] = origin
                 state = state_for(next_stage="finalize_plan", phase="PLANNING", planning=planning)
                 self.addCleanup(shutil.rmtree, state["workspace"])
-                self.assertEqual(investigated, stuck.intercept(state, "PAUSED_PLANNING_BUDGET", "3/3 used"))
-                self.assertEqual(investigated, "stuck_investigation" in state)
-                self.assertEqual("investigate_stuck" if investigated else "finalize_plan", state["next_stage"])
-        state = state_for(planning={"plan_review_calls": 3, "review_call_limit": 3})
+                self.assertFalse(stuck.intercept(state, "PAUSED_PLANNING_BUDGET", "2/2 used"))
+                self.assertFalse(stuck.intercept(state, "PAUSED_PLANNING_STALLED", "stalled"))
+                self.assertNotIn("stuck_investigation", state)
+                self.assertEqual("finalize_plan", state["next_stage"])
+        state = state_for(planning={"plan_review_calls": 2, "review_call_limit": 2})
         state["planning"]["review_call_limit_origin"] = "user_explicit"
         self.addCleanup(shutil.rmtree, state["workspace"])
         self.assertTrue(stuck.intercept(state, "PAUSED_REPEATED_FAILURE", "x"), "other stops are still investigated")
 
-    def test_granted_review_round_preserves_an_existing_explicit_origin(self):
-        from units import autoplanner as planning
-
-        state = {
-            "settings": {},
-            "planning": {
-                "plan_review_calls": 2,
-                "review_call_limit": 2,
-                "review_call_limit_origin": "user_explicit",
-                "review_depth_reduced": True,
-                "reports": {},
-            },
-        }
-        stuck.grant_one_attempt(state, {"status": "PAUSED_PLANNING_BUDGET", "stage": "review_plan"})
-        planning.new_cycle(state, new_turn=True)
-        self.assertEqual(4, planning.review_call_limit(state))
-        self.assertEqual("user_explicit", state["planning"]["review_call_limit_origin"])
-        self.assertEqual(2, state["planning"]["plan_review_calls"])
-
-    def test_core_review_grant_does_not_replace_the_configured_next_turn_allowance(self):
+    def test_grant_one_attempt_does_not_mutate_planning_review_limit(self):
         from units import autoplanner as planning
 
         state = {
             "settings": {"planning_review_call_limit": 2, "planning_review_call_limit_origin": "config.toml"},
-            "planning": {"plan_review_calls": 2, "review_call_limit": 2, "review_depth_reduced": True, "reports": {}},
+            "planning": {"plan_review_calls": 2, "review_call_limit": 2, "reports": {}},
         }
-        settings = copy.deepcopy(state["settings"])
         stuck.grant_one_attempt(state, {"status": "PAUSED_PLANNING_BUDGET", "stage": "review_plan"})
-        planning.new_cycle(state)
-        self.assertEqual(4, planning.review_call_limit(state))
-        planning.new_cycle(state, new_turn=True)
         self.assertEqual(2, planning.review_call_limit(state))
-        self.assertEqual(0, state["planning"]["plan_review_calls"])
-        self.assertEqual(settings, state["settings"])
+        self.assertEqual(2, state["planning"]["plan_review_calls"])
 
     def test_exhausted_timeout_recovery_goes_to_the_investigator_which_grants_one_recovery(self):
         # A live run (2026-11-06) asked a person to --grant-recovery after three stage timeouts.
@@ -1370,7 +1314,7 @@ class RouteTests(unittest.TestCase):
     def test_the_autoresolver_prepares_a_fresh_investigator(self):
         with tempfile.TemporaryDirectory() as workspace:
             state = state_for(workspace, next_stage="review_plan", sessions={stuck.ROUTE: "old"})
-            stuck.intercept(state, "PAUSED_PLANNING_BUDGET", "2/2 plan-review calls used")
+            self.assertTrue(stuck.intercept(state, "PAUSED_REPEATED_FAILURE", "review_plan failed repeatedly"))
             request = autoresolver.prepare(state, stuck.STAGE, Path(workspace) / "state.json", None)
         self.assertEqual(
             ("task_planner", stuck.ROUTE, False, stuck.SCHEMA),
@@ -1379,7 +1323,7 @@ class RouteTests(unittest.TestCase):
         # The stuck Plan Reviewer runs GPT-6 Astra: another GPT model shares its family, so GLM investigates.
         self.assertEqual("zai-coding-plan/glm-5.3", state["settings"]["roles"][stuck.ROUTE]["model"])
         self.assertNotIn(stuck.ROUTE, state["sessions"])
-        self.assertIn('"status":"PAUSED_PLANNING_BUDGET"', request.prompt)
+        self.assertIn('"status":"PAUSED_REPEATED_FAILURE"', request.prompt)
         self.assertIn(str(Path(workspace) / "state.json"), request.prompt)
         self.assertEqual("autoresolver", autopilot.unit_for(stuck.STAGE))
         self.assertIn(stuck.STAGE, jobs.STAGES)

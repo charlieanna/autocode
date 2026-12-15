@@ -72,6 +72,7 @@ try:
     from . import autocode_util as util
     from . import autocode_verify as proof
     from . import autocode_verify_judgment as judgment
+    from . import autocode_verify_plan as verify_plan
 except ImportError:
     import autocode_change_report as report_text
     import autocode_change_review as change_review
@@ -82,6 +83,7 @@ except ImportError:
     import autocode_util as util
     import autocode_verify as proof
     import autocode_verify_judgment as judgment
+    import autocode_verify_plan as verify_plan
 
 EVIDENCE = Path(".autocode") / "verify"
 REPORT = "report.json"
@@ -103,7 +105,13 @@ def parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     top.add_argument("--workspace", help="the Git checkout to check (default: the one this folder is in)")
-    top.add_argument("--base", default="HEAD", help="what the change is compared with (default: HEAD)")
+    top.add_argument("--base", default=None, help="what the change is compared with (default: HEAD, or plan base)")
+    top.add_argument(
+        "--plan",
+        metavar="RUN",
+        help="accepted plan run directory (or its state.json): honors approved supersedes, guard: criteria, "
+        "and shows the plan to the second-vendor reviewer",
+    )
     top.add_argument(
         "--test-command",
         "--test-cmd",
@@ -298,7 +306,7 @@ def _dependencies(workspace) -> dict:
     return {"dependencies_from": workspace, "generated_record": {}}
 
 
-def _replay(workspace, base_commit, evidence, proving: dict, supplied: dict):
+def _replay(workspace, base_commit, evidence, proving: dict, supplied: dict, *, replaced=None, guards=()):
     """The suite's run on the base and the proof engine's result for the change, in scratch copies that get
     ``supplied`` from the checkout."""
     base_suite = (
@@ -312,6 +320,8 @@ def _replay(workspace, base_commit, evidence, proving: dict, supplied: dict):
         new_behavior=True,
         test_only_allowed=True,
         note_unshown=True,
+        replaced=replaced,
+        guards=guards,
         **proving,
         **supplied,
     )
@@ -413,7 +423,7 @@ def _defect_locations(workspace: Path, changes: dict, scoped: list[str] | None, 
 def check(
     workspace,
     *,
-    base="HEAD",
+    base=None,
     test_command_given=None,
     timeout=proof.DEFAULT_TIMEOUT,
     now=None,
@@ -421,6 +431,7 @@ def check(
     producer=None,
     files=None,
     goal=None,
+    plan=None,
     reviewer=change_review.review,
 ) -> dict:
     """Run the clean test replay of ``workspace``'s change against ``base``, then the review by another
@@ -429,8 +440,63 @@ def check(
         raise CheckError(refusal)
     if goal is not None and len(goal.splitlines()) > 1:
         raise CheckError("--goal must be one line")
+    plan_ctx = None
+    if plan is not None:
+        try:
+            plan_ctx = verify_plan.load(plan)
+        except ValueError as error:
+            raise CheckError(str(error)) from None
     workspace = _toplevel(Path(workspace))
-    base_commit = _commit(workspace, base)
+    if plan_ctx:
+        saved_ws = plan_ctx.get("workspace")
+        if isinstance(saved_ws, str) and saved_ws.strip():
+            saved_ws_path = Path(saved_ws)
+            if not saved_ws_path.is_dir():
+                raise CheckError(f"approved plan workspace no longer exists: {saved_ws}")
+            ws_common_proc = subprocess.run(
+                ["git", "rev-parse", "--git-common-dir"],
+                cwd=workspace,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            plan_common_proc = subprocess.run(
+                ["git", "rev-parse", "--git-common-dir"],
+                cwd=saved_ws_path,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if ws_common_proc.returncode != 0 or plan_common_proc.returncode != 0:
+                raise CheckError(
+                    f"approved plan in {plan_ctx['source']} does not resolve to a valid Git repository ({saved_ws})"
+                )
+            ws_common = (workspace / ws_common_proc.stdout.strip()).resolve()
+            plan_common = (saved_ws_path / plan_common_proc.stdout.strip()).resolve()
+            if ws_common != plan_common:
+                raise CheckError(
+                    f"approved plan in {plan_ctx['source']} belongs to a different Git repository ({saved_ws})"
+                )
+    effective_base = base
+    if plan_ctx and plan_ctx.get("base_commit"):
+        saved_base = str(plan_ctx["base_commit"])
+        try:
+            saved_base_commit = _commit(workspace, saved_base)
+        except CheckError as error:
+            raise CheckError(
+                f"approved plan base_commit {saved_base!r} does not exist in workspace {workspace}: {error}"
+            ) from None
+        if effective_base is not None:
+            requested_commit = _commit(workspace, effective_base)
+            if requested_commit != saved_base_commit:
+                raise CheckError(
+                    f"--base {effective_base!r} ({requested_commit[:12]}) does not match approved plan "
+                    f"base_commit {saved_base_commit[:12]}"
+                )
+        effective_base = saved_base_commit
+    elif effective_base is None:
+        effective_base = "HEAD"
+    base_commit = _commit(workspace, effective_base)
     with contextlib.suppress(OSError, subprocess.CalledProcessError):
         git_staging.ensure_git_excludes(workspace, ("/.autocode/",))
     try:
@@ -438,10 +504,21 @@ def check(
     except SNAPSHOT_ERRORS as error:
         raise CheckError(f"could not take a snapshot of the working tree: {_first_line(error)}") from error
     changes = first["changes"]
+    all_guard_cmds = tuple(plan_ctx.get("guard_commands") or ()) if plan_ctx else ()
+    named_guards = tuple(plan_ctx.get("guards") or ()) if plan_ctx else ()
+    has_plan_guards = bool(plan_ctx and (all_guard_cmds or named_guards or plan_ctx.get("guard_only")))
+    staged_only: dict[str, str] = {}
+    if not changes and plan_ctx:
+        staged_map = verify_plan.staged_index_changes(workspace, base_commit)
+        if staged_map is None:
+            raise CheckError(f"could not inspect staged Git index against base {base_commit[:12]}")
+        staged_only = staged_map
+    effective_changes = changes or staged_only
+    initial_index_sig = verify_plan.staged_index_signature(workspace) if (plan_ctx and effective_changes) else None
     reviewed: list[str] = []
     for entry in files or ():
         path = posixpath.normpath(entry)
-        matched = [name for name in changes if path == "." or name == path or name.startswith(path + "/")]
+        matched = [name for name in effective_changes if path == "." or name == path or name.startswith(path + "/")]
         if not matched:
             raise CheckError(f"--files {entry}: the change does not touch it")
         reviewed += matched
@@ -457,12 +534,14 @@ def check(
     evidence.mkdir(parents=True, exist_ok=False)
     change = {
         "base": base_commit,
-        "snapshot": first["tree"],
-        "files": report_text.files(changes, first["untracked"]),
+        "snapshot": first["tree"] if changes else (initial_index_sig or first["tree"]),
+        **({"snapshot_kind": "working_tree" if changes else "staged_index"} if effective_changes else {}),
+        **({"index_signature": initial_index_sig} if initial_index_sig is not None else {}),
+        "files": report_text.files(effective_changes, first["untracked"]),
         "check_id": evidence.name,
     }
     result = None
-    if not changes:
+    if not effective_changes:
         report: dict = {
             "base": base_commit,
             "changed_files": [],
@@ -480,60 +559,206 @@ def check(
             "nothing_to_check": True,
         }
     else:
-        (evidence / change_review.DIFF_FILE).write_text(first["diff"], encoding="utf-8")
-        written = proof.stamps(workspace, changes)
-        python = proof.python_for(workspace)
-        detect_in = lambda directory: proof.detect_framework(directory, python=python)  # noqa: E731
-        framework = detect_in(workspace)
-        active_paths = [path for path, st in changes.items() if st != "deleted"]
-        changed_test_paths = [path for path in active_paths if proof.is_test_path(path)]
-        if changed_test_paths and (
-            nested := proof.package_scope.for_tests(workspace, framework, changed_test_paths, detect_in)
-        ):
-            framework = nested
-        elif framework is None and active_paths:
-            framework = proof.package_scope.enclosing(workspace, active_paths, detect_in, runs=bool)
-        command, source = test_command(workspace, test_command_given, framework)
-        proving = {"framework": framework, "suite_command": command, "timeout": timeout}
-        try:
-            base_suite, result = _replay(workspace, base_commit, evidence, proving, _dependencies(workspace))
-            refused = None
-        except ValueError as error:
-            # The engine will not copy dependencies it cannot copy safely (a vendor directory that is a
-            # symlink). The replay then runs with none, as it did before it took any, and the report says so.
-            base_suite, result = _replay(workspace, base_commit, evidence, proving, {})
-            refused = str(error)
-        report = summarize(base_suite, result) | {"nothing_to_check": False}
-        if refused:
-            report["unverified"].append(
-                f"The checkout's installed dependencies were not given to the scratch copies ({refused}), "
-                "so tests that need them may not have run"
+        diff_text = (
+            first["diff"] if changes else (verify_plan.staged_index_diff(workspace, base_commit, files=scoped) or "")
+        )
+        (evidence / change_review.DIFF_FILE).write_text(diff_text, encoding="utf-8")
+        written = proof.stamps(workspace, first["changes"])
+        diff_info = verify_plan.classify_diff(effective_changes)
+        doc_only = diff_info["kind"] == "docs_only" and test_command_given is None
+        with contextlib.ExitStack() as replay_stack:
+            if not changes and staged_only:
+                try:
+                    replay_ws = replay_stack.enter_context(
+                        verify_plan.staged_worktree(workspace, base_commit=base_commit)
+                    )
+                except ValueError as error:
+                    raise CheckError(str(error)) from None
+            else:
+                replay_ws = workspace
+            python = proof.python_for(workspace)
+            detect_in = lambda directory: proof.detect_framework(directory, python=python)  # noqa: E731
+            framework = detect_in(replay_ws)
+            active_paths = [path for path, st in effective_changes.items() if st != "deleted"]
+            changed_test_paths = [path for path in active_paths if proof.is_test_path(path)]
+            if changed_test_paths and (
+                nested := proof.package_scope.for_tests(replay_ws, framework, changed_test_paths, detect_in)
+            ):
+                framework = nested
+            elif framework is None and active_paths:
+                framework = proof.package_scope.enclosing(replay_ws, active_paths, detect_in, runs=bool)
+            command, source = test_command(replay_ws, test_command_given, framework)
+            if doc_only and command is None and not has_plan_guards:
+                report = {
+                    "base": base_commit,
+                    "changed_files": sorted(effective_changes),
+                    "test_command": None,
+                    "test_command_source": None,
+                    "regressions": [],
+                    "failing_changed_tests": [],
+                    "lost_tests": [],
+                    "other_failures": [],
+                    "proven_by": [],
+                    "untested": False,
+                    "already_failing": [],
+                    "unverified": [],
+                    "defects": 0,
+                    "nothing_to_check": False,
+                    "doc_only": True,
+                }
+            else:
+                if command is None and plan_ctx and all_guard_cmds:
+                    # Route ALL plan guard commands through sanitized detached worktrees (never legacy make_tree).
+                    command, source = all_guard_cmds[0], "plan guard"
+                    refused = None
+                    report = {
+                        "base": base_commit,
+                        "changed_files": sorted(effective_changes),
+                        "test_command": command,
+                        "test_command_source": source,
+                        "regressions": [],
+                        "failing_changed_tests": [],
+                        "lost_tests": [],
+                        "other_failures": [],
+                        "proven_by": [],
+                        "untested": True,
+                        "already_failing": [],
+                        "unverified": [],
+                        "defects": 0,
+                        "nothing_to_check": False,
+                    }
+                    cmd_preserved, cmd_missing = verify_plan.run_guard_commands(
+                        workspace,
+                        base_commit,
+                        all_guard_cmds,
+                        timeout=timeout,
+                        link_dependencies=True,
+                        stage_working_tree=bool(changes),
+                        materialize_staged_index=not bool(changes),
+                    )
+                    named_missing = [
+                        f"Approved guard test did not pass on both base and candidate: {guard_name}"
+                        for guard_name in (plan_ctx.get("guards") or ())
+                    ]
+                    missing_guards = [*named_missing, *cmd_missing]
+                    if missing_guards:
+                        report["other_failures"].extend(missing_guards)
+                        report["defects"] += len(missing_guards)
+                    elif (
+                        plan_ctx.get("guard_only")
+                        and cmd_preserved
+                        and report["defects"] == 0
+                        and not report["unverified"]
+                    ):
+                        report["preserved_by"] = cmd_preserved
+                        report["untested"] = False
+                else:
+                    proving = {"framework": framework, "suite_command": command, "timeout": timeout}
+                    replay_plan = {
+                        "replaced": plan_ctx["replaced"] if plan_ctx else None,
+                        "guards": plan_ctx["guards"] if plan_ctx else (),
+                    }
+                    try:
+                        base_suite, result = _replay(
+                            replay_ws, base_commit, evidence, proving, _dependencies(workspace), **replay_plan
+                        )
+                        refused = None
+                    except ValueError as error:
+                        # The engine will not copy dependencies it cannot copy safely (a vendor directory that is a
+                        # symlink). The replay then runs with none, as it did before it took any, and the report says so.
+                        base_suite, result = _replay(replay_ws, base_commit, evidence, proving, {}, **replay_plan)
+                        refused = str(error)
+                    report = summarize(base_suite, result) | {"nothing_to_check": False}
+                    if not report["changed_files"] and effective_changes:
+                        report["changed_files"] = sorted(effective_changes)
+                    if plan_ctx and (plan_ctx.get("guard_only") or plan_ctx.get("guards") or all_guard_cmds):
+                        preserved, missing_guards = verify_plan.check_guards(
+                            base_suite,
+                            result,
+                            plan_ctx["guards"],
+                            suppress_suite_fallback=bool(all_guard_cmds),
+                            framework=framework.name if framework else None,
+                            guard_cases=plan_ctx.get("guard_cases"),
+                        )
+                        if all_guard_cmds:
+                            cmd_preserved, cmd_missing = verify_plan.run_guard_commands(
+                                workspace,
+                                base_commit,
+                                all_guard_cmds,
+                                timeout=timeout,
+                                link_dependencies=(refused is None),
+                                stage_working_tree=bool(changes),
+                                materialize_staged_index=not bool(changes),
+                            )
+                            preserved = sorted(dict.fromkeys([*preserved, *cmd_preserved]))
+                            missing_guards.extend(cmd_missing)
+                        if missing_guards:
+                            report["other_failures"].extend(missing_guards)
+                            report["defects"] += len(missing_guards)
+                        elif (
+                            plan_ctx.get("guard_only")
+                            and preserved
+                            and report["defects"] == 0
+                            and not report["unverified"]
+                        ):
+                            report["preserved_by"] = preserved
+                            report["untested"] = False
+                if doc_only:
+                    report["doc_only"] = True
+                    if report["defects"] == 0 and not report.get("proven_by") and not report.get("preserved_by"):
+                        report["untested"] = False
+                if refused:
+                    report["unverified"].append(
+                        f"The checkout's installed dependencies were not given to the scratch copies ({refused}), "
+                        "so tests that need them may not have run"
+                    )
+                if command and not report["test_command"]:
+                    report["test_command"] = command
+                report["test_command_source"] = source if command else None
+            if plan_ctx:
+                report["plan"] = {
+                    "source": plan_ctx["source"],
+                    "kind": plan_ctx["kind"],
+                    "revision": plan_ctx["revision"],
+                    "goal_hash": plan_ctx["goal_hash"],
+                    "superseded": plan_ctx["superseded"],
+                    "guard_only": plan_ctx["guard_only"],
+                }
+            effective_goal = goal or (
+                plan_ctx["intended_outcome"] if plan_ctx and plan_ctx.get("intended_outcome") else None
             )
-        if command and not report["test_command"]:
-            report["test_command"] = command
-        report["test_command_source"] = source if command else None
-        if review:
-            report["review"] = reviewer(
-                workspace,
-                base_commit,
-                report,
-                evidence,
-                producer_given=producer,
-                **({"files": scoped} if scoped is not None else {}),
-                **({"goal": goal} if goal else {}),
-            ) | {"requested": True}
-            report["defects"] += report["review"]["blocking"]
-        else:
-            report["review"] = {
-                "requested": False,
-                "reason": report_text.SKIPPED_REASON,
-                "reviewer": None,
-                "findings": [],
-                "blocking": 0,
-                "unverified": [],
-                **({"files": scoped} if scoped is not None else {}),
-            }
-        report["unverified"] += _changed_since(workspace, base_commit, first, written, result.get("changes"))
+            if review:
+                review_kwargs = {
+                    **({"files": scoped} if scoped is not None else {}),
+                    **({"goal": effective_goal} if effective_goal else {}),
+                    **({"plan_context": plan_ctx["review_prompt_section"]} if plan_ctx else {}),
+                }
+                report["review"] = reviewer(
+                    replay_ws,
+                    base_commit,
+                    report,
+                    evidence,
+                    producer_given=producer,
+                    **review_kwargs,
+                ) | {"requested": True}
+                report["defects"] += report["review"]["blocking"]
+            else:
+                report["review"] = {
+                    "requested": False,
+                    "reason": report_text.SKIPPED_REASON,
+                    "reviewer": None,
+                    "findings": [],
+                    "blocking": 0,
+                    "unverified": [],
+                    **({"files": scoped} if scoped is not None else {}),
+                }
+        report["unverified"] += _changed_since(
+            workspace, base_commit, first, written, result.get("changes") if (result and changes) else None
+        )
+        if initial_index_sig is not None:
+            after_index_sig = verify_plan.staged_index_signature(workspace)
+            if after_index_sig != initial_index_sig and report_text.CHANGED_DURING not in report["unverified"]:
+                report["unverified"].append(report_text.CHANGED_DURING)
     if files:
         report["files_scope"] = list(_scope_key(files) or ())
     report["change"] = change
@@ -543,12 +768,14 @@ def check(
     report["review_ran"] = bool((report.get("review") or {}).get("verdict"))
     report["outcome"] = outcome(report)
     defect_files, defect_ranges = (
-        _defect_locations(workspace, changes, scoped, report, result) if report["outcome"] == "defects" else ([], [])
+        _defect_locations(workspace, effective_changes, scoped, report, result)
+        if report["outcome"] == "defects"
+        else ([], [])
     )
     report["next"] = report_text.verify_next(
         report,
         workspace=str(workspace),
-        base=str(base),
+        base=str(effective_base),
         test_command_given=test_command_given,
         producer=producer,
         files=list(files) if files else None,
@@ -557,6 +784,7 @@ def check(
         prior_failures=prior_failures,
         defect_files=defect_files,
         defect_ranges=defect_ranges,
+        plan=plan_ctx["source"] if plan_ctx else None,
     )
     report["evidence"] = str(evidence)
     util.atomic_json(evidence / REPORT, report)
@@ -589,7 +817,12 @@ def outcome(report: dict) -> str:
     if report_text.unchecked(report):
         return "not_checked"
     review_ran = bool((report.get("review") or {}).get("verdict"))
-    tests_show = report["test_command"] and not report["untested"] and not report["unverified"]
+    tests_show = (
+        bool(report["test_command"])
+        and not report["untested"]
+        and not report["unverified"]
+        and not (report.get("doc_only") and report.get("test_outcome") == report_text.NOT_APPLICABLE)
+    )
     if review_ran:
         return "no_defects"
     if tests_show:
@@ -618,6 +851,10 @@ def render_legacy(report: dict) -> str:
     lines.extend(f"Fails the test check: {reason}" for reason in report["other_failures"])
     if report["proven_by"]:
         lines.append(f"Tests that show the change: {_names(report['proven_by'])}")
+    elif report.get("preserved_by"):
+        lines.append(f"Existing/guard tests preserved: {_names(report['preserved_by'])}")
+    elif report.get("doc_only") and not report.get("test_command"):
+        lines.append("Tests: skipped for documentation-only diff (routed to read-only review).")
     elif report["untested"]:
         lines.append("No test shows what the change does: no added or edited test fails without it.")
     if report["already_failing"]:
@@ -666,6 +903,10 @@ def render(report: dict) -> str:
     lines.extend(f"Fails the test check: {reason}" for reason in report["other_failures"])
     if report["proven_by"]:
         lines.append(f"Tests that show the change: {_names(report['proven_by'])}")
+    elif report.get("preserved_by"):
+        lines.append(f"Existing/guard tests preserved: {_names(report['preserved_by'])}")
+    elif report.get("doc_only") and not report.get("test_command"):
+        lines.append("Tests: skipped for documentation-only diff (routed to read-only review).")
     elif report["untested"]:
         lines.append("No test shows what the change does: no added or edited test fails without it.")
     if report["already_failing"]:
@@ -772,6 +1013,7 @@ def cli(argv=None) -> int:
             producer=args.producer,
             files=args.files,
             goal=args.goal,
+            plan=args.plan,
         )
     except CheckError as error:
         if args.json:

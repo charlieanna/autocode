@@ -79,6 +79,9 @@ def _patterns(packaging: dict) -> tuple[tuple[str, str], ...]:
         raise ValueError("unsupported package resource declaration")
     selected = []
     for package in packages:
+        if isinstance(package, str) and (package == "autocode" or package.startswith("autocode.")):
+            # Clean-core strangler package under src/autocode/ is verified separately from legacy autocode_cli.
+            continue
         if not isinstance(package, str) or (package != "autocode_cli" and not package.startswith("autocode_cli.")):
             raise ValueError("unsupported package name")
         parts = package.split(".")

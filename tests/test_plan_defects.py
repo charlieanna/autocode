@@ -238,9 +238,9 @@ class SettleTests(unittest.TestCase):
         )
         self.assertEqual("PAUSED_PLANNING_STALLED", current["status"])
 
-    def test_paused_planning_stalled_automatically_dispatches_investigator_in_stuck_drive(self):
-        # #4468 / #4476 / #4482: when settle() pauses PAUSED_PLANNING_STALLED, stuck.drive automatically
-        # invokes investigate_stuck instead of stopping at PAUSED_PLANNING_STALLED for the person.
+    def test_paused_planning_stalled_stops_directly_without_investigator_or_resolve_repair(self):
+        # Track A1: when settle() pauses PAUSED_PLANNING_STALLED, stuck.drive stops directly
+        # without launching investigate_stuck or resolve_repair (no silent planning-cap loop).
         import shutil
         import tempfile
         from pathlib import Path
@@ -281,52 +281,29 @@ class SettleTests(unittest.TestCase):
         current.update(status="RUNNING", phase="PLANNING", next_stage="finalize_plan")
 
         dispatched: list[str] = []
-        seen_guidance: list[str] = []
 
         def dispatch_stage(st, stage):
             dispatched.append(stage)
-            if stage == stuck.STAGE:
-                return {
-                    "diagnosis": "The Plan Reviewer keeps emitting unreplayable C1 validation commands.",
-                    "cause": "role_disagreement",
-                    "guidance": "Keep C1's python3 -m unittest check exact and self-contained.",
-                    "recommendation": "retry",
-                    "user_question": "",
-                    "evidence_refs": ["greet.py"],
-                    "example": "C1 validation command failed to replay",
-                    "probe": "",
-                    "untestable": "Fixture planning stall check",
-                }
-            seen_guidance.append(stuck.guidance(st, stage))
             st["stages"].append({"stage": stage, "iteration": 1, "output": f"/run/{len(dispatched)}.json"})
-            if len([s for s in dispatched if s != stuck.STAGE]) == 1:
-                lifecycle.install_draft(
-                    st,
-                    draft(defect("P3", part="C1", category="technical", options=[], proposed_default="")),
-                    origin="finalize_plan",
-                )
-                return {"stalled": True}
-            # After Investigator retry + guidance, draft_plan gets 1 granted pass or installs a clean draft!
-            lifecycle.install_draft(st, body(), origin="planner_draft")
-            st.update(status="AWAITING_GOAL_APPROVAL", phase="AWAITING_GOAL_APPROVAL")
-            return {"clean": True}
-
-        def apply_stage(st, stage, outcome):
-            if stage == stuck.STAGE:
-                stuck.apply(st, outcome, {}, str(workspace))
+            lifecycle.install_draft(
+                st,
+                draft(defect("P3", part="C1", category="technical", options=[], proposed_default="")),
+                origin="finalize_plan",
+            )
+            return {"stalled": True}
 
         stuck.drive(
             current,
             dispatch_stage,
-            apply=apply_stage,
             active=lambda s: s["status"] == "RUNNING",
             skip=object(),
             paused=LocalPaused,
             investigate=True,
         )
-        self.assertEqual(["finalize_plan", "investigate_stuck", "draft_plan"], dispatched)
-        self.assertEqual("AWAITING_GOAL_APPROVAL", current["status"])
-        self.assertIn("Keep C1's python3 -m unittest check exact", seen_guidance[-1])
+        self.assertEqual(["finalize_plan"], dispatched)
+        self.assertEqual("PAUSED_PLANNING_STALLED", current["status"])
+        self.assertNotIn("stuck_investigation", current)
+        self.assertNotIn("resolve_repair_request", current)
 
     def test_the_persons_approval_of_the_corrected_plan_starts_a_new_round(self):
         # A live run: the corrected plan was approved, then the tool boundary refused one of its commands

@@ -117,7 +117,9 @@ design document), add `--workflow review` with `--mode` left out (or `--mode rev
 Review only, judges what they named and changes nothing but its findings (`review/findings.json`), and
 any other `--mode` (`auto`, `full`, `fast` or `plan`) is refused at start (if the person explicitly asked
 for `Plan only`, pass `--mode plan` without `--workflow review`: it ends at the accepted plan and writes
-no `review/findings.json`). Without `--workflow review` (or `--mode review`) Requirements may still name a
+no `review/findings.json`). When re-reviewing a pull request after fixes, always request an open
+full-diff (`master..HEAD`) audit across all subsystems rather than anchoring the brief solely on
+verifying the latest fix commit. Without `--workflow review` (or `--mode review`) Requirements may still name a
 review, but the run is planned as a build and no stage reads the review's rule. Name an issue to review
 in the request itself, not with `--issue`, which is for a background issue handoff above: when the person
 gave an issue number (`4549`, `#4549` or `OWNER/REPO#4549`) rather than a URL, resolve the repository's `origin` (`git remote get-url origin`) and include its full GitHub URL (`https://github.com/OWNER/REPO/issues/N`) in the request (AutoCode also resolves `#N`, `issue N` and `OWNER/REPO#N` against `origin` on Review only runs) so `linked_issues` carries the issue text.
@@ -404,10 +406,16 @@ is broken, and nothing was to be changed), there is no branch or diff: give the
 person the report's **Answer** in full, with the files it cites and anything it
 says it could not settle.
 
-When the run ended at an accepted plan (`--mode plan`, `progress` says
-`Plan accepted`), nothing was built or changed: summarize the accepted plan
+When the run ended at an accepted plan (`--mode plan` or `autocode agent-step plan`,
+`progress` says `Plan accepted`), nothing was built or changed: summarize the accepted plan
 from the evidence report and tell the person they can export it with
-`autocode plan --export PLAN.md`.
+`autocode agent-step plan --run-dir RUN --export PLAN.md` (or `autocode plan --export PLAN.md`),
+or start a plan-only run directly with an outer-agent requirements file:
+
+```sh
+autocode agent-step plan "THE PERSON'S REQUEST" --requirements-file REQUIREMENTS.json
+autocode agent-step plan --run-dir RUN --export PLAN.md
+```
 
 When `pull_request` is offered (the project's remote is on GitHub) and the person asks
 for a pull request, open it: the step pushes the run's branch and opens a draft pull

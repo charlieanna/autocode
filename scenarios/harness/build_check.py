@@ -179,6 +179,23 @@ def claims(report: dict) -> bool:
     return not report["defects"] and str(report.get("outcome", "no_defects")).startswith("no_defects")
 
 
+def resolve_autocode_entrypoint(
+    candidate_entrypoint: list[str] | None,
+    autocode_flag: list[str] | None,
+    repo_root: Path = REPO,
+) -> list[str]:
+    """Resolve AutoCode CLI command with a launch canary refusing legacy ``tools/autocode.py`` for candidates."""
+    if candidate_entrypoint:
+        for tok in candidate_entrypoint:
+            norm = tok.replace("\\", "/")
+            if norm.endswith("tools/autocode.py") or norm == "tools/autocode.py":
+                raise ValueError(
+                    f"launch canary violation: --candidate-entrypoint must never spawn tools/autocode.py ({tok!r})"
+                )
+        return list(candidate_entrypoint)
+    return list(autocode_flag) if autocode_flag else [sys.executable, str(repo_root / "tools" / "autocode.py")]
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("project", type=Path)
@@ -197,12 +214,18 @@ def main(argv=None) -> int:
         "--producer", default="claude", help="the tool that builds, so the check's reviewer is another vendor's"
     )
     parser.add_argument("--autocode", nargs="+", help="the AutoCode command that checks (default: this checkout)")
+    parser.add_argument(
+        "--candidate-entrypoint",
+        nargs="+",
+        default=None,
+        help="candidate clean-core CLI command (e.g. python -m autocode); never spawns tools/autocode.py",
+    )
     parser.add_argument("--runner", nargs="+", help="the scenario runner that plans (default: this checkout)")
     parser.add_argument("--repair-rounds", type=int, default=1, help="checks each followed by a repair of its findings")
     parser.add_argument("--call-timeout-minutes", type=int, default=20)
     args = parser.parse_args(argv)
     project = args.project.resolve()
-    autocode = args.autocode or [sys.executable, str(REPO / "tools" / "autocode.py")]
+    autocode = resolve_autocode_entrypoint(args.candidate_entrypoint, args.autocode, REPO)
     runner = args.runner or [sys.executable, str(REPO / "scenarios" / "run.py")]
     brief = sys.stdin.read()
     timeout = 60 * args.call_timeout_minutes

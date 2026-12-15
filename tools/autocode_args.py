@@ -41,6 +41,7 @@ try:
     from . import autocode_plan_only as plan_only
     from . import autocode_project_config as project_config
     from . import autocode_related_profile as related_profile
+    from . import autocode_requirements_file as requirements_file
     from . import autocode_requirements_triage as requirements_triage
     from . import autocode_resolver_human as resolver_human
     from . import autocode_review_args as review_args
@@ -73,6 +74,7 @@ except ImportError:
     import autocode_plan_only as plan_only
     import autocode_project_config as project_config
     import autocode_related_profile as related_profile
+    import autocode_requirements_file as requirements_file
     import autocode_requirements_triage as requirements_triage
     import autocode_resolver_human as resolver_human
     import autocode_review_args as review_args
@@ -187,6 +189,7 @@ def build_parser(unit, default_models) -> argparse.ArgumentParser:
     brief_input.add_argument("--brief", help="Task text; use - to read literal UTF-8 text from stdin")
     brief_input.add_argument("--brief-file", type=Path, help="Read literal UTF-8 task text from this file")
     agent_context.add_arguments(parser)
+    requirements_file.add_argument(parser)
     parser.add_argument("--workspace", type=Path, default=Path.cwd(), help="Project directory (default: current)")
     related_profile.add_arguments(parser)
     parser.add_argument(
@@ -738,6 +741,7 @@ def parse(unit, argv, default_models):
     agent_context.validate_arguments(
         args, parser, resume_only=resume_only, new_run_inputs=NEW_RUN_INPUTS, stdin=sys.stdin
     )
+    requirements_file.validate_arguments(args, parser, resume_only=resume_only, new_run_inputs=NEW_RUN_INPUTS)
     try:
         args.task = task_input.load(args.task, brief=args.brief, brief_file=args.brief_file, stdin=sys.stdin)
     except (OSError, UnicodeError, ValueError) as error:

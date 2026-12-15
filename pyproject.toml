@@ -34,12 +34,24 @@ internal-entry-points = []
 testpaths = ["tests"]
 
 [tool.setuptools]
-packages = ["autocode_cli", "autocode_cli.providers", "autocode_cli.units"]
-package-dir = {autocode_cli = "tools"}
+packages = [
+    "autocode",
+    "autocode.providers",
+    "autocode.proof",
+    "autocode.worktree",
+    "autocode.loop",
+    "autocode.board",
+    "autocode.cli",
+    "autocode_cli",
+    "autocode_cli.providers",
+    "autocode_cli.units",
+]
+package-dir = {"" = "src", autocode_cli = "tools"}
 # Set the flag before importing the package so a self-checkout discussion writes no controller bytecode.
 script-files = ["scripts/autocode"]
 
 [tool.setuptools.package-data]
+"autocode.proof" = ["reporters/*.cjs"]
 autocode_cli = ["prompts/*.md", "prompts/fragments/*/*.md", "autocode-schemas/*.json", "autocode-schemas/v2/*.json", "autocode_preflight_browser.cjs", "autocode_visual_browser.cjs", "autocode_native_capture_browser.cjs", "autocode_capture_bootstrap.cjs", "autocode_image_delivery.mjs", "autocode_kilo_image_delivery.mjs", "autocode_kilo_request_derivation.mjs", "autocode_kilo_request_derivation_cli.mjs", "autocode_native_capture_linux.cjs", "vendor/fflate-gzip-sync/gzip.js", "vendor/fflate-gzip-sync/LICENSE", "vendor/fflate-gzip-sync/README.md", "autocode_node_reporter.cjs", "autocode_vitest_reporter.cjs", "figma_inventory_page.js", "provider-matrix.json", "autocode_prices.json", "autocode_route_qualification.json", "fixtures/requirements_probe/*.py", "fixtures/requirements_probe/*.md", "agent_skill/SKILL.md"]
 "autocode_cli.providers" = ["configs/*.toml", "*.mjs"]
 
@@ -48,6 +60,7 @@ autocode_cli = ["prompts/*.md", "prompts/fragments/*/*.md", "autocode-schemas/*.
 [tool.ruff]
 target-version = "py311"
 line-length = 120
+src = ["."]
 extend-exclude = [
     ".venv",
     "build",
