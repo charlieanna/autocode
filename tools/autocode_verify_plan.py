@@ -98,7 +98,6 @@ def _extract_criteria(body: dict[str, Any]) -> tuple[list[dict[str, Any]], tuple
                 rest = method[len(test_cases.GUARD_MARK) :].strip()
                 declared = (
                     test_cases.declared_test_name(rest)
-                    or test_cases._named_test(rest)
                     or test_cases.native_test_name(rest)
                     or rest
                     or str(row.get("id") or method)
@@ -864,40 +863,12 @@ def _guard_case_entries(
                 case.get("test_name") or case.get("native_name") or case.get("title") or case.get("id") or f"G{idx + 1}"
             )
             entries.append((label, dict(case)))
-        covered = {label for label, _ in entries}
-        for idx, guard_name in enumerate(guards):
-            if guard_name in covered:
-                continue
-            declared = test_cases.declared_test_name(guard_name) or test_cases._named_test(guard_name)
-            native = None if declared else test_cases.native_test_name(guard_name)
-            entries.append(
-                (
-                    guard_name,
-                    {
-                        "id": f"guard_{idx + 1}",
-                        "kind": "preserve",
-                        **({"test_name": declared} if declared else {}),
-                        **({"native_name": native} if native else {}),
-                        **({"title": guard_name} if guard_name and not declared else {}),
-                    },
-                )
-            )
-        return entries
+    covered = {label for label, _ in entries}
     for idx, guard_name in enumerate(guards):
-        declared = test_cases.declared_test_name(guard_name) or test_cases._named_test(guard_name)
-        native = None if declared else test_cases.native_test_name(guard_name)
-        entries.append(
-            (
-                guard_name,
-                {
-                    "id": f"guard_{idx + 1}",
-                    "kind": "preserve",
-                    **({"test_name": declared} if declared else {}),
-                    **({"native_name": native} if native else {}),
-                    **({"title": guard_name} if guard_name and not declared else {}),
-                },
-            )
-        )
+        if guard_name not in covered:
+            row = {"id": f"guard_{idx + 1}", "verification_method": f"guard: {guard_name}"}
+            cases = test_cases.plan_cases({"acceptance_criteria": [row]})
+            entries.append((guard_name, cases[0] if cases else {"id": row["id"], "kind": "preserve"}))
     return entries
 
 

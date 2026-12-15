@@ -1769,6 +1769,16 @@ class VerifyPlanAndFileTypeTests(unittest.TestCase):
         self.assertEqual(0, code_ok, rep_ok)
         self.assertEqual(0, rep_ok["defects"], rep_ok)
 
+    def test_guard_title_keeps_test_prefix(self):
+        title = "Tests closing balance"
+        body = {"acceptance_criteria": [{"id": "A", "verification_method": "guard: " + title}]}
+        with self.subTest("plan"):
+            self.assertEqual((title,), verify_plan._extract_criteria(body)[1])
+        with self.subTest("fallback"):
+            case = verify_plan._guard_case_entries((title,), None)[0][1]
+            self.assertEqual(title, case.get("title"))
+            self.assertNotIn("test_name", case)
+
     def test_issue_4612_named_guards_enforce_node_titles_and_rust_selectors(self):
         """#4612-2 (Track A): free-text Node titles and Rust native selectors must be extracted and enforced."""
         # 1. Rust selector extraction & matching (never silently dropped to empty guards!).
@@ -1825,7 +1835,7 @@ class VerifyPlanAndFileTypeTests(unittest.TestCase):
         self.assertEqual([], missing_ok)
         self.assertEqual(["tests/pager.rs::tests::exact_multiple"], preserved_ok)
 
-        # 2. End-to-end Node suite with only 'unrelated example' MUST FAIL guard: counts a partial last page!
+        # 2. End-to-end Node suite with only 'unrelated example' MUST FAIL guard: Tests a partial last page!
         if shutil.which("node"):
             node_repo = self.tmp / "node-named-guard-repo"
             (node_repo / "test").mkdir(parents=True)
@@ -1851,7 +1861,7 @@ class VerifyPlanAndFileTypeTests(unittest.TestCase):
                 {
                     "id": "AC1",
                     "criterion": "Partial last page count preserved",
-                    "verification_method": "guard: counts a partial last page",
+                    "verification_method": "guard: Tests a partial last page",
                     "human_review": False,
                 }
             ]
@@ -1878,18 +1888,18 @@ class VerifyPlanAndFileTypeTests(unittest.TestCase):
             self.assertEqual(1, code_miss, rep_miss)
             self.assertGreaterEqual(rep_miss["defects"], 1, rep_miss)
             self.assertTrue(
-                any("counts a partial last page" in msg for msg in rep_miss["other_failures"]),
+                any("Tests a partial last page" in msg for msg in rep_miss["other_failures"]),
                 rep_miss,
             )
 
-            # Positive control: when 'counts a partial last page' actually exists on base and candidate -> PASSES!
+            # Positive control: when 'Tests a partial last page' actually exists on base and candidate -> PASSES!
             (node_repo / "pager.js").write_text("exports.pages = (n, size) => Math.ceil(n / size);\n", encoding="utf-8")
             (node_repo / "test" / "pager.test.js").write_text(
                 "const test = require('node:test');\n"
                 "const assert = require('node:assert');\n"
                 "const { pages } = require('../pager');\n"
                 "test('unrelated example', () => { assert.strictEqual(1, 1); });\n"
-                "test('counts a partial last page', () => { assert.strictEqual(pages(5, 2), 3); });\n",
+                "test('Tests a partial last page', () => { assert.strictEqual(pages(5, 2), 3); });\n",
                 encoding="utf-8",
             )
             _git(node_repo, "add", ".")
@@ -1912,7 +1922,7 @@ class VerifyPlanAndFileTypeTests(unittest.TestCase):
             self.assertEqual(0, code_pass, rep_pass)
             self.assertEqual(0, rep_pass["defects"], rep_pass)
             self.assertTrue(
-                any("counts a partial last page" in tid for tid in rep_pass.get("preserved_by") or ()),
+                any("Tests a partial last page" in tid for tid in rep_pass.get("preserved_by") or ()),
                 rep_pass,
             )
 
