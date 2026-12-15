@@ -16,7 +16,8 @@ fields that say what happens next (``SUMMARY_FIELDS``, copied unchanged), the
 progress line and, while a plan waits for approval, the plan a person reads
 before approving it. Decisions stay with the person. ``respond`` approves only
 the plan token and answers only the question token it is given, which the agent
-copies from the view the person saw; it refuses every other kind of stop (a
+copies from the view the person saw. A published blocker takes the person’s choice as
+corrective information. It refuses other kinds of stops (a
 review, a recovery, a budget, an operational request) and names the command
 the person runs instead. Continuing a run that needs nothing from anyone is the
 only step it takes without a decision. On the person's word it also takes the pause
@@ -394,7 +395,17 @@ class AgentStep:
                     return self._summary(run, answered)
                 self._launch(run.run_dir, {"operation": "retry_job", "job_retry_token": fresh})
                 return self._settled(run.run_dir, wait)
-            answered = _decide(lambda: run.answer_many(given, resolver_token=token))
+            if blocker_id := _blocker_question(view):
+                need = view["needs"]
+                if token != need["resolver_token"] or set(given) != {blocker_id}:
+                    raise StepError("Answer only the current blocker question with the token shown for it.")
+                choice = given[blocker_id]
+                options = need["questions"][0].get("options")
+                if options and choice not in options:
+                    raise StepError("Choose one of the options shown for the current blocker.")
+                answered = _decide(lambda: run.respond_operational(need["resolver_request_id"], token, choice))
+            else:
+                answered = _decide(lambda: run.answer_many(given, resolver_token=token))
             if (answered.get("needs") or {}).get("kind") != "continue":
                 return self._summary(run, answered)  # the questions left, under a new token, or another stop
         elif action == "resume":
@@ -1116,6 +1127,24 @@ def _revises_plan(view: dict) -> bool:
     return offered.get("kind") == "feedback" and bool(offered.get("next_command"))
 
 
+def _blocker_question(view: dict) -> str | None:
+    """The single published human blocker whose answer is corrective information."""
+    need = view.get("needs") or {}
+    questions = need.get("questions") or []
+    if (
+        view.get("status") == "WAITING_FOR_USER"
+        and need.get("kind") == "answer"
+        and need.get("resolver_scope") == "blocker"
+        and need.get("request_kind") == "blocker"
+        and not need.get("route")
+        and need.get("resolver_request_id")
+        and need.get("resolver_token")
+        and len(questions) == 1
+    ):
+        return questions[0].get("id")
+    return None
+
+
 def _stop_hint(view: dict) -> str:
     """How the current stop is taken, for every refusal (one wording, #4378).
 
@@ -1134,9 +1163,10 @@ def _stop_hint(view: dict) -> str:
             "Show them the status; their approval goes in with the `approve` step and their changes to the plan "
             "with the `revise` step (the MCP `autocode_respond` actions approve_plan and revise_plan)."
         )
-    if (kind == "answer" and (need.get("resolver_scope") not in OPERATIONAL_SCOPES or need.get("route"))) or _job_route(
-        need
-    ):
+    if (
+        kind == "answer"
+        and (need.get("resolver_scope") not in OPERATIONAL_SCOPES or need.get("route") or _blocker_question(view))
+    ) or _job_route(need):
         return (
             "Show them the status; their answer goes in with the `answer` step "
             "(the MCP `autocode_respond` action answer)."
@@ -1182,12 +1212,12 @@ def _not_now(view: dict, action: str, *, has_time_extension: bool = False) -> st
         and not (
             # A route question (a stopped model's ``route``) is answered with --answer, as docs/task-run.md says:
             # the person's model choice, bound to the token they were shown, is relayed like a plan approval
-            # (#4466). Every other operational request takes its own response command.
+            # (#4466). A published blocker uses its separate response command below.
             kind == "answer" and need.get("resolver_scope") in OPERATIONAL_SCOPES and not need.get("route")
         )
     ):
         return None
-    if action == "answer" and _job_route(need):
+    if action == "answer" and (_job_route(need) or _blocker_question(view)):
         return None
     if action == "answer" and view.get("status") == "RESOLVER_PENDING":
         # #4399: a binding refresh can project RESOLVER_PENDING/continue while the caller holds the

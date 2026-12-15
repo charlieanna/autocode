@@ -71,6 +71,10 @@ environment variable a `-` reads it from; both are null while the run works or n
   When a question asks something the repository shows (the test command, where a setting lives), the
   agent looks it up and shows what it found beside the question as a suggestion; the answer is still yours
   (owner decision 2026-12-01). [Agent conformance](agent-conformance.md) checks that agents do these things.
+- **A published blocker** also takes `answer`. Pass the person's choice for the single
+  question with its current `needs.resolver_token`. AutoCode records the choice as
+  corrective information and returns the new status. The reply alone never changes
+  an approved plan or authorizes a retry.
 - **Continue** works only when `needs.kind` is `continue`: the run needs nothing
   from anyone.
 - **Pause** (`pause`, or `stop_now` to end the running step at once) works only
