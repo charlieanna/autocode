@@ -15,6 +15,8 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from .verify import node_test_step
+
 REPEATS = 3
 _SHELL_META = set(";&|<>`$\n")
 _GO_TEST_NAME_RE = re.compile(r"^(?:Test|Example|Fuzz)[A-Za-z0-9_]*$")
@@ -150,7 +152,15 @@ def narrow(
 ) -> str | None:
     """Build a targeted command selecting only ``test_ids``, or ``None`` if not narrowable."""
     _ = directory
-    if not command or not test_ids or _has_shell_meta(command):
+    if not command or not test_ids:
+        return None
+    if _has_shell_meta(command):
+        if framework_name == "node" and (step := node_test_step(command)):
+            steps, index = step
+            selected = narrow(framework_name, steps[index], test_ids)
+            if selected:
+                steps[index] = selected
+                return _bounded_narrow(" && ".join(steps))
         return None
     try:
         words = shlex.split(command)
@@ -218,7 +228,8 @@ def narrow(
         escaped = sorted({_JS_REGEX_META_RE.sub(r"\\\1", name.replace(" > ", " ")) for name in raw_names if name})
         if not escaped:
             return None
-        return _bounded_narrow(shlex.join([*words, *missing_files, filter_flag, "|".join(escaped)]))
+        npm_args = ["--"] if words[:3] == ["npm", "test", "--silent"] and "--" not in words else []
+        return _bounded_narrow(shlex.join([*words, *npm_args, *missing_files, filter_flag, "|".join(escaped)]))
 
     if framework_name == "cargo":
         if "--" in words:
@@ -226,7 +237,8 @@ def narrow(
         names = sorted({tid.partition("::")[2] if "::" in tid else tid for tid in test_ids})
         if not names or any(not n or n.startswith("[") for n in names):
             return None
-        exact = [] if any(tid.startswith("Doc-tests ") for tid in test_ids) else ["--exact"]
+        has_docs = any(tid.startswith("Doc-tests ") or re.search(r"\.rs - .*\(line \d+\)$", tid) for tid in test_ids)
+        exact = [] if has_docs else ["--exact"]
         return _bounded_narrow(shlex.join([*words, "--", *exact, *names]))
 
     if framework_name == "rspec":

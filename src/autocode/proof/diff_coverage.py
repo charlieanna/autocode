@@ -24,6 +24,8 @@ from typing import Any
 
 from autocode.providers.env import scrub_env
 
+from .verify import node_test_step
+
 HUNK_RE = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 GO_COVER_LINE_RE = re.compile(r"(.+):(\d+)\.\d+,(\d+)\.\d+ \d+ (\d+)$")
 LCOV_RECORD_RE = re.compile(rb"^(?:TN|SF):", re.M)
@@ -349,12 +351,16 @@ def prepare(
         wrapped = f"go test -coverprofile={shlex.quote(str(report_file))} {rest}".strip()
         return {"tool": "go coverprofile", "command": wrapped, "finalize": None, "report": report_file}
 
-    if name == "node" and command.strip().startswith("node --test"):
+    if name == "node" and (step := node_test_step(command)):
         if not _probe_ok(["npx", "--no-install", "c8", "--version"], root):
             return None
         ev.mkdir(parents=True, exist_ok=True)
         report_dir = ev / "c8"
-        wrapped = f"npx --no-install c8 --reporter=json --reports-dir={shlex.quote(str(report_dir))} {command}"
+        steps, index = step
+        steps[index] = (
+            f"npx --no-install c8 --reporter=json --reports-dir={shlex.quote(str(report_dir))} {steps[index]}"
+        )
+        wrapped = " && ".join(steps)
         return {"tool": "c8", "command": wrapped, "finalize": None, "report": report_dir / "coverage-final.json"}
 
     if name == "vitest" and "vitest" in command:

@@ -27,6 +27,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -1297,6 +1298,75 @@ class AuditFindings6To9Tests(unittest.TestCase):
             self.assertIsNone(resolve("specs.test_value.T.test_x", files, paths, {}))
             self.assertIsNone(resolve("test_value.T::test_x", files, paths, {}))
             self.assertIsNone(resolve("unrelated.test_value.T.test_x", files, paths, {}))
+
+    def test_detected_suites_preserve_project_commands_and_test_families(self) -> None:
+        v = _proof().verify
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for name in ("native", "python", "node", "vitest"):
+                (root / name / "tests").mkdir(parents=True)
+            native, python, node, vitest = (root / name for name in ("native", "python", "node", "vitest"))
+            (native / "Makefile").write_text("test:\n\t@echo running native tests\n")
+            (native / "tests/helper_spec.rb").write_text("# vendored tool\n")
+            (native / "tests/test_tool.py").write_text("# vendored tool\n")
+            self.assertEqual("make test", v.detect_framework(native).suite)
+            (python / "tests/value_test.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n    def test_value(self): self.assertEqual(1, 1)\n"
+            )
+            py = v.detect_framework(python)
+            receipt = v.run_suite(py, py.suite, python, root / "evidence", "python")
+            self.assertEqual("passing", v.classify_suite_health(receipt))
+            self.assertEqual(["tests.value_test.T.test_value"], receipt["results"]["passed"])
+
+            command = "node prepare.js && node --test 'tests/*.test.js' && node check.js"
+            (node / "package.json").write_text(json.dumps({"scripts": {"test": command}}))
+            (node / "prepare.js").write_text("require('node:fs').writeFileSync('ready', '')\n")
+            (node / "check.js").write_text("if (!require('node:fs').existsSync('ready')) process.exit(1)\n")
+            (node / "tests/value.test.js").write_text(
+                "require('node:test')('reads prepared input', () => require('node:fs').readFileSync('ready'))\n"
+            )
+            if shutil.which("node"):
+                fw = v.detect_framework(node)
+                self.assertEqual(command, fw.suite)
+                receipt = v.run_suite(fw, fw.suite, node, root / "evidence", "node")
+                (name,) = receipt["results"]["passed"]
+                narrow = _proof().proof_stability.narrow(fw.name, fw.suite, [name], tree=node)
+                self.assertIsNotNone(narrow)
+                self.assertIn("node prepare.js && node --test", narrow)
+                self.assertTrue(narrow.endswith("&& node check.js"))
+                receipt = v.run_suite(fw, narrow, node, root / "evidence", "node-targeted")
+                self.assertEqual([name], receipt["results"]["passed"])
+
+            (vitest / "node_modules/vitest").mkdir(parents=True)
+            (vitest / "node_modules/vitest/package.json").write_text('{"version":"3.2.4"}')
+            (vitest / "package.json").write_text(
+                '{"scripts":{"test":"vitest run --coverage"},"devDependencies":{"vitest":"^3.2.4"}}'
+            )
+            fw = v.detect_framework(vitest)
+            self.assertEqual("npm test --silent", fw.suite)
+            self.assertFalse(fw.per_test)
+
+    def test_replay_copies_prepared_modules_from_an_unchanged_checkout_only(self) -> None:
+        v = _proof().verify
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            repo = root / "checkout"
+            (repo / "pkg").mkdir(parents=True)
+            (repo / ".gitignore").write_text("pkg/built.py\npkg/generated_test.py\n")
+            (repo / "pyproject.toml").write_text("[project]\nname = 'proof-fixture'\nversion = '1.0'\n")
+            (repo / "pkg/__init__.py").write_text("from .built import value\n")
+            _git(repo, "init", "-q")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-qm", "seed")
+            sha = _git(repo, "rev-parse", "HEAD")
+            (repo / "pkg/built.py").write_text("value = 1\n")
+            (repo / "pkg/generated_test.py").write_text("raise AssertionError('untrusted test')\n")
+            tree = v.make_tree(repo, sha, root / "clean", dependencies_from=repo)
+            self.assertEqual("value = 1\n", (tree / "pkg/built.py").read_text())
+            self.assertFalse((tree / "pkg/generated_test.py").exists())
+            (repo / "pkg/__init__.py").write_text("value = 2\n")
+            tree = v.make_tree(repo, sha, root / "changed", dependencies_from=repo)
+            self.assertFalse((tree / "pkg/built.py").exists())
 
     def test_nested_runners_keep_imports_coverage_and_errors_separate(self) -> None:
         from unittest.mock import patch

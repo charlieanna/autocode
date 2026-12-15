@@ -45,6 +45,7 @@ _UNITTEST_SUBTEST_RE = re.compile(rf"^\s+(\S+)\s+\(([^)]+)\)\s+\([^)]*\)\s+\.\.\
 _UNITTEST_SUMMARY_RE = re.compile(r"^Ran (\d+) tests? in ", re.M)
 _CARGO_ROW_RE = re.compile(r"^test\s+(.+?)\s+\.\.\.\s+(ok|FAILED|ignored)\s*$")
 _CARGO_RUNNING_RE = re.compile(r"^Running\s+(?:unittests\s+)?(.+?)\s+\(")
+_CARGO_DOCS_RE = re.compile(r"^Doc-tests\s+(.+)$")
 _MINITEST_ROW_RE = re.compile(r"^([A-Za-z0-9_:]+#[A-Za-z0-9_?!]+)\s*=\s*[\d.]+\s*s\s*=\s*([.FES])\s*$")
 _MAKE_TEST_TARGET_RE = re.compile(r"^test[ \t]*:(?!=)", re.M)
 
@@ -102,6 +103,11 @@ def _clean_env(extra: Mapping[str, str] | None = None, *, cwd: Path | str | None
         env.update(extra)
     if cwd is not None:
         root = Path(cwd).resolve()
+        local_bin = root / "node_modules" / ".bin"
+        if local_bin.is_dir():
+            env["PATH"] = os.pathsep.join((str(local_bin), env.get("PATH") or os.defpath))
+        if python := _venv_python(root):
+            env["PATH"] = os.pathsep.join((str(Path(python).parent), env.get("PATH") or os.defpath))
         prefixes: list[str] = []
         src_dir = root / "src"
         if src_dir.is_dir() and not src_dir.is_symlink():
@@ -221,6 +227,17 @@ def _has_files_matching(tree: Path, pattern: str) -> bool:
     return False
 
 
+def node_test_step(command: str) -> tuple[list[str], int] | None:
+    """Locate one Node invocation in a plain command or an && chain."""
+    steps = command.split(" && ")
+    try:
+        commands = [shlex.split(step) for step in steps]
+    except ValueError:
+        return None
+    matches = [i for i, words in enumerate(commands) if words[:2] == ["node", "--test"]]
+    return (steps, matches[0]) if len(matches) == 1 else None
+
+
 def detect_framework(tree: Path | str, *, original: Path | None = None) -> Framework | None:
     """Detect the primary test framework of ``tree`` across 10 languages."""
     root = Path(tree).resolve()
@@ -272,22 +289,63 @@ def detect_framework(tree: Path | str, *, original: Path | None = None) -> Frame
             if isinstance(sec, dict):
                 deps.update(sec)
 
-        local_bin = root / "node_modules" / ".bin"
-        if "vitest" in deps or "vitest" in test_script or (local_bin / "vitest").is_file():
-            exe = str(local_bin / "vitest") if (local_bin / "vitest").is_file() else "npx --no-install vitest"
-            return Framework(name="vitest", suite=f"{exe} run", per_test=True, targeted=True)
-        if "jest" in deps or "jest" in test_script or (local_bin / "jest").is_file():
-            exe = str(local_bin / "jest") if (local_bin / "jest").is_file() else "npx --no-install jest"
-            return Framework(name="jest", suite=exe, per_test=True, targeted=True)
-        if "mocha" in deps or "mocha" in test_script or (local_bin / "mocha").is_file():
-            exe = str(local_bin / "mocha") if (local_bin / "mocha").is_file() else "npx --no-install mocha"
-            return Framework(name="mocha", suite=exe, per_test=True, targeted=True)
-        if test_script.startswith("node --test"):
-            return Framework(name="node", suite=test_script, per_test=True, targeted=True)
+        declared = bool(test_script and "no test specified" not in test_script.lower())
+        if declared:
+            # Opaque scripts still run as declared. Only instrument commands
+            # whose test runner and argument boundary are identifiable.
+            lifecycle = "pretest" in scripts or "posttest" in scripts or (root / ".npmrc").is_file()
+            try:
+                steps = [shlex.split(step) for step in test_script.split(" && ")]
+            except ValueError:
+                steps = []
+            node_step = node_test_step(test_script)
+            if node_step:
+                if not lifecycle:
+                    return Framework("node", test_script)
+                return Framework("node", "npm test --silent", per_test=False, targeted=False)
+            for name in ("vitest", "jest", "mocha"):
+                direct = len(steps) == 1 and steps[0][:1] == [name]
+                if direct or name in deps:
+                    installed = _read_package_json(root / "node_modules" / name)
+                    supported = (
+                        name != "vitest" or installed is None or str(installed.get("version", "")).startswith("4.")
+                    )
+                    if direct and supported:
+                        return Framework(name, "npm test --silent" if lifecycle else test_script)
+                    return Framework(name, "npm test --silent", per_test=False, targeted=False)
+            node_sources = [
+                path
+                for directory in (root / "test", root / "tests")
+                if directory.is_dir()
+                for path in directory.rglob("*.test.*")
+                if path.is_file() and not path.is_symlink()
+            ]
+            for path in node_sources:
+                with contextlib.suppress(OSError):
+                    with path.open(encoding="utf-8", errors="replace") as source:
+                        if re.search(r"""['"](?:node:test|node:test/reporters)['"]""", source.read(16384)):
+                            return Framework("node", "npm test --silent", per_test=False, targeted=False)
+            return Framework("npm", "npm test --silent", per_test=False, targeted=False)
         if _has_files_matching(root, "*.test.js") or _has_files_matching(root, "*.test.mjs"):
             return Framework(name="node", suite="node --test", per_test=True, targeted=True)
-        if test_script and "no test specified" not in test_script.lower():
-            return Framework(name="npm", suite="npm test", per_test=False, targeted=False)
+        for name in ("vitest", "jest", "mocha"):
+            if name in deps:
+                exe = f"./node_modules/.bin/{name}"
+                if not (root / exe).is_file():
+                    exe = f"npx --no-install {name}"
+                installed = _read_package_json(root / "node_modules" / name)
+                supported = name != "vitest" or installed is None or str(installed.get("version", "")).startswith("4.")
+                return Framework(name, exe + (" run" if name == "vitest" else ""), supported, supported)
+
+    # An explicit Make suite takes precedence over tests in vendored examples
+    # unless the root also declares a Python or Ruby project.
+    makefile = root / "Makefile"
+    if (
+        makefile.is_file()
+        and not any((root / name).is_file() for name in (*_PY_MANIFESTS, "Gemfile"))
+        and _MAKE_TEST_TARGET_RE.search(makefile.read_text(encoding="utf-8", errors="replace"))
+    ):
+        return Framework(name="make", suite="make test", per_test=False, targeted=False)
 
     # 6. Ruby (RSpec / Minitest — with or without Gemfile)
     has_rb_specs = (root / "spec").is_dir() or _has_files_matching(root, "*_spec.rb")
@@ -339,6 +397,7 @@ def detect_framework(tree: Path | str, *, original: Path | None = None) -> Frame
             # unittest only descends through importable packages. Keep every
             # independent discovery root, including suites deleted by the edit.
             roots: set[str] = set()
+            prefixed_tests = False
             for tree_root in (root, original):
                 if tree_root is None:
                     continue
@@ -346,11 +405,13 @@ def detect_framework(tree: Path | str, *, original: Path | None = None) -> Frame
                     dirs[:] = [d for d in dirs if not d.startswith(".") and d not in _SKIP_SUBDIRS]
                     if not any(f.startswith("test") and f.endswith(".py") or f.endswith("_test.py") for f in files):
                         continue
+                    prefixed_tests |= any(f.startswith("test") and f.endswith(".py") for f in files)
                     start = Path(folder)
                     while start != tree_root and (start / "__init__.py").is_file():
                         start = start.parent
                     roots.add(start.relative_to(tree_root).as_posix())
-            unit = Framework(name="unittest", suite=f"{shlex.quote(py)} -m unittest discover -v")
+            pattern = "" if prefixed_tests else " -p '*_test.py'"
+            unit = Framework(name="unittest", suite=f"{shlex.quote(py)} -m unittest discover -v{pattern}")
             if not roots or roots == {"."}:
                 return unit
             components = []
@@ -454,6 +515,36 @@ def make_tree(
             dst_dep = dest_path / name
             if src_dep.is_dir() and not dst_dep.exists() and not dst_dep.is_symlink():
                 os.symlink(src_dep, dst_dep)
+
+        # Same-commit prepared checkouts can have generated Python modules
+        # beside tracked package code. Never borrow them from a changed source.
+        def git_output(*args: str) -> bytes:
+            proc = subprocess.run(["git", *args], cwd=dep_root, capture_output=True, check=False)
+            return proc.stdout if proc.returncode == 0 else b""
+
+        if (dep_root / "pyproject.toml").is_file() and git_output("rev-parse", "HEAD").strip() == head.encode():
+            tracked = subprocess.run(
+                ["git", "diff", "--quiet", "HEAD", "--"], cwd=dep_root, capture_output=True, check=False
+            )
+            if tracked.returncode == 0:
+                parents = {Path(os.fsdecode(p)).parent for p in git_output("ls-files", "-z").split(b"\0") if p}
+                ignored = git_output("ls-files", "-z", "-oi", "--exclude-standard", "--directory")
+                for path in ignored.split(b"\0"):
+                    rel = Path(os.fsdecode(path))
+                    source, target = dep_root / rel, dest_path / rel
+                    if (
+                        rel.suffix == ".py"
+                        and rel.parent in parents
+                        and not is_test_path(rel.as_posix())
+                        and source.resolve() == source
+                        and source.is_file()
+                        and source.stat().st_size <= 1_000_000
+                        and target.resolve() == target
+                        and target.parent.is_dir()
+                        and not target.exists()
+                    ):
+                        with target.open("xb") as output:
+                            output.write(source.read_bytes())
     return dest_path
 
 
@@ -1163,10 +1254,17 @@ def parse_cargo_output(output: str) -> dict[str, Any] | None:
         if run_m:
             current_target = run_m.group(1).strip()
             continue
+        if _CARGO_DOCS_RE.match(line.strip()):
+            current_target = line.strip()
+            continue
         m = _CARGO_ROW_RE.match(line.strip())
         if not m:
             continue
         name, status = m.group(1).strip(), m.group(2)
+        # trybuild reports Rust file paths inside the enclosing libtest case.
+        # These subprocess rows cannot be selected by the outer harness.
+        if "/" in name and " - " not in name:
+            continue
         tid = f"{current_target}::{name}" if current_target else name
         if status == "ok":
             passed.append(tid)
@@ -1261,8 +1359,10 @@ def parse_minitest_output(output: str) -> dict[str, Any] | None:
 def _insert_node_test_flags(command: str, flags: Sequence[str]) -> str:
     """Insert ``node --test`` options immediately after ``--test`` (before positional test file globs)."""
     flag_str = " ".join(flags)
-    if " --test" in command:
-        return command.replace(" --test", f" --test {flag_str}", 1)
+    if found := node_test_step(command):
+        steps, index = found
+        steps[index] = steps[index].replace(" --test", f" --test {flag_str}", 1)
+        return " && ".join(steps)
     return f"{command} {flag_str}"
 
 
@@ -1329,6 +1429,7 @@ def run_suite(
 
     exec_cmd = command
     sidecar: Path | None = None
+    npm_separator = " --" if command.startswith("npm test --silent") and " -- " not in command else ""
 
     if framework.name == "pytest":
         sidecar = ev_dir / f"{label}.junit.xml"
@@ -1337,7 +1438,7 @@ def run_suite(
     elif framework.name == "go":
         if " -json" not in f" {command}":
             exec_cmd = command.replace("go test", "go test -json", 1)
-    elif framework.name == "node" and NODE_REPORTER.is_file():
+    elif framework.name == "node" and framework.per_test and NODE_REPORTER.is_file():
         sidecar = ev_dir / f"{label}.node.jsonl"
         exec_cmd = _insert_node_test_flags(
             command,
@@ -1346,15 +1447,19 @@ def run_suite(
                 f"--test-reporter-destination={shlex.quote(str(sidecar))}",
             ),
         )
-    elif framework.name == "vitest" and VITEST_REPORTER.is_file():
+    elif framework.name == "vitest" and framework.per_test and VITEST_REPORTER.is_file():
         sidecar = ev_dir / f"{label}.vitest.json"
-        exec_cmd = f"{command} --reporter={shlex.quote(str(VITEST_REPORTER))} --outputFile={shlex.quote(str(sidecar))}"
-    elif framework.name == "jest":
+        exec_cmd = (
+            f"{command}{npm_separator} --reporter={shlex.quote(str(VITEST_REPORTER))} "
+            f"--outputFile={shlex.quote(str(sidecar))}"
+        )
+    elif framework.name == "jest" and framework.per_test:
         sidecar = ev_dir / f"{label}.jest.json"
-        exec_cmd = f"{command} --json --outputFile={shlex.quote(str(sidecar))}"
-    elif framework.name == "mocha":
-        if "--reporter" not in command:
-            exec_cmd = f"{command} --reporter json"
+        exec_cmd = f"{command}{npm_separator} --json --outputFile={shlex.quote(str(sidecar))}"
+    elif framework.name == "mocha" and framework.per_test:
+        sidecar = ev_dir / f"{label}.mocha.json"
+        location = shlex.quote("output=" + str(sidecar))
+        exec_cmd = f"{command}{npm_separator} --reporter json --reporter-option {location}"
     elif framework.name == "rspec":
         sidecar = ev_dir / f"{label}.rspec.json"
         exec_cmd = f"{command} --format json --out {shlex.quote(str(sidecar))}"
@@ -1383,8 +1488,8 @@ def run_suite(
         results = parse_vitest_reporter_output(sidecar, root)
     elif framework.name == "jest" and sidecar is not None:
         results = parse_jest_json(sidecar, root)
-    elif framework.name == "mocha":
-        results = parse_mocha_json(raw_output, root)
+    elif framework.name == "mocha" and sidecar is not None and sidecar.is_file():
+        results = parse_mocha_json(sidecar.read_text(encoding="utf-8", errors="replace"), root)
     elif framework.name == "cargo":
         results = parse_cargo_output(raw_output)
     elif framework.name == "rspec" and sidecar is not None:
