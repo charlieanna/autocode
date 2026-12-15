@@ -3199,6 +3199,52 @@ class AuditFindings6To9Tests(unittest.TestCase):
             res_helper_sneak = lp.run_unified_proof(workspace=helper_repo, plan=ts_plan, base_commit=helper_base)
             self.assertEqual("FAIL", res_helper_sneak.verdict.status, res_helper_sneak.verdict)
 
+    def test_rust_inline_proof_compares_whole_test_bodies(self) -> None:
+        judgment = importlib.import_module("autocode.proof.judgment")
+        direct = '#[test] fn direct() { assert_eq!(value(), "}"); }'
+        module = '#[cfg(test)] mod t { /* } */ fn helper() { let x = r#"}"#; } ' + direct + " }"
+        source = "// #[test] fn fake() {}\n" + module + "\n" + direct
+        self.assertEqual([module, direct], judgment._rust_test_items(source))
+        self.assertEqual([direct], judgment._rust_test_items(direct))
+        self.assertEqual([], judgment._rust_test_items('const S: &str = "#[test] fn fake() {}";'))
+
+    @unittest.skipUnless(shutil.which("cargo"), "requires Cargo")
+    def test_unloadable_rust_requires_unchanged_original_tests(self) -> None:
+        lp = importlib.import_module("autocode.loop")
+        plan = lp.CanonicalPlan(1, "Repair", (lp.PlanMilestone("m", "Repair", "Resolve conflict"),))
+        fixed = "pub fn value() -> i32 { 2 }\n"
+        inline = '#[cfg(test)] mod tests { #[test] fn check() { assert_eq!(super::value(), 2, "{{}}"); } }'
+        for label, before, after, external, expected in (
+            ("kept", inline, inline, False, True),
+            ("separate module", "mod checks;", "mod checks;", False, True),
+            ("new in module", "mod checks;", "mod checks;", False, False),
+            ("new only", "", inline, False, False),
+            ("added beside existing", "", inline, True, True),
+            ("removed", inline, "", True, False),
+            ("edited", inline, inline.replace("assert_eq!", "assert_ne!").replace(", 2,", ", 3,"), True, False),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp) / "repo"
+                files = {
+                    "Cargo.toml": '[package]\nname="sample"\nversion="0.1.0"\nedition="2021"\n',
+                    ".gitignore": "target/\n",
+                    "src/lib.rs": "<<<<<<< HEAD\n" + fixed + "=======\n>>>>>>> branch\n" + before,
+                }
+                if label == "separate module":
+                    files["src/checks.rs"] = "#[test] fn check() { assert_eq!(crate::value(), 2); }"
+                if external:
+                    files["tests/check.rs"] = "#[test] fn existing() { assert_eq!(sample::value(), 2); }"
+                if label == "new in module":
+                    files["src/lib.rs"] = fixed + before
+                    files["src/checks.rs"] = "<<<<<<< HEAD\n=======\n>>>>>>> branch\n"
+                base = _make_git_repo(repo, files)
+                if label == "new in module":
+                    (repo / "src/checks.rs").write_text("#[test] fn check() { assert_eq!(crate::value(), 2); }")
+                (repo / "src/lib.rs").write_text(fixed + after)
+                result = lp.run_unified_proof(workspace=repo, base_commit=base, plan=plan, max_total_mutants=1)
+                self.assertEqual(result.framework_name, "cargo")
+                self.assertEqual(expected, result.verdict.status == "PASS", result.verdict)
+
     def test_issue_4612_08_unloadable_base_product_repair_proof_and_controls(self) -> None:
         """#4612-8: Unloadable-base product repair (merge conflict in amounts.py) + negative controls."""
         lp = importlib.import_module("autocode.loop")

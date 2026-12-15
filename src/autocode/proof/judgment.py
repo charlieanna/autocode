@@ -35,6 +35,7 @@ from .classify import (
     is_test_path,
     strip_test_parameters,
 )
+from .text_mutants import _rust_mask
 
 VerdictStatus = Literal["PASS", "FAIL", "UNVERIFIED", "DOCS_ONLY"]
 MutantOutcome = Literal["killed", "survived", "timeout", "not_run"]
@@ -1050,10 +1051,35 @@ def _test_support_only_files(
     return diff.test_files
 
 
+def _rust_test_items(text: str) -> list[str]:
+    """Keep exact test items, including helpers inside cfg(test) modules."""
+    raw = text.encode()
+    code = bytes(b if visible else 32 for b, visible in zip(raw, _rust_mask(raw), strict=True))
+    items: list[str] = []
+    end = 0
+    for attr in re.finditer(rb"#\s*\[\s*(?:cfg\s*\(\s*test\s*,?\s*\)|test)\s*\]", code):
+        if attr.start() < end:
+            continue
+        depth = 0
+        for end in range(attr.end(), len(code)):
+            if code[end] == ord("{"):
+                depth += 1
+            elif code[end] == ord("}"):
+                depth -= 1
+                if depth == 0:
+                    break
+            elif not depth and code[end] == ord(";"):
+                break
+        items.append(raw[attr.start() : end + 1].decode())
+    return items
+
+
 def _unloadable_base_repaired_tests(
     diff: DiffClassification,
     changes: Mapping[str, str],
     *,
+    effective_base_texts: Mapping[str, str] | None,
+    candidate_blobs: Mapping[str, bytes] | None,
     candidate_receipt: CommandReceipt | None,
     effective_base_receipt: CommandReceipt | None,
     candidate_with_base_tests_receipt: CommandReceipt | None,
@@ -1087,6 +1113,24 @@ def _unloadable_base_repaired_tests(
         or cb_res.collection_errors
     ):
         return [], []
+    # Replaying original test files leaves inline Rust tests in the candidate product.
+    # Only an unchanged original item can witness recovery of a previously broken build.
+    added_inline = False
+    for path in diff.product_files:
+        if not path.endswith(".rs"):
+            continue
+        base = (effective_base_texts or {}).get(path)
+        blob = (candidate_blobs or {}).get(path)
+        if (base is None and changes.get(path) != "added") or (blob is None and changes.get(path) != "deleted"):
+            return [], []
+        original = _rust_test_items(base or "")
+        current = _rust_test_items((blob or b"").decode(errors="replace"))
+        if original and original != current:
+            return [], []
+        # Cargo reports the crate root even for tests defined in a submodule.
+        # With new inline items, require an independent integration test as witness.
+        if current and not original:
+            added_inline = True
     eb_ran_failed = set(eb_res.failed) - set(eb_res.collection_errors)
     if not set(cb_res.failed) <= eb_ran_failed:
         return [], []
@@ -1095,7 +1139,8 @@ def _unloadable_base_repaired_tests(
     cb_newly_loaded = [
         tid
         for tid in sorted(cb_res.passed)
-        if tid not in eb_known_aliases
+        if (not added_inline or is_test_path(tid.partition("::")[0]))
+        and tid not in eb_known_aliases
         and not (_expand_python_aliases([tid]) & eb_known_aliases)
         and (tid in cand_passed_aliases or bool(_expand_python_aliases([tid]) & cand_passed_aliases))
     ]
@@ -1550,6 +1595,8 @@ def judge_proof(
         unloadable_repaired_all, unloadable_repaired_orig = _unloadable_base_repaired_tests(
             diff,
             changes,
+            effective_base_texts=effective_base_texts,
+            candidate_blobs=candidate_blobs,
             candidate_receipt=candidate_receipt,
             effective_base_receipt=effective_base_receipt,
             candidate_with_base_tests_receipt=candidate_with_base_tests_receipt,
