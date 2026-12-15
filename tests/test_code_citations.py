@@ -61,6 +61,40 @@ class Workspace(unittest.TestCase):
 
 
 class CodeCitationTests(Workspace):
+    def test_native_reads_wrapped_as_commands_keep_json_paths_and_require_success(self):
+        spaced = self.workspace / "pkg" / "with space.go"
+        spaced.write_text("package pkg")
+        for tool, key in (
+            ("Read", "file_path"),
+            ("read", "filePath"),
+            ("read_file", "path"),
+            ("NotebookRead", "notebook_path"),
+        ):
+            with self.subTest(tool=tool):
+                command = tool + " " + json.dumps({key: str(spaced), "offset": 1})
+                self.assertEqual(
+                    ["pkg/with space.go"],
+                    citations.read_targets(json.dumps(codex_command("ok", command)), self.workspace),
+                )
+                for code in (1, None, False):
+                    self.assertEqual(
+                        [], citations.read_targets(json.dumps(codex_command("bad", command, code=code)), self.workspace)
+                    )
+        outside = self.root / "outside.go"
+        outside.write_text("package other")
+        for command in (
+            'Read {"file_path": "app.py"} trailing',
+            'Glob {"file_path": "app.py"}',
+            'Read {"description": "app.py"}',
+            'Read {"file_path": "../outside.go"}',
+            'Read {"file_path": "app.py"',
+            """echo 'Read {"file_path": "app.py"}'""",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(
+                    [], citations.read_targets(json.dumps(codex_command("ignored", command)), self.workspace)
+                )
+
     def test_each_backend_native_and_shell_reads_count_and_listings_do_not(self):
         self.record(
             [
@@ -450,6 +484,25 @@ class RequirementsAcceptanceWiringTests(Workspace):
         ):
             autopilot.apply_planning(self.state, stage, value, record or {"output": "report.json"})
         return seen
+
+    def test_first_requirements_handoff_accepts_wrapped_reads_only_for_cited_files(self):
+        (self.workspace / "fee").mkdir()
+        paths = ["fee/fee_test.go", "fee/fee.go"]
+        for path in paths:
+            (self.workspace / path).write_text("package fee\n" * 13)
+        rows = [
+            codex_command(str(i), "Read " + json.dumps({"file_path": str(self.workspace / path)}))
+            for i, path in enumerate(paths)
+        ]
+        record = self.record(rows, engine="opencode", provider="gocode")
+        self.state["stages"].clear()
+
+        def verify(state, check):
+            check(state, ["fee/fee_test.go:5", "fee/fee_test.go:13", "fee/fee.go:5"], "source_refs")
+            with self.assertRaisesRegex(ValueError, "never read: app.py"):
+                check(state, ["app.py:1"], "source_refs")
+
+        self.accept("requirements_gather", {"summary": "Check fees", "open_questions": []}, record, verify=verify)
 
     def test_requirements_checks_are_bound_to_what_requirements_read(self):
         self.record([codex_command("x", "cat app.py", "one\n")])
