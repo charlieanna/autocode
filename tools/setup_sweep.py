@@ -42,6 +42,7 @@ imports it.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import importlib
 import importlib.abc
@@ -517,6 +518,32 @@ def _candidate_product_files(
     return ordered
 
 
+@contextlib.contextmanager
+def _bounded_python_mutant_memory(*, enabled: bool) -> Any:
+    """Cap Linux virtual memory (3 GiB soft RLIMIT_AS) around Python mutant runs so runaway loops raise MemoryError instead of OOM-killing CI runners."""
+    if not enabled or sys.platform != "linux":
+        yield
+        return
+    try:
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+        cap = 3 * 1024 * 1024 * 1024
+        if hard != resource.RLIM_INFINITY and hard > 0:
+            cap = min(cap, hard)
+        if soft == resource.RLIM_INFINITY or soft > cap:
+            resource.setrlimit(resource.RLIMIT_AS, (cap, hard))
+        changed = True
+    except (ImportError, OSError, ValueError):
+        changed = False
+    try:
+        yield
+    finally:
+        if changed:
+            with contextlib.suppress(OSError, ValueError):
+                resource.setrlimit(resource.RLIMIT_AS, (soft, hard))
+
+
 def _sample_mutations(
     framework,
     narrowed: str | None,
@@ -598,7 +625,7 @@ def _sample_mutations(
 
     mutant_dir = folder / "mutation"
     mutant_dir.mkdir(parents=True, exist_ok=True)
-    per_mutant_timeout = min(timeout, max(30, int(max(3.0, float(targeted_seconds or 10.0)) * 10)))
+    per_mutant_timeout = min(timeout, max(8, int(max(1.0, float(targeted_seconds or 5.0)) * 6)))
     run_cmd = prepare_cmd(narrowed)
     seen_files: list[str] = []
 
@@ -641,9 +668,10 @@ def _sample_mutations(
                 )
                 unparsed = mc._did_not_parse(parse_receipt)
             if not unparsed:
-                receipt = modules.verify.run_suite(
-                    framework, run_cmd, root, mutant_dir, f"mutant-{index:02d}", timeout=per_mutant_timeout
-                )
+                with _bounded_python_mutant_memory(enabled=is_python):
+                    receipt = modules.verify.run_suite(
+                        framework, run_cmd, root, mutant_dir, f"mutant-{index:02d}", timeout=per_mutant_timeout
+                    )
         finally:
             target.write_bytes(source)
             os.utime(target, ns=(times.st_atime_ns, mc._later(target) if forward else times.st_mtime_ns))

@@ -488,6 +488,22 @@ class Gate1CandidateHarnessTests(unittest.TestCase):
         self.assertTrue(any("killed_mutant_repos" in msg for msg in bad["regressions"]))
         self.assertTrue(any("r1: mutation regressed" in msg for msg in bad["regressions"]))
 
+    def test_bounded_python_mutant_memory_sets_and_restores_linux_rlimit_as(self):
+        import resource
+
+        calls = []
+        orig = (resource.RLIM_INFINITY, resource.RLIM_INFINITY)
+        with (
+            unittest.mock.patch.object(setup_sweep.sys, "platform", "linux"),
+            unittest.mock.patch.object(resource, "getrlimit", return_value=orig),
+            unittest.mock.patch.object(resource, "setrlimit", side_effect=lambda k, v: calls.append((k, v))),
+        ):
+            with setup_sweep._bounded_python_mutant_memory(enabled=True):
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0], (resource.RLIMIT_AS, (3 * 1024**3, resource.RLIM_INFINITY)))
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[1], (resource.RLIMIT_AS, orig))
+
 
 if __name__ == "__main__":
     unittest.main()
