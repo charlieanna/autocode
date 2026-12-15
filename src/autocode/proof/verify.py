@@ -584,6 +584,7 @@ def run_command(
     *,
     timeout: int | float = 120,
     env: Mapping[str, str] | None = None,
+    merge_stderr: bool = False,
 ) -> dict[str, Any]:
     """Run a shell command in ``cwd``, writing combined output to ``log_path`` and returning a receipt."""
     log = Path(log_path)
@@ -621,7 +622,7 @@ def run_command(
             cwd=str(cwd),
             env=_clean_env(env, cwd=cwd),
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE,
             start_new_session=True,
         )
         if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
@@ -651,7 +652,7 @@ def run_command(
                 with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                     proc.wait(timeout=1.0)
                 raw_out, raw_err = b"", b""
-        output = raw_out.decode("utf-8", "replace") + raw_err.decode("utf-8", "replace")
+        output = raw_out.decode("utf-8", "replace") + (raw_err or b"").decode("utf-8", "replace")
     except OSError as exc:
         error_msg = str(exc)
     finally:
@@ -1269,7 +1270,7 @@ def parse_cargo_output(output: str) -> dict[str, Any] | None:
         m = _CARGO_ROW_RE.match(line.strip())
         if not m:
             continue
-        name, status = m.group(1).strip(), m.group(2)
+        name, status = m.group(1).strip().removesuffix(" - should panic"), m.group(2)
         # trybuild reports Rust file paths inside the enclosing libtest case.
         # These subprocess rows cannot be selected by the outer harness.
         if "/" in name and " - " not in name:
@@ -1478,7 +1479,8 @@ def run_suite(
     if sidecar is not None:
         sidecar.unlink(missing_ok=True)
 
-    receipt = run_command(exec_cmd, root, log_path, timeout=timeout)
+    # Cargo writes target headings to stderr and their test results to stdout.
+    receipt = run_command(exec_cmd, root, log_path, timeout=timeout, merge_stderr=framework.name == "cargo")
     raw_output = log_path.read_text(encoding="utf-8", errors="replace")
 
     results: dict[str, Any] | None = None

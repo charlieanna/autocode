@@ -1385,6 +1385,39 @@ class AuditFindings6To9Tests(unittest.TestCase):
             tree = v.make_tree(repo, sha, root / "changed", dependencies_from=repo)
             self.assertFalse((tree / "pkg/built.py").exists())
 
+    def test_cargo_keeps_target_headings_in_order_and_uses_selectable_names(self) -> None:
+        proof = _proof()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            command = shlex.join(
+                [
+                    sys.executable,
+                    "-u",
+                    "-c",
+                    "import sys; "
+                    "print('Running unittests src/lib.rs (target/lib)', file=sys.stderr); "
+                    "print('test module::rejects - should panic ... ok'); "
+                    "print('Running tests/integration.rs (target/integration)', file=sys.stderr); "
+                    "print('test module::rejects ... ok'); "
+                    "print('Doc-tests sample', file=sys.stderr); "
+                    "print('test src/lib.rs - (line 7) ... ok')",
+                ]
+            )
+            receipt = proof.verify.run_suite(proof.verify.Framework("cargo", command), command, root, root, "cargo")
+        self.assertEqual(0, receipt["exit_code"])
+        self.assertEqual(
+            [
+                "Doc-tests sample::src/lib.rs - (line 7)",
+                "src/lib.rs::module::rejects",
+                "tests/integration.rs::module::rejects",
+            ],
+            receipt["results"]["passed"],
+        )
+        self.assertEqual(
+            "cargo test -- --exact module::rejects",
+            proof.proof_stability.narrow("cargo", "cargo test", [receipt["results"]["passed"][1]]),
+        )
+
     def test_nested_runners_keep_imports_coverage_and_errors_separate(self) -> None:
         from unittest.mock import patch
 
