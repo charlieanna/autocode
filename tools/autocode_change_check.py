@@ -569,7 +569,9 @@ def check(
         with contextlib.ExitStack() as replay_stack:
             if not changes and staged_only:
                 try:
-                    replay_ws = replay_stack.enter_context(verify_plan.staged_worktree(workspace))
+                    replay_ws = replay_stack.enter_context(
+                        verify_plan.staged_worktree(workspace, base_commit=base_commit)
+                    )
                 except ValueError as error:
                     raise CheckError(str(error)) from None
             else:
@@ -675,6 +677,8 @@ def check(
                             result,
                             plan_ctx["guards"],
                             suppress_suite_fallback=bool(all_guard_cmds),
+                            framework=framework.name if framework else None,
+                            guard_cases=plan_ctx.get("guard_cases"),
                         )
                         if all_guard_cmds:
                             cmd_preserved, cmd_missing = verify_plan.run_guard_commands(

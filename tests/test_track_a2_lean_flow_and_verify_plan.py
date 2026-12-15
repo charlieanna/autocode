@@ -1716,6 +1716,206 @@ class VerifyPlanAndFileTypeTests(unittest.TestCase):
         self.assertGreaterEqual(rep_bad["defects"], 1)
         self.assertEqual([], rep_bad["unverified"])
 
+    def test_issue_4612_git_guard_preserves_approved_base_after_commit(self):
+        """#4612-1 (Track A): git diff --exit-code HEAD -- protected.py must compare against approved base A even after committing at B."""
+        repo = self.tmp / "git-guard-committed-repo"
+        repo.mkdir()
+        (repo / "protected.py").write_text("SECRET = 1\n", encoding="utf-8")
+        (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+        _git(repo, "init", "-q")
+        _git(repo, "add", ".")
+        _git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "base-A")
+        base_a = _git(repo, "rev-parse", "HEAD").strip()
+
+        contract = fixture_body()
+        contract["intended_outcome"] = "Update app.py without modifying protected.py."
+        contract["acceptance_criteria"] = [
+            {
+                "id": "AC1",
+                "criterion": "protected.py matches approved base",
+                "verification_method": "guard: run `git diff --exit-code HEAD -- protected.py`",
+                "human_review": False,
+            }
+        ]
+        contract["milestones"][0]["acceptance_criteria"] = ["AC1"]
+        contract["milestones"][0]["affected_paths"] = ["app.py"]
+        if isinstance(contract.get("initial_task"), dict):
+            contract["initial_task"]["affected_paths"] = ["app.py"]
+        run_dir = self.tmp / "git-guard-committed-run"
+        _make_approved_run(run_dir, contract, workspace=repo, approved=True, base_commit=base_a, origin="user_cli_edit")
+
+        # 1. Uncommitted edit to protected.py must fail guard.
+        (repo / "protected.py").write_text("SECRET = 2\n", encoding="utf-8")
+        code_uncommitted, out_uncommitted, _ = _run_verify_cli(repo, "--plan", str(run_dir), "--no-review", "--json")
+        rep_uncommitted = json.loads(out_uncommitted)
+        self.assertEqual(1, code_uncommitted, rep_uncommitted)
+        self.assertGreaterEqual(rep_uncommitted["defects"], 1)
+
+        # 2. Commit the EXACT same breaking bytes at B -> verify --plan against A MUST STILL FAIL!
+        _git(repo, "add", "protected.py")
+        _git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "commit-B")
+        code_committed, out_committed, _ = _run_verify_cli(repo, "--plan", str(run_dir), "--no-review", "--json")
+        rep_committed = json.loads(out_committed)
+        self.assertEqual(1, code_committed, rep_committed)
+        self.assertGreaterEqual(rep_committed["defects"], 1)
+
+        # 3. Positive control: restore protected.py to A and commit only app.py edit at C -> MUST PASS!
+        (repo / "protected.py").write_text("SECRET = 1\n", encoding="utf-8")
+        (repo / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+        _git(repo, "add", "protected.py", "app.py")
+        _git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "commit-C")
+        code_ok, out_ok, _ = _run_verify_cli(repo, "--plan", str(run_dir), "--no-review", "--json")
+        rep_ok = json.loads(out_ok)
+        self.assertEqual(0, code_ok, rep_ok)
+        self.assertEqual(0, rep_ok["defects"], rep_ok)
+
+    def test_issue_4612_named_guards_enforce_node_titles_and_rust_selectors(self):
+        """#4612-2 (Track A): free-text Node titles and Rust native selectors must be extracted and enforced."""
+        # 1. Rust selector extraction & matching (never silently dropped to empty guards!).
+        rust_body = fixture_body()
+        rust_body["acceptance_criteria"] = [
+            {
+                "id": "AC1",
+                "criterion": "Exact multiple page count preserved",
+                "verification_method": "guard: tests::exact_multiple",
+                "human_review": False,
+            }
+        ]
+        _criteria, rust_guards, rust_cmds, rust_guard_only = verify_plan._extract_criteria(rust_body)
+        self.assertTrue(rust_guard_only)
+        self.assertEqual((), rust_cmds)
+        self.assertEqual(("tests::exact_multiple",), rust_guards)
+
+        base_cargo = {
+            "receipt": {
+                "exit_code": 0,
+                "results": {"passed": ["tests/pager.rs::tests::unrelated"], "complete": True},
+            }
+        }
+        cand_cargo = {
+            "checks": {
+                "suite_on_candidate": {
+                    "exit_code": 0,
+                    "results": {"passed": ["tests/pager.rs::tests::unrelated"], "complete": True},
+                }
+            }
+        }
+        preserved_miss, missing_miss = verify_plan.check_guards(base_cargo, cand_cargo, rust_guards, framework="cargo")
+        self.assertEqual([], preserved_miss)
+        self.assertEqual(1, len(missing_miss))
+        self.assertIn("tests::exact_multiple", missing_miss[0])
+
+        base_cargo_ok = {
+            "receipt": {
+                "exit_code": 0,
+                "results": {"passed": ["tests/pager.rs::tests::exact_multiple"], "complete": True},
+            }
+        }
+        cand_cargo_ok = {
+            "checks": {
+                "suite_on_candidate": {
+                    "exit_code": 0,
+                    "results": {"passed": ["tests/pager.rs::tests::exact_multiple"], "complete": True},
+                }
+            }
+        }
+        preserved_ok, missing_ok = verify_plan.check_guards(
+            base_cargo_ok, cand_cargo_ok, rust_guards, framework="cargo"
+        )
+        self.assertEqual([], missing_ok)
+        self.assertEqual(["tests/pager.rs::tests::exact_multiple"], preserved_ok)
+
+        # 2. End-to-end Node suite with only 'unrelated example' MUST FAIL guard: counts a partial last page!
+        if shutil.which("node"):
+            node_repo = self.tmp / "node-named-guard-repo"
+            (node_repo / "test").mkdir(parents=True)
+            (node_repo / "package.json").write_text(
+                '{"name": "pager", "private": true, "scripts": {"test": "node --test test/*.test.js"}}\n',
+                encoding="utf-8",
+            )
+            (node_repo / "pager.js").write_text("exports.pages = (n, size) => Math.ceil(n / size);\n", encoding="utf-8")
+            (node_repo / "test" / "pager.test.js").write_text(
+                "const test = require('node:test');\n"
+                "const assert = require('node:assert');\n"
+                "test('unrelated example', () => { assert.strictEqual(1, 1); });\n",
+                encoding="utf-8",
+            )
+            _git(node_repo, "init", "-q")
+            _git(node_repo, "add", ".")
+            _git(node_repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "base")
+            node_base = _git(node_repo, "rev-parse", "HEAD").strip()
+
+            node_contract = fixture_body()
+            node_contract["intended_outcome"] = "Refactor pager without changing behavior."
+            node_contract["acceptance_criteria"] = [
+                {
+                    "id": "AC1",
+                    "criterion": "Partial last page count preserved",
+                    "verification_method": "guard: counts a partial last page",
+                    "human_review": False,
+                }
+            ]
+            node_contract["milestones"][0]["acceptance_criteria"] = ["AC1"]
+            node_contract["milestones"][0]["affected_paths"] = ["pager.js"]
+            if isinstance(node_contract.get("initial_task"), dict):
+                node_contract["initial_task"]["affected_paths"] = ["pager.js"]
+            node_run = self.tmp / "node-named-guard-run"
+            _make_approved_run(
+                node_run,
+                node_contract,
+                workspace=node_repo,
+                approved=True,
+                base_commit=node_base,
+                origin="user_cli_edit",
+            )
+
+            # Refactor pager.js -> missing guard MUST FAIL!
+            (node_repo / "pager.js").write_text(
+                "exports.pages = (n, size) => Math.floor((n + size - 1) / size);\n", encoding="utf-8"
+            )
+            code_miss, out_miss, _ = _run_verify_cli(node_repo, "--plan", str(node_run), "--no-review", "--json")
+            rep_miss = json.loads(out_miss)
+            self.assertEqual(1, code_miss, rep_miss)
+            self.assertGreaterEqual(rep_miss["defects"], 1, rep_miss)
+            self.assertTrue(
+                any("counts a partial last page" in msg for msg in rep_miss["other_failures"]),
+                rep_miss,
+            )
+
+            # Positive control: when 'counts a partial last page' actually exists on base and candidate -> PASSES!
+            (node_repo / "pager.js").write_text("exports.pages = (n, size) => Math.ceil(n / size);\n", encoding="utf-8")
+            (node_repo / "test" / "pager.test.js").write_text(
+                "const test = require('node:test');\n"
+                "const assert = require('node:assert');\n"
+                "const { pages } = require('../pager');\n"
+                "test('unrelated example', () => { assert.strictEqual(1, 1); });\n"
+                "test('counts a partial last page', () => { assert.strictEqual(pages(5, 2), 3); });\n",
+                encoding="utf-8",
+            )
+            _git(node_repo, "add", ".")
+            _git(node_repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "with-guard")
+            node_base2 = _git(node_repo, "rev-parse", "HEAD").strip()
+            node_run2 = self.tmp / "node-named-guard-run2"
+            _make_approved_run(
+                node_run2,
+                node_contract,
+                workspace=node_repo,
+                approved=True,
+                base_commit=node_base2,
+                origin="user_cli_edit",
+            )
+            (node_repo / "pager.js").write_text(
+                "exports.pages = (n, size) => Math.floor((n + size - 1) / size);\n", encoding="utf-8"
+            )
+            code_pass, out_pass, _ = _run_verify_cli(node_repo, "--plan", str(node_run2), "--no-review", "--json")
+            rep_pass = json.loads(out_pass)
+            self.assertEqual(0, code_pass, rep_pass)
+            self.assertEqual(0, rep_pass["defects"], rep_pass)
+            self.assertTrue(
+                any("counts a partial last page" in tid for tid in rep_pass.get("preserved_by") or ()),
+                rep_pass,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

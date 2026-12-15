@@ -96,7 +96,13 @@ def _extract_criteria(body: dict[str, Any]) -> tuple[list[dict[str, Any]], tuple
                 guard_commands.append(command_guard)
             else:
                 rest = method[len(test_cases.GUARD_MARK) :].strip()
-                declared = test_cases.declared_test_name(rest) or test_cases._named_test(rest)
+                declared = (
+                    test_cases.declared_test_name(rest)
+                    or test_cases._named_test(rest)
+                    or test_cases.native_test_name(rest)
+                    or rest
+                    or str(row.get("id") or method)
+                )
                 if declared:
                     guards.append(declared)
         else:
@@ -203,6 +209,7 @@ def _from_run_state(state_path: Path) -> dict[str, Any]:
         raise ValueError(f"approved plan in {state_path.parent} has no contract body")
     entries = superseded_tests.approved(run_state, retired=True)
     criteria, guards, guard_commands, guard_only = _extract_criteria(body)
+    guard_cases = [case for case in test_cases.plan_cases(body) if case.get("kind") == "preserve"]
     outcome = str(body.get("intended_outcome") or "").strip()
     exclusions = [str(item).strip() for item in (body.get("scope_exclusions") or []) if str(item).strip()]
     base_commit = state.get("base_commit")
@@ -217,6 +224,7 @@ def _from_run_state(state_path: Path) -> dict[str, Any]:
         "superseded": entries,
         "replaced": _replaced_matcher(entries),
         "guards": guards,
+        "guard_cases": guard_cases,
         "guard_commands": guard_commands,
         "guard_only": guard_only,
         "base_commit": base_commit if isinstance(base_commit, str) and base_commit.strip() else None,
@@ -662,12 +670,12 @@ def _sync_candidate_worktree(
 
 
 @contextlib.contextmanager
-def staged_worktree(workspace: Path) -> Iterator[Path]:
+def staged_worktree(workspace: Path, *, base_commit: str = "HEAD") -> Iterator[Path]:
     """Yield an isolated detached Git worktree whose index and disk materialize ``workspace``'s filtered staged index."""
     with tempfile.TemporaryDirectory(prefix="autocode-staged-replay-") as td:
         staged_wt = Path(td) / "staged"
         added = subprocess.run(
-            ["git", "worktree", "add", "--detach", "--quiet", str(staged_wt), "HEAD"],
+            ["git", "worktree", "add", "--detach", "--quiet", str(staged_wt), base_commit],
             cwd=workspace,
             capture_output=True,
             text=True,
@@ -759,7 +767,7 @@ def run_guard_commands(
                     )
                 return [], missing
             added_cand = subprocess.run(
-                ["git", "worktree", "add", "--detach", "--quiet", str(cand_wt), "HEAD"],
+                ["git", "worktree", "add", "--detach", "--quiet", str(cand_wt), base_commit],
                 cwd=workspace,
                 capture_output=True,
                 text=True,
@@ -835,6 +843,64 @@ def run_guard_commands(
     return preserved, missing
 
 
+def _infer_guard_framework(test_ids: Sequence[str]) -> str | None:
+    for tid in test_ids:
+        if ".rs::" in tid or tid.startswith("Doc-tests "):
+            return "cargo"
+        if any(ext in tid for ext in (".js::", ".jsx::", ".mjs::", ".cjs::", ".ts::", ".tsx::")):
+            return "node"
+        if ".rb::" in tid:
+            return "rspec"
+    return None
+
+
+def _guard_case_entries(
+    guards: tuple[str, ...], guard_cases: Sequence[dict[str, Any]] | None
+) -> list[tuple[str, dict[str, Any]]]:
+    entries: list[tuple[str, dict[str, Any]]] = []
+    if guard_cases:
+        for idx, case in enumerate(guard_cases):
+            label = str(
+                case.get("test_name") or case.get("native_name") or case.get("title") or case.get("id") or f"G{idx + 1}"
+            )
+            entries.append((label, dict(case)))
+        covered = {label for label, _ in entries}
+        for idx, guard_name in enumerate(guards):
+            if guard_name in covered:
+                continue
+            declared = test_cases.declared_test_name(guard_name) or test_cases._named_test(guard_name)
+            native = None if declared else test_cases.native_test_name(guard_name)
+            entries.append(
+                (
+                    guard_name,
+                    {
+                        "id": f"guard_{idx + 1}",
+                        "kind": "preserve",
+                        **({"test_name": declared} if declared else {}),
+                        **({"native_name": native} if native else {}),
+                        **({"title": guard_name} if guard_name and not declared else {}),
+                    },
+                )
+            )
+        return entries
+    for idx, guard_name in enumerate(guards):
+        declared = test_cases.declared_test_name(guard_name) or test_cases._named_test(guard_name)
+        native = None if declared else test_cases.native_test_name(guard_name)
+        entries.append(
+            (
+                guard_name,
+                {
+                    "id": f"guard_{idx + 1}",
+                    "kind": "preserve",
+                    **({"test_name": declared} if declared else {}),
+                    **({"native_name": native} if native else {}),
+                    **({"title": guard_name} if guard_name and not declared else {}),
+                },
+            )
+        )
+    return entries
+
+
 def check_guards(
     base_suite: dict | None,
     result: dict,
@@ -842,6 +908,8 @@ def check_guards(
     *,
     suppress_suite_fallback: bool = False,
     plan_guard_command: str | None = None,
+    framework: Any = None,
+    guard_cases: Sequence[dict[str, Any]] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Return ``(preserved_tests, missing_guard_failures)`` for a plan's ``guard:`` criteria."""
     checks = result.get("checks") or {}
@@ -852,14 +920,26 @@ def check_guards(
     pass_to_pass = sorted(base_passed & cand_passed)
     if not pass_to_pass:
         pass_to_pass = list(result.get("suite_pass_to_pass") or [])
+    fw_name = getattr(framework, "name", framework) if framework is not None else _infer_guard_framework(pass_to_pass)
     missing: list[str] = []
     matched: list[str] = []
-    for guard_name in guards:
-        hits = [test_id for test_id in pass_to_pass if superseded_tests._names_the_test(test_id, guard_name)]
+    entries = _guard_case_entries(guards, guard_cases)
+    bound_cases = (
+        test_cases.titled(test_cases.bound([case for _, case in entries], fw_name), fw_name, pass_to_pass)
+        if entries
+        else []
+    )
+    for (label, _raw_case), bound_case in zip(entries, bound_cases, strict=True):
+        hits: list[str] = []
+        bound_name = bound_case.get("test_name")
+        if bound_name:
+            hits = list(test_cases.match_cases([bound_case], pass_to_pass, framework=fw_name).get(bound_case["id"], ()))
+            if not hits:
+                hits = [test_id for test_id in pass_to_pass if superseded_tests._names_the_test(test_id, bound_name)]
         if hits:
             matched.extend(hits)
         else:
-            missing.append(f"Approved guard test did not pass on both base and candidate: {guard_name}")
+            missing.append(f"Approved guard test did not pass on both base and candidate: {label}")
     if plan_guard_command:
         base_rc = base_receipt.get("exit_code")
         cand_rc = cand_receipt.get("exit_code")
@@ -867,13 +947,16 @@ def check_guards(
             missing.append(f"Approved guard command failed on candidate (exit {cand_rc}): {plan_guard_command}")
         elif base_rc != 0:
             missing.append(f"Approved guard command did not pass on base (exit {base_rc}): {plan_guard_command}")
-    if suppress_suite_fallback and not guards:
+    has_named_guards = bool(entries)
+    if suppress_suite_fallback and not has_named_guards:
         preserved: list[str] = []
+    elif has_named_guards:
+        preserved = sorted(dict.fromkeys(matched))
     else:
-        preserved = sorted(dict.fromkeys(matched or pass_to_pass))
+        preserved = sorted(dict.fromkeys(pass_to_pass))
     if (
         not preserved
-        and not guards
+        and not has_named_guards
         and not suppress_suite_fallback
         and base_receipt.get("exit_code") == 0
         and cand_receipt.get("exit_code") == 0
