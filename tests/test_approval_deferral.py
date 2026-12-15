@@ -108,14 +108,17 @@ class DeferredApprovalRestarts(unittest.TestCase):
         )
 
     def test_a_restart_because_the_source_moved_keeps_spent_review_allowance_under_hard_cap(self):
-        # Track A1: automatic source-change restarts inside the same human turn must never
-        # silently renew a spent planning review allowance without explicit human input.
+        # Track A1 (#4612-11): automatic source-change restarts inside the same human turn must never
+        # silently renew a spent planning review allowance without explicit human input, and must pause
+        # cleanly as PAUSED_APPROVAL_DEFERRED instead of crashing into PAUSED_PLANNING_BUDGET.
         self.small_brief_review_spent()
         with patch.object(human, "_decision", return_value=("defer", human.SOURCE_MOVED)):
             ask_for_approval(self.state, self.run_dir)
-        self.assertEqual(("RUNNING", "review_plan"), (self.state["status"], self.state["next_stage"]))
+        self.assertEqual(("PAUSED_APPROVAL_DEFERRED", "review_plan"), (self.state["status"], self.state["next_stage"]))
+        self.assertNotIn("--planning-review-call-limit", self.state.get("stop_reason") or "")
         planning = self.state["planning"]
         self.assertEqual(2, planning["plan_review_calls"])
+        self.assertIsNone(planning.get("final_token"))
         self.assertNotIn("source_change_renewal", planning)
         self.assertEqual((2, "runner_default"), (planning["review_call_limit"], planning["review_call_limit_origin"]))
         self.assertTrue(self.state["planning_history"][-1]["source_change_restart"])

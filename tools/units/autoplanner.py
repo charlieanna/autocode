@@ -1031,6 +1031,13 @@ def charge(state: RunState, stage, record=None, workspace=None):
             planning["recovery_review_calls_used"] = planning.get("recovery_review_calls_used", 0) + 1
             planning["plan_review_calls"] += 1
             return
+        if planning.get("source_change_exhausted"):
+            raise s.Paused(
+                "PAUSED_APPROVAL_DEFERRED",
+                f"The checkout changed after the plan used its review allowance ({planning['plan_review_calls']}/{limit} calls), "
+                "so the previous review is stale and no approval is implied. "
+                "Inspect the workspace changes or provide direction with --feedback TEXT to review against the current checkout.",
+            )
         raise s.Paused(
             "PAUSED_PLANNING_BUDGET",
             f"{planning['plan_review_calls']}/{limit} plan-review calls used. "

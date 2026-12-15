@@ -490,6 +490,61 @@ class HardPlanningCapTests(unittest.TestCase):
         self.assertEqual(0, planning_cycle.remaining_reviews(state, state["planning"]))
         self.assertNotIn("source_change_renewal", state["planning"])
 
+    def test_issue_4612_default_planning_budget_recovery_does_not_extend_default_cap(self):
+        """#4612-10: Default planning_review_call_limit (2) must NOT extend to 4 on accepted revision evidence."""
+        import autocode_budget_recovery as budget_recovery
+
+        from tests.test_budget_recovery import NOW, planning_fixture
+
+        state = planning_fixture()
+        self.assertFalse(budget_recovery.recover(state, kind=budget_recovery.PLANNING_KIND, now=NOW))
+        self.assertNotIn("review_call_limit", state["planning"])
+        self.assertEqual(2, state["planning"]["plan_review_calls"])
+        # Explicit user limits remain honored when set directly.
+        explicit_state = _make_state(self.workspace, review_calls=2, review_limit=4)
+        explicit_state["planning"]["review_call_limit_origin"] = "user_explicit"
+        self.assertEqual(2, planning_cycle.remaining_reviews(explicit_state, explicit_state["planning"]))
+
+    def test_issue_4612_source_change_restart_at_exhausted_cap_pauses_deferred_without_machinery_flags(self):
+        """#4612-11: Source change at 2/2 used pauses PAUSED_APPROVAL_DEFERRED with no --planning-review-call-limit instructions, keeps charges, and never approves stale plan."""
+        import autocode_run_records as run_records
+
+        state = _make_state(self.workspace, review_calls=2, review_limit=2)
+        state["turns"] = [{"event_id": "ev-1"}]
+        state["planning"]["turn_event_id"] = "ev-1"
+        contract = {"task_id": "track-a1-test", "revision": 1, "body": _sample_contract([])}
+        contract.update(hash=util.digest(contract), approval_status="draft")
+        state["goal_contract"] = contract
+        state["planning"]["final_token"] = goals.token(contract)
+
+        # Trigger SOURCE_MOVED through normalize_human_boundary (real deferral boundary!).
+        human.queue(
+            state,
+            "goal_approval",
+            {"stage": "finalize_plan"},
+            status="AWAITING_GOAL_APPROVAL",
+            next_stage="plan_task",
+        )
+        with mock.patch.object(human, "_decision", return_value=("defer", human.SOURCE_MOVED)):
+            run_records.normalize_human_boundary(state, self.run_dir)
+
+        self.assertEqual("PAUSED_APPROVAL_DEFERRED", state["status"])
+        self.assertNotIn("--planning-review-call-limit", state.get("stop_reason") or "")
+        self.assertEqual(2, state["planning"]["plan_review_calls"])
+        self.assertEqual(2, state["planning"]["review_call_limit"])
+        self.assertIsNone(state["planning"].get("final_token"))
+        self.assertFalse(goals.approved(state))
+
+        # Attempting review admission directly at the exhausted cap must ALSO raise PAUSED_APPROVAL_DEFERRED
+        # without internal flag instructions, without resetting charges, and without approving a stale plan.
+        with self.assertRaises(util.Paused) as raised:
+            planning_unit.charge(state, state["next_stage"])
+        self.assertEqual("PAUSED_APPROVAL_DEFERRED", raised.exception.status)
+        self.assertNotIn("--planning-review-call-limit", str(raised.exception))
+        self.assertEqual(2, state["planning"]["plan_review_calls"])
+        self.assertIsNone(state["planning"].get("final_token"))
+        self.assertFalse(goals.approved(state))
+
 
 class _FakeFacade(SimpleNamespace):
     CONFIGURED = True

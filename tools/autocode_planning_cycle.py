@@ -22,11 +22,13 @@ try:
     from . import autocode_plan_defects as plan_defects
     from . import autocode_plan_revision_scope as revision_scope
     from . import autocode_roles as role_names
+    from . import autocode_run_status as run_status
     from . import autocode_stage_gate as stage_gate
 except ImportError:
     import autocode_plan_defects as plan_defects
     import autocode_plan_revision_scope as revision_scope
     import autocode_roles as role_names
+    import autocode_run_status as run_status
     import autocode_stage_gate as stage_gate
 
 
@@ -259,6 +261,13 @@ def new_cycle(state: RunState, *, new_turn=False):
     saved_review_limit = state.get("settings", {}).get("planning_review_call_limit")
     if type(saved_review_limit) is int and saved_review_limit == 0:
         state["planning"].update(review_call_limit=0, review_call_limit_origin="user_explicit")
+    if (
+        archived
+        and not new_turn
+        and archived.get("source_change_restart")
+        and remaining_reviews(state, state["planning"]) == 0
+    ):
+        state["planning"]["source_change_exhausted"] = True
     # The first legacy correction draft must also be distinguishable from a
     # later machine-only restart in the same clarification episode.
     state["planning"]["inputs"] = planning_inputs(state)
@@ -299,6 +308,22 @@ def start(state: RunState):
     state.pop(human.PUBLIC, None)
     state.pop("user_request", None)
     next_stage = "plan_review" if role_names.planning_flow(state) == "v2" else "review_plan"
+    if planning.get("source_change_exhausted") and remaining_reviews(state, planning) == 0:
+        # Track A1 (#4612-11): Source changed after the review cap was exhausted. Never reset charges,
+        # never approve a stale plan, and never tell the person to pass internal budget flags.
+        state.pop("displayed_goal", None)
+        limit = review_limit(state, planning)
+        used = planning.get("plan_review_calls", 0)
+        run_status.pause(
+            state,
+            "PAUSED_APPROVAL_DEFERRED",
+            f"The checkout changed after the plan used its review allowance ({used}/{limit} calls), "
+            "so the previous review is stale and no approval is implied. "
+            "Inspect the workspace changes or provide direction with --feedback TEXT to review against the current checkout.",
+            next_stage=next_stage,
+            pending_questions=[],
+        )
+        return
     if next_stage == "review_plan" and planning.get("inherited_review"):
         remaining = remaining_reviews(state, planning)
         if remaining is not None and remaining <= 1:

@@ -16,7 +16,7 @@ import datetime as dt
 import hashlib
 import json
 import math
-from typing import TYPE_CHECKING, Any, TypeGuard, cast
+from typing import TYPE_CHECKING, Any, TypeGuard
 
 if TYPE_CHECKING:
     from .autocode_run_state import RunState
@@ -73,159 +73,6 @@ def _fingerprint(value):
         return hashlib.sha256(json.dumps(normalize(value), sort_keys=True, allow_nan=False).encode()).hexdigest()
     except (TypeError, ValueError, RecursionError):
         return None
-
-
-def _planning_evidence(state: RunState, planning, stages, clock):
-    # A completed revision, not an attempted review or a self-reported resolution,
-    # is the only additional authority. Independent final review still must run.
-    if (
-        state["settings"].get("joint_planning") is not True
-        or state.get("next_stage") != "finalize_plan"
-        or planning.get("final_token")
-        or planning.get("recovery_review_grants", []) != []
-        or type(planning.get("recovery_review_calls_used", 0)) is not int
-        or planning.get("recovery_review_calls_used", 0) != 0
-        or any(row.get("count") != 0 for row in state.get("failure_history", {}).values())
-    ):
-        return None
-    for name in ("consecutive_timeouts", "consecutive_timeout_recoveries", "automatic_recoveries_since_resume"):
-        if type(state.get(name, 0)) is not int or state.get(name, 0) != 0:
-            return None
-    attempts = [(index, row) for index, row in enumerate(stages) if not row.get("runner_owned")]
-    if not attempts or any(
-        type(row.get("exit_code")) is not int
-        or row["exit_code"] != 0
-        or any(
-            row.get(flag)
-            for flag in (
-                "timed_out",
-                "rejected",
-                "abandoned",
-                "report_only",
-                "dry_run",
-                "automatic_recovery",
-                "planning_recovery_grant",
-                "failure_key",
-                "cleanup_error",
-            )
-        )
-        for _, row in attempts
-    ):
-        return None
-    reports = planning.get("reports")
-    history: Any = state.get("planning_history", [])
-    if not isinstance(reports, dict) or not isinstance(history, list):
-        return None
-    bound = {}
-    for name in ("draft_plan", "review_plan", "revise_plan"):
-        entry = reports.get(name)
-        if (
-            not isinstance(entry, dict)
-            or not isinstance(entry.get("report"), dict)
-            or not isinstance(entry.get("output"), str)
-            or not entry["output"]
-        ):
-            return None
-        matches = [
-            (index, row) for index, row in attempts if row.get("stage") == name and row.get("output") == entry["output"]
-        ]
-        if len(matches) != 1:
-            return None
-        bound[name] = matches[0]
-        for cycle in history:
-            if not isinstance(cycle, dict) or not isinstance(cycle.get("reports"), dict):
-                return None
-            if (
-                cycle.get("recovery_review_grants", []) != []
-                or type(cycle.get("recovery_review_calls_used", 0)) is not int
-                or cycle.get("recovery_review_calls_used", 0) != 0
-            ):
-                return None
-            for previous in cycle["reports"].values():
-                if not isinstance(previous, dict) or previous.get("output") == entry["output"]:
-                    return None
-    draft_index, draft_row = bound["draft_plan"]
-    challenge_index, challenge_row = bound["review_plan"]
-    revised_index, revised_row = bound["revise_plan"]
-    finished = _timestamp(revised_row.get("finished_at"))
-    source = revised_row.get("source_revision")
-    if (
-        not draft_index < challenge_index < revised_index
-        or revised_index != attempts[-1][0]
-        or finished is None
-        or not 0 <= clock - finished <= RECENT_SECONDS
-        or not isinstance(source, str)
-        or not source
-        or draft_row.get("source_revision") != source
-        or challenge_row.get("source_revision") != source
-    ):
-        return None
-    draft = reports["draft_plan"]["report"].get("contract")
-    revised = reports["revise_plan"]["report"].get("contract")
-    concerns = reports["review_plan"]["report"].get("concerns")
-    responses = reports["revise_plan"]["report"].get("responses")
-    if (
-        not isinstance(draft, dict)
-        or not isinstance(revised, dict)
-        or revised.get("open_blocking_questions") != []
-        or not isinstance(concerns, list)
-        or not concerns
-        or not isinstance(responses, list)
-    ):
-        return None
-    ids = [row.get("id") for row in concerns if isinstance(row, dict)]
-    response_ids = [row.get("concern_id") for row in responses if isinstance(row, dict)]
-    if (
-        len(ids) != len(concerns)
-        or len(response_ids) != len(responses)
-        or any(not isinstance(value, str) or not value.strip() for value in ids + response_ids)
-        or len(set(ids)) != len(ids)
-        or len(set(response_ids)) != len(response_ids)
-        or set(ids) != set(response_ids)
-    ):
-        return None
-    for response in responses:
-        refs = response.get("evidence_refs")
-        if not isinstance(refs, list) or not refs or any(not isinstance(ref, str) or not ref.strip() for ref in refs):
-            return None
-    before, after = _fingerprint(draft), _fingerprint(revised)
-    # Changes to summaries, revision numbers, audience or rhetorical framing do
-    # not constitute a changed execution plan. Preserve all original data.
-    fields = (
-        "required_behaviors",
-        "important_failure_cases",
-        "acceptance_criteria",
-        "technical_approach",
-        "end_to_end_flow",
-        "milestones",
-    )
-    prior_plan = {key: draft.get(key) for key in fields}
-    next_plan = {key: revised.get(key) for key in fields}
-    if (
-        not before
-        or not after
-        or before == after
-        or after != _fingerprint(cast(dict, state["goal_contract"]).get("body"))
-        or _fingerprint(prior_plan) == _fingerprint(next_plan)
-        or any(
-            not isinstance(revised.get(key), list)
-            or not revised[key]
-            or any(not isinstance(row, dict) for row in revised[key])
-            for key in ("milestones", "acceptance_criteria")
-        )
-    ):
-        return None
-    return {
-        "source": "accepted_revised_plan",
-        "output": revised_row["output"],
-        "discovery_output": draft_row["output"],
-        "challenge_output": challenge_row["output"],
-        "stage_index": revised_index,
-        "body_from": before,
-        "body_to": after,
-        "concern_ids": ids,
-        "source_revision": source,
-    }
 
 
 def _milestone_investigator_evidence(state: RunState, task, stages, clock):
@@ -675,9 +522,9 @@ def recover(state: RunState, *, kind, now) -> bool:
         return False
     evidence = None
     if kind == PLANNING_KIND:
+        # Track A1 (#4612-10): Default 2-call initial planning cap is strict and non-extendable;
+        # only post-approval user-initiated corrective feedback (`accepted_corrective_plan`) may fund recovery.
         evidence = correction
-        if evidence is None:
-            evidence = _planning_evidence(state, planning, stages, clock)
     if evidence is None and kind in ("iteration_ceiling", "max_seconds", "milestone_max_seconds"):
         validation = state.get("validation") or {}
         if validation.get("verdict") == "PASS" and isinstance(validation.get("output"), str):
