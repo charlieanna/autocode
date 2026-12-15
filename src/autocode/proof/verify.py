@@ -307,10 +307,21 @@ def detect_framework(tree: Path | str, *, original: Path | None = None) -> Frame
                 direct = len(steps) == 1 and steps[0][:1] == [name]
                 if direct or name in deps:
                     installed = _read_package_json(root / "node_modules" / name)
-                    supported = (
-                        name != "vitest" or installed is None or str(installed.get("version", "")).startswith("4.")
-                    )
+                    version = str((installed or {}).get("version", ""))
+                    supported = name != "vitest" or installed is None or version.startswith("4.")
+                    if name == "vitest" and supported and not lifecycle and steps:
+                        final = steps[-1]
+                        if final[:2] == ["pnpm", "vitest"]:
+                            final = final[1:]
+                        if final[:2] == ["vitest", "run"] and all(
+                            len(step) == 2 and step[0] == "pnpm" and step[1] in {"lint", "test:types"}
+                            for step in steps[:-1]
+                        ):
+                            return Framework(
+                                name, shlex.join([w for w in final if w not in {"--coverage", "--typecheck"}])
+                            )
                     if direct and supported:
+                        # Releases before Mocha 9.1 emit JSON only to stdout.
                         return Framework(name, "npm test --silent" if lifecycle else test_script)
                     return Framework(name, "npm test --silent", per_test=False, targeted=False)
             node_sources = [
@@ -1488,8 +1499,12 @@ def run_suite(
         results = parse_vitest_reporter_output(sidecar, root)
     elif framework.name == "jest" and sidecar is not None:
         results = parse_jest_json(sidecar, root)
-    elif framework.name == "mocha" and sidecar is not None and sidecar.is_file():
-        results = parse_mocha_json(sidecar.read_text(encoding="utf-8", errors="replace"), root)
+    elif framework.name == "mocha" and sidecar is not None:
+        version = str((_read_package_json(root / "node_modules" / "mocha") or {}).get("version", ""))
+        if sidecar.is_file():
+            results = parse_mocha_json(sidecar.read_text(encoding="utf-8", errors="replace"), root)
+        elif (match := re.match(r"^(\d+)\.(\d+)", version)) and tuple(map(int, match.groups())) < (9, 1):
+            results = parse_mocha_json(raw_output, root)
     elif framework.name == "cargo":
         results = parse_cargo_output(raw_output)
     elif framework.name == "rspec" and sidecar is not None:

@@ -1345,6 +1345,14 @@ class AuditFindings6To9Tests(unittest.TestCase):
             fw = v.detect_framework(vitest)
             self.assertEqual("npm test --silent", fw.suite)
             self.assertFalse(fw.per_test)
+            (vitest / "node_modules/vitest/package.json").write_text('{"version":"4.1.6"}')
+            (vitest / "package.json").write_text(
+                '{"scripts":{"test":"pnpm lint && pnpm test:types && pnpm vitest run --coverage"},'
+                '"devDependencies":{"vitest":"^4.1.6"}}'
+            )
+            fw = v.detect_framework(vitest)
+            self.assertEqual("vitest run", fw.suite)
+            self.assertTrue(fw.per_test)
 
     def test_replay_copies_prepared_modules_from_an_unchanged_checkout_only(self) -> None:
         v = _proof().verify
