@@ -140,6 +140,7 @@ from .state import (
     StateStore,
     StateTransitionError,
     StopReason,
+    inspect_changes_command,
 )
 
 
@@ -2510,10 +2511,10 @@ class LoopController:
                     "repair_cap_reached",
                     f"Reached max_repair_rounds ({cur.max_repair_rounds}) with remaining issues: "
                     + "; ".join(repair_items[:5])
-                    + f". Inspect changes (`autocode changes --run-dir {self.run_dir}`), edit {ws} and run "
+                    + f". Inspect changes (`{inspect_changes_command(self.run_dir)}`), edit {ws} and run "
                     f"`autocode verify --plan {self.run_dir} --workspace {ws}` (or `autocode resume` after editing), "
                     "or start a new run with a higher --max-repair-rounds.",
-                    recovery_command=f"autocode changes --run-dir {self.run_dir}",
+                    recovery_command=inspect_changes_command(self.run_dir),
                     stopped_tree_sha256=proof_res.source_tree_sha256,
                 )
 
@@ -2801,7 +2802,7 @@ class LoopController:
                             f"cannot resume run {cur.run_id!r} after repair_cap_reached "
                             f"({cur.repair_round}/{cur.max_repair_rounds} repairs used): "
                             f"workspace {ws} is unchanged since the last failed verification. "
-                            f"Inspect changes (`autocode changes --run-dir {self.run_dir}`), edit {ws} and verify "
+                            f"Inspect changes (`{inspect_changes_command(self.run_dir)}`), edit {ws} and verify "
                             f"(`autocode verify --plan {self.run_dir} --workspace {ws}` or `autocode resume` after editing), "
                             "or start a new run with a higher --max-repair-rounds."
                         )

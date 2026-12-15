@@ -105,7 +105,7 @@ PR #4611 delivers two coordinated tracks:
   contract regressions while separating `check: run ...` acceptance checks from refactor guards;
   test-support-only fixture repairs and unloadable-base product repairs pass deterministically with
   strict anti-weakening controls; Plan Reviewer timeout retries durably consume `MAX_PLAN_REVIEW_CALLS`
-  slots; `repair_cap_reached` recommends `autocode changes` and refuses no-op `resume` on unchanged
+  slots; `repair_cap_reached` recommends `autocode agent-step changes` and refuses no-op `resume` on unchanged
   worktrees while preserving `max_repair_rounds`; and `verify --plan` retains the approved run's
   independent routes when defaults reverse while honoring explicit authorized overrides and MCP
   `enforce_route_policy`.

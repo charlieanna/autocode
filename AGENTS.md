@@ -452,7 +452,7 @@ budget on the last 30 lines and miss unrelated defects elsewhere in the PR.
   `run_command()` (`src/autocode/proof/verify.py`) reaps its active proof child process group on
   `SIGTERM`; every Plan Reviewer launch (initial, timeout retry, and failover) durably consumes a
   slot and never exceeds `MAX_PLAN_REVIEW_CALLS`; `repair_cap_reached` recommends actionable
-  inspection (`autocode changes`) and refuses no-op `resume` on unchanged workspaces while preserving
+  inspection (`autocode agent-step changes`) and refuses no-op `resume` on unchanged workspaces while preserving
   configured `max_repair_rounds`; `verify --plan` retains the approved run's saved independent routes
   when defaults change while honoring explicit authorized overrides and MCP `enforce_route_policy`;
   and `LoopConfig.validate()` rejects non-finite (`NaN`/`inf`) `max_cost_usd` and timeouts, with

@@ -17,6 +17,7 @@ import contextlib
 import json
 import math
 import os
+import shlex
 import tempfile
 import time
 from collections.abc import Mapping
@@ -188,6 +189,10 @@ class RunState:
         raw["open_review_concerns"] = serialize_concerns(self.open_review_concerns)
         raw["usage_by_role"] = {role: u.to_dict() for role, u in self.usage_by_role.items()}
         return raw
+
+
+def inspect_changes_command(run_dir: Path) -> str:
+    return shlex.join(["autocode", "agent-step", "changes", "--run-dir", str(run_dir)])
 
 
 def state_from_dict(data: Mapping[str, Any]) -> RunState:

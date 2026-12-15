@@ -21,6 +21,7 @@ import hashlib
 import importlib
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -2622,7 +2623,7 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
                 max_repair_rounds=0,
                 which=lambda exe: f"/usr/bin/{exe}",
             )
-            run_dir = tmp / "run_repair_exhausted"
+            run_dir = tmp / "run repair exhausted"
             ctrl = lp.LoopController(run_dir=run_dir, registry=reg, config=cfg)
             ctrl.start(project_root=repo, task="Fix clamp", mode="unattended")
             stopped = ctrl.approve_plan(lp.load_plan(run_dir, revision=1).approval_token())
@@ -2635,8 +2636,31 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
             summary = bd.load_run_summary(run_dir)
             self.assertNotIn("autocode resume", summary.next_command)
 
+            with self.subTest("inspection command"):
+                state = importlib.import_module("autocode.loop.state")
+                self.assertEqual(
+                    ["autocode", "agent-step", "changes", "--run-dir", str(run_dir)],
+                    shlex.split(state.inspect_changes_command(run_dir)),
+                )
+            reader = importlib.import_module("autocode.board.v1_reader")
+            fallback = reader._next_command_v2(
+                run_dir, status="STOPPED", needs_kind=None, stop_reason=stopped.stop_reason, recovery_command=""
+            )
+            for command in (stopped.recovery_command, summary.next_command, fallback):
+                with self.subTest(command=command):
+                    args = shlex.split(command)
+                    self.assertEqual(["autocode", "agent-step", "changes", "--run-dir", str(run_dir)], args)
+                    result = subprocess.run(
+                        [sys.executable, "-m", "autocode", *args[1:]],
+                        env={**os.environ, "PYTHONPATH": str(SRC_DIR)},
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(0, result.returncode, result.stderr)
+                    self.assertTrue(json.loads(result.stdout))
+
             # Calling resume() on unchanged inputs MUST fail closed without looping or calling Builder!
-            with self.assertRaises(lp.StateTransitionError):
+            with self.assertRaisesRegex(lp.StateTransitionError, "autocode agent-step changes"):
                 ctrl.resume()
             self.assertEqual(1, builder_calls["n"])
             self.assertEqual(0, lp.StateStore(run_dir).load().max_repair_rounds)

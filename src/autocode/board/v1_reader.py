@@ -17,7 +17,7 @@ from typing import Any, Literal
 
 from autocode.loop.lease import is_lease_owner_alive, read_lease
 from autocode.loop.plan import serialize_concerns
-from autocode.loop.state import RunStatus, StateStore
+from autocode.loop.state import RunStatus, StateStore, inspect_changes_command
 
 BoardBucket = Literal["needs you", "working", "settled", "unreadable"]
 SchemaEra = Literal["v2", "v1_readonly", "unreadable"]
@@ -124,7 +124,7 @@ def _next_command_v2(
         if recovery_command:
             return recovery_command
         if stop_reason == "repair_cap_reached":
-            return f"autocode changes --run-dir {run_dir}"
+            return inspect_changes_command(run_dir)
         return f"autocode resume --run-dir {run_dir}"
     return f"autocode status --run-dir {run_dir}"
 
