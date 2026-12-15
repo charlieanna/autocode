@@ -665,6 +665,23 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
                 self.assertEqual(["plan_reviewer", "verifier"], [r.role for r in checker.calls])
             self.assertFalse((run / "verify-plan-receipt.json").exists())
 
+    def test_unsupported_proof_stops_before_builder_repair(self) -> None:
+        lp = _lp()
+        for name, files, guards in (
+            ("unknown", {}, []),
+            ("make", {"Makefile": "test:\n\t@true\n"}, [{"test_name": "test_calc"}]),
+        ):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                repo = Path(tmp) / "repo"
+                base = _make_git_repo(repo, {"calc.lua": "return 1", **files})
+                (repo / "calc.lua").write_text("return 2")
+                data = json.loads(_plan_json(guard_only=bool(guards), guards=guards))
+                data["plan"]["milestones"][0]["acceptance_criteria"] = ["check: run grep 2 calc.lua"]
+                plan = lp.parse_architect_output(json.dumps(data), revision=1).plan
+                result = lp.run_unified_proof(workspace=repo, plan=plan, base_commit=base)
+                self.assertNotEqual("PASS", result.verdict.status)
+                self.assertTrue(result.environment_error, result.verdict)
+
     def test_shared_collection_failure_stops_without_builder_repair(self) -> None:
         lp, pr = _lp(), _pr()
         with tempfile.TemporaryDirectory() as tmp_str:

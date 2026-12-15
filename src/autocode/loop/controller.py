@@ -1392,9 +1392,16 @@ def run_unified_proof(
                         status="FAIL",
                         failures=(*verdict.failures, f"{rel}: star import lost {', '.join(lost)}"),
                     )
+        unsupported = ""
+        if verdict.status == "UNVERIFIED" and diff_cls.product_files:
+            if fw is None:
+                unsupported = "No supported test runner detected for regression proof."
+            elif not fw.per_test and any(g.test_name for g in plan.guards):
+                unsupported = f"{fw.name} cannot report individual results for named guards."
         return UnifiedProofResult(
             source_tree_sha256=snap.sha256,
             changes=changes,
+            environment_error=unsupported,
             verdict=verdict,
             diff_unified=diff_summary.unified_diff,
             framework_name=fw.name if fw is not None else None,
