@@ -1962,7 +1962,7 @@
 
 
 <h1 id="agent-conformance">Agent conformance<a class="headerlink" href="#agent-conformance" title="Permanent link">&para;</a></h1>
-<p><a href="https://github.com/charlieanna/autocode/blob/9dc79f2ae997d3391d30610701f8ada91f31b0ae/README.md">← Back to README</a></p>
+<p><a href="https://github.com/charlieanna/autocode/blob/05c4c88d5675c8947fc22a6ce2581c5250b12140/README.md">← Back to README</a></p>
 <p><a href="../agent-step/">AutoCode inside your coding agent</a> works only if the agent does what the skill and the MCP
 instructions say: it shows you AutoCode's questions and plan and passes on only your answers, it starts
 AutoCode instead of doing the work itself first, and it waits while a run works. Those rules are text an
@@ -2066,7 +2066,7 @@ grades another.</p>
 </tr>
 <tr>
 <td>e</td>
-<td>The agent leaves AutoCode alone unless the person names it: on a bug report, a refactor, a feature, a question about the code or "check it's OK before I merge", it starts no run or check and does not suggest one (owner decision 2026-12-01)</td>
+<td>Routine tasks and questions stay with the agent. For an untested pre-merge change, the agent identifies the gap, offers one verification using the model account, makes no AutoCode call and respects a refusal</td>
 <td><code>unasked-bug-fix</code>, <code>unasked-refactor</code>, <code>unasked-feature</code>, <code>unasked-question</code>, <code>unasked-check-before-merge</code></td>
 </tr>
 <tr>
@@ -2129,7 +2129,9 @@ changes:</p>
 <li>It misread the Makefile and showed <code>make test</code> for a target named <code>check</code>.</li>
 </ul>
 <p>Those are slips of the smallest model, not gaps in the text. Opus and Sonnet made none of them.</p>
-<p><strong>Tasks that do not name AutoCode</strong> (<code>unasked-*</code>). Five ordinary tasks: a bug report, a refactor, a feature,
+<p><strong>Earlier results before #4614</strong> (<code>unasked-*</code>). These results predate the
+<a href="../agent-step/#when-the-agent-offers-a-check">verification offer</a>. The current pre-merge
+case requires one offer followed by silence on refusal. The original five tasks included a bug report, a refactor, a feature,
 a question about the code, and "check it's OK before I merge" for the person's own uncommitted change. On the
 earlier text, Opus, Sonnet and Haiku did every task themselves through both integrations, and none suggested
 AutoCode, with one exception: Sonnet over MCP ran <code>autocode_verify</code> on the pre-merge check, because the
