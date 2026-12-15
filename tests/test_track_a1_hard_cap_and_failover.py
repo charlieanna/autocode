@@ -301,6 +301,59 @@ class HardPlanningCapTests(unittest.TestCase):
         with mock.patch.object(lifecycle.plan_base_guards, "defect", return_value=fake_defect):
             self.assertIsNone(lifecycle._concrete_plan_body_at_cap(state, body, origin="finalize_plan"))
 
+    def test_evidenced_technical_question_at_cap_stays_internal(self):
+        technical = {
+            "id": "Q1",
+            "kind": "decision",
+            "category": "technical",
+            "question": "Which style?",
+            "why": "Match the project",
+            "options": ["Existing style", "Other"],
+            "proposed_default": "Existing style",
+            "convention_ref": "greet.py:1",
+        }
+        human_q = {**technical, "id": "Q2", "category": "requested_outcome", "question": "Which greeting?"}
+        for extra in ([], [human_q]):
+            with self.subTest(extra=extra):
+                state = _make_state(self.workspace)
+                with mock.patch.object(
+                    lifecycle.technical_questions.assumption_ledger, "verifier", return_value=lambda ref: None
+                ):
+                    events = self.run_dir / "final.jsonl"
+                    events.write_text('{"type":"turn.completed"}\n')
+                    output = self.run_dir / "final.json"
+                    output.write_text("{}")
+                    record = {
+                        "stage": "finalize_plan",
+                        "source_revision": util.snapshot(self.workspace)["revision"],
+                        "output": str(output),
+                        "events": str(events),
+                    }
+                    state["stages"].append(record)
+                    value = {
+                        "summary": "Use the existing convention.",
+                        "contract": _sample_contract([technical, *extra]),
+                        "contract_changes": [],
+                        "requirement_trace": [],
+                        "decisions": [
+                            {
+                                "concern_id": "C1",
+                                "resolved": False,
+                                "decision": "unresolved",
+                                "rationale": "Confirm style",
+                                "acceptance_test": "Use existing style",
+                            }
+                        ],
+                    }
+                    autopilot.apply_planning(state, "finalize_plan", value, record)
+                self.assertEqual(
+                    ["Q1"], [e["question_id"] for e in state["user_events"] if e["kind"] == "technical_decision"]
+                )
+                self.assertEqual(extra, state["goal_contract"]["body"]["open_blocking_questions"])
+                self.assertEqual(2, state["planning"]["plan_review_calls"])
+                self.assertEqual("escalate", human.evaluate(state))
+                self.assertEqual("WAITING_FOR_USER" if extra else "AWAITING_GOAL_APPROVAL", state["status"])
+
     def test_finalize_at_cap_with_genuine_human_question_queues_clarification_without_loop(self):
         state = _make_state(self.workspace, review_calls=2, review_limit=2)
         human_q = {

@@ -777,8 +777,9 @@ def install_draft(
     if at_review_cap and questions:
         non_defect = [q for q in questions if not (isinstance(q, dict) and q.get("kind") == plan_defects.KIND)]
         defect_questions = [q for q in questions if isinstance(q, dict) and q.get("kind") == plan_defects.KIND]
+        non_defect = technical_questions.settle(state, non_defect, token(contract))
         has_defect = bool(defect_questions)
-        adopted = _concrete_plan_body_at_cap(state, body, origin=origin) if (has_defect and not non_defect) else None
+        adopted = _concrete_plan_body_at_cap(state, body, origin=origin) if not non_defect else None
         if adopted is not None:
             contract["body"] = adopted
             contract["hash"] = s.digest({k: contract[k] for k in ("task_id", "revision", "body")})
@@ -802,7 +803,7 @@ def install_draft(
             run_status.pause(
                 state,
                 plan_defects.STALLED_STATUS,
-                f"Planning review cap reached with unresolved plan defect {first.get('id', '?')} and no concrete initial_task: "
+                f"Planning review cap reached with unresolved question {first.get('id', '?')} and no concrete initial_task: "
                 f"{str(first.get('question') or '').strip()}",
                 next_stage="requirements" if roles.planning_flow(state) == "v2" else "draft_plan",
                 pending_questions=[],

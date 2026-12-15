@@ -64,9 +64,7 @@ def draft_waits(state: RunState, body) -> bool:
 def internal_answer_restart(state: RunState):
     """Planning restarts because AutoCode settled a reviewer's technical question itself, not the person.
 
-    Under the small-brief total (#1564) the next cycle would carry a spent allowance into a plan that still
-    needs its review; ``new_cycle`` renews it once per run for this cause. Any other cycle that already holds
-    the Plan Reviewer's first review carries that review and its charges into the next one (inherits_review)."""
+    The new cycle retains the review charges and does not renew the allowance."""
     planning = state.get("planning")
     if isinstance(planning, dict):
         planning["internal_answer_restart"] = True
@@ -75,11 +73,7 @@ def internal_answer_restart(state: RunState):
 def source_change_restart(state: RunState):
     """Planning restarts because the checkout changed after the Plan Reviewer's final review, not the plan.
 
-    The plan was reviewed against source that is no longer there (a pull or commit in the workspace), so
-    the next cycle reviews the same plan against the current source. Under the small-brief total (#1564)
-    the reviews spent on the old source would leave that re-check no allowance, and the run would ask the
-    person to raise a limit for a review AutoCode itself required; ``new_cycle`` renews it for this cause.
-    The deferred-approval restart bound (autocode_run_records) still limits how often it can recur."""
+    A change of source does not renew the allowance. At the cap, approval is deferred."""
     planning = state.get("planning")
     if isinstance(planning, dict):
         planning["source_change_restart"] = True
