@@ -450,6 +450,10 @@ class CoverageNarrowingAndMutationMapTests(unittest.TestCase):
         self.assertIn("--test-name-pattern=", ps.narrow("node", "node --test", ["a.test.js::adds"]) or "")
         self.assertIn("-t", ps.narrow("vitest", "vitest run", ["a.test.ts::adds"]) or "")
         self.assertIn("--exact", ps.narrow("cargo", "cargo test", ["src/lib.rs::tests::it_works"]) or "")
+        self.assertEqual(
+            "cargo test -- --exact fmt::tests::no_digits tests::it_works",
+            ps.narrow("cargo", "cargo test", ["fmt::tests::no_digits", "src/lib.rs::tests::it_works"]),
+        )
         self.assertIn("--example", ps.narrow("rspec", "rspec", ["spec/a_spec.rb::does work"]) or "")
         self.assertIn("--name=", ps.narrow("minitest", "ruby -Itest test/a_test.rb", ["ATest#test_ok"]) or "")
         # Refuses shell metacharacters outside quotes.

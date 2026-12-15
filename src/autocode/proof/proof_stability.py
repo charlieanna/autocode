@@ -236,12 +236,15 @@ def narrow(
     if framework_name == "cargo":
         if "--" in words:
             return None
-        names = sorted({tid.partition("::")[2] if "::" in tid else tid for tid in test_ids})
-        if not names or any(not n or n.startswith("[") for n in names):
+        cargo_names = set()
+        for tid in test_ids:
+            target, separator, name = tid.partition("::")
+            cargo_names.add(name if separator and (target.endswith(".rs") or target.startswith("Doc-tests ")) else tid)
+        if not cargo_names or any(not n or n.startswith("[") for n in cargo_names):
             return None
         has_docs = any(tid.startswith("Doc-tests ") or re.search(r"\.rs - .*\(line \d+\)$", tid) for tid in test_ids)
         exact = [] if has_docs else ["--exact"]
-        return _bounded_narrow(shlex.join([*words, "--", *exact, *names]))
+        return _bounded_narrow(shlex.join([*words, "--", *exact, *sorted(cargo_names)]))
 
     if framework_name == "rspec":
         names = sorted({tid.partition("::")[2] if "::" in tid else tid for tid in test_ids})
