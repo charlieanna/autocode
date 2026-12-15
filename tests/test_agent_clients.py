@@ -119,7 +119,11 @@ class AgentClientTests(unittest.TestCase):
             json.loads(cursor.read_text(encoding="utf-8")),
         )
         self.assertEqual(["claude", "codex"], [argv[0] for argv in ran])
-        self.assertIn("ask your agent for AutoCode by name", "\n".join(out))
+        message = "\n".join(out)
+        self.assertIn("Use AutoCode to verify this change", message)
+        self.assertIn("offer", message)
+        self.assertIn("model account", message)
+        self.assertIn("only when you ask", message)
         self.assertTrue(all(change.state == agents.PRESENT for change in self.plan()))
         self.assertEqual([], [change for change in self.plan() if change.offered], "a second setup offers nothing")
 

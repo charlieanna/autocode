@@ -272,7 +272,20 @@ class ProtocolTests(unittest.TestCase):
         self.assertIn("is that ask for every question before the plan", mcp.INSTRUCTIONS)
         self.assertIn("do not revise it yourself", mcp.INSTRUCTIONS)
         self.assertIn("Start a run, or a check, only when the person asks for AutoCode", mcp.INSTRUCTIONS)
-        self.assertIn("do not suggest AutoCode for it", mcp.INSTRUCTIONS)
+        self.assertNotIn("do not suggest AutoCode for it", mcp.INSTRUCTIONS)
+        self.assertLess(mcp.INSTRUCTIONS.index("autocode_verify"), mcp.INSTRUCTIONS.index("autocode_start"))
+        for phrase in (
+            "offer once",
+            "model account",
+            "routine",
+            "clear yes to that offer",
+            "declined",
+            "only question",
+        ):
+            self.assertIn(phrase, mcp.INSTRUCTIONS[:1200])
+        verify = next(tool for tool in mcp.TOOLS if tool["name"] == "autocode_verify")
+        self.assertIn("explicit", verify["description"])
+
         # 2026-12-04: a review the person asked for was started without the review job and planned as a build.
         self.assertIn("When the person asks AutoCode to review something", mcp.INSTRUCTIONS)
         self.assertIn("pass workflow review with mode omitted (or review)", mcp.INSTRUCTIONS)

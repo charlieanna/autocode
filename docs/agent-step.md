@@ -2,14 +2,53 @@
 
 [← Back to README](../README.md)
 
-Most people already work in Claude Code, Codex or Cursor. AutoCode can run as one
-step inside that agent instead of replacing it: the agent starts an AutoCode run
-in the repository, tells you where it stands at each stop, passes on your plan
-approval or answer, and reports the evidence when the run completes. Two
-integrations do this, with the same operations:
+Keep working in Claude Code, Codex, Cursor or another coding agent. Once you have
+a change, ask **"Use AutoCode to verify this change."** In Claude Code you can
+also type `/autocode verify my changes`. The agent can reuse the goal, files and
+base revision from the conversation. For a committed branch, name the target
+branch if it is unclear. No prior AutoCode task or plan is required.
+
+[Verification](#verify-a-change-you-made) replays the tests on the base and the
+change and requests a read-only review. Look for the failing example, which
+tests demonstrate the fix, any lost tests and what the reviewer could not check.
+Ask for fixes separately. If you want AutoCode to plan and build a new change or
+do a longer review, you can still delegate that explicitly.
+
+## When the agent offers a check
+
+After doing its own work, an agent can point out a concrete risk and ask once.
+
+> Retrying a payment could charge the customer twice, and the tests only cover
+> the first attempt. Would you like AutoCode to verify this change using your
+> model account?
+
+A clear **yes** to this offer authorizes one check of that same change. There's
+no need to say AutoCode again. Decline or ignore it to leave things there.
+A generic request to check the code gives the agent its usual review task.
+A suggestion alone starts no tests, model review, edits or publication.
+
+For automatic suggestions, enable the MCP server in [setup](#add-autocode-to-your-agents-with-setup)
+and restart the agent. The host decides when to read MCP instructions or load a
+skill. There is no background watcher. If your harness loads skills only by name,
+put this rule in the project's agent instructions (for example `AGENTS.md` or
+`CLAUDE.md`) alongside an installed skill or MCP server.
+
+```text
+After coding or a pre-merge review, finish your own checks first. If the diff
+leaves a concrete risk or a missing regression test, name it and ask once
+"Would you like AutoCode to verify this change using your model account?"
+Make this the only question. Skip routine work, questions and changes already
+checked or declined. Make no AutoCode call to offer a check. Only on an
+explicit request for AutoCode or a clear yes to that offer, verify the same
+diff with autocode_verify or autocode agent-step verify. Reuse the goal, files,
+authoring tool and base. Poll the same check to completion. Report findings and gaps. Do not start a build or edit files.
+```
+
+## Available actions
 
 | Operation | Claude Code plugin (`autocode agent-step`) | MCP server (`autocode mcp`) |
 | --- | --- | --- |
+| Check a change already made: its tests and another vendor's review, with no plan | `verify [--base REF] [--producer TOOL] [--files PATH ...] [--goal TEXT] [--no-review] [--check ID] [--wait SECONDS]` | `autocode_verify` |
 | Start a run; it works until it needs you or completes | `start "REQUEST" [--conversation FILE] [--context TEXT \| --context-file PATH] [--workflow KIND] [--mode ID] [-- FLAGS]` | `autocode_start` |
 | Every project's runs, finished ones with `show all`, to find a task from an earlier conversation (reads only) | `runs [--show active\|needs\|all]` | `autocode_runs` |
 | Where the run stands (reads only), waiting up to a limit for its next stop | `status [--full] [--wait SECONDS]` | `autocode_status` |
@@ -18,7 +57,6 @@ integrations do this, with the same operations:
 | What the run has changed so far, as a diff (reads only) | `changes [--working]` | `autocode_changes` |
 | Open or update a finished run's pull request | `pr` | `autocode_respond` (`open_pr`) |
 | The completed run's evidence report | `evidence [--markdown]` | `autocode_evidence` |
-| Check a change already made: its tests and another vendor's review, with no plan | `verify [--base REF] [--producer TOOL] [--files PATH ...] [--goal TEXT] [--no-review] [--check ID] [--wait SECONDS]` | `autocode_verify` |
 
 Both reach a run only through the [task-run interface](task-run.md) (`TaskRun`
 and its status view), and a check only through `autocode verify --json`, like any other integration, and use only the Python
@@ -239,8 +277,7 @@ so it loads AutoCode. `autocode setup --json` and a setup run outside a terminal
 your agents; `--json` reports each change as `agents`. `autocode doctor` shows whether each agent
 it finds has AutoCode (its `agents` line) and names `autocode setup` when one does not.
 
-The agent starts AutoCode only when you ask for it by name: the skill says so, and a run uses your
-model account.
+Installation lets the agent offer verification. It does not authorize a check or a run.
 
 ## Claude Code plugin
 
@@ -267,13 +304,9 @@ latest GitHub release). Both find it through the repository's `skills.sh.json` a
 
 The plugin adds the AutoCode skill
 ([`examples/agent-step/skills/autocode`](../examples/agent-step/skills/autocode/SKILL.md)).
-Ask for AutoCode in your own words in a Git repository, for example *"Use AutoCode to
-add a --json flag to the report command"*; Claude starts the run, shows you its
-questions and plan, and passes on only your answers and approval. The agent uses AutoCode
-only when you name it, for a run or for a check: a bug report, a request for a change or
-*"check this before I merge"* that does not name AutoCode is the agent's own to handle, and
-it does not suggest AutoCode for it (owner decision 2026-12-01: a run takes minutes and
-uses your model account, so whether to use it is yours). Without the plugin,
+Ask for verification as above. To delegate a new feature, ask "Use AutoCode to
+add a --json flag to the report command." Claude starts the run, shows you its
+questions and plan, and passes on only your answers and approval. Without the plugin,
 copy that directory to `.claude/skills/autocode` in a project or `~/.claude/skills/autocode`.
 
 The skill runs `autocode agent-step`, so it needs only `autocode` on `PATH`. It adds no

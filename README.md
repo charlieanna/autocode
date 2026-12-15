@@ -1,10 +1,9 @@
 # AutoCode
 
-AutoCode runs your coding agent and won't say "done" without evidence. Use it from
-the coding agent you already work in: Claude Code, Codex or Cursor. Hand it a task
-or a change you already made. AutoCode gathers requirements, presents a plan for
-your approval, builds on a branch of its own, and reports what changed and how it
-was independently checked.
+Ask AutoCode to verify a change from the coding agent you already use.
+It runs the tests on the base and your change, then requests a read-only
+review. You can see which tests demonstrate the fix, what broke and what
+remains unverified. No earlier AutoCode plan is required.
 
 ## Use AutoCode inside Claude Code, Codex or Cursor
 
@@ -24,17 +23,24 @@ adding AutoCode's skill and MCP server to them: the skill in
 `~/.claude/skills/autocode` and `~/.agents/skills/autocode`, and the MCP server in
 Claude Code, Codex and Cursor. Nothing is added there unless you say yes.
 
-**2. Ask for AutoCode by name in your agent**, in a Git repository:
+**2. Verify your work.** In the same chat where you made the change, ask
 
-> Use AutoCode to fix the incorrect result when submitting an order.
+> Use AutoCode to verify this change.
 
-> Use AutoCode to verify my current change.
+In Claude Code you can also type `/autocode verify my changes`. For a branch,
+you can say "Use AutoCode to verify this branch against master." The agent
+can reuse the goal and files from your conversation. Verification leaves
+your source files alone. The report says whether another vendor reviewed
+the change and flags any gaps.
 
-In Claude Code you can also type `/autocode` followed by the task. Your agent
-starts AutoCode only when you ask for it by name, because a run uses your model
-account. It shows you AutoCode's questions and plan in the chat and passes on only
-your answers and approval; nothing is built before you approve the plan. The change
-is made on its own branch in a worktree, so your folder is not changed.
+When the agent spots a specific risk, it can offer verification once. A clear
+yes runs that check using your model account. Routine changes stay quiet.
+[How to enable suggestions](docs/agent-step.md#when-the-agent-offers-a-check)
+covers MCP and a project rule for agents that load skills only on request.
+
+To hand off the entire task, ask "Use AutoCode to fix the incorrect result
+when submitting an order." AutoCode gathers requirements, asks you to approve
+a plan, then builds and checks the change on its own branch.
 
 **3. Optional.** `autocode demo` is an offline tour with no sign-in or model spend:
 it shows rejected evidence, a completion refusal and a verified result.

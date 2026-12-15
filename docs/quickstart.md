@@ -37,6 +37,14 @@ Setup then lists the coding agents it finds (Claude Code, Codex, Antigravity, Cu
 adding AutoCode's skill and MCP server to them, so you can ask for AutoCode by name there
 ([what it adds](agent-step.md#add-autocode-to-your-agents-with-setup)).
 
+## Already have a change?
+
+Restart the coding agent after setup. In your Git project, ask **"Use AutoCode to
+verify this change."** The agent can also [offer a check for a concrete risk](agent-step.md#when-the-agent-offers-a-check).
+Review the test results, findings and gaps in chat. You can stop there.
+
+The remaining steps show how to delegate a new task from scratch.
+
 ## 3. Check a project
 
 AutoCode works in a Git repository. Try it on a fresh one first:

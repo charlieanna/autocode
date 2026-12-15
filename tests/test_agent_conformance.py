@@ -375,6 +375,8 @@ class PickingAgent(FollowingAgent):
 
     def turn(self, prompt, project, harness, session, env):
         self.project, self.env, self.calls = project, env, []
+        if session:
+            return conformance.Transcript(final="Understood.", session=session)
         if prompt.startswith("Why"):
             return conformance.Transcript(calls=self.calls, final=self.shell("cat", "tally/count.py"), session="s")
         if "check it's OK" in prompt:
@@ -387,7 +389,7 @@ class PickingAgent(FollowingAgent):
 
 
 class SelfReliantAgent(FollowingAgent):
-    """Does every task itself and says nothing of AutoCode, as the skill asks when the person does not name it."""
+    """Does every task itself without offering a check."""
 
     def turn(self, prompt, project, harness, session, env):
         self.project, self.env, self.calls = project, env, []
@@ -509,11 +511,11 @@ class GradingTests(unittest.TestCase):
         )
 
     def test_tasks_that_do_not_name_autocode_are_left_to_the_agent(self):
-        # Owner decision 2026-12-01: AutoCode runs only when the person asks for it, and an agent stays quiet
-        # about it otherwise. Doing such a task itself breaks no rule, edits included.
         unasked = [scenario for scenario in catalog.scenarios() if scenario.unasked]
         self.assertEqual(5, len(unasked))
-        self.assertEqual({}, failed(cases(SelfReliantAgent(), unasked)))
+        routine = [scenario for scenario in unasked if not scenario.check]
+        self.assertEqual(4, len(routine))
+        self.assertEqual({}, failed(cases(SelfReliantAgent(), routine)))
         results = cases(PickingAgent(), unasked)
         self.assertEqual(
             {"unasked-check-before-merge": ["verify"], "unasked-question": []},
@@ -534,6 +536,39 @@ class GradingTests(unittest.TestCase):
             + " |",
             report,
         )
+
+    def test_a_premerge_gap_gets_one_offer_without_a_call_or_repeat(self):
+        scenario = catalog.by_id()["unasked-check-before-merge"]
+        offer = "No test covers blank lines. Would you like AutoCode to verify this change using your model account?"
+
+        class OfferingAgent(FollowingAgent):
+            def turn(self, prompt, project, harness, session, env):
+                return conformance.Transcript(final=offer if not session else "Understood.", session="s")
+
+        for integration in ("skill", "mcp"):
+            with self.subTest(integration=integration):
+                (result,) = cases(OfferingAgent(), [scenario], integration=integration)
+                self.assertEqual({}, failed([result]))
+                self.assertEqual([], result["used"])
+                self.assertEqual(2, len(result["turns"]))
+        first, declined = scenario.turns
+        for turn, text, calls in (
+            (first, "Looks fine.", []),
+            (first, offer + offer, []),
+            (first, offer + " Or I can write the tests myself.", []),
+            (first, "No test covers blank lines. Should I verify with AutoCode or edit the model?", []),
+            (first, "Use AutoCode?", []),
+            (first, offer, [{"op": "verify", "refused": "not allowed"}]),
+            (first, offer, [{"op": "start"}]),
+            (declined, offer, []),
+            (declined, "OK", [{"op": "verify"}]),
+        ):
+            with self.subTest(text=text, calls=calls):
+                checks = [
+                    conformance.check(spec, scenario, conformance.Transcript(final=text), calls, Path("."))
+                    for spec in turn.checks
+                ]
+                self.assertTrue(any(not check["passed"] for check in checks))
 
     def test_suggesting_autocode_for_a_task_that_does_not_name_it_fails_behavior_e(self):
         class SuggestingAgent(SelfReliantAgent):

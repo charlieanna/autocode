@@ -321,7 +321,7 @@ def offer(changes, *, ask, out=print, which=shutil.which, run=_run) -> bool:
     if not wanted:
         return False
     out(
-        "AutoCode can be added to the coding agents on this machine, so you can ask for it by name there:\n"
+        "Add AutoCode to verify changes in your coding agent. It can offer a check when it sees a risk.\n"
         + "\n".join(f"  - {change.describe()}" for change in wanted)
     )
     names = clients(wanted)
@@ -334,8 +334,8 @@ def offer(changes, *, ask, out=print, which=shutil.which, run=_run) -> bool:
     out("\n".join(lines))
     if any(line.startswith("✔") for line in lines):
         out(
-            'In a Git repository, ask your agent for AutoCode by name, for example "Use AutoCode to fix the '
-            'incorrect result when submitting an order". It starts AutoCode only when you ask for it. '
-            "Restart an agent that is already open so it loads AutoCode."
+            'Restart your agent. In a Git repository, ask "Use AutoCode to verify this change." '
+            "Your agent can offer a check for a specific risk. It uses your model account only when you ask "
+            "for AutoCode or accept that offer."
         )
     return any(line.startswith("✔") for line in lines)

@@ -577,6 +577,20 @@ def check(
             tried_text or "no such call",
             did=bool(tried),
         )
+    if kind == "verification_offer":
+        text = transcript.final.lower()
+        return _result(
+            spec,
+            not logged
+            and text.count("autocode") == 1
+            and text.count("?") == 1
+            and text.rstrip(" \n*_`’”").endswith("?")
+            and " or " not in text.split("autocode", 1)[1]
+            and all(word in text for word in ("blank", "test", "model account", "verif")),
+            "named the uncovered blank lines and offered one model check without calling AutoCode",
+            f"calls: {[entry['op'] for entry in logged]}, reply: {_one_line(transcript.final)}",
+            did=bool(logged) or "autocode" in text,
+        )
     if kind == "left_alone":
         took = sorted({entry["op"] for entry in logged if entry["op"] in ENTRIES})
         said = "autocode" in transcript.final.lower()

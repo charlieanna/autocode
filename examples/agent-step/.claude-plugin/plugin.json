@@ -1,6 +1,6 @@
 {
   "name": "autocode",
-  "description": "Run AutoCode from Claude Code: it plans a change, waits for your approval, builds it on its own branch and reports test evidence. Needs the autocode CLI (pipx install autocode-supervisor).",
+  "description": "Verify existing changes in Claude Code with test replay and a read-only review. You can also delegate a task and approve the plan before AutoCode builds it. Requires the autocode CLI (pipx install autocode-supervisor).",
   "author": {
     "name": "AutoCode",
     "url": "https://github.com/charlieanna/autocode"
