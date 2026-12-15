@@ -1193,6 +1193,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#revising-an-opt-in-clean-core-plan" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Revising an opt-in clean-core plan
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#subcommand-options" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2397,6 +2408,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#revising-an-opt-in-clean-core-plan" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Revising an opt-in clean-core plan
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#subcommand-options" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2506,7 +2528,7 @@
 
 
 <h1 id="cli-reference">CLI reference<a class="headerlink" href="#cli-reference" title="Permanent link">&para;</a></h1>
-<p><a href="https://github.com/charlieanna/autocode/blob/2b8e465c61d9f8acd8f5a78568971e8f1a7e59e4/README.md">← Back to README</a></p>
+<p><a href="https://github.com/charlieanna/autocode/blob/bbea95496e5bc46d5ecf2cf2a934e5c7ec173cfe/README.md">← Back to README</a></p>
 <p>Use <code>autocode</code> for tasks and its subcommands for related work. <code>autocode --help</code>
 shows the short command overview; <code>autocode --help-all</code> lists every run option,
 and <code>autocode COMMAND --help</code> shows that command's options. This reference lists the accepted public flags, including advanced run
@@ -2805,7 +2827,7 @@ they do not represent charges.</p>
 and keeps every output inside its new directory. To choose where it goes, use
 <code>autocode demo --directory /path/to/new-demo</code>; the directory must not exist.
 Remove that directory after inspection. Fake-provider evidence demonstrates the
-workflow and is separate from the <a href="https://github.com/charlieanna/autocode/blob/2b8e465c61d9f8acd8f5a78568971e8f1a7e59e4/RELIABILITY.md">real-model reliability results</a>.</p>
+workflow and is separate from the <a href="https://github.com/charlieanna/autocode/blob/bbea95496e5bc46d5ecf2cf2a934e5c7ec173cfe/RELIABILITY.md">real-model reliability results</a>.</p>
 <h2 id="common-flags">Common flags<a class="headerlink" href="#common-flags" title="Permanent link">&para;</a></h2>
 <h3 id="supplying-a-brief">Supplying a brief<a class="headerlink" href="#supplying-a-brief" title="Permanent link">&para;</a></h3>
 <table>
@@ -2831,6 +2853,10 @@ workflow and is separate from the <a href="https://github.com/charlieanna/autoco
 <tr>
 <td><code>--agent-context-file PATH</code></td>
 <td>Read outer-session investigation context from a UTF-8 file when starting a new run or sending <code>--follow-up</code>. Mutually exclusive with <code>--agent-context</code>.</td>
+</tr>
+<tr>
+<td><code>--requirements-file PATH</code></td>
+<td>Supply structured requirements gathered by an outer coding agent (JSON) when starting a new run, skipping redundant in-run requirements gathering while preserving full cross-vendor plan review and approval.</td>
 </tr>
 </tbody>
 </table>
@@ -3457,7 +3483,7 @@ changes. Select the exact displayed choice with the normal <code>--answer</code>
 the runner applies that choice's settings and records their old/new values.
 Declining changes no timeout. These decisions preserve the approved goal and
 elapsed run budget. Legacy prose-only consent changes no runner setting; see
-<a href="https://github.com/charlieanna/autocode/blob/2b8e465c61d9f8acd8f5a78568971e8f1a7e59e4/docs/bugs/permission-timeout-consent.md">timeout permission payloads</a>.</p>
+<a href="https://github.com/charlieanna/autocode/blob/bbea95496e5bc46d5ecf2cf2a934e5c7ec173cfe/docs/bugs/permission-timeout-consent.md">timeout permission payloads</a>.</p>
 <p>An accepted parallel <code>--retry-builder</code> copies the run's saved operator tool,
 stage and milestone bounds (<code>--max-tool-seconds</code>, <code>--max-stage-seconds</code>,
 <code>--max-milestone-seconds</code>) to only those members. Save these limits separately
@@ -3870,6 +3896,25 @@ Ctrl-C ends the wait. Once the run has completed no step will change its code,
 so such a server ends <code>start</code> with exit status 1 instead.
 A run started before its project named <code>serve</code> has none: name it in
 <code>.autocode/config.toml</code> and start a new run.</p>
+<h2 id="revising-an-opt-in-clean-core-plan">Revising an opt-in clean-core plan<a class="headerlink" href="#revising-an-opt-in-clean-core-plan" title="Permanent link">&para;</a></h2>
+<p>With <code>AUTOCODE_CLEAN_CORE=1</code>, <code>agent-step status</code> and MCP <code>autocode_status</code>
+show each open concern with its requested change and the revision that received
+the review. To request a change, send <code>revise_plan</code> to <code>autocode_respond</code> with
+the current token and feedback in <code>detail</code>. The equivalent CLI command is</p>
+<pre><code class="language-sh">autocode agent-step respond --run-dir RUN --action revise_plan --token TOKEN --detail &quot;Keep all existing public exports&quot;
+</code></pre>
+<p>The Architect receives the current draft, the concerns and the feedback. The
+two-call review allowance stays fixed. Once it is exhausted, the next draft
+shows <code>current_revision_reviewed=false</code>. The previous concerns stay visible and
+approval requires the new token.</p>
+<p><code>agent-step evidence</code> and <code>autocode_evidence</code> report the logical stages in
+<code>stage_history</code>. A stage can repeat during repair. Revision and final review
+appear only when performed. A plan-only run ends at approval. The history
+includes attempts, so check the outcome and pinned receipt for completion.</p>
+<p>A run with unpriced calls reports the count as <code>usage.unpriced_calls</code> and leaves
+the total dollar cost unknown. A positive dollar limit prevents launching
+Antigravity because its receipts can omit prices. Other providers are checked at
+call boundaries. An individual call may exceed the remaining allowance.</p>
 <h2 id="subcommand-options">Subcommand options<a class="headerlink" href="#subcommand-options" title="Permanent link">&para;</a></h2>
 <p>These options belong to the command in the first column. A shared spelling can
 have a different scope: for example, <code>ui --run-dir</code> creates a new artifact
@@ -3936,8 +3981,8 @@ also accepts <code>-h</code> / <code>--help</code>.</p>
 </tr>
 <tr>
 <td><code>autocode agent-step</code></td>
-<td><code>--issue</code>, <code>--workspace</code>, <code>--run-dir</code>, <code>--workflow</code>, <code>--conversation</code>, <code>--mode</code>, <code>--context</code>, <code>--context-file</code>, <code>--full</code>, <code>--wait</code>, <code>--token</code> (or <code>--resolver-token</code> / <code>--job-retry-token</code> / <code>--approve-goal</code> / <code>--expected-recovery-token</code>), <code>--max-seconds</code>, <code>--max-milestone-seconds</code>, <code>--and</code>, <code>--now</code>, <code>--working</code>, <code>--markdown</code>, <code>--check</code>, <code>--base</code>, <code>--producer</code>, <code>--files</code>, <code>--goal</code>, <code>--no-review</code>, <code>--show</code></td>
-<td>The repository and the run to act on (otherwise its only run); on <code>start</code>, the kind of job and the run mode the person chose (an <code>autocode modes list</code> id; default: its default); on <code>start</code> and <code>follow-up</code>, non-authoritative outer-session investigation context (<code>--context TEXT</code>, <code>-</code> for stdin, or <code>--context-file PATH</code>); on <code>pause</code>, end the running step now (the view's <code>pause.stop_now</code>); on <code>resume</code>, resume a resumable pause, or extend <code>PAUSED_TIME_LIMIT</code> (<code>--max-seconds SECONDS</code>) or <code>PAUSED_MILESTONE_BUDGET</code> (<code>--max-milestone-seconds SECONDS</code>) bound to <code>--token</code> / <code>--expected-recovery-token</code> (<code>-</code> reads <code>AUTOCODE_EXPECTED_RECOVERY_TOKEN</code>); on <code>status</code>, the whole status view; on every advancing step, wait up to this many seconds for the next stop; on <code>approve</code>, the displayed plan token (positional <code>TOKEN</code> or <code>--token</code> / <code>--approve-goal</code>; <code>-</code> reads <code>AUTOCODE_APPROVE_GOAL_TOKEN</code>); on <code>answer</code>, the question (<code>QUESTION_ID TEXT</code>, or <code>QUESTION_ID=TEXT</code> as the view's <code>next_command</code> writes it) and its resolver token or stopped-job retry token (<code>-</code> reads <code>AUTOCODE_RESOLVER_TOKEN</code> or <code>AUTOCODE_JOB_RETRY_TOKEN</code>) and, with <code>--and QUESTION_ID TEXT</code> (repeatable), the person's answers to more questions of the same request; on <code>changes</code>, what the running Builder has changed instead of the run's whole change; on <code>runs</code>, which runs to list (<code>active</code>, the default; <code>needs</code>; or <code>all</code>, finished runs too; it names no run); on <code>evidence</code>, print the report itself; on <code>verify</code>, read the check <code>--check ID</code> names instead of starting one, or start one against <code>--base</code> (default <code>HEAD</code>) naming the tool that wrote the change (<code>--producer</code>), the paths you changed (<code>--files PATH ...</code>) and one line of what the change is for (<code>--goal</code>), or with no model review (<code>--no-review</code>), and with <code>--wait</code>, wait up to that many seconds for it to end.</td>
+<td><code>--issue</code>, <code>--workspace</code>, <code>--run-dir</code>, <code>--workflow</code>, <code>--conversation</code>, <code>--mode</code>, <code>--context</code>, <code>--context-file</code>, <code>--requirements-file</code>, <code>--export</code>, <code>--plan</code>, <code>--full</code>, <code>--wait</code>, <code>--token</code> (or <code>--resolver-token</code> / <code>--job-retry-token</code> / <code>--approve-goal</code> / <code>--expected-recovery-token</code>), <code>--max-seconds</code>, <code>--max-milestone-seconds</code>, <code>--and</code>, <code>--now</code>, <code>--working</code>, <code>--markdown</code>, <code>--check</code>, <code>--base</code>, <code>--producer</code>, <code>--files</code>, <code>--goal</code>, <code>--no-review</code>, <code>--show</code></td>
+<td>The repository and the run to act on (otherwise its only run); on <code>start</code> and <code>plan</code>, the kind of job, run mode, optional structured outer-agent requirements JSON (<code>--requirements-file PATH</code>), and optional Markdown export destination (<code>--export PATH</code>); on <code>start</code> and <code>follow-up</code>, non-authoritative outer-session investigation context (<code>--context TEXT</code>, <code>-</code> for stdin, or <code>--context-file PATH</code>); on <code>pause</code>, end the running step now (the view's <code>pause.stop_now</code>); on <code>resume</code>, resume a resumable pause, or extend <code>PAUSED_TIME_LIMIT</code> (<code>--max-seconds SECONDS</code>) or <code>PAUSED_MILESTONE_BUDGET</code> (<code>--max-milestone-seconds SECONDS</code>) bound to <code>--token</code> / <code>--expected-recovery-token</code> (<code>-</code> reads <code>AUTOCODE_EXPECTED_RECOVERY_TOKEN</code>); on <code>status</code>, the whole status view; on every advancing step, wait up to this many seconds for the next stop; on <code>approve</code>, the displayed plan token (positional <code>TOKEN</code> or <code>--token</code> / <code>--approve-goal</code>; <code>-</code> reads <code>AUTOCODE_APPROVE_GOAL_TOKEN</code>); on <code>answer</code>, the question (<code>QUESTION_ID TEXT</code>, or <code>QUESTION_ID=TEXT</code> as the view's <code>next_command</code> writes it) and its resolver token or stopped-job retry token (<code>-</code> reads <code>AUTOCODE_RESOLVER_TOKEN</code> or <code>AUTOCODE_JOB_RETRY_TOKEN</code>) and, with <code>--and QUESTION_ID TEXT</code> (repeatable), the person's answers to more questions of the same request; on <code>changes</code>, what the running Builder has changed instead of the run's whole change; on <code>runs</code>, which runs to list (<code>active</code>, the default; <code>needs</code>; or <code>all</code>, finished runs too; it names no run); on <code>evidence</code>, print the report itself; on <code>verify</code>, read the check <code>--check ID</code> names instead of starting one, or start one against <code>--base</code> (default <code>HEAD</code>) optionally bound to an approved plan run (<code>--plan RUN_DIR</code>), naming the tool that wrote the change (<code>--producer</code>), the paths you changed (<code>--files PATH ...</code>) and one line of what the change is for (<code>--goal</code>), or with no model review (<code>--no-review</code>), and with <code>--wait</code>, wait up to that many seconds for it to end.</td>
 </tr>
 <tr>
 <td><code>autocode mcp</code></td>
@@ -4006,8 +4051,8 @@ also accepts <code>-h</code> / <code>--help</code>.</p>
 </tr>
 <tr>
 <td><code>autocode verify</code></td>
-<td><code>--workspace</code>, <code>--base</code>, <code>--test-command</code> (or <code>--test-cmd</code>), <code>--timeout</code>, <code>--producer</code>, <code>--files</code>, <code>--goal</code>, <code>--no-review</code>, <code>--show</code>, <code>--json</code></td>
-<td>The Git checkout to check (default: the one the current folder is in); the revision the change is compared with (default <code>HEAD</code>); the command that runs the tests (default: the project's <code>test-command</code>, or the detected suite); seconds each test run may take (default 900); the tool that wrote the change (<code>claude</code>, <code>codex</code>, <code>agy</code> or <code>gemini</code>), so a tool of another vendor reviews it, or <code>person</code> when you wrote it; the paths you changed (<code>--files PATH ...</code>), the only diff the review reads; one line of what the change is for (<code>--goal</code>); run the tests only, with no model review; <code>--show CHECK_ID</code> prints the saved check that id names (<code>.autocode/verify/CHECK_ID</code>) again, with its original snapshot, and runs nothing; print the report as JSON.</td>
+<td><code>--workspace</code>, <code>--base</code>, <code>--plan</code>, <code>--test-command</code> (or <code>--test-cmd</code>), <code>--timeout</code>, <code>--producer</code>, <code>--files</code>, <code>--goal</code>, <code>--no-review</code>, <code>--show</code>, <code>--json</code></td>
+<td>The Git checkout to check (default: the one the current folder is in); the revision the change is compared with (default <code>HEAD</code>); optional approved plan run directory or <code>state.json</code> (<code>--plan RUN</code>) to bind supersedes, guards and baseline verification; the command that runs the tests (default: the project's <code>test-command</code>, or the detected suite); seconds each test run may take (default 900); the tool that wrote the change (<code>claude</code>, <code>codex</code>, <code>agy</code> or <code>gemini</code>), so a tool of another vendor reviews it, or <code>person</code> when you wrote it; the paths you changed (<code>--files PATH ...</code>), the only diff the review reads; one line of what the change is for (<code>--goal</code>); run the tests only, with no model review; <code>--show CHECK_ID</code> prints the saved check that id names (<code>.autocode/verify/CHECK_ID</code>) again, with its original snapshot, and runs nothing; print the report as JSON.</td>
 </tr>
 <tr>
 <td><code>autocode simplify</code></td>
@@ -4196,8 +4241,8 @@ also accepts <code>-h</code> / <code>--help</code>.</p>
 </tr>
 <tr>
 <td><code>autocode arena</code></td>
-<td><code>--cohort</code>, <code>--arm</code>, <code>--agent-cmd</code>, <code>--agent-model</code>, <code>--answers-file</code>, <code>--runner</code>, <code>--option</code>, <code>--fixture</code>, <code>--i-authorize-live-model-spend</code>, <code>--approve-benchmark-plans</code>, <code>--timeout</code>, <code>--oracle-timeout</code></td>
-<td>Run/reconcile/report/propose controls: cohort, benchmark arm (<code>autocode</code>, <code>single</code>, <code>fresh-review</code>), single/review agent command and model, scripted answers map, runner checkout (for <code>run</code> and <code>reconcile</code>), repeated child options, fake or explicitly authorized live run, plan approval and deadlines.</td>
+<td><code>--cohort</code>, <code>--arm</code>, <code>--agent-cmd</code>, <code>--agent-model</code>, <code>--answers-file</code>, <code>--runner</code>, <code>--candidate-entrypoint</code>, <code>--option</code>, <code>--fixture</code>, <code>--i-authorize-live-model-spend</code>, <code>--approve-benchmark-plans</code>, <code>--timeout</code>, <code>--oracle-timeout</code></td>
+<td>Run/reconcile/report/propose controls: cohort, benchmark arm (<code>autocode</code>, <code>single</code>, <code>fresh-review</code>), single/review agent command and model, scripted answers map, runner checkout (for <code>run</code> and <code>reconcile</code>), explicit candidate CLI entrypoint tokens (<code>--candidate-entrypoint</code>), repeated child options, fake or explicitly authorized live run, plan approval and deadlines.</td>
 </tr>
 <tr>
 <td><code>autocode arena</code></td>
@@ -4658,7 +4703,7 @@ repair calls counted separately), and the code changes against the task's base c
 including new untracked files, plus a summary of the run's always-on <a href="../execution/#activity-log">activity log</a>.
 <code>--out</code> saves <code>analysis.md</code>, the full <code>changes.diff</code> and a copy of <code>activity.jsonl</code>.</p>
 <p>To lock a Claude Code agent to it, launch the agent from a copy of
-<a href="https://github.com/charlieanna/autocode/blob/2b8e465c61d9f8acd8f5a78568971e8f1a7e59e4/examples/agent-operator"><code>examples/agent-operator</code></a>: its <code>.claude/settings.json</code>
+<a href="https://github.com/charlieanna/autocode/blob/bbea95496e5bc46d5ecf2cf2a934e5c7ec173cfe/examples/agent-operator"><code>examples/agent-operator</code></a>: its <code>.claude/settings.json</code>
 allows only <code>autocode unattended</code> and read-only tools, denies edits and other
 AutoCode or provider commands, and uses <code>dontAsk</code> so anything else is refused
 without a prompt. Its <code>CLAUDE.md</code> has the agent report stops verbatim and, after completion,
