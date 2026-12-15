@@ -9,7 +9,8 @@ cites" (board #13, interface 1). A file counts as read when the stage's own prov
 its contents reaching the model:
 
 - a native file-read tool named it: Claude Code ``Read`` (its ``file_path``, as the stream adapter
-  records it in ``display_input``) and OpenCode/Kilo ``read`` (its ``filePath``);
+  records it in ``display_input``) and OpenCode/Kilo ``read`` (its ``filePath``). A completed
+  command can also encode a native read as its tool name followed by JSON arguments.
 - a successful shell command (Codex, Claude Code ``Bash``, OpenCode/Kilo ``bash``, the direct
   runtime) named it as an argument, or printed a ``path:LINE:`` hit for it (grep/rg output);
 - a shell command that failed, or whose exit is unknown, but still printed it: a file it names whose
@@ -302,20 +303,32 @@ def read_targets(raw, workspace) -> list[str]:
         item, part = row.get("item"), row.get("part")
         if row.get("type") == "item.completed" and isinstance(item, dict):
             kind = item.get("type")
-            if kind == "command_execution" and (
-                type(item.get("exit_code")) is int or isinstance(item.get("aggregated_output"), str)
-            ):
-                _shell(
-                    item.get("command"),
-                    item.get("aggregated_output"),
-                    add,
-                    None if type(item.get("exit_code")) is int and item["exit_code"] == 0 else root,
-                    linked,
-                )
+            if kind == "command_execution":
+                command = item.get("command")
+                code = item.get("exit_code")
+                success = type(code) is int and code == 0
+                # GoCode records native reads as e.g. Read {"file_path": "..."}.
+                # Parsing these as shell tokens loses spaces and can credit malformed JSON.
+                parts = command.split(None, 1) if isinstance(command, str) else []
+                if len(parts) == 2 and parts[0] in NATIVE_READ_TOOLS and parts[1].startswith("{"):
+                    if not success:
+                        continue
+                    try:
+                        shown = json.loads(parts[1])
+                    except ValueError:
+                        continue
+                else:
+                    output = item.get("aggregated_output")
+                    if type(code) is int or isinstance(output, str):
+                        _shell(command, output, add, None if success else root, linked)
+                    continue
             elif kind == "tool_call" and item.get("name") in NATIVE_READ_TOOLS and item.get("status") == "completed":
                 shown = item.get("display_input")
+            else:
+                continue
+            if isinstance(shown, dict):
                 for key in READ_ARGUMENTS:
-                    add((shown or {}).get(key) if isinstance(shown, dict) else None)
+                    add(shown.get(key))
         elif row.get("type") == "tool_use" and isinstance(part, dict):
             part_state = part.get("state")
             if not isinstance(part_state, dict):

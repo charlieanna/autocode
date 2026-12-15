@@ -14,7 +14,9 @@ import subprocess
 import unittest
 
 import autocode as runner
+import autocode_agent_step as agent_step
 import autocode_client_actions as actions
+import autocode_mcp as mcp
 import autocode_pause_authority as pause_authority
 import autocode_pause_command as pause_command
 import autocode_recovery_limits as recovery_limits
@@ -64,6 +66,17 @@ class BlockerNeedTests(unittest.TestCase):
 
     def needs(self):
         return run_view.view(self.state)["needs"]
+
+    def test_published_blocker_offers_the_agent_answer_step(self):
+        self.state["status"] = "PAUSED_RESOLVER"
+        publish_blocker(self.state)
+        view = run_view.view(self.state)
+        with self.subTest("question"):
+            self.assertEqual(view["needs"]["questions"][0]["id"], agent_step._blocker_question(view))
+        with self.subTest("hint"):
+            self.assertIn("autocode_respond", agent_step._stop_hint(view))
+        with self.subTest("admission"):
+            self.assertIsNone(agent_step._not_now(view, "answer"))
 
     def test_a_blocker_names_the_response_as_its_action(self):
         self.state["status"] = "PAUSED_RESOLVER"
@@ -481,6 +494,33 @@ class BlockerNextActionCLITests(unittest.TestCase):
         )
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
         return result
+
+    def test_mcp_blocker_answer_records_only_the_current_choice(self):
+        self.blocker_checkpoint()
+        server = mcp.Server(agent_step.AgentStep(self.project, caller="mcp", env=self.env, run_dir=self.run), "test")
+        status = server.call("autocode_status", {})
+        self.assertFalse(status["isError"], status)
+        need = status["structuredContent"]["needs"]
+        (question,) = need["questions"]
+        choice = question["options"][0]
+        args = {"action": "answer", "token": need["resolver_token"], "question_id": question["id"], "text": choice}
+        before = self.saved()[1]
+        for bad in (
+            {"token": "expired"},
+            {"question_id": "wrong"},
+            {"answers": {"other": choice}},
+            {"text": "unlisted"},
+        ):
+            self.assertTrue(server.call("autocode_respond", {**args, **bad})["isError"])
+            self.assertEqual(need, self.status()["needs"])
+        result = server.call("autocode_respond", args)
+        self.assertFalse(result["isError"], result)
+        self.assertEqual("PAUSED_RESOLVER", result["structuredContent"]["status"])
+        after = self.saved()[1]
+        self.assertEqual(before["goal_contract"], after["goal_contract"])
+        response = after["resolver"]["human_responses"][-1]
+        self.assertEqual(("provide_information", choice), (response["action"], response["text"]))
+        self.assertTrue(server.call("autocode_respond", args)["isError"])
 
     def test_the_view_the_refusal_and_the_hold_all_name_the_way_forward(self):
         view = self.blocker_checkpoint()
