@@ -530,12 +530,12 @@ def make_tree(
                 parents = {Path(os.fsdecode(p)).parent for p in git_output("ls-files", "-z").split(b"\0") if p}
                 ignored = git_output("ls-files", "-z", "-oi", "--exclude-standard", "--directory")
                 for path in ignored.split(b"\0"):
-                    rel = Path(os.fsdecode(path))
-                    source, target = dep_root / rel, dest_path / rel
+                    relative = Path(os.fsdecode(path))
+                    source, target = dep_root / relative, dest_path / relative
                     if (
-                        rel.suffix == ".py"
-                        and rel.parent in parents
-                        and not is_test_path(rel.as_posix())
+                        relative.suffix == ".py"
+                        and relative.parent in parents
+                        and not is_test_path(relative.as_posix())
                         and source.resolve() == source
                         and source.is_file()
                         and source.stat().st_size <= 1_000_000
