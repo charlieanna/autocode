@@ -1398,10 +1398,7 @@ def run_unified_proof(
             if fw is None:
                 # An omitted first test in a supported project is repairable by the Builder.
                 if not any(
-                    path.endswith(lang.suffixes)
-                    for path in diff_cls.product_files
-                    for lang in LANGUAGES
-                    if lang.per_test
+                    path.endswith(lang.suffixes) for path in snap.entries for lang in LANGUAGES if lang.per_test
                 ):
                     unsupported = "No supported test runner detected for regression proof."
             elif not fw.per_test and any(g.test_name for g in plan.guards):

@@ -669,12 +669,17 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
         lp = _lp()
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
-            base = _make_git_repo(repo, {"calc.py": "value = 1"})
+            base = _make_git_repo(repo, {"calc.py": "value = 1", "schema.sql": "SELECT 1"})
             (repo / "calc.py").write_text("value = 2")
             plan = lp.parse_architect_output(_plan_json(), revision=1).plan
             result = lp.run_unified_proof(workspace=repo, plan=plan, base_commit=base)
             self.assertNotEqual("PASS", result.verdict.status)
             self.assertFalse(result.environment_error)
+            (repo / "calc.py").write_text("value = 1")
+            (repo / "schema.sql").write_text("SELECT 2")
+            mixed = lp.run_unified_proof(workspace=repo, plan=plan, base_commit=base)
+            self.assertNotEqual("PASS", mixed.verdict.status)
+            self.assertFalse(mixed.environment_error)
 
     def test_unsupported_proof_stops_before_builder_repair(self) -> None:
         lp = _lp()
