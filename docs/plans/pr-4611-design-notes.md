@@ -142,7 +142,9 @@ symlinks must be refused before crediting proof or updating the branch ref.
 - Cargo identifies tests by crate target, including tests in separate source modules. When
   a build repair introduces inline tests, the clean core requires an independent integration
   test to establish that an original test now runs. Changing or removing existing inline
-  test bodies disqualifies this form of proof.
+  test bodies disqualifies this form of proof. Because an outer Rust attribute can generate
+  tests, the proof conservatively protects all attributed items. An edit to an attributed
+  product function can therefore require separate regression evidence.
 
 ## 5. Tracked Pre-Default Items (Before `AUTOCODE_CLEAN_CORE=1` Becomes Default)
 

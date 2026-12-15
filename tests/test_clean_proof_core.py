@@ -3206,6 +3206,10 @@ class AuditFindings6To9Tests(unittest.TestCase):
         source = "// #[test] fn fake() {}\n" + module + "\n" + direct
         self.assertEqual([module, direct], judgment._rust_test_items(source))
         self.assertEqual([direct], judgment._rust_test_items(direct))
+        for attr in ("cfg_attr(all(), test)", "tokio::test", "rstest", "test_case(1, 2)"):
+            decorated = direct.replace("#[test]", f"#[{attr}]")
+            with self.subTest(attr=attr):
+                self.assertEqual([decorated], judgment._rust_test_items(decorated))
         self.assertEqual([], judgment._rust_test_items('const S: &str = "#[test] fn fake() {}";'))
 
     @unittest.skipUnless(shutil.which("cargo"), "requires Cargo")
@@ -3214,7 +3218,10 @@ class AuditFindings6To9Tests(unittest.TestCase):
         plan = lp.CanonicalPlan(1, "Repair", (lp.PlanMilestone("m", "Repair", "Resolve conflict"),))
         fixed = "pub fn value() -> i32 { 2 }\n"
         inline = '#[cfg(test)] mod tests { #[test] fn check() { assert_eq!(super::value(), 2, "{{}}"); } }'
+        conditional = "#[cfg_attr(all(), test)] fn check() { assert_eq!(value(), 2); }"
         for label, before, after, external, expected in (
+            ("conditional new", "", conditional, False, False),
+            ("conditional edited", conditional, conditional.replace("value()", "2"), True, False),
             ("kept", inline, inline, False, True),
             ("separate module", "mod checks;", "mod checks;", False, True),
             ("new in module", "mod checks;", "mod checks;", False, False),

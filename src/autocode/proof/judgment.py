@@ -1052,16 +1052,23 @@ def _test_support_only_files(
 
 
 def _rust_test_items(text: str) -> list[str]:
-    """Keep exact test items, including helpers inside cfg(test) modules."""
+    """Protect attributed items because any outer attribute macro can generate tests."""
     raw = text.encode()
     code = bytes(b if visible else 32 for b, visible in zip(raw, _rust_mask(raw), strict=True))
     items: list[str] = []
     end = 0
-    for attr in re.finditer(rb"#\s*\[\s*(?:cfg\s*\(\s*test\s*,?\s*\)|test)\s*\]", code):
+    for attr in re.finditer(rb"#\s*\[", code):
         if attr.start() < end:
             continue
+        brackets = 1
         depth = 0
         for end in range(attr.end(), len(code)):
+            if code[end] == ord("["):
+                brackets += 1
+            elif code[end] == ord("]"):
+                brackets -= 1
+            if brackets:
+                continue
             if code[end] == ord("{"):
                 depth += 1
             elif code[end] == ord("}"):
