@@ -2693,8 +2693,12 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
                     self.assertTrue(json.loads(result.stdout))
 
             # Calling resume() on unchanged inputs MUST fail closed without looping or calling Builder!
-            with self.assertRaisesRegex(lp.StateTransitionError, "autocode agent-step changes"):
+            with self.assertRaisesRegex(lp.StateTransitionError, "autocode agent-step changes") as raised:
                 ctrl.resume()
+            for detail in (stopped.stop_detail, str(raised.exception)):
+                with self.subTest(detail=detail):
+                    command = detail.split("`autocode verify ", 1)[1].split("`", 1)[0]
+                    self.assertEqual(["--plan", str(run_dir), "--workspace", stopped.workspace], shlex.split(command))
             self.assertEqual(1, builder_calls["n"])
             self.assertEqual(0, lp.StateStore(run_dir).load().max_repair_rounds)
 

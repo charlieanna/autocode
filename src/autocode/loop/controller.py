@@ -22,6 +22,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import tempfile
 import time
@@ -2524,7 +2525,7 @@ class LoopController:
                     f"Reached max_repair_rounds ({cur.max_repair_rounds}) with remaining issues: "
                     + "; ".join(repair_items[:5])
                     + f". Inspect changes (`{inspect_changes_command(self.run_dir)}`), edit {ws} and run "
-                    f"`autocode verify --plan {self.run_dir} --workspace {ws}` (or `autocode resume` after editing), "
+                    f"`autocode verify --plan {shlex.quote(str(self.run_dir))} --workspace {shlex.quote(str(ws))}` (or `autocode resume` after editing), "
                     "or start a new run with a higher --max-repair-rounds.",
                     recovery_command=inspect_changes_command(self.run_dir),
                     stopped_tree_sha256=proof_res.source_tree_sha256,
@@ -2815,7 +2816,7 @@ class LoopController:
                             f"({cur.repair_round}/{cur.max_repair_rounds} repairs used): "
                             f"workspace {ws} is unchanged since the last failed verification. "
                             f"Inspect changes (`{inspect_changes_command(self.run_dir)}`), edit {ws} and verify "
-                            f"(`autocode verify --plan {self.run_dir} --workspace {ws}` or `autocode resume` after editing), "
+                            f"(`autocode verify --plan {shlex.quote(str(self.run_dir))} --workspace {shlex.quote(str(ws))}` or `autocode resume` after editing), "
                             "or start a new run with a higher --max-repair-rounds."
                         )
                 effective_skip = skip_build and (len(plan.milestones) == 1 or all_ms_done or in_repair)
