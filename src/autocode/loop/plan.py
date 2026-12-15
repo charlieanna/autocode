@@ -143,8 +143,12 @@ class CanonicalPlan:
             if any(criterion.strip() == "check: run" for criterion in milestone.acceptance_criteria):
                 raise PlanError("check: run requires a command")
         for guard in self.guards:
-            if not guard.test_name and not guard.command:
+            has_test = bool(guard.test_name and guard.test_name.strip())
+            has_cmd = bool(guard.command and guard.command.strip())
+            if not has_test and not has_cmd:
                 raise PlanError(f"guard {guard.criterion_id!r} must specify test_name or command")
+            if has_test and has_cmd:
+                raise PlanError(f"guard {guard.criterion_id!r} must specify either test_name or command, not both")
         for sup in self.supersedes:
             if not sup.file.strip() or not sup.test.strip():
                 raise PlanError(f"supersedes {sup.criterion_id!r} must specify non-empty file and test")

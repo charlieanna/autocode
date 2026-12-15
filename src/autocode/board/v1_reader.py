@@ -110,6 +110,7 @@ def _next_command_v2(
     *,
     status: RunStatus,
     needs_kind: str | None,
+    stop_reason: str | None,
     recovery_command: str,
 ) -> str:
     if status == "NEEDS_INPUT":
@@ -120,7 +121,11 @@ def _next_command_v2(
     if status == "DONE":
         return f"autocode pr --run-dir {run_dir}"
     if status == "STOPPED":
-        return recovery_command or f"autocode resume --run-dir {run_dir}"
+        if recovery_command:
+            return recovery_command
+        if stop_reason == "repair_cap_reached":
+            return f"autocode changes --run-dir {run_dir}"
+        return f"autocode resume --run-dir {run_dir}"
     return f"autocode status --run-dir {run_dir}"
 
 
@@ -289,6 +294,7 @@ def load_run_summary(run_dir: Path, *, include_sensitive_tokens: bool = False) -
             rdir,
             status=st.status,
             needs_kind=st.needs_input_kind,
+            stop_reason=st.stop_reason,
             recovery_command=st.recovery_command,
         ),
         usage_by_role={r: u.to_dict() for r, u in st.usage_by_role.items()},

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import posixpath
 import subprocess
 import tempfile
 from collections.abc import Mapping
@@ -21,6 +22,7 @@ from typing import Literal
 from autocode.proof.classify import CACHE_DIRS
 
 EntryKind = Literal["file", "symlink"]
+SnapshotKind = Literal["working_tree", "staged_index"]
 
 _IGNORED_PREFIXES: tuple[str, ...] = (".git/", ".autocode/", ".autocode-verify-", ".venv/", "venv/", "node_modules/")
 _GIT_ENV_STRIP: frozenset[str] = frozenset(
@@ -194,12 +196,118 @@ def snapshot_source_tree(workspace: Path) -> SourceTreeSnapshot:
     return SourceTreeSnapshot(workspace=ws, sha256=tree_hash.hexdigest(), entries=entries)
 
 
-def verify_tree_pin(workspace: Path, expected_sha256: str) -> bool:
-    """Return True iff the live workspace's canonical ``source_tree_sha256`` matches ``expected_sha256``."""
+_SYMLINK_SKIP_PREFIXES: frozenset[str] = frozenset({".git", ".autocode", ".venv", "venv", "node_modules"})
+
+
+def _raw_link_touches_dep_or_escapes(rel: str, raw_target: str) -> bool:
+    if not raw_target or "\0" in raw_target or os.path.isabs(raw_target):
+        return True
+    rel_parts = PurePosixPath(rel).parts
+    if not rel_parts or rel_parts[0] in _SYMLINK_SKIP_PREFIXES or ".." in rel_parts:
+        return True
+    stack: list[str] = list(rel_parts[:-1])
+    for part in raw_target.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not stack:
+                return True
+            stack.pop()
+        else:
+            stack.append(part)
+        if stack and stack[0] in _SYMLINK_SKIP_PREFIXES:
+            return True
+    return not stack
+
+
+def filter_index_entries(source_cwd: Path) -> tuple[list[bytes], bool] | None:
+    """Read ``git ls-files --stage -z`` from ``source_cwd`` and drop unsafe/escaped ``120000`` symlinks."""
+    stage_proc = run_git(source_cwd, ("ls-files", "--stage", "-z"), check=False)
+    if stage_proc.returncode != 0:
+        return None
+    kept: list[bytes] = []
+    dropped = False
+    for raw in stage_proc.stdout.split(b"\0"):
+        if not raw:
+            continue
+        meta_b, sep, path_b = raw.partition(b"\t")
+        if not sep:
+            return None
+        meta_parts = meta_b.decode("ascii", errors="replace").split(" ")
+        if len(meta_parts) != 3:
+            return None
+        mode, oid, _stage = meta_parts
+        rel = os.fsdecode(path_b)
+        parts = PurePosixPath(rel).parts
+        if not parts or parts[0] in (".git", ".autocode") or ".." in parts:
+            dropped = True
+            continue
+        if mode == "120000":
+            blob = run_git(source_cwd, ("cat-file", "blob", oid), check=False)
+            if blob.returncode != 0:
+                return None
+            if b"\0" in blob.stdout:
+                dropped = True
+                continue
+            raw_target = os.fsdecode(blob.stdout)
+            if _raw_link_touches_dep_or_escapes(rel, raw_target):
+                dropped = True
+                continue
+            norm = posixpath.normpath(posixpath.join(posixpath.dirname(rel), raw_target))
+            n_parts = PurePosixPath(norm).parts
+            if not n_parts or n_parts[0] in _SYMLINK_SKIP_PREFIXES or ".." in n_parts:
+                dropped = True
+                continue
+        kept.append(raw)
+    return kept, dropped
+
+
+def snapshot_staged_index(workspace: Path) -> SourceTreeSnapshot:
+    """Compute canonical ``SourceTreeSnapshot`` over ``workspace``'s filtered staged Git index without mutating Git state."""
+    ws = Path(workspace).resolve()
+    filtered = filter_index_entries(ws)
+    if filtered is None:
+        raise WorktreeError(f"could not read staged Git index for workspace {ws}")
+    entries, _ = filtered
+    with tempfile.TemporaryDirectory(prefix="autocode-staged-pin-") as td:
+        tmp_root = Path(td)
+        tmp_idx = tmp_root / "index"
+        tree_dir = tmp_root / "tree"
+        tree_dir.mkdir(parents=True)
+        idx_env = {"GIT_INDEX_FILE": str(tmp_idx)}
+        run_git(ws, ("read-tree", "--empty"), env=idx_env, check=True)
+        if entries:
+            run_git(
+                ws,
+                ("update-index", "-z", "--index-info"),
+                env=idx_env,
+                input_bytes=b"\0".join(entries) + b"\0",
+                check=True,
+            )
+            prefix = str(tree_dir) + os.sep
+            run_git(ws, ("checkout-index", "--all", "--force", f"--prefix={prefix}"), env=idx_env, check=True)
+        snap = snapshot_directory(tree_dir)
+    return SourceTreeSnapshot(workspace=ws, sha256=snap.sha256, entries=snap.entries)
+
+
+def verify_tree_pin(
+    workspace: Path,
+    expected_sha256: str,
+    *,
+    snapshot_kind: SnapshotKind = "working_tree",
+) -> bool:
+    """Return True iff ``workspace``'s live working tree or staged index matches ``expected_sha256``."""
     cleaned = expected_sha256.strip().lower()
     if not cleaned:
         return False
-    return snapshot_source_tree(workspace).sha256 == cleaned
+    if snapshot_kind == "staged_index":
+        try:
+            return snapshot_staged_index(workspace).sha256 == cleaned
+        except WorktreeError:
+            return False
+    if snapshot_kind == "working_tree":
+        return snapshot_source_tree(workspace).sha256 == cleaned
+    return False
 
 
 def changed_paths_between(

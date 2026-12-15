@@ -2531,6 +2531,314 @@ class Tier1CCLIBoardMCPTests(unittest.TestCase):
             self.assertTrue(linked_resp["result"]["isError"], linked_resp)
             self.assertIn("escapes configured server workspace root(s)", linked_resp["result"]["content"][0]["text"])
 
+    def test_issue_4612_01_git_guard_preserves_approved_base_after_commit(self) -> None:
+        """#4612-1 (Track B): git diff --exit-code HEAD -- protected.py compares against approved base A even after commit B."""
+        lp, pr, wt = _lp(), _pr(), _wt()
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            ok_v_reply = json.dumps({"approved": True, "summary": "Verified.", "findings": [], "gap_waivers": []})
+            reg = pr.BackendRegistry()
+            reg.register(_ScriptedBackend("agy", handler=lambda _r: pr.RunResult(exit_code=0, final_text=ok_v_reply)))
+            reg.register(_ScriptedBackend("codex", handler=lambda _r: pr.RunResult(exit_code=0, final_text=ok_v_reply)))
+
+            guard_repo = tmp / "guard_repo"
+            base_a = _make_git_repo(guard_repo, {"protected.py": "SECRET = 1\n", "app.py": "VAL = 1\n"})
+            guard_run = tmp / "guard_run"
+            guard_plan = lp.CanonicalPlan(
+                revision=1,
+                summary="Update app.py without changing protected.py",
+                milestones=(lp.PlanMilestone("M1", "Update app", "Edit app.py", ("AC1",), ("app.py",)),),
+                guards=(lp.GuardSpec(criterion_id="AC1", command="git diff --exit-code HEAD -- protected.py"),),
+                guard_only=True,
+            )
+            lp.save_plan(guard_run, guard_plan, approved=True)
+            lp.StateStore(guard_run).save(
+                lp.RunState(
+                    schema_version=2,
+                    run_id="run-4612-1",
+                    task="Update app without changing protected.py",
+                    status="DONE",
+                    phase="COMPLETE",
+                    mode="plan_only",
+                    project_root=str(guard_repo),
+                    workspace=str(guard_repo),
+                    branch_name="autocode/guard",
+                    base_commit=base_a,
+                    plan_revision=1,
+                    approved_plan_token=guard_plan.approval_token(),
+                    primary_backend="agy",
+                    primary_model="gemini-4-carbon",
+                    verifier_backend="codex",
+                    verifier_model="gpt-6.2-sol",
+                ),
+                event="approved",
+            )
+            # 1a. Uncommitted edit to protected.py -> CLI verify fails.
+            (guard_repo / "protected.py").write_text("SECRET = 2\n", encoding="utf-8")
+            c_uncomm, o_uncomm, _ = _capture_cli(
+                ["verify", "--plan", str(guard_run), "--workspace", str(guard_repo), "--json"],
+                registry=reg,
+            )
+            self.assertEqual(1, c_uncomm, o_uncomm)
+            self.assertFalse(json.loads(o_uncomm)["passed"])
+
+            # 1b. Commit same breaking bytes at B -> CLI verify against approved base A MUST STILL FAIL!
+            wt.run_git(guard_repo, ("add", "protected.py"))
+            wt.run_git(
+                guard_repo,
+                ("-c", "user.name=T", "-c", "user.email=t@t", "commit", "-qm", "commit-B"),
+            )
+            c_comm, o_comm, _ = _capture_cli(
+                ["verify", "--plan", str(guard_run), "--workspace", str(guard_repo), "--json"],
+                registry=reg,
+            )
+            self.assertEqual(1, c_comm, o_comm)
+            self.assertFalse(json.loads(o_comm)["passed"])
+
+            # 1c. Positive control: restore protected.py to A and commit only app.py edit at C -> MUST PASS!
+            (guard_repo / "protected.py").write_text("SECRET = 1\n", encoding="utf-8")
+            (guard_repo / "app.py").write_text("VAL = 2\n", encoding="utf-8")
+            wt.run_git(guard_repo, ("add", "protected.py", "app.py"))
+            wt.run_git(
+                guard_repo,
+                ("-c", "user.name=T", "-c", "user.email=t@t", "commit", "-qm", "commit-C"),
+            )
+            c_ok, o_ok, _ = _capture_cli(
+                ["verify", "--plan", str(guard_run), "--workspace", str(guard_repo), "--json"],
+                registry=reg,
+            )
+            self.assertEqual(0, c_ok, o_ok)
+            self.assertTrue(json.loads(o_ok)["passed"])
+
+    def test_issue_4612_04_staged_only_verify_receipt_usable_by_pr_and_rejects_index_drift(self) -> None:
+        """#4612-4: Staged-only verify --plan receipt is usable by `autocode pr` and refuses index drift."""
+        lp, pr, wt = _lp(), _pr(), _wt()
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            ok_v_reply = json.dumps({"approved": True, "summary": "Verified.", "findings": [], "gap_waivers": []})
+            reg = pr.BackendRegistry()
+            reg.register(_ScriptedBackend("agy", handler=lambda _r: pr.RunResult(exit_code=0, final_text=ok_v_reply)))
+            reg.register(_ScriptedBackend("codex", handler=lambda _r: pr.RunResult(exit_code=0, final_text=ok_v_reply)))
+
+            staged_repo = tmp / "staged_pr_repo"
+            staged_base = _make_git_repo(
+                staged_repo,
+                {
+                    "calc.py": "def double(x):\n    return x\n",
+                    "test_calc.py": (
+                        "import unittest, calc\n"
+                        "class T(unittest.TestCase):\n"
+                        "    def test_zero(self):\n"
+                        "        self.assertEqual(calc.double(0), 0)\n"
+                    ),
+                },
+            )
+            staged_run = tmp / "staged_pr_run"
+            staged_plan = lp.CanonicalPlan(
+                revision=1,
+                summary="Fix double(x)",
+                milestones=(
+                    lp.PlanMilestone("M1", "Fix double", "Return x * 2", ("AC1",), ("calc.py", "test_calc.py")),
+                ),
+            )
+            lp.save_plan(staged_run, staged_plan, approved=True)
+            lp.StateStore(staged_run).save(
+                lp.RunState(
+                    schema_version=2,
+                    run_id="run-4612-4",
+                    task="Fix double",
+                    status="DONE",
+                    phase="COMPLETE",
+                    mode="plan_only",
+                    project_root=str(staged_repo),
+                    workspace=str(staged_repo),
+                    branch_name="autocode/staged",
+                    base_commit=staged_base,
+                    plan_revision=1,
+                    approved_plan_token=staged_plan.approval_token(),
+                    primary_backend="agy",
+                    primary_model="gemini-4-carbon",
+                    verifier_backend="codex",
+                    verifier_model="gpt-6.2-sol",
+                ),
+                event="approved",
+            )
+            # Stage valid fix + regression test, then restore disk to base while retaining the staged index!
+            (staged_repo / "calc.py").write_text("def double(x):\n    return x * 2\n", encoding="utf-8")
+            (staged_repo / "test_calc.py").write_text(
+                "import unittest, calc\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_zero(self):\n"
+                "        self.assertEqual(calc.double(0), 0)\n"
+                "    def test_two(self):\n"
+                "        self.assertEqual(calc.double(2), 4)\n",
+                encoding="utf-8",
+            )
+            wt.run_git(staged_repo, ("add", "calc.py", "test_calc.py"))
+            (staged_repo / "calc.py").write_text("def double(x):\n    return x\n", encoding="utf-8")
+            (staged_repo / "test_calc.py").write_text(
+                "import unittest, calc\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_zero(self):\n"
+                "        self.assertEqual(calc.double(0), 0)\n",
+                encoding="utf-8",
+            )
+            c_sv, o_sv, e_sv = _capture_cli(
+                ["verify", "--plan", str(staged_run), "--workspace", str(staged_repo), "--json"],
+                registry=reg,
+            )
+            self.assertEqual(0, c_sv, f"stdout={o_sv}\nstderr={e_sv}")
+            sv_data = json.loads(o_sv)
+            self.assertTrue(sv_data["passed"])
+            self.assertEqual("staged_index", sv_data["pr_receipt"].get("snapshot_kind"))
+            self.assertEqual(str(staged_repo.resolve()), sv_data["pr_receipt"]["verified_workspace"])
+
+            # Public CLI `pr --json` MUST succeed validating the live staged index!
+            c_pr, o_pr, e_pr = _capture_cli(["pr", "--run-dir", str(staged_run), "--json"])
+            self.assertEqual(0, c_pr, f"stdout={o_pr}\nstderr={e_pr}")
+            pr_data = json.loads(o_pr)
+            self.assertTrue(pr_data["pin_valid"])
+
+            # Negative control: subsequent index drift MUST make `pr --json` fail closed!
+            (staged_repo / "calc.py").write_text("def double(x):\n    return x * 3\n", encoding="utf-8")
+            wt.run_git(staged_repo, ("add", "calc.py"))
+            (staged_repo / "calc.py").write_text("def double(x):\n    return x\n", encoding="utf-8")
+            c_drift, o_drift, e_drift = _capture_cli(["pr", "--run-dir", str(staged_run), "--json"])
+            self.assertEqual(1, c_drift, f"stdout={o_drift}\nstderr={e_drift}")
+
+    def test_issue_4612_13_verify_retains_approved_independent_routes_and_honors_overrides(self) -> None:
+        """#4612-13: Reversing default routes after approval must retain saved independent routes."""
+        cli_mod, lp, pr = _cli(), _lp(), _pr()
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            ok_v_reply = json.dumps({"approved": True, "summary": "Verified.", "findings": [], "gap_waivers": []})
+            reg = pr.BackendRegistry()
+            reg.register(_ScriptedBackend("agy", handler=lambda _r: pr.RunResult(exit_code=0, final_text=ok_v_reply)))
+            reg.register(_ScriptedBackend("codex", handler=lambda _r: pr.RunResult(exit_code=0, final_text=ok_v_reply)))
+            reg.register(
+                _ScriptedBackend("claude", handler=lambda _r: pr.RunResult(exit_code=0, final_text=ok_v_reply))
+            )
+
+            route_repo = tmp / "route_repo"
+            route_base = _make_git_repo(route_repo, {"README.md": "# Base\n"})
+            (route_repo / "README.md").write_text("# Updated\n", encoding="utf-8")
+            route_run = tmp / "route_run"
+            route_plan = lp.CanonicalPlan(
+                revision=1,
+                summary="Update README",
+                milestones=(lp.PlanMilestone("M1", "Docs", "Update README", ("AC1",), ("README.md",)),),
+            )
+            lp.save_plan(route_run, route_plan, approved=True)
+            lp.StateStore(route_run).save(
+                lp.RunState(
+                    schema_version=2,
+                    run_id="run-4612-13",
+                    task="Update README",
+                    status="DONE",
+                    phase="COMPLETE",
+                    mode="plan_only",
+                    project_root=str(route_repo),
+                    workspace=str(route_repo),
+                    branch_name="autocode/route",
+                    base_commit=route_base,
+                    plan_revision=1,
+                    approved_plan_token=route_plan.approval_token(),
+                    primary_backend="agy",
+                    primary_model="gemini-4-carbon",
+                    verifier_backend="codex",
+                    verifier_model="gpt-6.2-sol",
+                ),
+                event="approved",
+            )
+            # Reversed defaults: primary=codex, verifier=agy!
+            reversed_cfg = lp.LoopConfig(
+                primary_route=pr.RouteSpec("codex", "gpt-6.2-sol", "medium"),
+                verifier_route=pr.RouteSpec("agy", "gemini-4-carbon", "medium"),
+            )
+            res_retained = lp.verify_plan_workspace(
+                run_dir=route_run,
+                workspace=route_repo,
+                registry=reg,
+                config=reversed_cfg,
+                base_commit=route_base,
+            )
+            self.assertTrue(res_retained.passed, res_retained.detail)
+            self.assertIsNotNone(res_retained.pr_receipt)
+            self.assertEqual("codex", res_retained.pr_receipt.verifier_backend)
+
+            # Public CLI with reversed XDG defaults (primary=codex, verifier=agy):
+            xdg_rev = tmp / "xdg_rev"
+            with unittest.mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg_rev)}):
+                c_set, _, e_set = _capture_cli(
+                    ["setup", "--primary", "codex:gpt-6.2-sol", "--verifier", "agy:gemini-4-carbon", "--json"]
+                )
+                self.assertEqual(0, c_set, e_set)
+                # Without override -> retains approved run's codex verifier!
+                c_rv, o_rv, e_rv = _capture_cli(
+                    ["verify", "--plan", str(route_run), "--workspace", str(route_repo), "--json"],
+                    registry=reg,
+                )
+                self.assertEqual(0, c_rv, f"stdout={o_rv}\nstderr={e_rv}")
+                self.assertEqual("codex", json.loads(o_rv)["pr_receipt"]["verifier_backend"])
+                # Explicit authorized cross-vendor override -> honors claude!
+                c_ov, o_ov, e_ov = _capture_cli(
+                    [
+                        "verify",
+                        "--plan",
+                        str(route_run),
+                        "--workspace",
+                        str(route_repo),
+                        "--verifier",
+                        "claude:claude-fable-5-2",
+                        "--json",
+                    ],
+                    registry=reg,
+                )
+                self.assertEqual(0, c_ov, f"stdout={o_ov}\nstderr={e_ov}")
+                self.assertEqual("claude", json.loads(o_ov)["pr_receipt"]["verifier_backend"])
+                # Explicit override matching reversed ambient default primary (codex) still works against saved primary (agy)!
+                c_ov2, o_ov2, e_ov2 = _capture_cli(
+                    [
+                        "verify",
+                        "--plan",
+                        str(route_run),
+                        "--workspace",
+                        str(route_repo),
+                        "--verifier",
+                        "codex:gpt-6.2-sol",
+                        "--json",
+                    ],
+                    registry=reg,
+                )
+                self.assertEqual(0, c_ov2, f"stdout={o_ov2}\nstderr={e_ov2}")
+                self.assertEqual("codex", json.loads(o_ov2)["pr_receipt"]["verifier_backend"])
+                # Illegal same-vendor override against saved primary (agy) -> rejected!
+                c_bad_ov, o_bad_ov, e_bad_ov = _capture_cli(
+                    [
+                        "verify",
+                        "--plan",
+                        str(route_run),
+                        "--workspace",
+                        str(route_repo),
+                        "--verifier",
+                        "agy:gemini-4-neon",
+                        "--json",
+                    ],
+                    registry=reg,
+                )
+                self.assertEqual(1, c_bad_ov, f"stdout={o_bad_ov}\nstderr={e_bad_ov}")
+
+            # Server policy (MCP enforce_route_policy=True) still rejects reversed server policy mismatch!
+            policy_svc = cli_mod.AgentStepService(
+                registry=reg,
+                config=reversed_cfg,
+                environ={},
+                allowed_roots=(route_repo.resolve(), route_run.resolve()),
+                enforce_route_policy=True,
+            )
+            with self.assertRaises(lp.StateTransitionError):
+                policy_svc.verify(plan_run_dir=route_run, workspace=route_repo, base_commit=route_base)
+
 
 if __name__ == "__main__":
     unittest.main()

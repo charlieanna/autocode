@@ -26,7 +26,15 @@ from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Literal
 
-from .classify import DiffClassification, classify_diff, declared_test_names, is_test_path, strip_test_parameters
+from .classify import (
+    DiffClassification,
+    belongs_to_test_file,
+    classify_diff,
+    declared_test_names,
+    is_test_file,
+    is_test_path,
+    strip_test_parameters,
+)
 
 VerdictStatus = Literal["PASS", "FAIL", "UNVERIFIED", "DOCS_ONLY"]
 MutantOutcome = Literal["killed", "survived", "timeout", "not_run"]
@@ -943,14 +951,20 @@ def _product_seam_identifiers(
     return {n for n in names if len(n) >= 2 and n not in _SEAM_KEYWORDS}
 
 
+_CARGO_TARGET_ERR_RE = re.compile(r"^[^\s:]+ \((?:lib|bin|test|example|bench|build script)\b[^)]*\)$")
+
+
 def _is_suite_wide_collection_error(err: str) -> bool:
     """True when a runner reports a crate/suite-level build failure without naming a test file."""
-    return err == "cargo::[build failed]" or err.startswith("rspec::[") or err == "suite::[load error]"
+    if err == "cargo::[build failed]" or err.startswith("rspec::[") or err == "suite::[load error]":
+        return True
+    key = err.removeprefix("::").partition("::[")[0]
+    return bool(_CARGO_TARGET_ERR_RE.fullmatch(key))
 
 
 def _collection_error_matches_test(err: str, tid: str) -> bool:
     """True when structured collection/build error ``err`` is attributable to candidate test ``tid``."""
-    err_base = err.split("::", 1)[0].strip().removeprefix("./")
+    err_base = err.removeprefix("::").split("::", 1)[0].strip().removeprefix("./")
     if not err_base:
         return False
     if "::" in tid:
@@ -963,10 +977,11 @@ def _collection_error_matches_test(err: str, tid: str) -> bool:
             tid_mod = ".".join(_python_module_parts(tid_base))
             if tid_mod and (err_base == tid_mod or tid_mod.endswith("." + err_base)):
                 return True
-            if err_base.startswith("unittest.loader._FailedTest."):
-                leaf = err_base.rsplit(".", 1)[-1]
-                if PurePosixPath(tid_base).stem == leaf or leaf in tid_mod.split("."):
-                    return True
+            for prefix in ("unittest.loader._FailedTest.", "unittest.loader.ModuleImportFailure."):
+                if err_base.startswith(prefix):
+                    leaf = err_base.rsplit(".", 1)[-1]
+                    if PurePosixPath(tid_base).stem == leaf or leaf in tid_mod.split("."):
+                        return True
         if err_base.endswith(".py"):
             err_mod = ".".join(_python_module_parts(err_base))
             if err_mod and (
@@ -978,10 +993,128 @@ def _collection_error_matches_test(err: str, tid: str) -> bool:
         return bool(
             _DOTTED_RE.fullmatch(err_base) and _DOTTED_RE.fullmatch(tid_base) and tid_base.startswith(err_base + ".")
         )
-    if err_base.startswith("unittest.loader._FailedTest."):
-        return tid.startswith(err_base.removeprefix("unittest.loader._FailedTest.") + ".")
+    for prefix in ("unittest.loader._FailedTest.", "unittest.loader.ModuleImportFailure."):
+        if err_base.startswith(prefix):
+            return tid.startswith(err_base.removeprefix(prefix) + ".")
     err_mod = ".".join(_python_module_parts(err_base)) if err_base.endswith(".py") else err_base
     return bool(err_mod) and tid.startswith(err_mod + ".")
+
+
+def _test_id_prefixes_for_file(path: str) -> tuple[str, ...]:
+    norm = path.replace("\\", "/").lstrip("./")
+    pure = PurePosixPath(norm)
+    parts = [*pure.parent.parts, pure.stem] if pure.suffix else list(pure.parts)
+    dotted = [".".join(parts[start:]) for start in range(len(parts)) if parts[start:]]
+    return tuple(dict.fromkeys([f"{norm}::", *(f"{name}{mark}" for name in dotted for mark in (".", "::"))]))
+
+
+def _file_defines_reported_tests(paths: Sequence[str], results: SuiteResults | None) -> list[str]:
+    if results is None:
+        return []
+    ids = (*results.passed, *results.failed, *results.skipped, *results.collection_errors)
+    prefixes = tuple(prefix for path in paths for prefix in _test_id_prefixes_for_file(path))
+    found: set[str] = set()
+    for tid in ids:
+        if any(belongs_to_test_file(tid, path) for path in paths) or any(tid.startswith(p) for p in prefixes):
+            found.add(tid)
+    return sorted(found)
+
+
+def _test_support_only_files(
+    diff: DiffClassification,
+    changes: Mapping[str, str],
+    eb_res: SuiteResults | None,
+    cand_res: SuiteResults | None,
+    *,
+    effective_base_texts: Mapping[str, str] | None,
+    candidate_blobs: Mapping[str, bytes] | None,
+) -> tuple[str, ...]:
+    """Return changed test-support paths when the change repairs only non-test support files (fixtures/data/helpers)."""
+    if not diff.test_files or diff.product_files:
+        return ()
+    if any(changes.get(rel) == "deleted" for rel in diff.test_files):
+        return ()
+    if any(is_test_file(rel) for rel in diff.test_files):
+        return ()
+    if eb_res is None or not eb_res.complete or cand_res is None or not cand_res.complete:
+        return ()
+    if _file_defines_reported_tests(diff.test_files, eb_res) or _file_defines_reported_tests(diff.test_files, cand_res):
+        return ()
+    for rel in diff.test_files:
+        if rel.endswith(".rs"):
+            base_txt = (effective_base_texts or {}).get(rel, "")
+            cand_raw = (candidate_blobs or {}).get(rel)
+            cand_txt = cand_raw.decode("utf-8", errors="replace") if cand_raw is not None else ""
+            if declared_test_names(rel, base_txt) or declared_test_names(rel, cand_txt):
+                return ()
+    return diff.test_files
+
+
+def _unloadable_base_repaired_tests(
+    diff: DiffClassification,
+    changes: Mapping[str, str],
+    *,
+    candidate_receipt: CommandReceipt | None,
+    effective_base_receipt: CommandReceipt | None,
+    candidate_with_base_tests_receipt: CommandReceipt | None,
+) -> tuple[list[str], list[str]]:
+    """Return ``(fail_to_pass_tests, original_reloaded_tests)`` when a product repair makes unloadable base tests pass."""
+    if not diff.product_files or any(changes.get(rel) != "added" for rel in diff.test_files):
+        return [], []
+    if (
+        candidate_receipt is None
+        or not candidate_receipt.completed
+        or candidate_receipt.exit_code != 0
+        or effective_base_receipt is None
+        or not effective_base_receipt.completed
+        or candidate_with_base_tests_receipt is None
+        or not candidate_with_base_tests_receipt.completed
+    ):
+        return [], []
+    eb_res = effective_base_receipt.results
+    cand_res = candidate_receipt.results
+    cb_res = candidate_with_base_tests_receipt.results
+    if (
+        eb_res is None
+        or eb_res.aborted
+        or not eb_res.collection_errors
+        or cand_res is None
+        or not cand_res.complete
+        or cand_res.collection_errors
+        or cand_res.failed
+        or cb_res is None
+        or not cb_res.complete
+        or cb_res.collection_errors
+    ):
+        return [], []
+    eb_ran_failed = set(eb_res.failed) - set(eb_res.collection_errors)
+    if not set(cb_res.failed) <= eb_ran_failed:
+        return [], []
+    eb_known_aliases = _expand_python_aliases([*eb_res.passed, *eb_res.failed, *eb_res.skipped])
+    cand_passed_aliases = _expand_python_aliases(cand_res.passed)
+    cb_newly_loaded = [
+        tid
+        for tid in sorted(cb_res.passed)
+        if tid not in eb_known_aliases
+        and not (_expand_python_aliases([tid]) & eb_known_aliases)
+        and (tid in cand_passed_aliases or bool(_expand_python_aliases([tid]) & cand_passed_aliases))
+    ]
+    if not cb_newly_loaded:
+        return [], []
+    if not all(
+        any(_is_suite_wide_collection_error(err) or _collection_error_matches_test(err, tid) for tid in cb_newly_loaded)
+        for err in eb_res.collection_errors
+    ):
+        return [], []
+    cb_loaded_aliases = _expand_python_aliases(cb_newly_loaded)
+    added_passed = [
+        tid
+        for tid in sorted(cand_res.passed)
+        if tid not in eb_known_aliases
+        and tid not in cb_loaded_aliases
+        and not (_expand_python_aliases([tid]) & (eb_known_aliases | cb_loaded_aliases))
+    ]
+    return sorted(dict.fromkeys([*cb_newly_loaded, *added_passed])), cb_newly_loaded
 
 
 def _resolve_test_blob_path(
@@ -1238,8 +1371,8 @@ def judge_proof(
             gap_map=gap_map,
         )
 
-    has_declared_guards = bool(guard_only or guards or guard_command_receipts or acceptance_command_receipts)
-    if diff.kind == "docs_only" and not has_declared_guards:
+    has_explicit_checks = bool(guard_only or guards or guard_command_receipts or acceptance_command_receipts)
+    if diff.kind == "docs_only" and not has_explicit_checks and candidate_receipt is None:
         return ProofVerdict(
             status="DOCS_ONLY",
             diff_kind="docs_only",
@@ -1279,7 +1412,8 @@ def judge_proof(
 
     # 1. Candidate run check (must complete, pass, and have complete attribution if per-test results were reported).
     if candidate_receipt is None:
-        unverified.append("candidate test run receipt is missing")
+        if diff.kind != "docs_only" or any(g.test_name is not None for g in guards):
+            unverified.append("candidate test run receipt is missing")
     elif not candidate_receipt.completed:
         unverified.append(f"candidate test run did not complete ({candidate_receipt.error or 'timeout'})")
     elif candidate_receipt.exit_code != 0:
@@ -1293,7 +1427,26 @@ def judge_proof(
             if candidate_receipt.results is not None and candidate_receipt.results.collection_errors
             else []
         )
-        if cand_failed:
+        docs_only_preexisting_only = (
+            diff.kind == "docs_only"
+            and effective_base_receipt is not None
+            and effective_base_receipt.completed
+            and effective_base_receipt.exit_code != 0
+            and effective_base_receipt.results is not None
+            and candidate_receipt.results is not None
+            and effective_base_receipt.results.complete
+            and candidate_receipt.results.complete
+            and bool(cand_failed)
+            and not cand_coll
+            and set(cand_failed) <= set(effective_base_receipt.results.failed)
+            and set(effective_base_receipt.results.passed) <= set(candidate_receipt.results.passed)
+        )
+        if docs_only_preexisting_only:
+            notes.append(
+                f"documentation-only diff: {len(cand_failed)} pre-existing base test failure(s) unchanged; "
+                "zero regressions"
+            )
+        elif cand_failed:
             failures.append(f"candidate tests failed: {', '.join(cand_failed[:10])}")
         elif cand_coll:
             tail_hint = " ".join((candidate_receipt.tail or "").strip().split())[-400:]
@@ -1324,44 +1477,47 @@ def judge_proof(
     if guard_only and not guards and not cmd_receipts:
         unverified.append("guard-only refactor has no declared guard tests or guard commands")
     for guard in guards:
+        if guard.command is None and guard.test_name is None:
+            unverified.append(f"guard {guard.criterion_id} specifies neither test_name nor command")
+            continue
         if guard.command is not None:
             pair = cmd_receipts.get(guard.command)
             if pair is None:
                 unverified.append(f"guard {guard.criterion_id} command `{guard.command}` was not executed")
-                continue
-            on_base, on_cand = pair
-            if not on_base.completed or not on_cand.completed:
-                unverified.append(f"guard {guard.criterion_id} command `{guard.command}` did not finish cleanly")
-            elif on_base.exit_code != 0:
-                failures.append(
-                    f"guard {guard.criterion_id} command `{guard.command}` fails on effective base "
-                    f"(exit {on_base.exit_code}); a guard must already pass on base"
-                )
-            elif on_cand.exit_code != 0:
-                failures.append(
-                    f"guard {guard.criterion_id} command `{guard.command}` passes on effective base "
-                    f"but fails on candidate (exit {on_cand.exit_code})"
-                )
             else:
-                pass_to_pass.append(f"cmd:{guard.command}")
-        elif guard.test_name is not None:
+                on_base, on_cand = pair
+                if not on_base.completed or not on_cand.completed:
+                    unverified.append(f"guard {guard.criterion_id} command `{guard.command}` did not finish cleanly")
+                elif on_base.exit_code != 0:
+                    failures.append(
+                        f"guard {guard.criterion_id} command `{guard.command}` fails on effective base "
+                        f"(exit {on_base.exit_code}); a guard must already pass on base"
+                    )
+                elif on_cand.exit_code != 0:
+                    failures.append(
+                        f"guard {guard.criterion_id} command `{guard.command}` passes on effective base "
+                        f"but fails on candidate (exit {on_cand.exit_code})"
+                    )
+                else:
+                    pass_to_pass.append(f"cmd:{guard.command}")
+        if guard.test_name is not None:
             base_res = (
                 effective_base_receipt.results if effective_base_receipt and effective_base_receipt.completed else None
             )
             cand_res = candidate_receipt.results if candidate_receipt and candidate_receipt.completed else None
             if base_res is None or not base_res.complete or cand_res is None or not cand_res.complete:
                 unverified.append(f"guard {guard.criterion_id} ({guard.test_name}) lacks complete per-test results")
-                continue
-            base_hits = _match_guard_test(guard.test_name, base_res.passed)
-            cand_hits = _match_guard_test(guard.test_name, cand_res.passed)
-            if not base_hits:
-                failures.append(f"guard {guard.criterion_id} ({guard.test_name}) did not pass on effective base")
-            elif not cand_hits:
-                failures.append(
-                    f"guard {guard.criterion_id} ({guard.test_name}) passed on effective base but not on candidate"
-                )
             else:
-                pass_to_pass.extend(cand_hits)
+                base_hits = _match_guard_test(guard.test_name, base_res.passed)
+                cand_hits = _match_guard_test(guard.test_name, cand_res.passed)
+                if not base_hits:
+                    failures.append(f"guard {guard.criterion_id} ({guard.test_name}) did not pass on effective base")
+                elif not cand_hits:
+                    failures.append(
+                        f"guard {guard.criterion_id} ({guard.test_name}) passed on effective base but not on candidate"
+                    )
+                else:
+                    pass_to_pass.extend(cand_hits)
 
     # Also enforce any standalone guard_command_receipts passed without an explicit GuardCriterion object.
     declared_guard_cmds = {g.command for g in guards if g.command is not None}
@@ -1382,9 +1538,22 @@ def judge_proof(
         else:
             pass_to_pass.append(f"cmd:{cmd_key}")
 
+    unloadable_repaired_all: list[str] = []
+    unloadable_repaired_orig: list[str] = []
     if guard_only:
         notes.append("behavior-preserving refactor verified pass-to-pass without fabricating failing-on-base tests")
+    elif diff.kind == "docs_only":
+        notes.append(
+            "documentation-only diff; existing suite and declared checks verified without new code test demands"
+        )
     else:
+        unloadable_repaired_all, unloadable_repaired_orig = _unloadable_base_repaired_tests(
+            diff,
+            changes,
+            candidate_receipt=candidate_receipt,
+            effective_base_receipt=effective_base_receipt,
+            candidate_with_base_tests_receipt=candidate_with_base_tests_receipt,
+        )
         # Behavior-changing code/mixed diff requires fail-to-pass proof on base_with_candidate_tests.
         if base_with_candidate_tests_receipt is None:
             unverified.append("base_with_candidate_tests replay receipt is missing")
@@ -1518,6 +1687,36 @@ def judge_proof(
                             "feature import-seam credit: new tests could not collect on base and pass on candidate"
                         )
                 if not fail_to_pass:
+                    support_files = _test_support_only_files(
+                        diff,
+                        changes,
+                        eb_res_f2p,
+                        cand_res,
+                        effective_base_texts=effective_base_texts,
+                        candidate_blobs=candidate_blobs,
+                    )
+                    if support_files and eb_res_f2p is not None:
+                        eb_ran_failed = set(eb_res_f2p.failed) - set(eb_res_f2p.collection_errors)
+                        support_flipped = [
+                            tid
+                            for tid in sorted(cand_passed)
+                            if tid in eb_ran_failed
+                            or (eb_ran_failed and bool(_expand_python_aliases([tid]) & eb_ran_failed))
+                        ]
+                        if support_flipped:
+                            fail_to_pass.extend(support_flipped)
+                            notes.append(
+                                "test-support-only repair ("
+                                + ", ".join(support_files[:5])
+                                + "): changed support files define no tests and existing failing tests now pass"
+                            )
+                if not fail_to_pass and unloadable_repaired_all:
+                    fail_to_pass.extend(unloadable_repaired_all)
+                    notes.append(
+                        "unloadable-base product repair: previously blocked original tests now load and pass: "
+                        + ", ".join(unloadable_repaired_orig[:20])
+                    )
+                if not fail_to_pass:
                     if new_base_uncollected and not allow_import_seam:
                         failures.append(
                             "the candidate's tests failed to collect on the unfixed effective base "
@@ -1557,7 +1756,19 @@ def judge_proof(
         else:
             eb_res = effective_base_receipt.results
             cb_res = candidate_with_base_tests_receipt.results
-            if eb_res is not None and cb_res is not None and eb_res.complete and cb_res.complete:
+            unloadable_preservation_ok = bool(
+                unloadable_repaired_orig
+                and eb_res is not None
+                and cb_res is not None
+                and cb_res.complete
+                and not cb_res.collection_errors
+            )
+            if (
+                eb_res is not None
+                and cb_res is not None
+                and cb_res.complete
+                and (eb_res.complete or unloadable_preservation_ok)
+            ):
                 eb_passed = set(eb_res.passed)
                 cb_failed = set(cb_res.failed)
                 cb_passed_aliases = _expand_python_aliases(cb_res.passed)
@@ -1686,6 +1897,8 @@ def judge_proof(
         status = "FAIL"
     elif unverified:
         status = "UNVERIFIED"
+    elif diff.kind == "docs_only" and not has_explicit_checks:
+        status = "DOCS_ONLY"
     else:
         status = "PASS"
 

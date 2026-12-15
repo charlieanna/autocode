@@ -134,6 +134,7 @@ class RunState:
     max_repair_rounds: int = 2
     pending_repair_feedback: str = ""
     verified_tree_sha256: str | None = None
+    stopped_tree_sha256: str | None = None
     delivered_commit_sha: str | None = None
     stop_reason: StopReason | None = None
     stop_detail: str = ""
@@ -245,6 +246,7 @@ def state_from_dict(data: Mapping[str, Any]) -> RunState:
         max_repair_rounds=max_repair_rounds,
         pending_repair_feedback=str(data.get("pending_repair_feedback") or ""),
         verified_tree_sha256=str(data["verified_tree_sha256"]) if data.get("verified_tree_sha256") else None,
+        stopped_tree_sha256=str(data["stopped_tree_sha256"]) if data.get("stopped_tree_sha256") else None,
         delivered_commit_sha=str(data["delivered_commit_sha"]) if data.get("delivered_commit_sha") else None,
         stop_reason=data.get("stop_reason"),
         stop_detail=str(data.get("stop_detail") or ""),

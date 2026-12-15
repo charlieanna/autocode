@@ -102,6 +102,18 @@ def _git(repo: Path, *args: str) -> str:
     return res.stdout.strip()
 
 
+def _make_git_repo(repo: Path, files: dict[str, str]) -> str:
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-q")
+    for rel, content in files.items():
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "base")
+    return _git(repo, "rev-parse", "HEAD")
+
+
 def _run_unittest_receipt(tree: Path):
     """Run real ``python -m unittest discover -v`` in ``tree`` and parse a normalized CommandReceipt."""
     p = _proof()
@@ -2973,6 +2985,298 @@ class AuditFindings6To9Tests(unittest.TestCase):
         self.assertEqual("FAIL", v_go.status)
         self.assertEqual(("example.com/a::TestOld",), v_go.superseded_matched)
         self.assertTrue(any("example.com/b::[package failed]" in f for f in v_go.failures))
+
+    def test_issue_4612_03_dual_field_guard_rejected_and_enforced(self) -> None:
+        """#4612-3: Guard with BOTH test_name and command is rejected by plan.validate() AND checked by judge_proof."""
+        p = _proof()
+        lp = importlib.import_module("autocode.loop")
+        dual_plan = lp.CanonicalPlan(
+            revision=1,
+            summary="Refactor with ambiguous guard",
+            milestones=(lp.PlanMilestone("M1", "Refactor", "Refactor cleanly"),),
+            guards=(lp.GuardSpec(criterion_id="G1", test_name="test_missing", command="true"),),
+            guard_only=True,
+        )
+        with self.assertRaises(lp.PlanError):
+            dual_plan.validate()
+
+        ok_cmd = p.CommandReceipt("true", 0)
+        suite_ok = p.CommandReceipt(
+            "pytest",
+            0,
+            results=p.SuiteResults(passed=("tests/test_a.py::test_other",), complete=True),
+        )
+        v_dual = p.judge_proof(
+            changes={"app.py": "modified"},
+            candidate_receipt=suite_ok,
+            effective_base_receipt=suite_ok,
+            candidate_with_base_tests_receipt=suite_ok,
+            guards=(p.GuardCriterion(criterion_id="G1", test_name="test_missing", command="true"),),
+            guard_command_receipts={"true": (ok_cmd, ok_cmd)},
+            guard_only=True,
+        )
+        self.assertEqual("FAIL", v_dual.status, v_dual)
+        self.assertTrue(any("test_missing" in f for f in v_dual.failures), v_dual.failures)
+
+    def test_issue_4612_05_docs_only_acceptance_check_separated_from_refactor_guards(self) -> None:
+        """#4612-5: README-only repo with candidate acceptance check `check: run grep new README.md`."""
+        lp = importlib.import_module("autocode.loop")
+        with tempfile.TemporaryDirectory() as tmp_str:
+            readme_repo = Path(tmp_str) / "readme_accept_repo"
+            readme_base = _make_git_repo(readme_repo, {"README.md": "# Title\nold\n"})
+            accept_plan = lp.CanonicalPlan(
+                revision=1,
+                summary="Document new behavior",
+                milestones=(
+                    lp.PlanMilestone(
+                        "M1",
+                        "Update README",
+                        "Add new text",
+                        acceptance_criteria=("check: run grep new README.md",),
+                    ),
+                ),
+            )
+            (readme_repo / "README.md").write_text("# Title\nnew\n", encoding="utf-8")
+            res_acc_pass = lp.run_unified_proof(workspace=readme_repo, plan=accept_plan, base_commit=readme_base)
+            self.assertEqual("PASS", res_acc_pass.verdict.status, res_acc_pass.verdict)
+
+            # Negative control: failing acceptance check MUST FAIL!
+            (readme_repo / "README.md").write_text("# Title\nstill old\n", encoding="utf-8")
+            res_acc_fail = lp.run_unified_proof(workspace=readme_repo, plan=accept_plan, base_commit=readme_base)
+            self.assertEqual("FAIL", res_acc_fail.verdict.status, res_acc_fail.verdict)
+
+    def test_issue_4612_06_docs_only_runs_existing_contract_test_and_catches_regression(self) -> None:
+        """#4612-6: Existing README contract test catches docs-only regressions while prose passes."""
+        lp = importlib.import_module("autocode.loop")
+        with tempfile.TemporaryDirectory() as tmp_str:
+            doc_test_repo = Path(tmp_str) / "doc_contract_repo"
+            doc_test_base = _make_git_repo(
+                doc_test_repo,
+                {
+                    "README.md": "# Guide\nCONTRACT_TOKEN\n",
+                    "tests/__init__.py": "",
+                    "tests/test_readme.py": (
+                        "import pathlib, unittest\n"
+                        "class ReadmeTest(unittest.TestCase):\n"
+                        "    def test_readme_contract(self):\n"
+                        "        text = (pathlib.Path(__file__).resolve().parents[1] / 'README.md').read_text()\n"
+                        "        self.assertIn('CONTRACT_TOKEN', text)\n"
+                    ),
+                },
+            )
+            plain_doc_plan = lp.CanonicalPlan(
+                revision=1,
+                summary="Edit README",
+                milestones=(lp.PlanMilestone("M1", "Edit README", "Update prose"),),
+            )
+            (doc_test_repo / "README.md").write_text("# Guide\nBROKEN\n", encoding="utf-8")
+            res_doc_broken = lp.run_unified_proof(
+                workspace=doc_test_repo, plan=plain_doc_plan, base_commit=doc_test_base
+            )
+            self.assertEqual("FAIL", res_doc_broken.verdict.status, res_doc_broken.verdict)
+
+            # Positive control: valid README prose edit keeping contract green -> DOCS_ONLY without demanding new tests!
+            (doc_test_repo / "README.md").write_text("# Guide\nCONTRACT_TOKEN\nMore prose.\n", encoding="utf-8")
+            res_doc_ok = lp.run_unified_proof(workspace=doc_test_repo, plan=plain_doc_plan, base_commit=doc_test_base)
+            self.assertEqual("DOCS_ONLY", res_doc_ok.verdict.status, res_doc_ok.verdict)
+
+            # Track A parity on a red base: unrelated pre-existing failure does not block prose-only edit,
+            # while breaking a passing README contract test STILL fails!
+            red_base_repo = Path(tmp_str) / "doc_red_base_repo"
+            red_base = _make_git_repo(
+                red_base_repo,
+                {
+                    "README.md": "# Guide\nCONTRACT_TOKEN\n",
+                    "tests/__init__.py": "",
+                    "tests/test_readme.py": (
+                        "import pathlib, unittest\n"
+                        "class ReadmeTest(unittest.TestCase):\n"
+                        "    def test_readme_contract(self):\n"
+                        "        text = (pathlib.Path(__file__).resolve().parents[1] / 'README.md').read_text()\n"
+                        "        self.assertIn('CONTRACT_TOKEN', text)\n"
+                        "    def test_unrelated_preexisting_red(self):\n"
+                        "        self.assertEqual(1, 2)\n"
+                    ),
+                },
+            )
+            (red_base_repo / "README.md").write_text("# Guide\nCONTRACT_TOKEN\nExtra note.\n", encoding="utf-8")
+            res_red_ok = lp.run_unified_proof(workspace=red_base_repo, plan=plain_doc_plan, base_commit=red_base)
+            self.assertEqual("DOCS_ONLY", res_red_ok.verdict.status, res_red_ok.verdict)
+
+            (red_base_repo / "README.md").write_text("# Guide\nBROKEN\n", encoding="utf-8")
+            res_red_broken = lp.run_unified_proof(workspace=red_base_repo, plan=plain_doc_plan, base_commit=red_base)
+            self.assertEqual("FAIL", res_red_broken.verdict.status, res_red_broken.verdict)
+            self.assertTrue(
+                any("test_readme_contract" in item for item in res_red_broken.verdict.regressed_tests),
+                res_red_broken.verdict,
+            )
+
+    def test_issue_4612_07_test_support_only_repair_proof_and_controls(self) -> None:
+        """#4612-7: Test-support-only repair (`tests/data/week.json`) + assertion/deletion negative controls."""
+        lp = importlib.import_module("autocode.loop")
+        with tempfile.TemporaryDirectory() as tmp_str:
+            ts_repo = Path(tmp_str) / "test_support_repo"
+            ts_test_src = (
+                "import datetime, json, unittest\n"
+                "from pathlib import Path\n"
+                "from dates import days_between\n\n"
+                "class DateTests(unittest.TestCase):\n"
+                "    def test_week_is_seven_days(self):\n"
+                "        a, b = json.loads((Path(__file__).parent / 'data' / 'week.json').read_text())\n"
+                "        self.assertEqual(7, days_between(datetime.date.fromisoformat(a), datetime.date.fromisoformat(b)))\n"
+                "    def test_same_day(self):\n"
+                "        d = datetime.date(2024, 1, 1)\n"
+                "        self.assertEqual(0, days_between(d, d))\n"
+            )
+            ts_base = _make_git_repo(
+                ts_repo,
+                {
+                    "dates.py": "def days_between(a, b):\n    return (b - a).days\n",
+                    "tests/__init__.py": "",
+                    "tests/data/week.json": '["2024-03-01", "2024-03-07"]\n',
+                    "tests/test_dates.py": ts_test_src,
+                },
+            )
+            ts_plan = lp.CanonicalPlan(
+                revision=1,
+                summary="Fix week fixture data",
+                milestones=(
+                    lp.PlanMilestone("M1", "Fix week.json", "Fix fixture", advisory_paths=("tests/data/week.json",)),
+                ),
+            )
+            (ts_repo / "tests" / "data" / "week.json").write_text('["2024-03-01", "2024-03-08"]\n', encoding="utf-8")
+            res_ts_ok = lp.run_unified_proof(workspace=ts_repo, plan=ts_plan, base_commit=ts_base)
+            self.assertEqual("PASS", res_ts_ok.verdict.status, res_ts_ok.verdict)
+            self.assertTrue(
+                any("test_week_is_seven_days" in tid for tid in res_ts_ok.verdict.fail_to_pass),
+                res_ts_ok.verdict,
+            )
+
+            # Negative control 7a: weakening assertion in test_dates.py MUST FAIL!
+            (ts_repo / "tests" / "data" / "week.json").write_text('["2024-03-01", "2024-03-07"]\n', encoding="utf-8")
+            (ts_repo / "tests" / "test_dates.py").write_text(
+                ts_test_src.replace("assertEqual(7,", "assertEqual(6,"), encoding="utf-8"
+            )
+            res_ts_weak = lp.run_unified_proof(workspace=ts_repo, plan=ts_plan, base_commit=ts_base)
+            self.assertEqual("FAIL", res_ts_weak.verdict.status, res_ts_weak.verdict)
+
+            # Negative control 7b: deleting test_dates.py MUST FAIL!
+            (ts_repo / "tests" / "test_dates.py").unlink()
+            res_ts_del = lp.run_unified_proof(workspace=ts_repo, plan=ts_plan, base_commit=ts_base)
+            self.assertNotEqual("PASS", res_ts_del.verdict.status, res_ts_del.verdict)
+
+            # Negative control 7c: editing a helper that gains a collected test MUST FAIL!
+            helper_repo = Path(tmp_str) / "test_support_helper_repo"
+            helper_base = _make_git_repo(
+                helper_repo,
+                {
+                    "pyproject.toml": '[tool.pytest.ini_options]\npythonpath = ["."]\npython_files = ["*.py"]\n',
+                    "dates.py": "def days_between(a, b):\n    return (b - a).days\n",
+                    "tests/__init__.py": "",
+                    "tests/helpers.py": (
+                        "import datetime\n"
+                        "def week():\n"
+                        "    start = datetime.date(2024, 3, 1)\n"
+                        "    return start, start + datetime.timedelta(days=6)\n"
+                    ),
+                    "tests/test_dates.py": (
+                        "from dates import days_between\n"
+                        "from tests.helpers import week\n"
+                        "def test_week_is_seven_days():\n"
+                        "    assert days_between(*week()) == 7\n"
+                    ),
+                },
+            )
+            (helper_repo / "tests" / "helpers.py").write_text(
+                "import datetime\n"
+                "def week():\n"
+                "    start = datetime.date(2024, 3, 1)\n"
+                "    return start, start + datetime.timedelta(days=7)\n"
+                "def test_fake_in_helper():\n"
+                "    assert True\n",
+                encoding="utf-8",
+            )
+            res_helper_sneak = lp.run_unified_proof(workspace=helper_repo, plan=ts_plan, base_commit=helper_base)
+            self.assertEqual("FAIL", res_helper_sneak.verdict.status, res_helper_sneak.verdict)
+
+    def test_issue_4612_08_unloadable_base_product_repair_proof_and_controls(self) -> None:
+        """#4612-8: Unloadable-base product repair (merge conflict in amounts.py) + negative controls."""
+        lp = importlib.import_module("autocode.loop")
+        with tempfile.TemporaryDirectory() as tmp_str:
+            ul_repo = Path(tmp_str) / "unloadable_repo"
+            head_code = "def parse(text):\n    return -float(text[1:]) if text.startswith('-') else float(text)\n"
+            theirs_code = "def parse(text):\n    return float(text[:-1]) / 100 if text.endswith('%') else float(text)\n"
+            conflict_code = "<<<<<<< HEAD\n" + head_code + "=======\n" + theirs_code + ">>>>>>> feature/percent\n"
+            resolved_code = (
+                "def parse(text):\n"
+                "    sign = -1 if text.startswith('-') else 1\n"
+                "    text = text.lstrip('-')\n"
+                "    return sign * (float(text[:-1]) / 100 if text.endswith('%') else float(text))\n"
+            )
+            ul_tests = (
+                "import unittest\nfrom amounts import parse\n\n"
+                "class AmountTests(unittest.TestCase):\n"
+                "    def test_a_negative_number(self):\n        self.assertEqual(-3.5, parse('-3.5'))\n"
+                "    def test_a_percentage(self):\n        self.assertEqual(0.5, parse('50%'))\n"
+            )
+            ul_base = _make_git_repo(
+                ul_repo,
+                {
+                    "amounts.py": conflict_code,
+                    "test_amounts.py": ul_tests,
+                    "labels.py": "def label(count):\n    return f'n={count}'\n",
+                    "test_labels.py": (
+                        "import unittest\nfrom labels import label\n\n"
+                        "class LabelTests(unittest.TestCase):\n"
+                        "    def test_label(self):\n        self.assertEqual('n=1', label(1))\n"
+                    ),
+                },
+            )
+            ul_plan = lp.CanonicalPlan(
+                revision=1,
+                summary="Resolve conflict markers in amounts.py",
+                milestones=(
+                    lp.PlanMilestone("M1", "Resolve conflict", "Keep both sides", advisory_paths=("amounts.py",)),
+                ),
+            )
+            (ul_repo / "amounts.py").write_text(resolved_code, encoding="utf-8")
+            res_ul_ok = lp.run_unified_proof(
+                workspace=ul_repo, plan=ul_plan, base_commit=ul_base, max_mutants_per_file=2
+            )
+            self.assertEqual("PASS", res_ul_ok.verdict.status, res_ul_ok.verdict)
+            self.assertTrue(
+                any("test_a_negative_number" in tid for tid in res_ul_ok.verdict.fail_to_pass)
+                and any("test_a_percentage" in tid for tid in res_ul_ok.verdict.fail_to_pass),
+                res_ul_ok.verdict,
+            )
+            self.assertTrue(
+                any("test_label" in tid for tid in res_ul_ok.verdict.pass_to_pass),
+                res_ul_ok.verdict,
+            )
+
+            # Negative control 8a: resolving only one side (leaving test_a_percentage failing) -> FAIL!
+            (ul_repo / "amounts.py").write_text(head_code, encoding="utf-8")
+            res_ul_half = lp.run_unified_proof(
+                workspace=ul_repo, plan=ul_plan, base_commit=ul_base, max_mutants_per_file=1
+            )
+            self.assertEqual("FAIL", res_ul_half.verdict.status, res_ul_half.verdict)
+
+            # Negative control 8b: resolving amounts.py while deleting test_amounts.py -> FAIL!
+            (ul_repo / "amounts.py").write_text(resolved_code, encoding="utf-8")
+            (ul_repo / "test_amounts.py").unlink()
+            res_ul_del = lp.run_unified_proof(
+                workspace=ul_repo, plan=ul_plan, base_commit=ul_base, max_mutants_per_file=1
+            )
+            self.assertNotEqual("PASS", res_ul_del.verdict.status, res_ul_del.verdict)
+
+            # Negative control 8c: resolving amounts.py while editing test_amounts.py -> NOT PASS!
+            (ul_repo / "test_amounts.py").write_text(
+                ul_tests.replace("50%", "25%").replace("0.5", "0.25"), encoding="utf-8"
+            )
+            res_ul_edit = lp.run_unified_proof(
+                workspace=ul_repo, plan=ul_plan, base_commit=ul_base, max_mutants_per_file=1
+            )
+            self.assertNotEqual("PASS", res_ul_edit.verdict.status, res_ul_edit.verdict)
 
 
 if __name__ == "__main__":

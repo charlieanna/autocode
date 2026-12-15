@@ -21,7 +21,6 @@ import hashlib
 import json
 import math
 import os
-import posixpath
 import re
 import shutil
 import tempfile
@@ -71,6 +70,7 @@ from autocode.providers import (
     vendor_for_route,
 )
 from autocode.worktree import (
+    DEFAULT_GIT_IDENTITY,
     DeliveryResult,
     DiffSummary,
     PRReceipt,
@@ -82,6 +82,7 @@ from autocode.worktree import (
     create_task_worktree,
     deliver_to_branch,
     diff_directory_against_workspace,
+    filter_index_entries,
     run_git,
     snapshot_source_tree,
     validate_gap_waivers,
@@ -540,44 +541,7 @@ def _sanitize_clean_symlinks(ws: Path, tree: Path, *, skip_dep_roots: bool = Fal
 
 
 def _filter_clean_index_entries(source_cwd: Path) -> tuple[list[bytes], bool] | None:
-    stage_proc = run_git(source_cwd, ("ls-files", "--stage", "-z"), check=False)
-    if stage_proc.returncode != 0:
-        return None
-    kept: list[bytes] = []
-    dropped = False
-    for raw in stage_proc.stdout.split(b"\0"):
-        if not raw:
-            continue
-        meta_b, sep, path_b = raw.partition(b"\t")
-        if not sep:
-            return None
-        meta_parts = meta_b.decode("ascii", errors="replace").split(" ")
-        if len(meta_parts) != 3:
-            return None
-        mode, oid, _stage = meta_parts
-        rel = os.fsdecode(path_b)
-        parts = PurePosixPath(rel).parts
-        if not parts or parts[0] in (".git", ".autocode") or ".." in parts:
-            dropped = True
-            continue
-        if mode == "120000":
-            blob = run_git(source_cwd, ("cat-file", "blob", oid), check=False)
-            if blob.returncode != 0:
-                return None
-            if b"\0" in blob.stdout:
-                dropped = True
-                continue
-            raw_target = os.fsdecode(blob.stdout)
-            if _raw_guard_link_touches_dep_or_escapes(rel, raw_target):
-                dropped = True
-                continue
-            norm = posixpath.normpath(posixpath.join(posixpath.dirname(rel), raw_target))
-            n_parts = PurePosixPath(norm).parts
-            if not n_parts or n_parts[0] in (".git", ".autocode", ".venv", "venv", "node_modules") or ".." in n_parts:
-                dropped = True
-                continue
-        kept.append(raw)
-    return kept, dropped
+    return filter_index_entries(source_cwd)
 
 
 def _staged_index_sha256(source_cwd: Path) -> str | None:
@@ -587,13 +551,18 @@ def _staged_index_sha256(source_cwd: Path) -> str | None:
     return hashlib.sha256(proc.stdout).hexdigest()
 
 
-def _materialize_clean_staged_workspace(ws: Path, target_dir: Path) -> tuple[set[str] | None, bool]:
+def _materialize_clean_staged_workspace(
+    ws: Path,
+    target_dir: Path,
+    *,
+    base_commit: str = "HEAD",
+) -> tuple[set[str] | None, bool]:
     """Create a detached Git worktree at ``target_dir`` whose index and disk materialize ``ws``'s filtered index."""
     ws_root = ws.resolve()
-    added = run_git(ws_root, ("worktree", "add", "--detach", "--quiet", str(target_dir), "HEAD"), check=False)
+    added = run_git(ws_root, ("worktree", "add", "--detach", "--quiet", str(target_dir), base_commit), check=False)
     if added.returncode != 0:
         return None, False
-    if not _sync_guard_worktree_tree_and_index(ws_root, target_dir, stage_working_tree=False):
+    if not _sync_guard_worktree_tree_and_index(ws_root, target_dir, stage_working_tree=False, base_commit=base_commit):
         run_git(ws_root, ("worktree", "remove", "--force", str(target_dir)), check=False)
         return None, False
     cached = run_git(target_dir, ("ls-files", "-z", "--cached"), check=False)
@@ -779,6 +748,7 @@ def _run_guard_commands_in_git_worktrees(
                     err = CommandReceipt(command=cmd, exit_code=1, tail="failed to prepare base git worktree")
                     receipts[cmd] = (err, err)
                 return receipts
+            cand_head_commit = base_commit
             if base_patch:
                 apply_proc = run_git(
                     base_wt,
@@ -791,6 +761,18 @@ def _run_guard_commands_in_git_worktrees(
                         err = CommandReceipt(command=cmd, exit_code=1, tail="failed to apply effective base patch")
                         receipts[cmd] = (err, err)
                     return receipts
+                wt_tree = run_git(base_wt, ("write-tree",), check=False)
+                if wt_tree.returncode == 0 and wt_tree.stdout.strip():
+                    eff_tree_sha = wt_tree.stdout.decode("ascii").strip()
+                    ct_proc = run_git(
+                        base_wt,
+                        ("commit-tree", eff_tree_sha, "-p", base_commit, "-m", "autocode effective base"),
+                        env=DEFAULT_GIT_IDENTITY,
+                        check=False,
+                    )
+                    if ct_proc.returncode == 0 and ct_proc.stdout.strip():
+                        cand_head_commit = ct_proc.stdout.decode("ascii").strip()
+                        run_git(base_wt, ("reset", "--soft", cand_head_commit), check=False)
             _sanitize_clean_symlinks(ws, base_wt)
             filtered_base = _filter_clean_index_entries(base_wt)
             if filtered_base is None:
@@ -822,7 +804,7 @@ def _run_guard_commands_in_git_worktrees(
                             receipts[cmd] = (err, err)
                         return receipts
                     run_git(base_wt, ("update-index", "-q", "--ignore-submodules", "--refresh"), check=False)
-            c_add = run_git(ws, ("worktree", "add", "--detach", "--quiet", str(cand_wt), "HEAD"), check=False)
+            c_add = run_git(ws, ("worktree", "add", "--detach", "--quiet", str(cand_wt), cand_head_commit), check=False)
             if c_add.returncode != 0:
                 for _g_idx, cmd in guard_commands:
                     err = CommandReceipt(command=cmd, exit_code=1, tail="failed to prepare candidate git worktree")
@@ -910,7 +892,8 @@ def run_unified_proof(
             base_commit_label=resolved_base,
         )
         acceptance_commands = plan.acceptance_commands()
-        has_plan_guards = bool(plan.guards or plan.guard_only or acceptance_commands)
+        has_refactor_guards = bool(plan.guards or plan.guard_only)
+        has_explicit_checks = bool(has_refactor_guards or acceptance_commands)
         if allow_staged_only and not changes:
             base_tree_ref = effective_base.base_commit
             if base_patch:
@@ -957,7 +940,9 @@ def run_unified_proof(
                         else:
                             raw_staged_changes[rel_s] = "modified"
             if raw_staged_changes:
-                kept_paths, staged_ws_created = _materialize_clean_staged_workspace(ws, staged_ws)
+                kept_paths, staged_ws_created = _materialize_clean_staged_workspace(
+                    ws, staged_ws, base_commit=effective_base.base_commit
+                )
                 if kept_paths is None:
                     raise WorktreeError("failed to materialize staged Git index for unified proof")
                 filtered_staged: dict[str, Literal["added", "modified", "deleted"]] = {
@@ -986,7 +971,7 @@ def run_unified_proof(
             if p.is_file() and not p.is_symlink():
                 candidate_blobs[rel] = p.read_bytes()
 
-        if diff_cls.kind == "empty" or (diff_cls.kind == "docs_only" and not has_plan_guards):
+        if diff_cls.kind == "empty":
             verdict = judge_proof(
                 changes=changes,
                 guard_only=plan.guard_only,
@@ -1016,6 +1001,25 @@ def run_unified_proof(
         ev_dir = work_scratch / f"evidence-{attempt_id}"
         ev_dir.mkdir(parents=True, exist_ok=True)
         fw = verify.detect_framework(replays.candidate, original=replays.effective_base)
+        if diff_cls.kind == "docs_only" and fw is None and not has_explicit_checks:
+            verdict = judge_proof(
+                changes=changes,
+                guard_only=plan.guard_only,
+                allow_import_seam=plan.allow_import_seam,
+                candidate_blobs=candidate_blobs,
+                roots=effective_base.roots,
+            )
+            return UnifiedProofResult(
+                source_tree_sha256=snap.sha256,
+                changes=changes,
+                verdict=verdict,
+                diff_unified=diff_summary.unified_diff,
+                framework_name=None,
+                diff_summary=diff_summary,
+                coverage_status="skipped_docs",
+                mutation_status="skipped_docs",
+                snapshot_kind=snapshot_kind,
+            )
 
         cand_receipt: CommandReceipt | None = None
         base_with_cand_receipt: CommandReceipt | None = None
@@ -1024,8 +1028,16 @@ def run_unified_proof(
         guard_cmd_receipts: dict[str, tuple[CommandReceipt, CommandReceipt]] = {}
         mutants: list[MutantRecord] = []
         uncovered_hunks: list[UncoveredHunk] = []
-        coverage_status = "skipped_no_product_diff" if not diff_cls.product_files else "not_run"
-        mutation_status = "skipped_no_product_diff" if not diff_cls.product_files else "not_run"
+        coverage_status = (
+            "skipped_docs"
+            if diff_cls.kind == "docs_only"
+            else ("skipped_no_product_diff" if not diff_cls.product_files else "not_run")
+        )
+        mutation_status = (
+            "skipped_docs"
+            if diff_cls.kind == "docs_only"
+            else ("skipped_no_product_diff" if not diff_cls.product_files else "not_run")
+        )
 
         # Run explicit guard shell commands inside isolated detached Git worktrees (so Git-aware guards work).
         cmd_guards = [(g_idx, g.command) for g_idx, g in enumerate(plan.guards) if g.command]
@@ -1050,9 +1062,7 @@ def run_unified_proof(
             )
 
         proof_notes: list[str] = []
-        named_test_guards = any(g.test_name is not None for g in plan.guards)
-        docs_cmd_only_guards = diff_cls.kind == "docs_only" and not named_test_guards
-        if fw is not None and not docs_cmd_only_guards:
+        if fw is not None:
             cand_raw = verify.run_suite(fw, fw.suite, replays.candidate, ev_dir, "candidate", timeout=timeout_seconds)
             eb_raw = verify.run_suite(
                 fw, fw.suite, replays.effective_base, ev_dir, "effective_base", timeout=timeout_seconds
@@ -1118,15 +1128,19 @@ def run_unified_proof(
             cand_receipt = _to_command_receipt(cand_raw, fw.suite)
             eb_receipt = _to_command_receipt(eb_raw, fw.suite)
 
-            cb_raw = verify.run_suite(
-                fw,
-                fw.suite,
-                replays.candidate_with_base_tests,
-                ev_dir,
-                "candidate_with_base_tests",
-                timeout=timeout_seconds,
-            )
-            cand_with_base_receipt = _to_command_receipt(cb_raw, fw.suite)
+            if diff_cls.kind == "docs_only":
+                # On docs-only diffs no test files changed, so candidate and candidate_with_base_tests are identical.
+                cand_with_base_receipt = cand_receipt
+            else:
+                cb_raw = verify.run_suite(
+                    fw,
+                    fw.suite,
+                    replays.candidate_with_base_tests,
+                    ev_dir,
+                    "candidate_with_base_tests",
+                    timeout=timeout_seconds,
+                )
+                cand_with_base_receipt = _to_command_receipt(cb_raw, fw.suite)
 
             # In compiled Go packages, a breaking API rename removes a symbol referenced by an approved
             # superseded test, blocking the entire package from compiling in `candidate_with_base_tests`.
@@ -1318,8 +1332,8 @@ def run_unified_proof(
                         budget_seconds=max_mutation_seconds,
                     )
                     mutation_status = "ok" if mutants else "no_mutants_generated"
-        elif (plan.guard_only or docs_cmd_only_guards) and guard_cmd_receipts:
-            # Guard-only command refactor (or docs-only command guard) with no suite run: synthesize candidate receipt from guards.
+        elif (plan.guard_only or diff_cls.kind == "docs_only") and guard_cmd_receipts:
+            # Guard-only command refactor (or docs-only repo with command checks and no detected suite).
             all_ok = all(c.completed and c.exit_code == 0 for _, c in guard_cmd_receipts.values())
             cand_receipt = CommandReceipt(command="guard-commands", exit_code=0 if all_ok else 1)
 
@@ -1342,7 +1356,7 @@ def run_unified_proof(
             guards=plan.proof_guards(),
             guard_command_receipts={cmd: pair for cmd, pair in guard_cmd_receipts.items() if cmd in guard_commands},
             acceptance_command_receipts={cmd: guard_cmd_receipts[cmd][1] for cmd in acceptance_commands},
-            guard_only=plan.guard_only or (diff_cls.kind == "docs_only" and has_plan_guards),
+            guard_only=plan.guard_only,
             allow_import_seam=plan.allow_import_seam,
             effective_base_texts=effective_base_texts,
             effective_base_paths=effective_base.files.keys(),
@@ -1617,8 +1631,18 @@ class LoopController:
                 and not retried_timeout
                 and (readonly or snapshot_source_tree(ws).sha256 == before_snap.sha256)
             ):
+                if role == "plan_reviewer":
+                    if cur_state.plan_review_calls >= MAX_PLAN_REVIEW_CALLS:
+                        return cur_state, active_route, result
+                    next_calls = cur_state.plan_review_calls + 1
+                    cur_state = self.store.save(
+                        _with_state(cur_state, plan_review_calls=next_calls),
+                        event="provider_timeout_retry",
+                        detail={"role": role, "attempt_id": attempt_id, "plan_review_calls": next_calls},
+                    )
+                else:
+                    self.store.append_event("provider_timeout_retry", {"role": role, "attempt_id": attempt_id})
                 retried_timeout = True
-                self.store.append_event("provider_timeout_retry", {"role": role, "attempt_id": attempt_id})
                 continue
 
             if not (result.quota_exceeded or result.auth_failed):
@@ -1722,6 +1746,7 @@ class LoopController:
         detail: str,
         *,
         recovery_command: str = "",
+        stopped_tree_sha256: str | None = None,
     ) -> RunState:
         return self.store.save(
             _with_state(
@@ -1731,6 +1756,7 @@ class LoopController:
                 stop_reason=reason,
                 stop_detail=detail,
                 recovery_command=recovery_command,
+                stopped_tree_sha256=stopped_tree_sha256,
                 needs_input_kind=None,
             ),
             event="run_stopped",
@@ -1954,10 +1980,11 @@ class LoopController:
                     )
                 if rev_res.exit_code != 0:
                     return self._stop(cur, "provider_error", f"Plan Reviewer failed: {rev_res.error_message}")
+            actual_call_num = cur.plan_review_calls or call_num
             try:
                 verdict: PlanReviewVerdict = parse_plan_review_output(
                     rev_res.final_text,
-                    round_number=call_num,
+                    round_number=actual_call_num,
                     backend=reviewer_route.backend,
                     model=reviewer_route.model,
                 )
@@ -1974,7 +2001,11 @@ class LoopController:
                     verifier_effort=reviewer_route.reasoning_effort or "",
                 ),
                 event="plan_review_completed",
-                detail={"call": call_num, "approved": verdict.approved, "blocking": len(verdict.blocking_concerns())},
+                detail={
+                    "call": actual_call_num,
+                    "approved": verdict.approved,
+                    "blocking": len(verdict.blocking_concerns()),
+                },
             )
 
             if verdict.approved:
@@ -2478,8 +2509,12 @@ class LoopController:
                     cur,
                     "repair_cap_reached",
                     f"Reached max_repair_rounds ({cur.max_repair_rounds}) with remaining issues: "
-                    + "; ".join(repair_items[:5]),
-                    recovery_command=f"autocode resume --run-dir {self.run_dir}",
+                    + "; ".join(repair_items[:5])
+                    + f". Inspect changes (`autocode changes --run-dir {self.run_dir}`), edit {ws} and run "
+                    f"`autocode verify --plan {self.run_dir} --workspace {ws}` (or `autocode resume` after editing), "
+                    "or start a new run with a higher --max-repair-rounds.",
+                    recovery_command=f"autocode changes --run-dir {self.run_dir}",
+                    stopped_tree_sha256=proof_res.source_tree_sha256,
                 )
 
             next_round = cur.repair_round + 1
@@ -2745,12 +2780,37 @@ class LoopController:
                 # Skip initial/repair build if single-milestone, all milestones completed, or interrupted repair mutated tree.
                 all_ms_done = set(cur.completed_milestones) >= {m.id for m in plan.milestones}
                 in_repair = bool(cur.pending_repair_feedback.strip())
+                if (
+                    cur.status == "STOPPED"
+                    and cur.stop_reason == "repair_cap_reached"
+                    and cur.repair_round >= cur.max_repair_rounds
+                    and all_ms_done
+                    and not in_repair
+                ):
+                    stopped_sha = cur.stopped_tree_sha256
+                    if not stopped_sha:
+                        for ev in reversed(self.store.read_events()):
+                            if ev.get("event") == "deterministic_proof_completed" and isinstance(
+                                ev.get("tree_sha"), str
+                            ):
+                                stopped_sha = ev["tree_sha"]
+                                break
+                    live_sha = snapshot_source_tree(ws).sha256
+                    if stopped_sha and live_sha == stopped_sha:
+                        raise StateTransitionError(
+                            f"cannot resume run {cur.run_id!r} after repair_cap_reached "
+                            f"({cur.repair_round}/{cur.max_repair_rounds} repairs used): "
+                            f"workspace {ws} is unchanged since the last failed verification. "
+                            f"Inspect changes (`autocode changes --run-dir {self.run_dir}`), edit {ws} and verify "
+                            f"(`autocode verify --plan {self.run_dir} --workspace {ws}` or `autocode resume` after editing), "
+                            "or start a new run with a higher --max-repair-rounds."
+                        )
                 effective_skip = skip_build and (len(plan.milestones) == 1 or all_ms_done or in_repair)
                 loaded_patch = _load_persisted_base_patch(
                     self.run_dir, cur.base_patch_sha256, override_patch=base_patch
                 )
                 resumed = self.store.save(
-                    _with_state(cur, status="RUNNING", stop_reason=None, stop_detail=""),
+                    _with_state(cur, status="RUNNING", stop_reason=None, stop_detail="", stopped_tree_sha256=None),
                     event="run_resumed",
                     detail={"skip_initial_build": effective_skip},
                 )
@@ -2815,6 +2875,7 @@ def verify_plan_workspace(
     branch_name: str = "",
     base_patch: bytes | None = None,
     base_patch_sha256: str | None = None,
+    verifier_override: RouteSpec | None = None,
 ) -> VerifyPlanResult:
     """Interactive ``autocode verify --plan RUN`` sharing the exact proof & read-only Verifier seam as ``run``."""
     config.validate()
@@ -2892,22 +2953,29 @@ def verify_plan_workspace(
             effective_patch_sha = None
         saved_cap: float | None = saved.max_cost_usd
         primary_route = _resolve_primary_route(saved, config)
-        cfg_v_spent = (
-            active_route.backend in saved.spent_backends
-            or account_bucket(active_route.backend, active_route.model) in saved.dead_accounts
-        )
-        if cfg_v_spent and saved.verifier_backend and saved.verifier_model:
+        if verifier_override is not None:
+            active_route = verifier_override
+        elif saved.verifier_backend and saved.verifier_model:
             saved_v = _resolve_verifier_route(saved, config)
             saved_v_spent = (
                 saved_v.backend in saved.spent_backends
                 or account_bucket(saved_v.backend, saved_v.model) in saved.dead_accounts
             )
-            if not saved_v_spent:
-                try:
-                    _assert_independent_pair(primary_route, saved_v)
-                    active_route = saved_v
-                except ValueError:
-                    pass
+            active_route = saved_v
+            if saved_v_spent:
+                cfg_v = config.verifier_route
+                cfg_v_spent = (
+                    cfg_v.backend in saved.spent_backends
+                    or account_bucket(cfg_v.backend, cfg_v.model) in saved.dead_accounts
+                )
+                if not cfg_v_spent:
+                    try:
+                        _assert_independent_pair(primary_route, cfg_v)
+                        active_route = cfg_v
+                    except ValueError:
+                        pass
+        else:
+            active_route = config.verifier_route
         _assert_independent_pair(primary_route, active_route)
 
         plan = load_plan(rdir, approved=True, expected_token=expected_token)
@@ -2963,7 +3031,9 @@ def verify_plan_workspace(
                 staged_eval_ctx = tempfile.TemporaryDirectory(prefix="autocode-verify-staged-")
                 staged_tmp = Path(staged_eval_ctx.name)
                 staged_eval_ws = staged_tmp / "workspace"
-                kept, staged_eval_created = _materialize_clean_staged_workspace(ws, staged_eval_ws)
+                kept, staged_eval_created = _materialize_clean_staged_workspace(
+                    ws, staged_eval_ws, base_commit=effective_base_commit
+                )
                 if (
                     kept is None
                     or _staged_index_sha256(ws) != initial_index_sha
@@ -3209,6 +3279,8 @@ def verify_plan_workspace(
                         changed_files=tuple(proof_res.changes.keys()),
                         waivers=v_out.gap_waivers,
                         usage_by_role={k: v.to_dict() for k, v in latest_usage_map.items()},
+                        recorded_workspace=ws,
+                        snapshot_kind=proof_res.snapshot_kind,
                     )
                 except ReceiptError as error:
                     return VerifyPlanResult(

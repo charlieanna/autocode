@@ -32,6 +32,7 @@ from autocode.loop import (
     LoopConfig,
     PlanError,
     RunMode,
+    StateStore,
     is_lease_owner_alive,
     load_plan,
     read_lease,
@@ -96,6 +97,20 @@ def _build_service(
         verifier_override=verifier_raw,
         environ=env,
     )
+    # When verifying an approved plan with an explicit --verifier override (and no --primary),
+    # pair the override with the approved run's saved primary so reversed ambient defaults do not clash.
+    plan_arg = getattr(args, "plan", None)
+    if primary_raw is None and verifier_raw is not None and plan_arg:
+        try:
+            saved_state = StateStore(Path(plan_arg).resolve()).load()
+            if saved_state.primary_backend and saved_state.primary_model:
+                primary = RouteSpec(
+                    backend=saved_state.primary_backend,
+                    model=saved_state.primary_model,
+                    reasoning_effort=saved_state.primary_effort or primary.reasoning_effort,
+                )
+        except Exception:  # noqa: BLE001 - verify() will report unreadable plan run_dir cleanly
+            pass
     max_repairs = int(getattr(args, "max_repair_rounds", 2))
     stage_timeout = float(getattr(args, "stage_timeout", 300.0))
     proof_timeout = float(getattr(args, "proof_timeout", 120.0))
@@ -109,7 +124,12 @@ def _build_service(
         max_cost_usd=float(max_cost) if max_cost is not None else None,
         environ=env,
     )
-    return AgentStepService(registry=registry, config=cfg, environ=env)
+    return AgentStepService(
+        registry=registry,
+        config=cfg,
+        environ=env,
+        explicit_verifier_override=bool(verifier_raw),
+    )
 
 
 def cmd_run(args: argparse.Namespace, *, registry: BackendRegistry | None = None) -> int:
@@ -329,7 +349,14 @@ def cmd_pr(args: argparse.Namespace) -> int:
                 f"Refusing PR output: verified workspace does not exist or is invalid: {target_ws_raw!r}\n"
             )
             return 1
-        pin_valid = verify_tree_pin(target_ws.resolve(), expected_sha)
+        raw_snap_kind = receipt.get("snapshot_kind")
+        if raw_snap_kind in (None, "", "working_tree"):
+            pin_valid = verify_tree_pin(target_ws.resolve(), expected_sha, snapshot_kind="working_tree")
+        elif raw_snap_kind == "staged_index":
+            pin_valid = verify_tree_pin(target_ws.resolve(), expected_sha, snapshot_kind="staged_index")
+        else:
+            sys.stderr.write(f"Refusing PR output: unknown snapshot_kind={raw_snap_kind!r}\n")
+            return 1
         if not pin_valid:
             sys.stderr.write(f"Refusing PR output: workspace drifted from verified source_tree_sha256={expected_sha}\n")
             return 1

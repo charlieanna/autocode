@@ -2530,6 +2530,134 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
             self.assertIn('_ "strings"', updated)
             self.assertNotIn('str "strings"', updated)
 
+    def test_issue_4612_plan_reviewer_timeout_retries_count_toward_hard_cap(self) -> None:
+        """#4612-9: Injecting a timeout before blocking review must never launch more than MAX_PLAN_REVIEW_CALLS times."""
+        lp, pr = _lp(), _pr()
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            repo = tmp / "repo"
+            _make_git_repo(repo, {"app.py": "def f():\n    return 1\n"})
+            reviewer_launches = {"n": 0}
+
+            def arch_handler(_req: Any) -> Any:
+                return pr.RunResult(exit_code=0, final_text=_plan_json(summary="Plan draft"))
+
+            def rev_handler(_req: Any) -> Any:
+                reviewer_launches["n"] += 1
+                # Inject timeout on odd launches (1st, 3rd) and blocking review on even launches (2nd, 4th).
+                if reviewer_launches["n"] % 2 == 1:
+                    return pr.RunResult(exit_code=124, timed_out=True, error_message="provider timeout")
+                return pr.RunResult(
+                    exit_code=0,
+                    final_text=json.dumps(
+                        {
+                            "approved": False,
+                            "summary": "Still blocking",
+                            "concerns": [
+                                {
+                                    "id": f"C{reviewer_launches['n']}",
+                                    "severity": "blocking",
+                                    "summary": "Fix plan detail",
+                                    "requested_change": "Clarify milestone",
+                                }
+                            ],
+                        }
+                    ),
+                )
+
+            reg = pr.BackendRegistry()
+            reg.register(_ScriptedBackend("agy", handler=arch_handler))
+            reg.register(_ScriptedBackend("codex", handler=rev_handler))
+            cfg = lp.LoopConfig(
+                primary_route=pr.RouteSpec("agy", "gemini-4-carbon", "medium"),
+                verifier_route=pr.RouteSpec("codex", "gpt-6.2-sol", "medium"),
+                which=lambda exe: f"/usr/bin/{exe}",
+            )
+            run_dir = tmp / "run_timeout_cap"
+            ctrl = lp.LoopController(run_dir=run_dir, registry=reg, config=cfg)
+            state = ctrl.start(project_root=repo, task="Timeout cap check", mode="plan_only")
+            # Total provider launches MUST NEVER exceed MAX_PLAN_REVIEW_CALLS (2)!
+            self.assertLessEqual(reviewer_launches["n"], lp.MAX_PLAN_REVIEW_CALLS)
+            self.assertEqual(reviewer_launches["n"], state.plan_review_calls)
+            self.assertEqual(lp.MAX_PLAN_REVIEW_CALLS, state.plan_review_calls)
+            self.assertEqual("NEEDS_INPUT", state.status)
+            self.assertEqual("plan_approval_at_cap", state.needs_input_kind)
+
+    def test_issue_4612_repair_cap_exhaustion_avoids_noop_resume_and_allows_edited_reverify(self) -> None:
+        """#4612-12: After repair_cap_reached on max_repair_rounds=0, do not recommend or run a no-op resume."""
+        lp, pr = _lp(), _pr()
+        bd = importlib.import_module("autocode.board")
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            repo = tmp / "repo"
+            _make_git_repo(
+                repo,
+                {
+                    "mathx.py": "def clamp(x):\n    return x\n",
+                    "test_mathx.py": (
+                        "import unittest, mathx\n"
+                        "class T(unittest.TestCase):\n"
+                        "    def test_zero(self):\n"
+                        "        self.assertEqual(0, mathx.clamp(0))\n"
+                    ),
+                },
+            )
+            builder_calls = {"n": 0}
+
+            def primary_handler(req: Any) -> Any:
+                if req.role == "architect":
+                    return pr.RunResult(exit_code=0, final_text=_plan_json(summary="Fix clamp"))
+                builder_calls["n"] += 1
+                return pr.RunResult(exit_code=0, final_text="No edits made")
+
+            ok_reply = json.dumps(
+                {"approved": True, "summary": "OK", "concerns": [], "findings": [], "gap_waivers": []}
+            )
+            reg = pr.BackendRegistry()
+            reg.register(_ScriptedBackend("agy", handler=primary_handler))
+            reg.register(_ScriptedBackend("codex", handler=lambda _r: pr.RunResult(exit_code=0, final_text=ok_reply)))
+            cfg = lp.LoopConfig(
+                primary_route=pr.RouteSpec("agy", "gemini-4-carbon", "medium"),
+                verifier_route=pr.RouteSpec("codex", "gpt-6.2-sol", "medium"),
+                max_repair_rounds=0,
+                which=lambda exe: f"/usr/bin/{exe}",
+            )
+            run_dir = tmp / "run_repair_exhausted"
+            ctrl = lp.LoopController(run_dir=run_dir, registry=reg, config=cfg)
+            ctrl.start(project_root=repo, task="Fix clamp", mode="unattended")
+            stopped = ctrl.approve_plan(lp.load_plan(run_dir, revision=1).approval_token())
+            self.assertEqual("STOPPED", stopped.status)
+            self.assertEqual("repair_cap_reached", stopped.stop_reason)
+            self.assertEqual(1, builder_calls["n"])
+
+            # Recommended command MUST NOT offer a no-op `autocode resume`!
+            self.assertNotIn("autocode resume", stopped.recovery_command)
+            summary = bd.load_run_summary(run_dir)
+            self.assertNotIn("autocode resume", summary.next_command)
+
+            # Calling resume() on unchanged inputs MUST fail closed without looping or calling Builder!
+            with self.assertRaises(lp.StateTransitionError):
+                ctrl.resume()
+            self.assertEqual(1, builder_calls["n"])
+            self.assertEqual(0, lp.StateStore(run_dir).load().max_repair_rounds)
+
+            # Once the operator actually edits the worktree with a valid fix, resume() re-verifies & finishes!
+            ws = Path(stopped.workspace)
+            (ws / "mathx.py").write_text("def clamp(x):\n    return max(0, x)\n", encoding="utf-8")
+            (ws / "test_mathx.py").write_text(
+                "import unittest, mathx\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_zero(self):\n"
+                "        self.assertEqual(0, mathx.clamp(0))\n"
+                "    def test_neg(self):\n"
+                "        self.assertEqual(0, mathx.clamp(-3))\n",
+                encoding="utf-8",
+            )
+            done = ctrl.resume()
+            self.assertEqual("DONE", done.status)
+            self.assertEqual(1, builder_calls["n"])
+            self.assertEqual(0, done.max_repair_rounds)
+
 
 if __name__ == "__main__":
     unittest.main()

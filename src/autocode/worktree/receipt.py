@@ -23,7 +23,7 @@ from typing import Literal
 
 from autocode.proof.judgment import ProofVerdict
 
-from .tree_sha import WorktreeError, snapshot_source_tree
+from .tree_sha import SnapshotKind, WorktreeError, snapshot_source_tree
 
 ReceiptMode = Literal["run", "verify_plan"]
 VerifiedProofStatus = Literal["PASS", "DOCS_ONLY"]
@@ -85,6 +85,7 @@ class PRReceipt:
     usage_by_role: Mapping[str, Mapping[str, int | float | None]]
     waived_gaps: tuple[GapWaiver, ...] = ()
     verified_workspace: str = ""
+    snapshot_kind: SnapshotKind = "working_tree"
     fail_to_pass_count: int = 0
     pass_to_pass_count: int = 0
     superseded_matched_count: int = 0
@@ -166,6 +167,8 @@ def build_pr_receipt(
     changed_files: Sequence[str],
     waivers: Sequence[GapWaiver] = (),
     usage_by_role: Mapping[str, Mapping[str, int | float | None]] | None = None,
+    recorded_workspace: Path | None = None,
+    snapshot_kind: SnapshotKind = "working_tree",
 ) -> PRReceipt:
     """Validate every verification invariant and build a source-tree-pinned ``PRReceipt``."""
     if not run_id.strip():
@@ -223,7 +226,8 @@ def build_pr_receipt(
         changed_files=tuple(sorted(set(changed_files))),
         usage_by_role={role: dict(stats) for role, stats in (usage_by_role or {}).items()},
         waived_gaps=validated_waivers,
-        verified_workspace=str(Path(workspace).resolve()),
+        verified_workspace=str(Path(recorded_workspace if recorded_workspace is not None else workspace).resolve()),
+        snapshot_kind=snapshot_kind,
         fail_to_pass_count=len(proof_verdict.fail_to_pass),
         pass_to_pass_count=len(proof_verdict.pass_to_pass),
         superseded_matched_count=len(proof_verdict.superseded_matched),

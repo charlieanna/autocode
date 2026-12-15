@@ -550,6 +550,7 @@ class AgentStepService:
         environ: Mapping[str, str] | None = None,
         allowed_roots: Sequence[Path] | None = None,
         enforce_route_policy: bool = False,
+        explicit_verifier_override: bool = False,
     ) -> None:
         self.environ = dict(os.environ) if environ is None else dict(environ)
         self.registry = registry if registry is not None else default_registry(env=self.environ)
@@ -557,6 +558,7 @@ class AgentStepService:
             tuple(Path(r).resolve() for r in allowed_roots) if allowed_roots is not None else None
         )
         self.enforce_route_policy = enforce_route_policy
+        self.explicit_verifier_override = explicit_verifier_override
         if config is not None:
             config.validate()
             self.config = config
@@ -799,7 +801,13 @@ class AgentStepService:
                 self._check_interior_symlink(summary.project_root, Path(target_ws_raw), label="verified_workspace")
                 target_ws = self._validate_path(Path(target_ws_raw), label="verified_workspace", allow_missing=True)
                 if target_ws.is_dir():
-                    pin_valid = verify_tree_pin(target_ws, expected)
+                    raw_snap_kind = receipt_data.get("snapshot_kind")
+                    if raw_snap_kind in (None, "", "working_tree"):
+                        pin_valid = verify_tree_pin(target_ws, expected, snapshot_kind="working_tree")
+                    elif raw_snap_kind == "staged_index":
+                        pin_valid = verify_tree_pin(target_ws, expected, snapshot_kind="staged_index")
+                    else:
+                        pin_valid = False
                 else:
                     pin_valid = False
             else:
@@ -849,6 +857,7 @@ class AgentStepService:
             config=self.config,
             base_commit=base_commit,
             branch_name=branch_name,
+            verifier_override=self.config.verifier_route if self.explicit_verifier_override else None,
         )
         return {
             "passed": res.passed,
