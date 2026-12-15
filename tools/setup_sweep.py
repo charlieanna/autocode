@@ -1418,7 +1418,9 @@ def compare_parity(baseline_rows: list[dict[str, Any]], candidate_rows: list[dic
             regressions.append(f"{repo_id}: targeted regressed (True -> {c.get('targeted')!r})")
         if b.get("mutation") is True and c.get("mutation") is not True:
             regressions.append(f"{repo_id}: mutation regressed (True -> {c.get('mutation')!r})")
-        elif (b.get("mutation_sample") or {}).get("killed", 0) > 0:
+        elif b.get("mutation") is True and (
+            b.get("mutation_sample") is None or b["mutation_sample"].get("killed", 0) > 0
+        ):
             c_sample = c.get("mutation_sample")
             if (c_sample or {}).get("killed", 0) < 1:
                 regressions.append(f"{repo_id}: mutation_sample killed 0 mutants (expected >= 1)")

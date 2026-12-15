@@ -314,7 +314,7 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
                 reviewer = _ScriptedBackend(
                     "agy",
                     handler=lambda _: pr.RunResult(
-                        exit_code=0, final_text='{"approved":true,"summary":"OK","concerns":[]}'
+                        exit_code=0, final_text='{"approved":true,"summary":"OK","concerns":[]}', cost_usd=0.01
                     ),
                 )
                 registry = pr.BackendRegistry()
