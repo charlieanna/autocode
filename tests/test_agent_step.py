@@ -2983,6 +2983,9 @@ class SkillFileTests(unittest.TestCase):
         source = (ROOT / plugin["source"]).resolve()
         manifest = json.loads((source / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual("autocode", manifest["name"])
+        self.assertEqual(plugin["description"], manifest["description"])
+        for listing in (marketplace["metadata"], manifest):
+            self.assertTrue(listing["description"].startswith("Verify"))
         self.assertEqual(SKILL.resolve(), source / "skills" / "autocode" / "SKILL.md")
 
     def test_skill_installers_find_this_skill(self):
