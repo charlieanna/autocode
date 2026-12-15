@@ -1336,6 +1336,13 @@ class AuditFindings6To9Tests(unittest.TestCase):
                 self.assertTrue(narrow.endswith("&& node check.js"))
                 receipt = v.run_suite(fw, narrow, node, root / "evidence", "node-targeted")
                 self.assertEqual([name], receipt["results"]["passed"])
+                from unittest.mock import patch
+
+                coverage = _proof().diff_coverage
+                with patch.object(coverage, "_probe_ok", return_value=True):
+                    wrapped = coverage.prepare(fw, narrow, node, root / "coverage")
+                self.assertIn("node prepare.js && npx --no-install c8", wrapped["command"])
+                self.assertTrue(wrapped["command"].endswith("&& node check.js"))
 
             (vitest / "node_modules/vitest").mkdir(parents=True)
             (vitest / "node_modules/vitest/package.json").write_text('{"version":"3.2.4"}')
