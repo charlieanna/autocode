@@ -317,9 +317,7 @@ def detect_framework(tree: Path | str, *, original: Path | None = None) -> Frame
                             len(step) == 2 and step[0] == "pnpm" and step[1] in {"lint", "test:types"}
                             for step in steps[:-1]
                         ):
-                            return Framework(
-                                name, shlex.join([w for w in final if w not in {"--coverage", "--typecheck"}])
-                            )
+                            return Framework(name, shlex.join(final))
                     if direct and supported:
                         # Releases before Mocha 9.1 emit JSON only to stdout.
                         return Framework(name, "npm test --silent" if lifecycle else test_script)

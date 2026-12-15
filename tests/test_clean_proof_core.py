@@ -1358,8 +1358,10 @@ class AuditFindings6To9Tests(unittest.TestCase):
                 '"devDependencies":{"vitest":"^4.1.6"}}'
             )
             fw = v.detect_framework(vitest)
-            self.assertEqual("vitest run", fw.suite)
+            self.assertEqual("vitest run --coverage", fw.suite)
             self.assertTrue(fw.per_test)
+            selected = _proof().proof_stability.narrow("vitest", fw.suite, ["tests/example.test.ts::example"])
+            self.assertEqual("vitest run tests/example.test.ts -t example", selected)
 
     def test_replay_copies_prepared_modules_from_an_unchanged_checkout_only(self) -> None:
         v = _proof().verify

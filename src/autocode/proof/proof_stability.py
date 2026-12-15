@@ -219,6 +219,8 @@ def narrow(
         return _bounded_narrow(shlex.join([*words, pattern_arg]))
 
     if framework_name in ("vitest", "jest", "mocha"):
+        if framework_name == "vitest":
+            words = [word for word in words if word not in {"--coverage", "--typecheck"}]
         filter_flag = "--grep" if framework_name == "mocha" else "-t"
         if any(w in (filter_flag, "--testNamePattern", "-g") for w in words):
             return None
