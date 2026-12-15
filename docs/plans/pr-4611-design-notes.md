@@ -130,6 +130,20 @@ disk-backed guard replay and `deliver_to_branch()` must share `stage_verified_sn
 with `preserve_gitlinks_from=base_commit` and `preserve_ignored_tracked=True`, and absolute
 symlinks must be refused before crediting proof or updating the branch ref.
 
+### Recovery and proof limits
+
+- The saved clean-core spending cap remains binding across resume and verification. Once
+  measured spend reaches the cap, even on the final Verifier call, the run stops without
+  delivery. Raising a command-line limit cannot reopen that run. Inspect its changes with
+  `autocode agent-step changes --run-dir RUN`. A new run requires its own budget decision.
+- When a code change cannot be verified because the runner is unsupported or cannot report
+  the individual results needed by named guards, the loop reports the environment problem
+  before spending another Builder repair. A passing candidate check alone cannot prove a fix.
+- Cargo identifies tests by crate target, including tests in separate source modules. When
+  a build repair introduces inline tests, the clean core requires an independent integration
+  test to establish that an original test now runs. Changing or removing existing inline
+  test bodies disqualifies this form of proof.
+
 ## 5. Tracked Pre-Default Items (Before `AUTOCODE_CLEAN_CORE=1` Becomes Default)
 
 These three clean-core hardening items are intentionally deferred from PR #4611 while

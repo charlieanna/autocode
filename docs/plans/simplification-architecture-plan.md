@@ -175,7 +175,7 @@ Standard Python package with zero `tools/` imports, zero `except ImportError:` d
 | `src/autocode/worktree/` | ~`1.8k` LOC | `1,365` LOC (`4` files) | Clean detached Git worktrees with git-dir ownership markers & `info/exclude`, `--no-filters` & gitlink-preserving CAS branch delivery, source-tree SHA pinning, and scannable verified PR receipts (`verified_workspace` pinned) |
 | `src/autocode/loop/` | ~`2.5–3.5k` LOC | `3,901` LOC (`6` files) | 4-role (`Architect`, 2-call `Plan Reviewer`, zero-JSON sequential `Builder`, strictly read-only diff-locked `Verifier/QA`), 4-state durable controller with `flock` + `LeaseKeeper` epoch fencing, hard 2-call planning cap, `max_cost_usd`, and shared `verify_plan_workspace` |
 | `src/autocode/board/` | ~`0.9k` LOC | `830` LOC (`4` files) | Standalone `autocode board` (zero `*chat*` deps), per-lifetime `BoundedStatusPoller`, and read-only saved-v1 continuity loader |
-| `src/autocode/cli/` + root | ~`3.0k` LOC | `2,259` LOC (`7` files) | Full 16-subcommand `python -m autocode` CLI, hardened JSON-RPC 2.0 / MCP `2025-06-18` stdio server with root boundary & schema enforcement, `agent-step`, `plan --export`, `setup` (`stages.toml` + `defaults.json`), `doctor`, `clean` |
+| `src/autocode/cli/` + root | ~`3.0k` LOC | `2,259` LOC (`7` files) | Full 16-subcommand `python -m autocode` CLI, hardened JSON-RPC 2.0 / MCP `2025-06-18` stdio server with root boundary & schema enforcement, `agent-step`, `plan --export`, `setup` (`clean_stages.toml` + `clean_defaults.json`), `doctor`, `clean` |
 
 ---
 
