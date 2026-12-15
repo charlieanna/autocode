@@ -380,14 +380,17 @@ resume without adopting its report (`autocode_requirements_overlap.recover`). Do
 speculative pass on assumed answers, in any client.
 
 **Hard-capped plan review, strict cross-vendor failover, and `verify --plan` (PR #4611, Track A).**
-- **Review cap:** Plan Reviewer calls are bounded (`tools/autocode_planning_cycle.py`,
-  `tools/autocode_goal_lifecycle.py`) with `renew_for_revision` retired (pre-existing one-time
-  `planning_review_call_limit` default budget recovery in `tools/autocode_budget_recovery.py` still
-  applies when accepted revision evidence exists, whereas clean-core `src/autocode/` enforces a
-  strict non-extendable 2-call cap). At the cap the runner assembles an approvable plan, runs
-  tool-admission checks on the assembled draft, and surfaces any remaining `cap_plan_defects` beside
-  the plan at `AWAITING_GOAL_APPROVAL`, or pauses `PAUSED_PLANNING_STALLED` when no approvable plan
-  can be assembled.
+- **Review cap:** Plan Reviewer calls are strictly bounded to the default 2-call cap in initial
+  planning (`tools/autocode_planning_cycle.py`, `tools/autocode_goal_lifecycle.py`,
+  `tools/autocode_budget_recovery.py`) with both `renew_for_revision` and automatic unapproved
+  `accepted_revised_plan` 2→4 budget recovery retired (explicit user `--planning-review-call-limit`
+  caps and post-approval user corrective `--feedback` recovery remain preserved). At the cap the
+  runner assembles an approvable plan, runs tool-admission checks on the assembled draft, and
+  surfaces any remaining `cap_plan_defects` beside the plan at `AWAITING_GOAL_APPROVAL`, or pauses
+  `PAUSED_PLANNING_STALLED` when no approvable plan can be assembled. When the checkout moves
+  (`SOURCE_MOVED`) after the review cap is exhausted, planning pauses cleanly as
+  `PAUSED_APPROVAL_DEFERRED` without resetting charges, approving a stale plan, or instructing the
+  person to pass internal `--planning-review-call-limit` flags.
 - **Failover and advisory test edits:** Quota/auth failover (`tools/autocode_quota_fallback.py`)
   strictly requires another signed-in vendor family. Out-of-scope Builder test edits are advisory
   at both assignment and dispatch gates (`tools/autocode_assignment.py`, `tools/autocode_dispatch.py`).
@@ -396,10 +399,14 @@ speculative pass on assumed answers, in any client.
   files, missing or non-Git saved workspaces, symlinked plan paths or immediate parent directories,
   and `--base` revisions that differ from the approved plan's `base_commit`
   (`tools/autocode_verify_plan.py`, `tools/autocode_change_check.py`, `tools/autocode_agent_step.py`).
-  Docs-only diffs still run the project's test suite (to catch broken doctests) and drop only the
-  "no test shows the change" gap. Both `run_guard_commands()` call sites in
-  `tools/autocode_change_check.py` (no-suite and detected-suite) pass
-  `stage_working_tree=bool(changes)` and `materialize_staged_index=not bool(changes)` so
+  Every approved named `guard:` criterion (including Node/Vitest/RSpec free-text titles and Rust
+  native selectors) is preserved and enforced via runner-aware binding (`autocode_test_cases`),
+  refusing credit for unmatched guards. Candidate Git guard worktrees detach at the approved
+  `base_commit` (not `HEAD`) so `git diff --exit-code HEAD -- <path>` catches committed as well as
+  uncommitted edits relative to the approved base. Docs-only diffs still run the project's test
+  suite (to catch broken doctests) and drop only the "no test shows the change" gap. Both
+  `run_guard_commands()` call sites in `tools/autocode_change_check.py` (no-suite and detected-suite)
+  pass `stage_working_tree=bool(changes)` and `materialize_staged_index=not bool(changes)` so
   `working_tree` diffs never pass against a stale staged index, while interactive `staged_index`
   diffs materialize staged bytes into a scratch worktree for suite replay, command guards, and
   read-only review.
@@ -419,23 +426,37 @@ budget on the last 30 lines and miss unrelated defects elsewhere in the PR.
   never removes legacy `.autocode/worktrees/` directories. Clean-core MCP validates the supplied
   workspace together with its resolved `--show-toplevel`, `--git-dir`, and `--git-common-dir` against
   `allowed_roots`.
-- **Guard-index and delivery parity invariant:** When disk changes exist (`stage_working_tree=True`),
-  clean-core candidate guard staging (`src/autocode/loop/controller.py`) MUST stage via the exact
-  same `stage_verified_snapshot_tree()` helper (`src/autocode/worktree/tree_sha.py`) used by
-  `deliver_to_branch()` (`preserve_gitlinks_from=base_commit`, `preserve_ignored_tracked=True`) and
-  check that tree out onto candidate guard disk so ignored-prefix edits cannot leak past preserved
-  tracked files. Unattended runs pass `allow_staged_only=False` so proof never certifies staged-only
-  bytes that delivery would not publish; interactive staged-only verification materializes staged
-  bytes into a scratch workspace across unified proof, command guards, Verifier review, and PR receipt
-  pinning. `stage_verified_snapshot_tree()` refuses absolute symlinks (both live and preserved base
-  entries) with `WorktreeError`, and `build_replay_trees()` remaps absolute internal symlinks to
-  relative scratch links (`src/autocode/proof/baseline.py`).
-- **Safety & budget invariants:** `is_lease_owner_alive()` (`src/autocode/loop/lease.py`) treats
-  `psutil.AccessDenied` as uninspectable-alive (governed by `stale_ttl_seconds`), never dead;
+- **Guard-index, staged receipt, and delivery parity invariants:** Candidate Git guard worktrees detach
+  at the approved effective base (not `HEAD`) so committed regressions still fail `git diff HEAD`
+  guards. When disk changes exist (`stage_working_tree=True`), clean-core candidate guard staging
+  (`src/autocode/loop/controller.py`) MUST stage via the exact same `stage_verified_snapshot_tree()`
+  helper (`src/autocode/worktree/tree_sha.py`) used by `deliver_to_branch()`
+  (`preserve_gitlinks_from=base_commit`, `preserve_ignored_tracked=True`) and check that tree out
+  onto candidate guard disk so ignored-prefix edits cannot leak past preserved tracked files.
+  Unattended runs pass `allow_staged_only=False` so proof never certifies staged-only bytes that
+  delivery would not publish; interactive staged-only verification materializes staged bytes across
+  unified proof, command guards, and Verifier review, and records `verified_workspace` (real repo
+  path) plus `snapshot_kind="staged_index"` on `PRReceipt` so `autocode pr` validates the live staged
+  index and fails closed on index drift. `stage_verified_snapshot_tree()` refuses absolute symlinks
+  (both live and preserved base entries) with `WorktreeError`, and `build_replay_trees()` remaps
+  absolute internal symlinks to relative scratch links (`src/autocode/proof/baseline.py`).
+- **Proof parity & guard invariants:** Dual-field guards (`test_name` + `command`) are rejected by
+  `CanonicalPlan.validate()` and checked for both fields in `judge_proof()`. Docs-only diffs still
+  run any existing detected test suite to catch doc/README contract regressions without demanding new
+  prose tests, and candidate acceptance checks (`check: run ...`) are judged separately from refactor
+  guards. Clean-core proof supports test-support-only fixture/helper repairs (zero test edits or
+  deletions, zero tests defined by support files) and unloadable-base product repairs (requiring
+  every previously blocked original test module to load and pass cleanly).
+- **Safety, budget, recovery & route invariants:** `is_lease_owner_alive()` (`src/autocode/loop/lease.py`)
+  treats `psutil.AccessDenied` as uninspectable-alive (governed by `stale_ttl_seconds`), never dead;
   `run_command()` (`src/autocode/proof/verify.py`) reaps its active proof child process group on
-  `SIGTERM`; Plan Reviewer failover counts against `MAX_PLAN_REVIEW_CALLS`; and `LoopConfig.validate()`
-  rejects non-finite (`NaN`/`inf`) `max_cost_usd` and timeouts, with `verify_plan_workspace()`
-  re-checking cumulative spend after the Verifier finishes.
+  `SIGTERM`; every Plan Reviewer launch (initial, timeout retry, and failover) durably consumes a
+  slot and never exceeds `MAX_PLAN_REVIEW_CALLS`; `repair_cap_reached` recommends actionable
+  inspection (`autocode changes`) and refuses no-op `resume` on unchanged workspaces while preserving
+  configured `max_repair_rounds`; `verify --plan` retains the approved run's saved independent routes
+  when defaults change while honoring explicit authorized overrides and MCP `enforce_route_policy`;
+  and `LoopConfig.validate()` rejects non-finite (`NaN`/`inf`) `max_cost_usd` and timeouts, with
+  `verify_plan_workspace()` re-checking cumulative spend after the Verifier finishes.
 - **Pre-default deferrals:** Before flipping `AUTOCODE_CLEAN_CORE=1` to the default, close the
   three items documented in `docs/plans/pr-4611-design-notes.md` (atomic `O_CREAT | O_EXCL` lease
   creation, continuous `clean` lock span, and `src/`-layout `PYTHONPATH` isolation).

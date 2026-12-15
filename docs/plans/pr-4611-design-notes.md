@@ -20,15 +20,19 @@ PR #4611 delivers two coordinated tracks:
 ## 2. Track A Changes (Default Engine)
 
 1. **Hard-capped Plan Reviewer & cap-exit behavior (`tools/autocode_planning_cycle.py`,
-   `tools/autocode_goal_lifecycle.py`):**
-   - Review charges persist across internal restarts and `renew_for_revision` is retired (pre-existing
-     one-time `planning_review_call_limit` default budget recovery in `tools/autocode_budget_recovery.py`
-     still applies when accepted revision evidence exists, whereas clean-core `src/autocode/` enforces
-     a strict non-extendable 2-call cap).
+   `tools/autocode_goal_lifecycle.py`, `tools/autocode_budget_recovery.py`, `tools/autocode_run_records.py`):**
+   - Review charges persist across internal restarts, `renew_for_revision` is retired, and automatic
+     unapproved `accepted_revised_plan` 2→4 default budget recovery is removed so both Track A and
+     clean-core `src/autocode/` enforce a strict non-extendable default 2-call cap in initial planning
+     (explicit user `--planning-review-call-limit` caps and post-approval user corrective `--feedback`
+     recovery remain preserved).
    - At the review cap, the runner assembles an approvable draft, runs tool-admission checks on
      the assembled plan, and surfaces any unresolved `cap_plan_defects` beside the plan at
      `AWAITING_GOAL_APPROVAL` (or pauses `PAUSED_PLANNING_STALLED` when no approvable plan can be
      assembled) rather than looping through `stuck-investigation`.
+   - When the checkout moves (`SOURCE_MOVED`) after the review cap is exhausted, planning pauses
+     cleanly as `PAUSED_APPROVAL_DEFERRED` without resetting review charges, approving a stale plan,
+     or emitting internal `--planning-review-call-limit` flag instructions.
 2. **Strict cross-vendor quota failover (`tools/autocode_quota_fallback.py`):**
    - Checking roles filter both built-in and subscription failover candidates against the paired
      producer's vendor family; if no other signed-in vendor is available, the run stops honestly
@@ -53,13 +57,16 @@ PR #4611 delivers two coordinated tracks:
      doctests and README code blocks are caught; only the "no test shows the change" gap is waived.
    - **Clean checkout contract:** When `effective_changes` is empty (`nothing_to_check: true`),
      `report["change"]` omits `snapshot_kind` to preserve `tests/test_change_check.py`.
-   - **Working-tree vs. staged-index guard fidelity:** Both `run_guard_commands()` call sites in
-     `tools/autocode_change_check.py` (no-suite and detected-suite) pass
-     `stage_working_tree=bool(changes)` and `materialize_staged_index=not bool(changes)`. When disk
-     changes exist (`working_tree`), candidate guards stage sanitized working-tree bytes with
-     `git hash-object -w --no-filters --stdin`; when disk matches base (`staged_index`), interactive
-     verification materializes the filtered live index into a scratch worktree for suite replay,
-     file-based and index-based command guards, and read-only review.
+   - **Working-tree vs. staged-index guard fidelity & approved base:** Candidate guard worktrees
+     detach at the approved `base_commit` (never `HEAD`) so `git diff --exit-code HEAD -- <path>`
+     rejects committed as well as uncommitted edits relative to the approved base. Every approved
+     named `guard:` criterion (including Node/Vitest/RSpec free-text titles and Rust native selectors)
+     is retained and enforced via runner-aware `autocode_test_cases` binding, refusing credit for
+     unmatched guards. Both `run_guard_commands()` call sites in `tools/autocode_change_check.py`
+     (no-suite and detected-suite) pass `stage_working_tree=bool(changes)` and
+     `materialize_staged_index=not bool(changes)` so `working_tree` diffs stage sanitized disk bytes
+     with `git hash-object -w --no-filters --stdin`, while `staged_index` diffs materialize the
+     filtered live index into a scratch worktree for suite replay, command guards, and read-only review.
 
 ## 3. Track B Architecture & Cross-Engine Isolation (`src/autocode/`)
 
@@ -89,8 +96,19 @@ PR #4611 delivers two coordinated tracks:
   `max_cost_usd` and timeouts; `verify_plan_workspace()` re-checks cumulative spend after Verifier
   completion; disk-backed guard worktrees check out the exact `stage_verified_snapshot_tree()` onto
   disk; interactive staged-only `verify --plan` materializes the staged index across proof, Verifier,
-  and PR receipt pinning; and clean-core MCP validates `--show-toplevel`, `--git-dir`, and
-  `--git-common-dir` against `allowed_roots`.
+  and PR receipt pinning; clean-core MCP validates `--show-toplevel`, `--git-dir`, and
+  `--git-common-dir` against `allowed_roots`; candidate Git guard worktrees detach at the approved
+  effective base (not `HEAD`); dual-field `GuardSpec` (`test_name` + `command`) is rejected before
+  approval and checked on both fields in `judge_proof()`; staged-only `PRReceipt` records the real
+  `verified_workspace` and `snapshot_kind="staged_index"` so `autocode pr` validates the live staged
+  index and fails closed on drift; docs-only diffs run existing detected test suites to catch doc
+  contract regressions while separating `check: run ...` acceptance checks from refactor guards;
+  test-support-only fixture repairs and unloadable-base product repairs pass deterministically with
+  strict anti-weakening controls; Plan Reviewer timeout retries durably consume `MAX_PLAN_REVIEW_CALLS`
+  slots; `repair_cap_reached` recommends `autocode changes` and refuses no-op `resume` on unchanged
+  worktrees while preserving `max_repair_rounds`; and `verify --plan` retains the approved run's
+  independent routes when defaults reverse while honoring explicit authorized overrides and MCP
+  `enforce_route_policy`.
 
 ## 4. Guard-Index vs. Delivery Parity Invariant (Why It Is Built This Way)
 
