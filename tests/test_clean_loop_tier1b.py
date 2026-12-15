@@ -665,6 +665,17 @@ class Tier1BLoopFaultAndReplayTests(unittest.TestCase):
                 self.assertEqual(["plan_reviewer", "verifier"], [r.role for r in checker.calls])
             self.assertFalse((run / "verify-plan-receipt.json").exists())
 
+    def test_missing_first_test_in_supported_project_is_repairable(self) -> None:
+        lp = _lp()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            base = _make_git_repo(repo, {"calc.py": "value = 1"})
+            (repo / "calc.py").write_text("value = 2")
+            plan = lp.parse_architect_output(_plan_json(), revision=1).plan
+            result = lp.run_unified_proof(workspace=repo, plan=plan, base_commit=base)
+            self.assertNotEqual("PASS", result.verdict.status)
+            self.assertFalse(result.environment_error)
+
     def test_unsupported_proof_stops_before_builder_repair(self) -> None:
         lp = _lp()
         for name, files, guards in (

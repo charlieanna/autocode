@@ -51,6 +51,7 @@ from autocode.proof import (
     verify,
 )
 from autocode.proof.baseline import remove_tree as remove_scratch_tree
+from autocode.proof.classify import LANGUAGES
 from autocode.providers import (
     AgyBackend,
     BackendRegistry,
@@ -1395,7 +1396,14 @@ def run_unified_proof(
         unsupported = ""
         if verdict.status == "UNVERIFIED" and diff_cls.product_files:
             if fw is None:
-                unsupported = "No supported test runner detected for regression proof."
+                # An omitted first test in a supported project is repairable by the Builder.
+                if not any(
+                    path.endswith(lang.suffixes)
+                    for path in diff_cls.product_files
+                    for lang in LANGUAGES
+                    if lang.per_test
+                ):
+                    unsupported = "No supported test runner detected for regression proof."
             elif not fw.per_test and any(g.test_name for g in plan.guards):
                 unsupported = f"{fw.name} cannot report individual results for named guards."
         return UnifiedProofResult(
