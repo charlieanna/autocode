@@ -109,6 +109,12 @@ def design_only(state: RunState) -> bool:
     return (state.get("workflow") or {}).get("kind") == "design"
 
 
+def non_build(state: RunState) -> bool:
+    """True for review-only, review, design, and discuss jobs: none builds product code, so none owes
+    a code-change regression proof from ``test:``/``guard:`` criteria."""
+    return workflows.is_non_build(state)
+
+
 # A test as its runner reports it (#4556): keep the declared selector intact rather than guessing a character
 # whitelist, stripping only a clear trailing explanation ("; <explanation>", " — <note>" or "(<note>)") and
 # leaving angle-bracket placeholders ("<case>"), prose, lists of names, and "name: ..." to the criterion-ID
@@ -321,9 +327,9 @@ def guard_names(cases: list[dict], framework) -> list[str]:
 
 def contract_cases(state: RunState, *, all_due: bool = False) -> list[dict]:
     """The approved plan's criteria marked ``test:`` or ``guard:`` that are due now (every one with ``all_due``,
-    as at final completion), as ``plan_cases``. None in a design-only job: nothing there is proven by a test the
-    Builder writes."""
-    if design_only(state):
+    as at final completion), as ``plan_cases``. None in a non-building job (review, design, discuss, or
+    review-only): nothing there is proven by a code-change regression test."""
+    if non_build(state):
         return []
     due = None if all_due else in_scope(state)
     return [

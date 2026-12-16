@@ -283,7 +283,7 @@ def validate_body(state: RunState, body, *, ready=False, allow_legacy=False, ori
         ids = [r["id"] for r in rows]
         if len(set(ids)) != len(ids) or any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", x) for x in ids):
             raise ValueError("Question, criterion and milestone IDs must be nonempty and unique")
-    if not test_cases.design_only(state):
+    if not test_cases.non_build(state):
         proof_declarations.validate(criteria)
     superseded_tests.validate(state, criteria)
     criterion_ids = {row["id"] for row in criteria}

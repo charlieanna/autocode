@@ -108,7 +108,7 @@ def context(state: RunState, stage: str) -> dict[str, Any]:
         "workspace": str(state.get("workspace") or ""),
         "has_inventory": not code_citations.greenfield(state),
         "brief_literals": list(brief_literals.literals(goals.scan_texts(state))),
-        "design_only": bool(test_cases.design_only(state)),
+        "design_only": bool(test_cases.non_build(state)),
         "milestone_checkpoints_enabled": bool((settings.get("milestone_checkpoints") or {}).get("enabled")),
         "saved_answers": saved_answers,
         "feedback_ids": feedback_ids,

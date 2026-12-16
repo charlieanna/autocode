@@ -59,13 +59,20 @@ WORKFLOWS = ("build", "bugfix", "review", "design", "discuss")
 NON_BUILD_WORKFLOWS = frozenset({"review", "design", "discuss"})
 
 
+def is_non_build(state: RunState | None) -> bool:
+    """True for review-only, review, design, and discuss jobs: none builds product code."""
+    if not isinstance(state, dict):
+        return False
+    return bool(
+        (state.get("settings") or {}).get("review_only")
+        or (state.get("workflow") or {}).get("kind") in NON_BUILD_WORKFLOWS
+    )
+
+
 def effective_task_kind(state: RunState | None, raw_kind: str | None = None) -> str:
     """Job type for proof and display: review-only and non-building runs never use bugfix (#4416)."""
-    if isinstance(state, dict):
-        if (state.get("settings") or {}).get("review_only"):
-            return "build"
-        if (state.get("workflow") or {}).get("kind") in NON_BUILD_WORKFLOWS:
-            return "build"
+    if is_non_build(state):
+        return "build"
     return raw_kind or "build"
 
 

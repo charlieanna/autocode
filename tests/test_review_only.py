@@ -383,6 +383,132 @@ class TaskKindGuardTests(unittest.TestCase):
         self.assertTrue(test_cases.bugfix(build_state))
         self.assertTrue(regression.required(build_state))
 
+    def test_non_build_workflows_with_named_test_or_guard_criteria_do_not_owe_code_regression_proof(self):
+        import autocode_command_guards as command_guards
+        import autocode_goal_lifecycle as lifecycle
+        import autocode_native_test_names as native_test_names
+        import autocode_plan_base_guards as plan_base_guards
+        import autocode_plan_test_suite as plan_test_suite
+        import autocode_planning_faults as planning_faults
+        import autocode_regression as regression
+        import autocode_test_cases as test_cases
+
+        body = {
+            "task_kind": "build",
+            "intended_user": "maintainers",
+            "intended_outcome": "Review pr-197.patch and deliver failing evidence tests under review/",
+            "milestones": [
+                {
+                    "id": "M1",
+                    "objective": "Review patch",
+                    "acceptance_criteria": ["AC1", "AC2", "AC3"],
+                    "affected_paths": ["review/findings.json", "review/tests/test_pr197_at_policy.py"],
+                    "depends_on": [],
+                }
+            ],
+            "acceptance_criteria": [
+                {
+                    "id": "AC1",
+                    "criterion": "Patch evidence guard",
+                    "verification_method": "guard: test_c4_pr_lookup_never_returns_at_policy",
+                    "human_review": False,
+                    "milestone_id": "M1",
+                },
+                {
+                    "id": "AC2",
+                    "criterion": "Command guard",
+                    "verification_method": "guard: run `python3 -m unittest`",
+                    "human_review": False,
+                    "milestone_id": "M1",
+                },
+                {
+                    "id": "AC3",
+                    "criterion": "Dotted unittest selector in review evidence",
+                    "verification_method": "test: review.tests.test_pr197.AtTests.test_fails_on_pr",
+                    "human_review": False,
+                    "milestone_id": "M1",
+                },
+            ],
+        }
+        for label, extra in (
+            ("review_only", {"settings": {"review_only": True}}),
+            ("review workflow", {"workflow": {"kind": "review"}}),
+            ("design workflow", {"workflow": {"kind": "design"}}),
+            ("discuss workflow", {"workflow": {"kind": "discuss"}}),
+        ):
+            with self.subTest(label):
+                state = {
+                    "status": "RUNNING",
+                    "changed_files": ["review/findings.json", "review/tests/test_pr197_at_policy.py"],
+                    **extra,
+                    "goal_contract": {
+                        "revision": 1,
+                        "hash": "h1",
+                        "approval_status": "approved",
+                        "body": body,
+                    },
+                }
+                self.assertEqual([], test_cases.contract_cases(state))
+                self.assertEqual([], command_guards.due(state))
+                self.assertFalse(regression.required(state))
+                self.assertEqual([], plan_base_guards.observe(state, body))
+                self.assertEqual([], native_test_names.requested(state))
+                self.assertEqual([], plan_test_suite.environment_prerequisites(state, body))
+                ctx = planning_faults.context(state, "draft_plan")
+                self.assertTrue(ctx["design_only"])
+                # Fail closed: if an unpinned non-build run edits real product code, changed-code proof is still owed.
+                mutated = {**state, "changed_files": ["regclient/client.py"]}
+                self.assertTrue(regression.required(mutated))
+                # Lifecycle body validation accepts dotted selectors in non-build plans.
+                milestones = (
+                    [{**body["milestones"][0], "affected_paths": []}]
+                    if label == "discuss workflow"
+                    else body["milestones"]
+                )
+                full_body = {
+                    "task_kind": "build",
+                    "intended_user": "maintainers",
+                    "intended_outcome": "Review pr-197.patch and deliver failing evidence tests under review/",
+                    "required_behaviors": ["Write review/findings.json"],
+                    "important_failure_cases": ["Do not modify repository source"],
+                    "constraints": ["Write only under review/"],
+                    "scope_exclusions": ["No repository fixes"],
+                    "permission_boundaries": ["No network access"],
+                    "accepted_assumptions": [],
+                    "delegated_decisions": [],
+                    "open_blocking_questions": [],
+                    "deliverables": ["review/findings.json", "review/tests/test_pr197_at_policy.py"],
+                    "technical_approach": ["Review pr-197.patch in scratch copies and write review artifacts."],
+                    "end_to_end_flow": ["Inspect patch and verify findings."],
+                    "milestones": milestones,
+                    "acceptance_criteria": [
+                        {k: v for k, v in row.items() if k != "milestone_id"} for row in body["acceptance_criteria"]
+                    ],
+                }
+                lifecycle.validate_body(state, full_body)
+
+        # Control: a real build/bugfix run (such as a fix follow-up turn after review) still binds contract cases
+        # and refuses dotted Python proof selectors.
+        build_body = {**full_body, "milestones": body["milestones"]}
+        for kind in ("build", "bugfix"):
+            with self.subTest(control=kind):
+                build_state = {
+                    "status": "RUNNING",
+                    "workflow": {"kind": kind},
+                    "settings": {"review_only": False},
+                    "goal_contract": {
+                        "revision": 1,
+                        "hash": "h1",
+                        "approval_status": "approved",
+                        "body": {**body, "acceptance_criteria": body["acceptance_criteria"][:2]},
+                    },
+                }
+                self.assertEqual(["AC1"], [c["id"] for c in test_cases.contract_cases(build_state)])
+                self.assertEqual(["AC2"], [g["id"] for g in command_guards.due(build_state)])
+                self.assertTrue(regression.required(build_state))
+                with self.assertRaisesRegex(ValueError, "Unsupported qualified Python proof selector"):
+                    lifecycle.validate_body(build_state, build_body)
+
 
 class RuleTests(unittest.TestCase):
     def test_every_stage_is_told_how_to_review_a_proposal_as_well_as_a_change(self):

@@ -563,7 +563,7 @@ def _user_edit(state: RunState) -> dict | None:
 
 def requested(state: RunState) -> list[str]:
     """The Go test names the user asked for that the plan must declare (see the module docstring)."""
-    if test_cases.design_only(state) or test_cases.diagnosis_cases(state):
+    if test_cases.non_build(state) or test_cases.diagnosis_cases(state):
         return []
     names = named(cues.scan_texts(state))
     if not names or proof_framework(state) != "go":
