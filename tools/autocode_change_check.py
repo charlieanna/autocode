@@ -576,7 +576,16 @@ def check(
                     raise CheckError(str(error)) from None
             else:
                 replay_ws = workspace
-            python = proof.python_for(workspace)
+            explicit_command, explicit_source = test_command(replay_ws, test_command_given, None)
+            explicit_python = (
+                (
+                    proof.test_env.python_for_test_command(replay_ws, explicit_command)
+                    or proof.test_env.python_for_test_command(workspace, explicit_command)
+                )
+                if explicit_command
+                else None
+            )
+            python = explicit_python or proof.python_for(workspace)
             detect_in = lambda directory: proof.detect_framework(directory, python=python)  # noqa: E731
             framework = detect_in(replay_ws)
             active_paths = [path for path, st in effective_changes.items() if st != "deleted"]
@@ -587,7 +596,13 @@ def check(
                 framework = nested
             elif framework is None and active_paths:
                 framework = proof.package_scope.enclosing(replay_ws, active_paths, detect_in, runs=bool)
-            command, source = test_command(replay_ws, test_command_given, framework)
+            command, source = (
+                (explicit_command, explicit_source)
+                if explicit_command
+                else (framework.suite, f"detected:{framework.name}")
+                if framework is not None and framework.suite
+                else (None, "none")
+            )
             if doc_only and command is None and not has_plan_guards:
                 report = {
                     "base": base_commit,

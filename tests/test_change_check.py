@@ -1841,6 +1841,96 @@ class DiscountCheckTests(discount.DiscountProject):
         after_clean = self.check(files=["cart.py"], goal="Cap discount at 50%", review=False)
         self.assertEqual(("fix_and_reverify", 0), (after_clean["next"]["action"], after_clean["next"]["attempts"]))
 
+    def test_4624_explicit_test_command_interpreter_wins_over_system_python_without_pytest(self):
+        # Ubuntu CI has pytest in sys.executable (.venv) while python3 on PATH has no pytest.
+        # change_check must honor the explicit interpreter in --test-command (both standalone
+        # and cd PACKAGE && ...) rather than running framework.targeted() with python_for(workspace).
+        import venv
+
+        with tempfile.TemporaryDirectory(prefix="bare-py-4624-") as bare_tmp:
+            bare_dir = Path(bare_tmp).resolve() / "bare-venv"
+            venv.EnvBuilder(symlinks=True, with_pip=False).create(bare_dir)
+            bare_python = str(bare_dir / "bin" / "python")
+
+            # Direct unit check for python_for_test_command unwrapping `cd PACKAGE && ...`.
+            self.assertEqual(
+                sys.executable,
+                change_check.proof.test_env.python_for_test_command(
+                    self.root, f"cd packages/app && {sys.executable} -m pytest -q tests/test_app.py"
+                ),
+            )
+            rel_sub = self.root / "packages" / "app" / ".venv" / "bin"
+            rel_sub.mkdir(parents=True)
+            rel_py = rel_sub / "python"
+            rel_py.write_text("#!/bin/sh\n")
+            rel_py.chmod(0o755)
+            self.assertEqual(
+                str(rel_py),
+                change_check.proof.test_env.python_for_test_command(
+                    self.root, "cd packages/app && .venv/bin/python -m pytest -q tests/test_app.py"
+                ),
+            )
+
+            # 1) Standalone repo with explicit --test-command naming sys.executable.
+            standalone = Path(bare_tmp).resolve() / "standalone"
+            (standalone / "tests").mkdir(parents=True)
+            (standalone / "pyproject.toml").write_text('[project]\nname = "demo"\n')
+            (standalone / "pkg.py").write_text("def value():\n    return 1\n")
+            (standalone / "tests" / "test_pkg.py").write_text(
+                "from pkg import value\n\ndef test_value():\n    assert value() == 1\n"
+            )
+            for args in (
+                ("init", "-q"),
+                ("add", "-A"),
+                ("-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-qm", "base"),
+            ):
+                subprocess.run(["git", "-C", str(standalone), *args], check=True, capture_output=True)
+            (standalone / "pkg.py").write_text("def value():\n    return 2\n")
+            (standalone / "tests" / "test_pkg.py").write_text(
+                "from pkg import value\n\ndef test_value():\n    assert value() == 2\n"
+            )
+            with mock.patch.object(change_check.proof, "python_for", return_value=bare_python):
+                res = change_check.check(
+                    standalone,
+                    review=False,
+                    test_command_given=f"{sys.executable} -m pytest -q tests/test_pkg.py",
+                )
+            self.assertEqual([], res["unverified"], res)
+            self.assertEqual(["tests.test_pkg::test_value"], res["proven_by"])
+
+            # 2) Monorepo `cd packages/app && <python> -m pytest ...`.
+            mono = Path(bare_tmp).resolve() / "monorepo"
+            (mono / "shared").mkdir(parents=True)
+            (mono / "packages" / "app" / "tests").mkdir(parents=True)
+            (mono / "pyproject.toml").write_text('[tool.pytest.ini_options]\npythonpath = ["shared", "packages/app"]\n')
+            (mono / "shared" / "helper.py").write_text("FACTOR = 10\n")
+            (mono / "packages" / "app" / "app.py").write_text(
+                "from helper import FACTOR\ndef compute():\n    return FACTOR\n"
+            )
+            (mono / "packages" / "app" / "tests" / "test_app.py").write_text(
+                "from app import compute\ndef test_compute():\n    assert compute() == 10\n"
+            )
+            for args in (
+                ("init", "-q"),
+                ("add", "-A"),
+                ("-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-qm", "base"),
+            ):
+                subprocess.run(["git", "-C", str(mono), *args], check=True, capture_output=True)
+            (mono / "packages" / "app" / "app.py").write_text(
+                "from helper import FACTOR\ndef compute():\n    return FACTOR * 2\n"
+            )
+            (mono / "packages" / "app" / "tests" / "test_app.py").write_text(
+                "from app import compute\ndef test_compute():\n    assert compute() == 20\n"
+            )
+            with mock.patch.object(change_check.proof, "python_for", return_value=bare_python):
+                res_mono = change_check.check(
+                    mono,
+                    review=False,
+                    test_command_given=f"cd packages/app && {sys.executable} -m pytest -q tests/test_app.py",
+                )
+            self.assertEqual([], res_mono["unverified"], res_mono)
+            self.assertEqual(["packages.app.tests.test_app::test_compute"], res_mono["proven_by"])
+
 
 if __name__ == "__main__":
     unittest.main()

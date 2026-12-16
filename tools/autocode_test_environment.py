@@ -24,9 +24,11 @@ if TYPE_CHECKING:
 
 try:
     from . import autocode_external_venv as external_venv
+    from . import autocode_package_scope as package_scope
     from . import autocode_python_tests as python_tests
 except ImportError:
     import autocode_external_venv as external_venv
+    import autocode_package_scope as package_scope
     import autocode_python_tests as python_tests
 
 dependency_roots = external_venv.dependency_roots
@@ -69,18 +71,24 @@ def python_for(project):
 def python_for_test_command(project, command):
     """Reuse an explicit interpreter from a literal pytest/unittest command.
 
-    The existing parser accepts literal ``env NAME=value`` prefixes, not shell
-    programs or computed paths. Bare interpreter names (including an env PATH
-    override) retain normal project discovery. Normalize relative paths against
-    the project without resolving virtualenv interpreter symlinks.
+    The existing parser accepts literal ``env NAME=value`` prefixes and a
+    ``cd PACKAGE && `` package-scope prefix, not shell programs or computed
+    paths. Bare interpreter names (including an env PATH override) retain
+    normal project discovery. Normalize relative paths against the command's
+    working directory without resolving virtualenv interpreter symlinks.
     """
-    invocation = python_tests.parse(python_tests.verbose_unittest(command))
+    base = Path(project)
+    inner = command
+    if isinstance(command, str) and (entered := package_scope.entered(command)) is not None:
+        package, inner = entered
+        base = base / package
+    invocation = python_tests.parse(python_tests.verbose_unittest(inner))
     if invocation is None:
         return None
     candidate = Path(invocation.python)
     if not candidate.is_absolute() and "/" not in invocation.python:
         return None
-    candidate = Path(os.path.abspath(Path(project) / candidate))
+    candidate = Path(os.path.abspath(base / candidate))
     if candidate.is_file() and os.access(candidate, os.X_OK):
         return str(candidate)
     return None
