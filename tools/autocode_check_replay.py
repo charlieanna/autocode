@@ -71,8 +71,10 @@ try:
     from . import autocode_source_binding as source_binding
     from . import autocode_test_quality as test_quality
     from . import autocode_util as util
+    from . import autocode_verification_commands as verification_commands
     from . import autocode_verification_plan as verification_plan
     from . import autocode_verification_schedule as schedule
+    from . import autocode_worktree_inventory as worktree_inventory
 except ImportError:
     import autocode_acceptance_policy as acceptance_policy
     import autocode_base_attribution as base_attribution
@@ -86,8 +88,10 @@ except ImportError:
     import autocode_source_binding as source_binding
     import autocode_test_quality as test_quality
     import autocode_util as util
+    import autocode_verification_commands as verification_commands
     import autocode_verification_plan as verification_plan
     import autocode_verification_schedule as schedule
+    import autocode_worktree_inventory as worktree_inventory
 
 PASS, FAIL = "PASS", "FAIL"
 LifecycleFailure = risk_evidence.LifecycleFailure
@@ -683,10 +687,53 @@ def replay(
         ),
         "duration_basis": "Original command subprocess seconds, not net wall-time savings or scheduling overhead",
     }
+    wt_defect = None
+    if failed:
+        first_failed = failed[0]
+        first_cmd = first_failed["command"]
+        first_tail = first_failed.get("tail") or ""
+        is_suite_or_compile = (
+            verification_plan.command_kind(state, first_cmd, progressive_context=progressive_context) != "command"
+            or schedule.collection_kind(first_cmd) is not None
+            or verification_commands.command_framework(first_cmd) is not None
+            or first_failed.get("results") is not None
+        )
+        should_diagnose = (
+            not is_suite_or_compile
+            or ".git" in first_tail
+            or bool(verification_plan.worktree_git_file_problem(first_cmd))
+        )
+        if (
+            first_failed.get("phase") != "baseline"
+            and first_cmd in prescribed
+            and not first_failed.get("timed_out")
+            and not first_failed.get("error")
+            and first_failed.get("exit_code") not in (None, 0)
+            and native_execution is None
+            and should_diagnose
+        ):
+            wt_defect = worktree_inventory.diagnose_command(
+                first_cmd,
+                workspace,
+                tail=first_tail,
+                timeout=min(timeout, 30),
+            )
+            if wt_defect is not None:
+                result["worktree_git_file_defect"] = wt_defect
     result["receipt_path"] = str(out / "replay.json")
     (out / "replay.json").write_text(json.dumps(result, indent=2) + "\n")
     if failed:
         row = failed[0]
+        if wt_defect is not None:
+            wt_failure = PlannedCheckFailure(
+                f"Approved check `{row['command']}` passes when `.git` is a directory (regular checkout) but fails "
+                f"in AutoCode's linked-worktree clean copy where `.git` is a regular file (exit {row.get('exit_code')})"
+                + (f"; its output ended: {row['tail'].strip()[-300:]}" if row["tail"].strip() else "")
+                + f". Replay summary: {out / 'replay.json'}. "
+                + verification_plan.WORKTREE_GIT_METADATA_RULE
+            )
+            wt_failure.command, wt_failure.tail, wt_failure.worktree_git_file = row["command"], row["tail"], True
+            raise wt_failure
         if row.get("phase") == "baseline":
             detail = row.get("source_uncertain") or row.get("error") or row.get("tail")
             baseline_failure = PlannedCheckFailure(

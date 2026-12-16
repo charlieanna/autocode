@@ -360,6 +360,8 @@ def prepare(state: RunState, stage, state_path, schema_dir, *, retry_authorizati
         + verification_plan.GIT_STATUS_RULE
         + " "
         + verification_plan.SHELL_SYNTAX_RULE
+        + " "
+        + verification_plan.WORKTREE_GIT_METADATA_RULE
         + prompts.get("fragments/autoresolver/prepare-02.md")
         + novelty.INSTRUCTION
         + instruction

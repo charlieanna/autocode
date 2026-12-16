@@ -20,6 +20,8 @@ except ImportError:
     import autocode_prompts as prompts
 
 
+import ast
+import fnmatch
 import hashlib
 import json
 import os
@@ -51,6 +53,7 @@ class PlannedCheckFailure(ValueError):
 
     command: str | None = None  # the failing command and its output tail, set by autocode_check_replay
     tail: str = ""  # and read by autocode_planned_check_rework
+    worktree_git_file: bool = False  # set by autocode_check_replay when linked-worktree .git file is the sole cause
 
 
 class ReportedCheckFailure(ValueError):
@@ -149,6 +152,560 @@ GIT_STATUS_RULE = prompts.get("fragments/verification-plan/git-status-rule.md")
 # The shell that parses a plan is the one the replay runs (bash when installed, #1110), so its error is the replay's.
 SHELL = command_supervision.shell()
 SHELL_SYNTAX_RULE = prompts.get("fragments/verification-plan/shell-syntax-rule.md")
+WORKTREE_GIT_METADATA_RULE = prompts.get("fragments/verification-plan/worktree-git-metadata-rule.md")
+
+
+def _shell_segments(command: str) -> list[list[str]]:
+    """Split a shell command into top-level command argv segments (unwrapping expected-exit wrappers)."""
+    if unwrapped := expectations.unwrapped(command):
+        command = unwrapped[0]
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|")
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return []
+    segments: list[list[str]] = []
+    current: list[str] = []
+    for token in tokens:
+        if token in (";", "&", "|", "&&", "||"):
+            if current:
+                segments.append(current)
+                current = []
+        else:
+            current.append(token)
+    if current:
+        segments.append(current)
+    return segments
+
+
+def _find_or_branches(tokens: list[str]) -> list[list[str]]:
+    branches: list[list[str]] = []
+    current: list[str] = []
+    depth = 0
+    for tok in tokens:
+        if tok == "(":
+            depth += 1
+            current.append(tok)
+        elif tok == ")":
+            depth = max(0, depth - 1)
+            current.append(tok)
+        elif depth == 0 and tok in ("-o", "-or"):
+            if current:
+                branches.append(current)
+                current = []
+        else:
+            current.append(tok)
+    if current:
+        branches.append(current)
+    return branches
+
+
+def _find_worktree_git_problem(words: list[str]) -> str:
+    """Return a refusal reason when ``find`` inventories repo-root files without excluding a `.git` file."""
+    idx = 1
+    while idx < len(words) and words[idx] in ("-H", "-L", "-P", "-E", "-X", "-d", "-s", "-x"):
+        idx += 1
+    starts: list[str] = []
+    while idx < len(words) and not words[idx].startswith("-") and words[idx] not in ("!", "(", ")"):
+        starts.append(words[idx])
+        idx += 1
+    if starts and not any(path.rstrip("/") in (".", "") for path in starts):
+        return ""
+    excludes_exact_git = False
+    excludes_git_dir_only = False
+    positive_non_git_filter = False
+    type_f = False
+    type_d = False
+    for branch in _find_or_branches(words[idx:]):
+        depth = 0
+        is_prune = False
+        top_type_d = False
+        neg = False
+        pos = 0
+        while pos < len(branch):
+            tok = branch[pos]
+            if tok == "(":
+                depth += 1
+                neg = False
+            elif tok == ")":
+                depth = max(0, depth - 1)
+                neg = False
+            elif depth == 0 and tok in ("!", "-not"):
+                neg = True
+            elif depth == 0 and tok == "-prune":
+                is_prune = True
+                neg = False
+            elif depth == 0 and tok == "-type" and pos + 1 < len(branch):
+                if not neg and branch[pos + 1] == "d":
+                    top_type_d = True
+                neg = False
+                pos += 2
+                continue
+            else:
+                neg = False
+            pos += 1
+        if is_prune:
+            # Prune branches exclude entries (never positive filters). A `-type d` in the branch or arm
+            # restricts pruning to directories only, leaving a linked-worktree `.git` file unpruned.
+            arms: list[list[str]] = [[]]
+            for tok in branch:
+                if tok in ("-o", "-or"):
+                    arms.append([])
+                elif tok not in ("(", ")"):
+                    arms[-1].append(tok)
+            for arm in arms:
+                arm_type_d = top_type_d or any(
+                    arm[i] == "-type"
+                    and i + 1 < len(arm)
+                    and arm[i + 1] == "d"
+                    and (i == 0 or arm[i - 1] not in ("!", "-not"))
+                    for i in range(len(arm))
+                )
+                pos = 0
+                while pos < len(arm):
+                    tok = arm[pos]
+                    if tok in ("-name", "-iname") and pos + 1 < len(arm):
+                        pat = arm[pos + 1].lower() if tok == "-iname" else arm[pos + 1]
+                        if pat == ".git":
+                            if arm_type_d:
+                                excludes_git_dir_only = True
+                            else:
+                                excludes_exact_git = True
+                        pos += 2
+                        continue
+                    if tok in ("-path", "-ipath", "-wholename", "-iwholename") and pos + 1 < len(arm):
+                        norm = arm[pos + 1].lower() if tok.startswith("-i") else arm[pos + 1]
+                        if norm in (".git", "./.git", "*/.git"):
+                            if arm_type_d:
+                                excludes_git_dir_only = True
+                            else:
+                                excludes_exact_git = True
+                        elif ".git/" in norm:
+                            excludes_git_dir_only = True
+                        pos += 2
+                        continue
+                    pos += 1
+            continue
+        negated = False
+        pos = 0
+        while pos < len(branch):
+            tok = branch[pos]
+            if tok in ("!", "-not"):
+                negated = True
+                pos += 1
+                continue
+            if tok in ("-o", "-or", "-a", "-and", "(", ")"):
+                negated = False
+                pos += 1
+                continue
+            if tok in ("-name", "-iname") and pos + 1 < len(branch):
+                pat = branch[pos + 1]
+                norm = pat.lower() if tok == "-iname" else pat
+                if norm == ".git" and negated:
+                    excludes_exact_git = True
+                elif not negated and not fnmatch.fnmatchcase(".git", norm):
+                    positive_non_git_filter = True
+                negated = False
+                pos += 2
+                continue
+            if tok in ("-path", "-ipath", "-wholename", "-iwholename") and pos + 1 < len(branch):
+                pat = branch[pos + 1]
+                norm = pat.lower() if tok.startswith("-i") else pat
+                if norm in (".git", "./.git", "*/.git") and negated:
+                    excludes_exact_git = True
+                elif ".git/" in norm and negated:
+                    excludes_git_dir_only = True
+                elif not negated and not (fnmatch.fnmatchcase("./.git", norm) or fnmatch.fnmatchcase(".git", norm)):
+                    positive_non_git_filter = True
+                negated = False
+                pos += 2
+                continue
+            if tok in ("-regex", "-iregex") and pos + 1 < len(branch):
+                if not negated:
+                    flags = re.IGNORECASE if tok == "-iregex" else 0
+                    try:
+                        pat_re = re.compile(branch[pos + 1], flags)
+                    except re.error:
+                        pat_re = None
+                    if pat_re is not None and not (pat_re.fullmatch("./.git") or pat_re.fullmatch(".git")):
+                        positive_non_git_filter = True
+                negated = False
+                pos += 2
+                continue
+            if tok == "-type" and pos + 1 < len(branch):
+                if not negated and branch[pos + 1] == "f":
+                    type_f = True
+                elif not negated and branch[pos + 1] == "d":
+                    type_d = True
+                negated = False
+                pos += 2
+                continue
+            negated = False
+            pos += 1
+    if excludes_exact_git or positive_non_git_filter or (type_d and not type_f and not excludes_git_dir_only):
+        return ""
+    if excludes_git_dir_only or type_f:
+        return "inventories repo-root files with `find` without excluding `.git` as a file (linked worktrees store `.git` as a file)"
+    return ""
+
+
+def _is_repo_root_expr(
+    node: ast.AST | None, *, os_names: set[str], path_names: set[str], pathlib_names: set[str]
+) -> bool:
+    if node is None:
+        return True
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value.strip() in (".", "./", "")
+    if isinstance(node, ast.Attribute) and node.attr == "curdir" and isinstance(node.value, ast.Name):
+        return node.value.id in os_names
+    if isinstance(node, ast.Call):
+        func = node.func
+        if isinstance(func, ast.Name) and func.id == "str" and len(node.args) == 1:
+            return _is_repo_root_expr(
+                node.args[0], os_names=os_names, path_names=path_names, pathlib_names=pathlib_names
+            )
+        if isinstance(func, ast.Attribute) and func.attr == "getcwd" and isinstance(func.value, ast.Name):
+            return func.value.id in os_names
+        if isinstance(func, ast.Attribute) and func.attr == "cwd":
+            return (isinstance(func.value, ast.Name) and func.value.id in path_names) or (
+                isinstance(func.value, ast.Attribute)
+                and func.value.attr == "Path"
+                and isinstance(func.value.value, ast.Name)
+                and func.value.value.id in pathlib_names
+            )
+        is_path_ctor = (isinstance(func, ast.Name) and func.id in path_names) or (
+            isinstance(func, ast.Attribute)
+            and func.attr == "Path"
+            and isinstance(func.value, ast.Name)
+            and func.value.id in pathlib_names
+        )
+        if is_path_ctor:
+            return not node.args or _is_repo_root_expr(
+                node.args[0], os_names=os_names, path_names=path_names, pathlib_names=pathlib_names
+            )
+    return False
+
+
+def _const_strings(node: ast.AST) -> set[str]:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return {node.value}
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        out: set[str] = set()
+        for elt in node.elts:
+            out.update(_const_strings(elt))
+        return out
+    return set()
+
+
+def _name_ids(node: ast.AST) -> set[str]:
+    return {sub.id for sub in ast.walk(node) if isinstance(sub, ast.Name)}
+
+
+def _is_dirs_only_node(node: ast.AST, dirs_vars: set[str]) -> bool:
+    if not dirs_vars:
+        return False
+    if isinstance(node, ast.Assign) and len(node.targets) == 1:
+        target = node.targets[0]
+        if isinstance(target, ast.Name) and target.id in dirs_vars:
+            return True
+        if isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name) and target.value.id in dirs_vars:
+            return True
+    if (
+        isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp))
+        and node.generators
+        and isinstance(node.generators[0].iter, ast.Name)
+        and node.generators[0].iter.id in dirs_vars
+    ):
+        return True
+    if isinstance(node, ast.For) and isinstance(node.iter, ast.Name) and node.iter.id in dirs_vars:
+        return True
+    if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+        func = node.value.func
+        if (
+            isinstance(func, ast.Attribute)
+            and func.attr in ("remove", "clear", "pop")
+            and isinstance(func.value, ast.Name)
+            and func.value.id in dirs_vars
+        ):
+            return True
+    return (
+        isinstance(node, ast.If)
+        and bool(_name_ids(node.test) & dirs_vars)
+        and all(_is_dirs_only_node(child, dirs_vars) for child in node.body + node.orelse)
+    )
+
+
+def _expr_excludes_git(expr: ast.AST, *, keep: bool, dirs_vars: set[str], root_vars: set[str]) -> bool:
+    """Polarity-aware check: whether ``expr`` (used to keep when ``keep=True``, or skip when ``keep=False``) excludes `.git`."""
+    if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+        return _expr_excludes_git(expr.operand, keep=not keep, dirs_vars=dirs_vars, root_vars=root_vars)
+    if isinstance(expr, ast.BoolOp):
+        if isinstance(expr.op, ast.And):
+            check = any if keep else all
+        else:
+            check = all if keep else any
+        return check(_expr_excludes_git(v, keep=keep, dirs_vars=dirs_vars, root_vars=root_vars) for v in expr.values)
+    if isinstance(expr, ast.Compare) and len(expr.ops) == 1:
+        op = expr.ops[0]
+        positive_op = isinstance(op, (ast.Eq, ast.In))
+        negative_op = isinstance(op, (ast.NotEq, ast.NotIn))
+        if not (positive_op or negative_op):
+            return False
+        parts = (expr.left, expr.comparators[0])
+        vals = _const_strings(parts[0]) | _const_strings(parts[1])
+        names = _name_ids(expr)
+        # Exact `.git` check on file/path/parts (never matching `dirs`-only or `root`-only checks like `'.git' in root`).
+        if ".git" in vals and names and not (names <= (dirs_vars | root_vars)):
+            return negative_op if keep else positive_op
+        # Skipping repo-root directory entries altogether (`if root == '.': continue` or `if root != '.': ...`).
+        if root_vars and names and names <= root_vars and any(v in (".", "./") for v in vals):
+            return negative_op if keep else positive_op
+        # Suffix check (`Path('.git').suffix == ""`, so keeping a nonempty suffix excludes `.git`).
+        if (
+            vals
+            and "" not in vals
+            and any(isinstance(sub, ast.Attribute) and sub.attr == "suffix" for sub in ast.walk(expr))
+        ):
+            return positive_op if keep else negative_op
+        return False
+    if isinstance(expr, ast.Call):
+        func = expr.func
+        if isinstance(func, ast.Attribute):
+            if func.attr == "endswith" and expr.args:
+                vals = _const_strings(expr.args[0])
+                if vals and all(val and not ".git".endswith(val) for val in vals):
+                    return keep
+            if func.attr == "startswith" and expr.args:
+                vals = _const_strings(expr.args[0])
+                if vals == {"."}:
+                    return not keep  # skipping dotfiles (`if f.startswith('.'): continue` / `not f.startswith('.')`)
+                if vals and all(val and not val.startswith(".") for val in vals):
+                    return keep  # keeping only a non-dot prefix (`f.startswith('architecture')`)
+            if func.attr in ("fnmatch", "fnmatchcase") and len(expr.args) >= 2:
+                vals = _const_strings(expr.args[1])
+                if vals and all(not fnmatch.fnmatchcase(".git", val) for val in vals):
+                    return keep
+    return False
+
+
+def _excludes_git_on_files(tree: ast.AST, dirs_vars: set[str], root_vars: set[str]) -> bool:
+    """Whether non-assert code filters exact `.git` on files/paths or restricts files positively."""
+    stack: list[ast.AST] = [tree]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.Assert) or _is_dirs_only_node(node, dirs_vars):
+            continue
+        if isinstance(node, ast.comprehension):
+            if isinstance(node.iter, ast.Name) and node.iter.id in dirs_vars:
+                continue
+            if any(
+                _expr_excludes_git(clause, keep=True, dirs_vars=dirs_vars, root_vars=root_vars) for clause in node.ifs
+            ):
+                return True
+        elif isinstance(node, ast.If):
+            skip_body = bool(node.body) and isinstance(node.body[-1], ast.Continue)
+            skip_else = bool(node.orelse) and isinstance(node.orelse[-1], ast.Continue)
+            if skip_body and not node.orelse:
+                if _expr_excludes_git(node.test, keep=False, dirs_vars=dirs_vars, root_vars=root_vars):
+                    return True
+            elif (skip_else or not node.orelse) and _expr_excludes_git(
+                node.test, keep=True, dirs_vars=dirs_vars, root_vars=root_vars
+            ):
+                return True
+        stack.extend(ast.iter_child_nodes(node))
+    return False
+
+
+def _uses_startswith_dot_git(tree: ast.AST, dirs_vars: set[str]) -> bool:
+    stack: list[ast.AST] = [tree]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.Assert) or _is_dirs_only_node(node, dirs_vars):
+            continue
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "startswith"
+            and node.args
+            and ".git" in _const_strings(node.args[0])
+        ):
+            return True
+        stack.extend(ast.iter_child_nodes(node))
+    return False
+
+
+def _python_worktree_git_problem(code: str) -> str:
+    """Return a refusal reason when inline Python inventories repo-root files without excluding a `.git` file."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return ""
+    os_names: set[str] = set()
+    walk_names: set[str] = set()
+    listdir_names: set[str] = set()
+    path_names: set[str] = set()
+    pathlib_names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                if alias.name == "os":
+                    os_names.add(bound)
+                elif alias.name == "pathlib":
+                    pathlib_names.add(bound)
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                if node.module == "os":
+                    if alias.name == "walk":
+                        walk_names.add(bound)
+                    elif alias.name in ("listdir", "scandir"):
+                        listdir_names.add(bound)
+                elif node.module == "pathlib" and alias.name == "Path":
+                    path_names.add(bound)
+    root_kwargs = {"os_names": os_names, "path_names": path_names, "pathlib_names": pathlib_names}
+
+    def is_root_walk(call: ast.AST) -> bool:
+        if not isinstance(call, ast.Call):
+            return False
+        func = call.func
+        is_walk = (isinstance(func, ast.Name) and func.id in walk_names) or (
+            isinstance(func, ast.Attribute)
+            and func.attr == "walk"
+            and isinstance(func.value, ast.Name)
+            and func.value.id in os_names
+        )
+        return is_walk and bool(call.args) and _is_repo_root_expr(call.args[0], **root_kwargs)
+
+    def is_root_listing(call: ast.AST) -> str:
+        if not isinstance(call, ast.Call):
+            return ""
+        func = call.func
+        is_ld = (isinstance(func, ast.Name) and func.id in listdir_names) or (
+            isinstance(func, ast.Attribute)
+            and func.attr in ("listdir", "scandir")
+            and isinstance(func.value, ast.Name)
+            and func.value.id in os_names
+        )
+        if is_ld:
+            arg = call.args[0] if call.args else None
+            return "os.listdir/scandir" if _is_repo_root_expr(arg, **root_kwargs) else ""
+        if isinstance(func, ast.Attribute) and func.attr in ("iterdir", "glob", "rglob"):
+            if not _is_repo_root_expr(func.value, **root_kwargs):
+                return ""
+            if func.attr in ("glob", "rglob"):
+                if not call.args or not (
+                    isinstance(call.args[0], ast.Constant) and isinstance(call.args[0].value, str)
+                ):
+                    return ""
+                pat = call.args[0].value
+                parts = PurePosixPath(pat).parts
+                leaf = parts[-1] if parts else pat
+                parent_wild = all(part in (".", "*", "**") for part in parts[:-1])
+                if not (parent_wild and fnmatch.fnmatchcase(".git", leaf)):
+                    return ""
+            return f"Path.{func.attr}"
+        return ""
+
+    dirs_vars: set[str] = set()
+    root_vars: set[str] = set()
+    walk_found = False
+    listing_kind = ""
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.For, ast.comprehension)) and is_root_walk(node.iter):
+            walk_found = True
+            if isinstance(node.target, (ast.Tuple, ast.List)) and len(node.target.elts) == 3:
+                if isinstance(node.target.elts[0], ast.Name):
+                    root_vars.add(node.target.elts[0].id)
+                if isinstance(node.target.elts[1], ast.Name):
+                    dirs_vars.add(node.target.elts[1].id)
+        elif isinstance(node, ast.Call):
+            if is_root_walk(node):
+                walk_found = True
+            elif kind := is_root_listing(node):
+                listing_kind = listing_kind or kind
+
+    if not walk_found and not listing_kind:
+        return ""
+    if _excludes_git_on_files(tree, dirs_vars, root_vars):
+        return ""
+    if _uses_startswith_dot_git(tree, dirs_vars):
+        return "uses `startswith('.git')`, which hides `.gitignore` instead of excluding exact `.git`"
+    if walk_found:
+        return "walks the repository root with `os.walk` without excluding `.git` from files (in a linked worktree `.git` is a regular file, not a directory)"
+    return f"inventories repository-root entries with `{listing_kind}` without excluding exact `.git` (linked worktrees store `.git` as a file)"
+
+
+def worktree_git_file_problem(command: str) -> str:
+    """Return a refusal reason when ``command`` inventories repo-root files in a way that fails on a linked worktree's `.git` file."""
+    for segment in _shell_segments(command):
+        words = toolchain.program_words(segment)
+        if not words:
+            continue
+        name = PurePosixPath(words[0]).name
+        if name in ("sh", "bash") and "-c" in words[1:]:
+            c_idx = words.index("-c", 1)
+            if c_idx + 1 < len(words) and (problem := worktree_git_file_problem(words[c_idx + 1])):
+                return problem
+        elif re.fullmatch(r"python(?:\d+(?:\.\d+)*)?", name) and "-c" in words[1:]:
+            c_idx = words.index("-c", 1)
+            if c_idx + 1 < len(words) and (problem := _python_worktree_git_problem(words[c_idx + 1])):
+                return problem
+        elif name == "find":
+            if problem := _find_worktree_git_problem(words):
+                return problem
+    return ""
+
+
+def _inventory_candidates(text: str, planned: list[str]) -> list[str]:
+    """Commands and backtick snippets in ``text`` checked for linked-worktree `.git` inventory bugs."""
+    candidates = list(planned)
+    snippets = [match.group(1).strip() for match in re.finditer(r"`([^`]+)`", text) if match.group(1).strip()]
+    for snippet in snippets:
+        if snippet not in candidates:
+            candidates.append(snippet)
+    if not candidates and text.strip():
+        candidates.append(text.strip())
+    return candidates
+
+
+def worktree_git_inventory_problems(body, *, task=None) -> list[tuple[str, str, str]]:
+    """Return ``(part_id, command, problem)`` for worktree-unsafe repo-root file inventories in ``body`` (and optional ``task``)."""
+    if not isinstance(body, dict):
+        return []
+    rows: list[tuple[str, str]] = []
+    for row in body.get("acceptance_criteria") or []:
+        if isinstance(row, dict) and row.get("verification_method"):
+            rows.append((str(row.get("id") or "acceptance_criteria"), str(row["verification_method"])))
+    for candidate_task in (body.get("initial_task"), task):
+        if isinstance(candidate_task, dict):
+            part = str(candidate_task.get("milestone_id") or "initial_task")
+            for step in candidate_task.get("validation_plan") or []:
+                rows.append((part, str(step)))
+    found: list[tuple[str, str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for part, method in rows:
+        try:
+            planned = commands(method)
+        except ValueError:
+            planned = []
+        for command in _inventory_candidates(method, planned):
+            if (part, command) in seen:
+                continue
+            if problem := worktree_git_file_problem(command):
+                seen.add((part, command))
+                found.append((part, command, problem))
+    return found
+
+
+def refuse_worktree_git_inventory(body) -> None:
+    """Raise ValueError when any verification method or initial_task step in ``body`` is unsafe on a linked worktree `.git` file."""
+    found = worktree_git_inventory_problems(body)
+    if not found:
+        return
+    details = "; ".join(f"{part} `{_shown(command)}` ({problem})" for part, command, problem in found)
+    raise ValueError(f"{details}. {WORKTREE_GIT_METADATA_RULE}")
 
 
 def task_rows(task, name):
@@ -214,7 +771,7 @@ def refuse_new_plan(steps, requirements=()):
     progressive proposal), so the author gets a report repair. An approved contract, an assigned task or a
     saved progressive plan is never checked here again: a run saved before these rules keeps them.
     """
-    named, unparsable, errors = [], [], {}
+    named, unparsable, worktree_unsafe, errors = [], [], [], {}
     for where, text, replayed in [(*row, True) for row in steps] + [(*row, False) for row in requirements]:
         text = str(text)
         try:
@@ -229,6 +786,11 @@ def refuse_new_plan(steps, requirements=()):
             if errors[command]:
                 unparsable.append(f"{where} `{_shown(text)}` ({errors[command]})")
                 break
+        if replayed:
+            for candidate in _inventory_candidates(text, planned):
+                if problem := worktree_git_file_problem(candidate):
+                    worktree_unsafe.append(f"{where} `{_shown(text)}` ({problem})")
+                    break
     # Every row at once: live plans named git status in two or more, and a repair that fixed only the one named
     # would spend the report's repairs one row at a time.
     problems = []
@@ -244,6 +806,8 @@ def refuse_new_plan(steps, requirements=()):
             + " can never run. "
             + SHELL_SYNTAX_RULE
         )
+    if worktree_unsafe:
+        problems.append("; ".join(worktree_unsafe) + ". " + WORKTREE_GIT_METADATA_RULE)
     if problems:
         raise ValueError(" ".join(problems))
 

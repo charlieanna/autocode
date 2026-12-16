@@ -24,6 +24,7 @@ try:
     from . import autocode_requirement_cues as cues
     from . import autocode_rewording_question as rewording
     from . import autocode_test_cases as test_cases
+    from . import autocode_verification_plan as verification_plan
     from .autocode_user_authority import saved_user_basis
 except ImportError:
     import autocode_assumption_provenance as assumption_provenance
@@ -37,6 +38,7 @@ except ImportError:
     import autocode_requirement_cues as cues
     import autocode_rewording_question as rewording
     import autocode_test_cases as test_cases
+    import autocode_verification_plan as verification_plan
     from autocode_user_authority import saved_user_basis
 
 PLANNER_ORIGINS = {"planner_draft", "revise_plan", "finalize_plan", "draft_plan"}
@@ -103,6 +105,38 @@ def _demarked_literal_suite(before, after):
     return str(after or "").strip() == command and python_tests.parse(command) is not None
 
 
+def _active_runner_defect_criteria(state: RunState) -> set[str]:
+    """Criterion IDs named in an active runner-synthesized plan_defect since the last user approval."""
+    ids: set[str] = set()
+    for event in reversed(state.get("user_events") or []):
+        if not isinstance(event, dict):
+            continue
+        if event.get("actor") == "user_cli" and event.get("kind") == "goal_approval":
+            break
+        if (
+            event.get("kind") == "technical_decision"
+            and event.get("actor") == "autocode"
+            and event.get("settled_as") == plan_defects.KIND
+            and event.get("question_id") in plan_defects.SINGLE_ROUND_IDS
+        ):
+            ids.update(str(part) for part in (event.get("plan_parts") or []) if isinstance(part, str))
+    return ids
+
+
+def _keeps_executable_command(before: str, after: str) -> bool:
+    """When an approved criterion already required an executable command, a proof repair cannot downgrade it to prose."""
+    try:
+        old_cmds = verification_plan.commands(before)
+    except ValueError:
+        return True
+    if not old_cmds:
+        return True
+    try:
+        return bool(verification_plan.commands(after))
+    except ValueError:
+        return False
+
+
 def draft_proof_corrections(state: RunState, before: dict, after: dict, reworded=()) -> set[str]:
     """Only planner-generated draft proofs may change without a saved user basis.
 
@@ -113,12 +147,15 @@ def draft_proof_corrections(state: RunState, before: dict, after: dict, reworded
     kept the request quote, and was still refused because the proof had moved with the wording
     (a live planning revision, 2026-10-21). A real marked test/guard never becomes an unmarked command.
     Only a literal Python suite mistakenly prefixed test: may lose that exact prefix while keeping
-    the command identical. A user-protected proof never changes here.
+    the command identical. A user-protected proof never changes here, except when a runner-synthesized
+    technical plan_defect (such as an invalid tool boundary or linked-worktree `.git` inventory check)
+    reopened that criterion for fresh exact approval.
     """
     contract = state.get("goal_contract") or {}
     if contract.get("approval_status") != "draft" or contract.get("approval_event"):
         return set()
     scope_replan = plan_defects.active_scope_replan(state, contract)
+    defect_proof_ids = _active_runner_defect_criteria(state)
     old = {row["id"]: row for row in before.get("acceptance_criteria", [])}
     new = {row["id"]: row for row in after.get("acceptance_criteria", [])}
     marked = lambda method: test_cases.proof(method) != str(method or "").strip()
@@ -141,6 +178,12 @@ def draft_proof_corrections(state: RunState, before: dict, after: dict, reworded
                 and old[cid]["criterion"] == new[cid]["criterion"]
                 and marked(old[cid]["verification_method"])
                 and marked(new[cid]["verification_method"])
+            )
+            or (
+                cid in defect_proof_ids
+                and old[cid]["criterion"] == new[cid]["criterion"]
+                and marked(old[cid]["verification_method"]) == marked(new[cid]["verification_method"])
+                and _keeps_executable_command(old[cid]["verification_method"], new[cid]["verification_method"])
             )
         )
     }
@@ -559,13 +602,18 @@ def revision_guard(state: RunState, body, changes, origin):
         and str(event.get("contract_token", "")).startswith(f"r{previous_contract.get('revision')}:")
         for event in state.get("user_events", [])
     )
+    approvals = {e.get("token") for e in state.get("user_events", []) if e.get("kind") == "goal_approval"}
+    prev_token = f"r{previous_contract.get('revision')}:{previous_contract.get('hash')}"
     protected_revisions = [
         revision
         for revision in state.get("contract_history", [])
         if revision.get("approval_status") == "approved"
         or revision.get("approval_event")
         or revision.get("origin") == "user_cli_edit"
+        or f"r{revision.get('revision')}:{revision.get('hash')}" in approvals
     ]
+    if prev_token in approvals:
+        protected_revisions.append(previous_contract)
     protected_history = bool(protected_revisions)
     interpretation_corrections = assumption_provenance.corrections(feedback_interpretations(state), body)
     if (

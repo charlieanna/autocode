@@ -165,6 +165,8 @@ def prepare(state: RunState, stage, state_path, schema_dir):
             + "\n"
             + verification_plan.SHELL_SYNTAX_RULE
             + "\n"
+            + verification_plan.WORKTREE_GIT_METADATA_RULE
+            + "\n"
         )
         if progressive_state.enabled(state):
             schema = deepcopy(request.schema)
@@ -198,7 +200,13 @@ def prepare(state: RunState, stage, state_path, schema_dir):
         # Under reviewer routing this decision is applied as the Completion Reviewer's, next_task included.
         prompt = tool_handoff.before_handoff(
             request.prompt,
-            "\n" + verification_plan.GIT_STATUS_RULE + "\n" + verification_plan.SHELL_SYNTAX_RULE + "\n",
+            "\n"
+            + verification_plan.GIT_STATUS_RULE
+            + "\n"
+            + verification_plan.SHELL_SYNTAX_RULE
+            + "\n"
+            + verification_plan.WORKTREE_GIT_METADATA_RULE
+            + "\n",
         )
         request = replace(
             request,
