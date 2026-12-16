@@ -151,7 +151,11 @@ def analyze(
             elif (shell := definition_scan._shell_invocation(segment)) is not None and shell[0] in {"c", "error"}:
                 if shell[0] == "error" or shell[1] is None:
                     return "a shell command could not be parsed, so the suite definition boundary is unestablished"
-                cmd_index = shell[1]
+                cmd_index, shell_index = shell[1], shell[2]
+                leading = segment[:shell_index]
+                if leading:
+                    bindings.extend((word, current, None) for word in leading)
+                    bindings.append((";", current, None))
                 nested, reason = shell_bindings(segment[cmd_index], current)
                 if reason:
                     return reason

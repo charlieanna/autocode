@@ -358,12 +358,8 @@ def _has_shell_c_flag(tokens: list[str]) -> bool:
     return False
 
 
-def _shell_invocation(segment: list[str]) -> tuple[str, int | None] | None:
-    """Classify a shell command at command position: ``("c", idx)``, ``("script", idx)``,
-    ``("stdin", None)``, ``("error", None)`` when ``-c`` cannot be parsed safely, or None."""
-    start = _unwrap_prefixes(segment)
-    if start is None or start >= len(segment) or _interpreter_kind(segment[start]) != "shell":
-        return None
+def _parse_shell_at(segment: list[str], start: int) -> tuple[str, int | None]:
+    """Parse ``sh``/``bash``/``dash``/``zsh`` options starting at ``segment[start]``."""
     pos = start + 1
     has_c = False
     has_s = False
@@ -399,6 +395,48 @@ def _shell_invocation(segment: list[str]) -> tuple[str, int | None] | None:
     if has_s or pos >= len(segment) or any(mark in segment[pos] for mark in _SHELL_EXPANSION):
         return ("stdin", None)
     return ("script", pos)
+
+
+def _shell_invocation(segment: list[str]) -> tuple[str, int | None, int] | None:
+    """Classify a shell command in ``segment``: ``(kind, target_idx, shell_idx)`` or None.
+
+    ``kind`` is ``"c"`` (command string at ``target_idx``), ``"script"`` (script file at
+    ``target_idx``), ``"stdin"``, or ``"error"`` when ``-c`` cannot be parsed safely.
+    Comment segments (starting with ``#``) and arguments to already-recognized non-shell
+    interpreters are ignored.
+    """
+    if not segment or segment[0].startswith("#"):
+        return None
+    start = _unwrap_prefixes(segment)
+    if start is None:
+        for index, word in enumerate(segment):
+            if _interpreter_kind(word) == "shell":
+                kind, _target = _parse_shell_at(segment, index)
+                if kind in {"c", "error"}:
+                    return ("error", None, index)
+        return None
+    if start >= len(segment):
+        return None
+    exe_kind = _interpreter_kind(segment[start])
+    if exe_kind == "shell":
+        kind, target = _parse_shell_at(segment, start)
+        return (kind, target, start)
+    if exe_kind is not None:
+        return None
+    # Unrecognized leading keyword/wrapper/redirection (e.g. `time`, `nice`, `then`, `!`,
+    # `> out.txt`): still expand an embedded `sh -c`, failing closed if a nested wrapper fails.
+    for index in range(start + 1, len(segment)):
+        if _interpreter_kind(segment[index]) == "shell":
+            kind, target = _parse_shell_at(segment, index)
+            if kind in {"c", "error"}:
+                if any(
+                    PurePosixPath(segment[j]).name.lower().removesuffix(".exe") in _PREFIX_WRAPPERS
+                    and _unwrap_prefixes(segment[j:]) is None
+                    for j in range(start + 1, index)
+                ):
+                    return ("error", None, index)
+                return (kind, target, index)
+    return None
 
 
 def _invoked_script(segment: list[str]) -> tuple[int, str] | None:

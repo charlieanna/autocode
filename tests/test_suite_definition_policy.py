@@ -370,19 +370,34 @@ class ScannerConsumerTests(unittest.TestCase):
             "bash -eo pipefail -c 'node scripts/runner.js'",
             "bash -ceo pipefail 'node scripts/runner.js'",
             "sh -c -o errexit 'node scripts/runner.js'",
+            "time sh -c 'node scripts/runner.js'",
+            "nice sh -c 'node scripts/runner.js'",
+            "if true; then sh -c 'node scripts/runner.js' ; fi",
+            "! sh -c 'node scripts/runner.js'",
+            "> out.txt sh -c 'node scripts/runner.js'",
+            "time sh -c 'sh \"$1\"' python3 helper.sh",
         ):
             with self.subTest(command=command):
                 found = self.definition(files, command)
                 self.assertEqual("", found.boundary)
                 self.assertTrue({"scripts/runner.js", "scripts/cases.json"} <= found.paths)
 
-        # Unsupported or malformed options around `-c` must fail closed rather than leave the script unparsed.
+        # Arguments to an already-recognized non-shell interpreter are not expanded as `sh -c`.
+        py_with_sh_c_arg = self.definition(files, "python3 sub/test/runner.py sh -c 'cd $BAD'")
+        self.assertEqual("", py_with_sh_c_arg.boundary)
+        self.assertIn("sub/test/runner.py", py_with_sh_c_arg.paths)
+
+        # Unsupported or malformed options around `-c` (or unrecognized wrapper flags before `-c`)
+        # must fail closed rather than leave the script unparsed.
         for command in (
             "bash --rcfile foo -c 'node scripts/runner.js'",
             "bash -c --rcfile foo 'node scripts/runner.js'",
             "sh -Z -c 'node scripts/runner.js'",
             "sh -c",
             "sh -c --",
+            "timeout -sTERM 60 sh -c 'node scripts/runner.js'",
+            "env -C scripts sh -c 'node runner.js'",
+            "nice env -C scripts sh -c 'node runner.js'",
         ):
             with self.subTest(fail_closed=command):
                 found = self.definition(files, command)

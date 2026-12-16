@@ -550,6 +550,9 @@ class DefinitionCostTests(unittest.TestCase):
         cases = [
             ("sh_c_pos_arg", "sh -c 'sh \"$1\"' python3 helper.sh", {}),
             ("sh_c_pos_arg_env", "sh -c 'sh \"$2\"' env python3 helper.sh", {}),
+            ("time_sh_c", f"time sh -c '{py} selector.py'", {}),
+            ("if_then_sh_c", f"if true; then sh -c '{py} selector.py' ; fi", {}),
+            ("time_sh_c_pos_arg", "time sh -c 'sh \"$1\"' python3 helper.sh", {}),
         ]
         if shutil.which("ruby"):
             cases.append(
