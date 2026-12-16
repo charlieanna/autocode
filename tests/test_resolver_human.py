@@ -644,6 +644,85 @@ class ResolverHumanTests(unittest.TestCase):
             any(ev.get("kind") == "answer" and ev.get("question_id") == qid for ev in self.state["user_events"])
         )
 
+    def test_waiting_for_user_to_resolver_pending_exposes_consistent_status_summary_explain_and_next_action(self):
+        import io
+        from contextlib import redirect_stdout
+        from types import SimpleNamespace
+
+        import autocode as runner
+        import autocode_arena_policy as arena_policy
+        import autocode_events_command as events
+        import autocode_progress_view as progress_view
+        import autocode_run_view as run_view
+        import autocode_runs_command as runs
+        import autocode_status_command as status_command
+        import autocode_status_summary as status_summary
+        import autocode_stop_explanations as stop_explanations
+        import autocode_wait_command as wait
+
+        # Case 1: Published WAITING_FOR_USER whose binding drifted (e.g. later read under changed runtime/source).
+        self.queue_question()
+        self.assertEqual("escalate", human.evaluate(self.state))
+        binding = human._binding(self.state)
+        directory = Path(self.state["run_dir"])
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "state.json").write_text(json.dumps(self.state))
+
+        with patch.object(human, "_binding", return_value={**binding, "runtime_sources": "newer-runner"}):
+            view = run_view.view(self.state, run_dir=directory, workspace=self.root)
+            self.assertEqual("RESOLVER_PENDING", view["status"])
+            self.assertEqual("continue", view["needs"]["kind"])
+            self.assertEqual("--no-chat", view["needs"]["action"])
+            self.assertEqual("WAITING_FOR_USER", view["needs"].get("saved_status"))
+            self.assertTrue(view["needs"].get("reason"))
+            self.assertIn("--no-chat", view["next_command"])
+
+            view["progress"] = progress_view.progress(
+                human.decision_state(self.state),
+                accepted=(),
+                stage="Planner",
+                needs=view["needs"],
+                controller_running=False,
+            )
+            self.assertNotEqual("nothing needed from you", view["progress"]["needs_you"])
+
+            summary = status_summary.project(view)
+            self.assertEqual("needs_you", summary["state"])
+            self.assertEqual(view["next_command"], summary["next_command"])
+            self.assertNotIn("Stopped at RESOLVER_PENDING", summary["sentence"])
+
+            explained = stop_explanations.explain(view["status"], needs=view["needs"])
+            self.assertIn("--no-chat", explained["what_the_command_does"])
+            self.assertNotIn("--resume-paused", explained["what_the_command_does"])
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                status_command.render(
+                    runner, copy.deepcopy(self.state), SimpleNamespace(explain=True), self.root, directory
+                )
+            cli_explain = buf.getvalue()
+            self.assertIn("--no-chat", cli_explain)
+            self.assertNotIn("--resume-paused", cli_explain)
+
+            self.assertEqual("STOPPED", arena_policy.verdict("RESOLVER_PENDING", [{"ok": True}]))
+
+        # Case 2: Unpublished private proposal queued at RESOLVER_PENDING with no live controller.
+        self.queue_question()
+        self.assertEqual("RESOLVER_PENDING", self.state["status"])
+        (directory / "state.json").write_text(json.dumps(self.state))
+        row = runs.row(self.root, directory, now=0)
+        self.assertEqual(("RESOLVER_PENDING", "continue", "needs you"), (row["status"], row["needs"], row["bucket"]))
+        waited = wait.outcome(self.state, directory, self.root)
+        self.assertEqual(("needs_you", "continue"), (waited["outcome"], waited["needs"]))
+        self.assertEqual(row["next_command"], waited["next_command"])
+        code, note = events.settled(self.state, directory, self.root)
+        self.assertEqual(2, code)
+        self.assertIn("run needs you", note)
+        priv_view = run_view.view(self.state, run_dir=directory, workspace=self.root)
+        priv_summary = status_summary.project(priv_view)
+        self.assertEqual("needs_you", priv_summary["state"])
+        self.assertEqual(priv_view["next_command"], priv_summary["next_command"])
+
 
 class WithdrawnOperationalRequestTests(unittest.TestCase):
     def sealed_entry(self, cause, *, issued_at, status="superseded", worker=None):

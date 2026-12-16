@@ -419,6 +419,33 @@ def _decision(state: RunState, proposal):
     evidence = proposal["evidence"]
     if disposition.refused(state, proposal):
         return "hold", disposition.MESSAGE
+    if scope == "blocker":
+        try:
+            from . import autocode_goals as goals
+            from . import autocode_plan_defects as plan_defects
+            from . import autocode_suite_flakes as suite_flakes
+        except ImportError:
+            import autocode_goals as goals
+            import autocode_plan_defects as plan_defects
+            import autocode_suite_flakes as suite_flakes
+        req = proposal.get("request") or {}
+        candidates = list(proposal.get("questions") or [])
+        if req:
+            candidates.append(
+                {
+                    "id": "blocker",
+                    "question": req.get("decision_needed") or "",
+                    "why": req.get("impact") or "",
+                    "options": req.get("options") or [],
+                }
+            )
+        sources = goals.source_texts(state)
+        flaky_tests = suite_flakes.observed_flaky_tests(state)
+        for item in candidates:
+            if isinstance(item, dict) and (
+                refused := plan_defects.unrelated_flaky_test_refusal(item, sources, flaky_tests)
+            ):
+                return "reject", refused
     if scope != disposition.SCOPE and evidence.get("recovery_available"):
         return "recover", "A permitted bounded recovery remains; do not ask the user yet"
     # These references must be constructed from recorded runner evidence, not
@@ -814,7 +841,7 @@ def projection(state: RunState):
         if not public and saved_status in ("WAITING_FOR_USER", "AWAITING_GOAL_APPROVAL")
         else saved_status
     )
-    return {
+    result = {
         "status": status,
         "saved_status": saved_status,
         "human_request_authorized": public is not None,
@@ -822,6 +849,8 @@ def projection(state: RunState):
         "pending_questions": public["questions"] if public else [],
         "user_request": public["request"] if public else None,
     }
+    result["needs_publication"] = needs_publication(state, result)
+    return result
 
 
 def needs_publication(state: RunState, public=None) -> bool:

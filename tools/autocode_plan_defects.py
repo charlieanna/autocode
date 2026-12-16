@@ -122,6 +122,119 @@ _CONTRACT_RECONCILIATION_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Named interpreter/runtime safety limits that must stay out of blocking questions unless explicitly
+# anchored in the brief, saved user answers, or feedback (#4626).
+_RUNTIME_LIMIT_FAMILIES: tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...] = (
+    (
+        "decimal/integer string conversion limit",
+        re.compile(
+            r"\bint_max_str_digits\b"
+            r"|\b(?:set|get)_int_max_str_digits\b"
+            r"|\b4300[- ]digit\b"
+            r"|\bdecimal(?:\s+(?:int|integer|str|string))?(?:\s+to[- ]string)?\s+conversion\s+limit\b"
+            r"|\bstr(?:ing)?\s+conversion\s+(?:digit\s+)?limit\b"
+            r"|\bdigit\s+conversion\s+limit\b"
+            r"|\binterpreter['’]?s\s+(?:decimal|int|integer)\s+(?:string\s+)?conversion\s+limit\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\bint_max_str_digits\b|\b4300\b|\b10\*\*5000\b|\b5000[- ]digit\b"
+            r"|\bconversion\s+limit\b|\bdigit\s+limit\b|\bexceed(?:ing|s)?\s+(?:the\s+|python['’]?s\s+)?(?:interpreter|decimal|digit)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "recursion limit",
+        re.compile(
+            r"\brecursion\s+limit\b|\b(?:get|set)recursionlimit\b|\bmaximum\s+recursion\s+depth\b"
+            r"|\bbeyond\s+(?:the\s+|python['’]?s\s+)?recursion\s+limit\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\brecursion\s+limit\b|\b(?:get|set)recursionlimit\b|\bmaximum\s+recursion\s+depth\b|\bRecursionError\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "interpreter or runtime safety limit",
+        re.compile(
+            r"\bbeyond\s+(?:the\s+|python['’]?s\s+)?(?:interpreter|runtime)\s+(?:safety\s+)?limit\b", re.IGNORECASE
+        ),
+        re.compile(r"\b(?:interpreter|runtime)\s+(?:safety\s+)?limit\b", re.IGNORECASE),
+    ),
+)
+
+_FLAKY_TEST_EDIT_RE = re.compile(
+    r"\b(?:replace|modify|edit|change|increase|lengthen|relax|remove|rewrite|adjust|update)\b"
+    r"[^.\n]{0,120}\b(?:wait|sleep|timeout|timing|flak(?:y|iness)|delay)\b"
+    r"|\b(?:flak(?:y|iness)|timing\s+(?:wait|test|race))\b"
+    r"[^.\n]{0,120}\b(?:replace|modify|edit|change|increase|lengthen|relax|remove|rewrite|adjust|update)\b",
+    re.IGNORECASE,
+)
+_TEST_EDIT_VERB_RE = re.compile(
+    r"\b(?:replace|modify|edit|change|increase|lengthen|relax|remove|rewrite|adjust|update)\b",
+    re.IGNORECASE,
+)
+
+
+def _question_text(question: dict) -> str:
+    parts = [str(question.get("question") or ""), str(question.get("why") or "")]
+    parts.extend(str(opt) for opt in (question.get("options") or []) if str(opt).strip())
+    return "\n".join(part for part in parts if part.strip())
+
+
+def unanchored_runtime_limit_refusal(question: dict, source_texts) -> str | None:
+    """Refuse a blocking question about an interpreter/runtime safety limit absent from human sources (#4626)."""
+    if source_texts is None:
+        return None
+    qtext = _question_text(question)
+    if not qtext:
+        return None
+    joined = "\n".join(str(text) for text in source_texts if text)
+    qid = str(question.get("id") or "?")
+    for label, question_re, anchor_re in _RUNTIME_LIMIT_FAMILIES:
+        if question_re.search(qtext) and not anchor_re.search(joined):
+            return (
+                f"Question {qid} asks about behavior beyond an interpreter or runtime safety limit ({label}) "
+                "not requested in the brief or saved answers; stay within standard interpreter limits and drop "
+                "the unrequested hypothetical instead of asking the person"
+            )
+    return None
+
+
+def unrelated_flaky_test_refusal(question: dict, source_texts, flaky_tests=()) -> str | None:
+    """Refuse a question proposing to modify or relax an unrelated pre-existing flaky test (#4626)."""
+    if source_texts is None:
+        return None
+    qtext = _question_text(question)
+    if not qtext:
+        return None
+    joined = "\n".join(str(text) for text in source_texts if text)
+    qid = str(question.get("id") or "?")
+    # Check observed baseline-flaky tests first (authoritative runner observation).
+    for test_name in flaky_tests or ():
+        if not isinstance(test_name, str) or not test_name.strip():
+            continue
+        leaf = test_name.rsplit(".", 1)[-1].rsplit("::", 1)[-1]
+        mentions_test = test_name in qtext or (len(leaf) >= 4 and re.search(rf"\b{re.escape(leaf)}\b", qtext))
+        requested = test_name in joined or (len(leaf) >= 4 and re.search(rf"\b{re.escape(leaf)}\b", joined))
+        if mentions_test and not requested and (_TEST_EDIT_VERB_RE.search(qtext) or _FLAKY_TEST_EDIT_RE.search(qtext)):
+            return (
+                f"Question {qid} proposes editing unrelated pre-existing flaky test {test_name}; "
+                "retain the baseline flake evidence without modifying unrelated suite tests or asking the person"
+            )
+    # Also refuse unanchored proposals to replace/relax a timing wait in a flaky test.
+    if (
+        _FLAKY_TEST_EDIT_RE.search(qtext)
+        and re.search(r"\b(?:flak(?:y|iness)|existing\s+test|suite\s+test)\b", qtext, re.I)
+        and not re.search(r"\b(?:flak(?:y|iness)|\d+\s*ms\b|sleep|timing\s+wait)\b", joined, re.I)
+    ):
+        return (
+            f"Question {qid} proposes editing an unrelated pre-existing flaky test; "
+            "retain the baseline flake evidence without modifying unrelated suite tests or asking the person"
+        )
+    return None
+
 
 def is_contract_reconciliation(question: dict) -> bool:
     """Whether ``question`` asks the person how to reconcile contract fields or existing tests (#4498)."""
@@ -130,16 +243,28 @@ def is_contract_reconciliation(question: dict) -> bool:
     return bool(_CONTRACT_RECONCILIATION_RE.search("\n".join(parts)))
 
 
-def is_human_decision_capable(question: dict) -> bool:
-    """Whether ``question`` frames a genuine non-technical choice with >= 2 options and a default (#4468, #4498)."""
-    if question.get("category") == "technical" or is_contract_reconciliation(question):
+def is_human_decision_capable(question: dict, *, source_texts=None, flaky_tests=()) -> bool:
+    """Whether ``question`` frames a genuine non-technical choice with >= 2 options and a default (#4468, #4498, #4626)."""
+    if (
+        question.get("category") == "technical"
+        or is_contract_reconciliation(question)
+        or unanchored_runtime_limit_refusal(question, source_texts) is not None
+        or unrelated_flaky_test_refusal(question, source_texts, flaky_tests) is not None
+    ):
         return False
     options = [str(opt).strip() for opt in (question.get("options") or []) if str(opt).strip()]
     return len(options) >= 2 and bool(str(question.get("proposed_default") or "").strip())
 
 
-def question_refusal(body, *, exempt: set[str] | frozenset[str] = frozenset(), greenfield: bool = False) -> str | None:
-    """Refuse non-plan_defect questions that lack options/defaults, ask contract bookkeeping, or expose internal milestones when ``milestones=[]`` (#4468, #4476, #4482, #4498)."""
+def question_refusal(
+    body,
+    *,
+    exempt: set[str] | frozenset[str] = frozenset(),
+    greenfield: bool = False,
+    source_texts=None,
+    flaky_tests=(),
+) -> str | None:
+    """Refuse non-plan_defect questions that lack options/defaults, ask contract bookkeeping, ask unanchored runtime-limit hypotheticals, propose editing unrelated flaky tests, or expose internal milestones when ``milestones=[]`` (#4468, #4476, #4482, #4498, #4626)."""
     if not isinstance(body, dict):
         return None
     questions = body.get("open_blocking_questions") or []
@@ -159,6 +284,10 @@ def question_refusal(body, *, exempt: set[str] | frozenset[str] = frozenset(), g
             continue
         qid = str(question.get("id") or "?")
         if qid not in exempt and kind != "discoverable":
+            if refused := unanchored_runtime_limit_refusal(question, source_texts):
+                return refused
+            if refused := unrelated_flaky_test_refusal(question, source_texts, flaky_tests):
+                return refused
             options = [str(opt).strip() for opt in (question.get("options") or []) if str(opt).strip()]
             default = str(question.get("proposed_default") or "").strip()
             convention_ref = str(question.get("convention_ref") or "").strip()

@@ -250,12 +250,20 @@ def builder_round(state: RunState, revision) -> bool:
             "prior_builders": _non_abandoned_builders(state),
         }
     )
+    flaky = (row.get("flaky_revisions") or {}).get(revision)
+    flake_note = (
+        " Note: "
+        + ", ".join(flaky["tests"])
+        + " already passed every rerun on this source; do not modify unrelated existing tests or timing waits to chase a baseline flake."
+        if flaky and flaky.get("tests")
+        else ""
+    )
     # No review ran, so this is not a new iteration: the run's iteration limit counts review rounds.
     run_status.running(
         state,
         "EXECUTING",
         next_stage="builder",
-        next_action=f"{BUILDER_NOTE} Finding {row['id']}: {row['finding']} Proof receipt: {proof.get('path')}",
+        next_action=f"{BUILDER_NOTE} Finding {row['id']}: {row['finding']} Proof receipt: {proof.get('path')}{flake_note}",
     )
     return True
 

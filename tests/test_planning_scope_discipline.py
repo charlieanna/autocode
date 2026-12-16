@@ -192,6 +192,210 @@ class PlanningScopeDisciplineTests(unittest.TestCase):
                     self.assertEqual(before, state)
                     self.assertIn(before["task"], json.dumps(json.loads(raw)))
 
+    def test_prompts_anchor_requirements_and_bound_runtime_limit_and_flake_questions(self):
+        import autocode_acceptance_policy as acceptance_policy
+        import autocode_plan_scope_replan as plan_scope_replan
+        import autocode_prompts as prompts
+
+        domain = " ".join(acceptance_policy.DOMAIN.split())
+        self.assertIn("interpreter", domain.lower())
+        self.assertIn("int_max_str_digits", domain)
+        self.assertIn("recursion", domain.lower())
+        self.assertIn("explicitly", domain.lower())
+
+        instructions = self.acceptance_stage_instructions()
+        for stage, instruction in instructions.items():
+            with self.subTest(stage=stage):
+                self.assertIn("interpreter", instruction.lower())
+                self.assertIn("flaky", instruction.lower())
+                self.assertIn("failing requirement", instruction.lower())
+
+        for name, text in (
+            ("plan_scope_replan", plan_scope_replan.REPLAN_PROMPT_RULE),
+            ("stuck-investigation-02", prompts.get("stuck-investigation-02.md")),
+            ("resolve-repair", prompts.get("resolve-repair.md")),
+            ("prepare-02", prompts.get("fragments/autoresolver/prepare-02.md")),
+        ):
+            with self.subTest(prompt=name):
+                self.assertIn("flaky", " ".join(text.split()).lower())
+
+    def test_scripted_replay_refuses_unanchored_runtime_limit_hypotheticals_keeps_controls_and_ambiguity(self):
+        import autocode_goal_lifecycle as lifecycle
+        import autocode_goals as goals
+        import autocode_resolver_human as human
+        import autocode_run_view as run_view
+
+        def make_state(task: str, *, answers=None) -> dict:
+            return {
+                "version": 3,
+                "task_id": "t-4626",
+                "task": task,
+                "status": "RUNNING",
+                "phase": "PLANNING",
+                "next_stage": "draft_plan",
+                "iteration": 1,
+                "settings": {"joint_planning": True},
+                "answers": dict(answers or {}),
+                "user_events": [],
+                "stages": [],
+            }
+
+        def make_draft(question: dict) -> dict:
+            return {
+                "intended_outcome": "Deliver the requested fix.",
+                "intended_user": "Library user",
+                "deliverables": ["Updated module and regression tests"],
+                "required_behaviors": ["Fix the requested behavior."],
+                "important_failure_cases": ["Preserve existing errors."],
+                "scope_exclusions": [],
+                "constraints": [],
+                "permission_boundaries": ["Edit repository files only."],
+                "accepted_assumptions": [],
+                "delegated_decisions": [],
+                "acceptance_criteria": [
+                    {
+                        "id": "C1",
+                        "criterion": "Given the requested input; when invoked; then return the expected result.",
+                        "verification_method": "test: test_requested_behavior",
+                        "human_review": False,
+                    }
+                ],
+                "open_blocking_questions": [question],
+                "end_to_end_flow": [],
+                "technical_approach": [],
+                "milestones": [],
+                "initial_task": {
+                    "objective": "",
+                    "affected_paths": [],
+                    "kind": "none",
+                    "milestone_id": "",
+                    "requirements": [],
+                    "acceptance_criteria": [],
+                    "validation_plan": [],
+                },
+            }
+
+        # 1a. Out-of-scope hypothetical: 401-digit example must not expand to Python's 4300-digit int_max_str_digits limit.
+        digit_q = {
+            "id": "q-digit-limit",
+            "question": "Should intcomma support integers exceeding Python's 4300-digit int_max_str_digits conversion limit?",
+            "why": "Decimal string conversion raises ValueError above 4300 digits.",
+            "options": [
+                "Bypass Python's int_max_str_digits limit for arbitrary digit counts",
+                "Keep Python's default 4300-digit int_max_str_digits limit",
+            ],
+            "proposed_default": "Keep Python's default 4300-digit int_max_str_digits limit",
+            "kind": "decision",
+            "category": "behavior",
+            "delegable": False,
+        }
+        brief_401 = "Fix intcomma so a 401-digit integer example such as 10**400 formats cleanly with commas."
+        with self.assertRaisesRegex(ValueError, "interpreter|runtime|limit"):
+            lifecycle.install_draft(make_state(brief_401), make_draft(digit_q), origin="planner_draft")
+
+        # Same hypothetical in Requirements handoff is also refused.
+        handoff_401 = {
+            "requirements": [{"id": "R1", "text": "Format 401-digit integers.", "source_quote": brief_401}],
+            "open_questions": [digit_q],
+            "proposed_reframes": [],
+            "proposed_assumptions": [],
+            "ignored_statements": [],
+        }
+        with self.assertRaisesRegex(ValueError, "interpreter|runtime|limit"):
+            goals.check_requirement_handoff(make_state(brief_401), handoff_401)
+
+        # 1b. Out-of-scope hypothetical: fixture teardown bug must not expand to exception formatting beyond recursion limit.
+        recursion_q = {
+            "id": "q-recursion-limit",
+            "question": "How should exception formatting behave beyond Python's recursion limit?",
+            "why": "Deeply nested teardown failures could hit RecursionError.",
+            "options": [
+                "Format exceptions iteratively beyond Python's recursion limit",
+                "Preserve Python's default recursion limit behavior",
+            ],
+            "proposed_default": "Preserve Python's default recursion limit behavior",
+            "kind": "decision",
+            "category": "behavior",
+            "delegable": False,
+        }
+        brief_teardown = "Stop fixture teardown cleanly when a fixture setup or teardown error occurs."
+        with self.assertRaisesRegex(ValueError, "interpreter|runtime|limit"):
+            lifecycle.install_draft(make_state(brief_teardown), make_draft(recursion_q), origin="finalize_plan")
+
+        # 1c. Control: when beyond-limit support IS explicitly requested, it MUST stay in scope!
+        explicit_digit_brief = (
+            "Fix intcomma and support integers exceeding Python's 4300-digit int_max_str_digits conversion limit "
+            "(for example 10**5000)."
+        )
+        digit_control_state = make_state(explicit_digit_brief)
+        lifecycle.install_draft(digit_control_state, make_draft(digit_q), origin="planner_draft")
+        self.assertEqual("escalate", human.evaluate(digit_control_state))
+        self.assertEqual("WAITING_FOR_USER", digit_control_state["status"])
+        self.assertEqual(["q-digit-limit"], [q["id"] for q in digit_control_state["pending_questions"]])
+
+        explicit_recursion_brief = (
+            "Stop fixture teardown cleanly and handle exception formatting beyond Python's recursion limit."
+        )
+        recursion_control_state = make_state(explicit_recursion_brief)
+        lifecycle.install_draft(recursion_control_state, make_draft(recursion_q), origin="finalize_plan")
+        self.assertEqual("escalate", human.evaluate(recursion_control_state))
+        self.assertEqual("WAITING_FOR_USER", recursion_control_state["status"])
+        self.assertEqual(["q-recursion-limit"], [q["id"] for q in recursion_control_state["pending_questions"]])
+
+        # 3. Genuine product ambiguity with two different requested outcomes MUST STILL reach the user.
+        ambiguity_q = {
+            "id": "q-empty-cart",
+            "question": "When checkout is called on an empty cart, what should the caller receive?",
+            "why": "The request leaves empty-cart checkout behavior unspecified.",
+            "options": [
+                "Return total 0.00 with an empty receipt",
+                "Raise ValueError('cart is empty')",
+            ],
+            "proposed_default": "Return total 0.00 with an empty receipt",
+            "kind": "decision",
+            "category": "requested_outcome",
+            "delegable": False,
+        }
+        ambiguity_state = make_state("Add checkout total calculation for shopping carts.")
+        lifecycle.install_draft(ambiguity_state, make_draft(ambiguity_q), origin="planner_draft")
+        self.assertEqual("escalate", human.evaluate(ambiguity_state))
+        shown = run_view.view(ambiguity_state)
+        self.assertEqual("WAITING_FOR_USER", shown["status"])
+        self.assertEqual("answer", shown["needs"]["kind"])
+        self.assertEqual(["q-empty-cart"], [q["id"] for q in shown["needs"]["questions"]])
+        self.assertEqual(2, len(shown["needs"]["questions"][0]["options"]))
+
+        # Anchoring / non-erasure: shrinking a handoff cannot drop a real requested requirement without user basis.
+        brief_two = "Format 401-digit integers with commas. Reject NaN inputs with ValueError."
+        anchored_state = make_state(brief_two)
+        anchored_state["requirements_handoff"] = {
+            "report": {
+                "requirements": [
+                    {
+                        "id": "R1",
+                        "text": "Format 401-digit integers.",
+                        "source_quote": "Format 401-digit integers with commas.",
+                    },
+                    {"id": "R2", "text": "Reject NaN inputs.", "source_quote": "Reject NaN inputs with ValueError."},
+                ]
+            }
+        }
+        shrunk_handoff = {
+            "requirements": [
+                {
+                    "id": "R1",
+                    "text": "Format 401-digit integers.",
+                    "source_quote": "Format 401-digit integers with commas.",
+                }
+            ],
+            "open_questions": [],
+            "proposed_reframes": [],
+            "proposed_assumptions": [],
+            "ignored_statements": [],
+        }
+        with self.assertRaisesRegex(ValueError, "dropped requirement R2"):
+            goals.check_requirement_handoff(anchored_state, shrunk_handoff)
+
 
 if __name__ == "__main__":
     unittest.main()

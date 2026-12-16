@@ -112,6 +112,7 @@ try:
     from . import autocode_runner_check as runner_check
     from . import autocode_scope_question as scope_question
     from . import autocode_source_log as source_log
+    from . import autocode_suite_flakes as suite_flakes
     from . import autocode_superseded_tests as superseded_tests
     from . import autocode_task_feasibility as task_feasibility
     from . import autocode_test_cases as test_cases
@@ -139,6 +140,7 @@ try:
         review_token,
         revision_guard,
         sealed,
+        source_texts,
         start_clarification_episode,
         token,
         validate_requirements_body,
@@ -181,6 +183,7 @@ except ImportError:
     import autocode_runner_check as runner_check
     import autocode_scope_question as scope_question
     import autocode_source_log as source_log
+    import autocode_suite_flakes as suite_flakes
     import autocode_superseded_tests as superseded_tests
     import autocode_task_feasibility as task_feasibility
     import autocode_test_cases as test_cases
@@ -208,6 +211,7 @@ except ImportError:
         review_token,
         revision_guard,
         sealed,
+        source_texts,
         start_clarification_episode,
         token,
         validate_requirements_body,
@@ -264,7 +268,11 @@ def validate_body(state: RunState, body, *, ready=False, allow_legacy=False, ori
             }
         )
         if refused := plan_defects.question_refusal(
-            body, exempt=exempt, greenfield=assumption_ledger.verifier(state, None)("") is None
+            body,
+            exempt=exempt,
+            greenfield=assumption_ledger.verifier(state, None)("") is None,
+            source_texts=source_texts(state),
+            flaky_tests=suite_flakes.observed_flaky_tests(state),
         ):
             raise ValueError(refused)
     criteria = body["acceptance_criteria"]

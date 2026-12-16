@@ -220,5 +220,153 @@ class SettingTests(unittest.TestCase):
         self.assertEqual("user_explicit", chosen["planning_calls"])
 
 
+class BudgetAccountingTests(unittest.TestCase):
+    def test_distinguishes_legitimate_new_cycles_from_batch_confirmation_and_repetition(self):
+        import autocode_planning_cycle as planning_cycle
+
+        # 1. Two distinct genuine product ambiguities separated by planning work -> 2 legitimate renewals (3 cycles).
+        legit_stages = [
+            *[row("requirements_gather", at(m)) for m in range(1, 9)],  # 8 calls before Q1
+            *[row("draft_plan", at(m)) for m in range(11, 17)],  # 6 calls before Q2
+            *[row("review_plan", at(m)) for m in range(21, 25)],  # 4 calls after Q2
+        ]
+        legit_events = [
+            {
+                "kind": "answer",
+                "actor": "user_cli",
+                "at": at(10),
+                "question_id": "Q1",
+                "question": {"id": "Q1", "question": "Which output format should be emitted?"},
+                "text": "JSON",
+            },
+            {
+                "kind": "answer",
+                "actor": "user_cli",
+                "at": at(20),
+                "question_id": "Q2",
+                "question": {"id": "Q2", "question": "How should empty input behave?"},
+                "text": "Return an empty list",
+            },
+        ]
+        legit = state(legit_stages, legit_events, cap=20)
+        acct = planning_calls.accounting(legit)
+        self.assertEqual(4, acct["used"])
+        self.assertEqual(18, acct["total_used"])
+        self.assertEqual(3, acct["cycles"])
+        self.assertEqual(at(20), acct["renewed_at"])
+        self.assertEqual(
+            [("renewed", "new_user_input", 8), ("renewed", "new_user_input", 6)],
+            [(e["effect"], e["reason"], e["calls_before"]) for e in acct["answer_effects"]],
+        )
+        self.assertIsNone(planning_calls.reached(legit))
+        shown = planning_calls.view(legit)
+        self.assertEqual(18, shown["total_used"])
+        self.assertEqual(3, shown["cycles"])
+        self.assertEqual(2, len(shown["answer_effects"]))
+
+        # 2. Same-pause batch (two answers with 0 planning calls between them) counts as ONE cycle renewal.
+        batch_stages = [
+            *[row("requirements_gather", at(m)) for m in range(1, 6)],
+            row("draft_plan", at(12)),
+        ]
+        batch_events = [
+            {
+                "kind": "answer",
+                "actor": "user_cli",
+                "at": at(10),
+                "question_id": "Q1",
+                "question": {"id": "Q1", "question": "Format?"},
+                "text": "JSON",
+            },
+            {
+                "kind": "answer",
+                "actor": "user_cli",
+                "at": at(11),
+                "question_id": "Q2",
+                "question": {"id": "Q2", "question": "Delimiter?"},
+                "text": "Comma",
+            },
+        ]
+        batch_acct = planning_calls.accounting(state(batch_stages, batch_events))
+        self.assertEqual(2, batch_acct["cycles"])
+        self.assertEqual(
+            [("renewed", "new_user_input"), ("same_cycle", "same_pause_batch")],
+            [(e["effect"], e["reason"]) for e in batch_acct["answer_effects"]],
+        )
+
+        # 3. Plain confirmation ("plan") on requirements-review-<hash> does NOT reset the planning-call cap!
+        confirm_stages = [
+            *[row("requirements_gather", at(m)) for m in range(1, 16)],  # 15 calls
+            *[row("draft_plan", at(m)) for m in range(21, 26)],  # 5 more calls -> hits cap of 20!
+        ]
+        confirm_event = {
+            "kind": "answer",
+            "actor": "user_cli",
+            "at": at(20),
+            "question_id": "requirements-review-abcdef0123456789",
+            "question": {"id": "requirements-review-abcdef0123456789", "question": "Does this match what you want?"},
+            "text": "plan",
+        }
+        confirmed = state(
+            confirm_stages, [confirm_event], cap=20, answers={confirm_event["question_id"]: confirm_event}
+        )
+        confirm_acct = planning_calls.accounting(confirmed)
+        self.assertIsNone(confirm_acct["renewed_at"])
+        self.assertEqual(20, confirm_acct["used"])
+        self.assertEqual(1, confirm_acct["cycles"])
+        self.assertEqual(
+            [("not_renewed", "confirmation_only")], [(e["effect"], e["reason"]) for e in confirm_acct["answer_effects"]]
+        )
+        self.assertEqual((20, 20), planning_calls.reached(confirmed))
+        # v2 planning_cycle.planning_inputs agrees: plain confirmation does not look like a new cycle input.
+        self.assertNotIn("answer:" + confirm_event["question_id"], planning_cycle.planning_inputs(confirmed))
+
+        # Control: a substantive correction on requirements-review-<hash> DOES start a new cycle.
+        correction_event = {**confirm_event, "text": "Use semicolon delimiter instead of comma"}
+        corrected = state(
+            confirm_stages, [correction_event], cap=20, answers={correction_event["question_id"]: correction_event}
+        )
+        self.assertEqual(at(20), planning_calls.renewed_at(corrected))
+        self.assertEqual(5, planning_calls.used(corrected))
+        self.assertIsNone(planning_calls.reached(corrected))
+        self.assertIn("answer:" + correction_event["question_id"], planning_cycle.planning_inputs(corrected))
+
+        # 4. Repetition (re-asking the same question under a fresh id) does NOT reset the cap!
+        repeat_stages = [
+            *[row("requirements_gather", at(m)) for m in range(1, 13)],  # 12 calls
+            *[row("draft_plan", at(m)) for m in range(15, 27)],  # 12 calls after Q1
+            *[row("review_plan", at(m)) for m in range(31, 39)],  # 8 more calls -> 20 since Q1!
+        ]
+        repeat_events = [
+            {
+                "kind": "answer",
+                "actor": "user_cli",
+                "at": at(14),
+                "question_id": "Q1",
+                "question": {"id": "Q1", "question": "Which output format should be emitted?"},
+                "text": "JSON",
+            },
+            {
+                "kind": "answer",
+                "actor": "user_cli",
+                "at": at(30),
+                "question_id": "Q1-again",
+                "question": {"id": "Q1-again", "question": "Which output format should be emitted?"},
+                "text": "JSON",
+            },
+        ]
+        repeated = state(repeat_stages, repeat_events, cap=20)
+        repeat_acct = planning_calls.accounting(repeated)
+        self.assertEqual(at(14), repeat_acct["renewed_at"])
+        self.assertEqual(20, repeat_acct["used"])
+        self.assertEqual(32, repeat_acct["total_used"])
+        self.assertEqual(2, repeat_acct["cycles"])
+        self.assertEqual(
+            [("renewed", "new_user_input"), ("not_renewed", "repeated_answer")],
+            [(e["effect"], e["reason"]) for e in repeat_acct["answer_effects"]],
+        )
+        self.assertEqual((20, 20), planning_calls.reached(repeated))
+
+
 if __name__ == "__main__":
     unittest.main()

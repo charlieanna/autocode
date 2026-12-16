@@ -40,6 +40,10 @@ from __future__ import annotations
 import contextlib
 import subprocess
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .autocode_run_state import RunState
 
 try:
     from . import autocode_command_receipt as command_receipt
@@ -324,33 +328,83 @@ def quarantined(recheck_record) -> list[str]:
     return [row["test"] for row in (recheck_record or {}).get("quarantined") or []]
 
 
+def baseline_flaky(recheck_record) -> list[dict]:
+    """All tests observed failing intermittently on both base and candidate (quarantined or pre-existing flaky)."""
+    if not isinstance(recheck_record, dict):
+        return []
+    rows: list[dict] = []
+    seen: set[str] = set()
+    for row in recheck_record.get("tests") or ():
+        if isinstance(row, dict) and row.get("verdict") == "quarantined" and isinstance(row.get("test"), str):
+            seen.add(row["test"])
+            rows.append(row)
+    for row in (recheck_record.get("pre_existing") or {}).get("tests") or ():
+        if (
+            isinstance(row, dict)
+            and row.get("verdict") == "flaky"
+            and isinstance(row.get("test"), str)
+            and row["test"] not in seen
+        ):
+            seen.add(row["test"])
+            rows.append(row)
+    return rows
+
+
+def observed_flaky_tests(state: RunState) -> list[str]:
+    """Baseline-flaky test names already retained in this run's regression proof."""
+    if not isinstance(state, dict):
+        return []
+    proof = state.get("regression_proof")
+    if not isinstance(proof, dict):
+        return []
+    return [row["test"] for row in baseline_flaky(proof.get("suite_flakes"))]
+
+
 def explain(recheck_record) -> tuple[list[str], list[str]]:
-    """(notes, review reasons) a recheck adds to the proof; both empty when it quarantined nothing."""
+    """(notes, review reasons) a recheck adds to the proof; retains both quarantined and pre-existing baseline flakes."""
     names = quarantined(recheck_record)
-    notes = []
+    notes: list[str] = []
+    reasons: list[str] = []
     if recheck_record and recheck_record.get("note"):
         notes.append("Flaky-test recheck: " + recheck_record["note"])
     if ((recheck_record or {}).get("pre_existing") or {}).get("note"):
         notes.append("Pre-existing failure recheck: " + recheck_record["pre_existing"]["note"])
-    if not names:
-        return notes, []
-    rows = {row["test"]: row for row in recheck_record["tests"]}
+    if names:
+        rows = {row["test"]: row for row in recheck_record["tests"]}
 
-    def format_entry(test: str) -> str:
-        row = rows[test]
-        suffix = (
-            f"; reused from project quarantine at {row['origin_base'][:8]}"
-            if row.get("source") == "project_quarantine" and row.get("origin_base")
-            else ""
+        def format_entry(test: str) -> str:
+            row = rows[test]
+            suffix = (
+                f"; reused from project quarantine at {row['origin_base'][:8]}"
+                if row.get("source") == "project_quarantine" and row.get("origin_base")
+                else ""
+            )
+            return f"{test} (candidate {', '.join(row['candidate'])}; original code {', '.join(row['base'])}{suffix})"
+
+        detail = "; ".join(format_entry(test) for test in names)
+        notes.append("Quarantined as flaky, not counted as preserved or as regressed: " + detail)
+        reasons.append(
+            "suite tests that fail intermittently on the original code too were quarantined from the preservation "
+            "check: " + ", ".join(names)
         )
-        return f"{test} (candidate {', '.join(row['candidate'])}; original code {', '.join(row['base'])}{suffix})"
-
-    detail = "; ".join(format_entry(test) for test in names)
-    notes.append("Quarantined as flaky, not counted as preserved or as regressed: " + detail)
-    return notes, [
-        "suite tests that fail intermittently on the original code too were quarantined from the preservation "
-        "check: " + ", ".join(names)
-    ]
+    quarantined_set = set(names)
+    pre_flaky = [row for row in baseline_flaky(recheck_record) if row["test"] not in quarantined_set]
+    if pre_flaky:
+        pre_names = [row["test"] for row in pre_flaky]
+        pre_detail = "; ".join(
+            f"{row['test']} (candidate {', '.join(row.get('candidate') or ())}; "
+            f"original code {', '.join(row.get('base') or ())})"
+            for row in pre_flaky
+        )
+        notes.append(
+            "Pre-existing baseline flake, not counted as regressed (retain evidence; do not modify unrelated flaky "
+            "tests): " + pre_detail
+        )
+        reasons.append(
+            "suite tests that fail intermittently on both the original code and the candidate were retained as "
+            "pre-existing baseline flakes (do not modify unrelated flaky tests): " + ", ".join(pre_names)
+        )
+    return notes, reasons
 
 
 def _git_changed_files(workspace, origin: str, current: str) -> set[str] | None:

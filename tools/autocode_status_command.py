@@ -132,11 +132,13 @@ def render(runner, state: "RunState", args, workspace, run_dir, *, design_input_
     if execution.get("mode") == "durable_local" and execution.get("launch_id"):
         execution_inspection = worker_binding.observation(execution)
     state = controller_owner.project(state, owner)
+    human_projection = runner.resolver_human.projection(state)
+    decision_state = runner.resolver_human.decision_state(state, human_projection)
     if getattr(args, "explain", False):
         text = stop_explanations.explain(
-            state.get("status") or "",
+            decision_state.get("status") or "",
             stop_reason=state.get("stop_reason") or "",
-            needs=runner.run_view.needs(state),
+            needs=runner.run_view.needs(state, human_projection=human_projection),
             held_cause=pause_authority.answered_cause(state),
             ready=(owner or {}).get("kind") == "ready",
             internal_failure=operational_block.presentation(state, include_hold=True),
@@ -255,8 +257,6 @@ def render(runner, state: "RunState", args, workspace, run_dir, *, design_input_
         pending = interventions.inspect(workspace, run_dir)["requests"]
     except interventions.InterventionError:
         pending = None  # An unreadable inbox cannot accept a request either.
-    human_projection = runner.resolver_human.projection(state)
-    decision_state = runner.resolver_human.decision_state(state, human_projection)
     workers_observation = (
         controller_owner.workers_state(state, run_dir)
         if state.get("status") in ("RUNNING", "PAUSED_PROCESS_CLEANUP")

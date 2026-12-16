@@ -56,8 +56,11 @@ REPLAN_PROMPT_RULE = (
     "`needs_user` asking whether the plan's file scope may be widened). Put concrete instructions for the Planner "
     "in `guidance` naming the exact repository paths, tests or milestones to revise while keeping every outcome "
     "and constraint the person asked for, and supply `example`, `evidence_refs`, and `probe` (with "
-    "`counterexample`) or `untestable`, just as for `retry`. Reserve `needs_user` + `pause` for decisions that "
-    "change what the person asked for, cross into another repository, or grant external permissions/budgets.\n"
+    "`counterexample`) or `untestable`, just as for `retry`. Never propose `replan`, `needs_user`, or silent suite "
+    "edits to modify or relax an unrelated pre-existing flaky test (such as replacing a short timing wait) that "
+    "fails intermittently on both base and candidate; retain the baseline flake evidence instead. Reserve "
+    "`needs_user` + `pause` for decisions that change what the person asked for, cross into another repository, or "
+    "grant external permissions/budgets.\n"
 )
 
 
