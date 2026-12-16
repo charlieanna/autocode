@@ -47,6 +47,7 @@ try:
     from .. import autocode_util as util
     from .. import autocode_verification_plan as verification_plan
     from .. import autocode_verify as verify
+    from .. import autocode_workflow as workflow
 except ImportError:
     import autocode_acceptance_test_repair as acceptance_test_repair
     import autocode_acceptance_tests as acceptance_tests
@@ -72,6 +73,7 @@ except ImportError:
     import autocode_util as util
     import autocode_verification_plan as verification_plan
     import autocode_verify as verify
+    import autocode_workflow as workflow
 import contextlib
 
 from . import autoplanner
@@ -177,7 +179,12 @@ def wait_on_existing_diagnosis(state: RunState, decision, record, request, *, so
         "stage": source_stage,
         **{key: record[key] for key in ("output", "source_revision", "task_id") if key in record},
     }
-    lifecycle.wait_for_user(state, asked, origin=origin, evidence=evidence, next_stage="review_completion")
+    next_stage = (
+        workflow.review_stage(state)
+        if workflow.enabled(state) and not workflow.final_only(state)
+        else "review_completion"
+    )
+    lifecycle.wait_for_user(state, asked, origin=origin, evidence=evidence, next_stage=next_stage)
 
 
 def guard(state: RunState, workspace):

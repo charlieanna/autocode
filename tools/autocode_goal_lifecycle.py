@@ -1893,7 +1893,7 @@ def wait_for_user(state: RunState, request, *, origin=None, evidence=None, next_
                     "status": "RUNNING",
                     "phase": "READY_TO_EXECUTE",
                     "pending_questions": [],
-                    "next_stage": "review_completion",
+                    "next_stage": next_stage or "review_completion",
                 }
             )
             return
@@ -1914,7 +1914,7 @@ def wait_for_user(state: RunState, request, *, origin=None, evidence=None, next_
                 "status": "RUNNING",
                 "phase": "READY_TO_EXECUTE",
                 "pending_questions": [],
-                "next_stage": "review_completion",
+                "next_stage": next_stage or "review_completion",
             }
         )
         return

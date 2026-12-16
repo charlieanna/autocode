@@ -679,6 +679,7 @@ def apply_build_result(runtime, state: RunState, value, record, workspace, run_d
         support.implementation_evidence_paths(value["evidence_refs"], record["events"]), workspace, run_dir
     )
     workflow.guard(state)
+    state.pop("agent_request", None)
     state.update(
         {
             "implementation": {**value, "source_revision": record.get("source_revision"), "workspace": str(workspace)},
@@ -1021,6 +1022,7 @@ def queue_resolution(state: RunState, decision, record, *, source_stage="review_
     state.pop(human.PRIVATE, None)
     state.pop(human.PUBLIC, None)
     state.pop("user_request", None)
+    state.pop("agent_request", None)
     state.update({"status": "RUNNING", "phase": "RESOLVING", "next_stage": "resolve", "pending_questions": []})
     resolver_recovery.prepare_resolution(state, decision, record)
 
@@ -1216,6 +1218,7 @@ def _apply_result(runtime, state: RunState, stage, value, record, workspace, run
         if stage == "review_completion" and value.get("progressive_checkpoint") is True:
             decision_routes.progressive_checkpoint(runtime, state, value, record, workspace)
             goals.record_decision(state, value)
+            state.pop("agent_request", None)
             save_record(state, record)
             return
         current = source_scope.snapshot(workspace, state, base_snapshot=support.snapshot)
@@ -1232,6 +1235,7 @@ def _apply_result(runtime, state: RunState, stage, value, record, workspace, run
                 next_stage="review_completion",
             )
             goals.record_decision(state, value)
+            state.pop("agent_request", None)
             save_record(state, record)
             return
         if value["status"] in ("COMPLETE", "TASK_COMPLETE"):
@@ -1262,6 +1266,8 @@ def _apply_result(runtime, state: RunState, stage, value, record, workspace, run
                 save_record=save_record,
                 paused=support.Paused,
             ):
+                if modern:
+                    state.pop("agent_request", None)
                 return
             route_ladder.record_outcome(state, "passed")  # the run completed on work a validation passed
         elif value["status"] == "BLOCKED":
@@ -1292,6 +1298,7 @@ def _apply_result(runtime, state: RunState, stage, value, record, workspace, run
                     )
                     state["iteration"] += 1
                     goals.record_decision(state, value)
+                    state.pop("agent_request", None)
                     save_record(state, record)
                     return
             if modern:

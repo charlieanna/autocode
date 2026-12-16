@@ -472,6 +472,7 @@ def apply_checkpoint(runner, state: RunState, value, record, workspace, run_dir)
     cast(dict, state["validation"])["reviewer_role"] = "task_planner"
     cast(dict, state["validation"])["final_audit"] = final_only(state)
     if changed_code_rework.queued(state, record) or acceptance_test_repair.queued(state, record):
+        state.pop("agent_request", None)
         state["stages"] = state.get("stages", [])[:stages]
         state["history"] = state.get("history", [])[:history]
         runner.save_record(state, record)
@@ -490,6 +491,7 @@ def apply_checkpoint(runner, state: RunState, value, record, workspace, run_dir)
         }
         state["next_stage"] = "tester"
         state["iteration"] += 1
+        state.pop("agent_request", None)
         goals.record_decision(state, decision)
     else:
         runner._apply_result(state, "review_completion", decision, record, workspace, run_dir)
