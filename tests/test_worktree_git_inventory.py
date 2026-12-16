@@ -25,6 +25,7 @@ import autocode_support as support
 import autocode_validate_task_steps as task_steps
 import autocode_verification_plan as plan
 import autocode_verify as verify
+import autocode_worktree_inventory as worktree_inventory
 import autopilot
 from goal_fixtures import body
 
@@ -84,25 +85,19 @@ def seed_design_deliverables(root: Path) -> None:
     (arch / "smoke.json").write_text(json.dumps({"version": 1, "steps": []}) + "\n")
 
 
+def run_git(root: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-C", str(root), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", *args],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
 def init_empty_repo(root: Path) -> None:
     root.mkdir(parents=True, exist_ok=True)
     subprocess.run(["git", "init", "-q", str(root)], check=True)
-    subprocess.run(
-        [
-            "git",
-            "-C",
-            str(root),
-            "-c",
-            "user.name=Fixture",
-            "-c",
-            "user.email=fixture@example.test",
-            "commit",
-            "--allow-empty",
-            "-qm",
-            "init",
-        ],
-        check=True,
-    )
+    run_git(root, "commit", "--allow-empty", "-qm", "init")
 
 
 def design_contract(method: str, step: str | None = None) -> dict:
@@ -266,6 +261,132 @@ class PlanningAndPlanReviewTests(unittest.TestCase):
                 ]
             ),
             "find . -type f ! -path './.git/*' ! -path './.autocode/*'",
+            # Defect 2 false negatives: negated is_dir, positive is_dir, root=='.' ternary,
+            # '.git' in root, indirect dirs filtering, negative extension/prefix/suffix filters,
+            # startswith('.git'), and find prune restricted by -type d or grouped non-git prune.
+            shlex.join(
+                [
+                    sys.executable,
+                    "-c",
+                    "from pathlib import Path; "
+                    "found = [p.name for p in Path('.').iterdir() if not p.is_dir()]; "
+                    "assert found == ['README.md']",
+                ]
+            ),
+            shlex.join(
+                [
+                    sys.executable,
+                    "-c",
+                    "import os; found = [e.name for e in os.scandir('.') if not e.is_dir()]; assert found == ['a.txt']",
+                ]
+            ),
+            shlex.join(
+                [
+                    sys.executable,
+                    "-c",
+                    "from pathlib import Path; "
+                    "found = [str(p) for p in Path('.').rglob('*') if not p.is_dir() and '.git/' not in str(p)]; "
+                    "assert found == ['architecture/components.json']",
+                ]
+            ),
+            shlex.join(
+                [
+                    sys.executable,
+                    "-c",
+                    "from pathlib import Path; "
+                    "found = [p.name for p in Path('.').iterdir() if p.is_dir()]; "
+                    "assert found == ['architecture']",
+                ]
+            ),
+            shlex.join(
+                [
+                    sys.executable,
+                    "-c",
+                    "import os; files = []\n"
+                    "for root, dirs, fnames in os.walk('.'):\n"
+                    "    dirs[:] = [d for d in dirs if d != '.git']\n"
+                    "    for f in fnames:\n"
+                    "        rel = f if root == '.' else os.path.join(root, f)\n"
+                    "        files.append(rel)\n"
+                    "assert files",
+                ]
+            ),
+            shlex.join(
+                [
+                    sys.executable,
+                    "-c",
+                    "import os; files = []\n"
+                    "for root, dirs, fnames in os.walk('.'):\n"
+                    "    if '.git' in root:\n"
+                    "        continue\n"
+                    "    files.extend(fnames)\n"
+                    "assert files",
+                ]
+            ),
+            shlex.join(
+                [
+                    sys.executable,
+                    "-c",
+                    "import os; files = []\n"
+                    "for root, dirs, fnames in os.walk('.'):\n"
+                    "    keep = [x for x in dirs if x != '.git']\n"
+                    "    dirs[:] = keep\n"
+                    "    files.extend(fnames)\n"
+                    "assert files",
+                ]
+            ),
+            shlex.join(
+                [
+                    sys.executable,
+                    "-c",
+                    "import os; files = []\n"
+                    "for root, dirs, fnames in os.walk('.'):\n"
+                    "    dirs[:] = [d for d in dirs if d != '.git']\n"
+                    "    for f in fnames:\n"
+                    "        if f.endswith('.pyc'):\n"
+                    "            continue\n"
+                    "        files.append(f)\n"
+                    "assert files",
+                ]
+            ),
+            shlex.join(
+                [
+                    sys.executable,
+                    "-c",
+                    "import os; files = []\n"
+                    "for root, dirs, fnames in os.walk('.'):\n"
+                    "    dirs[:] = [d for d in dirs if d != '.git']\n"
+                    "    for f in fnames:\n"
+                    "        if not f.endswith('.pyc'):\n"
+                    "            files.append(f)\n"
+                    "assert files",
+                ]
+            ),
+            shlex.join(
+                [
+                    sys.executable,
+                    "-c",
+                    "import os; files = []\n"
+                    "for root, dirs, fnames in os.walk('.'):\n"
+                    "    dirs[:] = [d for d in dirs if d != '.git']\n"
+                    "    for f in fnames:\n"
+                    "        if not f.startswith('test_'):\n"
+                    "            files.append(f)\n"
+                    "assert files",
+                ]
+            ),
+            shlex.join(
+                [
+                    sys.executable,
+                    "-c",
+                    "from pathlib import Path; "
+                    "found = [p.as_posix() for p in Path('.').rglob('*') if p.is_file() and p.suffix != '.pyc']; "
+                    "assert found",
+                ]
+            ),
+            "find . -type d -name .git -prune -o -type f -print",
+            "find . \\( -type d -name .git \\) -prune -o -type f -print",
+            "find . \\( -path './.git/*' -o -name '.autocode' \\) -prune -o -type f -print",
         ]
         for cmd in unsafe_commands:
             with self.subTest(unsafe=cmd):
@@ -273,6 +394,24 @@ class PlanningAndPlanReviewTests(unittest.TestCase):
                     plan.refuse_new_plan([("AC1's verification_method", f"Run `{cmd}` and confirm exit 0.")])
                 self.assertIn(".git", str(refused.exception))
                 self.assertIn(plan.WORKTREE_GIT_METADATA_RULE, str(refused.exception))
+
+        startswith_git_cmd = shlex.join(
+            [
+                sys.executable,
+                "-c",
+                "import os; files = []\n"
+                "for root, dirs, fnames in os.walk('.'):\n"
+                "    dirs[:] = [d for d in dirs if d != '.git']\n"
+                "    for f in fnames:\n"
+                "        if f.startswith('.git'):\n"
+                "            continue\n"
+                "        files.append(f)\n"
+                "assert files",
+            ]
+        )
+        with self.assertRaises(ValueError) as startswith_refused:
+            plan.refuse_new_plan([("AC1's verification_method", f"Run `{startswith_git_cmd}` and confirm exit 0.")])
+        self.assertIn(".gitignore", str(startswith_refused.exception))
 
         safe_commands = [
             PORTABLE_OS_WALK_CMD,
@@ -308,7 +447,44 @@ class PlanningAndPlanReviewTests(unittest.TestCase):
                     "import os; files = [f for _, d, fs in os.walk('.') for f in fs if f.endswith('.json')]; assert files",
                 ]
             ),
+            shlex.join(
+                [
+                    sys.executable,
+                    "-c",
+                    "import os; files = []\n"
+                    "for root, dirs, fnames in os.walk('.'):\n"
+                    "    if root == '.':\n"
+                    "        continue\n"
+                    "    files.extend(fnames)\n"
+                    "assert files",
+                ]
+            ),
+            shlex.join(
+                [
+                    sys.executable,
+                    "-c",
+                    "import os; files = []\n"
+                    "for root, dirs, fnames in os.walk('.'):\n"
+                    "    for f in fnames:\n"
+                    "        if not f.endswith('.json'):\n"
+                    "            continue\n"
+                    "        files.append(f)\n"
+                    "assert files",
+                ]
+            ),
+            shlex.join(
+                [
+                    sys.executable,
+                    "-c",
+                    "from pathlib import Path; "
+                    "found = [p.as_posix() for p in Path('.').rglob('*') if p.is_file() and p.suffix == '.json']; "
+                    "assert found",
+                ]
+            ),
             "find . -name .git -prune -o -name .autocode -prune -o -type f -print",
+            "find . \\( -name .git \\) -prune -o -type f -print",
+            "find . \\( -name .git -o -type d -name .autocode \\) -prune -o -type f -print",
+            "find . -type f -regex '.*\\.json$'",
             "find . -type f -name '*.json'",
             "git ls-files",
         ]
@@ -557,7 +733,13 @@ class ApprovedPlanRecoveryTests(unittest.TestCase):
         self.assertEqual(1, len(defects))
         self.assertIn("C1", defects[0]["plan_parts"])
 
-        # After reopen, Planner can fix ONLY C1's verification_method while keeping criterion verbatim;
+        # After reopen, Planner cannot downgrade an approved executable check into pure unexecuted prose.
+        prose_body = design_contract("Manually inspect that only four files exist.", PORTABLE_OS_WALK_CMD)
+        with self.assertRaises(ValueError):
+            lifecycle.install_draft(state, prose_body, origin="planner_draft", queue_human=False)
+        self.assertEqual(1, state["goal_contract"]["revision"])
+
+        # Planner CAN fix ONLY C1's verification_method to another executable command while keeping criterion verbatim;
         # the result stays a draft requiring plan review and fresh exact approval.
         fixed_body = design_contract(f"Run `{PORTABLE_OS_WALK_CMD}` and confirm it exits 0.", PORTABLE_OS_WALK_CMD)
         lifecycle.install_draft(state, fixed_body, origin="planner_draft", queue_human=False)
@@ -623,6 +805,146 @@ class ApprovedPlanRecoveryTests(unittest.TestCase):
                         timeout=60,
                     )
                 self.assertFalse(getattr(rejected.exception, "worktree_git_file", False), label)
+
+    def test_diagnose_command_preserves_real_git_state_so_git_checks_never_false_positive(self):
+        # Commit .gitignore in the repo, then modify it in the working tree. Failing git checks MUST fail
+        # identically in both materialized `.git/` dir and linked-worktree `.git` file (NEVER reopen plan!).
+        ws = self.root / "case-git-diff"
+        init_empty_repo(ws)
+        (ws / ".gitignore").write_text("*.tmp\n")
+        run_git(ws, "add", ".gitignore")
+        run_git(ws, "commit", "-qm", "track gitignore")
+        seed_design_deliverables(ws)
+        (ws / ".gitignore").write_text("*.tmp\n*.log\n")
+
+        git_checks = [
+            ("git_diff_gitignore", "sh -c 'git diff --exit-code -- .gitignore'"),
+            ("git_ls_files_gitignore", "sh -c 'test -z \"$(git ls-files .gitignore)\"'"),
+            (
+                "python_git_diff",
+                shlex.join(
+                    [sys.executable, "-c", "import subprocess; assert not subprocess.check_output(['git', 'diff'])"]
+                ),
+            ),
+        ]
+        for label, cmd in git_checks:
+            with self.subTest(check=label):
+                self.assertIsNone(worktree_inventory.diagnose_command(cmd, ws), f"{label} must not false-positive")
+                state = self.approved_state(cmd)
+                state["workspace"] = str(ws)
+                run_sub = self.run_dir / f"git-{label}"
+                run_sub.mkdir()
+                with self.assertRaises(ValueError) as rejected:
+                    check_replay.replay(
+                        [],
+                        ws,
+                        run_sub,
+                        {"output": f"sol-{label}.json", "source_revision": support.snapshot(ws)["revision"]},
+                        verify.scratch_run,
+                        approved_state=state,
+                        timeout=60,
+                    )
+                self.assertFalse(getattr(rejected.exception, "worktree_git_file", False), label)
+
+        # Non-idempotent commands creating a file once must run on isolated clean trees and never false-positive.
+        non_idempotent = shlex.join([sys.executable, "-c", "open('once-marker.txt', 'x').write('ok')"])
+        self.assertIsNone(worktree_inventory.diagnose_command(non_idempotent, ws))
+
+    def test_diagnose_command_preserves_main_checkout_venv_in_linked_worktree(self):
+        # Main repo has an ignored `.venv` with a custom marker module; linked task worktree inherits it.
+        main_repo = self.root / "venv-main"
+        init_empty_repo(main_repo)
+        venv_bin = main_repo / ".venv" / "bin"
+        venv_bin.mkdir(parents=True)
+        marker_dir = main_repo / ".venv" / "marker_pkg"
+        marker_dir.mkdir(parents=True)
+        (marker_dir / "__init__.py").write_text("MARKER = 'from-main-venv'\n")
+        wrapper = venv_bin / "python"
+        wrapper.write_text(
+            f"#!/bin/sh\nPYTHONPATH={shlex.quote(str(main_repo / '.venv'))}${{PYTHONPATH:+:$PYTHONPATH}} "
+            f'exec {shlex.quote(sys.executable)} "$@"\n'
+        )
+        wrapper.chmod(0o755)
+        linked = self.root / "venv-linked"
+        run_git(main_repo, "worktree", "add", "--detach", str(linked))
+        seed_design_deliverables(linked)
+        cmd = "python -c " + shlex.quote(
+            "import marker_pkg, os; assert marker_pkg.MARKER == 'from-main-venv'\n"
+            "files = []\n"
+            "for r, d, fs in os.walk('.'):\n"
+            "    d[:] = [x for x in d if x not in ('.git', '.autocode', '.venv')]\n"
+            "    files.extend(os.path.relpath(os.path.join(r, f), '.') for f in fs)\n"
+            f"assert sorted(files) == {EXPECTED_DELIVERABLES!r}, sorted(files)\n"
+        )
+        diagnosed = worktree_inventory.diagnose_command(cmd, linked)
+        self.assertIsNotNone(diagnosed, "diagnose_command must preserve main-checkout .venv inheritance")
+        self.assertEqual(0, diagnosed["git_dir_exit_code"])
+        self.assertNotEqual(0, diagnosed["git_file_exit_code"])
+
+    def test_wait_for_user_does_not_intercept_genuine_product_replay_or_git_questions(self):
+        # Genuine product/domain questions mentioning replay or linked worktrees MUST reach the user normally!
+        product_questions = [
+            (
+                "event_replay_setup",
+                {
+                    "kind": "permission",
+                    "discovered": "Event store retains stale snapshots before event replay",
+                    "impact": "Snapshot state changes replay behavior",
+                    "decision_needed": "Should the event replay setup clear stale snapshots before starting?",
+                    "options": ["Clear stale snapshots", "Keep existing snapshots"],
+                    "proposed_delta": "Update event replay CLI",
+                },
+            ),
+            (
+                "replay_harness_dry_run",
+                {
+                    "kind": "permission",
+                    "discovered": "Users may want dry-run mode on the replay harness",
+                    "impact": "CLI surface change",
+                    "decision_needed": "Should the replay harness support --dry-run?",
+                    "options": ["Add --dry-run", "Omit --dry-run"],
+                    "proposed_delta": "Add CLI flag",
+                },
+            ),
+            (
+                "redis_customer_replay",
+                {
+                    "kind": "permission",
+                    "discovered": "Redis holds cached customer projections",
+                    "impact": "Affects running Redis state during customer event replay",
+                    "decision_needed": "Authorize flushing Redis during clean replay of customer events?",
+                    "options": ["Flush Redis first", "Keep cached keys"],
+                    "proposed_delta": "Flush Redis before replay",
+                },
+            ),
+            (
+                "git_analyzer_worktree",
+                {
+                    "kind": "permission",
+                    "discovered": "Target repositories may be linked git worktrees",
+                    "impact": "Analyzer needs to follow gitdir pointer files",
+                    "decision_needed": "Should our git analyzer resolve linked worktree .git pointer files?",
+                    "options": ["Follow gitdir pointers", "Require regular .git directories"],
+                    "proposed_delta": "Support linked worktrees in analyzer",
+                },
+            ),
+        ]
+        for label, req in product_questions:
+            for check_label, check_cmd in (
+                ("portable", PORTABLE_OS_WALK_CMD),
+                ("unrelated_saved_unsafe", UNSAFE_OS_WALK_CMD),
+            ):
+                with self.subTest(question=label, check=check_label):
+                    state = self.approved_state(check_cmd)
+                    self.assertFalse(worktree_inventory.is_internal_replay_setup_request(req, state), label)
+                    lifecycle.wait_for_user(
+                        state,
+                        req,
+                        origin={"stage": "review_completion"},
+                        next_stage="review_completion",
+                    )
+                    self.assertEqual("escalate", human.evaluate(state), label)
+                    self.assertEqual("WAITING_FOR_USER", state["status"], label)
 
     def test_wait_for_user_intercepts_replay_setup_permission_question_and_prevents_permission_loop(self):
         state = self.approved_state(SLIPPED_PAST_CMD)

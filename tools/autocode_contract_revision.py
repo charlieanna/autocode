@@ -24,6 +24,7 @@ try:
     from . import autocode_requirement_cues as cues
     from . import autocode_rewording_question as rewording
     from . import autocode_test_cases as test_cases
+    from . import autocode_verification_plan as verification_plan
     from .autocode_user_authority import saved_user_basis
 except ImportError:
     import autocode_assumption_provenance as assumption_provenance
@@ -37,6 +38,7 @@ except ImportError:
     import autocode_requirement_cues as cues
     import autocode_rewording_question as rewording
     import autocode_test_cases as test_cases
+    import autocode_verification_plan as verification_plan
     from autocode_user_authority import saved_user_basis
 
 PLANNER_ORIGINS = {"planner_draft", "revise_plan", "finalize_plan", "draft_plan"}
@@ -121,6 +123,20 @@ def _active_runner_defect_criteria(state: RunState) -> set[str]:
     return ids
 
 
+def _keeps_executable_command(before: str, after: str) -> bool:
+    """When an approved criterion already required an executable command, a proof repair cannot downgrade it to prose."""
+    try:
+        old_cmds = verification_plan.commands(before)
+    except ValueError:
+        return True
+    if not old_cmds:
+        return True
+    try:
+        return bool(verification_plan.commands(after))
+    except ValueError:
+        return False
+
+
 def draft_proof_corrections(state: RunState, before: dict, after: dict, reworded=()) -> set[str]:
     """Only planner-generated draft proofs may change without a saved user basis.
 
@@ -167,6 +183,7 @@ def draft_proof_corrections(state: RunState, before: dict, after: dict, reworded
                 cid in defect_proof_ids
                 and old[cid]["criterion"] == new[cid]["criterion"]
                 and marked(old[cid]["verification_method"]) == marked(new[cid]["verification_method"])
+                and _keeps_executable_command(old[cid]["verification_method"], new[cid]["verification_method"])
             )
         )
     }
@@ -585,14 +602,17 @@ def revision_guard(state: RunState, body, changes, origin):
         and str(event.get("contract_token", "")).startswith(f"r{previous_contract.get('revision')}:")
         for event in state.get("user_events", [])
     )
+    approvals = {e.get("token") for e in state.get("user_events", []) if e.get("kind") == "goal_approval"}
+    prev_token = f"r{previous_contract.get('revision')}:{previous_contract.get('hash')}"
     protected_revisions = [
         revision
         for revision in state.get("contract_history", [])
         if revision.get("approval_status") == "approved"
         or revision.get("approval_event")
         or revision.get("origin") == "user_cli_edit"
+        or f"r{revision.get('revision')}:{revision.get('hash')}" in approvals
     ]
-    protected_history = bool(protected_revisions)
+    protected_history = bool(protected_revisions) or prev_token in approvals
     interpretation_corrections = assumption_provenance.corrections(feedback_interpretations(state), body)
     if (
         origin in ("planner_draft", "draft_plan")

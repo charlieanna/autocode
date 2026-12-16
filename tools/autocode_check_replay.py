@@ -688,18 +688,30 @@ def replay(
     wt_defect = None
     if failed:
         first_failed = failed[0]
+        first_cmd = first_failed["command"]
+        first_tail = first_failed.get("tail") or ""
+        is_suite_or_compile = (
+            verification_plan.command_kind(state, first_cmd, progressive_context=progressive_context) != "command"
+            or schedule.collection_kind(first_cmd) is not None
+        )
+        should_diagnose = (
+            not is_suite_or_compile
+            or ".git" in first_tail
+            or bool(verification_plan.worktree_git_file_problem(first_cmd))
+        )
         if (
             first_failed.get("phase") != "baseline"
-            and first_failed["command"] in prescribed
+            and first_cmd in prescribed
             and not first_failed.get("timed_out")
             and not first_failed.get("error")
             and first_failed.get("exit_code") not in (None, 0)
             and native_execution is None
+            and should_diagnose
         ):
             wt_defect = worktree_inventory.diagnose_command(
-                first_failed["command"],
+                first_cmd,
                 workspace,
-                tail=first_failed.get("tail") or "",
+                tail=first_tail,
                 timeout=min(timeout, 30),
             )
             if wt_defect is not None:

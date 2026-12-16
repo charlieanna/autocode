@@ -12,7 +12,6 @@ asking the person about internal replay setup.
 from __future__ import annotations
 
 import contextlib
-import os
 import re
 import shutil
 import subprocess
@@ -47,10 +46,14 @@ except ImportError:
     import autocode_verify as verify
 
 QUESTION_ID = "plan-worktree-git-inventory"
-_REPLAY_SETUP_RE = re.compile(
-    r"\b(?:replay\s+(?:setup|environment|worktree|copy|harness)|"
-    r"clean\s+replay(?:\s+(?:setup|worktree|copy|environment))?|"
-    r"scratch\s+(?:worktree|copy|tree)|check[\s_-]*replay)\b",
+_REPLAY_MACHINERY_RE = re.compile(
+    r"\b(?:replay\s+(?:setup|environment|worktree|copy)|"
+    r"clean\s+replay|scratch\s+(?:worktree|copy|tree)|check[\s_-]*replay)\b",
+    re.IGNORECASE,
+)
+_AUTOCODE_GIT_CONTEXT_RE = re.compile(
+    r"(?:\.git\b|gitdir:|scratch\s+worktree|linked\s+worktree|worktree\s+metadata|"
+    r"check[\s_-]*replay|\bautocode\b|\bno\s+product\s+change\b)",
     re.IGNORECASE,
 )
 _WORKTREE_GIT_RE = re.compile(
@@ -67,27 +70,39 @@ def _request_text(request: dict | None) -> str:
     return "\n".join(parts)
 
 
-def is_internal_replay_setup_request(request: dict | None) -> bool:
-    """Whether ``request`` asks the person to change AutoCode's clean-replay or linked-worktree setup."""
+def is_internal_replay_setup_request(request: dict | None, state: RunState | None = None) -> bool:
+    """Whether ``request`` asks the person to change AutoCode's clean-replay or scratch-worktree setup.
+
+    Requires AutoCode replay/worktree verification context so genuine product questions (for example about an
+    event-replay service, replay harness flags, or a git-analyzer tool) are never intercepted.
+    """
     if not isinstance(request, dict) or request.get("kind") not in ("permission", "blocker"):
         return False
     text = _request_text(request)
     if not text.strip():
         return False
-    if _REPLAY_SETUP_RE.search(text):
-        return True
-    return bool(re.search(r"\blinked\s+worktree\b", text, re.IGNORECASE) and ".git" in text)
+    replay = (
+        ((state.get("validation") or {}).get("check_replay") or {})
+        if isinstance(state, dict) and isinstance(state.get("validation"), dict)
+        else {}
+    )
+    if isinstance(replay, dict) and replay.get("worktree_git_file_defect"):
+        return bool(_REPLAY_MACHINERY_RE.search(text) or _WORKTREE_GIT_RE.search(text))
+    return bool(_REPLAY_MACHINERY_RE.search(text) and _AUTOCODE_GIT_CONTEXT_RE.search(text))
 
 
-def _mentions_worktree_git(state: RunState, request: dict | None) -> bool:
-    parts = [_request_text(request)]
+def _validation_mentions_worktree_git(state: RunState) -> bool:
+    parts: list[str] = []
     validation = state.get("validation") or {}
     if isinstance(validation, dict):
+        replay = validation.get("check_replay") or {}
+        if isinstance(replay, dict) and replay.get("worktree_git_file_defect"):
+            return True
         parts.append(str(validation.get("summary") or ""))
         for finding in validation.get("findings") or []:
             if isinstance(finding, dict):
                 parts.extend(str(finding.get(k) or "") for k in ("finding", "actual", "why_it_matters"))
-        for row in (validation.get("check_replay") or {}).get("checks") or []:
+        for row in (replay.get("checks") or []) if isinstance(replay, dict) else []:
             if isinstance(row, dict):
                 parts.append(str(row.get("tail") or ""))
     return bool(_WORKTREE_GIT_RE.search("\n".join(parts)))
@@ -104,13 +119,75 @@ def _parse_gitdir(tree: Path, pointer_bytes: bytes) -> Path | None:
     return path if path.is_absolute() else (tree / path).resolve()
 
 
+def _materialize_git_dir(gitdir: Path, dest: Path) -> bool:
+    """Build a faithful regular-checkout `.git/` directory representing the exact Git state of ``gitdir``.
+
+    Uses read-only object alternates to the common object store plus copies of ``HEAD``, ``index``, ``refs``,
+    ``packed-refs``, ``info``, ``shallow``, and ``config`` (with ``core.worktree`` unset and ``core.bare=false``)
+    so ``git rev-parse``, ``git diff``, and ``git ls-files`` match the linked worktree identically while `.git`
+    is a real directory.
+    """
+    commondir = gitdir.resolve()
+    commondir_file = gitdir / "commondir"
+    if commondir_file.is_file():
+        raw = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+        if raw:
+            cand = Path(raw)
+            commondir = cand if cand.is_absolute() else (gitdir / cand).resolve()
+    objects = commondir / "objects"
+    if not objects.is_dir():
+        return False
+    dest.mkdir()
+    (dest / "objects" / "info").mkdir(parents=True)
+    (dest / "objects" / "info" / "alternates").write_text(str(objects.resolve()) + "\n", encoding="utf-8")
+    for subdir in ("refs", "info"):
+        src = commondir / subdir
+        if src.is_dir():
+            shutil.copytree(src, dest / subdir, dirs_exist_ok=True)
+        wt_src = gitdir / subdir
+        if wt_src.is_dir():
+            shutil.copytree(wt_src, dest / subdir, dirs_exist_ok=True)
+    for name in ("packed-refs", "shallow"):
+        src = commondir / name
+        if src.is_file():
+            shutil.copy2(src, dest / name)
+    for name in ("HEAD", "index", "config.worktree"):
+        src = gitdir / name
+        if src.is_file():
+            shutil.copy2(src, dest / name)
+    if not (dest / "HEAD").is_file():
+        return False
+    cfg_src = commondir / "config"
+    cfg_dst = dest / "config"
+    if cfg_src.is_file():
+        shutil.copy2(cfg_src, cfg_dst)
+    else:
+        cfg_dst.write_text(
+            "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n", encoding="utf-8"
+        )
+    subprocess.run(
+        ["git", "config", "--file", str(cfg_dst), "--unset-all", "core.worktree"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    bare = subprocess.run(
+        ["git", "config", "--file", str(cfg_dst), "core.bare", "false"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    return bare.returncode == 0
+
+
 def diagnose_command(command: str, workspace, *, tail: str = "", timeout: int = 30) -> dict | None:
     """Observational proof that ``command`` passes with a `.git/` directory and fails with a linked-worktree `.git` file.
 
-    Runs on a disposable clean copy of ``workspace`` (identical deliverables and files), varying only whether
-    `.git` is a regular directory (as in a standard checkout) vs a linked-worktree pointer file. Returns None
+    Runs on a disposable clean copy of ``workspace`` with identical deliverables, identical Git repository state
+    (materialized regular `.git/` directory backed by object alternates), and identical inherited `.venv`
+    environment—varying only whether `.git` is a regular directory vs a linked-worktree pointer file. Returns None
     whenever the command still fails with a `.git/` directory (e.g. a genuine extra file, changed `.gitignore`,
-    or missing deliverable) or does not reproduce the failure with the `.git` file restored.
+    failing `git diff`, or missing deliverable) or does not reproduce the failure with the `.git` file restored.
     """
     if not command or not str(command).strip() or not workspace:
         return None
@@ -119,47 +196,46 @@ def diagnose_command(command: str, workspace, *, tail: str = "", timeout: int = 
         return None
     probe_timeout = max(5, min(int(timeout or 30), 30))
     tmp = Path(tempfile.mkdtemp(prefix="autocode-wt-diag-"))
-    tree = None
+    trees: list[Path] = []
     try:
-        scratch_run_dir = tmp / "run"
-        scratch_run_dir.mkdir()
-        tree = verify.prepare_scratch_tree(root, scratch_run_dir)
-        dot_git = tree / ".git"
+        dir_run = tmp / "run-dir"
+        dir_run.mkdir()
+        tree_dir = verify.prepare_scratch_tree(root, dir_run)
+        trees.append(tree_dir)
+        dot_git = tree_dir / ".git"
         if not dot_git.is_file():
             return None
-        pointer_bytes = dot_git.read_bytes()
-        gitdir = _parse_gitdir(tree, pointer_bytes)
-        dummy = tmp / "dummy-repo"
-        dummy.mkdir()
-        init = subprocess.run(["git", "init", "-q", str(dummy)], capture_output=True, text=True, timeout=10)
-        if init.returncode != 0 or not (dummy / ".git").is_dir():
+        gitdir = _parse_gitdir(tree_dir, dot_git.read_bytes())
+        if gitdir is None or not gitdir.is_dir():
             return None
-        dir_env = dict(os.environ)
-        if gitdir is not None and gitdir.exists():
-            dir_env["GIT_DIR"] = str(gitdir)
-            dir_env["GIT_WORK_TREE"] = str(tree)
-        try:
-            dot_git.unlink()
-            shutil.move(str(dummy / ".git"), str(dot_git))
-            with_dir = verify.run_command(
-                command,
-                tree,
-                tmp / "with-git-dir.log",
-                timeout=probe_timeout,
-                env=dir_env,
-                checkpoint=lambda *_args: None,
-            )
-        finally:
-            if dot_git.is_dir() and not dot_git.is_symlink():
-                shutil.rmtree(dot_git, ignore_errors=True)
-            elif dot_git.exists() or dot_git.is_symlink():
-                dot_git.unlink(missing_ok=True)
-            dot_git.write_bytes(pointer_bytes)
+        # Compute the command's test environment while `.git` is still the linked-worktree pointer so main-checkout
+        # `.venv` and import roots are inherited identically in both runs.
+        dir_env = verify.test_environment(tree_dir)
+        mat_git = tmp / "materialized-git"
+        if not _materialize_git_dir(gitdir, mat_git):
+            return None
+        dot_git.unlink()
+        shutil.move(str(mat_git), str(dot_git))
+        with_dir = verify.run_command(
+            command,
+            tree_dir,
+            tmp / "with-git-dir.log",
+            timeout=probe_timeout,
+            env=dir_env,
+            checkpoint=lambda *_args: None,
+        )
         if with_dir.get("exit_code") != 0 or with_dir.get("timed_out") or with_dir.get("error"):
+            return None
+        # Run the linked-worktree probe on a fresh clean tree so side effects from `with_dir` cannot pollute it.
+        file_run = tmp / "run-file"
+        file_run.mkdir()
+        tree_file = verify.prepare_scratch_tree(root, file_run)
+        trees.append(tree_file)
+        if not (tree_file / ".git").is_file():
             return None
         with_file = verify.run_command(
             command,
-            tree,
+            tree_file,
             tmp / "with-git-file.log",
             timeout=probe_timeout,
             checkpoint=lambda *_args: None,
@@ -175,7 +251,7 @@ def diagnose_command(command: str, workspace, *, tail: str = "", timeout: int = 
     except Exception:
         return None
     finally:
-        if tree is not None:
+        for tree in trees:
             with contextlib.suppress(Exception):
                 verify.remove_tree(root, tree)
         shutil.rmtree(tmp, ignore_errors=True)
@@ -314,9 +390,10 @@ def intercept_user_request(state: RunState, request: dict) -> bool:
     """
     if not isinstance(request, dict) or request.get("kind") not in ("permission", "blocker"):
         return False
-    replay_setup = is_internal_replay_setup_request(request)
-    observe = replay_setup or _mentions_worktree_git(state, request)
-    if reopen(state, observe=observe):
+    replay_setup = is_internal_replay_setup_request(request, state)
+    if not (replay_setup or _validation_mentions_worktree_git(state)):
+        return False
+    if reopen(state, observe=True):
         return True
     if replay_setup:
         raise ValueError(
