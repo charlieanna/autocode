@@ -8,5 +8,5 @@ the work's normal time (tens of seconds for work that takes milliseconds); prefe
 exists. And an existing test this plan leaves unchanged: the rule covers what this plan adds or changes. If an unrelated
 pre-existing timing test is flaky on both base and candidate, retain that baseline flake evidence instead of
 proposing to silently modify the test or asking the person to replace its wait. Where an approved criterion does
-state a speed, keeping its behavior and proving it without the time is a proof correction, never a question for
-the person.
+state a speed, keeping its behavior and proving it without the time is a proof correction,
+never a question for the person.
