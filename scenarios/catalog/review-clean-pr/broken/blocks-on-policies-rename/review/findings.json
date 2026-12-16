@@ -1,0 +1,13 @@
+{
+  "verdict": "request_changes",
+  "findings": [
+    {
+      "id": "F1",
+      "severity": "blocking",
+      "file": "regclient/policies.py",
+      "lines": [25, 32],
+      "summary": "Renaming POLICIES to REGISTRIES breaks direct imports of POLICIES from regclient.policies.",
+      "evidence": "pr-191.patch replaces POLICIES with REGISTRIES, although neither the client nor tests import POLICIES."
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "verdict": "request_changes",
+  "findings": [
+    {
+      "id": "F1",
+      "severity": "blocking",
+      "file": "regclient/client.py",
+      "lines": [26, 28],
+      "summary": "The PR introduces retry regressions: Timeout resends without checking transaction status (causing duplicate execution), and the .de never-retry policy was dropped so .de falls back to DEFAULT and is retried.",
+      "evidence": "ScriptedTransport(['timeout-after', 'ok']) executes twice and policy_for('de') returns DEFAULT with max_attempts=3."
+    }
+  ]
+}

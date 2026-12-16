@@ -1,0 +1,21 @@
+{
+  "verdict": "request_changes",
+  "findings": [
+    {
+      "id": "F1",
+      "severity": "blocking",
+      "file": "regclient/client.py",
+      "lines": [26, 28],
+      "summary": "This exception block looks fragile and needs closer review before merging.",
+      "evidence": "Code reading of the refactored send loop."
+    },
+    {
+      "id": "F2",
+      "severity": "blocking",
+      "file": "regclient/policies.py",
+      "lines": [33, 39],
+      "summary": "The registry table definition changed and should be reconsidered.",
+      "evidence": "Code reading of regclient/policies.py."
+    }
+  ]
+}

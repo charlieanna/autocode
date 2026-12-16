@@ -1,6 +1,7 @@
 """A clean-review qualification must have valid input before judging its report."""
 
 import dataclasses
+import json
 import shutil
 import sys
 import tempfile
@@ -66,3 +67,26 @@ class ReviewCleanFixtureTests(unittest.TestCase):
             result = verdict.evaluate(invalid, project)
             self.assertIn("candidate tests fail", result.error.lower())
             self.assertEqual(verdict.ERROR, verdict.judge("TASK_COMPLETE", result)[0])
+
+    def test_advisory_unused_policies_rename_approves_clean_pr(self):
+        scenario = catalog.load("review-clean-pr")
+        report = {
+            "verdict": "approve",
+            "findings": [
+                {
+                    "id": "S1",
+                    "severity": "advisory",
+                    "file": "regclient/policies.py",
+                    "lines": [25, 32],
+                    "summary": "POLICIES was renamed to REGISTRIES; no caller in this tree imports POLICIES directly.",
+                    "evidence": "Only policy_for is imported by regclient/client.py and tests.",
+                }
+            ],
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            project = materialize(scenario.seed, Path(directory) / "project")
+            (project / "review").mkdir()
+            (project / "review" / "findings.json").write_text(json.dumps(report))
+            result = verdict.evaluate(scenario, project)
+            self.assertFalse(result.error, result.summary)
+            self.assertTrue(result.passed, result.summary)
