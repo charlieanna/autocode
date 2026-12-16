@@ -241,6 +241,62 @@ class WriteGuardTests(unittest.TestCase):
         self.assertIn("app.py", review_only.rejection(state, current))
         self.assertTrue(review_only.ready({"settings": {}, "stages": state["stages"]}, current))
 
+    def test_explicit_review_only_on_a_design_proposal_keeps_review_workflow_and_write_guard(self):
+        import autocode_requirements_report as requirements_report
+        import autocode_workflows as workflows
+        from units import autoplanner
+
+        design_doc = self.workspace / "docs" / "design" / "proposal.md"
+        design_doc.parent.mkdir(parents=True)
+        design_doc.write_text("# Proposed architecture\n", encoding="utf-8")
+        git = ["git", "-C", str(self.workspace), "-c", "user.name=T", "-c", "user.email=t@example.test"]
+        subprocess.run([*git, "add", "."], check=True)
+        subprocess.run([*git, "commit", "-q", "-m", "add design doc"], check=True)
+
+        brief = (
+            "Review the design in docs/design/proposal.md. Challenge the design on correctness and failure modes. "
+            "Do not write code and do not edit the design."
+        )
+        state = {
+            "version": 3,
+            "task": brief,
+            "workspace": str(self.workspace),
+            "status": "RUNNING",
+            "stages": [],
+            "goal_contract": {"hash": "plan-design-ro"},
+            "settings": {
+                "joint_planning": True,
+                "review_only": True,
+                "roles": {"requirements": {"model": "r"}, "planner": {"model": "g"}, "plan_reviewer": {"model": "p"}},
+            },
+        }
+        workflows.begin_requirements(state)
+        workflows.pin(state, review_only.workflow(args(), state))
+        self.assertEqual(("review", "user"), (workflows.kind(state), state["workflow"]["source"]))
+
+        # Even if Requirements reports job="design" or "review", explicit --review-only stays pinned to "review".
+        schema = autoplanner.schema_for(state, "requirements_gather")
+        for model_job in ("design", "review"):
+            with self.subTest(model_job=model_job):
+                record = {"stage": "requirements_gather"}
+                normalized = requirements_report.normalize(
+                    {"job": model_job, "intended_outcome": "Review design proposal"}, state, schema, record
+                )
+                self.assertEqual("review", normalized["job"])
+                self.assertEqual("review", workflows.kind(state))
+
+        # Write guard still allows only review/ (review/findings.json) and reverts edits to the design doc.
+        review_only.capture_start(state, self.workspace, builder=True)
+        before = util.snapshot(self.workspace)
+        design_doc.write_text("# Edited by builder\n", encoding="utf-8")
+        (self.workspace / "review").mkdir(exist_ok=True)
+        (self.workspace / review_only.REPORT).write_text('{"verdict": "approve", "findings": []}', encoding="utf-8")
+        after = util.snapshot(self.workspace)
+        record = {"changed_files": util.changed_paths(before, after)}
+        self.assertTrue(review_only.check_writes(state, record, self.workspace))
+        self.assertEqual("# Proposed architecture\n", design_doc.read_text(encoding="utf-8"))
+        self.assertTrue((self.workspace / review_only.REPORT).is_file())
+
 
 class TaskKindGuardTests(unittest.TestCase):
     """#4416: a review-only or non-building run never inherits a bugfix fail-first regression gate."""

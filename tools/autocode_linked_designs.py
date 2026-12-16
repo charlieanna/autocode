@@ -38,7 +38,8 @@ _EXCLUDED_BASENAMES = frozenset(
 )
 _URL_SPAN = re.compile(r"https?://[^\s<>()\"'`]+")
 _MD_PATH = re.compile(
-    r"(?<![A-Za-z0-9_./:-])(?:\./)?(?P<path>(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.md|[A-Za-z0-9_.-]*(?:design|spec)[A-Za-z0-9_.-]*\.md)(?![A-Za-z0-9_./-])",
+    r"(?<![A-Za-z0-9_./:-])(?:\./)?(?P<path>(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.md|"
+    r"[A-Za-z0-9_.-]*(?:design|spec)[A-Za-z0-9_.-]*\.md)(?![A-Za-z0-9_/-]|\.[A-Za-z0-9_-])",
     re.IGNORECASE,
 )
 

@@ -106,6 +106,12 @@ def _accept(state: RunState, value: dict, record: dict, *, check_code_refs, queu
     )
     # Behaviors and acceptance tests describe code to build. A review, design or question names its
     # outcome and nothing else; its own stage checks the result (#1846).
+    if (
+        "job" in value
+        and (resolved_job := workflows.named_by_requirements(value, state))
+        and resolved_job != value.get("job")
+    ):
+        value = {**value, "job": resolved_job}
     builds_code = requirements_review.builds_code(requirements_review.job(state, value))
     if (not value["intended_outcome"].strip() and not awaiting_intent) or (
         builds_code and not clarification_only and (not value["required_behaviors"] or not value["acceptance_tests"])
