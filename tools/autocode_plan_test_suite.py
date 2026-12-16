@@ -944,6 +944,8 @@ def environment_prerequisites(state: RunState, body=None) -> list[dict]:
     )
     python = (
         (framework.python if framework and framework.name in ("pytest", "unittest") else None)
+        or (test_environment.python_for_test_command(ws_path, command) if command else None)
+        or (test_environment.python_for_test_command(ws_path, regression_command) if regression_command else None)
         or options.get("python")
         or test_environment.run_python(state, ws_path)
     )

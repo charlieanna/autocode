@@ -1576,7 +1576,8 @@ class ArenaParentIsolationTests(unittest.TestCase):
             run_args = arena.parser().parse_args(
                 ["--arena", str(store_root), "run", "demo-case", "--cohort", "c1", "--fixture"]
             )
-            with patch.object(arena, "TaskRun", FakeRun):
+            env_path = f"{Path(sys.executable).parent}{os.pathsep}{os.environ.get('PATH', '')}"
+            with patch.dict(os.environ, {"PATH": env_path}), patch.object(arena, "TaskRun", FakeRun):
                 row = arena.attempt(run_args, store)
 
             self.assertEqual("PASS", row["verdict"], row)
@@ -1672,18 +1673,22 @@ class ArenaSuiteEnvironmentTests(unittest.TestCase):
 
             # 1) Without dependencies in the selected interpreter (both auto-detected and explicit --test-command),
             #    attempt refuses BEFORE launching TaskRun or tainting the ledger.
-            for extra in ([], [f"--option=--test-command={sys.executable} -m pytest -q"]):
-                with self.subTest(extra=extra):
-                    bad_args = arena.parser().parse_args(
-                        ["--arena", str(store_root), "run", "humanize-demo", "--cohort", "c1", "--fixture", *extra]
-                    )
-                    with patch.object(arena, "TaskRun", FakeRun), self.assertRaises(ArenaError) as raised:
-                        arena.attempt(bad_args, store)
-                    msg = str(raised.exception)
-                    self.assertIn("fake_freezegun_4624", msg)
-                    self.assertIn("pytest-codspeed", msg)
-                    self.assertEqual([], started, "TaskRun must not start when suite dependencies are missing")
-                    self.assertEqual([], store.rows(), "Preflight refusal must not pollute the Arena attempt ledger")
+            env_path = f"{Path(sys.executable).parent}{os.pathsep}{os.environ.get('PATH', '')}"
+            with patch.dict(os.environ, {"PATH": env_path}):
+                for extra in ([], [f"--option=--test-command={sys.executable} -m pytest -q"]):
+                    with self.subTest(extra=extra):
+                        bad_args = arena.parser().parse_args(
+                            ["--arena", str(store_root), "run", "humanize-demo", "--cohort", "c1", "--fixture", *extra]
+                        )
+                        with patch.object(arena, "TaskRun", FakeRun), self.assertRaises(ArenaError) as raised:
+                            arena.attempt(bad_args, store)
+                        msg = str(raised.exception)
+                        self.assertIn("fake_freezegun_4624", msg)
+                        self.assertIn("pytest-codspeed", msg)
+                        self.assertEqual([], started, "TaskRun must not start when suite dependencies are missing")
+                        self.assertEqual(
+                            [], store.rows(), "Preflight refusal must not pollute the Arena attempt ledger"
+                        )
 
             # 2) Preflight refusal under a parent checkout leaves no attempt dir or empty .autocode-arena dir behind.
             parent = root / "parent-checkout"
@@ -1720,8 +1725,9 @@ class ArenaSuiteEnvironmentTests(unittest.TestCase):
             nested_bad = arena.parser().parse_args(
                 ["--arena", str(nested_store_root), "run", "humanize-demo", "--cohort", "c1", "--fixture"]
             )
-            with patch.object(arena, "TaskRun", FakeRun), self.assertRaises(ArenaError):
-                arena.attempt(nested_bad, nested_store)
+            with patch.dict(os.environ, {"PATH": env_path}), patch.object(arena, "TaskRun", FakeRun):
+                with self.assertRaises(ArenaError):
+                    arena.attempt(nested_bad, nested_store)
             self.assertFalse((root / "parent-checkout.autocode-arena").exists())
             self.assertEqual([], list((nested_store_root / "attempts").glob("*")))
 
