@@ -68,6 +68,9 @@ def user_request(
     False means the request was recorded as the agent's and the shared report handling continues.
     """
     support, goals, workflow = runtime.support, runtime.goals, runtime.workflow
+    combined = (
+        callable(getattr(workflow, "enabled", None)) and workflow.enabled(state) and not workflow.final_only(state)
+    )
     request = value["user_request"]
     origin = {
         "stage": stage,
@@ -109,7 +112,13 @@ def user_request(
                 }
                 evidence["hashes"][record["output"]] = support.file_hash(Path(record["output"]))
                 resolver_recovery.retain_diagnosis(state, record)
-            lifecycle.wait_for_user(state, request, origin=origin, evidence=evidence, next_stage="review_completion")
+            lifecycle.wait_for_user(
+                state,
+                request,
+                origin=origin,
+                evidence=evidence,
+                next_stage=workflow.review_stage(state) if combined else "review_completion",
+            )
             if stage == "resolve" and verification_config.settle(state, at=util.now()) == "corrected":
                 # A verification-command correction is AutoCode's to settle, not a person's: the
                 # explicit commands are dropped and the Tester proves the change at once.
@@ -129,7 +138,7 @@ def user_request(
                 "changed_files": record.get("changed_files", []),
                 "source_snapshot": record.get("after_ref"),
                 "diff_ref": record.get("diff_ref"),
-                "next_stage": "review_completion",
+                "next_stage": workflow.builder_review_stage(state) if combined else "review_completion",
             }
         )
         return True

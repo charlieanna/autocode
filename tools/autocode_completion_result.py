@@ -68,7 +68,7 @@ def _builder_first(state: RunState, revision, stage="tester") -> bool:
         import autocode_acceptance_tests as acceptance_tests
         import autocode_proof_findings as proof_findings
         import autocode_proof_infrastructure as infrastructure
-    if not _proof_routing(state) or acceptance_tests.enabled(state):
+    if not _proof_routing(state) or acceptance_tests.enabled(state) or state.get("agent_request"):
         return False
     if infrastructure.disturbed(state.get("regression_proof")):
         return False

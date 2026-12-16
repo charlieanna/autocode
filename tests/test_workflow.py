@@ -303,6 +303,94 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertEqual("TASK_COMPLETE", self.state["status"])
 
+    def test_builder_user_request_under_combined_review_reaches_review_checkpoint_and_completes(self):
+        self.enable()
+        common = envelope(self.state)
+        builder_report = {
+            **common,
+            "summary": "Implemented the fix; two unrelated sandbox socket tests failed.",
+            "changed_files": ["README.md"],
+            "checks_run": ["true"],
+            "evidence_refs": ["README.md"],
+            "risks": [],
+            "user_request": {
+                "kind": "contradiction",
+                "discovered": "Unrelated socket test failed in Seatbelt",
+                "decision_needed": "Accept sandbox-only socket failure",
+                "impact": "Full suite check fails only inside Seatbelt",
+                "options": ["Accept", "Require localhost bind"],
+                "proposed_delta": "",
+            },
+        }
+        builder_record = {
+            "stage": "builder",
+            "role": "builder",
+            "iteration": 1,
+            "events": self.record()["events"],
+            "source_revision": s.snapshot(self.root)["revision"],
+            "changed_files": ["README.md"],
+            "output": str(self.run / "builder.json"),
+        }
+        runner.apply_result(self.state, "builder", builder_report, builder_record, self.root, self.run)
+        self.assertEqual("review_checkpoint", self.state["next_stage"])
+        self.assertEqual("builder", self.state["agent_request"]["role"])
+        self.assertTrue(any(row.get("stage") == "tester" for row in self.state.get("stage_skips", [])))
+        self.apply()
+        self.assertEqual("TASK_COMPLETE", self.state["status"])
+        self.assertNotIn("agent_request", self.state)
+        self.assertEqual("PASS", self.state["validation"]["verdict"])
+
+    def test_builder_user_request_under_combined_review_still_escalates_blocked_decision_to_review_checkpoint(self):
+        self.enable()
+        req = {
+            "kind": "contradiction",
+            "discovered": "Approved contract conflicts with existing behavior",
+            "decision_needed": "Choose which behavior wins",
+            "impact": "Determines the public return value",
+            "options": ["Keep old behavior", "Use new behavior"],
+            "proposed_delta": "",
+        }
+        common = envelope(self.state)
+        builder_report = {
+            **common,
+            "summary": "Blocked by genuine contradiction",
+            "changed_files": [],
+            "checks_run": [],
+            "evidence_refs": [],
+            "risks": [],
+            "user_request": req,
+        }
+        builder_record = {
+            "stage": "builder",
+            "role": "builder",
+            "iteration": 1,
+            "events": self.record()["events"],
+            "source_revision": s.snapshot(self.root)["revision"],
+            "changed_files": [],
+            "output": str(self.run / "builder.json"),
+        }
+        runner.apply_result(self.state, "builder", builder_report, builder_record, self.root, self.run)
+        self.assertEqual("review_checkpoint", self.state["next_stage"])
+        checkpoint = self.report()
+        checkpoint["validation"].update(
+            verdict="BLOCKED",
+            checks=[],
+            checks_run=[],
+            criterion_results=[{"id": "C1", "status": "NOT_VERIFIED", "evidence_refs": []}],
+            end_to_end_result={"status": "NOT_VERIFIED", "summary": "Blocked pending user decision", "evidence_refs": []},
+            user_request=req,
+        )
+        checkpoint["decision"].update(
+            status="BLOCKED",
+            blocker="Need user decision",
+            acceptance_criteria=[{**c, "status": "blocked", "evidence": "Waiting on user"} for c in self.state["acceptance_criteria"]],
+            user_request=req,
+        )
+        self.apply(checkpoint)
+        self.assertEqual("RESOLVER_PENDING", self.state["status"])
+        self.assertEqual("review_checkpoint", self.state["next_stage"])
+        self.assertEqual("review_checkpoint", self.state["resolver_human_proposal"]["next_stage"])
+
     def test_a_combined_review_naming_its_new_finding_in_words_assigns_every_open_finding(self):
         # Live fast-lane run, 2026-11-29: a finding gets its id only when its report is recorded, so the combined
         # review wrote the new finding's description in next_task.findings; it was refused three times and the

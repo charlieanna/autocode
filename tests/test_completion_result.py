@@ -200,6 +200,14 @@ class BuilderFirstTests(unittest.TestCase):
             self.assertTrue(completion.before_review(state, "tester", self.run_dir(), self.run_dir()))
         self.assertEqual("builder", state["next_stage"])
 
+    def test_a_pending_builder_agent_request_keeps_review_checkpoint(self):
+        state = self.state()
+        state["next_stage"] = "review_checkpoint"
+        state["agent_request"] = {"role": "builder", "request": {"kind": "contradiction"}}
+        self.open_finding(state)
+        self.assertFalse(completion._builder_first(state, "r1", stage="review_checkpoint"))
+        self.assertEqual("review_checkpoint", state["next_stage"])
+
     def run_dir(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

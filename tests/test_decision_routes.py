@@ -9,11 +9,16 @@ from unittest.mock import MagicMock, patch
 import autocode_decision_routes as decision_routes
 
 
-def runtime(*, final_only=False):
+def runtime(*, final_only=False, enabled=False):
     return SimpleNamespace(
         support=SimpleNamespace(snapshot=MagicMock(name="snapshot")),
         goals=MagicMock(name="goals"),
-        workflow=SimpleNamespace(final_only=lambda state: final_only),
+        workflow=SimpleNamespace(
+            final_only=lambda state: final_only,
+            enabled=lambda state: enabled,
+            review_stage=lambda state: "review_checkpoint" if enabled and not final_only else "tester",
+            builder_review_stage=lambda state: "review_checkpoint" if enabled and not final_only else "tester",
+        ),
     )
 
 
@@ -63,12 +68,12 @@ class ProgressiveCheckpointTests(unittest.TestCase):
 
 
 class UserRequestTests(unittest.TestCase):
-    def route(self, stage, value, *, final_only=False, record=None):
+    def route(self, stage, value, *, final_only=False, enabled=False, record=None):
         self.queue = MagicMock(name="queue_resolution")
         self.within = MagicMock(name="assert_within_assignment")
         state = {}
         handled = decision_routes.user_request(
-            runtime(final_only=final_only),
+            runtime(final_only=final_only, enabled=enabled),
             state,
             stage,
             value,
@@ -109,6 +114,42 @@ class UserRequestTests(unittest.TestCase):
         self.assertEqual(
             ("r2", "/w"), (state["implementation"]["source_revision"], state["implementation"]["workspace"])
         )
+
+    def test_a_builder_question_under_combined_review_routes_to_review_checkpoint(self):
+        value = {"status": "DONE", "user_request": {"kind": "contradiction"}}
+        record = {"source_revision": "r2", "changed_files": ["a.py"], "after_ref": "s2", "diff_ref": "d2"}
+        handled, state = self.route("builder", value, enabled=True, record=record)
+        self.assertTrue(handled)
+        self.assertEqual({"role": "builder", "request": {"kind": "contradiction"}}, state["agent_request"])
+        self.assertEqual("review_checkpoint", state["next_stage"])
+        self.assertEqual(["a.py"], state["changed_files"])
+
+    def test_a_blocked_decision_wait_for_user_under_combined_review_resumes_at_review_checkpoint(self):
+        value = {
+            "status": "BLOCKED",
+            "acceptance_criteria": [],
+            "findings": [],
+            "user_request": {"kind": "contradiction", "decision_needed": "Choose", "impact": "Affects scope"},
+        }
+        rt = runtime(enabled=True)
+        rt.support.criteria_definition = lambda rows: rows
+        state = {"acceptance_criteria": []}
+        with (
+            patch.object(decision_routes.findings_ledger, "record_decision"),
+            patch.object(decision_routes.lifecycle, "wait_for_user") as wait,
+        ):
+            handled = decision_routes.user_request(
+                rt,
+                state,
+                "review_completion",
+                value,
+                {"output": "out.json", "source_revision": "r1"},
+                "/w",
+                queue_resolution=MagicMock(),
+                assert_within_assignment=MagicMock(),
+            )
+        self.assertTrue(handled)
+        self.assertEqual("review_checkpoint", wait.call_args.kwargs["next_stage"])
 
     def test_another_stage_records_the_request_and_continues(self):
         value = {"status": "PASS", "user_request": {"kind": "decision"}}
