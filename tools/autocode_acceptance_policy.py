@@ -7,8 +7,8 @@ cannot override an approved design, or make one example stand for all inputs.
 DOMAIN = """
 NUMERIC BOUNDARIES: derive the valid numeric domain from the requested behavior, existing API and any approved
  design. Only test or require behavior beyond interpreter or runtime safety limits (such as 10**5000, Python's
- int_max_str_digits decimal conversion limit, or recursion/stack limits) when the brief, confirmed user answers,
- or existing tests explicitly require beyond-limit support. A finite large example (such as a 401-digit integer)
+ int_max_str_digits decimal conversion limit, or recursion/stack limits) when the brief or confirmed user answers
+ explicitly require beyond-limit support. A finite large example (such as a 401-digit integer)
  or ordinary failure path stays within standard interpreter limits and must not grow into an unrequested
  requirement or blocking question. Test 2**63-1, 2**63, and 10**5000 (and large negatives for signed domains)
  when that contract explicitly requires unbounded integer semantics beyond standard limits. Probe persistence,

@@ -22,7 +22,7 @@ correct those parts instead of asking the person. Reconciling the plan with exis
 contract fields (supersedes, affected_paths, permission_boundaries) is never kind="decision":
 drop unrequested additions that break an existing test, list only brief-requested assertion
 updates in supersedes, or emit kind="plan_defect". Out-of-scope hypotheticals beyond interpreter
-or runtime safety limits (unless explicitly requested by the brief, saved answers or existing tests)
+or runtime safety limits (unless explicitly requested by the brief or saved user answers)
 and proposals to edit or relax an unrelated pre-existing flaky test are never kind="decision".
 A choice between behaviors the person must make when the brief and repository leave it open stays
 kind="decision".

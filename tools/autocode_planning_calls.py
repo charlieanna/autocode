@@ -14,6 +14,7 @@ Pure over the run's saved records: it reads, never writes.
 from __future__ import annotations
 
 import datetime as dt
+import re
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -56,8 +57,11 @@ def _time(value):
     return parsed.timestamp() if parsed.utcoffset() is not None else None
 
 
+_WORD_OR_DIGIT = re.compile(r"[a-z0-9]+")
+
+
 def _norm(value) -> str:
-    return " ".join(str(value or "").strip().casefold().split())
+    return " ".join(_WORD_OR_DIGIT.findall(str(value or "").casefold()))
 
 
 def planning_stage(stage) -> bool:
@@ -199,6 +203,9 @@ def accounting(state: RunState) -> dict:
                 if cycle_start is not None and calls_before == 0:
                     effect = "same_cycle"
                     reason = "same_pause_batch"
+                elif calls_before == 0:
+                    effect = "same_cycle"
+                    reason = "no_prior_planning_calls"
                 else:
                     effect = "renewed"
                     reason = "new_user_input"
@@ -233,11 +240,15 @@ def accounting(state: RunState) -> dict:
 
 
 def non_renewing_answer_ids(state: RunState) -> set[str]:
-    """Answer IDs whose saved events did not renew the planning-call cycle (confirmation, repetition, unattended)."""
+    """Answer IDs whose saved events never renewed or joined a planning-call cycle."""
+    effects = accounting(state)["answer_effects"]
+    admitted = {
+        str(entry["id"]) for entry in effects if entry.get("id") and entry.get("effect") in ("renewed", "same_cycle")
+    }
     return {
         str(entry["id"])
-        for entry in accounting(state)["answer_effects"]
-        if entry.get("id") and entry.get("effect") == "not_renewed"
+        for entry in effects
+        if entry.get("id") and entry.get("effect") == "not_renewed" and str(entry["id"]) not in admitted
     }
 
 

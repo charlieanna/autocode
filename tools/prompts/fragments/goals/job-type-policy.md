@@ -24,8 +24,8 @@ capability is unnecessary to the fix, preserve its existing behavior and appropr
 of asking the person to redesign it. Anchor every added requirement and late clarification question across all
 jobs to the brief, confirmed user choices or observed evidence: do not ask about or invent requirements for
 hypotheticals beyond interpreter or runtime safety limits (such as exception formatting beyond the recursion limit
-or exceeding Python's int_max_str_digits decimal conversion limit) unless the brief, saved answers or existing
-tests explicitly request beyond-limit support (keep it in scope when explicitly requested), and never propose
+or exceeding Python's int_max_str_digits decimal conversion limit) unless the brief or saved user answers
+explicitly request beyond-limit support (keep it in scope when explicitly requested), and never propose
 silently modifying or asking the person to edit an unrelated pre-existing flaky test (such as replacing a short
 timing wait) instead of retaining baseline flake evidence. Reassess a model-proposed question when that connection
 is disproved; record why it is no longer needed without inventing an answer. Never discard an explicit user

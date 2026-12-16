@@ -367,6 +367,75 @@ class BudgetAccountingTests(unittest.TestCase):
         )
         self.assertEqual((20, 20), planning_calls.reached(repeated))
 
+    def test_accounting_edge_cases_punctuation_repetition_duplicate_qid_and_pre_planning_event(self):
+        import autocode_planning_cycle as planning_cycle
+
+        # 1. Duplicate user_events row for a legitimately renewed Q1 must NOT drop Q1 from planning_inputs.
+        dup_stages = [row("requirements_gather", at(1)), row("draft_plan", at(5))]
+        q1_event = {
+            "kind": "answer",
+            "actor": "user_cli",
+            "at": at(3),
+            "question_id": "Q1",
+            "question": {"id": "Q1", "question": "Which output format should be emitted?"},
+            "text": "JSON",
+        }
+        q1_dup = {**q1_event, "at": at(6)}
+        dup_state = state(dup_stages, [q1_event, q1_dup], answers={"Q1": q1_event})
+        self.assertNotIn("Q1", planning_calls.non_renewing_answer_ids(dup_state))
+        self.assertIn("answer:Q1", planning_cycle.planning_inputs(dup_state))
+
+        # 2. Punctuation-only rephrasing under a fresh question ID is still repetition and does NOT reset the cap.
+        punct_stages = [
+            *[row("requirements_gather", at(m)) for m in range(1, 13)],  # 12 calls
+            *[row("draft_plan", at(m)) for m in range(15, 27)],  # 12 calls after Q1
+            *[row("review_plan", at(m)) for m in range(31, 39)],  # 8 more calls -> 20 since Q1!
+        ]
+        punct_events = [
+            {
+                "kind": "answer",
+                "actor": "user_cli",
+                "at": at(14),
+                "question_id": "Q1",
+                "question": {"id": "Q1", "question": "Which output format should be emitted?"},
+                "text": "JSON",
+            },
+            {
+                "kind": "answer",
+                "actor": "user_cli",
+                "at": at(30),
+                "question_id": "Q2",
+                "question": {"id": "Q2", "question": "Which output format should be emitted"},
+                "text": "JSON",
+            },
+        ]
+        punct_state = state(punct_stages, punct_events, cap=20)
+        punct_acct = planning_calls.accounting(punct_state)
+        self.assertEqual(at(14), punct_acct["renewed_at"])
+        self.assertEqual(20, punct_acct["used"])
+        self.assertEqual(
+            [("renewed", "new_user_input"), ("not_renewed", "repeated_answer")],
+            [(e["effect"], e["reason"]) for e in punct_acct["answer_effects"]],
+        )
+        self.assertEqual((20, 20), planning_calls.reached(punct_state))
+
+        # 3. Pre-planning user event before any planning call (calls_before == 0) must NOT increment cycles to 2.
+        pre_stages = [row("requirements_gather", at(10))]
+        pre_event = {
+            "kind": "brief_feedback",
+            "actor": "user_cli",
+            "at": at(5),
+            "id": "feedback-pre",
+            "text": "Keep existing CLI flags.",
+        }
+        pre_acct = planning_calls.accounting(state(pre_stages, [pre_event]))
+        self.assertEqual(1, pre_acct["cycles"])
+        self.assertEqual(1, pre_acct["used"])
+        self.assertEqual(
+            [("same_cycle", "no_prior_planning_calls", 0, 1)],
+            [(e["effect"], e["reason"], e["calls_before"], e["cycle"]) for e in pre_acct["answer_effects"]],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -114,6 +114,8 @@
           "required": ["kind"],
           "properties": {
             "kind": {"type": "string"},
+            "reason": {"type": ["string", "null"], "description": "Plain explanation of why this run needs the named action."},
+            "saved_status": {"type": ["string", "null"], "description": "Saved waiting status (WAITING_FOR_USER or AWAITING_GOAL_APPROVAL) when a stale decision is projected as RESOLVER_PENDING."},
             "automatic_reconciliation": {"type": "boolean", "description": "True only when the core offers this exact token-bound continue action for automatic recovery. The writer independently rechecks the saved frontier and normal work admission."},
             "replay_job": {"type": "boolean", "description": "True when continue names the exact next recorded job route or retry; it asks for no new model decision."},
             "resume_unavailable": {"type": "string", "description": "Why the saved frontier cannot take its named resume or retry yet; the view offers no next command for it."},

@@ -30,12 +30,16 @@ if TYPE_CHECKING:
     from .autocode_run_state import RunState
 
 try:
+    from . import autocode_requirement_cues as requirement_cues
     from . import autocode_roles as roles
     from . import autocode_run_status as run_status
+    from . import autocode_suite_flakes as suite_flakes
     from . import autocode_util as util
 except ImportError:
+    import autocode_requirement_cues as requirement_cues
     import autocode_roles as roles
     import autocode_run_status as run_status
+    import autocode_suite_flakes as suite_flakes
     import autocode_util as util
 
 KIND = "plan_defect"
@@ -128,30 +132,35 @@ _RUNTIME_LIMIT_FAMILIES: tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...
     (
         "decimal/integer string conversion limit",
         re.compile(
-            r"\bint_max_str_digits\b"
-            r"|\b(?:set|get)_int_max_str_digits\b"
-            r"|\b4300[- ]digit\b"
-            r"|\bdecimal(?:\s+(?:int|integer|str|string))?(?:\s+to[- ]string)?\s+conversion\s+limit\b"
+            r"int_max_str_digits\b"
+            r"|\b4,?300[- ]digits?\b"
+            r"|\bdecimal(?:\s+(?:int|integer|str|string))?(?:\s+to[- ]string)?\s+(?:conversion\s+)?limit\b"
             r"|\bstr(?:ing)?\s+conversion\s+(?:digit\s+)?limit\b"
-            r"|\bdigit\s+conversion\s+limit\b"
-            r"|\binterpreter['’]?s\s+(?:decimal|int|integer)\s+(?:string\s+)?conversion\s+limit\b",
+            r"|\bdigit\s+(?:conversion\s+)?limit\b"
+            r"|\binterpreter['’]?s\s+(?:decimal|int|integer)\s+(?:(?:str|string)\s+)?(?:conversion\s+)?limit\b",
             re.IGNORECASE,
         ),
         re.compile(
-            r"\bint_max_str_digits\b|\b4300\b|\b10\*\*5000\b|\b5000[- ]digit\b"
-            r"|\bconversion\s+limit\b|\bdigit\s+limit\b|\bexceed(?:ing|s)?\s+(?:the\s+|python['’]?s\s+)?(?:interpreter|decimal|digit)",
+            r"int_max_str_digits\b"
+            r"|\b4,?300\b"
+            r"|\b10\*\*(?:4[3-9]\d{2}|[5-9]\d{3}|[1-9]\d{4,})\b"
+            r"|\b(?:4,?3[0-9]{2}|4,?[4-9]\d{2}|[5-9],?\d{3}|[1-9]\d?,?\d{3,})\+?(?:[- ]|\s+)digits?\b"
+            r"|\b(?:conversion|digit|decimal(?:\s+(?:str|string))?)\s+limit\b"
+            r"|\bexceed(?:ing|s)?\s+(?:the\s+|python['’]?s\s+)?(?:interpreter|decimal|digit|(?:sys\.)?(?:get_|set_)?int_max_str_digits)",
             re.IGNORECASE,
         ),
     ),
     (
         "recursion limit",
         re.compile(
-            r"\brecursion\s+limit\b|\b(?:get|set)recursionlimit\b|\bmaximum\s+recursion\s+depth\b"
-            r"|\bbeyond\s+(?:the\s+|python['’]?s\s+)?recursion\s+limit\b",
+            r"\brecursion\s+limit\b|(?:get|set)recursionlimit\b|\bmaximum\s+recursion\s+depth\b"
+            r"|\bstack\s+(?:overflow|depth)\s+limit\b"
+            r"|\bbeyond\s+(?:the\s+|python['’]?s\s+)?(?:recursion|stack)\s+limit\b",
             re.IGNORECASE,
         ),
         re.compile(
-            r"\brecursion\s+limit\b|\b(?:get|set)recursionlimit\b|\bmaximum\s+recursion\s+depth\b|\bRecursionError\b",
+            r"\brecursion\s+limit\b|(?:get|set)recursionlimit\b|\bmaximum\s+recursion\s+depth\b"
+            r"|\bRecursionError\b|\bstack\s+(?:overflow|limit|depth)\b",
             re.IGNORECASE,
         ),
     ),
@@ -164,15 +173,30 @@ _RUNTIME_LIMIT_FAMILIES: tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...
     ),
 )
 
-_FLAKY_TEST_EDIT_RE = re.compile(
-    r"\b(?:replace|modify|edit|change|increase|lengthen|relax|remove|rewrite|adjust|update)\b"
-    r"[^.\n]{0,120}\b(?:wait|sleep|timeout|timing|flak(?:y|iness)|delay)\b"
-    r"|\b(?:flak(?:y|iness)|timing\s+(?:wait|test|race))\b"
-    r"[^.\n]{0,120}\b(?:replace|modify|edit|change|increase|lengthen|relax|remove|rewrite|adjust|update)\b",
-    re.IGNORECASE,
-)
 _TEST_EDIT_VERB_RE = re.compile(
     r"\b(?:replace|modify|edit|change|increase|lengthen|relax|remove|rewrite|adjust|update)\b",
+    re.IGNORECASE,
+)
+_FLAKY_MENTION_RE = re.compile(r"\b(?:flak(?:y|iness)|intermittent(?:ly)?|timing\s+(?:race|flake))\b", re.IGNORECASE)
+_EXPLICIT_FLAKY_BRIEF_RE = re.compile(
+    r"\b(?:flak(?:y|iness)|timing\s+(?:wait|test|race|flake)|pre[- ]existing\s+flak)\b",
+    re.IGNORECASE,
+)
+# Matches proposals to alter a wait/sleep inside a test (not product timeouts or retry delays).
+_TEST_WAIT_EDIT_RE = re.compile(
+    r"\b(?:replace|modify|edit|increase|lengthen|relax|remove|rewrite|adjust|update)\b"
+    r"[^.\n]{0,80}\b(?:\d+\s*(?:ms|s|sec|seconds?)\s+)?(?:wait|sleep)\b"
+    r"[^.\n]{0,60}\b(?:in|of|for)\s+(?:the\s+|an?\s+)?(?:existing\s+|suite\s+|flaky\s+)?tests?\b"
+    r"|\b(?:replace|modify|edit|increase|lengthen|relax|remove|rewrite|adjust|update)\b"
+    r"[^.\n]{0,60}\b(?:the\s+|an?\s+)?(?:flaky|existing|suite)\s+tests?\b"
+    r"[^.\n]{0,60}\b(?:wait|sleep|timing)\b",
+    re.IGNORECASE,
+)
+_FLAKY_TEST_EDIT_RE = re.compile(
+    r"\b(?:replace|modify|edit|change|increase|lengthen|relax|remove|rewrite|adjust|update)\b"
+    r"[^.\n]{0,120}\b(?:flak(?:y|iness)|timing\s+(?:wait|test|race)|wait|sleep)\b"
+    r"|\b(?:flak(?:y|iness)|timing\s+(?:wait|test|race))\b"
+    r"[^.\n]{0,120}\b(?:replace|modify|edit|change|increase|lengthen|relax|remove|rewrite|adjust|update)\b",
     re.IGNORECASE,
 )
 
@@ -210,12 +234,14 @@ def unrelated_flaky_test_refusal(question: dict, source_texts, flaky_tests=()) -
     if not qtext:
         return None
     joined = "\n".join(str(text) for text in source_texts if text)
+    if _EXPLICIT_FLAKY_BRIEF_RE.search(joined):
+        return None
     qid = str(question.get("id") or "?")
-    # Check observed baseline-flaky tests first (authoritative runner observation).
+    # Check observed baseline-flaky tests first (authoritative runner observation), supporting Python and Go test IDs.
     for test_name in flaky_tests or ():
         if not isinstance(test_name, str) or not test_name.strip():
             continue
-        leaf = test_name.rsplit(".", 1)[-1].rsplit("::", 1)[-1]
+        leaf = re.split(r"[./]|::", test_name.strip())[-1]
         mentions_test = test_name in qtext or (len(leaf) >= 4 and re.search(rf"\b{re.escape(leaf)}\b", qtext))
         requested = test_name in joined or (len(leaf) >= 4 and re.search(rf"\b{re.escape(leaf)}\b", joined))
         if mentions_test and not requested and (_TEST_EDIT_VERB_RE.search(qtext) or _FLAKY_TEST_EDIT_RE.search(qtext)):
@@ -223,17 +249,22 @@ def unrelated_flaky_test_refusal(question: dict, source_texts, flaky_tests=()) -
                 f"Question {qid} proposes editing unrelated pre-existing flaky test {test_name}; "
                 "retain the baseline flake evidence without modifying unrelated suite tests or asking the person"
             )
-    # Also refuse unanchored proposals to replace/relax a timing wait in a flaky test.
-    if (
-        _FLAKY_TEST_EDIT_RE.search(qtext)
-        and re.search(r"\b(?:flak(?:y|iness)|existing\s+test|suite\s+test)\b", qtext, re.I)
-        and not re.search(r"\b(?:flak(?:y|iness)|\d+\s*ms\b|sleep|timing\s+wait)\b", joined, re.I)
-    ):
+    # Refuse unanchored proposals to edit a flaky test or replace a timing wait/sleep inside a test (not product timeouts).
+    is_flaky_edit = bool(_FLAKY_MENTION_RE.search(qtext) and _FLAKY_TEST_EDIT_RE.search(qtext))
+    is_test_wait_edit = bool(_TEST_WAIT_EDIT_RE.search(qtext))
+    if (is_flaky_edit or is_test_wait_edit) and not re.search(r"\b(?:\d+\s*ms\b|sleep|timing\s+wait)\b", joined, re.I):
         return (
             f"Question {qid} proposes editing an unrelated pre-existing flaky test; "
             "retain the baseline flake evidence without modifying unrelated suite tests or asking the person"
         )
     return None
+
+
+def scope_question_refusal(question: dict, source_texts, flaky_tests=()) -> str | None:
+    """Shared scope gate refusing unanchored runtime-limit hypotheticals and unrelated flaky-test edits (#4626)."""
+    return unanchored_runtime_limit_refusal(question, source_texts) or unrelated_flaky_test_refusal(
+        question, source_texts, flaky_tests
+    )
 
 
 def is_contract_reconciliation(question: dict) -> bool:
@@ -248,8 +279,7 @@ def is_human_decision_capable(question: dict, *, source_texts=None, flaky_tests=
     if (
         question.get("category") == "technical"
         or is_contract_reconciliation(question)
-        or unanchored_runtime_limit_refusal(question, source_texts) is not None
-        or unrelated_flaky_test_refusal(question, source_texts, flaky_tests) is not None
+        or scope_question_refusal(question, source_texts, flaky_tests) is not None
     ):
         return False
     options = [str(opt).strip() for opt in (question.get("options") or []) if str(opt).strip()]
@@ -284,9 +314,7 @@ def question_refusal(
             continue
         qid = str(question.get("id") or "?")
         if qid not in exempt and kind != "discoverable":
-            if refused := unanchored_runtime_limit_refusal(question, source_texts):
-                return refused
-            if refused := unrelated_flaky_test_refusal(question, source_texts, flaky_tests):
+            if refused := scope_question_refusal(question, source_texts, flaky_tests):
                 return refused
             options = [str(opt).strip() for opt in (question.get("options") or []) if str(opt).strip()]
             default = str(question.get("proposed_default") or "").strip()
@@ -401,6 +429,8 @@ def settle(state: RunState, questions, body, contract_token):
     """Record AutoCode's correction for each plan-defect question and return the questions the person answers."""
     obligations = {row["id"] for row in state.get("deferred_obligations", []) if row.get("status") != "resolved"}
     rounds = settled_rounds(state)
+    sources = requirement_cues.source_texts(state)
+    flaky_tests = suite_flakes.observed_flaky_tests(state)
     human = []
     stalled: list[dict] = []
     for question in questions:
@@ -408,7 +438,7 @@ def settle(state: RunState, questions, body, contract_token):
             human.append(question)
             continue
         parts = named_parts(question, body)
-        can_ask_human = is_human_decision_capable(question)
+        can_ask_human = is_human_decision_capable(question, source_texts=sources, flaky_tests=flaky_tests)
         qid = str(question.get("id") or "")
         within_budget = (
             (not already_settled_id(state, qid)) if qid in SINGLE_ROUND_IDS else (rounds < MAX_DEFECT_ROUNDS)

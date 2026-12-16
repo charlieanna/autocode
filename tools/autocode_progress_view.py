@@ -223,7 +223,7 @@ def progress(
         if controller_running:
             headline, asked = "Publishing decision", "nothing needed from you"
         else:
-            headline, asked = "Waiting for you", "refresh pending decision"
+            headline, asked = "Pending decision refresh", "refresh pending decision"
     elif stage and active and finished:
         # The attempt saved its report. Name the job that comes next when the run
         # already knows it, so a finished Builder does not keep the headline while

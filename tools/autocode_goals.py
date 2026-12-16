@@ -406,9 +406,7 @@ def check_requirement_handoff(state: RunState, report):
     for question in report.get("open_questions", []):
         if not isinstance(question, dict) or question.get("kind") == "discoverable":
             continue
-        if refused := plan_defects.unanchored_runtime_limit_refusal(question, sources):
-            raise ValueError(refused)
-        if refused := plan_defects.unrelated_flaky_test_refusal(question, sources, flaky_tests):
+        if refused := plan_defects.scope_question_refusal(question, sources, flaky_tests):
             raise ValueError(refused)
     requirement_retention.check(
         previous_requirements,

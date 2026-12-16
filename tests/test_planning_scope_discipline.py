@@ -396,6 +396,118 @@ class PlanningScopeDisciplineTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "dropped requirement R2"):
             goals.check_requirement_handoff(anchored_state, shrunk_handoff)
 
+    def test_scope_question_refusal_edge_cases_for_controls_bypasses_product_choices_and_go_test_ids(self):
+        import autocode_plan_defects as plan_defects
+
+        digit_q = {
+            "id": "q-digit",
+            "question": "Should intcomma support values exceeding Python's 4300-digit int_max_str_digits limit?",
+            "why": "Decimal string conversion limit.",
+            "options": ["Exceed limit", "Keep default limit"],
+            "proposed_default": "Keep default limit",
+            "kind": "decision",
+            "category": "behavior",
+        }
+        recursion_q = {
+            "id": "q-rec",
+            "question": "How should exception formatting behave beyond Python's recursion limit?",
+            "why": "Deeply nested exceptions hit RecursionError.",
+            "options": ["Format iteratively beyond recursion limit", "Keep default recursion limit"],
+            "proposed_default": "Keep default recursion limit",
+            "kind": "decision",
+            "category": "behavior",
+        }
+
+        # Explicit beyond-limit controls MUST remain in scope (no false refusals).
+        for explicit_brief in (
+            "Support integers exceeding sys.get_int_max_str_digits().",
+            "Raise sys.set_int_max_str_digits() or avoid conversion failure.",
+            "Handle integers with 5000+ digits.",
+            "Support formatting 5000 digits cleanly.",
+            "Format numbers up to 6000 digits.",
+            "Support integers exceeding Python's sys.get_int_max_str_digits().",
+        ):
+            with self.subTest(explicit_digit_brief=explicit_brief):
+                self.assertIsNone(plan_defects.unanchored_runtime_limit_refusal(digit_q, [explicit_brief]))
+
+        self.assertIsNone(
+            plan_defects.unanchored_runtime_limit_refusal(
+                recursion_q, ["Format arbitrarily nested exceptions without stack overflow."]
+            )
+        )
+
+        # Comma-formatted and decimal-string-limit phrasings MUST be refused when brief only gives 401 digits.
+        brief_401 = ["Fix intcomma for a 401-digit integer such as 10**400."]
+        for phrasing in (
+            "Should intcomma exceed Python's 4,300-digit limit?",
+            "Should intcomma exceed Python's decimal string limit?",
+        ):
+            with self.subTest(bypass_phrasing=phrasing):
+                q = {**digit_q, "question": phrasing, "why": "Large integers."}
+                self.assertIsNotNone(plan_defects.unanchored_runtime_limit_refusal(q, brief_401))
+
+        # Genuine product choices mentioning an existing test expectation MUST NOT be falsely refused.
+        timeout_q = {
+            "id": "q-timeout",
+            "question": "An existing test expects a 30s default; should we change the default timeout to 10s or preserve 30s?",
+            "why": "The brief asks for configurable timeout without specifying the default.",
+            "options": ["Change the default timeout to 10s", "Preserve the 30s default timeout"],
+            "proposed_default": "Preserve the 30s default timeout",
+            "kind": "decision",
+            "category": "behavior",
+        }
+        self.assertIsNone(
+            plan_defects.unrelated_flaky_test_refusal(
+                timeout_q, ["Make the HTTP client request timeout configurable via client options."], flaky_tests=()
+            )
+        )
+        retry_q = {
+            "id": "q-retry",
+            "question": "An existing test checks retry behavior; should we adjust the default retry delay from 1s to 5s or keep 1s?",
+            "why": "Default backoff delay is unspecified.",
+            "options": ["Adjust default retry delay to 5s", "Keep 1s default retry delay"],
+            "proposed_default": "Keep 1s default retry delay",
+            "kind": "decision",
+            "category": "behavior",
+        }
+        self.assertIsNone(
+            plan_defects.unrelated_flaky_test_refusal(
+                retry_q, ["Add configurable retry backoff to the webhook worker."], flaky_tests=()
+            )
+        )
+
+        # Explicit flaky-test fix brief without naming the exact test symbol MUST be allowed.
+        flaky_symbol_q = {
+            "id": "q-flaky-control",
+            "question": "Should we replace the 12 ms wait in test_12ms?",
+            "why": "Timing test fails intermittently.",
+            "options": ["Replace wait", "Keep wait"],
+            "proposed_default": "Replace wait",
+        }
+        self.assertIsNone(
+            plan_defects.unrelated_flaky_test_refusal(
+                flaky_symbol_q,
+                ["Fix the pre-existing flaky test in the suite."],
+                flaky_tests=("tests.test_clock.ClockTests.test_12ms",),
+            )
+        )
+
+        # Go '/'-delimited observed flaky test ID MUST be refused when unanchored in the brief.
+        go_flaky_q = {
+            "id": "q-go-flake",
+            "question": "Should we replace the 12 ms wait in TestExpirableLRU?",
+            "why": "Observed failing once in 50 trials on both base and candidate.",
+            "options": ["Replace the 12 ms wait in TestExpirableLRU", "Keep TestExpirableLRU unchanged"],
+            "proposed_default": "Keep TestExpirableLRU unchanged",
+        }
+        self.assertIsNotNone(
+            plan_defects.unrelated_flaky_test_refusal(
+                go_flaky_q,
+                ["Add expirable package support for golang-lru."],
+                flaky_tests=("github.com/hashicorp/golang-lru/v2/expirable/TestExpirableLRU",),
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

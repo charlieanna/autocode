@@ -389,6 +389,56 @@ class SettleTests(unittest.TestCase):
         self.assertEqual("PAUSED_PLANNING_STALLED", current["status"])
         self.assertEqual([], current["pending_questions"])
 
+    def test_plan_defect_settle_never_escalates_unanchored_runtime_limit_or_unrelated_flaky_test_questions(self):
+        # #4626: kind="plan_defect" questions about unanchored runtime limits or unrelated flaky tests must
+        # not bypass scope refusal via settle() into WAITING_FOR_USER (neither untargeted nor after MAX_DEFECT_ROUNDS).
+        runtime_q = {
+            "id": "PD_LIMIT",
+            "question": "How should exception formatting behave beyond Python's recursion limit?",
+            "why": "Deeply nested teardown could hit RecursionError.",
+            "options": ["Format beyond recursion limit", "Keep default recursion limit"],
+            "proposed_default": "Keep default recursion limit",
+            "kind": "plan_defect",
+            "category": "behavior",
+            "delegable": False,
+        }
+        flaky_q = {
+            "id": "PD_FLAKE",
+            "question": "Should we replace the 12 ms wait in TestExpirableLRU?",
+            "why": "Pre-existing timing test fails intermittently.",
+            "options": ["Replace 12 ms wait", "Leave unchanged"],
+            "proposed_default": "Leave unchanged",
+            "kind": "plan_defect",
+            "category": "behavior",
+            "delegable": False,
+        }
+        current = state()
+        current["task"] = "Stop fixture teardown cleanly when a fixture raises."
+        current["regression_proof"] = {
+            "suite_flakes": {
+                "pre_existing": {
+                    "tests": [
+                        {
+                            "test": "github.com/hashicorp/golang-lru/v2/expirable/TestExpirableLRU",
+                            "verdict": "flaky",
+                            "base": ["fail", "pass", "pass"],
+                            "candidate": ["fail", "pass", "pass"],
+                        }
+                    ]
+                }
+            }
+        }
+        # Round 1 (untargeted): settles to goal_contract instead of escalating to human.
+        lifecycle.install_draft(current, draft(runtime_q), origin="finalize_plan")
+        self.assertEqual(("RUNNING", "draft_plan"), (current["status"], current["next_stage"]))
+        self.assertEqual([], current["pending_questions"])
+        self.assertEqual(["goal_contract"], corrections(current)[-1]["plan_parts"])
+
+        # Round 2 (budget spent): stalls PAUSED_PLANNING_STALLED instead of escalating to WAITING_FOR_USER.
+        lifecycle.install_draft(current, draft(flaky_q), origin="finalize_plan")
+        self.assertEqual("PAUSED_PLANNING_STALLED", current["status"])
+        self.assertEqual([], current["pending_questions"])
+
 
 class FinalReviewTests(EpisodeCase):
     def test_the_final_plan_review_returns_a_plan_defect_to_the_planner(self):

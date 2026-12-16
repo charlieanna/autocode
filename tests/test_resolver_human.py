@@ -684,7 +684,9 @@ class ResolverHumanTests(unittest.TestCase):
                 needs=view["needs"],
                 controller_running=False,
             )
-            self.assertNotEqual("nothing needed from you", view["progress"]["needs_you"])
+            self.assertNotEqual("Waiting for you", view["progress"]["headline"])
+            self.assertEqual("Pending decision refresh", view["progress"]["headline"])
+            self.assertEqual("refresh pending decision", view["progress"]["needs_you"])
 
             summary = status_summary.project(view)
             self.assertEqual("needs_you", summary["state"])
@@ -722,6 +724,95 @@ class ResolverHumanTests(unittest.TestCase):
         priv_summary = status_summary.project(priv_view)
         self.assertEqual("needs_you", priv_summary["state"])
         self.assertEqual(priv_view["next_command"], priv_summary["next_command"])
+
+    def test_resolver_blocker_and_goal_change_reject_unanchored_runtime_limits_and_unrelated_flaky_tests(self):
+        # #4626: both Resolver blocker and goal_change proposals must enforce the shared scope gate.
+        self.contract()
+        resolve_out = self.root / "resolve.json"
+        resolve_out.write_text("{}", encoding="utf-8")
+        self.state["task"] = "Stop fixture teardown cleanly when a fixture fails."
+        self.state["stages"] = [{"stage": "resolve", "output": str(resolve_out), "exit_code": 0, "rejected": False}]
+        self.state["regression_proof"] = {
+            "suite_flakes": {
+                "pre_existing": {
+                    "tests": [
+                        {
+                            "test": "github.com/hashicorp/golang-lru/v2/expirable/TestExpirableLRU",
+                            "verdict": "flaky",
+                            "base": ["fail", "pass", "pass"],
+                            "candidate": ["fail", "pass", "pass"],
+                        }
+                    ]
+                }
+            }
+        }
+
+        # 1. Resolver blocker asking about exception formatting beyond recursion limit is rejected.
+        human.queue(
+            self.state,
+            "blocker",
+            {"stage": "resolve", "output": str(resolve_out)},
+            request={
+                "kind": "blocker",
+                "decision_needed": "How should exception formatting behave beyond Python's recursion limit?",
+                "impact": "Deeply nested teardown failures could raise RecursionError.",
+                "options": ["Format iteratively beyond recursion limit", "Preserve default recursion limit"],
+            },
+            evidence={"diagnosis": "Late recursion limit question", "output": str(resolve_out)},
+        )
+        self.assertEqual("reject", human.evaluate(self.state))
+        self.assertNotEqual("WAITING_FOR_USER", self.state["status"])
+
+        # 2. Resolver goal_change proposing to edit observed Go flaky test's 12 ms wait is rejected.
+        human.queue(
+            self.state,
+            "goal_change",
+            {"stage": "resolve", "output": str(resolve_out)},
+            request={
+                "kind": "goal_change",
+                "decision_needed": "Modify TestExpirableLRU to replace the 12 ms wait with a longer sleep?",
+                "impact": "Timing test flaked intermittently on both base and candidate.",
+                "options": ["Replace 12 ms wait", "Keep test unchanged"],
+            },
+            evidence={"diagnosis": "Timing flake", "output": str(resolve_out)},
+        )
+        self.assertEqual("reject", human.evaluate(self.state))
+        self.assertNotEqual("WAITING_FOR_USER", self.state["status"])
+
+        # 3. Resolver goal_change asking about unanchored int_max_str_digits limit is rejected.
+        human.queue(
+            self.state,
+            "goal_change",
+            {"stage": "resolve", "output": str(resolve_out)},
+            request={
+                "kind": "goal_change",
+                "decision_needed": "Should formatting exceed Python's 4,300-digit int_max_str_digits limit?",
+                "impact": "Conversion raises ValueError above 4300 digits.",
+                "options": ["Bypass int_max_str_digits", "Keep default limit"],
+            },
+            evidence={"diagnosis": "Digit limit hypothetical", "output": str(resolve_out)},
+        )
+        self.assertEqual("reject", human.evaluate(self.state))
+        self.assertNotEqual("WAITING_FOR_USER", self.state["status"])
+
+        # 4. Control: explicit recursion-limit request in brief allows the blocker to escalate cleanly.
+        self.state["task"] = (
+            "Stop fixture teardown cleanly and handle exception formatting beyond Python's recursion limit."
+        )
+        human.queue(
+            self.state,
+            "blocker",
+            {"stage": "resolve", "output": str(resolve_out)},
+            request={
+                "kind": "blocker",
+                "decision_needed": "How should exception formatting behave beyond Python's recursion limit?",
+                "impact": "Requested beyond-limit formatting behavior has two options.",
+                "options": ["Truncate frames cleanly", "Format full chain iteratively"],
+            },
+            evidence={"diagnosis": "Explicit recursion limit ambiguity", "output": str(resolve_out)},
+        )
+        self.assertEqual("escalate", human.evaluate(self.state))
+        self.assertEqual("WAITING_FOR_USER", self.state["status"])
 
 
 class WithdrawnOperationalRequestTests(unittest.TestCase):
