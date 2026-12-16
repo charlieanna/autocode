@@ -647,6 +647,24 @@ def _missing_declared_pytest_plugins(
     return [str(name) for name in parsed if isinstance(name, str)] if isinstance(parsed, list) else []
 
 
+def _resolvable_base_tree(workspace: Path, base: str | None) -> bool:
+    """Whether ``base`` resolves to an existing Git tree object in ``workspace``."""
+    if not base or not str(base).strip():
+        return False
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(workspace), "rev-parse", "--verify", "--quiet", f"{base}^{{tree}}"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=verify.util.git_environment(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
 def missing_suite_prerequisites(
     workspace,
     command: str | None,
@@ -663,6 +681,8 @@ def missing_suite_prerequisites(
     cleanly, or fails only on workspace-owned imports / syntax errors.
     """
     ws_path = Path(workspace).resolve()
+    if base is not None and not _resolvable_base_tree(ws_path, base):
+        return []
     if command is None:
         if framework is None:
             detect_kwargs = {"base": base} if base else {}
@@ -910,7 +930,7 @@ def environment_prerequisites(state: RunState, body=None) -> list[dict]:
         return []
     ws_path = Path(workspace)
     base = run_base.base_commit(state, ws_path)
-    if not base:
+    if not base or not _resolvable_base_tree(ws_path, base):
         return []
     options = settings.get("regression") or {}
     command = str(options.get("test_command") or "").strip() or None

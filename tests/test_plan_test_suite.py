@@ -668,3 +668,58 @@ class SuiteEnvironmentPrerequisiteTests(unittest.TestCase):
             )
             self.assertEqual("passing", baseline.get("health"), baseline)
             self.assertEqual([], source_binding.reasons({"run": baseline.get("receipt")}))
+
+    def test_unresolvable_base_commit_returns_empty_prerequisites_without_crashing(self):
+        # Covers both pytest repos and unittest repos (where detect_framework inspects `git ls-tree base`).
+        ut_project = Project(
+            {
+                "app.py": "def val():\n    return 1\n",
+                "tests/test_app.py": (
+                    "import unittest\nfrom app import val\n\n"
+                    "class T(unittest.TestCase):\n"
+                    "    def test_val(self):\n"
+                    "        self.assertEqual(1, val())\n"
+                ),
+            }
+        )
+        self.addCleanup(ut_project.close)
+        bad_base = "deadbeef" * 5
+        ut_body = self._plan_body(affected=("app.py", "tests/test_app.py"))
+        ut_body["acceptance_criteria"][0]["verification_method"] = "test: test_val"
+
+        self.assertEqual([], plan_test_suite.missing_suite_prerequisites(ut_project.root, None, base=bad_base))
+        ut_state = {
+            "task": "Update app",
+            "task_id": "task-4624-bad-base-ut",
+            "version": 3,
+            "workspace": str(ut_project.root),
+            "base_commit": bad_base,
+            "status": "RUNNING",
+            "settings": {},
+            "answers": {},
+            "user_events": [],
+            "brief_feedback": [],
+        }
+        self.assertEqual([], plan_test_suite.environment_prerequisites(ut_state, ut_body))
+        lifecycle.install_draft(ut_state, ut_body, origin="planner_draft")
+        self.assertEqual("RESOLVER_PENDING", ut_state["status"], ut_state)
+
+        project = Project(self._humanize_files())
+        self.addCleanup(project.close)
+        valid_base = self._git_head(project.root)
+        cmd = f"{sys.executable} -m pytest -q"
+
+        self.assertEqual([], plan_test_suite.missing_suite_prerequisites(project.root, None, base=bad_base))
+        self.assertEqual([], plan_test_suite.missing_suite_prerequisites(project.root, cmd, base=bad_base))
+
+        # The same repo with a resolvable base_commit still detects missing prerequisites.
+        valid_state = {
+            "task": "Add superscript map to intword",
+            "workspace": str(project.root),
+            "base_commit": valid_base,
+            "settings": {"regression": {"test_command": cmd}},
+        }
+        self.assertIn(
+            "fake_freezegun_4624",
+            {row["prerequisite"] for row in plan_test_suite.environment_prerequisites(valid_state)},
+        )
