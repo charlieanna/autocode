@@ -25,6 +25,7 @@ try:
     from . import autocode_builder_policy as builder_policy
     from . import autocode_changed_code_rework as changed_code_rework
     from . import autocode_completion_continuity as completion_continuity
+    from . import autocode_failure_classification as failure_classification
     from . import autocode_findings as findings_ledger
     from . import autocode_goal_lifecycle as lifecycle
     from . import autocode_names as names
@@ -44,6 +45,7 @@ except ImportError:
     import autocode_builder_policy as builder_policy
     import autocode_changed_code_rework as changed_code_rework
     import autocode_completion_continuity as completion_continuity
+    import autocode_failure_classification as failure_classification
     import autocode_findings as findings_ledger
     import autocode_goal_lifecycle as lifecycle
     import autocode_names as names
@@ -245,6 +247,16 @@ def resolver_builder_failure(runtime, state: RunState, value, record, workspace,
             )
             evidence["checks"] = builder_failure.check_facts(checked, accepted, workspace, read_events=support.events)
             evidence["checks_verified"] = True
+            review_findings = failure_classification.blocking_review_findings(
+                request.get("review"),
+                validation,
+                ledger=state.get("findings_ledger"),
+                request=request,
+                record=original,
+            )
+            if review_findings:
+                evidence["review_findings"] = review_findings
+                evidence["review_findings_verified"] = True
     action = route(state, evidence, value["diagnosis"], completed_record=record)
     pending = state.get("pending_builder_failure") or state.get("stuck_investigation")
     if action == "investigate" and pending:

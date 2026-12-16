@@ -1691,7 +1691,8 @@ def _exhausted_builder(state: RunState, request, packet):
         return
     # This locked preview must never turn an ambiguous source proposal into an
     # execution failure or launch an Investigator. Only sealed independent FAIL
-    # evidence can prove an already exhausted execution lane here.
+    # evidence or verified blocking REWORK findings with passing checks can
+    # prove an already exhausted execution lane here.
     validation = packet.get("validation") or {}
     binding = packet.get("binding") or {}
     try:
@@ -1700,16 +1701,41 @@ def _exhausted_builder(state: RunState, request, packet):
         import autocode_failure_classification as classification
     if (
         request.get("provenance") == "source_report_not_accepted_review"
-        or validation.get("verdict") != "FAIL"
+        or validation.get("verdict") not in ("PASS", "FAIL")
         or any(validation.get(key) != binding.get(key) for key in ("task_id", "source_revision", "contract_hash"))
         or not any(
             row.get("stage") == "tester" and not row.get("rejected") and row.get("output") == validation.get("output")
             for row in packet.get("prior_attempts", [])
         )
-        or not any(
-            type(check.get("exit_code")) is int and check["exit_code"] > 0 for check in validation.get("checks", [])
-        )
     ):
+        return
+    source_record = next(
+        (
+            row
+            for row in reversed([*packet.get("prior_attempts", []), *(state.get("stages") or ())])
+            if isinstance(row, dict) and row.get("output") == request["source_output"]
+        ),
+        {},
+    )
+    ledger = (
+        packet["findings"] if "findings" in packet and packet["findings"] is not None else state.get("findings_ledger")
+    )
+    review_findings = (
+        classification.blocking_review_findings(
+            packet.get("current_error"),
+            validation,
+            ledger=ledger,
+            request=request,
+            record=source_record,
+        )
+        if bool(binding.get("source_revision"))
+        and source_record.get("source_revision") == binding.get("source_revision")
+        else []
+    )
+    has_failed_check = validation.get("verdict") == "FAIL" and any(
+        type(check.get("exit_code")) is int and check["exit_code"] > 0 for check in validation.get("checks", [])
+    )
+    if not has_failed_check and not (validation.get("checks") and review_findings):
         return
     row: dict = next(
         (
@@ -1757,12 +1783,11 @@ def _exhausted_builder(state: RunState, request, packet):
     facts = builder_failure.check_facts(verified_checks, accepted, state["workspace"], read_events=support.events)
     classification_value = classification.classify(
         {
-            "record": next(
-                (row for row in packet.get("prior_attempts", []) if row.get("output") == request["source_output"]), {}
-            ),
+            "record": source_record,
             # A stalled-approach checkpoint cannot renew spent execution authority.
             "checks": facts,
             "checks_verified": True,
+            **({"review_findings": review_findings, "review_findings_verified": True} if review_findings else {}),
         }
     )
     if classification_value != "execution":

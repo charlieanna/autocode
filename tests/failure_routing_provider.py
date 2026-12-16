@@ -155,6 +155,39 @@ def main():
         print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 10}}), flush=True)
         return
     sys.stdin = io.StringIO(prompt)
+    scope_spec_path = os.environ.get("FAILURE_ROUTING_SCOPE_EXCLUSION_SPEC")
+    scope_spec = json.loads(Path(scope_spec_path).read_text()) if scope_spec_path else None
+    if scope_spec and data["stage"] == "builder":
+        builder_calls = sum(
+            row["event"] == "call" and row["stage"] == "builder"
+            for row in (json.loads(line) for line in log.read_text().splitlines())
+        )
+        if builder_calls >= 2:
+            preserve_path = scope_spec.get("preserve_file")
+            if preserve_path:
+                record(
+                    "candidate_check",
+                    path=preserve_path,
+                    content=Path(preserve_path).read_text() if Path(preserve_path).is_file() else None,
+                    open_findings=data.get("open_findings") or [],
+                    repair_plan=data.get("repair_plan"),
+                )
+            spec = json.loads(Path(os.environ["BUILD_AUDIT_SPEC"]).read_text())
+            if scope_spec.get("repair_mode") == "bad":
+                bad_file = scope_spec["violating_file"]
+                comment = scope_spec.get("bad_comment_prefix", "//") + f" bad repair attempt {builder_calls}\n"
+                spec["payloads"]["M1"] = {bad_file: Path(bad_file).read_text() + comment}
+            else:
+                spec["payloads"]["M1"] = dict(scope_spec["repaired_payloads"])
+            candidate_spec = log.parent / (f"scope-repair-{builder_calls}-{os.getpid()}.json")
+            candidate_spec.write_text(json.dumps(spec))
+            os.environ["BUILD_AUDIT_SPEC"] = str(candidate_spec)
+    elif scope_spec and data["stage"] == "tester" and scope_spec.get("repaired_payloads"):
+        spec = json.loads(Path(os.environ["BUILD_AUDIT_SPEC"]).read_text())
+        spec["payloads"]["M1_repaired"] = dict(scope_spec["repaired_payloads"])
+        tester_spec = log.parent / (f"scope-tester-{os.getpid()}.json")
+        tester_spec.write_text(json.dumps(spec))
+        os.environ["BUILD_AUDIT_SPEC"] = str(tester_spec)
     correcting = os.environ.get("FAILURE_ROUTING_REWORK") == "correct"
     corrected_objective = "Correct original goal: CLI prints hello instead of goodbye"
     corrected_check = (
@@ -182,6 +215,92 @@ def main():
         candidate_spec.write_text(json.dumps(spec))
         os.environ["BUILD_AUDIT_SPEC"] = str(candidate_spec)
     original()
+    if scope_spec and data["stage"] in ("review_completion", "resolve"):
+        output = Path(sys.argv[sys.argv.index("-o") + 1])
+        result = json.loads(output.read_text())
+        violating = Path(scope_spec["violating_file"])
+        present = violating.is_file() and scope_spec["violation_marker"] in violating.read_text()
+        open_ids = [row["id"] for row in data.get("open_findings") or [] if isinstance(row, dict) and row.get("id")]
+        criteria_ids = [
+            row["id"] for row in (data.get("goal_contract") or {}).get("body", {}).get("acceptance_criteria") or []
+        ]
+        if data["stage"] == "review_completion":
+            if present:
+                if scope_spec.get("block_as_goal_change"):
+                    result.update(
+                        status="BLOCKED",
+                        blocker=scope_spec["block_reason"],
+                        user_request=dict(
+                            kind="goal_change",
+                            discovered=scope_spec["finding"],
+                            impact=scope_spec["block_reason"],
+                            decision_needed="Approve expanding scope or revert the unapproved product change?",
+                            options=["Keep approved scope and revert", "Expand the approved scope"],
+                            proposed_delta="",
+                        ),
+                    )
+                else:
+                    reemit = not (open_ids and scope_spec.get("keep_open_ledger_only"))
+                    result.update(
+                        status="REWORK",
+                        next_objective=scope_spec["rework_objective"],
+                        affected_paths=scope_spec.get("rework_paths") or result["affected_paths"],
+                        findings=(
+                            [
+                                dict(
+                                    id="",
+                                    severity="high",
+                                    blocking=True,
+                                    finding=scope_spec["finding"],
+                                    evidence=scope_spec["finding_evidence"],
+                                )
+                            ]
+                            if reemit
+                            else []
+                        ),
+                        finding_dispositions=[],
+                        evidence=[scope_spec["finding_evidence"]],
+                        next_task=dict(
+                            kind="implement",
+                            milestone_id="M1",
+                            requirements=[scope_spec["rework_requirement"]],
+                            acceptance_criteria=criteria_ids,
+                            validation_plan=[scope_spec["validation_command"]],
+                            findings=open_ids if not reemit else [],
+                        ),
+                    )
+                record("scope_review_rejection", report=result)
+                output.write_text(json.dumps(result))
+            elif open_ids:
+                result["finding_dispositions"] = [
+                    dict(
+                        id=fid,
+                        disposition="resolved",
+                        evidence=f"Verified {scope_spec['violating_file']} no longer contains disallowed declarations",
+                    )
+                    for fid in open_ids
+                ]
+                record("scope_review_resolved", report=result)
+                output.write_text(json.dumps(result))
+        elif data["stage"] == "resolve":
+            result.update(
+                status="REWORK",
+                diagnosis=scope_spec["resolver_diagnosis"],
+                next_objective=scope_spec["rework_objective"],
+                affected_paths=scope_spec.get("rework_paths") or result["affected_paths"],
+                recovery_change=None,
+                evidence=[data["resolution_request"]["source_output"]],
+                next_task=dict(
+                    kind="implement",
+                    milestone_id="M1",
+                    requirements=[scope_spec["rework_requirement"]],
+                    acceptance_criteria=criteria_ids,
+                    validation_plan=[scope_spec["validation_command"]],
+                    findings=open_ids,
+                ),
+            )
+            record("scope_resolver_rework", report=result)
+            output.write_text(json.dumps(result))
     if retained_rework:
         # Opted-in provider responses only: never read or alter runner state.
         output = Path(sys.argv[sys.argv.index("-o") + 1])

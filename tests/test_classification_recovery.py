@@ -2,6 +2,7 @@
 
 import copy
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,7 @@ import autocode_classification_recovery as recovery
 import autocode_run_view as run_view
 import autocode_stuck_job as stuck
 
+from tests import test_build_blackbox as build_fixture
 from tests import test_failure_routing_cli as routing_fixture
 
 
@@ -1081,6 +1083,414 @@ class ClassificationOfferTests(unittest.TestCase):
         state["stop_reason"] = "Failure\n(The Investigator could not finish: provider setup failed)"
         self.assertEqual({"kind": "continue", "action": "--resume-paused"}, run_view.needs(state))
         self.assertEqual("lost_request", recovery.pending(state)["cause"])
+
+
+GO_MOD = "module example.com/chiwalk\n\ngo 1.21\n"
+GO_TREE_BUGGY = """package chiwalk
+
+type Node struct {
+\tPattern  string
+\tHidden   bool
+\tChildren []*Node
+}
+
+func Walk(root *Node, fn func(pattern string)) {
+\tif root == nil {
+\t\treturn
+\t}
+\tif root.Pattern != "" {
+\t\tfn(root.Pattern)
+\t}
+\tfor _, child := range root.Children {
+\t\tif child.Hidden {
+\t\t\tcontinue
+\t\t}
+\t\tWalk(child, fn)
+\t}
+}
+"""
+GO_TREE_FIXED = """package chiwalk
+
+type Node struct {
+\tPattern  string
+\tHidden   bool
+\tChildren []*Node
+}
+
+func Walk(root *Node, fn func(pattern string)) {
+\tif root == nil {
+\t\treturn
+\t}
+\tif root.Pattern != "" {
+\t\tfn(root.Pattern)
+\t}
+\tfor _, child := range root.Children {
+\t\tWalk(child, fn)
+\t}
+}
+"""
+GO_TEST_BASE = """package chiwalk
+
+import "testing"
+
+func TestWalkVisibleRoute(t *testing.T) {
+\troot := &Node{Children: []*Node{{Pattern: "/visible"}}}
+\tvar got []string
+\tWalk(root, func(p string) { got = append(got, p) })
+\tif len(got) != 1 || got[0] != "/visible" {
+\t\tt.Fatalf("got %v, want [/visible]", got)
+\t}
+}
+"""
+GO_TEST_WITH_HELPERS = """package chiwalk
+
+import "testing"
+
+func helperNode(p string, children ...*Node) *Node { return &Node{Pattern: p, Children: children} }
+func helperHidden(p string, children ...*Node) *Node {
+\treturn &Node{Pattern: p, Hidden: true, Children: children}
+}
+func helperRoot(children ...*Node) *Node { return &Node{Children: children} }
+func helperCollect(root *Node) []string {
+\tvar got []string
+\tWalk(root, func(p string) { got = append(got, p) })
+\treturn got
+}
+func helperAssertHas(t *testing.T, got []string, want string) {
+\tt.Helper()
+\tfor _, item := range got {
+\t\tif item == want {
+\t\t\treturn
+\t\t}
+\t}
+\tt.Fatalf("missing %q in %v", want, got)
+}
+
+func TestWalkVisibleRoute(t *testing.T) {
+\troot := &Node{Children: []*Node{{Pattern: "/visible"}}}
+\tvar got []string
+\tWalk(root, func(p string) { got = append(got, p) })
+\tif len(got) != 1 || got[0] != "/visible" {
+\t\tt.Fatalf("got %v, want [/visible]", got)
+\t}
+}
+
+func TestWalkHiddenRoute(t *testing.T) {
+\troot := helperRoot(helperHidden("/hidden"))
+\tgot := helperCollect(root)
+\thelperAssertHas(t, got, "/hidden")
+}
+
+func TestWalkNestedHiddenRoute(t *testing.T) {
+\troot := helperRoot(helperHidden("", helperNode("/nested")))
+\tgot := helperCollect(root)
+\thelperAssertHas(t, got, "/nested")
+}
+"""
+GO_TEST_CLEAN = """package chiwalk
+
+import "testing"
+
+func TestWalkVisibleRoute(t *testing.T) {
+\troot := &Node{Children: []*Node{{Pattern: "/visible"}}}
+\tvar got []string
+\tWalk(root, func(p string) { got = append(got, p) })
+\tif len(got) != 1 || got[0] != "/visible" {
+\t\tt.Fatalf("got %v, want [/visible]", got)
+\t}
+}
+
+func TestWalkHiddenRoute(t *testing.T) {
+\troot := &Node{Children: []*Node{{Pattern: "/hidden", Hidden: true}}}
+\tvar got []string
+\tWalk(root, func(p string) { got = append(got, p) })
+\tif len(got) != 1 || got[0] != "/hidden" {
+\t\tt.Fatalf("got %v, want [/hidden]", got)
+\t}
+}
+
+func TestWalkNestedHiddenRoute(t *testing.T) {
+\troot := &Node{Children: []*Node{{Hidden: true, Children: []*Node{{Pattern: "/nested"}}}}}
+\tvar got []string
+\tWalk(root, func(p string) { got = append(got, p) })
+\tif len(got) != 1 || got[0] != "/nested" {
+\t\tt.Fatalf("got %v, want [/nested]", got)
+\t}
+}
+"""
+PY_ROUTER_BUGGY = """def walk(node):
+    if node is None:
+        return []
+    found = [node["pattern"]] if node.get("pattern") else []
+    for child in node.get("children", ()):
+        if child.get("hidden"):
+            continue
+        found.extend(walk(child))
+    return found
+"""
+PY_ROUTER_WITH_FLAG = """import os
+
+
+def walk(node):
+    if node is None or os.environ.get("DEBUG_WALK") == "skip":
+        return []
+    found = [node["pattern"]] if node.get("pattern") else []
+    for child in node.get("children", ()):
+        found.extend(walk(child))
+    return found
+"""
+PY_ROUTER_CLEAN = """def walk(node):
+    if node is None:
+        return []
+    found = [node["pattern"]] if node.get("pattern") else []
+    for child in node.get("children", ()):
+        found.extend(walk(child))
+    return found
+"""
+PY_ROUTER_TEST_BASE = """import unittest
+from router import walk
+
+
+class RouterTests(unittest.TestCase):
+    def test_walk_visible(self):
+        self.assertEqual(["/visible"], walk({"children": [{"pattern": "/visible"}]}))
+"""
+PY_ROUTER_TEST_FIXED = """import unittest
+from router import walk
+
+
+class RouterTests(unittest.TestCase):
+    def test_walk_visible(self):
+        self.assertEqual(["/visible"], walk({"children": [{"pattern": "/visible"}]}))
+
+    def test_walk_hidden(self):
+        self.assertEqual(["/hidden"], walk({"children": [{"pattern": "/hidden", "hidden": True}]}))
+"""
+
+
+class ScopeExclusionReworkCLI(unittest.TestCase):
+    """#4628: repairable scope-exclusion REWORK on passing checks routes to bounded Builder rework."""
+
+    command = routing_fixture.FailureRoutingCLI.command
+    setUp = routing_fixture.FailureRoutingCLI.setUp
+    call = routing_fixture.FailureRoutingCLI.call
+    status = routing_fixture.FailureRoutingCLI.status
+    trace = routing_fixture.FailureRoutingCLI.trace
+    call_order = routing_fixture.FailureRoutingCLI.call_order
+    approve = routing_fixture.FailureRoutingCLI.approve
+    drive = routing_fixture.FailureRoutingCLI.drive
+
+    def _commit_files(self, files):
+        for name, content in files.items():
+            path = self.project / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+        subprocess.run(["git", "add", *files], cwd=self.project, check=True, capture_output=True)
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=f@example.test",
+                "commit",
+                "-qm",
+                "Seed base repo",
+            ],
+            cwd=self.project,
+            check=True,
+            capture_output=True,
+        )
+
+    def _seed_go_chi_walk(
+        self,
+        *,
+        repair_mode="clean",
+        extra_payload=None,
+        block_as_goal_change=False,
+        planner_extra=(),
+        keep_open_ledger_only=False,
+    ):
+        self._commit_files({"go.mod": GO_MOD, "tree.go": GO_TREE_BUGGY, "tree_test.go": GO_TEST_BASE})
+        payloads = {"tree.go": GO_TREE_FIXED, "tree_test.go": GO_TEST_WITH_HELPERS, **(extra_payload or {})}
+
+        def go_test_check(pattern=None, require=None):
+            argv = ["go", "test", "-v", *(["-run", pattern] if pattern else []), "./..."]
+            extra = f"; assert {require!r} in r.stdout" if require else ""
+            return f"import subprocess; r=subprocess.run({argv!r},capture_output=True,text=True,check=True){extra}"
+
+        all_check = go_test_check(require="--- PASS: TestWalkHiddenRoute")
+        criterion_checks = {
+            "C1": go_test_check("TestWalkVisibleRoute", "--- PASS: TestWalkVisibleRoute"),
+            "C2": go_test_check("TestWalkHiddenRoute", "--- PASS: TestWalkHiddenRoute"),
+            "C3": go_test_check("TestWalkNestedHiddenRoute", "--- PASS: TestWalkNestedHiddenRoute"),
+            "C4": all_check,
+        }
+        spec = build_fixture.plan(
+            [([], "Fix Walk in tree.go so hidden routes are visited", ["tree.go", "tree_test.go"])],
+            {"M1": payloads},
+            {"M1": all_check},
+            "Fix Walk in tree.go so hidden routes are visited without adding disallowed test helpers",
+        )
+        spec["complete_product"] = True
+        spec["criterion_checks"] = criterion_checks
+        spec["contract"]["scope_exclusions"] = ["No new package-level test helper functions"]
+        spec["contract"]["acceptance_criteria"] = [
+            dict(id=cid, criterion=f"Walk check {cid} passes", verification_method=cmd, human_review=False)
+            for cid, cmd in criterion_checks.items()
+        ]
+        spec["contract"]["milestones"][0]["acceptance_criteria"] = list(criterion_checks)
+        spec["contract"]["deliverables"] = ["tree.go", "tree_test.go"]
+        self.approve(spec, planner_extra=planner_extra)
+        scope_spec = {
+            "violating_file": "tree_test.go",
+            "violation_marker": "func helperNode(",
+            "preserve_file": "tree.go",
+            "repair_mode": repair_mode,
+            "keep_open_ledger_only": keep_open_ledger_only,
+            "block_as_goal_change": block_as_goal_change,
+            "block_reason": "Unapproved product API change outside approved scope_exclusions",
+            "repaired_payloads": {"tree_test.go": GO_TEST_CLEAN},
+            "finding": "tree_test.go:5 adds 5 package-level test helpers violating scope_exclusions (No new package-level test helper functions)",
+            "finding_evidence": "tree_test.go defines helperNode, helperHidden, helperRoot, helperCollect, helperAssertHas",
+            "rework_objective": "Remove the 5 package-level test helpers in tree_test.go and keep tree.go intact",
+            "rework_requirement": "Inline test setup in tree_test.go without package-level helper functions while preserving tree.go",
+            "rework_paths": ["tree_test.go"],
+            "validation_command": all_check,
+            "resolver_diagnosis": "tree_test.go adds 5 package-level test helpers that violate approved scope_exclusions; inline them while keeping the tree.go fix intact.",
+            "bad_comment_prefix": "//",
+        }
+        spec_file = self.root / "scope-exclusion-spec.json"
+        spec_file.write_text(json.dumps(scope_spec))
+        self.env.update(
+            FAILURE_ROUTING_SCOPE_EXCLUSION_SPEC=str(spec_file),
+            # If the buggy base erroneously routes this to investigate_stuck, fail visibly at PAUSED_BUILDER_CLASSIFICATION.
+            FAILURE_ROUTING_DIAGNOSIS="stale",
+        )
+
+    @unittest.skipIf(shutil.which("go") is None, "go toolchain unavailable")
+    def test_go_chi_walk_disallowed_test_helpers_route_to_bounded_rework_and_deliver(self):
+        self._seed_go_chi_walk(repair_mode="clean")
+        self.drive(codes=(0,))
+        completed = self.status()
+        self.assertEqual("TASK_COMPLETE", completed["status"], completed["view"].get("stop_reason"))
+        self.assertTrue(completed["completion_current"])
+        self.assertEqual(self.approved_token, completed["contract_token"])
+        self.assertEqual([], self.trace("investigate_stuck"))
+        self.assertEqual(2, len(self.trace("builder")))
+        self.assertEqual(2, len(self.trace("tester")))
+        self.assertEqual(2, len(self.trace("review_completion")))
+        self.assertEqual(1, len(self.trace("resolve")))
+        checks = self.trace("builder", "candidate_check")
+        self.assertEqual(1, len(checks))
+        self.assertEqual(GO_TREE_FIXED, checks[0]["content"], "Builder 2 must receive the preserved tree.go fix")
+        self.assertTrue(
+            any("scope_exclusions" in row.get("finding", "") for row in checks[0]["open_findings"]),
+            checks[0]["open_findings"],
+        )
+        self.assertIn("tree_test.go", (checks[0].get("repair_plan") or {}).get("diagnosis", ""))
+        self.assertEqual(GO_TREE_FIXED, (self.project / "tree.go").read_text())
+        self.assertNotIn("func helper", (self.project / "tree_test.go").read_text())
+        go_test = subprocess.run(["go", "test", "-v", "./..."], cwd=self.project, capture_output=True, text=True)
+        self.assertEqual(0, go_test.returncode, go_test.stdout + go_test.stderr)
+        self.assertIn("TestWalkHiddenRoute", go_test.stdout)
+        self.assertIn("TestWalkNestedHiddenRoute", go_test.stdout)
+
+    def test_python_excluded_debug_flag_routes_to_bounded_rework_and_delivers(self):
+        self._commit_files({"router.py": PY_ROUTER_BUGGY, "test_router.py": PY_ROUTER_TEST_BASE})
+        py_check = (
+            "import subprocess, sys; from router import walk; "
+            "assert walk({'children': [{'pattern': '/hidden', 'hidden': True}]}) == ['/hidden']; "
+            "subprocess.run([sys.executable, '-m', 'unittest', 'discover', '-q'], check=True)"
+        )
+        spec = build_fixture.plan(
+            [([], "Fix walk in router.py so hidden nodes are visited", ["router.py", "test_router.py"])],
+            {"M1": {"router.py": PY_ROUTER_WITH_FLAG, "test_router.py": PY_ROUTER_TEST_FIXED}},
+            {"M1": py_check},
+            "Fix walk in router.py without adding disallowed debug flags",
+        )
+        spec["complete_product"] = True
+        spec["contract"]["scope_exclusions"] = ["No new debug environment flags or DEBUG_WALK overrides"]
+        self.approve(spec)
+        scope_spec = {
+            "violating_file": "router.py",
+            "violation_marker": "DEBUG_WALK",
+            "preserve_file": "test_router.py",
+            "repair_mode": "clean",
+            "repaired_payloads": {"router.py": PY_ROUTER_CLEAN},
+            "finding": "router.py:5 adds disallowed DEBUG_WALK env flag violating scope_exclusions",
+            "finding_evidence": "router.py reads os.environ.get('DEBUG_WALK')",
+            "rework_objective": "Remove disallowed DEBUG_WALK env flag in router.py while keeping walk fix",
+            "rework_requirement": "Remove DEBUG_WALK from router.py and keep hidden-node traversal fixed",
+            "rework_paths": ["router.py"],
+            "validation_command": py_check,
+            "resolver_diagnosis": "router.py adds DEBUG_WALK violating scope_exclusions; remove it while preserving the walk fix.",
+            "bad_comment_prefix": "#",
+        }
+        spec_file = self.root / "py-scope-spec.json"
+        spec_file.write_text(json.dumps(scope_spec))
+        self.env.update(
+            FAILURE_ROUTING_SCOPE_EXCLUSION_SPEC=str(spec_file),
+            FAILURE_ROUTING_DIAGNOSIS="stale",
+        )
+        self.drive(codes=(0,))
+        completed = self.status()
+        self.assertEqual("TASK_COMPLETE", completed["status"], completed["view"].get("stop_reason"))
+        self.assertTrue(completed["completion_current"])
+        self.assertEqual(self.approved_token, completed["contract_token"])
+        self.assertEqual([], self.trace("investigate_stuck"))
+        self.assertEqual(2, len(self.trace("builder")))
+        self.assertEqual(2, len(self.trace("tester")))
+        self.assertEqual(2, len(self.trace("review_completion")))
+        self.assertNotIn("DEBUG_WALK", (self.project / "router.py").read_text())
+        self.assertEqual(PY_ROUTER_TEST_FIXED, (self.project / "test_router.py").read_text())
+
+    @unittest.skipIf(shutil.which("go") is None, "go toolchain unavailable")
+    def test_repeated_bad_scope_exclusion_repair_exhausts_allowance_without_classification_pause(self):
+        self._seed_go_chi_walk(
+            repair_mode="bad",
+            keep_open_ledger_only=True,
+            planner_extra=["--pin-model-role", "builder"],
+        )
+        self.drive(codes=(2,))
+        stopped = self.status()
+        view = stopped["view"]
+        self.assertEqual("PAUSED_INTERVENTION", stopped["status"], view.get("stop_reason"))
+        self.assertFalse(view["done"])
+        self.assertIsNone(view["needs"])
+        self.assertIsNone(view["next_command"])
+        outcome = view["recovery"]["outcome"]
+        self.assertEqual("could_not_finish", outcome["result"])
+        self.assertIn("Implementation remains blocked", outcome["reason"])
+        self.assertEqual([], self.trace("investigate_stuck"))
+        self.assertEqual(2, len(self.trace("builder")))
+        self.assertEqual(1, len(self.trace("resolve")), "Exhausted Builder lane must stop before a second Resolver")
+        before = self.call_order()
+        self.drive("--resume-paused", codes=(2,))
+        self.assertEqual(before, self.call_order())
+
+    @unittest.skipIf(shutil.which("go") is None, "go toolchain unavailable")
+    def test_unapproved_product_change_still_blocks_without_silent_approval(self):
+        # Subcase 1: Reviewer marks an unapproved product change BLOCKED (goal_change) -> waits for user, never reworks.
+        self._seed_go_chi_walk(repair_mode="clean", block_as_goal_change=True)
+        self.drive(codes=(2,))
+        blocked = self.status()
+        self.assertEqual("WAITING_FOR_USER", blocked["status"])
+        self.assertEqual("goal_change", (blocked.get("user_request") or {}).get("kind"))
+        self.assertEqual(1, len(self.trace("builder")))
+        self.assertEqual([], self.trace("resolve"))
+
+    @unittest.skipIf(shutil.which("go") is None, "go toolchain unavailable")
+    def test_unapproved_out_of_scope_product_file_edit_still_blocks_at_assignment_boundary(self):
+        # Subcase 2: Builder edits an unapproved product file outside affected_paths -> refused, never silently delivered.
+        self._seed_go_chi_walk(
+            repair_mode="clean",
+            extra_payload={"mux.go": "package chiwalk\n\nfunc Unapproved() {}\n"},
+        )
+        self.drive(codes=(2,))
+        stopped = self.status()
+        self.assertNotEqual("TASK_COMPLETE", stopped["status"])
+        self.assertFalse((self.project / "mux.go").exists(), "Unapproved out-of-scope product file must be removed")
 
 
 if __name__ == "__main__":
