@@ -4,6 +4,7 @@ import copy
 import json
 import sys
 import unittest
+from unittest import mock
 
 import autocode as runner
 import autocode_checkpoint_shape as checkpoint_shape
@@ -377,13 +378,19 @@ class WorkflowTests(unittest.TestCase):
             checks=[],
             checks_run=[],
             criterion_results=[{"id": "C1", "status": "NOT_VERIFIED", "evidence_refs": []}],
-            end_to_end_result={"status": "NOT_VERIFIED", "summary": "Blocked pending user decision", "evidence_refs": []},
+            end_to_end_result={
+                "status": "NOT_VERIFIED",
+                "summary": "Blocked pending user decision",
+                "evidence_refs": [],
+            },
             user_request=req,
         )
         checkpoint["decision"].update(
             status="BLOCKED",
             blocker="Need user decision",
-            acceptance_criteria=[{**c, "status": "blocked", "evidence": "Waiting on user"} for c in self.state["acceptance_criteria"]],
+            acceptance_criteria=[
+                {**c, "status": "blocked", "evidence": "Waiting on user"} for c in self.state["acceptance_criteria"]
+            ],
             user_request=req,
         )
         self.apply(checkpoint)
@@ -558,7 +565,7 @@ class WorkflowTests(unittest.TestCase):
             ),
         }
         self.state["next_stage"] = "builder"
-        with unittest.mock.patch.object(operational_settle, "settle", return_value=True):
+        with mock.patch.object(operational_settle, "settle", return_value=True):
             lifecycle.wait_for_user(
                 self.state, timeout_req, origin={"stage": "review_completion"}, next_stage="review_checkpoint"
             )
