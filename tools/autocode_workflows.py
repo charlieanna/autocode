@@ -482,7 +482,8 @@ def _unpinned_design_critique(state: RunState) -> bool:
     previous: dict = {}
     if turns and isinstance(turns[-1], dict):
         turn = turns[-1]
-        previous = turn.get("previous") if isinstance(turn.get("previous"), dict) else {}
+        raw_previous = turn.get("previous")
+        previous = raw_previous if isinstance(raw_previous, dict) else {}
         texts = [str(turn.get("say") or "")]
         event_id = turn.get("event_id")
         start_fb = next((i + 1 for i, row in enumerate(feedback) if row.get("id") == event_id), len(feedback))
