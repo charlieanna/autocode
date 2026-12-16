@@ -196,7 +196,11 @@ def select(paths: list[str], *, full: bool = False) -> dict[str, bool]:
                 selected[job] = True
         if path.startswith(NATIVE_CHECKS):
             selected["macos"] = True
-        if path.startswith(CONTAINED_FLOW_DATA) or (path.endswith(".py") and path in contained_flow_files()):
+        if (
+            path == "tools/ci_apt_update.py"
+            or path.startswith(CONTAINED_FLOW_DATA)
+            or (path.endswith(".py") and path in contained_flow_files())
+        ):
             selected["linux"] = True
         if (
             path.startswith("tools/")
