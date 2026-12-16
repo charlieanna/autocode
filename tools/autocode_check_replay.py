@@ -71,6 +71,7 @@ try:
     from . import autocode_source_binding as source_binding
     from . import autocode_test_quality as test_quality
     from . import autocode_util as util
+    from . import autocode_verification_commands as verification_commands
     from . import autocode_verification_plan as verification_plan
     from . import autocode_verification_schedule as schedule
     from . import autocode_worktree_inventory as worktree_inventory
@@ -87,6 +88,7 @@ except ImportError:
     import autocode_source_binding as source_binding
     import autocode_test_quality as test_quality
     import autocode_util as util
+    import autocode_verification_commands as verification_commands
     import autocode_verification_plan as verification_plan
     import autocode_verification_schedule as schedule
     import autocode_worktree_inventory as worktree_inventory
@@ -693,6 +695,8 @@ def replay(
         is_suite_or_compile = (
             verification_plan.command_kind(state, first_cmd, progressive_context=progressive_context) != "command"
             or schedule.collection_kind(first_cmd) is not None
+            or verification_commands.command_framework(first_cmd) is not None
+            or first_failed.get("results") is not None
         )
         should_diagnose = (
             not is_suite_or_compile

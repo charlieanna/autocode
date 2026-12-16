@@ -504,8 +504,8 @@ def _excludes_git_on_files(tree: ast.AST, dirs_vars: set[str], root_vars: set[st
             ):
                 return True
         elif isinstance(node, ast.If):
-            skip_body = len(node.body) == 1 and isinstance(node.body[0], ast.Continue)
-            skip_else = len(node.orelse) == 1 and isinstance(node.orelse[0], ast.Continue)
+            skip_body = bool(node.body) and isinstance(node.body[-1], ast.Continue)
+            skip_else = bool(node.orelse) and isinstance(node.orelse[-1], ast.Continue)
             if skip_body and not node.orelse:
                 if _expr_excludes_git(node.test, keep=False, dirs_vars=dirs_vars, root_vars=root_vars):
                     return True

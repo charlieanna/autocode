@@ -419,6 +419,21 @@ class PlanningAndPlanReviewTests(unittest.TestCase):
                 [
                     sys.executable,
                     "-c",
+                    "import os; files = []; skipped = 0\n"
+                    "for root, dirs, fnames in os.walk('.'):\n"
+                    "    dirs[:] = [d for d in dirs if d not in ('.git', '.autocode')]\n"
+                    "    for f in fnames:\n"
+                    "        if f == '.git':\n"
+                    "            skipped += 1\n"
+                    "            continue\n"
+                    "        files.append(f)\n"
+                    "assert files",
+                ]
+            ),
+            shlex.join(
+                [
+                    sys.executable,
+                    "-c",
                     "from pathlib import Path; "
                     "found = [p.as_posix() for p in Path('.').rglob('*') if p.is_file() and '.git' not in p.parts]; "
                     "assert found == ['architecture/components.json']",
@@ -659,7 +674,7 @@ class ApprovedPlanRecoveryTests(unittest.TestCase):
         self.run_dir = self.root / "run"
         self.run_dir.mkdir()
 
-    def approved_state(self, command: str) -> dict:
+    def approved_state(self, command: str, *, extra_criteria: list[dict] | None = None) -> dict:
         method = f"Run `{command}` and confirm it exits 0."
         state = {
             "version": 3,
@@ -687,8 +702,14 @@ class ApprovedPlanRecoveryTests(unittest.TestCase):
                 },
             },
         }
+        initial_body = design_contract(method, command)
+        if extra_criteria:
+            for row in extra_criteria:
+                initial_body["acceptance_criteria"].append(dict(row))
+                initial_body["milestones"][0]["acceptance_criteria"].append(row["id"])
+                initial_body["initial_task"]["acceptance_criteria"].append(row["id"])
         with patch.object(plan, "refuse_new_plan"):
-            lifecycle.install_draft(state, design_contract(method, command), origin="planner_draft", queue_human=False)
+            lifecycle.install_draft(state, initial_body, origin="planner_draft", queue_human=False)
         contract = state["goal_contract"]
         token = goals.token(contract)
         approval = {
@@ -745,6 +766,88 @@ class ApprovedPlanRecoveryTests(unittest.TestCase):
         lifecycle.install_draft(state, fixed_body, origin="planner_draft", queue_human=False)
         self.assertEqual("draft", state["goal_contract"]["approval_status"])
         self.assertEqual(2, state["goal_contract"]["revision"])
+
+    def test_reopened_revision_1_refuses_silently_rewording_approved_unrelated_criterion(self):
+        # Approved Revision 1 (contract_history == []) with C1 (unsafe os.walk) and C2 (approved criterion citing sources).
+        c2_sources = [{"source_id": "task:0", "quote": "Design two services"}]
+        c2_orig = {
+            "id": "C2",
+            "criterion": "Include click_event.schema.json with required code field.",
+            "verification_method": 'Run `python3 -c \'import json; d=json.load(open("architecture/contracts/click_event.schema.json")); assert "code" in d["required"]\'` and confirm exit 0.',
+            "human_review": False,
+            "sources": c2_sources,
+        }
+        state = self.approved_state(UNSAFE_OS_WALK_CMD, extra_criteria=[c2_orig])
+        self.assertEqual([], state.get("contract_history", []))
+
+        self.assertTrue(worktree_inventory.reopen(state))
+        self.assertEqual([], state.get("contract_history", []))
+        self.assertEqual("draft", state["goal_contract"]["approval_status"])
+
+        # Attempting to reword unrelated approved criterion C2 (even while keeping its sources quote) MUST be refused!
+        reworded_body = design_contract(f"Run `{PORTABLE_OS_WALK_CMD}` and confirm it exits 0.", PORTABLE_OS_WALK_CMD)
+        reworded_body["acceptance_criteria"].append(
+            {
+                **c2_orig,
+                "criterion": "Include any event schema file with optional fields.",
+            }
+        )
+        reworded_body["milestones"][0]["acceptance_criteria"].append("C2")
+        reworded_body["initial_task"]["acceptance_criteria"].append("C2")
+        with self.assertRaises(ValueError):
+            lifecycle.install_draft(state, reworded_body, origin="planner_draft", queue_human=False)
+        self.assertEqual(1, state["goal_contract"]["revision"])
+
+    def test_replay_skips_diagnose_command_on_ordinary_failing_unittest_but_runs_it_on_posix_shell_inventory(self):
+        # 1. Ordinary failing unittest command (no `.git` in output) must NOT invoke diagnose_command.
+        ws_unit = self.root / "case-unittest-fail"
+        init_empty_repo(ws_unit)
+        (ws_unit / "test_fail.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n    def test_boom(self):\n        self.assertEqual(1, 2)\n"
+        )
+        run_git(ws_unit, "add", "test_fail.py")
+        run_git(ws_unit, "commit", "-qm", "add failing unittest")
+        unit_cmd = f"{shlex.quote(sys.executable)} -m unittest test_fail"
+        state_unit = self.approved_state(unit_cmd)
+        state_unit["workspace"] = str(ws_unit)
+        run_unit = self.run_dir / "replay-unittest"
+        run_unit.mkdir()
+        with patch.object(worktree_inventory, "diagnose_command", wraps=worktree_inventory.diagnose_command) as spy:
+            with self.assertRaises(ValueError) as rejected:
+                check_replay.replay(
+                    [],
+                    ws_unit,
+                    run_unit,
+                    {"output": "sol-unit.json", "source_revision": support.snapshot(ws_unit)["revision"]},
+                    verify.scratch_run,
+                    approved_state=state_unit,
+                    timeout=60,
+                )
+            self.assertFalse(getattr(rejected.exception, "worktree_git_file", False))
+            spy.assert_not_called()
+
+        # 2. Obfuscated POSIX shell inventory check (not a recognized test runner) MUST still invoke diagnose_command.
+        ws_sh = self.root / "case-posix-inventory"
+        init_empty_repo(ws_sh)
+        seed_design_deliverables(ws_sh)
+        posix_cmd = 'sh -c \'n=0; for f in .* *; do [ -f "$f" ] && n=$((n+1)); done; [ "$n" -eq 0 ]\''
+        state_sh = self.approved_state(posix_cmd)
+        state_sh["workspace"] = str(ws_sh)
+        run_sh = self.run_dir / "replay-posix"
+        run_sh.mkdir()
+        with patch.object(worktree_inventory, "diagnose_command", wraps=worktree_inventory.diagnose_command) as spy:
+            with self.assertRaises(check_replay.PlannedCheckFailure) as rejected:
+                check_replay.replay(
+                    [],
+                    ws_sh,
+                    run_sh,
+                    {"output": "sol-sh.json", "source_revision": support.snapshot(ws_sh)["revision"]},
+                    verify.scratch_run,
+                    approved_state=state_sh,
+                    timeout=60,
+                )
+            self.assertTrue(getattr(rejected.exception, "worktree_git_file", False))
+            spy.assert_called_once()
 
     def test_slipped_past_check_replay_classifies_worktree_git_defect_deterministically_and_reroutes(self):
         state = self.approved_state(SLIPPED_PAST_CMD)

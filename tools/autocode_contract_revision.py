@@ -612,7 +612,9 @@ def revision_guard(state: RunState, body, changes, origin):
         or revision.get("origin") == "user_cli_edit"
         or f"r{revision.get('revision')}:{revision.get('hash')}" in approvals
     ]
-    protected_history = bool(protected_revisions) or prev_token in approvals
+    if prev_token in approvals:
+        protected_revisions.append(previous_contract)
+    protected_history = bool(protected_revisions)
     interpretation_corrections = assumption_provenance.corrections(feedback_interpretations(state), body)
     if (
         origin in ("planner_draft", "draft_plan")
