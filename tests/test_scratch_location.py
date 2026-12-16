@@ -131,6 +131,147 @@ class ScratchLocationTests(unittest.TestCase):
             self.assertFalse(root.is_relative_to(inner))
             self.assertEqual(scratch_location.source_base(root), run)
 
+    def test_deeper_store_and_recovery_workspaces_mirror_outside_parent_checkout(self):
+        # #4624: deeper store paths (.autocode/arena/attempts/<id>/workspace) and recovery/scenario
+        # workspaces nested beneath a parent checkout with pyproject.toml mirror outside that parent,
+        # while a standalone project and a valid monorepo root stay at their own sibling mirror.
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary).resolve()
+            parent = base / "parent-autocode"
+            parent.mkdir()
+            (parent / "pyproject.toml").write_text('[tool.pytest.ini_options]\ntestpaths = ["tests"]\n')
+            for rel in (
+                Path(".autocode") / "arena" / "attempts" / "a1" / "workspace",
+                Path("recovery") / "more-itertools",
+                Path(".scenario-runs") / "run-1" / "project",
+            ):
+                with self.subTest(rel=str(rel)):
+                    workspace = parent / rel
+                    workspace.mkdir(parents=True)
+                    run = workspace / ".autocode" / "verify" / "v1"
+                    root = scratch_location.scratch_root(run)
+                    self.assertFalse(root.is_relative_to(workspace))
+                    self.assertFalse(root.is_relative_to(parent))
+                    self.assertEqual(
+                        base / "parent-autocode.autocode-scratch" / rel / ".autocode" / "verify" / "v1", root.parent
+                    )
+                    self.assertEqual(scratch_location.source_base(root), run)
+                    leaf = root / "base"
+                    leaf.mkdir(parents=True)
+                    scratch_location.remove_dir(leaf)
+                    self.assertFalse((base / "parent-autocode.autocode-scratch").exists())
+            # Relative paths also resolve against their enclosing checkout cleanly.
+            import os
+
+            prior_cwd = os.getcwd()
+            try:
+                os.chdir(parent)
+                rel_ws = Path("recovery") / "more-itertools"
+                self.assertEqual(parent, scratch_location.enclosing_checkout(rel_ws))
+                self.assertEqual(
+                    base / "parent-autocode.autocode-scratch" / rel_ws,
+                    scratch_location.external_root(rel_ws),
+                )
+            finally:
+                os.chdir(prior_cwd)
+            monorepo = base / "monorepo"
+            monorepo.mkdir()
+            (monorepo / "pyproject.toml").write_text('[tool.pytest.ini_options]\npythonpath = ["shared"]\n')
+            mono_run = monorepo / ".autocode" / "verify" / "v1"
+            self.assertEqual(
+                base / "monorepo.autocode-scratch" / ".autocode" / "verify" / "v1" / "scratch",
+                scratch_location.scratch_root(mono_run),
+            )
+
+
+class ParentPyprojectIsolationTests(unittest.TestCase):
+    """Compare standalone, nested-under-unrelated-pyproject, and valid-monorepo layouts (#4624)."""
+
+    @staticmethod
+    def _seed_python_repo(root: Path) -> None:
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "pyproject.toml").write_text('[project]\nname = "demo"\nversion = "0.1.0"\n')
+        (root / "pkg.py").write_text("def value():\n    return 1\n")
+        (root / "tests").mkdir(exist_ok=True)
+        (root / "tests" / "test_pkg.py").write_text(
+            "from pkg import value\n\ndef test_value():\n    assert value() == 1\n"
+        )
+        git(root, "init", "-q")
+        git(root, "config", "maintenance.auto", "false")
+        git(root, "config", "gc.auto", "0")
+        git(root, "add", "-A")
+        git(root, "-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-qm", "base")
+        (root / "pkg.py").write_text("def value():\n    return 1\n\ndef subfact(n):\n    return 1 if n == 0 else 0\n")
+        (root / "tests" / "test_pkg.py").write_text(
+            "from pkg import value, subfact\n\n"
+            "def test_value():\n    assert value() == 1\n\n"
+            "def test_subfact():\n    assert subfact(0) == 1\n"
+        )
+
+    def test_verify_no_review_proves_standalone_nested_recovery_arena_and_monorepo(self):
+        import sys
+
+        import autocode_change_check as change_check
+
+        with tempfile.TemporaryDirectory(prefix="parent-iso-4624-") as temporary:
+            base = Path(temporary).resolve()
+            cmd = f"{sys.executable} -m pytest -q tests/test_pkg.py"
+
+            standalone = base / "standalone" / "proj"
+            self._seed_python_repo(standalone)
+            res_standalone = change_check.check(standalone, review=False, test_command_given=cmd)
+            self.assertEqual([], res_standalone["unverified"], res_standalone)
+            self.assertEqual(["tests.test_pkg::test_subfact"], res_standalone["proven_by"])
+
+            parent = base / "parent-autocode"
+            parent.mkdir()
+            (parent / "pyproject.toml").write_text('[tool.pytest.ini_options]\ntestpaths = ["tests"]\n')
+            git(parent, "init", "-q")
+            git(parent, "add", "-A")
+            git(parent, "-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-qm", "parent")
+
+            for rel in (
+                Path("recovery") / "proj",
+                Path(".autocode") / "arena" / "attempts" / "a1" / "workspace",
+                Path(".scenario-runs") / "r1" / "project",
+            ):
+                with self.subTest(nested=str(rel)):
+                    nested = parent / rel
+                    self._seed_python_repo(nested)
+                    res_nested = change_check.check(nested, review=False, test_command_given=cmd)
+                    self.assertEqual([], res_nested["unverified"], res_nested)
+                    self.assertEqual(["tests.test_pkg::test_subfact"], res_nested["proven_by"])
+
+            monorepo = base / "monorepo"
+            (monorepo / "shared").mkdir(parents=True)
+            (monorepo / "packages" / "app" / "tests").mkdir(parents=True)
+            (monorepo / "pyproject.toml").write_text(
+                '[tool.pytest.ini_options]\npythonpath = ["shared", "packages/app"]\n'
+            )
+            (monorepo / "shared" / "helper.py").write_text("FACTOR = 10\n")
+            (monorepo / "packages" / "app" / "app.py").write_text(
+                "from helper import FACTOR\ndef compute():\n    return FACTOR\n"
+            )
+            (monorepo / "packages" / "app" / "tests" / "test_app.py").write_text(
+                "from app import compute\ndef test_compute():\n    assert compute() == 10\n"
+            )
+            git(monorepo, "init", "-q")
+            git(monorepo, "add", "-A")
+            git(monorepo, "-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-qm", "base")
+            (monorepo / "packages" / "app" / "app.py").write_text(
+                "from helper import FACTOR\ndef compute():\n    return FACTOR * 2\n"
+            )
+            (monorepo / "packages" / "app" / "tests" / "test_app.py").write_text(
+                "from app import compute\ndef test_compute():\n    assert compute() == 20\n"
+            )
+            res_mono = change_check.check(
+                monorepo,
+                review=False,
+                test_command_given=f"cd packages/app && {sys.executable} -m pytest -q tests/test_app.py",
+            )
+            self.assertEqual([], res_mono["unverified"], res_mono)
+            self.assertEqual(["packages.app.tests.test_app::test_compute"], res_mono["proven_by"])
+
 
 class ExternalProofScratchTests(unittest.TestCase):
     """The regression: a base proof scratch inside the workspace can read live candidate

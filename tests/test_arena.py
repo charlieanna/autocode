@@ -5,6 +5,7 @@ import datetime
 import io
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -1485,6 +1486,104 @@ class RunnerOptionTests(unittest.TestCase):
             )
             self.assertEqual(expected, actual, name)
         self.assertEqual(list(arena.PIN_ROLES), list(actions["--pin-model-role"].choices))
+
+
+class ArenaParentIsolationTests(unittest.TestCase):
+    """Arena attempts from a store inside a parent checkout isolate their workspace outside it (#4624)."""
+
+    def test_arena_under_parent_checkout_places_attempt_workspace_outside_parent_pyproject(self):
+        with tempfile.TemporaryDirectory(prefix="arena-parent-4624-") as tmp:
+            root = Path(tmp).resolve()
+            parent = root / "parent-checkout"
+            parent.mkdir()
+            (parent / "pyproject.toml").write_text('[tool.pytest.ini_options]\ntestpaths = ["tests"]\n')
+            arena.git(parent, "init", "-q")
+            arena.git(parent, "add", "-A")
+            arena.git(parent, "-c", "user.name=T", "-c", "user.email=t@e", "commit", "-qm", "parent")
+
+            upstream = root / "upstream"
+            upstream.mkdir()
+            (upstream / "pyproject.toml").write_text('[project]\nname = "demo"\n')
+            (upstream / "pkg.py").write_text("VALUE = 1\n")
+            (upstream / "tests").mkdir()
+            (upstream / "tests" / "test_pkg.py").write_text(
+                "from pkg import VALUE\ndef test_v():\n    assert VALUE == 1\n"
+            )
+            arena.git(upstream, "init", "-q")
+            arena.git(upstream, "add", "-A")
+            arena.git(upstream, "-c", "user.name=T", "-c", "user.email=t@e", "commit", "-qm", "base")
+            base_sha = arena.git(upstream, "rev-parse", "HEAD")
+
+            reference = root / "reference"
+            shutil.copytree(upstream, reference, ignore=shutil.ignore_patterns(".git"))
+            (reference / "pkg.py").write_text("VALUE = 2\n")
+            oracle = root / "oracle.py"
+            oracle.write_text(
+                "import json, sys\nfrom pathlib import Path\n"
+                'ok = "VALUE = 2" in (Path(sys.argv[1]) / "pkg.py").read_text()\n'
+                'print(json.dumps({"checks": [{"name": "fixed", "ok": ok}]}))\n'
+            )
+            issue = root / "issue.json"
+            issue.write_text(json.dumps({"title": "Set VALUE to 2", "body": "Update VALUE to 2."}))
+
+            store_root = parent / ".autocode" / "arena"
+            store = arena.Store(store_root)
+            store.initialize()
+            ingest_args = arena.parser().parse_args(
+                [
+                    "--arena",
+                    str(store_root),
+                    "ingest",
+                    "demo-case",
+                    "--repository",
+                    str(upstream),
+                    "--base",
+                    base_sha,
+                    "--issue",
+                    "example/demo#1",
+                    "--issue-file",
+                    str(issue),
+                    "--oracle",
+                    str(oracle),
+                    "--reference",
+                    str(reference),
+                    "--check",
+                    "fixed",
+                    "--split",
+                    "development",
+                ]
+            )
+            arena.ingest(ingest_args, store)
+
+            seen_workspaces = []
+
+            class FakeRun:
+                def __init__(self, workspace, run_dir):
+                    self.workspace = Path(workspace)
+                    self.run_dir = Path(run_dir)
+                    self.run_dir.mkdir(parents=True, exist_ok=True)
+                    seen_workspaces.append(self.workspace)
+
+                @classmethod
+                def start(cls, workspace, task, *, run_dir=None, **kwargs):
+                    ws = Path(workspace)
+                    (ws / "pkg.py").write_text("VALUE = 2\n")
+                    return cls(ws, run_dir or (ws / ".autocode" / "runs" / "r1"))
+
+                def advance_until_input(self):
+                    return {"status": "TASK_COMPLETE", "done": True, "needs": None}
+
+            run_args = arena.parser().parse_args(
+                ["--arena", str(store_root), "run", "demo-case", "--cohort", "c1", "--fixture"]
+            )
+            with patch.object(arena, "TaskRun", FakeRun):
+                row = arena.attempt(run_args, store)
+
+            self.assertEqual("PASS", row["verdict"], row)
+            ws = Path(row["workspace"]).resolve()
+            self.assertEqual([ws], [p.resolve() for p in seen_workspaces])
+            self.assertFalse(ws.is_relative_to(parent), f"attempt workspace {ws} still sits inside {parent}")
+            self.assertFalse(any((anc / "pyproject.toml").exists() for anc in ws.parents))
 
 
 if __name__ == "__main__":

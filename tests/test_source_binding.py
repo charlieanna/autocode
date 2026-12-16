@@ -758,6 +758,101 @@ class SourceBindingTests(unittest.TestCase):
         self.assertEqual("established", result["status"], result)
         self.assertIn("pytest_pythonpath", {row["kind"] for row in result["observations"]})
 
+    def test_pytest_parent_config_and_out_of_tree_pythonpath_are_refused_while_monorepo_stays_active(self):
+        # #4624: source binding keeps refusing real escapes (an unrelated parent pyproject.toml above
+        # the copy, an out-of-tree pythonpath, or an external -c config) while allowing an in-repo monorepo.
+        with tempfile.TemporaryDirectory(prefix="source-binding-4624-") as tmp:
+            root = Path(tmp).resolve()
+            # 1. Valid in-repository monorepo: rootdir and pythonpath stay inside `tree`.
+            mono = root / "monorepo"
+            self.write(
+                mono,
+                {
+                    "pyproject.toml": '[tool.pytest.ini_options]\npythonpath = ["shared", "packages/app"]\n',
+                    "shared/helper.py": "VALUE = 7\n",
+                    "packages/app/app.py": "from helper import VALUE\n",
+                    "packages/app/tests/test_app.py": "from app import VALUE\n\ndef test_v():\n    assert VALUE == 7\n",
+                },
+            )
+            mono_result = source_binding.observe(
+                test_framework.Framework("pytest", f"{sys.executable} -m pytest -q"),
+                f"{sys.executable} -m pytest -q tests/test_app.py",
+                mono,
+                mono / "packages" / "app",
+                root / "ev-mono",
+                "suite-on-candidate",
+                workspace=self.workspace,
+                execute=verify.run_command,
+                timeout=60,
+            )
+            self.assertEqual("established", mono_result["status"], mono_result)
+
+            # 2. Un-isolated tree beneath an unrelated parent pyproject.toml MUST still be refused.
+            parent = root / "parent-checkout"
+            nested = parent / "nested" / "proj"
+            self.write(parent, {"pyproject.toml": '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n'})
+            self.write(
+                nested,
+                {
+                    "pyproject.toml": '[project]\nname = "demo"\n',
+                    "tests/test_ok.py": "def test_ok():\n    assert True\n",
+                },
+            )
+            nested_result = source_binding.observe(
+                test_framework.Framework("pytest", f"{sys.executable} -m pytest -q"),
+                f"{sys.executable} -m pytest -q tests/test_ok.py",
+                nested,
+                nested,
+                root / "ev-nested",
+                "suite-on-candidate",
+                workspace=self.workspace,
+                execute=verify.run_command,
+                timeout=60,
+            )
+            self.assertEqual("unverified", nested_result["status"], nested_result)
+            self.assertIn("pytest_rootdir resolved outside its owning copy", nested_result["reason"])
+
+            # 3. Out-of-tree pythonpath and explicit -c outside tree MUST still be refused.
+            escape = root / "escape-proj"
+            outside = root / "outside-lib"
+            self.write(outside, {"ext.py": "VALUE = 9\n", "ext.ini": "[pytest]\n"})
+            self.write(
+                escape,
+                {
+                    "pyproject.toml": '[tool.pytest.ini_options]\npythonpath = ["../outside-lib"]\n',
+                    "tests/test_ext.py": "import ext\n\ndef test_ext():\n    assert ext.VALUE == 9\n",
+                },
+            )
+            pypath_result = source_binding.observe(
+                test_framework.Framework("pytest", f"{sys.executable} -m pytest -q"),
+                f"{sys.executable} -m pytest -q tests/test_ext.py",
+                escape,
+                escape,
+                root / "ev-pypath",
+                "suite-on-candidate",
+                workspace=self.workspace,
+                execute=verify.run_command,
+                timeout=60,
+            )
+            self.assertEqual("unverified", pypath_result["status"], pypath_result)
+            self.assertIn("outside its owning copy", pypath_result["reason"])
+
+            cfg_proj = root / "cfg-proj"
+            self.write(cfg_proj, {"tests/test_ok.py": "def test_ok():\n    assert True\n"})
+            cfg_result = source_binding.observe(
+                test_framework.Framework("pytest", f"{sys.executable} -m pytest -q"),
+                f"{sys.executable} -m pytest -q -c {outside / 'ext.ini'} tests/test_ok.py",
+                cfg_proj,
+                cfg_proj,
+                root / "ev-cfg",
+                "suite-on-candidate",
+                workspace=self.workspace,
+                execute=verify.run_command,
+                timeout=60,
+            )
+            self.assertEqual("unverified", cfg_result["status"], cfg_result)
+            self.assertIn("pytest_rootdir resolved outside its owning copy", cfg_result["reason"])
+
     def test_pytest_addopts_are_part_of_source_observation(self):
         self.write(
             self.tree,

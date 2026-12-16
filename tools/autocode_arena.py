@@ -35,6 +35,7 @@ try:
     from . import autocode_linked_issues as linked_issues
     from . import autocode_names as names
     from . import autocode_route_fit as route_fit
+    from . import autocode_scratch_location as scratch_location
     from . import autocode_util as util
     from .autocode_arena_store import ArenaError, Store, digest, encode, read_json, write_json
     from .autocode_issue import brief
@@ -47,6 +48,7 @@ except ImportError:
     import autocode_linked_issues as linked_issues
     import autocode_names as names
     import autocode_route_fit as route_fit
+    import autocode_scratch_location as scratch_location
     import autocode_util as util
     from autocode_arena_store import ArenaError, Store, digest, encode, read_json, write_json
     from autocode_issue import brief
@@ -816,7 +818,12 @@ def attempt(args, store: Store):
     answers = _load_answers(getattr(args, "answers_file", None))
     ident = uuid.uuid4().hex
     directory = store.root / "attempts" / ident
-    workspace = directory / "workspace"
+    outer = scratch_location.enclosing_checkout(directory)
+    workspace = (
+        outer.parent / (outer.name + ".autocode-arena") / "attempts" / ident / "workspace"
+        if outer is not None
+        else directory / "workspace"
+    )
     directory.mkdir(parents=True)
     # Arena names the fresh run destination, so a driver killed while start is still advancing still leaves
     # the row a run directory to reconcile.
