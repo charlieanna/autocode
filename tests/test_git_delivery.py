@@ -1,14 +1,21 @@
 """Controller-owned atomic local delivery, using real Git and no models."""
 
 import copy
+import hashlib
+import json
+import os
+import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import autocode_completion as completion
 import autocode_completion_result as result
 import autocode_contract_identity as identity
+import autocode_follow_up as follow_up
 import autocode_git_delivery as delivery
 import autocode_git_reconcile as reconcile
 import autocode_goal_lifecycle as lifecycle
@@ -898,3 +905,531 @@ class AtomicDeliveryTests(unittest.TestCase):
         self.assertEqual("2", self.git("rev-list", "--count", self.parent + "..HEAD"))
         self.assertEqual(receipt, (self.run / "git-delivery.json").read_bytes())
         self.assertEqual(before, self.git("status", "--porcelain"))
+
+    def _completion_callbacks(self, state):
+        callbacks = {
+            name: Mock(return_value=False)
+            for name in (
+                "logical_completion_ready",
+                "regression_required",
+                "require_visual_completion",
+                "prepare_progressive_completion",
+                "blocking_entries",
+                "ledger_rejection",
+                "missing_human_reviews",
+                "regression_rejection",
+                "completion_rejection",
+                "milestones_enabled",
+                "accept_milestone",
+                "record_decision",
+                "save_record",
+            )
+        }
+        callbacks.update(
+            native_calls=lambda: None,
+            completion_ready=lambda *_: True,
+            regression_complete=lambda *a, **k: True,
+            commit_fields=state.update,
+            now=lambda: "2026-12-16T00:00:00Z",
+            paused=util.Paused,
+        )
+        return callbacks
+
+    def _complete_first_turn_review(self, report_path="review/findings.json", report_text=None):
+        """Run a genuine Turn 1 review to TASK_COMPLETE and follow up into a limited Turn 2 fix."""
+        # Reset workspace to base_commit before Turn 1 begins.
+        self.git("checkout", "--", "app.py")
+        (self.root / "test_app.py").unlink(missing_ok=True)
+        before_turn1 = util.snapshot(self.root)
+        before_ref = self.run / "turn1-start.before.json"
+        util.atomic_json(before_ref, before_turn1)
+
+        review_plan = body()
+        review_plan["git_delivery"] = None
+        review_plan["milestones"] = [
+            {
+                "id": "M1",
+                "objective": "Review the PR and record findings",
+                "acceptance_criteria": ["C1"],
+                "affected_paths": [report_path],
+            }
+        ]
+        review_contract = {"task_id": "task", "revision": 1, "body": review_plan}
+        review_contract["hash"] = util.digest(review_contract)
+        review_event = {"kind": "goal_approval", "actor": "user_cli", "token": identity.token(review_contract)}
+        review_contract.update(approval_status="approved", approval_event=review_event, origin="draft_plan")
+
+        self.state.update(
+            task="Review pr-184.patch and write review/findings.json.",
+            workflow={"kind": "review", "reason": "review", "signals": [], "source": "model", "then": "draft_plan"},
+            goal_contract=review_contract,
+            user_events=[review_event],
+            stages=[{"stage": "requirements_gather", "exit_code": 0, "before_ref": str(before_ref)}],
+            status="RUNNING",
+        )
+        report = self.root / report_path
+        report.parent.mkdir(parents=True, exist_ok=True)
+        payload = report_text or json.dumps({"verdict": "request_changes", "findings": [{"id": "F1"}]}) + "\n"
+        report.write_text(payload)
+        report.chmod(0o644)
+
+        after_turn1 = scope.snapshot(self.root, self.state)
+        after_ref = self.run / "turn1-builder.after.json"
+        util.atomic_json(after_ref, after_turn1)
+        self.state["stages"].append(
+            {
+                "stage": "builder",
+                "exit_code": 0,
+                "contract_hash": review_contract["hash"],
+                "source_revision": after_turn1["revision"],
+                "before_ref": str(before_ref),
+                "after_ref": str(after_ref),
+                "changed_files": [report_path],
+            }
+        )
+        self.state["validation"] = {
+            "verdict": "PASS",
+            "source_revision": after_turn1["revision"],
+            "contract_hash": review_contract["hash"],
+            "contract_revision": review_contract["revision"],
+        }
+        handled = result.apply(
+            self.state,
+            after_turn1,
+            {},
+            {"status": "COMPLETE"},
+            self.root,
+            modern=True,
+            **self._completion_callbacks(self.state),
+        )
+        self.assertFalse(handled)
+        self.assertEqual("TASK_COMPLETE", self.state["status"])
+        return report, payload.encode()
+
+    def _start_second_turn_fix(self, *, affected_paths=("app.py", "test_app.py")):
+        follow_up.accept(self.state, "Fix them.", self.root, "2026-12-16T00:01:00Z")
+        self.state["workflow"] = {
+            "kind": "build",
+            "reason": "fix",
+            "signals": [],
+            "source": "model",
+            "then": "draft_plan",
+        }
+        fix_plan = body()
+        fix_plan["git_delivery"] = {"kind": "atomic_commit", "message": "Fix blocking review findings"}
+        fix_plan["milestones"] = [
+            {
+                "id": "M1",
+                "objective": "Fix blocking findings",
+                "acceptance_criteria": ["C1"],
+                "affected_paths": list(affected_paths),
+            }
+        ]
+        fix_contract = {"task_id": "task", "revision": 2, "body": fix_plan}
+        fix_contract["hash"] = util.digest(fix_contract)
+        fix_event = {"kind": "goal_approval", "actor": "user_cli", "token": identity.token(fix_contract)}
+        fix_contract.update(approval_status="approved", approval_event=fix_event, origin="revise_plan")
+        if self.state.get("goal_contract"):
+            self.state.setdefault("contract_history", []).append(copy.deepcopy(self.state["goal_contract"]))
+        if self.state.get("validation"):
+            self.state.setdefault("validation_archive", []).append(
+                {"reason": "Superseded by follow-up turn", "validation": copy.deepcopy(self.state["validation"])}
+            )
+        self.state["goal_contract"] = fix_contract
+        self.state["user_events"].append(fix_event)
+        (self.root / "app.py").write_text("fixed\n")
+        (self.root / "test_app.py").write_text("regression tests\n")
+
+    def test_two_turn_review_then_fix_keeps_authenticated_report_local_through_final_delivery(self):
+        report, report_bytes = self._complete_first_turn_review()
+        expected_mode = stat.S_IMODE(report.lstat().st_mode)
+        self._start_second_turn_fix(affected_paths=("app.py", "test_app.py"))
+
+        # Turn 2 delivers the fix atomically while leaving review/findings.json local and out of the commit.
+        pre_delivery = scope.snapshot(self.root, self.state)
+        self.assertFalse(delivery.ready(self.state, pre_delivery))
+        handled = result.apply(
+            self.state,
+            pre_delivery,
+            {},
+            {"status": "COMPLETE"},
+            self.root,
+            modern=True,
+            **self._completion_callbacks(self.state),
+        )
+        self.assertTrue(handled)
+        self.assertEqual("tester", self.state["next_stage"])
+        self.assertEqual("1", self.git("rev-list", "--count", self.parent + "..HEAD"))
+        self.assertEqual(
+            {"app.py", "test_app.py"},
+            set(self.git("diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").splitlines()),
+        )
+        self.assertEqual("", self.git("diff", "--cached", "--name-only"))
+        self.assertTrue(report.is_file() and not report.is_symlink())
+        self.assertEqual(report_bytes, report.read_bytes())
+        self.assertEqual(expected_mode, stat.S_IMODE(report.lstat().st_mode))
+
+        # Fresh validation on the committed revision passes completion gate and integrity checks.
+        committed = scope.snapshot(self.root, self.state)
+        self.assertTrue(delivery.ready(self.state, committed))
+        self.state["validation"] = {
+            "verdict": "PASS",
+            "source_revision": committed["revision"],
+            "contract_hash": self.state["goal_contract"]["hash"],
+            "contract_revision": self.state["goal_contract"]["revision"],
+        }
+        handled_final = result.apply(
+            self.state,
+            committed,
+            {},
+            {"status": "COMPLETE"},
+            self.root,
+            modern=True,
+            **self._completion_callbacks(self.state),
+        )
+        self.assertFalse(handled_final)
+        self.assertEqual("TASK_COMPLETE", self.state["status"])
+        self.assertTrue(delivery.ready(self.state, committed))
+        self.assertNotIn("Git delivery", completion.rejection(self.state))
+
+        # Post-delivery tampering with the local report (mode, bytes, symlink, hardlink, intent-to-add, extra sibling)
+        # immediately invalidates ready().
+        report.chmod(0o600)
+        self.assertFalse(delivery.ready(self.state, scope.snapshot(self.root, self.state)))
+        report.chmod(0o755)
+        self.assertFalse(delivery.ready(self.state, scope.snapshot(self.root, self.state)))
+        report.chmod(expected_mode)
+        self.assertTrue(delivery.ready(self.state, scope.snapshot(self.root, self.state)))
+
+        report.write_bytes(report_bytes + b" ")
+        self.assertFalse(delivery.ready(self.state, scope.snapshot(self.root, self.state)))
+        report.write_bytes(report_bytes)
+        report.chmod(expected_mode)
+        self.assertTrue(delivery.ready(self.state, scope.snapshot(self.root, self.state)))
+
+        target = self.root / ".autocode/mirror.json"
+        target.write_bytes(report_bytes)
+        target.chmod(expected_mode)
+        report.unlink()
+        report.symlink_to(target)
+        self.assertFalse(delivery.ready(self.state, scope.snapshot(self.root, self.state)))
+        report.unlink()
+        os.link(target, report)
+        self.assertFalse(delivery.ready(self.state, scope.snapshot(self.root, self.state)))
+        report.unlink()
+        report.write_bytes(report_bytes)
+        report.chmod(expected_mode)
+        self.assertTrue(delivery.ready(self.state, scope.snapshot(self.root, self.state)))
+
+        self.git("add", "-N", "review/findings.json")
+        self.assertFalse(delivery.ready(self.state, scope.snapshot(self.root, self.state)))
+        self.git("rm", "--cached", "-q", "review/findings.json")
+        self.assertTrue(delivery.ready(self.state, scope.snapshot(self.root, self.state)))
+
+        (self.root / "review/extra.json").write_text("{}\n")
+        self.assertFalse(delivery.ready(self.state, scope.snapshot(self.root, self.state)))
+
+    def test_explicitly_approved_prior_review_report_is_included_in_fix_commit(self):
+        report, report_bytes = self._complete_first_turn_review()
+        self._start_second_turn_fix(affected_paths=("app.py", "test_app.py", "review/findings.json"))
+        self.assertTrue(delivery.prepare(self.state, self.root, scope.snapshot(self.root, self.state)))
+        self.assertEqual(
+            {"app.py", "test_app.py", "review/findings.json"},
+            set(self.git("diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").splitlines()),
+        )
+        self.assertEqual("", self.git("status", "--porcelain"))
+        self.assertEqual(report_bytes, report.read_bytes())
+        self.assertTrue(delivery.ready(self.state, scope.snapshot(self.root, self.state)))
+
+    def test_legacy_pinned_review_report_stays_local_and_out_of_fix_commit(self):
+        report = self.root / "review/findings.json"
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report_bytes = b'{"verdict": "request_changes", "findings": []}\n'
+        report.write_bytes(report_bytes)
+        report.chmod(0o644)
+        self.state["review"] = {
+            "report_path": "review/findings.json",
+            "report_sha256": hashlib.sha256(report_bytes).hexdigest(),
+        }
+        self.assertTrue(delivery.prepare(self.state, self.root, scope.snapshot(self.root, self.state)))
+        self.assertEqual(
+            {"app.py", "test_app.py"},
+            set(self.git("diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").splitlines()),
+        )
+        self.assertEqual(report_bytes, report.read_bytes())
+        self.assertEqual("", self.git("diff", "--cached", "--name-only"))
+        self.assertTrue(delivery.ready(self.state, scope.snapshot(self.root, self.state)))
+
+    def test_unauthorized_prior_review_report_cases_are_strictly_refused(self):
+        cases = (
+            "edited_report",
+            "changed_mode_exec",
+            "changed_mode_non_exec",
+            "symlink_same_bytes",
+            "hardlink_same_bytes",
+            "symlinked_parent_dir",
+            "unrelated_file_under_review",
+            "unauthenticated_no_provenance",
+            "path_only_without_hash",
+            "forged_build_turn_artifacts",
+            "forged_review_turn_without_provenance",
+            "other_unapproved_path",
+            "staged_local_report",
+            "intent_to_add_local_report",
+            "legacy_changed_mode_exec",
+            "legacy_symlink_same_bytes",
+        )
+        for case in cases:
+            with self.subTest(case=case):
+                # Re-initialize fresh repo per subtest to keep cases strictly isolated.
+                self.setUp()
+                if case in (
+                    "unauthenticated_no_provenance",
+                    "path_only_without_hash",
+                    "forged_build_turn_artifacts",
+                    "forged_review_turn_without_provenance",
+                ):
+                    report = self.root / "review/findings.json"
+                    report.parent.mkdir(parents=True, exist_ok=True)
+                    raw = b'{"verdict": "request_changes", "findings": []}\n'
+                    report.write_bytes(raw)
+                    report.chmod(0o644)
+                    sha = hashlib.sha256(raw).hexdigest()
+                    mode = stat.S_IMODE(report.lstat().st_mode)
+                    if case == "path_only_without_hash":
+                        self.state["review"] = {"report_path": "review/findings.json"}
+                        self.state["turns"] = [{"previous": {"workflow": "review", "wrote": ["review/findings.json"]}}]
+                    elif case == "forged_build_turn_artifacts":
+                        self.state["turns"] = [
+                            {
+                                "stage_index": 0,
+                                "previous": {
+                                    "workflow": "build",
+                                    "status": "TASK_COMPLETE",
+                                    "review_artifacts": [
+                                        {"path": "review/findings.json", "sha256": sha, "mode": mode, "kind": "file"}
+                                    ],
+                                },
+                            }
+                        ]
+                    elif case == "forged_review_turn_without_provenance":
+                        self.state["turns"] = [
+                            {
+                                "stage_index": 0,
+                                "previous": {
+                                    "workflow": "review",
+                                    "status": "TASK_COMPLETE",
+                                    "review_artifacts": [
+                                        {"path": "review/findings.json", "sha256": sha, "mode": mode, "kind": "file"}
+                                    ],
+                                },
+                            }
+                        ]
+                elif case in ("legacy_changed_mode_exec", "legacy_symlink_same_bytes"):
+                    report = self.root / "review/findings.json"
+                    report.parent.mkdir(parents=True, exist_ok=True)
+                    report_bytes = b'{"verdict": "request_changes", "findings": []}\n'
+                    report.write_bytes(report_bytes)
+                    report.chmod(0o644)
+                    self.state["review"] = {
+                        "report_path": "review/findings.json",
+                        "report_sha256": hashlib.sha256(report_bytes).hexdigest(),
+                    }
+                    if case == "legacy_changed_mode_exec":
+                        report.chmod(0o755)
+                    else:
+                        target = self.root / ".autocode/legacy-target.json"
+                        target.write_bytes(report_bytes)
+                        target.chmod(0o644)
+                        report.unlink()
+                        report.symlink_to(target)
+                else:
+                    report, report_bytes = self._complete_first_turn_review()
+                    expected_mode = stat.S_IMODE(report.lstat().st_mode)
+                    self._start_second_turn_fix(affected_paths=("app.py", "test_app.py"))
+                    if case == "edited_report":
+                        report.write_bytes(report_bytes + b"tampered\n")
+                    elif case == "changed_mode_exec":
+                        report.chmod(0o755)
+                    elif case == "changed_mode_non_exec":
+                        report.chmod(0o600 if expected_mode != 0o600 else 0o640)
+                    elif case == "symlink_same_bytes":
+                        target = self.root / ".autocode/target.json"
+                        target.write_bytes(report_bytes)
+                        target.chmod(expected_mode)
+                        report.unlink()
+                        report.symlink_to(target)
+                    elif case == "hardlink_same_bytes":
+                        target = self.root / ".autocode/hardlink-target.json"
+                        target.write_bytes(report_bytes)
+                        target.chmod(expected_mode)
+                        report.unlink()
+                        os.link(target, report)
+                    elif case == "symlinked_parent_dir":
+                        real_dir = self.root / ".autocode/real_review"
+                        real_dir.mkdir(parents=True, exist_ok=True)
+                        (real_dir / "findings.json").write_bytes(report_bytes)
+                        (real_dir / "findings.json").chmod(expected_mode)
+                        shutil.rmtree(self.root / "review")
+                        (self.root / "review").symlink_to(real_dir)
+                    elif case == "unrelated_file_under_review":
+                        (self.root / "review/other.json").write_text("{}\n")
+                    elif case == "other_unapproved_path":
+                        (self.root / "notes.txt").write_text("stray\n")
+                    elif case == "staged_local_report":
+                        self.git("add", "review/findings.json")
+                    elif case == "intent_to_add_local_report":
+                        self.git("add", "-N", "review/findings.json")
+                before_status = self.git("status", "--porcelain", "--untracked-files=all")
+                with self.assertRaises(ValueError):
+                    delivery.prepare(self.state, self.root, scope.snapshot(self.root, self.state))
+                self.assertEqual(self.parent, self.git("rev-parse", "HEAD"))
+                self.assertEqual(before_status, self.git("status", "--porcelain", "--untracked-files=all"))
+                self.assertFalse((self.run / "git-delivery.json").exists())
+
+    def test_builder_commit_and_rebind_respect_local_prior_review_report(self):
+        report, report_bytes = self._complete_first_turn_review()
+        self._start_second_turn_fix(affected_paths=("app.py", "test_app.py"))
+        # Builder commits only the approved fix paths, leaving review/findings.json untracked locally.
+        before = scope.snapshot(self.root, self.state)
+        self.git("add", "app.py", "test_app.py")
+        self.git("commit", "-qm", "Builder committed fix")
+        after = scope.snapshot(self.root, self.state)
+        base = self.run / ("builder-" + str(len(self.state.get("stages", []))))
+        util.atomic_json(base.with_suffix(".before.json"), before)
+        util.atomic_json(base.with_suffix(".after.json"), after)
+        self.state["stages"].append(
+            {
+                "stage": "builder",
+                "exit_code": 0,
+                "contract_hash": self.state["goal_contract"]["hash"],
+                "source_revision": after["revision"],
+                "before_ref": str(base.with_suffix(".before.json")),
+                "after_ref": str(base.with_suffix(".after.json")),
+            }
+        )
+        self.assertTrue(delivery.prepare(self.state, self.root, after))
+        committed = scope.snapshot(self.root, self.state)
+        self.assertEqual("1", self.git("rev-list", "--count", self.parent + "..HEAD"))
+        self.assertEqual(
+            {"app.py", "test_app.py"},
+            set(self.git("diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").splitlines()),
+        )
+        self.assertEqual(report_bytes, report.read_bytes())
+        self.assertTrue(delivery.ready(self.state, committed))
+
+        # Revising verification method without approving review/findings.json rebinds cleanly.
+        criteria = copy.deepcopy(self.state["goal_contract"]["body"]["acceptance_criteria"])
+        criteria[0]["verification_method"] = "TZ=UTC " + criteria[0]["verification_method"]
+        self.revised(acceptance_criteria=criteria)
+        self.assertTrue(delivery.prepare(self.state, self.root, committed))
+        self.assertTrue(delivery.ready(self.state, committed))
+
+        # Revising scope to NOW explicitly approve review/findings.json refuses reusing the commit that omitted it.
+        milestones = copy.deepcopy(self.state["goal_contract"]["body"]["milestones"])
+        milestones[0]["affected_paths"] = ["app.py", "test_app.py", "review/findings.json"]
+        self.revised(milestones=milestones)
+        with self.assertRaisesRegex(ValueError, "plan changed"):
+            delivery.prepare(self.state, self.root, scope.snapshot(self.root, self.state))
+
+    def test_tracked_prior_review_report_keeps_parent_blob_in_commit_and_turn_report_local(self):
+        # Even when base_commit already tracked an older review/findings.json, a follow-up fix
+        # that does not approve review/findings.json keeps the parent blob in the commit tree
+        # while retaining Turn 1's new report untouched on disk.
+        self.git("checkout", "--", "app.py")
+        (self.root / "test_app.py").unlink(missing_ok=True)
+        tracked = self.root / "review/findings.json"
+        tracked.parent.mkdir(parents=True, exist_ok=True)
+        old_bytes = b'{"verdict": "approve", "findings": []}\n'
+        tracked.write_bytes(old_bytes)
+        self.git("add", "review/findings.json")
+        self.git("commit", "-qm", "track older report")
+        self.parent = self.git("rev-parse", "HEAD")
+        self.state["base_commit"] = self.parent
+
+        report, new_bytes = self._complete_first_turn_review(
+            report_text='{"verdict": "request_changes", "findings": [{"id": "F1"}]}\n'
+        )
+        self._start_second_turn_fix(affected_paths=("app.py", "test_app.py"))
+        self.assertTrue(delivery.prepare(self.state, self.root, scope.snapshot(self.root, self.state)))
+        self.assertEqual(
+            {"app.py", "test_app.py"},
+            set(self.git("diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").splitlines()),
+        )
+        committed_blob = subprocess.run(
+            ["git", "-C", str(self.root), "show", "HEAD:review/findings.json"], capture_output=True, check=True
+        ).stdout
+        self.assertEqual(old_bytes, committed_blob)
+        self.assertEqual(new_bytes, report.read_bytes())
+        self.assertEqual("", self.git("diff", "--cached", "--name-only"))
+        self.assertTrue(delivery.ready(self.state, scope.snapshot(self.root, self.state)))
+
+    def test_redelivery_keeps_local_report_out_of_followup_commit_and_refuses_mode_drift(self):
+        report, report_bytes = self._complete_first_turn_review()
+        expected_mode = stat.S_IMODE(report.lstat().st_mode)
+        self._start_second_turn_fix(affected_paths=("app.py", "test_app.py"))
+        self.assertTrue(delivery.prepare(self.state, self.root, scope.snapshot(self.root, self.state)))
+        first = self.git("rev-parse", "HEAD")
+
+        # Legitimate Builder follow-up edit keeps review/findings.json local and out of the second commit.
+        self.recorded_follow_up("followup fix\n")
+        self.assertTrue(delivery.prepare(self.state, self.root, scope.snapshot(self.root, self.state)))
+        second = self.git("rev-parse", "HEAD")
+        self.assertEqual(first, self.git("rev-parse", "HEAD^"))
+        self.assertEqual(
+            {"app.py"},
+            set(self.git("diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").splitlines()),
+        )
+        self.assertEqual(report_bytes, report.read_bytes())
+        self.assertTrue(delivery.ready(self.state, scope.snapshot(self.root, self.state)))
+
+        # Non-executable mode drift on the local report during a Builder follow-up refuses redelivery.
+        report.chmod(0o600 if expected_mode != 0o600 else 0o640)
+        self.recorded_follow_up("third fix\n")
+        with self.assertRaisesRegex(ValueError, "changed after delivery"):
+            delivery.prepare(self.state, self.root, scope.snapshot(self.root, self.state))
+        self.assertEqual(second, self.git("rev-parse", "HEAD"))
+
+    def test_post_commit_hook_mode_drift_on_tracked_report_and_current_report_precedence(self):
+        # 1) A post-commit hook that changes mode (0o644 -> 0o600) on a tracked local report is caught
+        # even when commit_files still equals parent's blob mapping.
+        self.git("checkout", "--", "app.py")
+        (self.root / "test_app.py").unlink(missing_ok=True)
+        tracked = self.root / "review/findings.json"
+        tracked.parent.mkdir(parents=True, exist_ok=True)
+        tracked.write_bytes(b'{"verdict": "approve", "findings": []}\n')
+        self.git("add", "review/findings.json")
+        self.git("commit", "-qm", "track older report")
+        self.parent = self.git("rev-parse", "HEAD")
+        self.state["base_commit"] = self.parent
+
+        self._complete_first_turn_review(report_text='{"verdict": "request_changes", "findings": [{"id": "F1"}]}\n')
+        self._start_second_turn_fix(affected_paths=("app.py", "test_app.py"))
+        hook = self.root / ".git/hooks/post-commit"
+        hook.write_text("#!/bin/sh\nchmod 600 review/findings.json\n")
+        hook.chmod(0o755)
+        with self.assertRaisesRegex(ValueError, "hook"):
+            delivery.prepare(self.state, self.root, scope.snapshot(self.root, self.state))
+
+        # 2) A newer current-turn state["review"] overrides an older turn's review_artifacts at the same path.
+        self.setUp()
+        report, _old_bytes = self._complete_first_turn_review(
+            report_text='{"verdict": "request_changes", "findings": [{"id": "F1"}]}\n'
+        )
+        self._start_second_turn_fix(affected_paths=("app.py", "test_app.py"))
+        newer = b'{"verdict": "approve", "findings": []}\n'
+        self.state["review"] = {
+            "report_path": "review/findings.json",
+            "report_sha256": hashlib.sha256(newer).hexdigest(),
+        }
+        # Disk still holds the older turn's bytes, not the newer current-turn report -> must refuse.
+        with self.assertRaisesRegex(ValueError, "approved affected paths"):
+            delivery.prepare(self.state, self.root, scope.snapshot(self.root, self.state))
+        # Once disk holds the newer report's bytes, delivery succeeds and keeps it local.
+        report.write_bytes(newer)
+        report.chmod(0o644)
+        self.assertTrue(delivery.prepare(self.state, self.root, scope.snapshot(self.root, self.state)))
+        self.assertEqual(
+            {"app.py", "test_app.py"},
+            set(self.git("diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").splitlines()),
+        )

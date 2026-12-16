@@ -22,6 +22,7 @@ State keys written here:
                           "plan": [{"criterion", "checked_by"}] of the finished plan, or [],
                           "review": {"report_path", "change_under_review", "change_patch", "verdict",
                                      "blocking": [...], "advisory": [...]} or absent,
+                          "review_artifacts": [{"path", "sha256", "mode", "kind": "file", "provenance"}] or absent,
                           "design": {"mode": "propose", "documents": [path]}
                                     or {"mode": "review", "report_path", "design_under_review", "verdict",
                                         "summary", "satisfied", "concerns": [...], "questions": [...],
@@ -82,6 +83,7 @@ try:
     from . import autocode_agent_context as agent_context
     from . import autocode_contract_identity as identity
     from . import autocode_planning_cycle as planning_cycle
+    from . import autocode_runner_files as runner_files
     from . import autocode_source_log as source_log
     from . import autocode_task_input as task_input
     from . import autocode_util as util
@@ -90,6 +92,7 @@ except ImportError:
     import autocode_agent_context as agent_context
     import autocode_contract_identity as identity
     import autocode_planning_cycle as planning_cycle
+    import autocode_runner_files as runner_files
     import autocode_source_log as source_log
     import autocode_task_input as task_input
     import autocode_util as util
@@ -173,6 +176,9 @@ def accept(state: RunState, text: str, workspace, now: str, *, outer_context: st
     review = carried_review(state, workspace)
     if review:
         previous["review"] = review
+    review_artifacts = runner_files.capture_review_artifacts(state, workspace)
+    if review_artifacts:
+        previous["review_artifacts"] = review_artifacts
     design = carried_design(state, workspace, changes)
     if design:
         previous["design"] = design

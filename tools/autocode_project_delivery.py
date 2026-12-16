@@ -129,7 +129,7 @@ def _write(project, record: dict) -> None:
 
 def _commit(state: RunState, workspace: Path) -> str | None:
     """Commit the delivered source on BRANCH; the commit to hand over, or None when nothing was built."""
-    tree = worktrees.source_tree(workspace)
+    tree = worktrees.source_tree(workspace, state=state)
     tip = worktrees._git(workspace, "rev-parse", "--verify", "-q", f"refs/heads/{BRANCH}", check=False) or None
     parent = tip or worktrees._git(workspace, "rev-parse", "HEAD")
     if tree == worktrees._git(workspace, "rev-parse", f"{parent}^{{tree}}"):

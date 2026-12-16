@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -15,9 +16,17 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import autocode_chat_history as chat_history
+import autocode_contract_identity as identity
+import autocode_follow_up as follow_up
+import autocode_git_delivery as git_delivery
 import autocode_publish_turn as publish_turn
 import autocode_pull_request as pull_request
+import autocode_source_scope as source_scope
+import autocode_util as util
+import autocode_workspaces as workspaces
+import autocode_worktrees as worktrees
 from autocode_taskrun import TaskRun
+from goal_fixtures import body
 
 from tests import GIT_TEST_CONFIG
 from tests.test_taskrun import BRIEF, FIXTURE_OPTIONS  # the offline fixture provider's greeting task
@@ -576,6 +585,149 @@ class PullRequestCliTests(unittest.TestCase):
         (pull,) = _FakeGitHub.pulls
         self.assertLessEqual(len(pull["body"]), pull_request.MAX_BODY)
         self.assertIn(f"/run/check-replay/scratch-01.log ({check_hashes[0]})", pull["body"])
+
+
+class LocalPriorReviewReportPullRequestTests(unittest.TestCase):
+    """`autocode pr` accepts an intact local prior review report excluded from the branch and refuses drift."""
+
+    def test_open_pull_request_accepts_intact_local_review_report_and_refuses_tampering(self):
+        temp = tempfile.TemporaryDirectory(prefix="pr-local-report-")
+        self.addCleanup(temp.cleanup)
+        project = Path(temp.name).resolve() / "project"
+        project.mkdir()
+        workspaces.git(project, "init", "-q")
+        workspaces.git(project, "remote", "add", "origin", "git@github.com:acme/widgets.git")
+        (project / "app.py").write_text("old\n")
+        workspaces.git(project, "add", "app.py")
+        workspaces.git(project, "-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-qm", "base")
+
+        data = workspaces.create(project, "Review then fix")
+        tree = Path(data["workspace"])
+        run_dir = tree / ".autocode/runs/r1"
+        run_dir.mkdir(parents=True)
+        before_ref = run_dir / "turn1.before.json"
+        util.atomic_json(before_ref, util.snapshot(tree))
+
+        review_plan = body()
+        review_plan["git_delivery"] = None
+        review_plan["milestones"] = [
+            {
+                "id": "M1",
+                "objective": "Review",
+                "acceptance_criteria": ["C1"],
+                "affected_paths": ["review/findings.json"],
+            }
+        ]
+        review_contract = {"task_id": "t", "revision": 1, "body": review_plan}
+        review_contract["hash"] = util.digest(review_contract)
+        review_event = {"kind": "goal_approval", "actor": "user_cli", "token": identity.token(review_contract)}
+        review_contract.update(approval_status="approved", approval_event=review_event, origin="draft_plan")
+
+        state = {
+            "version": 3,
+            "task_id": "t",
+            "status": "TASK_COMPLETE",
+            "phase": "COMPLETE",
+            "completed_at": "2026-12-16T00:00:00Z",
+            "task": "Review PR",
+            "run_dir": str(run_dir),
+            "workspace": str(tree),
+            "project_workspace": str(project),
+            "task_branch": data["branch"],
+            "base_commit": data["base_commit"],
+            "settings": {},
+            "workflow": {"kind": "review", "reason": "review", "signals": [], "source": "model", "then": "draft_plan"},
+            "goal_contract": review_contract,
+            "user_events": [review_event],
+        }
+        report = tree / "review/findings.json"
+        report.parent.mkdir(parents=True)
+        report_bytes = b'{"verdict": "request_changes", "findings": [{"id": "F1"}]}\n'
+        report.write_bytes(report_bytes)
+        report.chmod(0o644)
+        expected_mode = stat.S_IMODE(report.lstat().st_mode)
+        after_turn1 = source_scope.snapshot(tree, state)
+        after_ref = run_dir / "turn1.after.json"
+        util.atomic_json(after_ref, after_turn1)
+        state["stages"] = [
+            {"stage": "requirements_gather", "exit_code": 0, "before_ref": str(before_ref)},
+            {
+                "stage": "builder",
+                "exit_code": 0,
+                "contract_hash": review_contract["hash"],
+                "source_revision": after_turn1["revision"],
+                "before_ref": str(before_ref),
+                "after_ref": str(after_ref),
+            },
+        ]
+        state["validation"] = {
+            "verdict": "PASS",
+            "source_revision": after_turn1["revision"],
+            "contract_hash": review_contract["hash"],
+            "contract_revision": review_contract["revision"],
+        }
+
+        follow_up.accept(state, "Fix them.", tree, "2026-12-16T00:01:00Z")
+        state["workflow"] = {"kind": "build", "reason": "fix", "signals": [], "source": "model", "then": "draft_plan"}
+        fix_plan = body()
+        fix_plan["git_delivery"] = {"kind": "atomic_commit", "message": "Fix blocking findings"}
+        fix_plan["milestones"] = [
+            {"id": "M1", "objective": "Fix", "acceptance_criteria": ["C1"], "affected_paths": ["app.py"]}
+        ]
+        fix_contract = {"task_id": "t", "revision": 2, "body": fix_plan}
+        fix_contract["hash"] = util.digest(fix_contract)
+        fix_event = {"kind": "goal_approval", "actor": "user_cli", "token": identity.token(fix_contract)}
+        fix_contract.update(approval_status="approved", approval_event=fix_event, origin="revise_plan")
+        state["contract_history"] = [review_contract]
+        state["validation_archive"] = [{"reason": "Superseded", "validation": state["validation"]}]
+        state["goal_contract"] = fix_contract
+        state["user_events"].append(fix_event)
+        (tree / "app.py").write_text("fixed\n")
+        self.assertTrue(git_delivery.prepare(state, tree, source_scope.snapshot(tree, state)))
+        state["status"] = "TASK_COMPLETE"
+        (run_dir / "state.json").write_text(json.dumps(state))
+        worktrees.deliver(state, tree)
+
+        view = {"done": True, "status": "TASK_COMPLETE", "worktree": {"kind": "worktree", "branch": data["branch"]}}
+        evidence_report = {
+            "availability": "current",
+            "markdown": "## AutoCode evidence\n\nVerified.\n",
+            "document": {"plan": {"intended_outcome": "Fix blocking findings"}},
+        }
+        preview = pull_request.open_pull_request(view, evidence_report, workspace=tree, run_dir=run_dir, push=False)
+        self.assertEqual(data["branch"], preview["branch"])
+        self.assertNotIn("review/findings.json", preview["body"])
+        self.assertEqual(report_bytes, report.read_bytes())
+
+        # Any tamper (mode change, byte edit, symlink, hardlink, unrelated sibling) refuses PR creation.
+        report.chmod(0o600 if expected_mode != 0o600 else 0o640)
+        with self.assertRaises(pull_request.PullRequestError):
+            pull_request.open_pull_request(view, evidence_report, workspace=tree, run_dir=run_dir, push=False)
+        report.chmod(expected_mode)
+
+        report.write_bytes(report_bytes + b"tampered\n")
+        with self.assertRaises(pull_request.PullRequestError):
+            pull_request.open_pull_request(view, evidence_report, workspace=tree, run_dir=run_dir, push=False)
+        report.write_bytes(report_bytes)
+        report.chmod(expected_mode)
+
+        mirror = run_dir / "mirror.json"
+        mirror.write_bytes(report_bytes)
+        mirror.chmod(expected_mode)
+        report.unlink()
+        report.symlink_to(mirror)
+        with self.assertRaises(pull_request.PullRequestError):
+            pull_request.open_pull_request(view, evidence_report, workspace=tree, run_dir=run_dir, push=False)
+        report.unlink()
+        os.link(mirror, report)
+        with self.assertRaises(pull_request.PullRequestError):
+            pull_request.open_pull_request(view, evidence_report, workspace=tree, run_dir=run_dir, push=False)
+        report.unlink()
+        report.write_bytes(report_bytes)
+        report.chmod(expected_mode)
+        (tree / "review/extra.json").write_text("{}\n")
+        with self.assertRaises(pull_request.PullRequestError):
+            pull_request.open_pull_request(view, evidence_report, workspace=tree, run_dir=run_dir, push=False)
 
 
 if __name__ == "__main__":
