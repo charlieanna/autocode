@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import autocode_code_checkpoints as trees
 import autocode_completion as completion
 import autocode_completion_result as result
 import autocode_contract_identity as identity
@@ -1433,3 +1434,430 @@ class AtomicDeliveryTests(unittest.TestCase):
             {"app.py", "test_app.py"},
             set(self.git("diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").splitlines()),
         )
+
+    def _superseded_deletion_fixture(
+        self,
+        *,
+        deleted_test: str = "tests/help.stripAnsi.test.js",
+        replacement_test: str = "tests/stripVTControlCharacters.test.js",
+        keep_test: str = "tests/other.test.js",
+        lib_files: tuple[str, str] = ("lib/help.js", "lib/command.js"),
+        deleted_tests: tuple[str, ...] = ("stripAnsi strips SGR", "stripAnsi strips OSC"),
+        superseded: list[dict] | None = None,
+        stage_replacement: str = "intent_to_add",
+        record_builder: bool = True,
+        second_build: bool = False,
+        revise_before_second_build: bool = False,
+    ):
+        """Build a disposable Git repository with an approved test replacement and mixed index."""
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name).resolve()
+
+        def git(*args, check=True):
+            proc = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, check=check)
+            return proc.stdout.strip()
+
+        git("init", "-q")
+        git("config", "user.name", "Fixture")
+        git("config", "user.email", "fixture@example.test")
+        (root / ".gitignore").write_text(".autocode/\n")
+        original_test_body = "".join(f"test('{name}', () => {{}});\n" for name in deleted_tests)
+        for rel, text in (
+            (deleted_test, original_test_body),
+            (keep_test, "test('keep', () => {});\n"),
+            (lib_files[0], "old help\n"),
+            (lib_files[1], "old cmd\n"),
+        ):
+            target = root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text)
+        git("add", ".")
+        git("commit", "-qm", "base")
+        parent = git("rev-parse", "HEAD")
+        run = root / ".autocode/runs/superseded"
+        run.mkdir(parents=True)
+        orig_sha = hashlib.sha256(original_test_body.encode()).hexdigest()
+
+        def make_contract(entries, *, revision=1, origin="draft_plan"):
+            plan = body()
+            plan["git_delivery"] = {
+                "kind": "atomic_commit",
+                "message": "Replace stripAnsi with stripVTControlCharacters",
+            }
+            plan["acceptance_criteria"] = [
+                {
+                    "id": "C1",
+                    "criterion": "Use stripVTControlCharacters and replace legacy stripAnsi tests",
+                    "verification_method": "test: test_strip_vt_control",
+                    "human_review": False,
+                    "supersedes": entries,
+                }
+            ]
+            plan["milestones"] = [
+                {
+                    "id": "M1",
+                    "objective": "Replace stripAnsi",
+                    "acceptance_criteria": ["C1"],
+                    "affected_paths": [deleted_test, replacement_test, *lib_files],
+                }
+            ]
+            contract = {"task_id": "task", "revision": revision, "body": plan}
+            contract["hash"] = util.digest(contract)
+            event = {"kind": "goal_approval", "actor": "user_cli", "token": identity.token(contract)}
+            contract.update(approval_status="approved", approval_event=event, origin=origin)
+            return contract, event
+
+        superseded_entries = (
+            [{"file": deleted_test, "test": test_name} for test_name in deleted_tests]
+            if superseded is None
+            else superseded
+        )
+        initial_entries = [] if revise_before_second_build else superseded_entries
+        contract, event = make_contract(initial_entries, revision=1)
+        state = {
+            "version": 3,
+            "task_id": "task",
+            "workspace": str(root),
+            "run_dir": str(run),
+            "base_commit": parent,
+            "goal_contract": contract,
+            "user_events": [event],
+            "workflow": {"kind": "build"},
+            "settings": {
+                "protected_tests": {
+                    "files": {
+                        deleted_test: {"sha256": orig_sha},
+                        keep_test: {"sha256": hashlib.sha256(b"test('keep', () => {});\n").hexdigest()},
+                    }
+                }
+            },
+            "stages": [],
+            "status": "RUNNING",
+            "iteration": 1,
+        }
+
+        def record_attempt(before_snap, after_snap, contract_hash):
+            idx = len(state["stages"])
+            prefix = run / f"builder-{idx}"
+            util.atomic_json(prefix.with_suffix(".before.json"), before_snap)
+            util.atomic_json(prefix.with_suffix(".after.json"), after_snap)
+            state["stages"].append(
+                {
+                    "stage": "builder",
+                    "exit_code": 0,
+                    "contract_hash": contract_hash,
+                    "source_revision": after_snap["revision"],
+                    "before_ref": str(prefix.with_suffix(".before.json")),
+                    "after_ref": str(prefix.with_suffix(".after.json")),
+                }
+            )
+
+        before1 = scope.snapshot(root, state)
+        if stage_replacement == "git_mv":
+            git("mv", deleted_test, replacement_test)
+            (root / replacement_test).write_text("test('test_strip_vt_control', () => {});\n")
+            git("add", replacement_test)
+        elif stage_replacement == "git_mv_rename":
+            git("mv", deleted_test, replacement_test)
+        elif stage_replacement == "git_mv_dirty":
+            git("mv", deleted_test, replacement_test)
+            (root / replacement_test).write_text("edited after mv without restaging\n")
+        else:
+            git("rm", deleted_test)
+            (root / replacement_test).parent.mkdir(parents=True, exist_ok=True)
+            (root / replacement_test).write_text("test('test_strip_vt_control', () => {});\n")
+            if stage_replacement == "intent_to_add":
+                git("add", "-N", replacement_test)
+            elif stage_replacement == "staged":
+                git("add", replacement_test)
+        (root / lib_files[0]).write_text("new help v1\n" if second_build else "new help\n")
+        (root / lib_files[1]).write_text("new cmd\n")
+        after1 = scope.snapshot(root, state)
+        if record_builder:
+            record_attempt(before1, after1, contract["hash"])
+
+        if revise_before_second_build:
+            state["contract_history"] = [copy.deepcopy(contract)]
+            contract2, event2 = make_contract(superseded_entries, revision=2, origin="superseded_tests_correction")
+            state["goal_contract"] = contract2
+            state["user_events"].append(event2)
+
+        if second_build:
+            before2 = scope.snapshot(root, state)
+            (root / lib_files[0]).write_text("new help v2\n")
+            after2 = scope.snapshot(root, state)
+            if record_builder:
+                record_attempt(before2, after2, state["goal_contract"]["hash"])
+
+        current = scope.snapshot(root, state)
+        state["regression_proof"] = {
+            "verdict": "PASS",
+            "base": parent,
+            "source_revision": current["revision"],
+            "execution_context": {"contract_identity": util.digest(state["goal_contract"])},
+            "deleted_test_ids": {
+                deleted_test: {
+                    "sha256": orig_sha,
+                    "tests": [f"{deleted_test}::{test_name}" for test_name in deleted_tests],
+                }
+            },
+        }
+        return root, run, parent, state, current, git
+
+    def test_approved_superseded_staged_deletion_with_intent_to_add_delivers_and_hands_off_review(self):
+        fixtures = (
+            (
+                "commander_js_layout",
+                {
+                    "deleted_test": "tests/help.stripAnsi.test.js",
+                    "replacement_test": "tests/stripVTControlCharacters.test.js",
+                    "keep_test": "tests/other.test.js",
+                    "lib_files": ("lib/help.js", "lib/command.js"),
+                    "deleted_tests": ("stripAnsi strips SGR", "stripAnsi strips OSC"),
+                    "second_build": True,
+                },
+            ),
+            (
+                "alternate_python_layout",
+                {
+                    "deleted_test": "spec/legacy_color.test.py",
+                    "replacement_test": "spec/vt_strip.test.py",
+                    "keep_test": "spec/keep.test.py",
+                    "lib_files": ("src/format.py", "src/render.py"),
+                    "deleted_tests": ("test_legacy_sgr", "test_legacy_osc"),
+                    "second_build": True,
+                    "revise_before_second_build": True,
+                },
+            ),
+            (
+                "git_mv_superseded_replacement",
+                {
+                    "deleted_test": "tests/old_ansi.test.js",
+                    "replacement_test": "tests/new_vt.test.js",
+                    "keep_test": "tests/keep.test.js",
+                    "lib_files": ("lib/ansi.js", "lib/output.js"),
+                    "deleted_tests": ("removes escape codes",),
+                    "stage_replacement": "git_mv",
+                },
+            ),
+        )
+        for label, kwargs in fixtures:
+            with self.subTest(fixture=label):
+                root, run, parent, state, current, git = self._superseded_deletion_fixture(**kwargs)
+                expected_tree = trees.content_files(current)
+                status_before = git("status", "--porcelain")
+                self.assertIn(kwargs["deleted_test"], status_before)
+                self.assertIn(kwargs["replacement_test"], status_before)
+
+                # Exercise the exact before_review handoff that precedes final model review:
+                # delivery must commit the verified diff, refresh proof on HEAD, and return False
+                # so final model review runs against the exact delivered tree.
+                reviewed_revisions = []
+
+                def fake_proof(st, stage, ws, rdir):
+                    snap = scope.snapshot(ws, st)
+                    reviewed_revisions.append(snap["revision"])
+                    st["regression_proof"]["source_revision"] = snap["revision"]
+                    return False
+
+                with (
+                    patch("autocode_regression.before_review", side_effect=fake_proof),
+                    patch("autocode_regression.required", return_value=True),
+                    patch("autocode_regression.complete", return_value=True),
+                ):
+                    waited = result.before_review(state, "review_completion", root, run)
+                self.assertFalse(waited)
+                after = scope.snapshot(root, state)
+                self.assertEqual(2, len(reviewed_revisions))
+                self.assertEqual([current["revision"], after["revision"]], reviewed_revisions)
+                self.assertEqual("", git("status", "--porcelain"))
+                self.assertEqual("1", git("rev-list", "--count", parent + "..HEAD"))
+                self.assertEqual(expected_tree, trees.tree_files(root, after["head"]))
+                self.assertEqual(expected_tree, trees.content_files(after))
+                self.assertEqual(
+                    {
+                        f"D\t{kwargs['deleted_test']}",
+                        f"A\t{kwargs['replacement_test']}",
+                        f"M\t{kwargs['lib_files'][0]}",
+                        f"M\t{kwargs['lib_files'][1]}",
+                    },
+                    set(git("diff-tree", "--no-commit-id", "--name-status", "--no-renames", "-r", "HEAD").splitlines()),
+                )
+                self.assertTrue(delivery.ready(state, after))
+
+    def test_unowned_or_unapproved_staged_deletions_refuse_and_preserve_index_byte_for_byte(self):
+        cases = (
+            "recreated_after_proof",
+            "rm_cached_on_disk",
+            "recreated_empty_intent_to_add",
+            "changed_replacement_after_proof",
+            "stale_staged_replacement",
+            "git_mv_with_unstaged_edit",
+            "missing_supersession",
+            "partial_supersession",
+            "unsuperseded_git_mv",
+            "unrelated_prestaged_edit",
+            "unrelated_staged_deletion",
+            "prestaged_deletion_before_builder",
+            "manual_git_rm_after_builder_rm",
+            "missing_builder_capture",
+            "unapproved_builder_contract",
+            "merge_conflict_unmerged_stages",
+            "other_file_unmerged_conflict",
+            "dangling_intent_to_add",
+        )
+        for case in cases:
+            with self.subTest(case=case):
+                kwargs: dict = {}
+                if case == "missing_supersession":
+                    kwargs["superseded"] = []
+                elif case == "partial_supersession":
+                    kwargs["superseded"] = [{"file": "tests/help.stripAnsi.test.js", "test": "stripAnsi strips SGR"}]
+                elif case == "unsuperseded_git_mv":
+                    kwargs["stage_replacement"] = "git_mv_rename"
+                    kwargs["superseded"] = []
+                elif case == "git_mv_with_unstaged_edit":
+                    kwargs["stage_replacement"] = "git_mv_dirty"
+                elif case == "stale_staged_replacement":
+                    kwargs["stage_replacement"] = "staged"
+                elif case == "missing_builder_capture":
+                    kwargs["record_builder"] = False
+
+                root, run, parent, state, _current, git = self._superseded_deletion_fixture(**kwargs)
+
+                if case == "recreated_after_proof":
+                    (root / "tests/help.stripAnsi.test.js").write_text("recreated after proof\n")
+                elif case == "rm_cached_on_disk":
+                    (root / "tests/help.stripAnsi.test.js").write_text("kept on disk\n")
+                    exclude = root / ".git/info/exclude"
+                    exclude.write_text(exclude.read_text() + "\ntests/help.stripAnsi.test.js\n")
+                elif case == "recreated_empty_intent_to_add":
+                    (root / "tests/help.stripAnsi.test.js").write_text("")
+                    git("add", "-N", "tests/help.stripAnsi.test.js")
+                elif case == "changed_replacement_after_proof":
+                    (root / "tests/stripVTControlCharacters.test.js").write_text("unverified replacement bytes\n")
+                elif case == "stale_staged_replacement":
+                    (root / "tests/stripVTControlCharacters.test.js").write_text("unstaged drift\n")
+                elif case == "unrelated_prestaged_edit":
+                    (root / "lib/help.js").write_text("pre-staged user edit\n")
+                    git("add", "lib/help.js")
+                    (root / "lib/help.js").write_text("new help\n")
+                elif case == "unrelated_staged_deletion":
+                    git("rm", "tests/other.test.js")
+                    state["goal_contract"]["body"]["milestones"][0]["affected_paths"].append("tests/other.test.js")
+                    contract = {
+                        "task_id": "task",
+                        "revision": 2,
+                        "body": state["goal_contract"]["body"],
+                    }
+                    contract["hash"] = util.digest(contract)
+                    ev = {"kind": "goal_approval", "actor": "user_cli", "token": identity.token(contract)}
+                    contract.update(approval_status="approved", approval_event=ev, origin="revise_plan")
+                    state["contract_history"] = [copy.deepcopy(state["goal_contract"])]
+                    state["goal_contract"] = contract
+                    state["user_events"].append(ev)
+                    state["regression_proof"]["source_revision"] = scope.snapshot(root, state)["revision"]
+                    state["regression_proof"]["execution_context"]["contract_identity"] = util.digest(contract)
+                elif case == "prestaged_deletion_before_builder":
+                    # User staged the deletion BEFORE Builder started: Builder's before_ref lacks the file.
+                    before_path = Path(state["stages"][0]["before_ref"])
+                    before_snap = util.read(before_path)
+                    before_snap["files"].pop("tests/help.stripAnsi.test.js", None)
+                    before_snap["revision"] = util.digest({"head": before_snap["head"], "files": before_snap["files"]})
+                    util.atomic_json(before_path, before_snap)
+                elif case == "manual_git_rm_after_builder_rm":
+                    # Builder used plain rm (snapshot recorded "deleted"), then someone ran git rm outside Builder.
+                    after_path = Path(state["stages"][0]["after_ref"])
+                    after_snap = util.read(after_path)
+                    after_snap["files"]["tests/help.stripAnsi.test.js"] = "deleted"
+                    after_snap["revision"] = util.digest({"head": after_snap["head"], "files": after_snap["files"]})
+                    util.atomic_json(after_path, after_snap)
+                    state["stages"][0]["source_revision"] = after_snap["revision"]
+                elif case == "unapproved_builder_contract":
+                    state["stages"][0]["contract_hash"] = "forged-unapproved-plan"
+                elif case in ("merge_conflict_unmerged_stages", "other_file_unmerged_conflict"):
+                    target = (
+                        "tests/help.stripAnsi.test.js"
+                        if case == "merge_conflict_unmerged_stages"
+                        else "tests/other.test.js"
+                    )
+                    proc = subprocess.run(
+                        ["git", "-C", str(root), "hash-object", "-w", "--stdin"],
+                        input="conflict side\n",
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    )
+                    blob = proc.stdout.strip()
+                    base_blob = git("rev-parse", f"{parent}:{target}")
+                    info = f"100644 {base_blob} 1\t{target}\n100644 {blob} 3\t{target}\n"
+                    subprocess.run(
+                        ["git", "-C", str(root), "update-index", "--index-info"],
+                        input=info,
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    )
+                elif case == "dangling_intent_to_add":
+                    (root / "tests/dangling.test.js").write_text("temp\n")
+                    git("add", "-N", "tests/dangling.test.js")
+                    (root / "tests/dangling.test.js").unlink()
+                    # Clear staged deletion so we specifically test the dangling intent-to-add entry:
+                    git("restore", "--staged", "--worktree", "tests/help.stripAnsi.test.js")
+
+                index_path = root / ".git/index"
+                status_before = git("--no-optional-locks", "status", "--porcelain")
+                snap_now = scope.snapshot(root, state)
+                index_before = index_path.read_bytes()
+                with self.assertRaisesRegex(ValueError, "Staged work must be reconciled before atomic Git delivery"):
+                    delivery.prepare(state, root, snap_now)
+                self.assertEqual(
+                    index_before, index_path.read_bytes(), "Refusal must preserve .git/index byte-for-byte"
+                )
+                self.assertEqual(status_before, git("--no-optional-locks", "status", "--porcelain"))
+                self.assertEqual(parent, git("rev-parse", "HEAD"))
+                self.assertFalse((run / "git-delivery.json").exists())
+
+    def test_superseded_staged_deletion_coexists_with_local_prior_review_report(self):
+        root, _run, parent, state, _current, git = self._superseded_deletion_fixture()
+        report = root / "review/findings.json"
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report_bytes = b'{"verdict": "request_changes", "findings": []}\n'
+        report.write_bytes(report_bytes)
+        report.chmod(0o644)
+        state["review"] = {
+            "report_path": "review/findings.json",
+            "report_sha256": hashlib.sha256(report_bytes).hexdigest(),
+        }
+        # Refresh builder captures and regression proof so the authenticated local report is present throughout.
+        after_snap = scope.snapshot(root, state)
+        after_path = Path(state["stages"][-1]["after_ref"])
+        util.atomic_json(after_path, after_snap)
+        state["stages"][-1]["source_revision"] = after_snap["revision"]
+        state["regression_proof"]["source_revision"] = after_snap["revision"]
+
+        # Intent-to-add on the local-only report must still refuse and preserve .git/index byte-for-byte.
+        git("add", "-N", "review/findings.json")
+        index_path = root / ".git/index"
+        index_before = index_path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "Staged work must be reconciled before atomic Git delivery"):
+            delivery.prepare(state, root, scope.snapshot(root, state))
+        self.assertEqual(index_before, index_path.read_bytes())
+        git("rm", "--cached", "-q", "review/findings.json")
+
+        # Keeping the report untracked delivers only the verified diff while leaving review/findings.json local.
+        self.assertTrue(delivery.prepare(state, root, scope.snapshot(root, state)))
+        self.assertEqual("1", git("rev-list", "--count", parent + "..HEAD"))
+        self.assertEqual(
+            {
+                "D\ttests/help.stripAnsi.test.js",
+                "A\ttests/stripVTControlCharacters.test.js",
+                "M\tlib/help.js",
+                "M\tlib/command.js",
+            },
+            set(git("diff-tree", "--no-commit-id", "--name-status", "--no-renames", "-r", "HEAD").splitlines()),
+        )
+        self.assertEqual(report_bytes, report.read_bytes())
+        self.assertEqual("?? review/findings.json", git("status", "--porcelain", "--untracked-files=all"))
+        self.assertTrue(delivery.ready(state, scope.snapshot(root, state)))

@@ -516,23 +516,17 @@ def replay(state: RunState, workspace, out, scratch_run, *, timeout, run_check=N
         # the original tests' own assertions run on the repaired fixture or helper.
         support = [name for name in test_support.proven(state.get("regression_proof"), revision) if name in changed]
         proven_tests = test_support.proven_tests(state.get("regression_proof"), revision)
-        replaced_fn = superseded_tests.replaced(state, retired=False)
-        proof = state.get("regression_proof") or {}
-        superseded_deleted = {
-            name
-            for name, evidence in (proof.get("deleted_test_ids") or {}).items()
-            if proof.get("verdict") == "PASS"
-            and proof.get("source_revision") == revision
-            and name in changed
-            and name in record["files"]
-            and "symlink" not in record["files"][name]
-            and evidence["sha256"] == record["files"][name].get("sha256")
-            and evidence["tests"]
-            and replaced_fn
-            and all(replaced_fn(tid, file=name) for tid in evidence["tests"])
-            and not (Path(workspace) / name).exists()
-            and not (Path(workspace) / name).is_symlink()
-        }
+        superseded_deleted = superseded_tests.proven_deleted_files(
+            state,
+            workspace,
+            revision,
+            {
+                name: value["sha256"]
+                for name, value in record["files"].items()
+                if name in changed and "symlink" not in value and isinstance(value.get("sha256"), str)
+            },
+            retired=False,
+        )
         policy = {
             "binding_hash": record["binding_hash"],
             "command": command,

@@ -14,21 +14,30 @@ if TYPE_CHECKING:
     from .autocode_run_state import RunState
 
 try:
+    from . import autocode_contract_identity as contracts
     from . import autocode_util as util
 except ImportError:
+    import autocode_contract_identity as contracts
     import autocode_util as util
 
 
-def builder_captures(state: RunState):
+def builder_captures(state: RunState, *, include_approved_history: bool = False):
     """Runner-recorded Builder source captures (before, after) for this plan, in attempt order."""
     captures = []
     root = Path(state["run_dir"]).resolve()
+    allowed = {cast(dict, state["goal_contract"])["hash"]}
+    if include_approved_history:
+        allowed.update(
+            row["hash"]
+            for row in state.get("contract_history") or []
+            if isinstance(row, dict) and isinstance(row.get("hash"), str) and contracts.historical_approval(state, row)
+        )
     for record in state.get("stages", []):
         if (
             record.get("stage") != "builder"
             or record.get("exit_code") != 0
             or any(record.get(key) for key in ("report_only", "rejected", "abandoned", "timed_out"))
-            or record.get("contract_hash") != cast(dict, state["goal_contract"])["hash"]
+            or record.get("contract_hash") not in allowed
         ):
             continue
         try:

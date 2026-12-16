@@ -55,6 +55,27 @@ class ScratchCopyIdentityTests(unittest.TestCase):
                 self.run_copy(expected_source_revision=pinned["revision"])
         self.assertFalse(self.marker.exists())
 
+    def test_a_staged_deleted_tracked_file_is_absent_from_a_pinned_copy_and_resurrection_refuses(self):
+        git(self.workspace, "rm", "-f", "app.py")
+        pinned = source_snapshot.snapshot(self.workspace)
+        self.assertNotIn("app.py", pinned["files"])
+        receipt = self.run_copy(expected_source_revision=pinned["revision"])
+        self.assertEqual(0, receipt["exit_code"], receipt)
+        self.assertTrue(self.marker.exists())
+        self.marker.unlink()
+
+        make_tree = verify.make_tree
+
+        def resurrect(*args, **kwargs):
+            tree = make_tree(*args, **kwargs)
+            (tree / "app.py").write_text("untrusted\n")
+            return tree
+
+        with patch.object(verify, "make_tree", side_effect=resurrect):
+            with self.assertRaises(util.Paused):
+                self.run_copy(expected_source_revision=pinned["revision"])
+        self.assertFalse(self.marker.exists())
+
     def test_an_owned_scratch_tree_inside_the_workspace_is_not_source_drift(self):
         run_dir = self.workspace / "evidence/probe"
         receipt = verify.scratch_run(self.workspace, run_dir, command=self.command, timeout=30)
