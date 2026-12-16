@@ -8,7 +8,9 @@ refusal (autocode_package_writes.refuse) on the same checkout.
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -18,6 +20,8 @@ import autocode_completion as completion
 import autocode_findings as findings_ledger
 import autocode_package_writes as package_writes
 import autocode_regression as regression
+import autocode_runner_files as runner_files
+import autocode_source_scope as source_scope
 import autocode_util as util
 from autocode_contract_identity import token
 
@@ -337,6 +341,131 @@ class RunnerFiles(unittest.TestCase):
         blockers.write_text('{"conflicts": [{"design_says": "s"}]}\n')
         self.assertEqual([], [row for row in self.check() if row["status"] == "open"])
         self.assertEqual("resolved", row["status"])
+
+    def test_runner_files_reject_mode_change_and_symlink_and_authenticate_prior_review_artifacts(self):
+        before_ref = self.run_dir / "turn1.before.json"
+        util.atomic_json(before_ref, util.snapshot(self.project.root))
+        report = self.project.root / "review/findings.json"
+        report.parent.mkdir()
+        raw = b'{"findings": []}\n'
+        report.write_bytes(raw)
+        report.chmod(0o644)
+        mode = stat.S_IMODE(report.lstat().st_mode)
+        sha = hashlib.sha256(raw).hexdigest()
+
+        turn1_contract = {
+            "task_id": "fixture",
+            "revision": 1,
+            "body": {
+                "task_kind": "build",
+                "acceptance_criteria": [],
+                "milestones": [{"id": "M1", "affected_paths": ["review/findings.json"]}],
+                "open_blocking_questions": [],
+            },
+        }
+        turn1_contract["hash"] = util.digest(turn1_contract)
+        turn1_event = {"kind": "goal_approval", "actor": "user_cli", "token": token(turn1_contract)}
+        turn1_contract.update(approval_status="approved", approval_event=turn1_event, origin="draft_plan")
+        after_state = {"goal_contract": turn1_contract, "user_events": [turn1_event]}
+        after_snap = source_scope.snapshot(self.project.root, after_state)
+        after_ref = self.run_dir / "turn1.after.json"
+        util.atomic_json(after_ref, after_snap)
+
+        self.state.update(
+            run_dir=str(self.run_dir),
+            contract_history=[turn1_contract],
+            user_events=[turn1_event],
+            validation_archive=[
+                {
+                    "reason": "Superseded",
+                    "validation": {
+                        "verdict": "PASS",
+                        "contract_hash": turn1_contract["hash"],
+                        "source_revision": after_snap["revision"],
+                    },
+                }
+            ],
+            stages=[
+                {"stage": "requirements_gather", "exit_code": 0, "before_ref": str(before_ref)},
+                {
+                    "stage": "builder",
+                    "exit_code": 0,
+                    "contract_hash": turn1_contract["hash"],
+                    "source_revision": after_snap["revision"],
+                    "before_ref": str(before_ref),
+                    "after_ref": str(after_ref),
+                },
+            ],
+            turns=[
+                {
+                    "stage_index": 2,
+                    "previous": {
+                        "workflow": "review",
+                        "status": "TASK_COMPLETE",
+                        "wrote": ["review/findings.json"],
+                        "review_artifacts": [
+                            {
+                                "path": "review/findings.json",
+                                "sha256": sha,
+                                "mode": mode,
+                                "kind": "file",
+                                "provenance": {
+                                    "source": "validated_turn",
+                                    "contract_hash": turn1_contract["hash"],
+                                    "source_revision": after_snap["revision"],
+                                    "before_ref": str(before_ref),
+                                    "after_ref": str(after_ref),
+                                },
+                            }
+                        ],
+                    },
+                }
+            ],
+        )
+        # Intact prior-turn review artifact is exempt.
+        self.assertEqual([], self.check())
+        # Changing mode (exec or non-exec) turns it into a tampered runner file finding.
+        report.chmod(0o755)
+        (row,) = self.check()
+        self.assertEqual(({}, {"review/findings.json": "added"}), (row["paths"], row["runner_files"]))
+        # Replacing it with a symlink or hardlink pointing to identical bytes is also refused.
+        mirror = self.run_dir / "mirror.json"
+        mirror.write_bytes(raw)
+        mirror.chmod(mode)
+        report.unlink()
+        report.symlink_to(mirror)
+        (row,) = self.check()
+        self.assertEqual(({}, {"review/findings.json": "added"}), (row["paths"], row["runner_files"]))
+        report.unlink()
+        os.link(mirror, report)
+        (row,) = self.check()
+        self.assertEqual(({}, {"review/findings.json": "added"}), (row["paths"], row["runner_files"]))
+        # Editing bytes is also reported (no longer ignored via path-only previous.wrote).
+        report.unlink()
+        report.write_bytes(raw + b" ")
+        report.chmod(mode)
+        (row,) = self.check()
+        self.assertEqual(({}, {"review/findings.json": "added"}), (row["paths"], row["runner_files"]))
+        # Restoring exact bytes and mode clears the runner finding.
+        report.write_bytes(raw)
+        report.chmod(mode)
+        self.assertEqual([], [item for item in self.check() if item["status"] == "open"])
+        # Forged review_artifacts without valid Turn 1 provenance are never authenticated by runner_files().
+        forged = {
+            "turns": [
+                {
+                    "stage_index": 0,
+                    "previous": {
+                        "workflow": "build",
+                        "status": "TASK_COMPLETE",
+                        "review_artifacts": [
+                            {"path": "review/findings.json", "sha256": sha, "mode": mode, "kind": "file"}
+                        ],
+                    },
+                }
+            ]
+        }
+        self.assertEqual((set(), set()), runner_files.runner_files(forged, self.project.root))
 
 
 class Launch(unittest.TestCase):

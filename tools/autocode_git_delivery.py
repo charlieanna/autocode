@@ -29,7 +29,7 @@ try:
     from . import autocode_util as util
     from .autocode_git_delivery_policy import delivery_refusal
     from .autocode_git_delivery_policy import requirement as requirement
-    from .autocode_runner_files import runner_files
+    from .autocode_runner_files import local_only as local_runner_files
 except ImportError:
     import autocode_code_checkpoints as trees
     import autocode_contract_identity as contracts
@@ -41,7 +41,7 @@ except ImportError:
     import autocode_util as util
     from autocode_git_delivery_policy import delivery_refusal
     from autocode_git_delivery_policy import requirement as requirement
-    from autocode_runner_files import runner_files
+    from autocode_runner_files import local_only as local_runner_files
 
 
 def git(workspace, *args, env=None, data=None):
@@ -67,11 +67,32 @@ def git(workspace, *args, env=None, data=None):
         return output.read()
 
 
-def _delivered_intact(workspace, receipt, spec, current) -> bool:
+def _commit_files(state: RunState, workspace, parent, current):
+    """The tree entries the approved commit must hold, keeping unapproved authenticated prior reports local.
+
+    Single source of truth shared across delivery commit construction, completion gate and subsequent
+    integrity checks. Authenticated unchanged runner/prior-review files outside the approved plan's
+    affected paths stay on disk locally and are excluded from the commit (keeping their ``parent``
+    tree entry if tracked there, or staying untracked if absent from ``parent``). Explicitly approved
+    reports are not in ``local_kept`` and are delivered in the commit normally.
+    """
+    files = trees.content_files(current)
+    local_kept = local_runner_files(state, workspace, scope.paths(state))
+    if not local_kept:
+        return files, set()
+    parent_files = trees.tree_files(workspace, parent)
+    commit_files = {name: value for name, value in files.items() if name not in local_kept}
+    for name in local_kept:
+        if name in parent_files and not util.inventory_excluded(name):
+            commit_files[name] = parent_files[name]
+    return commit_files, local_kept
+
+
+def _delivered_intact(state: RunState, workspace, receipt, spec, current) -> bool:
     """Whether ``receipt`` is a committed delivery of ``spec`` in ``workspace`` whose commit, parent, tree,
     clean index and source contents still match ``current`` (``source_paths`` is scope metadata)."""
     delivered = receipt.get("delivered_source")
-    return bool(
+    if not (
         isinstance(delivered, dict)
         and receipt.get("phase") == "committed"
         and receipt.get("workspace") == str(Path(workspace).resolve())
@@ -80,9 +101,11 @@ def _delivered_intact(workspace, receipt, spec, current) -> bool:
         and receipt.get("commit") == current["head"]
         and git(workspace, "rev-parse", "HEAD^", "HEAD^{tree}").decode().splitlines()
         == [receipt["parent"], receipt["tree"]]
-        and trees.tree_files(workspace, current["head"]) == trees.content_files(current)
-        and not git(workspace, "diff", "--cached", "--name-only", "-z")
-    )
+        and not git(workspace, "diff-index", "--cached", "--name-only", "-z", "HEAD")
+    ):
+        return False
+    expected_tree, _ = _commit_files(state, workspace, receipt["parent"], current)
+    return trees.tree_files(workspace, current["head"]) == expected_tree
 
 
 def ready(state: RunState, current):
@@ -100,7 +123,7 @@ def ready(state: RunState, current):
             contracts.approved(state)
             and receipt.get("contract_hash") == cast(dict, state["goal_contract"])["hash"]
             and saved.get("commit") == receipt.get("commit")
-            and _delivered_intact(state["workspace"], receipt, spec, current)
+            and _delivered_intact(state, state["workspace"], receipt, spec, current)
         )
     except (OSError, ValueError, KeyError, TypeError):
         return False
@@ -134,6 +157,7 @@ def _benign_index(workspace, staged, files):
 
 def commit(workspace, current, spec, path, intent):
     """Commit the checked scoped tree, holding the real index lock until publication."""
+    state = intent["state_scope"]
     index = Path(os.fsdecode(git(workspace, "rev-parse", "--git-path", "index")).strip())
     if not index.is_absolute():
         index = Path(workspace) / index
@@ -144,30 +168,41 @@ def commit(workspace, current, spec, path, intent):
             os.fdopen(descriptor, "wb") as locked,
             tempfile.TemporaryDirectory(prefix="git-delivery-", dir=path.parent) as tmp,
         ):
-            files = trees.content_files(current)
+            checked_files = trees.content_files(current)
+            commit_files, local_kept = _commit_files(state, workspace, intent["parent"], current)
             staged = [
                 os.fsdecode(name)
-                for name in git(workspace, "diff", "--cached", "--name-only", "-z").split(b"\0")
+                for name in git(workspace, "diff-index", "--cached", "--name-only", "-z", "HEAD").split(b"\0")
                 if name
             ]
-            if staged and not _benign_index(workspace, staged, files):
+            if staged and not _benign_index(workspace, staged, commit_files):
                 raise ValueError("Staged work must be reconciled before atomic Git delivery")
             environment = {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
             git(workspace, "read-tree", "--empty", env=environment)
-            git(
-                workspace,
-                "--literal-pathspecs",
-                "add",
-                "-f",
-                "--pathspec-from-file=-",
-                "--pathspec-file-nul",
-                env=environment,
-                data=b"\0".join(os.fsencode(name) for name in files) + b"\0",
-            )
+            from_worktree = [name for name in commit_files if name not in local_kept]
+            if from_worktree:
+                git(
+                    workspace,
+                    "--literal-pathspecs",
+                    "add",
+                    "-f",
+                    "--pathspec-from-file=-",
+                    "--pathspec-file-nul",
+                    env=environment,
+                    data=b"\0".join(os.fsencode(name) for name in from_worktree) + b"\0",
+                )
+            from_parent = [name for name in commit_files if name in local_kept]
+            if from_parent:
+                listed = git(
+                    workspace, "--literal-pathspecs", "ls-tree", "-r", "-z", intent["parent"], "--", *from_parent
+                )
+                if listed:
+                    git(workspace, "update-index", "-z", "--index-info", env=environment, data=listed)
             tree = git(workspace, "write-tree", env=environment).decode().strip()
             if (
-                trees.tree_files(workspace, tree) != files
-                or scope.snapshot(workspace, intent["state_scope"]) != current
+                trees.tree_files(workspace, tree) != commit_files
+                or scope.snapshot(workspace, state) != current
+                or _commit_files(state, workspace, intent["parent"], current) != (commit_files, local_kept)
             ):
                 raise ValueError("Source changed during Git delivery or Git filters changed the checked bytes")
             durable = {key: value for key, value in intent.items() if key != "state_scope"}
@@ -198,10 +233,12 @@ def commit(workspace, current, spec, path, intent):
             locked.flush()
             os.fsync(locked.fileno())
             os.replace(lock, index)
-            after = scope.snapshot(workspace, intent["state_scope"])
+            after = scope.snapshot(workspace, state)
             durable.update(phase="committed", commit=head, delivered_source=after)
             util.atomic_json(path, durable)
-            if trees.content_files(after) != files:
+            if trees.content_files(after) != checked_files or _commit_files(
+                state, workspace, intent["parent"], after
+            ) != (commit_files, local_kept):
                 raise ValueError("Source changed in a Git hook; fresh work requires reconciliation before completion")
             return durable
     finally:
@@ -212,18 +249,17 @@ def _changed_in_scope(state: RunState, workspace, baseline, files):
     """A non-empty delivered diff wholly inside the approved affected paths, or it is refused."""
     # A name the source inventory excludes (bytecode caches, run state) is not source and
     # leaves the delivered tree, so a tracked one is no delivery change whether or not a
-    # run rebuilt it. A runner-written file whose content the run recorded and still holds
-    # (a bugfix diagnosis note, a review report) is the runner's own investigation evidence
-    # in the delivered diff, not a workspace change to refuse (autocode_runner_files).
-    _, runner_kept = runner_files(state, workspace)
+    # run rebuilt it. An authenticated unchanged runner/prior-review report outside the
+    # approved paths stays local on disk and out of the delivered diff (autocode_runner_files).
+    selected = scope.paths(state)
+    local_kept = local_runner_files(state, workspace, selected)
     changed = {
         name
         for name in baseline.keys() | files.keys()
         if baseline.get(name) != files.get(name)
         and (name in files or not util.inventory_excluded(name))
-        and name not in runner_kept
+        and name not in local_kept
     }
-    selected = scope.paths(state)
     return bool(changed) and all(
         any(name == root or name.startswith(root + "/") for root in selected) for name in changed
     )
@@ -247,7 +283,7 @@ def _recorded_follow_up(state: RunState, workspace, receipt, current):
         steps.append(captures[order])
         walked = captures[order][1]
     if not steps or not _changed_in_scope(
-        state, workspace, trees.content_files(delivered), trees.content_files(current)
+        state, workspace, trees.tree_files(workspace, receipt["commit"]), trees.content_files(current)
     ):
         return None
     chain = [delivered["head"]]
@@ -280,7 +316,7 @@ def _rebound(state: RunState, workspace, path, receipt, spec, current):
     try:
         files = trees.content_files(current)
         parents = {receipt["parent"], *([state["base_commit"]] if state.get("base_commit") else [])}
-        same = _delivered_intact(workspace, receipt, spec, current) and all(
+        same = _delivered_intact(state, workspace, receipt, spec, current) and all(
             _changed_in_scope(state, workspace, trees.tree_files(workspace, parent), files) for parent in parents
         )
     except (OSError, ValueError, KeyError, TypeError):
@@ -351,15 +387,19 @@ def prepare(state: RunState, workspace, current):
         delivered = commit(workspace, current, spec, path, redelivery)
         state["git_delivery"] = {"commit": delivered["commit"], "receipt_sha256": util.file_hash(path)}
         return True
-    reconciled = reconcile.builder_commits(state, workspace, current, git)
+    local_kept = local_runner_files(state, workspace, scope.paths(state))
+    reconciled = reconcile.builder_commits(state, workspace, current, git, local_only=local_kept)
     baseline = trees.tree_files(workspace, state["base_commit"])
     files = trees.content_files(current)
-    if reconciled and files != {
-        name: value
-        for name, value in trees.tree_files(workspace, current["head"]).items()
-        if not util.inventory_excluded(name)
-    }:
-        raise ValueError("Builder commit reconciliation requires the exact clean committed source")
+    if reconciled:
+        commit_files, _ = _commit_files(state, workspace, state["base_commit"], current)
+        head_files = {
+            name: value
+            for name, value in trees.tree_files(workspace, current["head"]).items()
+            if not util.inventory_excluded(name)
+        }
+        if head_files != commit_files and head_files != files:
+            raise ValueError("Builder commit reconciliation requires the exact clean committed source")
     if not _changed_in_scope(state, workspace, baseline, files):
         raise ValueError("Atomic Git delivery requires changes wholly within the approved affected paths")
     intent = {

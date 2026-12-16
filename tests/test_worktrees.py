@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -11,9 +12,16 @@ import unittest.mock
 from datetime import datetime
 from pathlib import Path
 
+import autocode_contract_identity as identity
+import autocode_follow_up as follow_up
+import autocode_git_delivery as git_delivery
+import autocode_project_delivery as project_delivery
 import autocode_registry as registry
+import autocode_source_scope as source_scope
+import autocode_util as util
 import autocode_workspaces as w
 import autocode_worktrees as worktrees
+from goal_fixtures import body
 
 from . import test_subprocess
 
@@ -29,6 +37,8 @@ class Fixture(unittest.TestCase):
         self.project = Path(temp.name).resolve() / "project"
         self.project.mkdir()
         git(self.project, "init", "-q")
+        git(self.project, "config", "user.name", "T")
+        git(self.project, "config", "user.email", "t@example.test")
         (self.project / "app.txt").write_text("committed\n")
         git(self.project, "add", "app.txt")
         git(self.project, "-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-qm", "base")
@@ -127,6 +137,162 @@ class DeliverTests(Fixture):
         )
         self.assertEqual("", worktrees.deliver({**state, "status": "TASK_COMPLETE"}, tree))
         self.assertEqual(data["base_commit"], git(self.project, "rev-parse", data["branch"]))
+
+    def _two_turn_worktree(self, *, atomic=True):
+        """A default task worktree with an authenticated Turn 1 review/findings.json and limited Turn 2 fix."""
+        data = w.create(self.project, "Review then fix")
+        tree = Path(data["workspace"])
+        run = tree / ".autocode" / "runs" / "r1"
+        run.mkdir(parents=True)
+        before_ref = run / "turn1.before.json"
+        util.atomic_json(before_ref, util.snapshot(tree))
+
+        review_plan = body()
+        review_plan["git_delivery"] = None
+        review_plan["milestones"] = [
+            {
+                "id": "M1",
+                "objective": "Review",
+                "acceptance_criteria": ["C1"],
+                "affected_paths": ["review/findings.json"],
+            }
+        ]
+        review_contract = {"task_id": "t", "revision": 1, "body": review_plan}
+        review_contract["hash"] = util.digest(review_contract)
+        review_event = {"kind": "goal_approval", "actor": "user_cli", "token": identity.token(review_contract)}
+        review_contract.update(approval_status="approved", approval_event=review_event, origin="draft_plan")
+
+        state = {
+            "version": 3,
+            "task_id": "t",
+            "status": "TASK_COMPLETE",
+            "phase": "COMPLETE",
+            "completed_at": "2026-12-16T00:00:00Z",
+            "task": "Review and write review/findings.json",
+            "run_dir": str(run),
+            "workspace": str(tree),
+            "project_workspace": str(self.project),
+            "task_branch": data["branch"],
+            "base_commit": data["base_commit"],
+            "settings": {},
+            "workflow": {"kind": "review", "reason": "review", "signals": [], "source": "model", "then": "draft_plan"},
+            "goal_contract": review_contract,
+            "user_events": [review_event],
+        }
+        report = tree / "review/findings.json"
+        report.parent.mkdir(parents=True)
+        report_bytes = b'{"verdict": "request_changes", "findings": [{"id": "F1"}]}\n'
+        report.write_bytes(report_bytes)
+        report.chmod(0o644)
+        after_turn1 = source_scope.snapshot(tree, state)
+        after_ref = run / "turn1.after.json"
+        util.atomic_json(after_ref, after_turn1)
+        state["stages"] = [
+            {"stage": "requirements_gather", "exit_code": 0, "before_ref": str(before_ref)},
+            {
+                "stage": "builder",
+                "exit_code": 0,
+                "contract_hash": review_contract["hash"],
+                "source_revision": after_turn1["revision"],
+                "before_ref": str(before_ref),
+                "after_ref": str(after_ref),
+            },
+        ]
+        state["validation"] = {
+            "verdict": "PASS",
+            "source_revision": after_turn1["revision"],
+            "contract_hash": review_contract["hash"],
+            "contract_revision": review_contract["revision"],
+        }
+
+        follow_up.accept(state, "Fix them.", tree, "2026-12-16T00:01:00Z")
+        state["workflow"] = {"kind": "build", "reason": "fix", "signals": [], "source": "model", "then": "draft_plan"}
+        fix_plan = body()
+        fix_plan["git_delivery"] = {"kind": "atomic_commit", "message": "Fix blocking findings"} if atomic else None
+        fix_plan["milestones"] = [
+            {
+                "id": "M1",
+                "objective": "Fix",
+                "acceptance_criteria": ["C1"],
+                "affected_paths": ["greet.py"],
+            }
+        ]
+        fix_contract = {"task_id": "t", "revision": 2, "body": fix_plan}
+        fix_contract["hash"] = util.digest(fix_contract)
+        fix_event = {"kind": "goal_approval", "actor": "user_cli", "token": identity.token(fix_contract)}
+        fix_contract.update(approval_status="approved", approval_event=fix_event, origin="revise_plan")
+        state["contract_history"] = [review_contract]
+        state["validation_archive"] = [{"reason": "Superseded", "validation": state["validation"]}]
+        state["goal_contract"] = fix_contract
+        state["user_events"].append(fix_event)
+        (tree / "greet.py").write_text("print('fixed')\n")
+        if atomic:
+            self.assertTrue(git_delivery.prepare(state, tree, source_scope.snapshot(tree, state)))
+        state["status"] = "TASK_COMPLETE"
+        (run / "state.json").write_text(json.dumps(state))
+        return data, tree, run, state, report, report_bytes
+
+    def test_worktree_deliver_assess_and_project_delivery_keep_prior_review_report_local(self):
+        # 1) Atomic delivery in a task worktree: worktrees.deliver must NOT detach HEAD or add a second commit
+        # containing review/findings.json, and clean-worktrees (assess) must see the branch as holding its source.
+        data, tree, _run, state, report, report_bytes = self._two_turn_worktree(atomic=True)
+        expected_mode = stat.S_IMODE(report.lstat().st_mode)
+        head_before = git(tree, "rev-parse", "HEAD")
+        note = worktrees.deliver(state, tree)
+        self.assertIn(data["branch"], note)
+        self.assertEqual(head_before, git(tree, "rev-parse", "HEAD"))
+        self.assertEqual(f"refs/heads/{data['branch']}", git(tree, "symbolic-ref", "HEAD"))
+        self.assertEqual("1", git(self.project, "rev-list", "--count", f"{data['base_commit']}..{data['branch']}"))
+        self.assertNotIn("review/findings.json", git(self.project, "ls-tree", "-r", "--name-only", data["branch"]))
+        self.assertIn("greet.py", git(self.project, "ls-tree", "-r", "--name-only", data["branch"]))
+        self.assertEqual(report_bytes, report.read_bytes())
+
+        registered = worktrees._registered(self.project)
+        ok, reason = worktrees.assess(self.project, tree, data["branch"], registered)
+        self.assertTrue(ok, reason)
+
+        # Tampering with the local report (mode, bytes, symlink, hardlink, unrelated sibling) makes assess refuse.
+        report.chmod(0o600 if expected_mode != 0o600 else 0o640)
+        self.assertFalse(worktrees.assess(self.project, tree, data["branch"], registered)[0])
+        report.chmod(0o755)
+        self.assertFalse(worktrees.assess(self.project, tree, data["branch"], registered)[0])
+        report.chmod(expected_mode)
+        self.assertTrue(worktrees.assess(self.project, tree, data["branch"], registered)[0])
+
+        report.write_bytes(report_bytes + b"tampered\n")
+        self.assertFalse(worktrees.assess(self.project, tree, data["branch"], registered)[0])
+        report.write_bytes(report_bytes)
+        report.chmod(expected_mode)
+
+        mirror = tree / ".autocode/mirror.json"
+        mirror.write_bytes(report_bytes)
+        mirror.chmod(expected_mode)
+        report.unlink()
+        report.symlink_to(mirror)
+        self.assertFalse(worktrees.assess(self.project, tree, data["branch"], registered)[0])
+        report.unlink()
+        os.link(mirror, report)
+        self.assertFalse(worktrees.assess(self.project, tree, data["branch"], registered)[0])
+        report.unlink()
+        report.write_bytes(report_bytes)
+        report.chmod(expected_mode)
+        (tree / "review/extra.json").write_text("{}\n")
+        self.assertFalse(worktrees.assess(self.project, tree, data["branch"], registered)[0])
+        (tree / "review/extra.json").unlink()
+        self.assertTrue(worktrees.assess(self.project, tree, data["branch"], registered)[0])
+
+        # 2) Non-atomic task-worktree delivery and scratch project_delivery also exclude the local report.
+        data2, tree2, _run2, state2, report2, report2_bytes = self._two_turn_worktree(atomic=False)
+        worktrees.deliver(state2, tree2)
+        listed2 = git(self.project, "ls-tree", "-r", "--name-only", data2["branch"])
+        self.assertIn("greet.py", listed2)
+        self.assertNotIn("review/findings.json", listed2)
+        self.assertEqual(report2_bytes, report2.read_bytes())
+
+        commit_id = project_delivery._commit(state2, tree2)
+        self.assertIsNotNone(commit_id)
+        self.assertNotIn("review/findings.json", git(tree2, "ls-tree", "-r", "--name-only", commit_id))
+        self.assertIn("greet.py", git(tree2, "ls-tree", "-r", "--name-only", commit_id))
 
 
 class CleanTests(Fixture):

@@ -440,7 +440,7 @@ def open_pull_request(
     tip = _git(project, "rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}")
     if tip == base_commit:
         raise PullRequestError("the run's branch holds no commit of its own yet; there is nothing to propose")
-    if _git(project, "rev-parse", f"{tip}^{{tree}}") != worktrees.source_tree(workspace):
+    if _git(project, "rev-parse", f"{tip}^{{tree}}") != worktrees.source_tree(workspace, run_dir=run_dir):
         raise PullRequestError(
             f"{branch} does not hold the run's worktree source as it is now; the worktree changed after the run "
             "completed. Continue the run so it checks and delivers that change first"

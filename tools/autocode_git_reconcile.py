@@ -6,6 +6,7 @@ must occur inside a successfully recorded Builder attempt for this plan.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -48,13 +49,41 @@ def builder_captures(state: RunState):
     return captures
 
 
-def builder_commits(state: RunState, workspace, current, git):
+def _unclean_status(status_output: bytes, local_only: set[str]) -> bool:
+    """Whether ``git status --porcelain -z --untracked-files=all`` names anything other than
+    an unstaged local-only prior review report."""
+    if not status_output:
+        return False
+    if not local_only:
+        return True
+    entries = status_output.split(b"\0")
+    index = 0
+    while index < len(entries):
+        item = entries[index]
+        index += 1
+        if not item:
+            continue
+        if len(item) < 4:
+            return True
+        code = item[:2]
+        name = os.fsdecode(item[3:])
+        if code[:1] in (b"R", b"C"):
+            index += 1
+            return True
+        if name not in local_only or code not in (b"??", b" M"):
+            return True
+    return False
+
+
+def builder_commits(state: RunState, workspace, current, git, *, local_only=()):
     """Return witnessed commits, refusing dirty trees, merges and external moves."""
     base, head = state.get("base_commit"), current["head"]
     if base == head:
         return []
     reason = "Moved HEAD lacks a clean, runner-witnessed Builder commit chain; preserve Git state for reconciliation"
-    if not base or git(workspace, "status", "--porcelain", "--untracked-files=normal"):
+    if not base or _unclean_status(
+        git(workspace, "status", "--porcelain", "-z", "--untracked-files=all"), set(local_only)
+    ):
         raise ValueError(reason)
     if (
         state.get("task_branch")

@@ -30,7 +30,7 @@ Lower layer only: Git, files and ``autocode_workspaces``; never ``autocode``.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
     from .autocode_run_state import RunState
@@ -46,10 +46,14 @@ from pathlib import Path
 
 try:
     from . import autocode_registry as registry
+    from . import autocode_runner_files as runner_files
+    from . import autocode_source_scope as source_scope
     from . import autocode_util as util
     from . import autocode_workspaces as workspaces
 except ImportError:
     import autocode_registry as registry
+    import autocode_runner_files as runner_files
+    import autocode_source_scope as source_scope
     import autocode_util as util
     import autocode_workspaces as workspaces
 
@@ -80,14 +84,65 @@ def _git(root, *args, env=None, check=True):
     return result.stdout.strip()
 
 
-def source_tree(worktree) -> str:
-    """The Git tree of the worktree's current source, built without touching its index."""
+def local_excludes(workspace, *, state: RunState | None = None, run_dir=None, states=None) -> set[str]:
+    """Authenticated unchanged prior-review files outside approved scope to keep local on disk."""
+    loaded: list[dict] = []
+    if state is not None:
+        loaded = [cast(dict, state)]
+    elif states is not None:
+        loaded = [row for row in states if isinstance(row, dict)]
+    elif run_dir is not None:
+        state_path = Path(run_dir) / "state.json"
+        try:
+            if not state_path.is_symlink() and state_path.is_file():
+                data = json.loads(state_path.read_text())
+                if isinstance(data, dict):
+                    loaded = [data]
+        except (OSError, ValueError):
+            loaded = []
+    if not loaded:
+        return set()
+    resolved_workspace = Path(workspace).resolve()
+    matched = []
+    for row in loaded:
+        saved_ws = row.get("workspace")
+        if isinstance(saved_ws, str) and saved_ws:
+            try:
+                if Path(saved_ws).resolve() != resolved_workspace:
+                    continue
+            except OSError:
+                continue
+        matched.append(row)
+    if not matched:
+        return set()
+    if len(matched) == 1:
+        only = cast("RunState", matched[0])
+        return runner_files.local_only(only, workspace, source_scope.paths(only))
+    approved: set[str] = set()
+    unchanged: set[str] = set()
+    for row in matched:
+        typed = cast("RunState", row)
+        approved.update(source_scope.paths(typed))
+        unchanged.update(runner_files.runner_files(typed, workspace)[1])
+    return {name for name in unchanged if not runner_files._in_scope(name, approved)}
+
+
+def source_tree(worktree, *, state: RunState | None = None, run_dir=None, exclude=None) -> str:
+    """The Git tree of the worktree's current source, built without touching its index.
+
+    Authenticated unchanged local-only prior-review reports (``local_excludes``) are restored
+    to their ``HEAD`` tree entry (omitted when untracked, retaining their ``HEAD`` blob when
+    tracked) so they remain on disk without entering delivery commits or breaking clean checks.
+    """
+    excluded = set(exclude) if exclude is not None else local_excludes(worktree, state=state, run_dir=run_dir)
     with tempfile.TemporaryDirectory() as scratch:
         env = {"GIT_INDEX_FILE": str(Path(scratch) / "index")}
         _git(worktree, "read-tree", "HEAD", env=env)
         _git(worktree, "add", "-A", "--", ".", env=env)
         for pathspec in SOURCE_EXCLUDES:
             _git(worktree, "reset", "-q", "--", pathspec, env=env, check=False)
+        for path in sorted(excluded):
+            _git(worktree, "reset", "-q", "HEAD", "--", ":(literal)" + path, env=env, check=False)
         return _git(worktree, "write-tree", env=env)
 
 
@@ -130,7 +185,7 @@ def deliver(state: RunState, workspace) -> str:
         return ""
     try:
         tip = _git(workspace, "rev-parse", "--verify", f"refs/heads/{branch}")
-        tree = source_tree(workspace)
+        tree = source_tree(workspace, state=state)
         if tree == _git(workspace, "rev-parse", f"{tip}^{{tree}}"):
             return f"\nDelivered on branch {branch} ({tip[:12]})."
         # Detach first, so moving the branch leaves this worktree's HEAD where it is.
@@ -244,9 +299,11 @@ def assess(project, tree, branch, registered):
     runs = sorted((tree / ".autocode" / "runs").glob("*/state.json"))
     if not runs:
         return False, "no AutoCode run here"
+    states = []
     for path in runs:
         try:
-            status = json.loads(path.read_text()).get("status")
+            loaded_state = json.loads(path.read_text())
+            status = loaded_state.get("status") if isinstance(loaded_state, dict) else None
         except (OSError, ValueError):
             return False, f"{path.parent.name}: unreadable state"
         if status != COMPLETE:
@@ -260,10 +317,13 @@ def assess(project, tree, branch, registered):
                 f"{path.parent.name} is {status}; finish it, or drop it yourself with "
                 f"git -C {project} worktree remove --force {tree} (its run records go with it){forget}"
             )
+        states.append(loaded_state)
     if not branch:
         return False, "no branch; commit its work to a branch first"
     try:
-        if source_tree(tree) != _git(project, "rev-parse", f"refs/heads/{branch}^{{tree}}"):
+        if source_tree(tree, exclude=local_excludes(tree, states=states)) != _git(
+            project, "rev-parse", f"refs/heads/{branch}^{{tree}}"
+        ):
             return False, f"source differs from {branch}; commit it to the branch first"
     except ValueError as error:
         return False, str(error)

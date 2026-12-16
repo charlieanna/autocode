@@ -8,6 +8,8 @@ answer to a finished run (docs/cli.md, "Waiting or finished").
 import copy
 import hashlib
 import json
+import os
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -15,12 +17,15 @@ import uuid
 from pathlib import Path
 
 import autocode_chat_history as chat_history
+import autocode_contract_identity as identity
 import autocode_contract_revision as revision
 import autocode_follow_up as follow_up
 import autocode_run_view as run_view
+import autocode_source_scope as scope
 import autocode_status as status_view
 import autocode_util as util
 import autocode_workflows as workflows
+from goal_fixtures import body
 from units import autoplanner
 
 FINDINGS = [
@@ -753,6 +758,130 @@ class FollowUpTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cannot be read"):
             follow_up.accept(self.state, "Fix them.", self.workspace, "t1")
         self.assertEqual(before, self.state)
+
+    def test_completed_review_turn_records_authenticated_review_artifact_metadata_and_skips_unproven_files(self):
+        run_dir = self.workspace / ".autocode/runs/review-turn"
+        run_dir.mkdir(parents=True)
+        # Start cleanly without review/findings.json in Turn 1's before snapshot.
+        report = self.workspace / "review/findings.json"
+        report.unlink()
+        before_ref = run_dir / "start.before.json"
+        util.atomic_json(before_ref, util.snapshot(self.workspace))
+
+        plan = body()
+        plan["milestones"] = [
+            {
+                "id": "M1",
+                "objective": "Review",
+                "acceptance_criteria": ["C1"],
+                "affected_paths": ["review/findings.json"],
+            }
+        ]
+        contract = {"task_id": "t", "revision": 1, "body": plan}
+        contract["hash"] = util.digest(contract)
+        approval = {"kind": "goal_approval", "actor": "user_cli", "token": identity.token(contract)}
+        contract.update(approval_status="approved", approval_event=approval, origin="draft_plan")
+
+        payload = json.dumps({"verdict": "request_changes", "findings": FINDINGS}) + "\n"
+        report.write_text(payload)
+        report.chmod(0o644)
+        expected_mode = stat.S_IMODE(report.lstat().st_mode)
+        expected_sha = hashlib.sha256(payload.encode()).hexdigest()
+
+        base_state = {
+            "version": 3,
+            "status": "TASK_COMPLETE",
+            "phase": "COMPLETE",
+            "next_stage": None,
+            "completed_at": "t0",
+            "task": "Review pr-184.patch",
+            "settings": {},
+            "workspace": str(self.workspace),
+            "run_dir": str(run_dir),
+            "workflow": {"kind": "review", "reason": "review", "signals": [], "source": "model", "then": "draft_plan"},
+            "goal_contract": contract,
+            "user_events": [approval],
+        }
+        after = scope.snapshot(self.workspace, base_state)
+        after_ref = run_dir / "builder.after.json"
+        util.atomic_json(after_ref, after)
+        base_state["stages"] = [
+            {"stage": "requirements_gather", "exit_code": 0, "before_ref": str(before_ref)},
+            {
+                "stage": "builder",
+                "exit_code": 0,
+                "contract_hash": contract["hash"],
+                "source_revision": after["revision"],
+                "before_ref": str(before_ref),
+                "after_ref": str(after_ref),
+            },
+        ]
+        base_state["validation"] = {
+            "verdict": "PASS",
+            "source_revision": after["revision"],
+            "contract_hash": contract["hash"],
+            "contract_revision": contract["revision"],
+        }
+
+        # 1) Authentic regular file written by Turn 1 is recorded with exact sha256, mode, kind="file", and provenance.
+        clean = copy.deepcopy(base_state)
+        follow_up.accept(clean, "Fix them.", self.workspace, "t1")
+        self.assertEqual(
+            [
+                {
+                    "path": "review/findings.json",
+                    "sha256": expected_sha,
+                    "mode": expected_mode,
+                    "kind": "file",
+                    "provenance": {
+                        "source": "validated_turn",
+                        "contract_hash": contract["hash"],
+                        "source_revision": after["revision"],
+                        "before_ref": str(before_ref),
+                        "after_ref": str(after_ref),
+                    },
+                }
+            ],
+            follow_up.current(clean)["previous"].get("review_artifacts"),
+        )
+
+        # 2) Post-completion edit or unrelated sibling under review/ is never authenticated.
+        (self.workspace / "review/extra.json").write_text("{}\n")
+        with_extra = copy.deepcopy(base_state)
+        follow_up.accept(with_extra, "Fix them.", self.workspace, "t1")
+        self.assertEqual(
+            ["review/findings.json"],
+            [row["path"] for row in follow_up.current(with_extra)["previous"].get("review_artifacts") or []],
+        )
+        (self.workspace / "review/extra.json").unlink()
+
+        report.write_text(payload + "edited\n")
+        tampered = copy.deepcopy(base_state)
+        follow_up.accept(tampered, "Fix them.", self.workspace, "t1")
+        self.assertNotIn("review_artifacts", follow_up.current(tampered)["previous"])
+
+        # 3) Symlink or hardlink pointing to identical bytes is never authenticated.
+        mirror = run_dir / "mirror.json"
+        mirror.write_text(payload)
+        mirror.chmod(expected_mode)
+        report.unlink()
+        report.symlink_to(mirror)
+        linked = copy.deepcopy(base_state)
+        follow_up.accept(linked, "Fix them.", self.workspace, "t1")
+        self.assertNotIn("review_artifacts", follow_up.current(linked)["previous"])
+
+        report.unlink()
+        os.link(mirror, report)
+        hardlinked = copy.deepcopy(base_state)
+        follow_up.accept(hardlinked, "Fix them.", self.workspace, "t1")
+        self.assertNotIn("review_artifacts", follow_up.current(hardlinked)["previous"])
+
+        # 4) Unauthenticated legacy state["review"] without report_sha256 records no review_artifacts.
+        report.unlink()
+        report.write_text(payload)
+        legacy_unhashed = copy.deepcopy(self.state)
+        follow_up.accept(legacy_unhashed, "Fix them.", self.workspace, "t1")
+        self.assertNotIn("review_artifacts", follow_up.current(legacy_unhashed)["previous"])
 
 
 class FollowUpTranscriptTests(unittest.TestCase):
