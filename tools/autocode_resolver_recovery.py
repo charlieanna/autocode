@@ -1551,6 +1551,7 @@ def route_known_change(runtime, state: RunState, decision, record, *, run_dir, r
     candidate["repair_plan"] = plan
     candidate.setdefault("resolution_history", []).append(copy.deepcopy(plan))
     runtime.goals.record_decision(candidate, decision)
+    candidate.pop("agent_request", None)
     candidate.update(
         {
             "status": "RUNNING",

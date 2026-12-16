@@ -208,6 +208,16 @@ class BuilderFirstTests(unittest.TestCase):
         self.assertFalse(completion._builder_first(state, "r1", stage="review_checkpoint"))
         self.assertEqual("review_checkpoint", state["next_stage"])
 
+    def test_an_inactive_or_empty_agent_request_still_uses_builder_first(self):
+        for stale in ({}, {"role": "builder", "request": {"kind": "none"}}, {"role": "builder", "request": {}}):
+            with self.subTest(stale=stale):
+                state = self.state()
+                state["next_stage"] = "review_checkpoint"
+                state["agent_request"] = stale
+                self.open_finding(state)
+                self.assertTrue(completion._builder_first(state, "r1", stage="review_checkpoint"))
+                self.assertEqual("builder", state["next_stage"])
+
     def run_dir(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

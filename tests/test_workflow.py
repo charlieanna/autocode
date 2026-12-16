@@ -391,6 +391,194 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual("review_checkpoint", self.state["next_stage"])
         self.assertEqual("review_checkpoint", self.state["resolver_human_proposal"]["next_stage"])
 
+    def test_builder_user_request_out_of_scope_under_combined_review_still_pauses_assignment_scope(self):
+        self.enable()
+        self.state["current_task"] = {
+            "id": "t1",
+            "affected_paths": ["README.md"],
+            "contract_hash": self.state["goal_contract"]["hash"],
+            "contract_revision": self.state["goal_contract"]["revision"],
+        }
+        common = envelope(self.state)
+        builder_report = {
+            **common,
+            "summary": "Edited an out-of-scope file and asked a question",
+            "changed_files": ["outside.py"],
+            "checks_run": ["true"],
+            "evidence_refs": ["README.md"],
+            "risks": [],
+            "user_request": {
+                "kind": "contradiction",
+                "discovered": "Unrelated failure",
+                "decision_needed": "Accept it",
+                "impact": "Scope check must still fail",
+                "options": ["Accept"],
+                "proposed_delta": "",
+            },
+        }
+        builder_record = {
+            "stage": "builder",
+            "role": "builder",
+            "iteration": 1,
+            "events": self.record()["events"],
+            "source_revision": s.snapshot(self.root)["revision"],
+            "changed_files": ["outside.py"],
+            "output": str(self.run / "builder.json"),
+        }
+        with self.assertRaises(s.Paused) as caught:
+            runner.apply_result(self.state, "builder", builder_report, builder_record, self.root, self.run)
+        self.assertEqual("PAUSED_ASSIGNMENT_SCOPE", caught.exception.status)
+        self.assertNotIn("agent_request", self.state)
+
+    def test_builder_user_request_under_combined_review_still_refuses_complete_with_open_blocking_finding(self):
+        self.enable()
+        self.open_findings()
+        common = envelope(self.state)
+        builder_report = {
+            **common,
+            "summary": "Submitted change with question",
+            "changed_files": ["README.md"],
+            "checks_run": ["true"],
+            "evidence_refs": ["README.md"],
+            "risks": [],
+            "user_request": {
+                "kind": "contradiction",
+                "discovered": "Sandbox limitation",
+                "decision_needed": "Confirm",
+                "impact": "Check still requires valid completion proof",
+                "options": ["Confirm"],
+                "proposed_delta": "",
+            },
+        }
+        builder_record = {
+            "stage": "builder",
+            "role": "builder",
+            "iteration": 1,
+            "events": self.record()["events"],
+            "source_revision": s.snapshot(self.root)["revision"],
+            "changed_files": ["README.md"],
+            "output": str(self.run / "builder.json"),
+        }
+        runner.apply_result(self.state, "builder", builder_report, builder_record, self.root, self.run)
+        self.assertEqual("review_checkpoint", self.state["next_stage"])
+        with self.assertRaises(s.Paused) as caught:
+            self.apply()
+        self.assertEqual("PAUSED_COMPLETION_GATE", caught.exception.status)
+        self.assertNotEqual("TASK_COMPLETE", self.state["status"])
+
+    def test_normal_builder_round_clears_stale_agent_request_and_restores_builder_first(self):
+        import autocode_completion_result as completion_result
+        import autocode_proof_findings as proof_findings
+
+        self.enable()
+        (self.root / "README.md").write_text("hi\n")
+        self.state["agent_request"] = {"role": "builder", "request": {"kind": "contradiction"}}
+        common = envelope(self.state)
+        builder_report = {
+            **common,
+            "summary": "Normal build round with no user_request",
+            "changed_files": ["README.md"],
+            "checks_run": ["true"],
+            "evidence_refs": ["README.md"],
+            "risks": [],
+            "user_request": {
+                "kind": "none",
+                "discovered": "",
+                "decision_needed": "",
+                "impact": "",
+                "options": [],
+                "proposed_delta": "",
+            },
+        }
+        rev = s.snapshot(self.root)["revision"]
+        builder_record = {
+            "stage": "builder",
+            "role": "builder",
+            "iteration": 2,
+            "events": self.record()["events"],
+            "source_revision": rev,
+            "changed_files": ["README.md"],
+            "after_ref": None,
+            "diff_ref": None,
+            "output": str(self.run / "builder-2.json"),
+        }
+        runner.apply_result(self.state, "builder", builder_report, builder_record, self.root, self.run)
+        self.assertNotIn("agent_request", self.state)
+        self.state["regression_proof"] = {
+            "verdict": "FAIL",
+            "failures": ["No regression test"],
+            "source_revision": rev,
+            "path": str(self.run / "verification.json"),
+        }
+        proof_findings.reconcile(self.state, rev, required=True, proved=False, reason="Completion rejected")
+        self.assertTrue(completion_result._builder_first(self.state, rev, stage="review_checkpoint"))
+        self.assertEqual("builder", self.state["next_stage"])
+
+    def test_wait_for_user_permission_reuse_and_operational_settle_preserve_review_checkpoint(self):
+        import autocode_operational_settle as operational_settle
+        from units import autoresolver
+
+        self.enable()
+        # 1. Permission reuse honors next_stage="review_checkpoint"
+        req = {
+            "kind": "permission",
+            "discovered": "Need tool access",
+            "decision_needed": "Allow access",
+            "impact": "Allows test run",
+            "options": ["Allow", "Deny"],
+            "proposed_delta": "",
+        }
+        ans_event = {
+            "kind": "permission_answer",
+            "actor": "user_cli",
+            "contract_token": lifecycle.token(self.state["goal_contract"]),
+            "request": req,
+            "text": "Deny",
+        }
+        self.state.setdefault("user_events", []).append(ans_event)
+        self.state.setdefault("answers", {})["ans-1"] = ans_event
+        lifecycle.wait_for_user(self.state, req, origin={"stage": "review_completion"}, next_stage="review_checkpoint")
+        self.assertEqual("RUNNING", self.state["status"])
+        self.assertEqual("review_checkpoint", self.state["next_stage"])
+
+        # 2. Operational timeout settle honors next_stage="review_checkpoint"
+        timeout_req = {
+            "kind": "permission",
+            "discovered": "Verification timed out",
+            "decision_needed": "Raise test timeout",
+            "impact": "Lets suite finish",
+            "options": ["Raise to 5400s", "Decline"],
+            "proposed_delta": json.dumps(
+                {
+                    "operational_options": [
+                        {"option": "Raise to 5400s", "changes": {"settings.regression.test_timeout": 5400}},
+                        {"option": "Decline", "changes": {}},
+                    ]
+                }
+            ),
+        }
+        self.state["next_stage"] = "builder"
+        with unittest.mock.patch.object(operational_settle, "settle", return_value=True):
+            lifecycle.wait_for_user(
+                self.state, timeout_req, origin={"stage": "review_completion"}, next_stage="review_checkpoint"
+            )
+        self.assertEqual("RUNNING", self.state["status"])
+        self.assertEqual("review_checkpoint", self.state["next_stage"])
+
+        # 3. autoresolver.wait_on_existing_diagnosis preserves review_checkpoint under combined review
+        diag_path = self.run / "resolver-diag.json"
+        diag_path.write_text("{}")
+        self.state["resolution_request"] = {"source_stage": "review_completion", "evidence_hashes": {}}
+        autoresolver.wait_on_existing_diagnosis(
+            self.state,
+            {"user_request": {"kind": "none"}},
+            {"output": str(self.run / "review.json"), "source_revision": s.snapshot(self.root)["revision"]},
+            {"diagnosis": "Still blocked", "diagnosis_output": str(diag_path), "evidence_hashes": {}},
+            source_stage="review_completion",
+        )
+        self.assertEqual("review_checkpoint", self.state["next_stage"])
+        self.assertEqual("review_checkpoint", self.state["resolver_human_proposal"]["next_stage"])
+
     def test_a_combined_review_naming_its_new_finding_in_words_assigns_every_open_finding(self):
         # Live fast-lane run, 2026-11-29: a finding gets its id only when its report is recorded, so the combined
         # review wrote the new finding's description in next_task.findings; it was refused three times and the

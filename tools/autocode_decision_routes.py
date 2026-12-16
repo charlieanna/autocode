@@ -126,8 +126,9 @@ def user_request(
         goals.record_decision(state, value)
         state.pop("agent_request", None)
         return True
-    state["agent_request"] = {"role": stage, "request": copy.deepcopy(value["user_request"])}
     if stage == "builder":
+        assert_within_assignment(state, record)
+        state["agent_request"] = {"role": stage, "request": copy.deepcopy(value["user_request"])}
         state.update(
             {
                 "implementation": {
@@ -138,10 +139,11 @@ def user_request(
                 "changed_files": record.get("changed_files", []),
                 "source_snapshot": record.get("after_ref"),
                 "diff_ref": record.get("diff_ref"),
-                "next_stage": workflow.builder_review_stage(state) if combined else "review_completion",
             }
         )
+        state["next_stage"] = workflow.builder_review_stage(state) if combined else "review_completion"
         return True
+    state["agent_request"] = {"role": stage, "request": copy.deepcopy(value["user_request"])}
     return False
 
 
