@@ -393,3 +393,118 @@ class CatalogTests(unittest.TestCase):
                     prepare.add_test_overlay(overlay, source, reference, base)
                 self.assertFalse((source / "tests").exists())
                 self.assertFalse((reference / "src/preservation.test.cjs").exists())
+
+    def test_go_http2_successor_clarifies_grouping_and_preserves_original_cases(self):
+        cases = {row["id"]: row for row in json.loads((ROOT / "arena/catalog.json").read_text())["cases"]}
+        expected_hashes = {
+            "arena/cases/go-http2-hung-reset-health/issue.json": (
+                "440833afd101edad5330883370fbdd01a9e545f443f7a3f631c2ef9fd840d124"
+            ),
+            "arena/cases/go-http2-hung-reset-health/oracle.py": (
+                "6daeda9cc7946b1933a061f34ad03e9cb6061bd90f3fe5b80e769124d03fcf0c"
+            ),
+            "arena/cases/sympy-matrix-derivatives/issue.json": (
+                "a373fbe2fb1c69af4777f6197de422d51df10690ff6cfecedec00343102f9060"
+            ),
+            "arena/cases/sympy-matrix-derivatives/oracle.py": (
+                "5fd82753027a69d8eea819d709be088700f261c75b10f3f7a46cbd451272bb66"
+            ),
+        }
+        for rel, digest in expected_hashes.items():
+            self.assertEqual(digest, hashlib.sha256((ROOT / rel).read_bytes()).hexdigest(), rel)
+
+        self.assertIn("go-http2-hung-reset-health-v2", cases)
+        original = cases["go-http2-hung-reset-health"]
+        successor = cases["go-http2-hung-reset-health-v2"]
+        self.assertEqual("go-http2-hung-reset-health", successor["successor_of"])
+        self.assertEqual("go-http2-hung-reset-health", successor["fixture_case"])
+        self.assertNotIn("preparation_note", successor)
+        for field in (
+            "project",
+            "repository",
+            "source",
+            "base_commit",
+            "reference_commit",
+            "split",
+            "checks",
+            "issue_ref",
+            "tier",
+            "production_modules_changed",
+        ):
+            self.assertEqual(original[field], successor[field], field)
+
+        successor_dir = ROOT / "arena/cases/go-http2-hung-reset-health-v2"
+        self.assertFalse((successor_dir / "oracle.py").exists())
+        original_issue = json.loads((ROOT / "arena/cases/go-http2-hung-reset-health/issue.json").read_text())
+        successor_issue = json.loads((successor_dir / "issue.json").read_text())
+        self.assertEqual(
+            {"id": "go-http2-hung-reset-health-v2", "original_id": "go-http2-hung-reset-health"},
+            successor_issue["arena_successor"],
+        )
+        self.assertIn("problem-only adaptation", successor_issue["provenance"])
+        self.assertIn("first matching PING acknowledgment", successor_issue["body"])
+        self.assertIn("without requiring a follow-up PING", successor_issue["body"])
+        self.assertNotIn("without requiring a follow-up PING", original_issue["body"])
+        for internal in ("pendingResets", "writeStreamReset", "processPing", "TestTransportSendPingWithReset"):
+            self.assertNotIn(internal, successor_issue["body"])
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            repo = root / "upstream"
+            repo.mkdir()
+
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+            git("init", "-q")
+            (repo / "answer.py").write_text('print("broken")\n')
+            git("add", ".")
+            git("-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-qm", "baseline")
+            base = git("rev-parse", "HEAD")
+            (repo / "answer.py").write_text('print("correct")\n')
+            git("-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-qam", "reference")
+            fixed = git("rev-parse", "HEAD")
+            orig_dir = root / "cases/go-http2-hung-reset-health"
+            succ_dir = root / "cases/go-http2-hung-reset-health-v2"
+            orig_dir.mkdir(parents=True)
+            succ_dir.mkdir(parents=True)
+            (orig_dir / "issue.json").write_text(json.dumps(original_issue))
+            (succ_dir / "issue.json").write_text(json.dumps(successor_issue))
+            oracle = orig_dir / "oracle.py"
+            oracle.write_text(
+                "import json, sys\nfrom pathlib import Path\n"
+                'print(json.dumps({"checks": [{"name": "ok", "ok": '
+                '(Path(sys.argv[1]) / "answer.py").read_text() == \'print("correct")\\n\'}]}))\n'
+            )
+            destination = root / "arena"
+            base_case = {
+                "id": "go-http2-hung-reset-health",
+                "repository": str(repo),
+                "base_commit": base,
+                "reference_commit": fixed,
+                "issue_ref": original["issue_ref"],
+                "split": original["split"],
+                "checks": ["ok"],
+            }
+            prepare.prepare(
+                destination,
+                [
+                    base_case,
+                    {
+                        **base_case,
+                        "id": "go-http2-hung-reset-health-v2",
+                        "fixture_case": "go-http2-hung-reset-health",
+                        "successor_of": "go-http2-hung-reset-health",
+                    },
+                ],
+                catalog_root=root,
+                oracle_timeout=5,
+            )
+            admitted = json.loads((destination / "catalog.json").read_text())["cases"]
+            self.assertEqual(
+                ["go-http2-hung-reset-health", "go-http2-hung-reset-health-v2"], [r["id"] for r in admitted]
+            )
+            self.assertEqual(admitted[0]["oracle_sha256"], admitted[1]["oracle_sha256"])
+            self.assertEqual(admitted[0]["base_commit"], admitted[1]["base_commit"])
+            self.assertNotIn("without requiring a follow-up PING", admitted[0]["task"])
+            self.assertIn("without requiring a follow-up PING", admitted[1]["task"])
