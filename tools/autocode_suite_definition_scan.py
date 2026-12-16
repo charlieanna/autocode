@@ -299,48 +299,134 @@ def _import_sites(text):
 
 
 def _strip_shell_comments(command: str) -> str:
-    """Strip unquoted word-initial POSIX ``#`` comments up to ``\\n``, preserving ``\\n``."""
+    """Strip unquoted top-level word-initial POSIX ``#`` comments up to ``\\n``, preserving ``\\n``.
+
+    Tracks nested POSIX quoting and substitutions (``'...'``, ``$'...'``, ``"..."``, ``$(...)``,
+    ``${...}``, `` `...` ``) and fails safe: never strips ``#`` inside any open construct or on
+    a line containing a substitution/ANSI-C quote, and returns ``command`` unchanged if any
+    construct remains unclosed at EOF.
+    """
     out: list[str] = []
-    quote: str | None = None
+    stack: list[str] = []
     at_word_start = True
+    complex_on_line = False
     i, n = 0, len(command)
     while i < n:
         ch = command[i]
-        if quote is None:
-            if ch == "\\":
-                out.append(command[i : i + 2])
-                i += 2
-                at_word_start = False
-            elif ch in "'\"":
-                quote = ch
-                out.append(ch)
-                i += 1
-                at_word_start = False
-            elif ch == "#" and at_word_start:
-                while i < n and command[i] != "\n":
-                    i += 1
-            else:
-                out.append(ch)
-                at_word_start = ch in " \t\r\n;&|<>"
-                i += 1
-        elif quote == "'":
+        top = stack[-1] if stack else None
+        if ch == "\n" and any(frame in {"cmdsub", "param", "bt", "dquote_bt", "ansi"} for frame in stack):
+            out.append(command[i:])
+            return "".join(out)
+        if top == "squote":
             out.append(ch)
             if ch == "'":
-                quote = None
+                stack.pop()
             i += 1
-        else:
+            continue
+        if top == "ansi":
             if ch == "\\" and i + 1 < n:
                 out.append(command[i : i + 2])
                 i += 2
             else:
                 out.append(ch)
-                if ch == '"':
-                    quote = None
+                if ch == "'":
+                    stack.pop()
                 i += 1
-    return "".join(out)
+            continue
+        if top in {"bt", "dquote_bt"}:
+            if ch == "\\" and i + 1 < n:
+                out.append(command[i : i + 2])
+                i += 2
+            else:
+                out.append(ch)
+                if ch == "`":
+                    stack.pop()
+                i += 1
+            continue
+        if top == "dquote":
+            if ch == "\\" and i + 1 < n:
+                out.append(command[i : i + 2])
+                i += 2
+            elif ch == '"':
+                out.append(ch)
+                stack.pop()
+                i += 1
+            elif ch == "$" and i + 1 < n and command[i + 1] in "({":
+                stack.append("cmdsub" if command[i + 1] == "(" else "param")
+                complex_on_line = True
+                out.append(command[i : i + 2])
+                i += 2
+            elif ch == "`":
+                stack.append("dquote_bt")
+                complex_on_line = True
+                out.append(ch)
+                i += 1
+            else:
+                out.append(ch)
+                i += 1
+            continue
+        if ch == "<" and top is None and i + 1 < n and command[i + 1] == "<":
+            out.append(command[i:])
+            return "".join(out)
+        if ch == "\\" and i + 1 < n:
+            out.append(command[i : i + 2])
+            i += 2
+            at_word_start = False
+        elif ch == "$" and i + 1 < n and command[i + 1] == "'":
+            stack.append("ansi")
+            complex_on_line = True
+            out.append(command[i : i + 2])
+            i += 2
+            at_word_start = False
+        elif ch == "$" and i + 1 < n and command[i + 1] in "({":
+            stack.append("cmdsub" if command[i + 1] == "(" else "param")
+            complex_on_line = True
+            out.append(command[i : i + 2])
+            i += 2
+            at_word_start = False
+        elif ch == "'":
+            stack.append("squote")
+            out.append(ch)
+            i += 1
+            at_word_start = False
+        elif ch == '"':
+            stack.append("dquote")
+            out.append(ch)
+            i += 1
+            at_word_start = False
+        elif ch == "`":
+            stack.append("bt")
+            complex_on_line = True
+            out.append(ch)
+            i += 1
+            at_word_start = False
+        elif ch == "(" and top in {"cmdsub", "paren"}:
+            stack.append("paren")
+            out.append(ch)
+            i += 1
+            at_word_start = True
+        elif (ch == ")" and top in {"cmdsub", "paren"}) or (ch == "}" and top == "param"):
+            stack.pop()
+            out.append(ch)
+            i += 1
+            at_word_start = False
+        elif ch == "#" and top is None and at_word_start and not complex_on_line:
+            while i < n and command[i] != "\n":
+                i += 1
+        else:
+            out.append(ch)
+            if ch == "\n":
+                at_word_start = True
+                complex_on_line = False
+            else:
+                at_word_start = ch in " \t\r;&|<>"
+            i += 1
+    return command if stack else "".join(out)
 
 
-def _script_relative_cd_target(args: list[str], script_dir: str | None) -> str | None:
+def _script_relative_cd_target(
+    args: list[str], script_dir: str | None, raw_args: list[str] | None = None
+) -> str | None:
     """Resolve a static script-relative ``cd`` idiom (e.g. ``cd "$(dirname "$0")"``) to a
     normalized tree-relative directory when ``script_dir`` is a known tracked script's folder."""
     if script_dir is None or not args:
@@ -354,9 +440,20 @@ def _script_relative_cd_target(args: list[str], script_dir: str | None) -> str |
                 return None
         else:
             return None
-    match = _SCRIPT_DIR_TARGET.fullmatch(" ".join(args))
+    joined = " ".join(args)
+    match = _SCRIPT_DIR_TARGET.fullmatch(joined)
     if match is None:
         return None
+    if raw_args is not None:
+        raw_joined = " ".join(raw_args)
+        if args[0].startswith("$("):
+            first = raw_joined.find(")")
+            end = (raw_joined.find(")", first + 1) if joined.count("$(") >= 2 and first >= 0 else first) + 1
+        else:
+            first = raw_joined.find("`")
+            end = (raw_joined.find("`", first + 1) if first >= 0 else -1) + 1
+        if end <= 0 or "'" in raw_joined[:end] or "\\" in raw_joined[:end]:
+            return None
     suffix = match.group(1)
     if not suffix:
         return script_dir

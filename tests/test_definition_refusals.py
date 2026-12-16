@@ -553,6 +553,11 @@ class DefinitionCostTests(unittest.TestCase):
             ("time_sh_c", f"time sh -c '{py} selector.py'", {}),
             ("if_then_sh_c", f"if true; then sh -c '{py} selector.py' ; fi", {}),
             ("time_sh_c_pos_arg", "time sh -c 'sh \"$1\"' python3 helper.sh", {}),
+            (
+                "nested_dquote_hash_cmdsub",
+                "sh nested_hash.sh",
+                {"nested_hash.sh": f'#!/bin/sh\necho "$(echo "x #")" && {py} selector.py\n'},
+            ),
         ]
         if shutil.which("ruby"):
             cases.append(

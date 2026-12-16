@@ -6,6 +6,7 @@ candidate changes — never spawns git or runs tests directly.
 
 from __future__ import annotations
 
+import io
 import json
 import posixpath
 import re
@@ -120,11 +121,20 @@ def analyze(
         # run-tests.js'` must pin lib/run-tests.js, not a root file of the
         # same name. A computed cd target cannot establish the boundary.
         def tokenize(text):
-            lexer = shlex.shlex(text, posix=True, punctuation_chars=";&|\n<>")
+            stream = io.StringIO(text)
+            lexer = shlex.shlex(stream, posix=True, punctuation_chars=";&|\n<>")
             lexer.whitespace_split = True
             lexer.whitespace = " \t\r"
             lexer.commenters = ""
-            return list(lexer)
+            tokens = []
+            while True:
+                start = stream.tell() - len(getattr(lexer, "_pushback_chars", ()))
+                token = lexer.get_token()
+                if token is None:
+                    break
+                end = stream.tell() - len(getattr(lexer, "_pushback_chars", ()))
+                tokens.append((token, text[start:end].strip(" \t\r")))
+            return tokens
 
         try:
             parsed = tokenize(command)
@@ -134,13 +144,14 @@ def analyze(
                     parsed = tokenize(stripped_comments)
         except ValueError:
             return [], "a shell command could not be parsed, so the suite definition boundary is unestablished"
-        bindings, segment, current = [], [], directory
+        bindings, segment, raw_segment, current = [], [], [], directory
 
         def finish(keep_directory):
             nonlocal current
             if segment[:1] == ["cd"] and keep_directory:
-                cd_args = segment[2:] if segment[1:2] == ["--"] else segment[1:]
-                script_landed = definition_scan._script_relative_cd_target(cd_args, script_dir)
+                cd_offset = 2 if segment[1:2] == ["--"] else 1
+                cd_args = segment[cd_offset:]
+                script_landed = definition_scan._script_relative_cd_target(cd_args, script_dir, raw_segment[cd_offset:])
                 if script_landed is not None:
                     target = " ".join(cd_args)
                     landed = script_landed
@@ -183,9 +194,10 @@ def analyze(
                     interpreter = invoked[1] if invoked is not None and offset == invoked[0] else None
                     bindings.append((word, current, interpreter))
             segment.clear()
+            raw_segment.clear()
             return ""
 
-        for word in parsed:
+        for word, raw_word in parsed:
             stripped = word.strip("\n")
             if word and (not stripped or (stripped in {"&&", ";", "||", "|", "&"} and set(word) <= set(";&|\n"))):
                 reason = finish(not stripped or stripped in {"&&", ";"})
@@ -194,6 +206,7 @@ def analyze(
                 bindings.append((stripped or ";", current, None))
                 continue
             segment.append(word)
+            raw_segment.append(raw_word)
         reason = finish(False)
         if reason:
             return [], reason

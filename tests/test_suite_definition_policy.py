@@ -510,6 +510,14 @@ class ScannerConsumerTests(unittest.TestCase):
         self.assertEqual("", found_sub.boundary)
         self.assertTrue({"run_sub.sh", "scripts/runner.js", "scripts/cases.json"} <= found_sub.paths)
 
+        mixed_subpath_script = {
+            **base_files,
+            "run_mixed.sh": '#!/bin/sh\nset -e\ncd "$(dirname "$0")"\'/scripts\'\nnode runner.js\n',
+        }
+        found_mixed = self.definition(mixed_subpath_script, "sh run_mixed.sh")
+        self.assertEqual("", found_mixed.boundary)
+        self.assertTrue({"run_mixed.sh", "scripts/runner.js", "scripts/cases.json"} <= found_mixed.paths)
+
         # Top-level `suite_command` and nested `sh -c` have no tracked `$0` script, so they fail closed.
         for command in (
             'cd "$(dirname "$0")" && node root_runner.js',
@@ -531,6 +539,13 @@ class ScannerConsumerTests(unittest.TestCase):
             ("scripts/bad.sh", 'cd "$(dirname "$0")/$VAR"', "computed"),
             ("scripts/bad.sh", 'cd "$(mktemp -d)"', "computed"),
             ("scripts/bad.sh", 'cd "$(dirname "$0")/foo" extra', "computed"),
+            ("scripts/bad.sh", "cd '$(dirname $0)'", "computed"),
+            ("scripts/bad.sh", "cd '`dirname $0`'", "computed"),
+            ("scripts/bad.sh", "cd '$(dirname ${BASH_SOURCE[0]})'", "computed"),
+            ("scripts/bad.sh", "cd '$(cd $(dirname $0) && pwd)'", "computed"),
+            ("scripts/bad.sh", "cd '$(dirname $0)'/sub", "computed"),
+            ("scripts/bad.sh", "cd \"$(dirname '$0')\"", "computed"),
+            ("scripts/bad.sh", 'cd "\\$(dirname \\$0)"', "computed"),
             ("root_escape.sh", 'cd "$(dirname "$0")/.."', "does not name a directory"),
             ("scripts/bad_sub.sh", 'cd "$(dirname "$0")/missing"', "does not name a directory"),
         ):
@@ -549,12 +564,41 @@ class ScannerConsumerTests(unittest.TestCase):
             ("single_quoted_hash", "#!/bin/sh\necho '#bypass' && node scripts/runner.js\n"),
             ("escaped_hash", "#!/bin/sh\necho \\#bypass && node scripts/runner.js\n"),
             ("mid_word_hash", "#!/bin/sh\necho foo#bar && node scripts/runner.js\n"),
+            ("cmdsub_nested_dquote", '#!/bin/sh\necho "$(echo "x #")" && node scripts/runner.js\n'),
+            ("backtick_nested_dquote", '#!/bin/sh\necho "`echo "x #"`" && node scripts/runner.js\n'),
+            ("param_nested_dquote", '#!/bin/sh\necho "${FOO:-"x #"}" && node scripts/runner.js\n'),
+            (
+                "multiline_cmdsub_nested_dquote",
+                '#!/bin/sh\necho "$(echo "x\n# inside nested quote\n")" && node scripts/runner.js\n',
+            ),
+            (
+                "multiline_cmdsub_closing_line",
+                '#!/bin/sh\necho "$(echo "x\n# inside nested quote")" && node scripts/runner.js\n',
+            ),
+            (
+                "multiline_case_in_cmdsub",
+                '#!/bin/sh\necho "$(case x in\nx) echo "a\n# inside" ;; esac)" && node scripts/runner.js\n',
+            ),
         ):
             with self.subTest(comment_case=label):
                 files = {**base_files, "scripts/comment_check.sh": body}
                 found = self.definition(files, "sh scripts/comment_check.sh")
                 self.assertEqual("", found.boundary)
                 self.assertTrue({"scripts/comment_check.sh", "scripts/runner.js", "scripts/cases.json"} <= found.paths)
+
+        # ANSI-C `$'...'` containing `#` must never strip trailing commands into a false empty boundary.
+        for label, body in (
+            ("ansi_c_unbalanced_shlex", "#!/bin/sh\necho $'a\\' # ' && node scripts/runner.js\n"),
+            ("ansi_c_escaped_trailing", "#!/bin/sh\necho $'a\\' # \\'' && node scripts/runner.js\n"),
+        ):
+            with self.subTest(ansi_case=label):
+                files = {**base_files, "scripts/ansi_check.sh": body}
+                found = self.definition(files, "sh scripts/ansi_check.sh")
+                # Must either fail closed OR retain scripts/runner.js — never drop scripts/runner.js silently.
+                self.assertTrue(
+                    bool(found.boundary) or {"scripts/runner.js", "scripts/cases.json"} <= found.paths,
+                    found,
+                )
 
 
 class PackagePolicyTests(unittest.TestCase):
