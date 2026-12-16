@@ -378,3 +378,293 @@ class UntestedCodeTests(unittest.TestCase):
                 plan_test_suite.check(self.state(workflow={"kind": kind}), body)
         plan_test_suite.check(self.state(settings={"regression": {"test_command": "python3 hello.py"}}), body)
         plan_test_suite.check(self.state(), body, origin=native_test_names.USER_EDIT)
+
+
+class SuiteEnvironmentPrerequisiteTests(unittest.TestCase):
+    """Missing suite dependencies at the selected cwd and interpreter are detected before approval (#4624)."""
+
+    @staticmethod
+    def _humanize_files(*, addopts: str = "") -> dict[str, str]:
+        ini = f'\n[tool.pytest.ini_options]\naddopts = "{addopts}"\n' if addopts else ""
+        return {
+            "pyproject.toml": (
+                '[project]\nname = "humanize-demo"\nversion = "0.1.0"\n'
+                '[dependency-groups]\ntest = ["freezegun", "pytest", "pytest-codspeed>=3.0"]\n' + ini
+            ),
+            "src/humanize_demo/__init__.py": "def intword(n):\n    return str(n)\n",
+            "tests/test_number.py": (
+                "from humanize_demo import intword\n\ndef test_intword():\n    assert intword(1) == '1'\n"
+            ),
+            "tests/test_time.py": (
+                "import fake_freezegun_4624\n\ndef test_frozen():\n    assert fake_freezegun_4624.READY\n"
+            ),
+            "tests/test_bench.py": ("def test_perf(benchmark):\n    assert benchmark(lambda: 1) == 1\n"),
+        }
+
+    @staticmethod
+    def _plan_body(affected=("src/humanize_demo/__init__.py", "tests/test_number.py")) -> dict:
+        body = goal_fixtures.body()
+        body["open_blocking_questions"] = []
+        body["acceptance_criteria"] = [
+            {
+                "id": "AC1",
+                "criterion": "intword formats superscript values",
+                "verification_method": "test: test_intword",
+                "human_review": False,
+            }
+        ]
+        body["milestones"][0]["acceptance_criteria"] = ["AC1"]
+        body["milestones"][0]["affected_paths"] = list(affected)
+        return body
+
+    @staticmethod
+    def _git_head(root) -> str:
+        import subprocess
+
+        return subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+
+    def test_detects_missing_module_and_pytest_plugin_at_selected_cwd_and_interpreter(self):
+        import tempfile
+        from pathlib import Path
+
+        project = Project(self._humanize_files())
+        self.addCleanup(project.close)
+        base = self._git_head(project.root)
+        cmd = f"{sys.executable} -m pytest -q"
+
+        entries = plan_test_suite.missing_suite_prerequisites(project.root, cmd, base=base)
+        prereqs = {row["prerequisite"] for row in entries}
+        self.assertIn("fake_freezegun_4624", prereqs, entries)
+        self.assertIn("benchmark", prereqs, entries)
+        self.assertIn("pytest-codspeed", prereqs, entries)
+        for row in entries:
+            self.assertEqual(str(project.root.resolve()), row["working_dir"])
+            self.assertEqual(sys.executable, row["interpreter"])
+            self.assertEqual(cmd, row["command"])
+
+        # Unrecognized plugin CLI option in pyproject.toml addopts (--codspeed) also flags pytest-codspeed.
+        addopts_proj = Project(self._humanize_files(addopts="--codspeed"))
+        self.addCleanup(addopts_proj.close)
+        addopts_entries = plan_test_suite.missing_suite_prerequisites(
+            addopts_proj.root, cmd, base=self._git_head(addopts_proj.root)
+        )
+        addopts_prereqs = {row["prerequisite"] for row in addopts_entries}
+        self.assertIn("--codspeed", addopts_prereqs, addopts_entries)
+        self.assertIn("pytest-codspeed", addopts_prereqs, addopts_entries)
+
+        # Subpackage working directory (cd packages/sub && ...).
+        sub_proj = Project(
+            {
+                "README.md": "monorepo\n",
+                "packages/sub/pyproject.toml": '[project]\nname = "sub"\n',
+                "packages/sub/sub.py": "VAL = 1\n",
+                "packages/sub/tests/test_sub.py": "import fake_sub_dep_4624\ndef test_s():\n    assert fake_sub_dep_4624\n",
+            }
+        )
+        self.addCleanup(sub_proj.close)
+        sub_cmd = f"cd packages/sub && {sys.executable} -m pytest -q"
+        sub_entries = plan_test_suite.missing_suite_prerequisites(
+            sub_proj.root, sub_cmd, base=self._git_head(sub_proj.root)
+        )
+        self.assertEqual({"fake_sub_dep_4624"}, {row["prerequisite"] for row in sub_entries}, sub_entries)
+        self.assertEqual(str((sub_proj.root / "packages" / "sub").resolve()), sub_entries[0]["working_dir"])
+
+        # Unittest suite missing dependency (detected without executing test methods).
+        marker = Path(tempfile.mkdtemp(prefix="ut-no-exec-")) / "ran.txt"
+        self.addCleanup(
+            lambda: marker.parent.exists() and __import__("shutil").rmtree(marker.parent, ignore_errors=True)
+        )
+        ut_proj = Project(
+            {
+                "app.py": "X = 1\n",
+                "tests/test_ok.py": (
+                    f"import unittest\nfrom pathlib import Path\n"
+                    f"class T(unittest.TestCase):\n"
+                    f"    def test_side_effect(self):\n"
+                    f"        Path({str(marker)!r}).write_text('ran')\n"
+                ),
+                "tests/test_dep.py": "import fake_ut_dep_4624\nimport unittest\nclass U(unittest.TestCase):\n    pass\n",
+            }
+        )
+        self.addCleanup(ut_proj.close)
+        ut_cmd = f"{sys.executable} -m unittest discover -v -s tests"
+        ut_entries = plan_test_suite.missing_suite_prerequisites(
+            ut_proj.root, ut_cmd, base=self._git_head(ut_proj.root)
+        )
+        self.assertEqual({"fake_ut_dep_4624"}, {row["prerequisite"] for row in ut_entries}, ut_entries)
+        self.assertFalse(marker.exists(), "prerequisite probe must never execute test methods")
+
+        # SyntaxError and broken workspace-owned imports (package, root module, PEP 420 namespace package)
+        # are NOT misclassified as missing external prerequisites.
+        broken_proj = Project(
+            {
+                "pyproject.toml": '[project]\nname = "broken"\n',
+                "broken_pkg/__init__.py": "def oops(:\n",
+                "mytool.py": "VAL = 1\n",
+                "src/myns/sub/mod.py": "X = 1\n",
+                "topns/mod.py": "Y = 2\n",
+                "tests/test_broken.py": "from broken_pkg.missing_internal import x\ndef test_x():\n    assert x\n",
+                "tests/test_root_mod.py": "from mytool.broken_sub import y\ndef test_y():\n    assert y\n",
+                "tests/test_src_ns.py": "from myns.missing import Z\ndef test_z():\n    assert Z\n",
+                "tests/test_top_ns.py": "from topns.missing import W\ndef test_w():\n    assert W\n",
+            }
+        )
+        self.addCleanup(broken_proj.close)
+        self.assertEqual(
+            [],
+            plan_test_suite.missing_suite_prerequisites(broken_proj.root, cmd, base=self._git_head(broken_proj.root)),
+        )
+
+        # Bare pytest wrapper scripts (empty or non-Python #!/bin/sh shebang) never crash or invoke /bin/sh -c.
+        with tempfile.TemporaryDirectory(prefix="bare-pytest-4624-") as bindir:
+            wrapper = Path(bindir) / "pytest"
+            wrapper.write_text(f'#!/bin/sh\nexec {sys.executable} -m pytest "$@"\n')
+            wrapper.chmod(0o755)
+            bare_entries = plan_test_suite.missing_suite_prerequisites(project.root, f"{wrapper} -q", base=base)
+            self.assertIn("fake_freezegun_4624", {row["prerequisite"] for row in bare_entries}, bare_entries)
+            self.assertIn("benchmark", {row["prerequisite"] for row in bare_entries}, bare_entries)
+            empty_wrapper = Path(bindir) / "empty" / "pytest"
+            empty_wrapper.parent.mkdir()
+            empty_wrapper.write_text("")
+            empty_wrapper.chmod(0o755)
+            self.assertEqual(
+                [], plan_test_suite.missing_suite_prerequisites(project.root, f"{empty_wrapper} -q", base=base)
+            )
+
+    @staticmethod
+    def _create_isolated_venv(venv_dir):
+        import subprocess
+        import sysconfig
+        import venv
+        from pathlib import Path
+
+        venv.EnvBuilder(symlinks=True, with_pip=False).create(venv_dir)
+        vpy = Path(venv_dir) / "bin" / "python"
+        sp = Path(
+            subprocess.check_output(
+                [str(vpy), "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"], text=True
+            ).strip()
+        )
+        (sp / "_host_pytest.pth").write_text(sysconfig.get_path("purelib") + "\n")
+        (sp / "fake_freezegun_4624.py").write_text("READY = True\n")
+        (sp / "fake_codspeed_plugin.py").write_text(
+            "import pytest\n\n"
+            "def pytest_addoption(parser):\n"
+            "    parser.addoption('--codspeed', action='store_true', default=False)\n\n"
+            "@pytest.fixture\n"
+            "def benchmark():\n"
+            "    return lambda fn: fn()\n"
+        )
+        dist = sp / "pytest_codspeed-3.0.0.dist-info"
+        dist.mkdir()
+        (dist / "METADATA").write_text("Metadata-Version: 2.1\nName: pytest-codspeed\nVersion: 3.0.0\n")
+        (dist / "entry_points.txt").write_text("[pytest11]\ncodspeed = fake_codspeed_plugin\n")
+        return vpy
+
+    def test_install_draft_and_approve_block_when_suite_deps_missing_and_allow_isolated_env(self):
+        import tempfile
+        from pathlib import Path
+
+        import autocode_run_view as run_view
+        import autocode_source_binding as source_binding
+
+        project = Project(self._humanize_files())
+        self.addCleanup(project.close)
+        base = self._git_head(project.root)
+        before_files = sorted(
+            p.relative_to(project.root).as_posix() for p in project.root.rglob("*") if ".git" not in p.parts
+        )
+
+        state = {
+            "task": "Add superscript map to intword",
+            "task_id": "task-4624",
+            "version": 3,
+            "workspace": str(project.root),
+            "base_commit": base,
+            "status": "RUNNING",
+            "settings": {"regression": {"test_command": f"{sys.executable} -m pytest -q"}},
+            "answers": {},
+            "user_events": [],
+            "brief_feedback": [],
+        }
+        plan_body = self._plan_body()
+        lifecycle.install_draft(state, plan_body, origin="planner_draft")
+
+        # Must pause BEFORE AWAITING_GOAL_APPROVAL, preserve plan_task next_stage (no forced re-planning),
+        # and expose exact missing prerequisites in run view.
+        self.assertEqual("PAUSED_TASK_PREFLIGHT", state["status"], state)
+        self.assertEqual("plan_task", state["next_stage"])
+        self.assertNotEqual("AWAITING_GOAL_APPROVAL", state["status"])
+        view = run_view.view(state)
+        missing_names = {row["prerequisite"] for row in view["missing_prerequisites"]}
+        self.assertIn("fake_freezegun_4624", missing_names, view["missing_prerequisites"])
+        self.assertIn("pytest-codspeed", missing_names, view["missing_prerequisites"])
+        self.assertIn("fake_freezegun_4624", state.get("stop_reason", ""))
+        self.assertIn("pytest-codspeed", state.get("stop_reason", ""))
+        # Never modifies/installs into the workspace and never narrows the suite command.
+        after_files = sorted(
+            p.relative_to(project.root).as_posix() for p in project.root.rglob("*") if ".git" not in p.parts
+        )
+        self.assertEqual(before_files, after_files)
+        self.assertEqual(f"{sys.executable} -m pytest -q", state["settings"]["regression"]["test_command"])
+
+        # Also honors explicit regression_command and test_root in environment_prerequisites.
+        reg_state = {
+            "task": "Check regression command",
+            "workspace": str(project.root),
+            "base_commit": base,
+            "settings": {"regression": {"regression_command": f"{sys.executable} -m pytest -q tests/test_time.py"}},
+        }
+        self.assertIn(
+            "fake_freezegun_4624",
+            {r["prerequisite"] for r in plan_test_suite.environment_prerequisites(reg_state)},
+        )
+        rooted_state = {
+            "task": "Check test_root",
+            "workspace": str(project.root),
+            "base_commit": base,
+            "settings": {"regression": {"test_root": "tests/test_number.py", "python": sys.executable}},
+        }
+        self.assertEqual([], plan_test_suite.environment_prerequisites(rooted_state))
+
+        # Even if forced to AWAITING_GOAL_APPROVAL, approve() refuses while prerequisites are missing.
+        contract = state["goal_contract"]
+        tok = lifecycle.token(contract)
+        state["status"] = "AWAITING_GOAL_APPROVAL"
+        state["displayed_goal"] = tok
+        with self.assertRaisesRegex(ValueError, "fake_freezegun_4624"):
+            lifecycle.approve(state, tok)
+
+        # Supplying the declared dependencies in a real isolated venv (admissible by source_binding) allows approval cleanly.
+        with tempfile.TemporaryDirectory(prefix="isolated-venv-4624-") as iso:
+            iso_py = self._create_isolated_venv(Path(iso) / "venv")
+            isolated_cmd = f"{iso_py} -m pytest -q"
+            state_ok = {
+                "task": "Add superscript map to intword",
+                "task_id": "task-4624-ok",
+                "version": 3,
+                "workspace": str(project.root),
+                "base_commit": base,
+                "status": "RUNNING",
+                "settings": {"regression": {"test_command": isolated_cmd}},
+                "answers": {},
+                "user_events": [],
+                "brief_feedback": [],
+            }
+            lifecycle.install_draft(state_ok, self._plan_body(), origin="planner_draft")
+            self.assertEqual("RESOLVER_PENDING", state_ok["status"], state_ok)
+            self.assertEqual("AWAITING_GOAL_APPROVAL", state_ok["resolver_human_proposal"]["status"])
+            self.assertEqual([], run_view.view(state_ok)["missing_prerequisites"])
+            tok_ok = lifecycle.token(state_ok["goal_contract"])
+            state_ok["status"] = "AWAITING_GOAL_APPROVAL"
+            state_ok["displayed_goal"] = tok_ok
+            lifecycle.approve(state_ok, tok_ok)
+            self.assertTrue(lifecycle.approved(state_ok))
+            # Verify the same isolated venv passes source_binding with zero external-input refusals.
+            run_dir = project.root / ".autocode" / "runs" / "verify-iso"
+            run_dir.mkdir(parents=True, exist_ok=True)
+            baseline = verify.baseline(
+                project.root, base, run_dir, framework=None, suite_command=isolated_cmd, timeout=30
+            )
+            self.assertEqual("passing", baseline.get("health"), baseline)
+            self.assertEqual([], source_binding.reasons({"run": baseline.get("receipt")}))

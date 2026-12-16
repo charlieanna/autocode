@@ -19,18 +19,32 @@ job and the user's own edit of the plan are not judged here.
 
 from __future__ import annotations
 
+import contextlib
+import json
+import os
+import re
+import shlex
+import shutil
 import subprocess
+import tempfile
+import tomllib
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 try:
     from . import autocode_command_guards as command_guards
     from . import autocode_command_looks as command_looks
+    from . import autocode_external_venv as external_venv
+    from . import autocode_missing_prerequisite as missing_prerequisite
     from . import autocode_named_reporters as reporters
     from . import autocode_native_test_names as native_test_names
     from . import autocode_package_scope as package_scope
     from . import autocode_plan_command_roles as plan_roles
+    from . import autocode_plan_environment as plan_environment
     from . import autocode_project_kinds as project_kinds
+    from . import autocode_python_tests as python_tests
+    from . import autocode_run_base as run_base
+    from . import autocode_shell_syntax as shell_syntax
     from . import autocode_test_cases as test_cases
     from . import autocode_test_environment as test_environment
     from . import autocode_test_homes as test_homes
@@ -40,11 +54,17 @@ try:
 except ImportError:
     import autocode_command_guards as command_guards
     import autocode_command_looks as command_looks
+    import autocode_external_venv as external_venv
+    import autocode_missing_prerequisite as missing_prerequisite
     import autocode_named_reporters as reporters
     import autocode_native_test_names as native_test_names
     import autocode_package_scope as package_scope
     import autocode_plan_command_roles as plan_roles
+    import autocode_plan_environment as plan_environment
     import autocode_project_kinds as project_kinds
+    import autocode_python_tests as python_tests
+    import autocode_run_base as run_base
+    import autocode_shell_syntax as shell_syntax
     import autocode_test_cases as test_cases
     import autocode_test_environment as test_environment
     import autocode_test_homes as test_homes
@@ -447,3 +467,523 @@ def check(state: RunState, body, *, origin=None) -> None:
             "for that kind (a Gemfile, package.json, go.mod or pyproject.toml there), which the proof then runs "
             "for the tests there. Name each test file in the affected_paths of its milestone"
         )
+
+
+_REQ_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
+_PYTHON_NAME_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?$", re.I)
+_PYTEST_PLUGIN_KINDS = frozenset({"pytest fixture", "pytest plugin option", "pytest marker"})
+_NON_PACKAGE_DIRS = frozenset(
+    {
+        ".git",
+        ".autocode",
+        ".autocode-ui",
+        ".venv",
+        "venv",
+        "env",
+        ".env",
+        "node_modules",
+        "build",
+        "dist",
+        "docs",
+        "doc",
+        "examples",
+        "scripts",
+        "benchmarks",
+        "vendor",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+    }
+)
+_UNITTEST_PROBE = (
+    "import sys, traceback, unittest\n"
+    "args = sys.argv[1:]\n"
+    "loader = unittest.TestLoader()\n"
+    "failed = 0\n"
+    "if not args or args[0] == 'discover':\n"
+    "    rest = args[1:] if args and args[0] == 'discover' else args\n"
+    "    start, pattern, top, i = '.', 'test*.py', None, 0\n"
+    "    while i < len(rest):\n"
+    "        w = rest[i]\n"
+    "        if w in ('-s', '--start-directory') and i + 1 < len(rest):\n"
+    "            start = rest[i + 1]; i += 2\n"
+    "        elif w.startswith('--start-directory='):\n"
+    "            start = w.split('=', 1)[1]; i += 1\n"
+    "        elif w in ('-p', '--pattern') and i + 1 < len(rest):\n"
+    "            pattern = rest[i + 1]; i += 2\n"
+    "        elif w.startswith('--pattern='):\n"
+    "            pattern = w.split('=', 1)[1]; i += 1\n"
+    "        elif w in ('-t', '--top-level-directory') and i + 1 < len(rest):\n"
+    "            top = rest[i + 1]; i += 2\n"
+    "        elif w.startswith('--top-level-directory='):\n"
+    "            top = w.split('=', 1)[1]; i += 1\n"
+    "        else:\n"
+    "            i += 1\n"
+    "    loader.discover(start, pattern=pattern, top_level_dir=top)\n"
+    "else:\n"
+    "    names, skip = [], False\n"
+    "    for w in args:\n"
+    "        if skip:\n"
+    "            skip = False; continue\n"
+    "        if w in ('-k', '--durations'):\n"
+    "            skip = True; continue\n"
+    "        if w.startswith('-'):\n"
+    "            continue\n"
+    "        if w.endswith('.py'):\n"
+    "            w = w[:-3].replace('/', '.').replace('\\\\', '.')\n"
+    "        names.append(w)\n"
+    "    if names:\n"
+    "        for name in names:\n"
+    "            try:\n"
+    "                loader.loadTestsFromName(name)\n"
+    "            except Exception:\n"
+    "                traceback.print_exc()\n"
+    "                failed += 1\n"
+    "    else:\n"
+    "        loader.discover('.')\n"
+    "for err in loader.errors:\n"
+    "    print(err, file=sys.stderr)\n"
+    "sys.exit(1 if (failed or loader.errors) else 0)\n"
+)
+
+
+def _parse_python_suite(command: str) -> tuple[tuple[str, ...], str, str, tuple[str, ...], bool] | None:
+    """Return ``(prefix, executable, kind, arguments, bare_pytest)`` for a Python pytest/unittest suite."""
+    invocation = python_tests.parse(python_tests.verbose_unittest(command))
+    if invocation is not None and not invocation.script:
+        return invocation.prefix, invocation.python, invocation.kind, invocation.arguments, False
+    if not isinstance(command, str) or shell_syntax.outside_quotes(command, python_tests.PYTHON_SHELL_SYNTAX):
+        return None
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return None
+    offset = shell_syntax.literal_prefix(words)
+    tail = words[offset:]
+    if tail and Path(tail[0]).name in ("pytest", "pytest.exe", "py.test"):
+        return tuple(words[:offset]), tail[0], "pytest", tuple(tail[1:]), True
+    return None
+
+
+def _missing_declared_pytest_plugins(
+    roots: tuple[Path, ...], interpreter: str | None, env: dict[str, str], timeout: int
+) -> list[str]:
+    """Declared ``pytest-*`` distributions in ``pyproject.toml`` that are not installed in ``interpreter``."""
+    if not interpreter:
+        return []
+    declared: list[str] = []
+    seen: set[str] = set()
+    for root in dict.fromkeys(roots):
+        try:
+            data = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+            continue
+        specs: list[str] = []
+        project = data.get("project")
+        if isinstance(project, dict):
+            deps = project.get("dependencies")
+            if isinstance(deps, list):
+                specs.extend(item for item in deps if isinstance(item, str))
+            opt = project.get("optional-dependencies")
+            if isinstance(opt, dict):
+                for group in opt.values():
+                    if isinstance(group, list):
+                        specs.extend(item for item in group if isinstance(item, str))
+        groups = data.get("dependency-groups")
+        if isinstance(groups, dict):
+            for group in groups.values():
+                if isinstance(group, list):
+                    specs.extend(item for item in group if isinstance(item, str))
+        poetry = (data.get("tool") or {}).get("poetry") if isinstance(data.get("tool"), dict) else None
+        if isinstance(poetry, dict):
+            for key in ("dependencies", "dev-dependencies"):
+                section = poetry.get(key)
+                if isinstance(section, dict):
+                    specs.extend(str(k) for k in section)
+            p_groups = poetry.get("group")
+            if isinstance(p_groups, dict):
+                for group in p_groups.values():
+                    section = group.get("dependencies") if isinstance(group, dict) else None
+                    if isinstance(section, dict):
+                        specs.extend(str(k) for k in section)
+        for spec in specs:
+            match = _REQ_NAME_RE.match(spec)
+            if not match:
+                continue
+            name = re.sub(r"[-_.]+", "-", match.group(1)).lower()
+            if name.startswith("pytest-") and name not in seen:
+                seen.add(name)
+                declared.append(name)
+    if not declared:
+        return []
+    script = (
+        "import importlib.metadata, json, sys\n"
+        "missing = []\n"
+        "for name in sys.argv[1:]:\n"
+        "    try:\n"
+        "        importlib.metadata.distribution(name)\n"
+        "    except importlib.metadata.PackageNotFoundError:\n"
+        "        missing.append(name)\n"
+        "print(json.dumps(missing))\n"
+    )
+    try:
+        proc = subprocess.run(
+            [interpreter, "-c", script, *declared],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=min(timeout, 15),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0:
+        return []
+    try:
+        parsed = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return []
+    return [str(name) for name in parsed if isinstance(name, str)] if isinstance(parsed, list) else []
+
+
+def missing_suite_prerequisites(
+    workspace,
+    command: str | None,
+    *,
+    framework=None,
+    base: str | None = None,
+    dependencies_from=None,
+    timeout: int = 60,
+) -> list[dict]:
+    """Check a Python test suite's collection and fixture prerequisites without executing tests (#4624).
+
+    Runs at the selected working directory and interpreter (on a disposable scratch copy of ``base`` when given,
+    never modifying the workspace or installing packages). Returns [] when the suite is not Python, loads
+    cleanly, or fails only on workspace-owned imports / syntax errors.
+    """
+    ws_path = Path(workspace).resolve()
+    if command is None:
+        if framework is None:
+            detect_kwargs = {"base": base} if base else {}
+            framework = verify.detect_framework(ws_path, python=test_environment.python_for(ws_path), **detect_kwargs)
+        command = framework.suite if framework is not None else None
+    if not command or not str(command).strip():
+        return []
+    command_text = str(command).strip()
+    package, inner = package_scope.split(framework, command_text)
+    if package is None and (entered := package_scope.entered(command_text)) is not None:
+        package, inner = entered
+    parsed = _parse_python_suite(inner)
+    if parsed is None:
+        return []
+    prefix, executable, runner_kind, arguments, bare_pytest = parsed
+    working_dir = str((ws_path / package).resolve()) if package else str(ws_path)
+
+    with contextlib.ExitStack() as stack:
+        if base:
+            tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="autocode-suite-env-")))
+            tree = tmp / "tree"
+            try:
+                verify.make_tree(ws_path, base, tree, ws_path, {}, dependencies_from=dependencies_from or ws_path)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                return []
+            stack.callback(verify.remove_tree, ws_path, tree)
+        else:
+            tree = ws_path
+
+        cwd = package_scope.directory_in(tree, package) if package else tree
+        if cwd is None or not cwd.is_dir():
+            return []
+        env = verify.test_environment(cwd)
+        if base and not bare_pytest:
+            rewritten = external_venv.command_in_tree(
+                inner,
+                tree,
+                root=cwd,
+                workspace=dependencies_from or ws_path,
+                search_path=env.get("PATH"),
+            )
+            if rewritten:
+                reparsed = _parse_python_suite(rewritten)
+                if reparsed is not None:
+                    prefix, executable, runner_kind, arguments, bare_pytest = reparsed
+        for token in prefix:
+            if "=" in token:
+                key, value = token.split("=", 1)
+                env[key] = value
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+        if Path(executable).is_absolute() or os.sep in executable:
+            resolved = executable if (Path(executable).is_file() and os.access(executable, os.X_OK)) else None
+        else:
+            resolved = shutil.which(executable, path=env.get("PATH"))
+        if resolved is None:
+            return [
+                {
+                    "prerequisite": executable,
+                    "kind": "command",
+                    "evidence": f"{executable}: command not found",
+                    "command": command_text,
+                    "criteria": [],
+                    "working_dir": working_dir,
+                    "interpreter": executable,
+                }
+            ]
+
+        if runner_kind == "pytest":
+            probe_args: list[str] = []
+            skip_next = False
+            for word in arguments:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if word in ("--maxfail", "--junitxml", "--junit-xml"):
+                    skip_next = True
+                    continue
+                if word.startswith(("--maxfail=", "--junitxml=", "--junit-xml=")):
+                    continue
+                if word in (
+                    "-x",
+                    "--exitfirst",
+                    "--collect-only",
+                    "--co",
+                    "--setup-plan",
+                    "--setup-only",
+                    "--setup-show",
+                ):
+                    continue
+                probe_args.append(word)
+            base_cmd = [resolved] if bare_pytest else [resolved, "-m", "pytest"]
+            argv = [
+                *base_cmd,
+                "--setup-plan",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+                "--continue-on-collection-errors",
+                *probe_args,
+            ]
+        else:
+            argv = [resolved, "-c", _UNITTEST_PROBE, *arguments]
+
+        try:
+            proc = subprocess.run(
+                argv,
+                cwd=cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return []
+
+        if proc.returncode == 0 or (runner_kind == "pytest" and proc.returncode == 5):
+            return []
+
+        combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
+        raw_missing = missing_prerequisite.missing_all(
+            combined, proc.returncode, include_pytest_session=(runner_kind == "pytest")
+        )
+        if not raw_missing:
+            return []
+
+        # Never misclassify broken workspace-owned imports (packages, root .py modules, PEP 420 namespaces,
+        # mapped package-dir roots, or test helpers) as missing external packages.
+        owned: set[str] = set()
+        for root in dict.fromkeys((cwd, tree)):
+            for pkg_name in external_venv.package_dirs(root):
+                top = pkg_name.split(".", 1)[0].strip()
+                if top:
+                    owned.add(top)
+            for base_dir in (root, root / "src"):
+                if not base_dir.is_dir():
+                    continue
+                with contextlib.suppress(OSError):
+                    for child in base_dir.iterdir():
+                        if (
+                            child.name.startswith(".")
+                            or child.name in _NON_PACKAGE_DIRS
+                            or child.name.endswith(".egg-info")
+                        ):
+                            continue
+                        if (
+                            child.is_file()
+                            and child.suffix == ".py"
+                            and child.stem not in ("__init__", "setup", "conftest")
+                        ):
+                            owned.add(child.stem)
+                        elif child.is_dir():
+                            if (child / "__init__.py").is_file():
+                                owned.add(child.name)
+                            else:
+                                for _dirpath, dirnames, filenames in os.walk(child, followlinks=False):
+                                    dirnames[:] = [
+                                        d for d in dirnames if not d.startswith(".") and d not in _NON_PACKAGE_DIRS
+                                    ]
+                                    if any(name.endswith(".py") for name in filenames):
+                                        owned.add(child.name)
+                                        break
+            for folder in (root / "tests", root / "test"):
+                if folder.is_dir():
+                    with contextlib.suppress(OSError):
+                        for child in folder.iterdir():
+                            if child.is_file() and child.suffix == ".py" and child.stem not in ("__init__", "conftest"):
+                                owned.add(child.stem)
+                            elif child.is_dir() and (child / "__init__.py").is_file():
+                                owned.add(child.name)
+        owned.discard("pytest")
+
+        entries: list[dict] = []
+        plugin_trigger = ""
+        for item in raw_missing:
+            prereq = str(item.get("prerequisite") or "").strip()
+            item_kind = item.get("kind")
+            if not prereq:
+                continue
+            if item_kind == "python module" and prereq.split(".", 1)[0] in owned:
+                continue
+            if item_kind in _PYTEST_PLUGIN_KINDS and not plugin_trigger:
+                plugin_trigger = str(item.get("summary") or item.get("evidence") or prereq)
+            entries.append(
+                {
+                    "prerequisite": prereq,
+                    "kind": item_kind,
+                    "evidence": str(item.get("evidence") or ""),
+                    "command": command_text,
+                    "criteria": [],
+                    "working_dir": working_dir,
+                    "interpreter": resolved,
+                }
+            )
+
+        if runner_kind == "pytest" and plugin_trigger:
+            meta_python: str | None = resolved
+            if bare_pytest:
+                meta_python = None
+                with contextlib.suppress(OSError, UnicodeDecodeError, ValueError):
+                    lines = Path(resolved).read_text(encoding="utf-8", errors="ignore").splitlines()
+                    if lines and lines[0].startswith("#!"):
+                        shebang = shlex.split(lines[0][2:].strip())
+                        if shebang:
+                            cand = shebang[-1] if Path(shebang[0]).name == "env" else shebang[0]
+                            if _PYTHON_NAME_RE.match(Path(cand).name):
+                                meta_python = shutil.which(cand, path=env.get("PATH")) if os.sep not in cand else cand
+                if not meta_python:
+                    for name in ("python", "python3"):
+                        sibling = Path(resolved).parent / name
+                        if sibling.is_file() and os.access(sibling, os.X_OK):
+                            meta_python = str(sibling)
+                            break
+            existing = {row["prerequisite"] for row in entries}
+            for pkg in _missing_declared_pytest_plugins((cwd, tree), meta_python, env, timeout):
+                if pkg not in existing:
+                    entries.append(
+                        {
+                            "prerequisite": pkg,
+                            "kind": "python package",
+                            "evidence": f"Declared pytest plugin '{pkg}' is not installed ({plugin_trigger})",
+                            "command": command_text,
+                            "criteria": [],
+                            "working_dir": working_dir,
+                            "interpreter": resolved,
+                        }
+                    )
+        return entries
+
+
+def environment_prerequisites(state: RunState, body=None) -> list[dict]:
+    """Missing suite prerequisites for the suite ``state`` will approve and prove (#4624)."""
+    try:
+        from . import autocode_replay_checks as recorded_checks
+    except ImportError:
+        import autocode_replay_checks as recorded_checks
+    settings = state.get("settings") or {}
+    if recorded_checks.simulated(settings) or test_cases.design_only(state):
+        return []
+    if (state.get("workflow") or {}).get("kind") in ("review", "discuss", "design"):
+        return []
+    workspace = state.get("workspace")
+    if not workspace or not Path(workspace).is_dir():
+        return []
+    ws_path = Path(workspace)
+    base = run_base.base_commit(state, ws_path)
+    if not base:
+        return []
+    options = settings.get("regression") or {}
+    command = str(options.get("test_command") or "").strip() or None
+    regression_command = str(options.get("regression_command") or "").strip() or None
+    framework = (
+        verify.command_framework(command, test_report=options.get("test_report"))
+        or package_scope.own(settings, command, verify.command_framework)
+        or package_scope.recognize(command, verify.command_framework)
+        if command
+        else None
+    )
+    python = (
+        (framework.python if framework and framework.name in ("pytest", "unittest") else None)
+        or options.get("python")
+        or test_environment.run_python(state, ws_path)
+    )
+    if framework is None and not command:
+        detection: dict[str, Any] = {"base": base}
+        if "package" in settings:
+            detection.update(package_scope.detection(settings))
+        if options.get("test_root"):
+            detection["test_root"] = options["test_root"]
+        framework = verify.detect_framework(ws_path, python=python, **detection)
+        if framework is None and isinstance(body, dict) and not options.get("test_root"):
+            tests = planned_tests(body)
+            if tests:
+                detect = lambda directory: verify.detect_framework(directory, python=python)  # noqa: E731
+                framework = package_scope.enclosing(ws_path, tests, detect)
+    if framework is not None and not command:
+        contract = (
+            {"body": body, "approval_status": "approved"} if isinstance(body, dict) else state.get("goal_contract")
+        )
+        env_vars, _ = plan_environment.declared(contract, framework)
+        if env_vars:
+            framework = plan_environment.apply(framework, env_vars)
+    suite = command or (framework.suite if framework is not None else None)
+    dependencies = state.get("project_workspace") or str(ws_path)
+    candidates: list[tuple[str, Any]] = []
+    if suite:
+        candidates.append((suite, framework))
+    if regression_command and regression_command != suite:
+        reg_fw = verify.command_framework(
+            regression_command, test_report=options.get("test_report")
+        ) or package_scope.recognize(regression_command, verify.command_framework)
+        candidates.append((regression_command, reg_fw))
+    for candidate_cmd, candidate_fw in candidates:
+        found = missing_suite_prerequisites(
+            ws_path, candidate_cmd, framework=candidate_fw, base=base, dependencies_from=dependencies
+        )
+        if found:
+            return found
+    return []
+
+
+def format_missing_prerequisites(entries: list[dict]) -> str:
+    """Render a pre-approval stop message naming every missing prerequisite, cwd, interpreter and command."""
+    names = ", ".join(
+        f"{row['prerequisite']} ({row['kind']})" if row.get("kind") else str(row["prerequisite"])
+        for row in entries
+        if row.get("prerequisite")
+    )
+    first = entries[0] if entries else {}
+    details = []
+    if first.get("working_dir"):
+        details.append(f"working directory `{first['working_dir']}`")
+    if first.get("interpreter"):
+        details.append(f"interpreter `{first['interpreter']}`")
+    if first.get("command"):
+        details.append(f"command `{first['command']}`")
+    where = " at " + ", ".join(details) if details else ""
+    evidences = [str(row.get("evidence") or "").strip() for row in entries if str(row.get("evidence") or "").strip()]
+    observed = f" Observed: {'; '.join(dict.fromkeys(evidences))}" if evidences else ""
+    return (
+        f"Test suite prerequisites are missing{where}: {names}.{observed} "
+        "Provide an isolated environment or interpreter with these declared test dependencies before approving this proof."
+    )
