@@ -582,3 +582,55 @@ class CheckpointCliTests(unittest.TestCase):
                 self.assertEqual("recover_source", need["kind"])
                 self.assertTrue(need.get("native_cleanup"))
                 self.assertTrue(need.get("recovery_hint"))
+
+    def test_operational_block_receipt_prevents_cleanup_reconciliation_offer(self):
+        """PAUSED_PROCESS_CLEANUP owned by an operational block receipt must never be hijacked by --reconcile-only (#4620)."""
+        import autocode_checkpoint_reconciliation as reconciliation
+        import autocode_metadata_custody as custody
+        import autocode_operational_block as block
+
+        dead_workers = {"kind": "absent", "reason": None, "checked_workers": True}
+        controller = {"kind": "boundary"}
+
+        # Ordinary PAUSED_PROCESS_CLEANUP without an operational block receipt still offers --reconcile-only.
+        plain = checkpoint()
+        plain["status"] = "PAUSED_PROCESS_CLEANUP"
+        plain["stop_reason"] = "Provider commands remain alive after cleanup"
+        plain_fresh = inspection(plain["active_stage"]["supervision"], owner=False, keeper=False, provider=False)
+        self.assertIsNotNone(
+            reconciliation.offer(plain, plain_fresh, workers_observation=dead_workers, controller=controller)
+        )
+
+        # Any active operational block receipt (METADATA, WORKER_EVIDENCE, ADMISSION) prevents --reconcile-only.
+        for label, error in (
+            ("metadata_custody", custody.CustodyUncertain()),
+            ("worker_evidence", block.WorkerEvidenceUncertain({"member": "M1"})),
+            ("metadata_admission", custody.MetadataAdmissionBusy()),
+        ):
+            with self.subTest(scope=label):
+                held = copy.deepcopy(plain)
+                held["iteration"] = 1
+                self.assertTrue(block.record(held, error, run_dir=self.run, workspace=self.workspace))
+                held["status"] = "PAUSED_PROCESS_CLEANUP"
+                self.assertIsNone(
+                    reconciliation.offer(held, plain_fresh, workers_observation=dead_workers, controller=controller)
+                )
+
+        # Crucially, once metadata custody cleanup is proven (resume_recovers=True), run_view must offer
+        # --resume-paused (so operational_block.guard recovers), NEVER --reconcile-only.
+        recoverable = copy.deepcopy(plain)
+        recoverable["iteration"] = 1
+        self.assertTrue(
+            block.record(recoverable, custody.CustodyUncertain(), run_dir=self.run, workspace=self.workspace)
+        )
+        with mock.patch.object(custody, "recover", return_value=True):
+            view = run_view.view(
+                recoverable,
+                run_dir=self.run,
+                workspace=self.workspace,
+                liveness=plain_fresh,
+                controller=controller,
+                workers_observation=dead_workers,
+            )
+        self.assertEqual({"kind": "continue", "action": "--resume-paused"}, view["needs"])
+        self.assertNotIn("--reconcile-only", view.get("next_command") or "")

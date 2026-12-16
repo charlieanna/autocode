@@ -16,11 +16,13 @@ if TYPE_CHECKING:
 try:
     from . import autocode_interrupted_review_proof as interrupted_review
     from . import autocode_liveness as liveness
+    from . import autocode_operational_block_view as block_view
     from . import autocode_util as util
     from . import autocode_visual_profile as visual_profile
 except ImportError:
     import autocode_interrupted_review_proof as interrupted_review
     import autocode_liveness as liveness
+    import autocode_operational_block_view as block_view
     import autocode_util as util
     import autocode_visual_profile as visual_profile
 
@@ -122,7 +124,7 @@ def offer(
     except ValueError:
         return None  # Malformed native intent stays held; never offer ordinary recovery.
     if cleanup_pause:
-        if workers_observation is None:
+        if workers_observation is None or block_view.receipt(state) is not None:
             return None
         reason = str(state.get("stop_reason") or "")
         if any(phrase in reason for phrase in host_causes):

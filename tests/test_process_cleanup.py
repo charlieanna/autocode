@@ -212,6 +212,12 @@ class ReapTimeoutTests(unittest.TestCase):
             ("bool_pid", {"pid": True, "birth_identity": 10.0}),
             ("bad_legacy_birth_time", {"pid": worker.pid, "started": "Mon Oct 12 07:00:00 2026", "birth_time": -1}),
             ("zero_legacy_birth_time", {"pid": worker.pid, "started": "Mon Oct 12 07:00:00 2026", "birth_time": 0.0}),
+            ("zero_birth_time_no_started", {"pid": worker.pid, "birth_time": 0}),
+            ("negative_birth_time_no_started", {"pid": worker.pid, "birth_time": -1}),
+            ("nan_birth_time_no_started", {"pid": worker.pid, "birth_time": float("nan")}),
+            ("bool_birth_time_no_started", {"pid": worker.pid, "birth_time": True}),
+            ("null_birth_time_no_started", {"pid": worker.pid, "birth_time": None}),
+            ("string_birth_time_no_started", {"pid": worker.pid, "birth_time": "1"}),
         )
         with tempfile.TemporaryDirectory() as tmp:
             run_dir = Path(tmp)
@@ -223,13 +229,59 @@ class ReapTimeoutTests(unittest.TestCase):
                     refusal = processes.stage_stop_refusal({"processes": [row]})
                     self.assertIsNotNone(refusal)
                     self.assertIn("Cannot verify", refusal)
-                    if label == "nan_birth":
+                    if "nan" in label:
                         continue
                     marker.write_text(json.dumps({"processes": [row]}))
                     ws = controller_owner.workers_state({"status": "PAUSED_PROCESS_CLEANUP"}, run_dir)
                     self.assertEqual("unknown", ws["kind"])
                     self.assertFalse(controller_owner.clear_dead_worker_marker(run_dir))
                     self.assertTrue(marker.is_file(), "Corrupt active-processes.json must never be deleted")
+
+    def test_recorded_worker_state_matches_positive_birth_time_without_started(self):
+        """Legacy/synthetic rows with positive finite birth_time (no started) match live/reused/dead accurately (#4620)."""
+        import sys
+
+        worker = subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.read()"],
+            stdin=subprocess.PIPE,
+            start_new_session=True,
+        )
+
+        def cleanup():
+            if worker.stdin and not worker.stdin.closed:
+                worker.stdin.close()
+            if worker.poll() is None:
+                worker.kill()
+            worker.wait(timeout=5)
+
+        self.addCleanup(cleanup)
+        live_row = processes.process_table({worker.pid})[worker.pid]
+
+        # 1. Live worker matching by positive birth_time alone (no started, no birth_identity).
+        same = {"pid": worker.pid, "birth_time": live_row["birth_time"]}
+        self.assertEqual(
+            {"checked": True, "alive": True, "live_pids": [worker.pid]},
+            processes.recorded_worker_state({"processes": [same]}),
+        )
+        self.assertEqual(
+            "Recorded provider commands are still alive", processes.stage_stop_refusal({"processes": [same]})
+        )
+
+        # 2. Live PID with mismatched positive birth_time (PID reuse) is recognized as not the matching worker.
+        reused = {"pid": worker.pid, "birth_time": live_row["birth_time"] + 100.0}
+        self.assertEqual(
+            {"checked": True, "alive": False, "live_pids": []},
+            processes.recorded_worker_state({"processes": [reused]}),
+        )
+        self.assertIsNone(processes.stage_stop_refusal({"processes": [reused]}))
+
+        # 3. Dead PID with positive finite birth_time (e.g. {"pid": 99999999, "birth_time": 1}) is confirmed dead.
+        dead = {"pid": 2**22 - 1, "birth_time": 1}
+        self.assertEqual(
+            {"checked": True, "alive": False, "live_pids": []},
+            processes.recorded_worker_state({"processes": [dead]}),
+        )
+        self.assertIsNone(processes.stage_stop_refusal({"processes": [dead]}))
 
 
 if __name__ == "__main__":

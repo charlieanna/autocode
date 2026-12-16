@@ -72,14 +72,19 @@ def _valid_process_identity(row) -> bool:
         return False
     if "birth_identity" in row:
         return _valid_birth(row)
-    started = row.get("started")
-    if not isinstance(started, str) or not started.strip():
-        return False
+    if "started" in row:
+        started = row["started"]
+        if not isinstance(started, str) or not started.strip():
+            return False
+        if "birth_time" in row:
+            born = row["birth_time"]
+            if type(born) not in (int, float) or born < 0 or not math.isfinite(born):
+                return False
+        return True
     if "birth_time" in row:
         born = row["birth_time"]
-        if type(born) not in (int, float) or born < 0 or not math.isfinite(born):
-            return False
-    return True
+        return type(born) in (int, float) and born > 0 and math.isfinite(born)
+    return False
 
 
 def has_recorded_workers(record) -> bool:
@@ -245,9 +250,11 @@ def matches(saved, current):
         return born == live
     # Old checkpoints have no stable identity; keep their stricter checks rather
     # than guessing whether a timestamp mismatch means clock drift or PID reuse.
-    return saved["started"] == current["started"] and (
-        "birth_time" not in saved or saved["birth_time"] == current.get("birth_time")
-    )
+    if "started" in saved:
+        return saved["started"] == current.get("started") and (
+            "birth_time" not in saved or saved["birth_time"] == current.get("birth_time")
+        )
+    return "birth_time" in saved and saved["birth_time"] == current.get("birth_time")
 
 
 def boot_ended(saved, uptime=None) -> bool:
@@ -342,7 +349,7 @@ def recorded_worker_state(record):
             for row in raw_processes:
                 if not _valid_process_identity(row):
                     return unknown
-                key = (row["pid"], row.get("birth_identity"), row.get("started"))
+                key = (row["pid"], row.get("birth_identity"), row.get("started"), row.get("birth_time"))
                 if key not in seen:
                     seen.add(key)
                     saved.append(row)
@@ -355,7 +362,7 @@ def recorded_worker_state(record):
                     row = supervision[role]
                     if not _valid_birth(row):
                         return unknown
-                    key = (row["pid"], row["birth_identity"], row.get("started"))
+                    key = (row["pid"], row["birth_identity"], row.get("started"), row.get("birth_time"))
                     if key not in seen:
                         seen.add(key)
                         saved.append(row)
