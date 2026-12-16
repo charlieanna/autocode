@@ -594,6 +594,20 @@ def queue_goal_approval(
     record = record or {}
     if questions is None:
         questions = list(((state.get("goal_contract") or {}).get("body") or {}).get("open_blocking_questions") or [])
+    if not questions:
+        body = (state.get("goal_contract") or {}).get("body")
+        if missing := plan_test_suite.environment_prerequisites(state, body):
+            run_status.record_missing_prerequisites(state, missing)
+            state.pop(human.PRIVATE, None)
+            run_status.pause(
+                state,
+                "PAUSED_TASK_PREFLIGHT",
+                plan_test_suite.format_missing_prerequisites(missing),
+                next_stage="plan_task",
+                pending_questions=[],
+            )
+            return
+        run_status.clear_missing_prerequisites(state)
     if (
         not questions
         and isinstance(state.get("planning"), dict)
@@ -1732,6 +1746,9 @@ def _approve(state: RunState, selected, *, initial_assignment_proof=None, source
             "Rejected assumptions still have unresolved obligations: "
             + ", ".join(ob["id"] for ob in open_obligations(state))
         )
+    if missing := plan_test_suite.environment_prerequisites(state, contract["body"]):
+        raise ValueError(plan_test_suite.format_missing_prerequisites(missing))
+    run_status.clear_missing_prerequisites(state)
     joint = state.get("settings", {}).get("joint_planning")
     if joint and (
         cast(dict, state.get("planning", {})).get("final_token") != selected or "initial_task" not in contract["body"]

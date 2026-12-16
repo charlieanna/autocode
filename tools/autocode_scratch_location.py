@@ -33,6 +33,47 @@ from pathlib import Path
 
 SUFFIX = ".autocode-scratch"
 STORE = ".autocode"
+_PROJECT_MARKERS = (
+    ".git",
+    "pyproject.toml",
+    "pytest.ini",
+    ".pytest.ini",
+    "pytest.toml",
+    ".pytest.toml",
+    "setup.cfg",
+    "tox.ini",
+    "conftest.py",
+    "go.mod",
+    "go.work",
+    "package.json",
+    "Cargo.toml",
+)
+
+
+def enclosing_checkout(path) -> Path | None:
+    """Outermost enclosing checkout or project directory above ``path`` whose parent is writable, or ``None``.
+
+    Stops before any ``.autocode-scratch`` ancestor so scratch roots never re-mirror themselves.
+    """
+    current = Path(path).resolve()
+    if any(part.endswith(SUFFIX) for part in current.parts):
+        return None
+    parents = set(current.parents)
+    outer: Path | None = None
+    for ancestor in current.parents:
+        if not ancestor.name or STORE in ancestor.parts or not _writable_dir(ancestor.parent):
+            continue
+        if (ancestor / STORE) in parents:
+            outer = ancestor
+            continue
+        for marker in _PROJECT_MARKERS:
+            try:
+                if (ancestor / marker).exists():
+                    outer = ancestor
+                    break
+            except OSError:
+                continue
+    return outer
 
 
 def workspace_of(path):
@@ -82,27 +123,23 @@ def _writable_dir(directory: Path) -> bool:
 def external_root(workspace):
     """The scratch mirror root: never inside the workspace or its parent checkout, and never in a store's listing.
 
-    ``<outer>/.autocode/<kind>/<name>`` (a task worktree or private project AutoCode created) mirrors to
-    ``<outer.parent>/<outer.name>.autocode-scratch/.autocode/<kind>/<name>`` when ``<outer.parent>`` is
-    writable, falling back to ``<store>/<kind>.autocode-scratch/<name>`` under non-writable roots such as
+    A workspace under a ``.autocode`` store (at any depth, including worktrees, private projects and Arena attempts)
+    or nested beneath an enclosing checkout/project mirrors outside that outermost checkout — to
+    ``<outer.parent>/<outer.name>.autocode-scratch/<path relative to outer>`` when ``<outer.parent>`` is
+    writable, falling back to ``<store>/<kind>.autocode-scratch/<rest>`` under non-writable roots such as
     ``/Users`` or ``/home``; any other workspace mirrors to its sibling ``<name>.autocode-scratch``.
     """
-    workspace = Path(workspace)
-    kind = workspace.parent
-    store = kind.parent
-    if store.name == STORE and kind.name and not kind.name.endswith(SUFFIX):
-        outer = store.parent
-        nested_store = (
-            outer.parent.parent.name == STORE and outer.parent.name and not outer.parent.name.endswith(SUFFIX)
-        )
-        if nested_store or (
-            outer.parent.name != STORE
-            and outer.name
-            and not outer.name.endswith(SUFFIX)
-            and _writable_dir(outer.parent)
-        ):
-            return external_root(outer) / STORE / kind.name / workspace.name
-        return store / (kind.name + SUFFIX) / workspace.name
+    workspace = Path(workspace).resolve()
+    outer = enclosing_checkout(workspace)
+    if outer is not None:
+        return outer.parent / (outer.name + SUFFIX) / workspace.relative_to(outer)
+    parts = workspace.parts
+    if not any(part.endswith(SUFFIX) for part in parts):
+        for index, part in enumerate(parts):
+            if part == STORE and index > 0 and index + 2 < len(parts):
+                kind = parts[index + 1]
+                if kind and not kind.endswith(SUFFIX):
+                    return Path(*parts[:index]) / STORE / (kind + SUFFIX) / Path(*parts[index + 2 :])
     return workspace.parent / (workspace.name + SUFFIX)
 
 

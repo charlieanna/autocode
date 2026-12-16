@@ -818,6 +818,24 @@ class IncompleteCheckOutcomeTests(unittest.TestCase):
         self.assertEqual(["Tests that pass on base fail on the candidate: tests/test_a.py::test_two"], fail)
         self.assertTrue(any("aborted its test session (exit 3)" in entry for entry in unverified), unverified)
 
+    def test_exit_code_only_pytest_fixture_and_marker_errors_stay_failed(self):
+        # A Builder's own buggy test referencing a misspelled fixture or unregistered marker in an
+        # exit-code-only receipt must classify as FAILED, never UNDETERMINED / RUNNER_NOT_STARTED (#4624).
+        for label, tail in (
+            ("missing_fixture", "E       fixture 'misspelled_fixture' not found\n"),
+            ("unknown_marker", "'unknown_mark' not found in `markers` configuration option\n"),
+        ):
+            with self.subTest(label=label):
+                receipt = {
+                    "exit_code": 1,
+                    "timed_out": False,
+                    "results": None,
+                    "results_expected": False,
+                    "tail": tail,
+                }
+                classified = check_outcome.classify(receipt)
+                self.assertEqual(check_outcome.FAILED, classified["outcome"], classified)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5,6 +5,7 @@ import datetime
 import io
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -1485,6 +1486,289 @@ class RunnerOptionTests(unittest.TestCase):
             )
             self.assertEqual(expected, actual, name)
         self.assertEqual(list(arena.PIN_ROLES), list(actions["--pin-model-role"].choices))
+
+
+class ArenaParentIsolationTests(unittest.TestCase):
+    """Arena attempts from a store inside a parent checkout isolate their workspace outside it (#4624)."""
+
+    def test_arena_under_parent_checkout_places_attempt_workspace_outside_parent_pyproject(self):
+        with tempfile.TemporaryDirectory(prefix="arena-parent-4624-") as tmp:
+            root = Path(tmp).resolve()
+            parent = root / "parent-checkout"
+            parent.mkdir()
+            (parent / "pyproject.toml").write_text('[tool.pytest.ini_options]\ntestpaths = ["tests"]\n')
+            arena.git(parent, "init", "-q")
+            arena.git(parent, "add", "-A")
+            arena.git(parent, "-c", "user.name=T", "-c", "user.email=t@e", "commit", "-qm", "parent")
+
+            upstream = root / "upstream"
+            upstream.mkdir()
+            (upstream / "pyproject.toml").write_text('[project]\nname = "demo"\n')
+            (upstream / "pkg.py").write_text("VALUE = 1\n")
+            (upstream / "tests").mkdir()
+            (upstream / "tests" / "test_pkg.py").write_text(
+                "from pkg import VALUE\ndef test_v():\n    assert VALUE == 1\n"
+            )
+            arena.git(upstream, "init", "-q")
+            arena.git(upstream, "add", "-A")
+            arena.git(upstream, "-c", "user.name=T", "-c", "user.email=t@e", "commit", "-qm", "base")
+            base_sha = arena.git(upstream, "rev-parse", "HEAD")
+
+            reference = root / "reference"
+            shutil.copytree(upstream, reference, ignore=shutil.ignore_patterns(".git"))
+            (reference / "pkg.py").write_text("VALUE = 2\n")
+            oracle = root / "oracle.py"
+            oracle.write_text(
+                "import json, sys\nfrom pathlib import Path\n"
+                'ok = "VALUE = 2" in (Path(sys.argv[1]) / "pkg.py").read_text()\n'
+                'print(json.dumps({"checks": [{"name": "fixed", "ok": ok}]}))\n'
+            )
+            issue = root / "issue.json"
+            issue.write_text(json.dumps({"title": "Set VALUE to 2", "body": "Update VALUE to 2."}))
+
+            store_root = parent / ".autocode" / "arena"
+            store = arena.Store(store_root)
+            store.initialize()
+            ingest_args = arena.parser().parse_args(
+                [
+                    "--arena",
+                    str(store_root),
+                    "ingest",
+                    "demo-case",
+                    "--repository",
+                    str(upstream),
+                    "--base",
+                    base_sha,
+                    "--issue",
+                    "example/demo#1",
+                    "--issue-file",
+                    str(issue),
+                    "--oracle",
+                    str(oracle),
+                    "--reference",
+                    str(reference),
+                    "--check",
+                    "fixed",
+                    "--split",
+                    "development",
+                ]
+            )
+            arena.ingest(ingest_args, store)
+
+            seen_workspaces = []
+
+            class FakeRun:
+                def __init__(self, workspace, run_dir):
+                    self.workspace = Path(workspace)
+                    self.run_dir = Path(run_dir)
+                    self.run_dir.mkdir(parents=True, exist_ok=True)
+                    seen_workspaces.append(self.workspace)
+
+                @classmethod
+                def start(cls, workspace, task, *, run_dir=None, **kwargs):
+                    ws = Path(workspace)
+                    (ws / "pkg.py").write_text("VALUE = 2\n")
+                    return cls(ws, run_dir or (ws / ".autocode" / "runs" / "r1"))
+
+                def advance_until_input(self):
+                    return {"status": "TASK_COMPLETE", "done": True, "needs": None}
+
+            run_args = arena.parser().parse_args(
+                ["--arena", str(store_root), "run", "demo-case", "--cohort", "c1", "--fixture"]
+            )
+            env_path = f"{Path(sys.executable).parent}{os.pathsep}{os.environ.get('PATH', '')}"
+            with patch.dict(os.environ, {"PATH": env_path}), patch.object(arena, "TaskRun", FakeRun):
+                row = arena.attempt(run_args, store)
+
+            self.assertEqual("PASS", row["verdict"], row)
+            ws = Path(row["workspace"]).resolve()
+            self.assertEqual([ws], [p.resolve() for p in seen_workspaces])
+            self.assertFalse(ws.is_relative_to(parent), f"attempt workspace {ws} still sits inside {parent}")
+            self.assertFalse(any((anc / "pyproject.toml").exists() for anc in ws.parents))
+
+
+class ArenaSuiteEnvironmentTests(unittest.TestCase):
+    """Arena checks the benchmark suite's actual test environment before starting/approving a run (#4624)."""
+
+    def test_arena_attempt_rejects_missing_suite_deps_before_starting_and_accepts_isolated_env(self):
+        with tempfile.TemporaryDirectory(prefix="arena-deps-4624-") as tmp:
+            root = Path(tmp).resolve()
+            upstream = root / "humanize-repo"
+            (upstream / "src" / "humanize_demo").mkdir(parents=True)
+            (upstream / "tests").mkdir(parents=True)
+            (upstream / "pyproject.toml").write_text(
+                '[project]\nname = "humanize-demo"\nversion = "0.1.0"\n'
+                '[dependency-groups]\ntest = ["freezegun", "pytest", "pytest-codspeed"]\n'
+            )
+            (upstream / "src" / "humanize_demo" / "__init__.py").write_text("VALUE = 1\n")
+            (upstream / "tests" / "test_time.py").write_text(
+                "import fake_freezegun_4624\ndef test_t():\n    assert fake_freezegun_4624.READY\n"
+            )
+            (upstream / "tests" / "test_bench.py").write_text(
+                "def test_b(benchmark):\n    assert benchmark(lambda: 1) == 1\n"
+            )
+            arena.git(upstream, "init", "-q")
+            arena.git(upstream, "add", "-A")
+            arena.git(upstream, "-c", "user.name=T", "-c", "user.email=t@e", "commit", "-qm", "base")
+            base_sha = arena.git(upstream, "rev-parse", "HEAD")
+
+            reference = root / "reference"
+            shutil.copytree(upstream, reference, ignore=shutil.ignore_patterns(".git"))
+            (reference / "src" / "humanize_demo" / "__init__.py").write_text("VALUE = 2\n")
+            oracle = root / "oracle.py"
+            oracle.write_text(
+                "import json, sys\nfrom pathlib import Path\n"
+                'ok = "VALUE = 2" in (Path(sys.argv[1]) / "src/humanize_demo/__init__.py").read_text()\n'
+                'print(json.dumps({"checks": [{"name": "fixed", "ok": ok}]}))\n'
+            )
+            issue = root / "issue.json"
+            issue.write_text(json.dumps({"title": "Update VALUE", "body": "Set VALUE to 2."}))
+
+            store_root = root / "arena"
+            store = arena.Store(store_root)
+            store.initialize()
+            ingest_args = arena.parser().parse_args(
+                [
+                    "--arena",
+                    str(store_root),
+                    "ingest",
+                    "humanize-demo",
+                    "--repository",
+                    str(upstream),
+                    "--base",
+                    base_sha,
+                    "--issue",
+                    "example/humanize-demo#1",
+                    "--issue-file",
+                    str(issue),
+                    "--oracle",
+                    str(oracle),
+                    "--reference",
+                    str(reference),
+                    "--check",
+                    "fixed",
+                    "--split",
+                    "development",
+                ]
+            )
+            arena.ingest(ingest_args, store)
+
+            started = []
+
+            class FakeRun:
+                def __init__(self, workspace, run_dir):
+                    self.workspace = Path(workspace)
+                    self.run_dir = Path(run_dir)
+                    self.run_dir.mkdir(parents=True, exist_ok=True)
+
+                @classmethod
+                def start(cls, workspace, task, *, run_dir=None, **kwargs):
+                    ws = Path(workspace)
+                    started.append(ws)
+                    (ws / "src" / "humanize_demo" / "__init__.py").write_text("VALUE = 2\n")
+                    return cls(ws, run_dir or (ws / ".autocode" / "runs" / "r1"))
+
+                def advance_until_input(self):
+                    return {"status": "TASK_COMPLETE", "done": True, "needs": None}
+
+            # 1) Without dependencies in the selected interpreter (both auto-detected and explicit --test-command),
+            #    attempt refuses BEFORE launching TaskRun or tainting the ledger.
+            env_path = f"{Path(sys.executable).parent}{os.pathsep}{os.environ.get('PATH', '')}"
+            with patch.dict(os.environ, {"PATH": env_path}):
+                for extra in ([], [f"--option=--test-command={sys.executable} -m pytest -q"]):
+                    with self.subTest(extra=extra):
+                        bad_args = arena.parser().parse_args(
+                            ["--arena", str(store_root), "run", "humanize-demo", "--cohort", "c1", "--fixture", *extra]
+                        )
+                        with patch.object(arena, "TaskRun", FakeRun), self.assertRaises(ArenaError) as raised:
+                            arena.attempt(bad_args, store)
+                        msg = str(raised.exception)
+                        self.assertIn("fake_freezegun_4624", msg)
+                        self.assertIn("pytest-codspeed", msg)
+                        self.assertEqual([], started, "TaskRun must not start when suite dependencies are missing")
+                        self.assertEqual(
+                            [], store.rows(), "Preflight refusal must not pollute the Arena attempt ledger"
+                        )
+
+            # 2) Preflight refusal under a parent checkout leaves no attempt dir or empty .autocode-arena dir behind.
+            parent = root / "parent-checkout"
+            parent.mkdir()
+            (parent / "pyproject.toml").write_text('[tool.pytest.ini_options]\ntestpaths = ["tests"]\n')
+            nested_store_root = parent / ".autocode" / "arena"
+            nested_store = arena.Store(nested_store_root)
+            nested_store.initialize()
+            nested_ingest = arena.parser().parse_args(
+                [
+                    "--arena",
+                    str(nested_store_root),
+                    "ingest",
+                    "humanize-demo",
+                    "--repository",
+                    str(upstream),
+                    "--base",
+                    base_sha,
+                    "--issue",
+                    "example/humanize-demo#1",
+                    "--issue-file",
+                    str(issue),
+                    "--oracle",
+                    str(oracle),
+                    "--reference",
+                    str(reference),
+                    "--check",
+                    "fixed",
+                    "--split",
+                    "development",
+                ]
+            )
+            arena.ingest(nested_ingest, nested_store)
+            nested_bad = arena.parser().parse_args(
+                ["--arena", str(nested_store_root), "run", "humanize-demo", "--cohort", "c1", "--fixture"]
+            )
+            with patch.dict(os.environ, {"PATH": env_path}), patch.object(arena, "TaskRun", FakeRun):
+                with self.assertRaises(ArenaError):
+                    arena.attempt(nested_bad, nested_store)
+            self.assertFalse((root / "parent-checkout.autocode-arena").exists())
+            self.assertEqual([], list((nested_store_root / "attempts").glob("*")))
+
+            # 3) With a real isolated venv supplying the declared test dependencies, attempt proceeds and passes.
+            import sysconfig
+            import venv
+
+            venv_dir = root / "isolated-venv"
+            venv.EnvBuilder(symlinks=True, with_pip=False).create(venv_dir)
+            iso_py = venv_dir / "bin" / "python"
+            sp = Path(
+                subprocess.check_output(
+                    [str(iso_py), "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"], text=True
+                ).strip()
+            )
+            (sp / "_host_pytest.pth").write_text(sysconfig.get_path("purelib") + "\n")
+            (sp / "fake_freezegun_4624.py").write_text("READY = True\n")
+            (sp / "fake_codspeed_plugin.py").write_text(
+                "import pytest\n\n@pytest.fixture\ndef benchmark():\n    return lambda fn: fn()\n"
+            )
+            dist = sp / "pytest_codspeed-3.0.0.dist-info"
+            dist.mkdir()
+            (dist / "METADATA").write_text("Metadata-Version: 2.1\nName: pytest-codspeed\nVersion: 3.0.0\n")
+            (dist / "entry_points.txt").write_text("[pytest11]\ncodspeed = fake_codspeed_plugin\n")
+            good_cmd = f"{iso_py} -m pytest -q"
+            good_args = arena.parser().parse_args(
+                [
+                    "--arena",
+                    str(store_root),
+                    "run",
+                    "humanize-demo",
+                    "--cohort",
+                    "c1",
+                    "--fixture",
+                    f"--option=--test-command={good_cmd}",
+                ]
+            )
+            with patch.object(arena, "TaskRun", FakeRun):
+                row = arena.attempt(good_args, store)
+            self.assertEqual("PASS", row["verdict"], row)
+            self.assertEqual(1, len(started))
 
 
 if __name__ == "__main__":
