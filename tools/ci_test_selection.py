@@ -301,7 +301,8 @@ RESOURCE_CONSUMERS: tuple[tuple[str, tuple[str, ...]], ...] = (
         )
     ),
     ("pyproject.toml", ("tests.test_repository_pytest",)),
-    (".github/workflows/tests.yml", ("tests.test_ci_java",)),
+    (".github/workflows/tests.yml", ("tests.test_ci_java", "tests.test_ci_scope")),
+    ("tools/ci_apt_update.py", ("tests.test_ci_scope",)),
     ("tools/autocode_stage_context.py", ("tests.test_ready_capture_batch_cli",)),
     (
         "tools/autocode_ready_capture_batch.py",

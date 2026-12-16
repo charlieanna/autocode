@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -510,6 +511,248 @@ class RedBaseRecoveryTests(unittest.TestCase):
         self.assertNotIn("full_suite", workflow)
         self.assertNotIn("Refuse a base whose suite is red", workflow)
         self.assertNotIn("BASE: 016029eb", workflow)
+
+
+@unittest.skipUnless(os.name == "posix", "these workflow shell steps run on Ubuntu")
+class UbuntuBoundarySetupTests(unittest.TestCase):
+    """All four Linux setup steps refresh only Ubuntu archive sources and fail on real errors (#4617)."""
+
+    STEPS = (
+        ("suite", "Prepare native Linux verification boundary", {"bubblewrap", "fuse3", "libseccomp2", "tmux"}, True),
+        (
+            "scenario-harness",
+            "Prepare native Linux verification boundary",
+            {"bubblewrap", "fuse3", "libseccomp2", "tmux"},
+            True,
+        ),
+        (
+            "diff-coverage",
+            "Prepare native Linux verification boundary",
+            {"bubblewrap", "fuse3", "libseccomp2", "tmux"},
+            False,
+        ),
+        (
+            "linux-tool-containment",
+            "Install bubblewrap and allow unprivileged user namespaces",
+            {"bubblewrap", "fuse3", "libseccomp2", "python3-venv"},
+            True,
+        ),
+    )
+
+    def job_step(self, job_name, step_name):
+        workflow = (ROOT / ".github/workflows/tests.yml").read_text()
+        jobs = dict(re.findall(r"(?ms)^  ([a-z][\w-]*):\n(.*?)(?=^  [a-z][\w-]*:|\Z)", workflow))
+        job = jobs[job_name]
+        step = job.split(f"      - name: {step_name}\n", 1)[1]
+        step = re.split(r"\n(?:      - (?:name:|uses:)|\Z)", step, maxsplit=1)[0]
+        return textwrap.dedent(step.split("        run: |\n", 1)[1])
+
+    def run_step(
+        self,
+        job_name,
+        step_name,
+        *,
+        fail_ubuntu=False,
+        fail_install=False,
+        fail_bwrap=False,
+        ubuntu_sources_text=None,
+        sources_list_text=None,
+        include_microsoft_feeds=True,
+        extra_sources=(),
+    ):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            etc_apt = root / "etc_apt"
+            parts = etc_apt / "sources.list.d"
+            parts.mkdir(parents=True)
+            if sources_list_text is not None:
+                (etc_apt / "sources.list").write_text(sources_list_text)
+            if ubuntu_sources_text is not None:
+                (parts / "ubuntu.sources").write_text(ubuntu_sources_text)
+            if include_microsoft_feeds:
+                (parts / "microsoft-prod.list").write_text(
+                    "deb [arch=amd64] https://packages.microsoft.com/ubuntu/26.04/prod resolute main\n"
+                )
+                (parts / "microsoft-prod.sources").write_text(
+                    "Types: deb\nURIs: https://packages.microsoft.com/ubuntu/26.04/prod\nSuites: resolute\nComponents: main\n"
+                )
+            for name, content in extra_sources:
+                (parts / name).write_text(content)
+            log = root / "cmd.log"
+            log.write_text("")
+
+            sudo = bin_dir / "sudo"
+            sudo.write_text('#!/bin/sh\nexec "$@"\n')
+            sudo.chmod(0o755)
+
+            sysctl = bin_dir / "sysctl"
+            sysctl.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                "with open(os.environ['CMD_LOG'], 'a') as f:\n"
+                "    f.write(json.dumps(['sysctl', *sys.argv[1:]]) + '\\n')\n"
+            )
+            sysctl.chmod(0o755)
+
+            apt_get = bin_dir / "apt-get"
+            apt_get.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                "from pathlib import Path\n"
+                "args = sys.argv[1:]\n"
+                "with open(os.environ['CMD_LOG'], 'a') as f:\n"
+                "    f.write(json.dumps(['apt-get', *args]) + '\\n')\n"
+                "joined = ' '.join(args).lower()\n"
+                "for forbidden in ('allow-unauthenticated', 'allowinsecurerepositories', 'allowdowngradetoinsecure'):\n"
+                "    if forbidden in joined:\n"
+                "        sys.stderr.write(f'forbidden insecure apt flag: {forbidden}\\n')\n"
+                "        raise SystemExit(99)\n"
+                "if 'update' in args:\n"
+                "    sourcelist = Path(os.environ['FAKE_APT_ETC']) / 'sources.list'\n"
+                "    sourceparts = Path(os.environ['FAKE_APT_ETC']) / 'sources.list.d'\n"
+                "    for i, a in enumerate(args):\n"
+                "        opt = args[i + 1] if a == '-o' and i + 1 < len(args) else (a[2:] if a.startswith('-o') else '')\n"
+                "        if opt.startswith('Dir::Etc::sourcelist='):\n"
+                "            sourcelist = Path(opt.split('=', 1)[1])\n"
+                "        elif opt.startswith('Dir::Etc::sourceparts='):\n"
+                "            val = opt.split('=', 1)[1]\n"
+                "            sourceparts = None if val == '-' else Path(val)\n"
+                "    texts = []\n"
+                "    if sourcelist.is_file():\n"
+                "        texts.append(sourcelist.read_text())\n"
+                "    if sourceparts is not None and sourceparts.is_dir():\n"
+                "        for p in sorted(sourceparts.iterdir()):\n"
+                "            if p.is_file():\n"
+                "                texts.append(p.read_text())\n"
+                "    combined = '\\n'.join(texts)\n"
+                "    if 'packages.microsoft.com' in combined:\n"
+                "        sys.stderr.write('E: Failed to fetch https://packages.microsoft.com/ubuntu/26.04/prod/dists/resolute/InRelease  403  Forbidden\\n')\n"
+                "        raise SystemExit(100)\n"
+                "    if 'archive.ubuntu.com' not in combined:\n"
+                "        sys.stderr.write('E: no Ubuntu official source configured\\n')\n"
+                "        raise SystemExit(100)\n"
+                "    if os.environ.get('FAIL_UBUNTU') == '1':\n"
+                "        sys.stderr.write('E: Failed to fetch http://archive.ubuntu.com/ubuntu/dists/resolute/InRelease\\n')\n"
+                "        raise SystemExit(100)\n"
+                "    raise SystemExit(0)\n"
+                "if 'install' in args:\n"
+                "    if os.environ.get('FAIL_INSTALL') == '1':\n"
+                "        sys.stderr.write('E: Unable to locate package bubblewrap\\n')\n"
+                "        raise SystemExit(100)\n"
+                "    raise SystemExit(0)\n"
+                "raise SystemExit(2)\n"
+            )
+            apt_get.chmod(0o755)
+
+            bwrap = bin_dir / "bwrap"
+            bwrap.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                "with open(os.environ['CMD_LOG'], 'a') as f:\n"
+                "    f.write(json.dumps(['bwrap', *sys.argv[1:]]) + '\\n')\n"
+                "if os.environ.get('FAIL_BWRAP') == '1':\n"
+                "    sys.stderr.write('bwrap: setting up uid map: Permission denied\\n')\n"
+                "    raise SystemExit(1)\n"
+            )
+            bwrap.chmod(0o755)
+            script = self.job_step(job_name, step_name).replace("/usr/bin/bwrap", str(bwrap))
+
+            env = dict(
+                os.environ,
+                PATH=f"{bin_dir}{os.pathsep}{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}",
+                CMD_LOG=str(log),
+                FAKE_APT_ETC=str(etc_apt),
+                AUTOCODE_CI_APT_ETC=str(etc_apt),
+                FAIL_UBUNTU="1" if fail_ubuntu else "0",
+                FAIL_INSTALL="1" if fail_install else "0",
+                FAIL_BWRAP="1" if fail_bwrap else "0",
+            )
+            result = subprocess.run(["bash", "-e", "-c", script], cwd=ROOT, env=env, capture_output=True, text=True)
+            calls = [json.loads(line) for line in log.read_text().splitlines() if line.strip()]
+            return result, calls
+
+    ACTIVE_DEB822 = "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu/\nSuites: resolute\nComponents: main universe\n"
+    ACTIVE_LIST = "deb http://archive.ubuntu.com/ubuntu/ noble main universe\n"
+    COMMENT_LIST = "# Ubuntu sources have moved to /etc/apt/sources.list.d/ubuntu.sources\n"
+
+    def test_all_four_linux_setup_steps_ignore_broken_third_party_feeds_and_install_required_packages(self):
+        layouts = (
+            ("deb822", self.ACTIVE_DEB822, self.COMMENT_LIST),
+            ("legacy_list", None, self.ACTIVE_LIST),
+            ("empty_ubuntu_sources_falls_back_to_list", "", self.ACTIVE_LIST),
+            ("disabled_ubuntu_sources_falls_back_to_list", f"Enabled: no\n{self.ACTIVE_DEB822}", self.ACTIVE_LIST),
+        )
+        for layout, ubuntu_sources, sources_list in layouts:
+            for job_name, step_name, packages, checks_bwrap in self.STEPS:
+                with self.subTest(job=job_name, layout=layout):
+                    result, calls = self.run_step(
+                        job_name, step_name, ubuntu_sources_text=ubuntu_sources, sources_list_text=sources_list
+                    )
+                    self.assertEqual(0, result.returncode, result.stderr)
+                    update_calls = [c for c in calls if c[0] == "apt-get" and "update" in c]
+                    install_calls = [c for c in calls if c[0] == "apt-get" and "install" in c]
+                    sysctl_calls = [c for c in calls if c[0] == "sysctl"]
+                    bwrap_calls = [c for c in calls if c[0] == "bwrap"]
+                    self.assertEqual(1, len(update_calls), calls)
+                    self.assertEqual(1, len(install_calls), calls)
+                    self.assertTrue(packages.issubset(set(install_calls[0])), install_calls[0])
+                    self.assertTrue(sysctl_calls, calls)
+                    self.assertEqual(1 if checks_bwrap else 0, len(bwrap_calls), calls)
+
+    def test_unrecognized_apt_layout_falls_back_to_default_apt_get_update(self):
+        result, calls = self.run_step(
+            "suite",
+            "Prepare native Linux verification boundary",
+            ubuntu_sources_text=None,
+            sources_list_text=self.COMMENT_LIST,
+            include_microsoft_feeds=False,
+            extra_sources=(("ubuntu-mirrors.sources", self.ACTIVE_DEB822),),
+        )
+        self.assertEqual(0, result.returncode, result.stderr)
+        update_calls = [c for c in calls if c[0] == "apt-get" and "update" in c]
+        self.assertEqual([["apt-get", "update", "-q"]], update_calls)
+
+    def test_official_ubuntu_archive_missing_package_and_bwrap_failures_still_block_setup(self):
+        for layout, ubuntu_sources, sources_list in (
+            ("deb822", self.ACTIVE_DEB822, self.COMMENT_LIST),
+            ("legacy_list", None, self.ACTIVE_LIST),
+        ):
+            for job_name, step_name, _, checks_bwrap in self.STEPS:
+                with self.subTest(job=job_name, layout=layout, kind="ubuntu_archive_failure"):
+                    result, calls = self.run_step(
+                        job_name,
+                        step_name,
+                        fail_ubuntu=True,
+                        ubuntu_sources_text=ubuntu_sources,
+                        sources_list_text=sources_list,
+                    )
+                    self.assertNotEqual(0, result.returncode)
+                    self.assertIn("archive.ubuntu.com", result.stderr)
+                    self.assertEqual([], [c for c in calls if c[0] == "apt-get" and "install" in c])
+                with self.subTest(job=job_name, layout=layout, kind="missing_required_package"):
+                    result, calls = self.run_step(
+                        job_name,
+                        step_name,
+                        fail_install=True,
+                        ubuntu_sources_text=ubuntu_sources,
+                        sources_list_text=sources_list,
+                    )
+                    self.assertNotEqual(0, result.returncode)
+                    self.assertIn("Unable to locate package", result.stderr)
+                    self.assertEqual(1, len([c for c in calls if c[0] == "apt-get" and "install" in c]))
+                if checks_bwrap:
+                    with self.subTest(job=job_name, layout=layout, kind="bwrap_failure"):
+                        result, calls = self.run_step(
+                            job_name,
+                            step_name,
+                            fail_bwrap=True,
+                            ubuntu_sources_text=ubuntu_sources,
+                            sources_list_text=sources_list,
+                        )
+                        self.assertNotEqual(0, result.returncode)
+                        self.assertEqual(1, len([c for c in calls if c[0] == "bwrap"]))
 
 
 if __name__ == "__main__":
