@@ -257,10 +257,16 @@ def render(runner, state: "RunState", args, workspace, run_dir, *, design_input_
         pending = None  # An unreadable inbox cannot accept a request either.
     human_projection = runner.resolver_human.projection(state)
     decision_state = runner.resolver_human.decision_state(state, human_projection)
+    workers_observation = (
+        controller_owner.workers_state(state, run_dir)
+        if state.get("status") in ("RUNNING", "PAUSED_PROCESS_CLEANUP")
+        else None
+    )
     public_view = runner.run_view.view(
         state,
         completion_current=completion_current,
         controller=owner,
+        workers_observation=workers_observation,
         conversation_journal=conversation_journal,
         visual_acceptance=visual_acceptance,
         liveness=liveness,
@@ -362,7 +368,7 @@ def render(runner, state: "RunState", args, workspace, run_dir, *, design_input_
         if stale_check
         else None
     )
-    if stale and "--reconcile-only" in (public_view.get("next_command") or ""):
+    if (stale or stale_check) and "--reconcile-only" in (public_view.get("next_command") or ""):
         next_action = public_view["next_command"]
     if owner and owner["kind"] == "ended" and state.get("status") == controller_owner.STATUS:
         next_action = public_view["next_command"]

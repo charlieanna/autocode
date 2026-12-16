@@ -204,11 +204,13 @@ class TaskRunError(RuntimeError):
         process: subprocess.CompletedProcess | None = None,
         run_dir: Path | None = None,
         partial_output: tuple[str, str] | None = None,
+        interruption_reason: str | None = None,
     ):
         super().__init__(message)
         self.process = process
         self.run_dir = run_dir
         self.partial_output = partial_output
+        self.interruption_reason = interruption_reason
 
 
 @dataclass
@@ -905,6 +907,32 @@ class TaskRun:
         self._act("abandon stage", "--abandon-stage", attempt_id)
         return self.status()
 
+    def reconcile_only(self, view: dict) -> dict | None:
+        """Apply a status view's bounded ``--reconcile-only`` checkpoint action without launching a model."""
+        need = view.get("needs") if isinstance(view, dict) else None
+        if not isinstance(need, dict) or need.get("kind") != "continue":
+            return None
+        action = str(need.get("action") or "")
+        if not action.startswith("--reconcile-only checkpoint-v1:") or not view.get("next_command"):
+            return None
+        try:
+            from . import autocode_client_actions as actions
+        except ImportError:
+            import autocode_client_actions as actions
+        try:
+            named = actions.named(view, self.workspace, self.run_dir)
+        except actions.ClientGap:
+            return None
+        if len(named.argv) != 2 or named.argv[0] != "--reconcile-only":
+            return None
+        proc = self._invoke("reconcile", *named.argv, "--json", advancing=False, secret_env=named.env)
+        try:
+            payload = json.loads(proc.stdout)
+        except ValueError as error:
+            raise TaskRunError(f"reconcile returned unreadable JSON: {error}", proc, run_dir=self.run_dir) from None
+        reconciled = payload.get("view") if isinstance(payload, dict) else None
+        return reconciled if isinstance(reconciled, dict) else None
+
     def save_stage_deadline(self, token: str, seconds: int) -> dict:
         """The first step of a stopped job's two-step deadline recovery: save a larger deadline alone.
 
@@ -1290,6 +1318,7 @@ class TaskRun:
         except ValueError as error:
             raise TaskRunError(f"{name}: {error}") from error
         cmd = [*self.command, *arguments]
+        saved_dir = self.run_dir if with_run_dir else None
         if with_run_dir:
             cmd += ["--run-dir", str(self.run_dir)]
         where = {"cwd": self.cwd} if self.cwd is not None else {}
@@ -1305,12 +1334,19 @@ class TaskRun:
             # What reached us before the limit is the only evidence of how far the call got (#992).
             partial = (_text(error.stdout), _text(error.stderr))
             raise TaskRunError(
-                f"{name} did not finish within {self.timeout} s; {_partial_detail(*partial)}", partial_output=partial
+                f"{name} did not finish within {self.timeout} s; {_partial_detail(*partial)}",
+                run_dir=saved_dir,
+                partial_output=partial,
+                interruption_reason="advance_timeout" if advancing else "command_timeout",
             ) from None
         except ProcessError as error:
-            raise TaskRunError(f"{name} could not supervise its processes: {error}") from error
+            raise TaskRunError(
+                f"{name} could not supervise its processes: {error}",
+                run_dir=saved_dir,
+                interruption_reason="cleanup_uncertain",
+            ) from error
         except OSError as error:  # e.g. a working directory or workspace that was removed
-            raise TaskRunError(f"{name} could not run: {error}") from error
+            raise TaskRunError(f"{name} could not run: {error}", run_dir=saved_dir) from error
         if advancing:
             self.last_advance = proc
         # Advancing exits 0 when complete and 2 when stopped for input. Usage errors
@@ -1324,7 +1360,7 @@ class TaskRun:
         )
         accepted = proc.returncode in (0, 2) if advancing else proc.returncode == 0
         if usage_error or rejected_input or not accepted:
-            raise TaskRunError(f"{name} exited {proc.returncode}: {_detail(proc)}", proc)
+            raise TaskRunError(f"{name} exited {proc.returncode}: {_detail(proc)}", proc, run_dir=saved_dir)
         return proc
 
 

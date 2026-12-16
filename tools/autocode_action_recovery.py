@@ -114,8 +114,25 @@ def reconcile_checkpoint(runner, args, parser, state: RunState, state_path, run_
             parser.error(str(error))
         print("Source inventory reconciled; Requirements will revisit: " + "; ".join(changes))
         return 0
+    try:
+        from . import autocode_controller_owner as controller_owner
+        from . import autocode_internal_failure_view as operational_block
+        from . import autocode_stop_explanations as stop_explanations
+    except ImportError:
+        import autocode_controller_owner as controller_owner
+        import autocode_internal_failure_view as operational_block
+        import autocode_stop_explanations as stop_explanations
+    if operational_block.presentation(state, include_hold=True):
+        parser.error("Operational custody hold remains active; inspect status before reconciling")
     active = state.get("active_stage") or {}
     fresh = runner.supervision.observe(active.get("supervision"))
+    check = state.get("active_runner_check")
+    check_fresh = (
+        runner.supervision.observe(check.get("supervision"))
+        if isinstance(check, dict) and check.get("supervision") is not None
+        else None
+    )
+    workers = controller_owner.workers_state(state, run_dir)
     prior_execution = getattr(args, "_reconcile_prior_execution", None)
     exec_to_check = prior_execution if prior_execution is not None else state.get("execution")
     execution_inspection = None
@@ -130,8 +147,11 @@ def reconcile_checkpoint(runner, args, parser, state: RunState, state_path, run_
             state,
             args.reconcile_only,
             fresh,
+            runner_check_inspection=check_fresh,
+            workers_observation=workers,
             prior_execution=prior_execution,
             execution_inspection=execution_inspection,
+            host_causes=[phrase for phrase, _ in stop_explanations.HOST_CAUSES],
         )
     except ValueError as error:
         parser.error(str(error))  # Refusal must not overwrite a still-running checkpoint.
@@ -139,14 +159,22 @@ def reconcile_checkpoint(runner, args, parser, state: RunState, state_path, run_
         # The durable service that ran the attempt is gone. Its manager removes a unit only once its control
         # group is empty, so every process the attempt started has ended, though none lived to record it.
         fresh = {**fresh, "service_ended": True}
-    if interrupted_review.settle(runner, state, run_dir, workspace, fresh):
+    if (
+        active
+        and state.get("status") in ("RUNNING", "PAUSED_UNCERTAIN_STAGE")
+        and interrupted_review.settle(runner, state, run_dir, workspace, fresh)
+    ):
+        controller_owner.clear_dead_worker_marker(run_dir)
         print("Stopped read-only attempt archived; the run can continue under its saved limits and model choices.")
         return 0
+    prior_status = state.get("status")
     state.update(changed)
-    resolver_runtime.record_operational_exhaustion(
-        runner, state, run_dir, support.Paused(state["status"], state["stop_reason"])
-    )
+    if prior_status != "PAUSED_PROCESS_CLEANUP":
+        resolver_runtime.record_operational_exhaustion(
+            runner, state, run_dir, support.Paused(state["status"], state["stop_reason"])
+        )
     runner.write_json(state_path, state)
+    controller_owner.clear_dead_worker_marker(run_dir)
     print(state["stop_reason"])
     return 0  # The metadata action was saved; the run remains paused, not completed.
 

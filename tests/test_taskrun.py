@@ -2666,6 +2666,26 @@ class TaskRunProcessTests(unittest.TestCase):
             taskrun.TaskRun.start(self.workspace, "A task", command=self.command)
         self.assertIsNone(raised.exception.process)
         self.assertIsNone(raised.exception.run_dir)
+        self.assertEqual("cleanup_uncertain", raised.exception.interruption_reason)
+
+    def test_advance_timeout_preserves_run_dir_and_distinguishes_advance_timeout(self):
+        """An expired advance retains run_dir and classifies interruption_reason as advance_timeout (#4620)."""
+        run_dir = self.workspace / ".autocode/runs/existing"
+        run_dir.mkdir(parents=True)
+        (run_dir / "state.json").write_text("{}")
+        run = taskrun.TaskRun(self.workspace, run_dir, command=self.command, timeout=0.5)
+        with (
+            patch.object(
+                taskrun,
+                "run_process",
+                side_effect=subprocess.TimeoutExpired(["autocode"], 0.5, output="progress\n", stderr=""),
+            ),
+            self.assertRaisesRegex(taskrun.TaskRunError, "advance did not finish within 0.5 s") as raised,
+        ):
+            run._invoke("advance", "--no-chat", advancing=True)
+        self.assertEqual(run_dir, raised.exception.run_dir)
+        self.assertEqual("advance_timeout", raised.exception.interruption_reason)
+        self.assertEqual(("progress\n", ""), raised.exception.partial_output)
 
 
 _MIXED_TRANSPORT_FIXTURE = r"""#!/usr/bin/env python3

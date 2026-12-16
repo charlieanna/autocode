@@ -335,6 +335,7 @@ def view(
     conversation_journal=None,
     design_input_preview=None,
     controller=None,
+    workers_observation=None,
     run_dir=None,
     workspace=None,
     dev_server=None,
@@ -420,17 +421,20 @@ def view(
         else reconciliation.offer(
             saved_state,
             liveness,
+            runner_check_inspection=runner_check_liveness,
+            workers_observation=workers_observation,
             controller=controller,
             stop_pending=stop_pending,
             workspace=workspace,
             execution_inspection=execution_inspection,
+            host_causes=[phrase for phrase, _ in stop_explanations.HOST_CAUSES],
         )
     )
     if reconcile is not None:
         next_action = {
             "needs": reconcile,
-            "pause_category": None,
-            "pause_category_label": None,
+            "pause_category": next_action.get("pause_category"),
+            "pause_category_label": next_action.get("pause_category_label"),
             "next_command": pause_command.command(
                 {**reconcile, "kind": "resume"},
                 for_client=True,
@@ -475,6 +479,25 @@ def view(
                         workspace=workspace or state.get("workspace"),
                     ),
                 }
+    if (
+        reconcile is None
+        and status == "PAUSED_PROCESS_CLEANUP"
+        and isinstance(workers_observation, dict)
+        and workers_observation.get("kind") in ("busy", "unknown")
+        and not operational_block.presentation(saved_state, include_hold=True)
+        and not (next_action.get("needs") or {}).get("native_cleanup")
+    ):
+        next_action = {
+            "needs": {
+                "kind": "resume",
+                "reason": state.get("stop_reason") or status,
+                "resume_unavailable": workers_observation.get("reason")
+                or "Matching worker exit cannot be confirmed; cleanup remains uncertain",
+            },
+            "pause_category": next_action.get("pause_category"),
+            "pause_category_label": next_action.get("pause_category_label"),
+            "next_command": None,
+        }
     continuing = controller_owner.continuing(saved_state, controller)
     if continuing:
         # The live controller will save its own next state; an action taken now is refused by the run lock.
@@ -2012,6 +2035,15 @@ def needs(
             return need
         # An inventory refusal leaves a retained result available for the usual
         # reconciliation checks. It is not authority to discard or replay it.
+        check = state.get("active_runner_check")
+        if status != "PAUSED_SOURCE_UNAVAILABLE" and isinstance(check, dict):
+            try:
+                from . import autocode_process as processes
+            except ImportError:
+                import autocode_process as processes
+            if refusal := processes.stage_stop_refusal(check):
+                need["resume_unavailable"] = refusal
+                return need
         if status != "PAUSED_SOURCE_UNAVAILABLE" and active.get("output") and isinstance(active.get("iteration"), int):
             try:
                 from . import autocode_process as processes

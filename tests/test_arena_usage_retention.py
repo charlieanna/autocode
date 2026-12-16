@@ -494,6 +494,124 @@ class UsageRetentionTests(ArenaFixture, unittest.TestCase):
         self.assert_observation(row, observed, "status", expected_spend=spend(0.6, known=0.6), model_calls=2)
         self.assertEqual(row, continuations[0])
 
+    def test_advance_timeout_reconciles_stale_running_status_only_when_worker_exited(self):
+        """Expired Arena advance reconciles stale RUNNING via model-free --reconcile-only when worker exited (#4620)."""
+        import sys
+
+        import autocode_process as processes
+
+        def seed_running_state(workspace: Path, run_dir: Path, provider_identity: dict) -> None:
+            run_dir.mkdir(parents=True, exist_ok=True)
+            state = {
+                "version": 3,
+                "task": "Fix greeting",
+                "workspace": str(workspace),
+                "run_dir": str(run_dir),
+                "status": "RUNNING",
+                "iteration": 1,
+                "sessions": {},
+                "stages": [
+                    {
+                        "stage": "requirements_gather",
+                        "role": "requirements",
+                        "exit_code": 0,
+                        "metrics": {"cost_usd": 0.4},
+                    }
+                ],
+                "next_stage": "builder",
+                "settings": {"engine": "codex", "limits": {"max_cost_usd": 10.0}},
+                "active_stage": {
+                    "stage": "builder",
+                    "role": "builder",
+                    "iteration": 1,
+                    "output": str(run_dir / "iterations/001/builder-01.json"),
+                    "events": str(run_dir / "iterations/001/builder-01.jsonl"),
+                    "supervision": {
+                        "schema": 1,
+                        "nonce": "c" * 32,
+                        "receipt": str(run_dir / "missing-receipt.json"),
+                        "owner": {"pid": 2**22 - 1, "birth_identity": 100.0, "started": "saved"},
+                        "keeper": {"pid": 2**22 - 2, "birth_identity": 101.0, "started": "saved"},
+                        "provider": provider_identity,
+                        "started_at": "2026-12-16T00:00:00Z",
+                    },
+                },
+            }
+            (run_dir / "state.json").write_text(json.dumps(state))
+
+        live_worker = subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.read()"],
+            stdin=subprocess.PIPE,
+            start_new_session=True,
+        )
+
+        def cleanup_worker():
+            if live_worker.stdin and not live_worker.stdin.closed:
+                live_worker.stdin.close()
+            if live_worker.poll() is None:
+                live_worker.kill()
+            live_worker.wait(timeout=5)
+
+        self.addCleanup(cleanup_worker)
+        live_id = processes.identity(processes.process_table({live_worker.pid})[live_worker.pid])
+        dead_id = {"pid": 2**22 - 3, "birth_identity": 102.0, "started": "saved"}
+
+        for cohort, worker_id, expected_status in (
+            ("timeout-dead-worker", dead_id, "PAUSED_UNCERTAIN_STAGE"),
+            ("timeout-live-worker", live_id, "RUNNING"),
+        ):
+            with self.subTest(cohort=cohort):
+
+                class StaleTimeoutRun(TaskRun):
+                    @classmethod
+                    def start(cls, workspace, brief, *, run_dir=None, **kwargs):
+                        target = run_dir or Path(workspace) / ".autocode/runs/stale"
+                        seed_running_state(Path(workspace), target, worker_id)
+                        return cls(
+                            Path(workspace),
+                            target,
+                            command=kwargs["command"],
+                            options=kwargs.get("options", ()),
+                            env=kwargs.get("env"),
+                            timeout=kwargs.get("timeout"),
+                            cwd=kwargs.get("cwd"),
+                        )
+
+                    def advance_until_input(self):
+                        with patch(
+                            "autocode_taskrun.run_process",
+                            side_effect=subprocess.TimeoutExpired(["autocode"], 5, output="", stderr=""),
+                        ):
+                            return self._invoke("advance", "--no-chat", advancing=True)
+
+                with patch.object(arena, "TaskRun", StaleTimeoutRun):
+                    result = self.call("run", "greeting", "--cohort", cohort, "--fixture", "--timeout", "5")
+                self.assert_exit(1, result)
+                row = json.loads(result.stdout)
+                self.assertEqual("ERROR", row["verdict"])
+                self.assertEqual("advance_timeout", row.get("interruption_reason"))
+                self.assertNotIn("candidate_sha256", row)
+                self.assertEqual(expected_status, row["runner_status"])
+                self.assertEqual(expected_status, row["observed_status"])
+                saved_state = json.loads((Path(row["run_dir"]) / "state.json").read_text())
+                self.assertEqual(expected_status, saved_state["status"])
+                status_doc = json.loads((Path(row["workspace"]).parent / "status.json").read_text())
+                self.assertEqual(expected_status, status_doc["status"])
+                self.assertFalse(status_doc["done"])
+                self.assertFalse((Path(row["run_dir"]) / "iterations").exists())
+                self.assertIsNone(live_worker.poll())
+
+        # `arena reconcile` on an interrupted RUNNING row also reconciles stale RUNNING via --reconcile-only.
+        interrupted = self.insert_attempt("stale-reconcile", cohort="reconcile-cohort", verdict="RUNNING")
+        subprocess.run(["git", "init", "-q", interrupted["workspace"]], check=True)
+        run_dir = Path(interrupted["workspace"]) / ".autocode/runs/arena-stale-reconcile"
+        seed_running_state(Path(interrupted["workspace"]), run_dir, dead_id)
+        reconciled = self.call("reconcile", interrupted["id"])
+        self.assert_exit(0, reconciled)
+        reconciliation = self.only_row("reconcile-cohort")["reconciliation"]
+        self.assertEqual("PAUSED_UNCERTAIN_STAGE", reconciliation["observed_status"])
+        self.assertEqual("PAUSED_UNCERTAIN_STAGE", json.loads((run_dir / "state.json").read_text())["status"])
+
 
 class StoreObservationLockTests(unittest.TestCase):
     def test_ac51_reconcile_and_progress_hold_the_write_lock_from_read_to_write(self):

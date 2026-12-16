@@ -56,13 +56,61 @@ class SessionScanIncomplete(ProcessError):
     """A changing PID frontier cannot yet certify an empty admitted SID."""
 
 
+def _valid_birth(row) -> bool:
+    return (
+        isinstance(row, dict)
+        and type(row.get("pid")) is int
+        and row["pid"] > 0
+        and type(row.get("birth_identity")) in (int, float)
+        and row["birth_identity"] > 0
+        and math.isfinite(row["birth_identity"])
+    )
+
+
+def _valid_process_identity(row) -> bool:
+    if not isinstance(row, dict) or type(row.get("pid")) is not int or row["pid"] <= 0:
+        return False
+    if "birth_identity" in row:
+        return _valid_birth(row)
+    if "started" in row:
+        started = row["started"]
+        if not isinstance(started, str) or not started.strip():
+            return False
+        if "birth_time" in row:
+            born = row["birth_time"]
+            if type(born) not in (int, float) or born < 0 or not math.isfinite(born):
+                return False
+        return True
+    if "birth_time" in row:
+        born = row["birth_time"]
+        return type(born) in (int, float) and born > 0 and math.isfinite(born)
+    return False
+
+
+def has_recorded_workers(record) -> bool:
+    """Whether ``record`` names recorded worker processes or supervision metadata to inspect."""
+    if not isinstance(record, dict):
+        return False
+    raw = record.get("processes")
+    if raw is not None and (not isinstance(raw, list) or len(raw) > 0):
+        return True
+    supervision = record.get("supervision")
+    if supervision is None:
+        return False
+    return not isinstance(supervision, dict) or any(supervision.get(k) is not None for k in ("provider", "keeper"))
+
+
 def stage_stop_refusal(record):
     """Return why an attempt cannot be abandoned while its recorded process is live."""
-    pid = record.get("pid")
-    if record.get("processes"):
-        if live_processes(record["processes"]):
+    if has_recorded_workers(record):
+        observed = recorded_worker_state(record)
+        if observed["checked"] and observed["alive"]:
             return "Recorded provider commands are still alive"
-    elif pid and record.get("exit_code") is None:
+        if not observed["checked"]:
+            return "Cannot verify recorded provider commands have stopped"
+        return None
+    pid = record.get("pid") if isinstance(record, dict) else None
+    if pid and record.get("exit_code") is None:
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
@@ -202,9 +250,11 @@ def matches(saved, current):
         return born == live
     # Old checkpoints have no stable identity; keep their stricter checks rather
     # than guessing whether a timestamp mismatch means clock drift or PID reuse.
-    return saved["started"] == current["started"] and (
-        "birth_time" not in saved or saved["birth_time"] == current.get("birth_time")
-    )
+    if "started" in saved:
+        return saved["started"] == current.get("started") and (
+            "birth_time" not in saved or saved["birth_time"] == current.get("birth_time")
+        )
+    return "birth_time" in saved and saved["birth_time"] == current.get("birth_time")
 
 
 def boot_ended(saved, uptime=None) -> bool:
@@ -286,17 +336,41 @@ def recorded_worker_state(record):
     Read-only and never signals anything. Used by status so a checkpoint left
     behind by a dead runner or provider is not presented as current work.
     """
+    unknown = {"checked": False, "alive": None, "live_pids": []}
+    if not isinstance(record, dict):
+        return unknown
     try:
-        saved = record.get("processes")
-        if not saved:
-            supervision = record.get("supervision")
-            provider = supervision.get("provider") if isinstance(supervision, dict) else None
-            if isinstance(provider, dict):
-                pid, born = provider.get("pid"), provider.get("birth_identity")
-                if type(pid) is int and pid > 0 and type(born) in (int, float) and born > 0 and math.isfinite(born):
-                    saved = [provider]
+        saved: list[dict] = []
+        seen: set[tuple] = set()
+        raw_processes = record.get("processes")
+        if raw_processes is not None:
+            if not isinstance(raw_processes, list):
+                return unknown
+            for row in raw_processes:
+                if not _valid_process_identity(row):
+                    return unknown
+                key = (row["pid"], row.get("birth_identity"), row.get("started"), row.get("birth_time"))
+                if key not in seen:
+                    seen.add(key)
+                    saved.append(row)
+        supervision = record.get("supervision")
+        if supervision is not None:
+            if not isinstance(supervision, dict):
+                return unknown
+            for role in ("provider", "keeper"):
+                if role in supervision and supervision[role] is not None:
+                    row = supervision[role]
+                    if not _valid_birth(row):
+                        return unknown
+                    key = (row["pid"], row["birth_identity"], row.get("started"), row.get("birth_time"))
+                    if key not in seen:
+                        seen.add(key)
+                        saved.append(row)
         if saved:
-            live = live_processes(saved)
+            table = process_table({row["pid"] for row in saved})
+            if any("birth_identity" not in row and row.get("birth_time") == 0 and row["pid"] in table for row in saved):
+                return unknown
+            live = live_processes(saved, table=table)
             return {"checked": True, "alive": bool(live), "live_pids": [row["pid"] for row in live]}
         # A collected direct-child exit remains authoritative for legacy records.
         # A bare PID or absent ownership cannot establish who is running.
@@ -305,10 +379,10 @@ def recorded_worker_state(record):
     except ProcessLookupError:
         return {"checked": True, "alive": False, "live_pids": []}
     except PermissionError:
-        return {"checked": False, "alive": None, "live_pids": []}
+        return unknown
     except (ProcessError, psutil.Error, OSError, SystemError, KeyError, TypeError, ValueError, OverflowError):
-        return {"checked": False, "alive": None, "live_pids": []}
-    return {"checked": False, "alive": None, "live_pids": []}
+        return unknown
+    return unknown
 
 
 MAX_RETIRED_KNOWN = 64
@@ -739,13 +813,17 @@ class ProcessTree:
                 util.sleep(0.05)
             self.signal(rows, signal.SIGKILL)
             deadline = util.monotonic() + 2
-            while util.monotonic() < deadline:
+            while True:
                 child.poll()
-                if not settled_sample(self, notify=False):
+                rows = settled_sample(self, notify=False)
+                if not rows:
                     if child.poll() is None:
                         child.wait(timeout=1)
                     return
-                util.sleep(0.05)
+                if util.monotonic() >= deadline:
+                    break
+                self.signal(rows, signal.SIGKILL)
+                util.sleep(min(0.05, max(0, deadline - util.monotonic())))
             raise ProcessError("Provider commands remain alive after cleanup; the workspace remains blocked")
         except (ProcessError, subprocess.TimeoutExpired) as error:
             # A failed discovery or reap must not strand recorded workers (#553).

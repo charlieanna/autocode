@@ -170,7 +170,12 @@ def abandon_stage(state: RunState, run_dir, workspace, selected, *, launch=None,
     if not record or selected != records.attempt_id(record):
         raise ValueError("--abandon-stage must match the active attempt_id shown by --status")
     records.assert_stage_stopped(record)
+    try:
+        from . import autocode_controller_owner as controller_owner
+    except ImportError:
+        import autocode_controller_owner as controller_owner
     if job_failure.recover(records, state, run_dir, workspace, abandoned=True, launch=launch):
+        controller_owner.clear_dead_worker_marker(run_dir)
         return
     # This attempt is not that job. A failure saved for an earlier job must not
     # keep its retry token in front of this pause (#567).
@@ -262,6 +267,7 @@ def abandon_stage(state: RunState, run_dir, workspace, selected, *, launch=None,
         next_stage=next_stage,
     )
     records.write_json(run_dir / "state.json", state)
+    controller_owner.clear_dead_worker_marker(run_dir)
     for artifact in originals:
         artifact.unlink(missing_ok=True)
 
