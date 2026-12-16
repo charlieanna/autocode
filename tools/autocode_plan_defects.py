@@ -126,11 +126,14 @@ _CONTRACT_RECONCILIATION_RE = re.compile(
     re.IGNORECASE,
 )
 
+_DIGIT_COUNT_RE = re.compile(r"\b(\d[\d,]*)\+?(?:[- ]|\s+)digits?\b", re.IGNORECASE)
+_DECIMAL_LIMIT_LABEL = "decimal/integer string conversion limit"
+
 # Named interpreter/runtime safety limits that must stay out of blocking questions unless explicitly
 # anchored in the brief, saved user answers, or feedback (#4626).
 _RUNTIME_LIMIT_FAMILIES: tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...] = (
     (
-        "decimal/integer string conversion limit",
+        _DECIMAL_LIMIT_LABEL,
         re.compile(
             r"int_max_str_digits\b"
             r"|\b4,?300[- ]digits?\b"
@@ -144,7 +147,6 @@ _RUNTIME_LIMIT_FAMILIES: tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...
             r"int_max_str_digits\b"
             r"|\b4,?300\b"
             r"|\b10\*\*(?:4[3-9]\d{2}|[5-9]\d{3}|[1-9]\d{4,})\b"
-            r"|\b(?:4,?3[0-9]{2}|4,?[4-9]\d{2}|[5-9],?\d{3}|[1-9]\d?,?\d{3,})\+?(?:[- ]|\s+)digits?\b"
             r"|\b(?:conversion|digit|decimal(?:\s+(?:str|string))?)\s+limit\b"
             r"|\bexceed(?:ing|s)?\s+(?:the\s+|python['’]?s\s+)?(?:interpreter|decimal|digit|(?:sys\.)?(?:get_|set_)?int_max_str_digits)",
             re.IGNORECASE,
@@ -217,7 +219,12 @@ def unanchored_runtime_limit_refusal(question: dict, source_texts) -> str | None
     joined = "\n".join(str(text) for text in source_texts if text)
     qid = str(question.get("id") or "?")
     for label, question_re, anchor_re in _RUNTIME_LIMIT_FAMILIES:
-        if question_re.search(qtext) and not anchor_re.search(joined):
+        if not question_re.search(qtext):
+            continue
+        anchored = bool(anchor_re.search(joined))
+        if not anchored and label == _DECIMAL_LIMIT_LABEL:
+            anchored = any(int(match.group(1).replace(",", "")) >= 4300 for match in _DIGIT_COUNT_RE.finditer(joined))
+        if not anchored:
             return (
                 f"Question {qid} asks about behavior beyond an interpreter or runtime safety limit ({label}) "
                 "not requested in the brief or saved answers; stay within standard interpreter limits and drop "
@@ -250,7 +257,11 @@ def unrelated_flaky_test_refusal(question: dict, source_texts, flaky_tests=()) -
                 "retain the baseline flake evidence without modifying unrelated suite tests or asking the person"
             )
     # Refuse unanchored proposals to edit a flaky test or replace a timing wait/sleep inside a test (not product timeouts).
-    is_flaky_edit = bool(_FLAKY_MENTION_RE.search(qtext) and _FLAKY_TEST_EDIT_RE.search(qtext))
+    is_flaky_edit = bool(
+        _FLAKY_MENTION_RE.search(qtext)
+        and _FLAKY_TEST_EDIT_RE.search(qtext)
+        and re.search(r"\b(?:tests?|suite)\b", qtext, re.I)
+    )
     is_test_wait_edit = bool(_TEST_WAIT_EDIT_RE.search(qtext))
     if (is_flaky_edit or is_test_wait_edit) and not re.search(r"\b(?:\d+\s*ms\b|sleep|timing\s+wait)\b", joined, re.I):
         return (

@@ -425,10 +425,20 @@ class PlanningScopeDisciplineTests(unittest.TestCase):
             "Handle integers with 5000+ digits.",
             "Support formatting 5000 digits cleanly.",
             "Format numbers up to 6000 digits.",
+            "Support integers with 100,000 digits.",
             "Support integers exceeding Python's sys.get_int_max_str_digits().",
         ):
             with self.subTest(explicit_digit_brief=explicit_brief):
                 self.assertIsNone(plan_defects.unanchored_runtime_limit_refusal(digit_q, [explicit_brief]))
+
+        # Finite examples below Python's 4300-digit limit MUST still refuse unanchored 4300-digit hypotheticals.
+        for sub_limit_brief in (
+            "Fix intcomma for a 1000-digit integer.",
+            "Support formatting 2500 digits cleanly.",
+            "Format numbers with 4,000 digits.",
+        ):
+            with self.subTest(sub_limit_brief=sub_limit_brief):
+                self.assertIsNotNone(plan_defects.unanchored_runtime_limit_refusal(digit_q, [sub_limit_brief]))
 
         self.assertIsNone(
             plan_defects.unanchored_runtime_limit_refusal(
@@ -475,6 +485,26 @@ class PlanningScopeDisciplineTests(unittest.TestCase):
                 retry_q, ["Add configurable retry backoff to the webhook worker."], flaky_tests=()
             )
         )
+        # Non-test product questions with "intermittently" + "wait" MUST NOT be falsely refused.
+        for product_brief, product_question in (
+            (
+                "Add upstream HTTP retry handling.",
+                "When upstream requests fail intermittently with 503, should we increase the wait between retries exponentially or use fixed backoff?",
+            ),
+            (
+                "Handle connection pool exhaustion during checkout.",
+                "When connections are intermittently exhausted, should we adjust the checkout wait behavior to fail fast or block?",
+            ),
+        ):
+            with self.subTest(product_question=product_question):
+                q = {
+                    "id": "q-product-wait",
+                    "question": product_question,
+                    "why": "Product behavior is unspecified.",
+                    "options": ["Option A", "Option B"],
+                    "proposed_default": "Option A",
+                }
+                self.assertIsNone(plan_defects.unrelated_flaky_test_refusal(q, [product_brief], flaky_tests=()))
 
         # Explicit flaky-test fix brief without naming the exact test symbol MUST be allowed.
         flaky_symbol_q = {
