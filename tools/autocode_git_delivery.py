@@ -26,6 +26,7 @@ try:
     from . import autocode_grader_process as processes
     from . import autocode_review_only as review_only
     from . import autocode_source_scope as scope
+    from . import autocode_superseded_tests as superseded_tests
     from . import autocode_util as util
     from .autocode_git_delivery_policy import delivery_refusal
     from .autocode_git_delivery_policy import requirement as requirement
@@ -38,6 +39,7 @@ except ImportError:
     import autocode_grader_process as processes
     import autocode_review_only as review_only
     import autocode_source_scope as scope
+    import autocode_superseded_tests as superseded_tests
     import autocode_util as util
     from autocode_git_delivery_policy import delivery_refusal
     from autocode_git_delivery_policy import requirement as requirement
@@ -129,16 +131,103 @@ def ready(state: RunState, current):
         return False
 
 
-def _benign_index(workspace, staged, files):
-    """A staged index passes only for delivered paths holding exactly the delivered bytes."""
-    entries = {}
+def _admitted_staged_deletions(
+    workspace,
+    deletions: list[str],
+    files: dict[str, str],
+    entries: dict[str, list[tuple[str, str, str]]],
+    state: RunState,
+    parent: str,
+    current: dict,
+    head_tree: dict[str, str],
+) -> set[str]:
+    """Staged deletions proven superseded by the approved plan, absent on disk/index, and owned by AutoCode."""
+    if current.get("head") != parent:
+        return set()
+    proof = state.get("regression_proof") or {}
+    if not isinstance(proof, dict):
+        return set()
+    proof_base = proof.get("base")
+    if proof_base is not None:
+        if proof_base not in (parent, state.get("base_commit")):
+            return set()
+        proof_tree = head_tree if proof_base == parent else trees.tree_files(workspace, proof_base)
+    else:
+        proof_tree = head_tree
+    captures = reconcile.builder_captures(state, include_approved_history=True)
+    chain, target, end = [], current, len(captures)
+    while True:
+        for order in range(end - 1, -1, -1):
+            before, after = captures[order]
+            if after.get("head") == target.get("head") and after.get("files") == target.get("files"):
+                break
+        else:
+            break
+        chain.append(before)
+        end, target = order, before
+    if not chain:
+        return set()
+    protected_files = ((state.get("settings") or {}).get("protected_tests") or {}).get("files")
+    original_sha256: dict[str, str] = {}
+    for name in deletions:
+        if entries.get(name) or name in files:
+            continue
+        base_identity = head_tree.get(name)
+        if not isinstance(base_identity, str) or base_identity.startswith("symlink:"):
+            continue
+        if proof_tree.get(name) != base_identity:
+            continue
+        sha = base_identity.removeprefix("executable:")
+        if isinstance(protected_files, dict) and protected_files:
+            protected = protected_files.get(name)
+            if not isinstance(protected, dict) or "symlink" in protected or protected.get("sha256") != sha:
+                continue
+        if not any(
+            before.get("head") == parent and trees.content_files(before).get(name) == base_identity for before in chain
+        ):
+            continue
+        original_sha256[name] = sha
+    if not original_sha256:
+        return set()
+    return superseded_tests.proven_deleted_files(state, workspace, current["revision"], original_sha256, retired=True)
+
+
+def _benign_index(
+    workspace,
+    staged: list[tuple[str, str]],
+    files: dict[str, str],
+    state: RunState,
+    parent: str,
+    current: dict,
+) -> bool:
+    """A staged index passes only for delivered paths holding delivered bytes, or approved owned superseded deletions."""
+    entries: dict[str, list[tuple[str, str, str]]] = {}
     for item in git(workspace, "ls-files", "--stage", "-z").split(b"\0"):
         if not item:
             continue
         meta, name = item.split(b"\t", 1)
         mode, oid, stage = meta.decode().split()
         entries.setdefault(os.fsdecode(name), []).append((mode, stage, oid))
-    for name in staged:
+    if any(stage != "0" for rows in entries.values() for _, stage, _ in rows):
+        return False
+    head_tree = trees.tree_files(workspace, current["head"])
+    if any(name not in files and name not in head_tree for name in entries):
+        return False
+    if not staged:
+        return True
+    deletions = [name for status, name in staged if status == "D"]
+    admitted_deletions = (
+        _admitted_staged_deletions(workspace, deletions, files, entries, state, parent, current, head_tree)
+        if deletions
+        else set()
+    )
+    for status, name in staged:
+        if status == "D":
+            if name not in admitted_deletions:
+                return False
+            continue
+        if status not in ("A", "M", "T"):
+            return False
         rows = entries.get(name) or []
         if len(rows) != 1 or rows[0][1] != "0" or rows[0][0] not in ("100644", "100755", "120000"):
             return False
@@ -150,7 +239,12 @@ def _benign_index(workspace, staged, files):
         except ValueError:
             return False
         digest = hashlib.sha256(blob).hexdigest()
-        if identity not in (digest, "executable:" + digest) and identity != "symlink:" + blob.decode(errors="replace"):
+        expected = (
+            "symlink:" + blob.decode(errors="replace")
+            if rows[0][0] == "120000"
+            else ("executable:" if rows[0][0] == "100755" else "") + digest
+        )
+        if identity != expected:
             return False
     return True
 
@@ -170,12 +264,13 @@ def commit(workspace, current, spec, path, intent):
         ):
             checked_files = trees.content_files(current)
             commit_files, local_kept = _commit_files(state, workspace, intent["parent"], current)
+            raw_staged = git(workspace, "diff", "--cached", "--name-status", "--no-renames", "-z").split(b"\0")
             staged = [
-                os.fsdecode(name)
-                for name in git(workspace, "diff-index", "--cached", "--name-only", "-z", "HEAD").split(b"\0")
-                if name
+                (raw_staged[pos].decode(), os.fsdecode(raw_staged[pos + 1]))
+                for pos in range(0, len(raw_staged) - 1, 2)
+                if raw_staged[pos] and raw_staged[pos + 1]
             ]
-            if staged and not _benign_index(workspace, staged, commit_files):
+            if not _benign_index(workspace, staged, commit_files, state, intent["parent"], current):
                 raise ValueError("Staged work must be reconciled before atomic Git delivery")
             environment = {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
             git(workspace, "read-tree", "--empty", env=environment)

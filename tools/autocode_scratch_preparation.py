@@ -268,7 +268,10 @@ def prepare(
             or any(
                 expected_files[name] != value
                 if name in expected_files
-                else not _installed_link(tree, name, dependencies_from or workspace, expected_files)
+                else not (
+                    (value == "deleted" and changes.get(name) == "deleted")
+                    or _installed_link(tree, name, dependencies_from or workspace, expected_files)
+                )
                 for name, value in visible.items()
             )
             or git(tree, "rev-parse", "HEAD").strip() != before["head"]

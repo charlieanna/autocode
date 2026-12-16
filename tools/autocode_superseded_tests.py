@@ -19,8 +19,9 @@ Pure functions over run state and runner receipts. Depends only on lower-level h
 
 from __future__ import annotations
 
+import os
 import re
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -31,11 +32,13 @@ try:
     from . import autocode_project_kinds as project_kinds
     from . import autocode_protected_store as store
     from . import autocode_test_cases as test_cases
+    from . import autocode_util as util
 except ImportError:
     import autocode_contract_identity as contracts
     import autocode_project_kinds as project_kinds
     import autocode_protected_store as store
     import autocode_test_cases as test_cases
+    import autocode_util as util
 
 KEY = "supersedes"
 
@@ -329,3 +332,40 @@ def excused(row, entries, changed) -> list[str] | None:
     if all(isinstance(test, str) and any(matches(entry, test) for entry in entries) for test in failed):
         return sorted(failed)
     return None
+
+
+def proven_deleted_files(
+    state: RunState,
+    workspace: str | os.PathLike[str],
+    revision: str,
+    original_sha256: dict[str, str],
+    *,
+    retired: bool = True,
+) -> set[str]:
+    """Deleted test files whose removal passed proof on ``revision`` and is fully superseded by the approved plan."""
+    proof = state.get("regression_proof") or {}
+    if not isinstance(proof, dict) or proof.get("verdict") != "PASS" or proof.get("source_revision") != revision:
+        return set()
+    context = proof.get("execution_context")
+    if (
+        isinstance(context, dict)
+        and "contract_identity" in context
+        and context.get("contract_identity") != util.digest(state.get("goal_contract"))
+    ):
+        return set()
+    replaced_fn = replaced(state, retired=retired)
+    if not replaced_fn:
+        return set()
+    root = Path(workspace)
+    return {
+        name
+        for name, evidence in (proof.get("deleted_test_ids") or {}).items()
+        if isinstance(evidence, dict)
+        and name in original_sha256
+        and isinstance(evidence.get("sha256"), str)
+        and evidence["sha256"] == original_sha256[name]
+        and isinstance(evidence.get("tests"), list)
+        and bool(evidence["tests"])
+        and all(isinstance(tid, str) and replaced_fn(tid, file=name) for tid in evidence["tests"])
+        and not os.path.lexists(root / name)
+    }

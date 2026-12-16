@@ -20,11 +20,41 @@ class GitDeliveryCLI(unittest.TestCase):
     def test_builder_commit_finishes_without_an_operator_git_reset_or_resume_loop(self):
         self.check_delivery(builder_commits=True)
 
-    def check_delivery(self, *, builder_commits):
+    def test_approved_superseded_staged_deletion_delivers_and_runs_final_review(self):
+        self.check_delivery(builder_commits=False, superseded_staged_deletion=True)
+
+    def check_delivery(self, *, builder_commits, superseded_staged_deletion=False):
         for key, value in (("user.name", "Fixture"), ("user.email", "fixture@example.test")):
             subprocess.run(["git", "-C", str(self.workspace), "config", key, value], check=True)
         (self.workspace / ".gitignore").write_text(".autocode/\n")
-        subprocess.run(["git", "-C", str(self.workspace), "add", ".gitignore"], check=True)
+        if superseded_staged_deletion:
+            (self.workspace / "greet.py").write_text('def greet(name: str) -> str:\n    return f"Hi, {name}"\n')
+            (self.workspace / "test_legacy_greet.py").write_text(
+                "import unittest\nfrom greet import greet\n\n"
+                "class LegacyGreet(unittest.TestCase):\n"
+                "    def test_legacy_greeting(self):\n"
+                '        self.assertEqual(greet("Ada"), "Hi, Ada")\n'
+            )
+            (self.workspace / "test_keep.py").write_text(
+                "import unittest\n\nclass Keep(unittest.TestCase):\n    def test_keep(self):\n        self.assertTrue(True)\n"
+            )
+            (self.workspace / "README.md").write_text("# Old Greeting CLI\n")
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(self.workspace),
+                    "add",
+                    ".gitignore",
+                    "greet.py",
+                    "test_legacy_greet.py",
+                    "test_keep.py",
+                    "README.md",
+                ],
+                check=True,
+            )
+        else:
+            subprocess.run(["git", "-C", str(self.workspace), "add", ".gitignore"], check=True)
         subprocess.run(["git", "-C", str(self.workspace), "commit", "-qm", "Ignore runner metadata"], check=True)
         base = subprocess.check_output(["git", "-C", str(self.workspace), "rev-parse", "HEAD"], text=True).strip()
         provider = Path(self.env["PATH"].split(":")[0]) / "codex"
@@ -33,17 +63,28 @@ class GitDeliveryCLI(unittest.TestCase):
             .read_text()
             .replace("def _contract() -> dict:", "def _original_contract() -> dict:")
         )
+        superseded_patch = (
+            '    plan["acceptance_criteria"][0]["supersedes"] = [{"file": "test_legacy_greet.py", "test": "test_legacy_greeting"}]\n'
+            '    plan["milestones"][0]["affected_paths"] = ["greet.py", "test_greet.py", "test_legacy_greet.py", "README.md"]\n'
+            if superseded_staged_deletion
+            else ""
+        )
         script = script.replace(
             "def _criteria(",
-            """def _contract():
+            f"""def _contract():
     plan = _original_contract()
-    plan["git_delivery"] = {"kind": "atomic_commit", "message": "Deliver greeting CLI"}
+    plan["git_delivery"] = {{"kind": "atomic_commit", "message": "Deliver greeting CLI"}}
     plan["acceptance_criteria"][0]["verification_method"] = "test: test_greet"
-    return plan
+{superseded_patch}    return plan
 
 
 def _criteria(""",
         )
+        if superseded_staged_deletion:
+            script = script.replace(
+                '"affected_paths": ["greet.py", "test_greet.py", "README.md"]',
+                '"affected_paths": ["greet.py", "test_greet.py", "test_legacy_greet.py", "README.md"]',
+            )
         script = script.replace(
             '    elif stage in ("tester", "review_checkpoint"):',
             '    elif stage in ("tester", "review_checkpoint"):\n        if subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == '
@@ -57,6 +98,15 @@ def _criteria(""",
                 "        changed = _write_files()\n"
                 '        subprocess.run(["git", "add", "greet.py", "test_greet.py", "README.md"], check=True)\n'
                 '        subprocess.run(["git", "commit", "-qm", "Builder committed its own change"], check=True)',
+            )
+        elif superseded_staged_deletion:
+            script = script.replace(
+                "        changed = _write_files()",
+                "        changed = _write_files()\n"
+                '        if Path("test_legacy_greet.py").exists():\n'
+                '            subprocess.run(["git", "rm", "test_legacy_greet.py"], check=True)\n'
+                '        subprocess.run(["git", "add", "-N", "test_greet.py"], check=True)\n'
+                '        changed = [*changed, "test_legacy_greet.py"]',
             )
         provider.write_text(script)
         run = taskrun.TaskRun.start(
@@ -83,6 +133,34 @@ def _criteria(""",
         self.assertEqual(
             "", subprocess.check_output(["git", "-C", str(self.workspace), "status", "--porcelain"], text=True).strip()
         )
+        if superseded_staged_deletion:
+            self.assertEqual(
+                {"D\ttest_legacy_greet.py", "A\ttest_greet.py", "M\tgreet.py", "M\tREADME.md"},
+                set(
+                    subprocess.check_output(
+                        [
+                            "git",
+                            "-C",
+                            str(self.workspace),
+                            "diff-tree",
+                            "--no-commit-id",
+                            "--name-status",
+                            "--no-renames",
+                            "-r",
+                            "HEAD",
+                        ],
+                        text=True,
+                    ).splitlines()
+                ),
+            )
+            state = util.read(Path(finished["run_dir"]) / "state.json")
+            reviewed_stages = [
+                row["stage"]
+                for row in state.get("stages", [])
+                if row.get("stage") in ("tester", "review_completion") and not row.get("rejected")
+            ]
+            self.assertIn("tester", reviewed_stages)
+            self.assertIn("review_completion", reviewed_stages)
         self.assertTrue(finished["done"])
         self.assertEqual("follow_up", finished["chat"]["input"]["kind"])
         # Evidence must be current on the actual committed HEAD, rather than the
