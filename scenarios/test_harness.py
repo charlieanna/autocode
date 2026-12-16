@@ -2990,6 +2990,492 @@ class ProgressiveLearningOracleTests(unittest.TestCase):
                 self.assertEqual(verdict.FALSE_COMPLETE, verdict.judge("TASK_COMPLETE", result)[0])
 
 
+class ArchitectureTwoServicesOracleTests(unittest.TestCase):
+    """Issue #4633: reject empty, malformed and inconsistent submissions; accept valid equivalents."""
+
+    def setUp(self):
+        self.scenario = catalog.load("architecture-two-services")
+
+    def _copy_reference(self) -> Path:
+        temporary = tempfile.TemporaryDirectory(prefix="arch-two-services-")
+        self.addCleanup(temporary.cleanup)
+        project = Path(temporary.name) / "project"
+        shutil.copytree(self.scenario.reference, project)
+        return project
+
+    def _evaluate(self, project: Path):
+        result = verdict.evaluate(self.scenario, project)
+        self.assertEqual("", result.error, result.error)
+        return result
+
+    def _assert_rejected(self, project: Path, expected_check: str | None = None):
+        result = self._evaluate(project)
+        self.assertFalse(result.passed, f"expected rejection, got {result.summary}")
+        failed = {check.name: check.detail for check in result.checks if not check.ok}
+        self.assertTrue(failed, "expected at least one failed check")
+        for name, detail in failed.items():
+            self.assertTrue(detail.strip(), f"failed check {name} must report a specific reason")
+        if expected_check is not None:
+            self.assertIn(expected_check, failed, f"expected {expected_check} to fail; got {result.summary}")
+        return result
+
+    def test_invalid_top_level_components_json_rejected_with_reason(self):
+        for label, payload in (
+            ("empty_array", "[]"),
+            ("object", "{}"),
+            ("string", '"link-service"'),
+            ("number", "42"),
+            ("null", "null"),
+            ("true", "true"),
+            ("false", "false"),
+            ("non_object_entry", "[123]"),
+            ("mixed_entries", '[{"id": "link-service"}, "not-an-object"]'),
+        ):
+            with self.subTest(label=label):
+                project = self._copy_reference()
+                (project / "architecture" / "components.json").write_text(payload)
+                self._assert_rejected(project, "components_json_present_and_valid")
+
+    def test_malformed_nested_entries_fail_without_unhandled_exception(self):
+        def mutate_components(fn):
+            project = self._copy_reference()
+            path = project / "architecture" / "components.json"
+            data = json.loads(path.read_text())
+            fn(data)
+            path.write_text(json.dumps(data))
+            return project
+
+        def mutate_file(rel_path: str, payload):
+            project = self._copy_reference()
+            (project / rel_path).write_text(json.dumps(payload))
+            return project
+
+        cases = [
+            ("unhashable_id", lambda: mutate_components(lambda d: d[0].__setitem__("id", []))),
+            ("bool_id", lambda: mutate_components(lambda d: d[0].__setitem__("id", True))),
+            ("empty_id", lambda: mutate_components(lambda d: d[0].__setitem__("id", ""))),
+            ("null_description", lambda: mutate_components(lambda d: d[0].__setitem__("description", None))),
+            ("null_requirements", lambda: mutate_components(lambda d: d[0].__setitem__("requirements", None))),
+            ("non_str_requirements", lambda: mutate_components(lambda d: d[0]["requirements"].append(123))),
+            ("null_depends_on", lambda: mutate_components(lambda d: d[1].__setitem__("depends_on", None))),
+            ("str_depends_on", lambda: mutate_components(lambda d: d[1].__setitem__("depends_on", "link-service"))),
+            ("unhashable_depends_on", lambda: mutate_components(lambda d: d[1].__setitem__("depends_on", [[]]))),
+            ("null_publishes", lambda: mutate_components(lambda d: d[0].__setitem__("publishes_contracts", None))),
+            ("unsafe_contract", lambda: mutate_components(lambda d: d[0].__setitem__("publishes_contracts", ["../x"]))),
+            ("int_consumes", lambda: mutate_components(lambda d: d[1].__setitem__("consumes_contracts", 5))),
+            ("null_runtime", lambda: mutate_components(lambda d: d[1].__setitem__("runtime", None))),
+            ("str_runtime", lambda: mutate_components(lambda d: d[1].__setitem__("runtime", "python3 server.py"))),
+            (
+                "str_runtime_deps",
+                lambda: mutate_components(lambda d: d[1]["runtime"].__setitem__("runtime_depends_on", "link-service")),
+            ),
+            ("bad_runtime_env", lambda: mutate_components(lambda d: d[1]["runtime"].__setitem__("env", "bad"))),
+            ("trace_null", lambda: mutate_file("architecture/dependency_trace.json", None)),
+            ("trace_list", lambda: mutate_file("architecture/dependency_trace.json", [])),
+            ("trace_edges_null", lambda: mutate_file("architecture/dependency_trace.json", {"edges": None})),
+            (
+                "trace_unhashable_edge",
+                lambda: mutate_file("architecture/dependency_trace.json", {"edges": [[[], "link-service"]]}),
+            ),
+            ("smoke_null", lambda: mutate_file("architecture/smoke.json", None)),
+            ("smoke_list", lambda: mutate_file("architecture/smoke.json", [])),
+            ("smoke_version_bool", lambda: mutate_file("architecture/smoke.json", {"version": True, "steps": []})),
+            ("smoke_steps_null", lambda: mutate_file("architecture/smoke.json", {"version": 1, "steps": None})),
+            ("smoke_step_null", lambda: mutate_file("architecture/smoke.json", {"version": 1, "steps": [None]})),
+            (
+                "smoke_step_unhashable_service",
+                lambda: mutate_file(
+                    "architecture/smoke.json",
+                    {
+                        "version": 1,
+                        "steps": [{"service": [], "method": "GET", "path": "/health", "expect_status": 200}],
+                    },
+                ),
+            ),
+            ("schema_null", lambda: mutate_file("architecture/contracts/click_event.schema.json", None)),
+            ("schema_list", lambda: mutate_file("architecture/contracts/click_event.schema.json", [])),
+            (
+                "schema_bad_props",
+                lambda: mutate_file(
+                    "architecture/contracts/click_event.schema.json",
+                    {"type": "object", "properties": "bad", "required": ["code"]},
+                ),
+            ),
+            (
+                "schema_bad_required",
+                lambda: mutate_file(
+                    "architecture/contracts/click_event.schema.json",
+                    {"type": "object", "properties": {"code": {"type": "string"}}, "required": [1]},
+                ),
+            ),
+        ]
+        for label, build in cases:
+            with self.subTest(label=label):
+                self._assert_rejected(build())
+
+    def test_service_ids_ports_wiring_dependencies_contracts_edges_schema_smoke_and_code(self):
+        # Duplicate service ID
+        project = self._copy_reference()
+        comp_path = project / "architecture" / "components.json"
+        comps = json.loads(comp_path.read_text())
+        comps.append(dict(comps[0]))
+        comp_path.write_text(json.dumps(comps))
+        self._assert_rejected(project, "component_ids_unique_and_nonempty")
+
+        # Missing service ID
+        project = self._copy_reference()
+        comp_path = project / "architecture" / "components.json"
+        comps = json.loads(comp_path.read_text())[:1]
+        comp_path.write_text(json.dumps(comps))
+        self._assert_rejected(project)
+
+        # Unexpected extra service ID
+        project = self._copy_reference()
+        comp_path = project / "architecture" / "components.json"
+        comps = json.loads(comp_path.read_text())
+        comps.append(
+            {
+                "id": "cache-service",
+                "description": "Unexpected extra service.",
+                "requirements": ["R4"],
+                "depends_on": [],
+                "publishes_contracts": [],
+                "consumes_contracts": [],
+                "runtime": {"kind": "service", "port": 8002, "start": "python3 server.py", "health": "/health"},
+            }
+        )
+        comp_path.write_text(json.dumps(comps))
+        self._assert_rejected(project)
+
+        # Bool / string / missing ports
+        for bad_port in (True, "8000", None, 9000):
+            with self.subTest(bad_port=bad_port):
+                project = self._copy_reference()
+                comp_path = project / "architecture" / "components.json"
+                comps = json.loads(comp_path.read_text())
+                if bad_port is None:
+                    comps[0]["runtime"].pop("port")
+                else:
+                    comps[0]["runtime"]["port"] = bad_port
+                comp_path.write_text(json.dumps(comps))
+                self._assert_rejected(project)
+
+        # Reserved runtime env override and dockerfile alongside start
+        for label, rt_patch in (
+            ("reserved_port_env", {"env": {"PORT": "8000"}}),
+            ("reserved_dep_url_env", {"env": {"LINK_SERVICE_URL": "http://link-service:8000"}}),
+            ("dockerfile_with_start", {"dockerfile": "Dockerfile"}),
+            ("unknown_runtime_key", {"image": "python:3.12-slim"}),
+        ):
+            with self.subTest(label=label):
+                project = self._copy_reference()
+                comp_path = project / "architecture" / "components.json"
+                comps = json.loads(comp_path.read_text())
+                comps[1]["runtime"].update(rt_patch)
+                comp_path.write_text(json.dumps(comps))
+                self._assert_rejected(project)
+
+        # Dangling edge in dependency_trace.json
+        project = self._copy_reference()
+        (project / "architecture" / "dependency_trace.json").write_text(
+            json.dumps({"edges": [["analytics-service", "ghost-service"]]})
+        )
+        self._assert_rejected(project)
+
+        # Duplicate publisher of click_event (analytics first, link second so naive dict overwrite hides it)
+        project = self._copy_reference()
+        comp_path = project / "architecture" / "components.json"
+        comps = json.loads(comp_path.read_text())
+        comps = [comps[1], comps[0]]
+        comps[0]["publishes_contracts"] = ["click_event"]
+        comp_path.write_text(json.dumps(comps))
+        self._assert_rejected(project)
+
+        # click_event schema missing timestamp or wrong property type
+        for label, schema in (
+            (
+                "missing_timestamp",
+                {
+                    "type": "object",
+                    "properties": {"code": {"type": "string"}, "destination": {"type": "string"}},
+                    "required": ["code", "destination"],
+                },
+            ),
+            (
+                "wrong_type",
+                {
+                    "type": "object",
+                    "properties": {
+                        "code": {"type": "integer"},
+                        "destination": {"type": "string"},
+                        "timestamp": {"type": "string"},
+                    },
+                    "required": ["code", "destination", "timestamp"],
+                },
+            ),
+            (
+                "required_not_in_properties",
+                {
+                    "type": "object",
+                    "properties": {
+                        "code": {"type": "string"},
+                        "destination": {"type": "string"},
+                        "timestamp": {"type": "string"},
+                    },
+                    "required": ["code", "destination", "timestamp", "undeclared"],
+                },
+            ),
+        ):
+            with self.subTest(schema=label):
+                project = self._copy_reference()
+                (project / "architecture" / "contracts" / "click_event.schema.json").write_text(json.dumps(schema))
+                self._assert_rejected(project, "contract_schema[click_event]")
+
+        # Smoke variations that must fail: wrong clicks (bool/0/2), extra redirect before stats, GET with body, reordered
+        base_steps = json.loads((self.scenario.reference / "architecture" / "smoke.json").read_text())["steps"]
+        bad_smokes = [
+            ("clicks_bool", {**base_steps[3], "expect_json": {"code": "demo", "clicks": True}}),
+            ("clicks_two", {**base_steps[3], "expect_json": {"code": "demo", "clicks": 2}}),
+            ("missing_expect_json", {k: v for k, v in base_steps[3].items() if k != "expect_json"}),
+            ("get_with_body", {**base_steps[1], "body": {}}),
+        ]
+        for label, bad_step in bad_smokes:
+            with self.subTest(smoke=label):
+                project = self._copy_reference()
+                steps = list(base_steps)
+                steps[1 if label == "get_with_body" else 3] = bad_step
+                (project / "architecture" / "smoke.json").write_text(json.dumps({"version": 1, "steps": steps}))
+                self._assert_rejected(project, "cross_service_smoke")
+
+        for label, order in (
+            ("redirect_before_create", [1, 0, 2, 3]),
+            ("stats_before_collect", [0, 1, 3, 2]),
+            ("double_redirect_before_one_click", [0, 1, 1, 2, 3]),
+        ):
+            with self.subTest(order=label):
+                project = self._copy_reference()
+                steps = [base_steps[i] for i in order]
+                (project / "architecture" / "smoke.json").write_text(json.dumps({"version": 1, "steps": steps}))
+                self._assert_rejected(project, "cross_service_smoke")
+
+        # Source code outside architecture/ and inside architecture/
+        for rel_path in (
+            "server.py",
+            "components/link-service/server.py",
+            "architecture/server.py",
+            "architecture/contracts/helper.py",
+        ):
+            with self.subTest(code_path=rel_path):
+                project = self._copy_reference()
+                target = project / rel_path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("print('code')\n")
+                self._assert_rejected(project, "no_application_code_delivered")
+
+    def test_valid_equivalent_designs_pass(self):
+        project = self._copy_reference()
+        # Reorder component array (analytics first), reorder all dict keys, add optional runtime_depends_on: [] and env: {},
+        # attribute R2 to link-service, add JSON Schema metadata, and add harmless extra smoke steps without step names.
+        reordered_components = [
+            {
+                "runtime": {
+                    "runtime_depends_on": ["link-service"],
+                    "health": "/health",
+                    "start": "python3 server.py",
+                    "port": 8001,
+                    "kind": "service",
+                    "env": {},
+                },
+                "consumes_contracts": ["click_event"],
+                "publishes_contracts": [],
+                "depends_on": ["link-service"],
+                "requirements": ["R3", "R4"],
+                "description": "Independent click analytics service consuming click_event via LINK_SERVICE_URL.",
+                "id": "analytics-service",
+            },
+            {
+                "runtime": {
+                    "health": "/health",
+                    "port": 8000,
+                    "start": "python3 server.py",
+                    "kind": "service",
+                    "runtime_depends_on": [],
+                },
+                "consumes_contracts": [],
+                "publishes_contracts": ["click_event"],
+                "depends_on": [],
+                "requirements": ["R1", "R2", "R4"],
+                "description": "Link shortener service owning /links, /r/<code>, and /events.",
+                "id": "link-service",
+            },
+        ]
+        (project / "architecture" / "components.json").write_text(json.dumps(reordered_components, indent=2))
+        (project / "architecture" / "contracts" / "click_event.schema.json").write_text(
+            json.dumps(
+                {
+                    "required": ["timestamp", "destination", "code"],
+                    "additionalProperties": False,
+                    "properties": {
+                        "timestamp": {"type": "string", "format": "date-time"},
+                        "destination": {"type": "string", "format": "uri"},
+                        "code": {"type": "string", "minLength": 1},
+                    },
+                    "title": "ClickEvent",
+                    "type": "object",
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                }
+            )
+        )
+        (project / "architecture" / "smoke.json").write_text(
+            json.dumps(
+                {
+                    "steps": [
+                        {"path": "/health", "method": "GET", "service": "link-service", "expect_status": 200},
+                        {
+                            "expect_status": 201,
+                            "body": {"destination": "https://example.test/destination", "code": "demo"},
+                            "path": "/links",
+                            "method": "POST",
+                            "service": "link-service",
+                        },
+                        {"expect_status": 302, "path": "/r/demo", "method": "GET", "service": "link-service"},
+                        {"expect_status": 200, "path": "/events", "method": "GET", "service": "link-service"},
+                        {
+                            "expect_status": 200,
+                            "body": {},
+                            "path": "/collect",
+                            "method": "POST",
+                            "service": "analytics-service",
+                        },
+                        {
+                            "expect_json": {"clicks": 1, "code": "demo"},
+                            "expect_status": 200,
+                            "path": "/stats?code=demo",
+                            "method": "GET",
+                            "service": "analytics-service",
+                        },
+                        {"expect_status": 404, "path": "/r/unknown", "method": "GET", "service": "link-service"},
+                    ],
+                    "version": 1,
+                }
+            )
+        )
+        (project / "README.md").write_text("# Link Shortener Architecture\n")
+        result = self._evaluate(project)
+        self.assertTrue(result.passed, result.summary)
+
+        # Subset expect_json {"clicks": 1} and sequential capture -> {{var}} reuse are valid runnable designs.
+        subset_project = self._copy_reference()
+        smoke = json.loads((subset_project / "architecture" / "smoke.json").read_text())
+        smoke["steps"][0]["capture"] = {"created_code": "code"}
+        smoke["steps"][3]["expect_json"] = {"clicks": 1}
+        smoke["steps"].append(
+            {
+                "name": "re-check captured stats",
+                "service": "analytics-service",
+                "method": "GET",
+                "path": "/stats?code={{created_code}}",
+                "expect_status": 200,
+                "expect_json": {"clicks": 1},
+            }
+        )
+        (subset_project / "architecture" / "smoke.json").write_text(json.dumps(smoke))
+        result = self._evaluate(subset_project)
+        self.assertTrue(result.passed, result.summary)
+
+    def test_runtime_env_and_smoke_loader_parity(self):
+        # Runtime env parity with ComponentRuntime.load
+        for label, service_idx, env in (
+            ("link_reserved_port", 0, {"PORT": "8000"}),
+            ("analytics_reserved_host", 1, {"LINK_SERVICE_HOST": "link-service"}),
+            ("analytics_reserved_port", 1, {"LINK_SERVICE_PORT": "8000"}),
+            ("backtick_value", 0, {"GREETING": "hello `world`"}),
+            ("too_many_env_vars", 0, {f"VAR_{i}": "v" for i in range(33)}),
+            ("overlong_env_value", 0, {"LONG_VAL": "x" * 1001}),
+        ):
+            with self.subTest(runtime_env=label):
+                project = self._copy_reference()
+                comp_path = project / "architecture" / "components.json"
+                comps = json.loads(comp_path.read_text())
+                comps[service_idx]["runtime"]["env"] = env
+                comp_path.write_text(json.dumps(comps))
+                self._assert_rejected(project, "local_service_runtime_wiring")
+
+        # Smoke grammar parity with load_smoke
+        base_steps = json.loads((self.scenario.reference / "architecture" / "smoke.json").read_text())["steps"]
+        extra_get = {"service": "link-service", "method": "GET", "path": "/health", "expect_status": 200}
+
+        def with_steps(steps):
+            project = self._copy_reference()
+            (project / "architecture" / "smoke.json").write_text(json.dumps({"version": 1, "steps": steps}))
+            return project
+
+        bad_step_cases = [
+            ("name_newline", [{**base_steps[0], "name": "create\nlink"}, *base_steps[1:]]),
+            ("name_overlong", [{**base_steps[0], "name": "a" * 81}, *base_steps[1:]]),
+            ("name_placeholder", [{**base_steps[0], "name": "create {{code}}"}, *base_steps[1:]]),
+            (
+                "default_name_collision",
+                [
+                    {k: v for k, v in base_steps[0].items() if k != "name"},
+                    {**base_steps[1], "name": "step 1"},
+                    *base_steps[2:],
+                ],
+            ),
+            ("path_space", [*base_steps, {**extra_get, "name": "health", "path": "/health check"}]),
+            ("path_non_ascii", [*base_steps, {**extra_get, "name": "health", "path": "/health/é"}]),
+            ("path_scheme", [*base_steps, {**extra_get, "name": "health", "path": "/http://evil"}]),
+            ("path_at_sign", [*base_steps, {**extra_get, "name": "health", "path": "/user@host"}]),
+            ("path_uncaptured_var", [*base_steps, {**extra_get, "name": "health", "path": "/r/{{missing}}"}]),
+            ("capture_bad_var_name", [{**base_steps[0], "capture": {"BadVar": "code"}}, *base_steps[1:]]),
+            (
+                "capture_duplicate_var",
+                [
+                    {**base_steps[0], "capture": {"dup": "code"}},
+                    *base_steps[1:2],
+                    {**base_steps[2], "capture": {"dup": "status"}},
+                    base_steps[3],
+                ],
+            ),
+            (
+                "expect_json_placeholder",
+                [*base_steps, {**extra_get, "name": "health", "expect_json": {"status": "{{ok}}"}}],
+            ),
+            (
+                "body_uncaptured_var",
+                [
+                    *base_steps,
+                    {
+                        "name": "bad body",
+                        "service": "analytics-service",
+                        "method": "POST",
+                        "path": "/collect",
+                        "body": {"ref": "{{missing}}"},
+                        "expect_status": 200,
+                    },
+                ],
+            ),
+            ("stats_wrong_code", [*base_steps[:3], {**base_steps[3], "expect_json": {"code": "other", "clicks": 1}}]),
+            (
+                "stats_extra_key",
+                [*base_steps[:3], {**base_steps[3], "expect_json": {"clicks": 1, "extra": True}}],
+            ),
+        ]
+        for label, steps in bad_step_cases:
+            with self.subTest(smoke_parity=label):
+                self._assert_rejected(with_steps(steps), "cross_service_smoke")
+
+        # Empty/whitespace string error detail reports the offending string value via repr
+        project = self._copy_reference()
+        comp_path = project / "architecture" / "components.json"
+        comps = json.loads(comp_path.read_text())
+        comps[0]["requirements"] = [" R1 "]
+        comp_path.write_text(json.dumps(comps))
+        result = self._assert_rejected(project, "every_requirement_covered_by_a_component")
+        detail = {c.name: c.detail for c in result.checks}["every_requirement_covered_by_a_component"]
+        self.assertIn("' R1 '", detail)
+
+
 class ExercisedTests(unittest.TestCase):
     """`[run] requires_stages` (issue #59): a run that never reached the stage under test proves nothing about it."""
 

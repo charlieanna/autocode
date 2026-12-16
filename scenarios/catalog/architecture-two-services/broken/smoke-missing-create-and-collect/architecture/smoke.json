@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "steps": [
+    {
+      "name": "resolve link",
+      "service": "link-service",
+      "method": "GET",
+      "path": "/r/demo",
+      "expect_status": 302
+    },
+    {
+      "name": "query analytics",
+      "service": "analytics-service",
+      "method": "GET",
+      "path": "/stats?code=demo",
+      "expect_status": 200,
+      "expect_json": {
+        "code": "demo",
+        "clicks": 1
+      }
+    }
+  ]
+}
