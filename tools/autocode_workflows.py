@@ -42,14 +42,16 @@ if TYPE_CHECKING:
     from .autocode_run_state import RunState
 
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 try:
     from . import autocode_adaptive_planning as adaptive
+    from . import autocode_linked_designs as linked_designs
     from . import autocode_roles as roles
     from . import autocode_saved_names as saved_names
 except ImportError:
     import autocode_adaptive_planning as adaptive
+    import autocode_linked_designs as linked_designs
     import autocode_roles as roles
     import autocode_saved_names as saved_names
 
@@ -353,13 +355,185 @@ def _start(state: RunState, value: dict, record: dict) -> None:
     state.update({"status": "RUNNING", "next_stage": DESIGN_CHECK_STAGE if design else first})
 
 
-def named_by_requirements(report: dict) -> str | None:
+_DESIGN_NOUN = (
+    r"(?:design|designs|rfc|rfcs|adr|adrs|arch|architecture|spec|specs|specification|specifications|proposal|proposals)"
+)
+_DESIGN_PATH_SEGMENT = re.compile(rf"(?:^|[._-]){_DESIGN_NOUN}(?:$|[._-])", re.IGNORECASE)
+_CODE_FILE = (
+    r"[`'\"]?[A-Za-z0-9_./-]+\."
+    r"(?:py|go|ts|tsx|js|jsx|mjs|cjs|rs|rb|java|kt|c|cc|cpp|h|hpp|cs|php|swift|scala|sh)\b[`'\"]?"
+)
+_FILE_PATH = r"[`'\"]?(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+|[A-Za-z0-9_-]{2,})\.(?:[A-Za-z]{2,8}|c|h)\b[`'\"]?"
+_GIT_REF = (
+    r"(?:(?-i:HEAD(?:[~^]\d*)*)"
+    r"|\b(?:main|master|develop|trunk)\b"
+    r"|(?:origin|upstream|refs)/[A-Za-z0-9_./~^-]+"
+    r"|[A-Za-z][A-Za-z0-9_.-]*/[A-Za-z0-9_./-]+(?<!\.md)"
+    r"|v\d+\.\d+[A-Za-z0-9._-]*"
+    r"|(?-i:[0-9a-f]{7,40}))"
+)
+_REV_TOKEN = r"[A-Za-z0-9_~^/@.-]+"
+_COUNT_WORD = r"(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|several|few|all|new|latest|recent|last|top)"
+_VCS_EDIT_VERB = (
+    r"(?:(?:that|which)\s+)?(?:updates?|updating|modif(?:ies|ying)|changes?|changing|"
+    r"adds?|adding|edits?|editing|touches?|touching|deletes?|deleting|removes?|removing|introduces?|introducing)"
+)
+_VCS_REVIEW_RE = re.compile(
+    r"(?:"
+    r"(?<![A-Za-z0-9_./-])[\w./-]+\.(?:patch|diff)\b"
+    r"|https?://[^\s]+/(?:pull|merge_requests)/\d+\b"
+    r"|\b(?:pull\s+requests?|merge\s+requests?|(?:pr|mr)(?:\s*#?|[-_])\d+)\b"
+    r"|\b(?:this|the|my|our|a|an|that|current|open|draft)\s+(?:pr|mr)\b"
+    r"|\bgit\s+(?:diff|show|log|status|patch|format-patch)\b"
+    rf"|(?<![A-Za-z0-9_./-])(?:{_GIT_REF}\.\.\.?{_REV_TOKEN}|{_REV_TOKEN}\.\.\.?{_GIT_REF})(?![A-Za-z0-9_./-])"
+    r"|\b(?:uncommitted|unstaged|staged|working[- ]tree)\s+"
+    r"(?:change|changes|diff|diffs|edits?|modifications?|files?|work|state)\b"
+    r"|\b(?:the|this|my|our|a|an|that|full|current|latest|staged|unstaged|uncommitted)\s+"
+    r"(?:diff|diffs|changeset|changelist)\b"
+    r"|\bdiff\s+(?:in|of|for|to|on|against|between)\b"
+    r"|\b(?:the|this|my|our|a|an|that|full|current|latest|staged|unstaged|uncommitted)\s+"
+    r"(?-i:[Pp]atch(?:es)?)\b(?!\s+(?:endpoints?|handlers?|routes?|requests?|methods?|verbs?|calls?|operations?|apis?|"
+    r"semantics?|retr(?:y|ies)|idempotenc(?:y|e)|versions?|releases?|levels?|numbers?)\b)"
+    r"|(?<!HTTP\s)\b(?-i:[Pp]atch(?:es)?)\s+(?:in|of|for|to|on(?!\s+/)|against|between)\b"
+    r"|\b(?:(?:this|my|our)\s+(?:(?:current|working|feature|topic|[`'\"]?[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+[`'\"]?)\s+)?|"
+    r"(?:current|working|feature|topic)\s+)branch\b"
+    r"|\bbranch\s+[`'\"]?[A-Za-z0-9_.-]+(?:[/-][A-Za-z0-9_./-]+)+[`'\"]?"
+    r"|\b(?:review|audit|inspect|look\s+(?:over|at))\s+"
+    r"(?:(?:the|this|my|our|current|working|feature|topic)\s+)?"
+    r"(?:(?:[`'\"]?[A-Za-z0-9_./-]+[`'\"]?\s+)?branch\b|branch\s+[`'\"]?[A-Za-z0-9_./-]+\b[`'\"]?)"
+    rf"|\b(?:the|this|my|our|current|working|feature|topic|[`'\"]?[A-Za-z0-9_.-]+[-/][A-Za-z0-9_./-]+[`'\"]?)\s+branch\s+{_VCS_EDIT_VERB}\b"
+    r"|\bbranch(?:'s|’s)?\s+(?:changes?|diffs?|commits?|edits?|updates?|modifications?)\b"
+    r"|\bagainst\s+(?:(?:origin|upstream)/)?(?:main|master|develop|trunk|HEAD)\b"
+    r"|\bcommits?\s+[`'\"]?(?-i:[0-9a-f]{7,40})\b[`'\"]?"
+    rf"|\b(?:review|audit|inspect|look\s+(?:over|at))\s+(?:(?:the|this|these|my|our|a|an|{_COUNT_WORD})\s+){{0,3}}commits?\b"
+    rf"|\b(?:(?:the|this|these|my|our|{_COUNT_WORD})\s+){{1,3}}commits?\s+"
+    rf"(?:{_VCS_EDIT_VERB}|to\s+{_FILE_PATH}|on\s+(?:(?:this|the|my|our)\s+)?(?:[A-Za-z0-9_./-]+\s+)?branch\b|since\s+{_GIT_REF})"
+    r"|\bcommitted\s+(?:changes?|edits?|diffs?|files?)\b"
+    r"|\bbefore\s+(?:I\s+|we\s+)?merg(?:e|ing)\b"
+    r"|\b(?:safe|ready)\s+to\s+merge\b"
+    r"|\bmerge\s+(?:it\b|(?:this|the|my|our)\s+(?:pr|pull\s+request|mr|merge\s+request|branch|patch|diff|changes?|commits?|work)\b)"
+    r"|\b(?:what|everything\s+that)\s+changed\b"
+    r")",
+    re.IGNORECASE,
+)
+_PRIMARY_CODE_REVIEW_RE = re.compile(
+    r"\b(?:review|critique|audit|look\s+over)\s+"
+    r"(?:(?:the|this|these|my|our)\s+)?(?:(?:recent|latest|current|new|existing|updated|proposed)\s+)?"
+    r"(?:"
+    r"(?:changes?|edits?|modifications?|updates?|implementation|code|codebase)\b"
+    rf"|{_CODE_FILE}"
+    rf"|(?:(?!(?:{_DESIGN_NOUN}|if|whether|that|against|for|with|from|to|in|on|of|by|and|or|but|how|why|when|where|what|which)\b)"
+    rf"[`'\"]?[A-Za-z0-9_'’-]+[`'\"]?\s+){{1,5}}in\s+{_CODE_FILE}"
+    r")",
+    re.IGNORECASE,
+)
+_DESIGN_CRITIQUE_RE = re.compile(
+    r"(?:"
+    r"\b(?:review|critique|challenge|evaluate|assess|audit|look\s+over|feedback\s+on|comment\s+on)\s+"
+    r"(?:(?:the|this|that|our|my|a|an)\s+)?"
+    r"(?:(?!(?:the|this|that|our|my|a|an|if|whether|against|for|with|from|to|in|on|of|by|and|or|but|how|why|when|where|what|which|"
+    r"changes?|edits?|modifications?|updates?|implementation|code|codebase|matches?|implements?|satisfies?|conforms?|follows?)\b)"
+    r"[A-Za-z0-9][A-Za-z0-9_-]*\s+){0,6}"
+    r"(?:design(?:\s+(?:doc|document|spec|specification|proposal|plan|draft))?"
+    r"|architecture(?:\s+(?:doc|document|proposal|spec|specification|design))?"
+    r"|rfc|adr|technical\s+(?:spec|specification|design|proposal))\b"
+    r"|\b(?:design|architecture|rfc|adr)\s+(?:review|critique|audit|evaluation|assessment)\b"
+    r")",
+    re.IGNORECASE,
+)
+_DESIGN_CONTEXT_RE = re.compile(r"\b(?:design|architecture|rfc|adr|proposal)\b", re.IGNORECASE)
+_DESIGN_REF_PHRASE = rf"(?:(?:{_DESIGN_NOUN}|technical)\s+){{1,2}}(?:doc(?:ument)?\s+)?"
+_REFERENCE_PREFIX_RE = re.compile(
+    r"(?:"
+    r"\b(?:against|per|implementing|implements|matching|matches|satisfying|satisfies|"
+    r"(?<!the\s)following|follows|conforms?\s+to|conforming\s+to|conformance\s+(?:to|with)|"
+    r"adheres?\s+to|adhering\s+to|compared\s+(?:to|with)|according\s+to|"
+    r"described\s+in|defined\s+in|documented\s+in|specified\s+in|implementation\s+of)\s+"
+    rf"(?:(?:the|this|that|our|my|a|an)\s+)?(?:{_DESIGN_REF_PHRASE}(?:(?:in|at)\s+)?|(?:doc(?:ument)?\s+)?(?:(?:in|at)\s+)?)?"
+    rf"|\b(?:the|this|that|our|my)\s+{_DESIGN_REF_PHRASE}(?:is|lives)\s+(?:in|at)\s+"
+    r")[`'\"]?(?:\./)?$",
+    re.IGNORECASE,
+)
+_ISSUE_REVIEW_RE = re.compile(
+    r"(?:"
+    r"https?://[^\s]+/issues/\d+\b"
+    r"|\bissues?\s*#?\d+\b"
+    r"|\b(?:review|critique|audit|check|inspect|look\s+(?:over|at))\s+#\d+\b"
+    r")",
+    re.IGNORECASE,
+)
+_DIRECT_PATH_REVIEW_RE = re.compile(
+    r"\b(?:review|critique|audit|inspect|look\s+(?:over|at))\s+"
+    r"(?:(?:the|this|that|our|my)\s+)?"
+    rf"(?:[A-Za-z0-9_'’-]+\s+){{0,4}}(?:in\s+)?{_FILE_PATH}",
+    re.IGNORECASE,
+)
+
+
+def _unpinned_design_critique(state: RunState) -> bool:
+    """True when an unpinned request critiques a design document/architecture rather than a PR/branch/diff (#4629)."""
+    if (state.get("settings") or {}).get("review_only"):
+        return False
+    if (state.get("workflow") or {}).get("kind") in WORKFLOWS:
+        return False
+    turns = state.get("turns") or []
+    feedback = [row for row in state.get("brief_feedback") or [] if isinstance(row, dict)]
+    answers = [row for row in (state.get("answers") or {}).values() if isinstance(row, dict)]
+    previous: dict = {}
+    if turns and isinstance(turns[-1], dict):
+        turn = turns[-1]
+        raw_previous = turn.get("previous")
+        previous = raw_previous if isinstance(raw_previous, dict) else {}
+        texts = [str(turn.get("say") or "")]
+        event_id = turn.get("event_id")
+        start_fb = next((i + 1 for i, row in enumerate(feedback) if row.get("id") == event_id), len(feedback))
+        feedback = feedback[start_fb:]
+        events = state.get("user_events") or []
+        start_ev = next(
+            (i + 1 for i, row in enumerate(events) if isinstance(row, dict) and row.get("id") == event_id),
+            len(events),
+        )
+        turn_events = events[start_ev:]
+        answers = [row for row in answers if row in turn_events]
+    else:
+        texts = [str(state.get("task") or "")]
+    texts.extend(str(row.get("text") or "") for row in feedback)
+    texts.extend(str(row.get("text") or "") for row in answers if row.get("kind") != "delegated")
+    text = "\n".join(part.strip() for part in texts if part.strip())
+    if not text or _VCS_REVIEW_RE.search(text) or _PRIMARY_CODE_REVIEW_RE.search(text):
+        return False
+    if _DESIGN_CRITIQUE_RE.search(text):
+        return True
+    paths = [path for path in linked_designs.extract_paths(text) if PurePosixPath(path).name.lower() != "readme.md"]
+    has_context = bool(_DESIGN_CONTEXT_RE.search(text))
+    saw_reference_path = False
+    for path in paths:
+        positions = [match.start() for match in re.finditer(re.escape(path), text, re.IGNORECASE)]
+        if positions and all(_REFERENCE_PREFIX_RE.search(text[max(0, pos - 120) : pos]) for pos in positions):
+            saw_reference_path = True
+            continue
+        parts = PurePosixPath(path).parts
+        if has_context or any(_DESIGN_PATH_SEGMENT.search(part) for part in (*parts[:-1], PurePosixPath(path).stem)):
+            return True
+    if previous.get("workflow") == "design":
+        return not (saw_reference_path or _ISSUE_REVIEW_RE.search(text) or _DIRECT_PATH_REVIEW_RE.search(text))
+    return False
+
+
+def named_by_requirements(report: dict, state: RunState | None = None) -> str | None:
     """The job a Requirements report names (#1846), or None when it names none yet.
 
     Requirements reads the request before the job is known, so its report says which of the five
-    jobs it understood; that replaces a second model call to recognize it."""
+    jobs it understood; that replaces a second model call to recognize it. An unpinned design
+    critique that Requirements labels ``review`` routes to ``design`` instead (#4629), while
+    explicitly pinned ``--workflow`` / ``--review-only`` runs and PR/branch/diff/patch reviews
+    keep ``review``."""
     named = (report or {}).get("job")
-    return named if named in WORKFLOWS else None
+    if named not in WORKFLOWS:
+        return None
+    if named == "review" and state is not None and _unpinned_design_critique(state):
+        return "design"
+    return named
 
 
 def from_requirements(state: RunState, report: dict, record: dict | None = None) -> None:
@@ -370,7 +544,7 @@ def from_requirements(state: RunState, report: dict, record: dict | None = None)
     when it exists in the workspace (approved_design). In an adaptive run, Requirements judges the
     request's clarity (adaptive.requirements_judge_clarity), which a small task's Tester and
     Completion Reviewer levels read (autocode_review_effort.small_clear)."""
-    named = named_by_requirements(report)
+    named = named_by_requirements(report, state)
     outcome = str(report.get("intended_outcome") or "").strip().rstrip(".")
     value = {
         "workflow": named or "build",

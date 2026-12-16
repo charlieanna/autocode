@@ -125,8 +125,10 @@ not confirmed first: answer it as discuss, below.
 In job, name the one job the user wants done; it labels the run and is never said to the user:
 build (make or change something), bugfix (fix a reported misbehavior: "fix", "figure out
 why", "stopped working", even with a suspected cause named), review (judge an existing
-change, patch, PR or diff), design (produce a design, or review a design document, with
-nothing built), discuss (answer a question, weigh a tradeoff or investigate, changing
+code change, patch, pull request, branch, commit or diff), design (produce a design, or
+review/critique a design document, RFC or architecture proposal, with nothing built — use
+design rather than review even when asked to "review the design" or write a design-review
+report, unless a patch, PR, branch or diff is under review), discuss (answer a question, weigh a tradeoff or investigate, changing
 nothing, even when the answer is to be written down), publish (put work this conversation
 already finished up for review: "create a PR", "open a pull request", "push it for review",
 with nothing else to change), or none while no software outcome is named. When a request asks for several things, name the job of the first thing that

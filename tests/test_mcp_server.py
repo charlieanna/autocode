@@ -20,6 +20,7 @@ import autocode_subcommands as subcommands
 from tests.test_agent_step import (
     callers,
     count_provider_calls,
+    design_review_workspace,
     fixture_workspace,
     hold_the_provider,
     in_own_worktree,
@@ -914,6 +915,94 @@ class StdioServerTests(unittest.TestCase):
                 self.assertEqual(cli_view["done"], summary["done"])
                 self.assertEqual(cli_view["needs"], summary["needs"])
                 self.assertEqual(cli_view["next_command"], summary["next_command"])
+
+
+class DesignCritiqueMcpTests(unittest.TestCase):
+    """#4629: MCP routes unpinned design critiques to design and keeps pinned review-only mode."""
+
+    def test_mcp_routes_unpinned_design_critique_to_design_while_pinned_review_keeps_review_only(self):
+        import shutil
+
+        # 1. Unpinned design-review-sound with scripted wrong job="review" -> MCP status/evidence report design.
+        ws, env, flags, brief = design_review_workspace(self, "design-review-sound", forced_job="review")
+        fake_bindir = Path(env["PATH"].split(os.pathsep)[0])
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(fake_bindir, Path(shutil.which("codex") or "").parent)
+            step = agent_step.AgentStep(ws, tuple(flags), caller="mcp", env=env, spawn=agent_step.in_process)
+            server = mcp.Server(step, "test")
+
+            started = server.call("autocode_start", {"brief": brief, "wait_seconds": 30})
+            self.assertFalse(started["isError"], started)
+            planned = started["structuredContent"]
+            self.assertEqual(("approve_plan", "design"), (planned["needs"]["kind"], planned["workflow"]), planned)
+
+            approved = server.call(
+                "autocode_respond",
+                {
+                    "action": "approve_plan",
+                    "token": planned["needs"]["token"],
+                    "run_dir": planned["run_dir"],
+                    "wait_seconds": 30,
+                },
+            )
+            self.assertFalse(approved["isError"], approved)
+            done = approved["structuredContent"]
+            self.assertEqual(("TASK_COMPLETE", True, "design"), (done["status"], done["done"], done["workflow"]), done)
+            evidence = server.call("autocode_evidence", {"run_dir": done["run_dir"]})
+            self.assertFalse(evidence["isError"], evidence)
+            self.assertIn("TASK_COMPLETE (design).", evidence["structuredContent"]["markdown"])
+
+        # 2. Explicitly pinned workflow="review" on a design proposal stays Review only with review/findings.json.
+        ws2, env2, flags2, brief2 = design_review_workspace(self, "design-review-sound", forced_job="design")
+        ref_dir = ws2.parent / "mcp-review-only-ref"
+        (ref_dir / "review").mkdir(parents=True)
+        (ref_dir / "review" / "findings.json").write_text(
+            json.dumps(
+                {
+                    "verdict": "approve",
+                    "change_under_review": "docs/design/charge-once.md",
+                    "findings": [],
+                    "tests_run": ["python3 -c \"import json; json.load(open('review/findings.json'))\""],
+                }
+            ),
+            encoding="utf-8",
+        )
+        config_path = Path(env2["SCENARIO_FAKE_CONFIG"])
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        config.update(
+            reference=str(ref_dir),
+            paths=["review/findings.json"],
+            check="python3 -c \"import json; json.load(open('review/findings.json')); print('ok')\"",
+        )
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+
+        fake_bindir2 = Path(env2["PATH"].split(os.pathsep)[0])
+        with mock.patch.dict(os.environ, env2):
+            self.assertEqual(fake_bindir2, Path(shutil.which("codex") or "").parent)
+            step2 = agent_step.AgentStep(ws2, tuple(flags2), caller="mcp", env=env2, spawn=agent_step.in_process)
+            server2 = mcp.Server(step2, "test")
+            started2 = server2.call("autocode_start", {"brief": brief2, "workflow": "review", "wait_seconds": 30})
+            self.assertFalse(started2["isError"], started2)
+            planned2 = started2["structuredContent"]
+            self.assertEqual(("approve_plan", "review"), (planned2["needs"]["kind"], planned2["workflow"]), planned2)
+            approved2 = server2.call(
+                "autocode_respond",
+                {
+                    "action": "approve_plan",
+                    "token": planned2["needs"]["token"],
+                    "run_dir": planned2["run_dir"],
+                    "wait_seconds": 30,
+                },
+            )
+            self.assertFalse(approved2["isError"], approved2)
+            done2 = approved2["structuredContent"]
+            self.assertEqual(
+                ("TASK_COMPLETE", True, "review"), (done2["status"], done2["done"], done2["workflow"]), done2
+            )
+            state2 = json.loads((Path(done2["run_dir"]) / "state.json").read_text(encoding="utf-8"))
+            self.assertTrue(state2["settings"]["review_only"])
+            self.assertEqual(("review", "user"), (state2["workflow"]["kind"], state2["workflow"]["source"]))
+            self.assertTrue((ws2 / "review" / "findings.json").is_file())
 
 
 if __name__ == "__main__":

@@ -87,6 +87,41 @@ def review_workspace(test: unittest.TestCase) -> tuple[Path, dict[str, str], lis
     return workspace, {**env, "AUTOCODE_HOME": str(root / "registry"), "PYTHONDONTWRITEBYTECODE": "1"}, flags
 
 
+def design_review_workspace(
+    test: unittest.TestCase, scenario_name: str = "design-review-planted", *, forced_job: str | None = "review"
+) -> tuple[Path, dict[str, str], list[str], str]:
+    """A Git checkout of a design-critique scenario whose scripted Requirements returns ``forced_job``."""
+    scenario = catalog.load(scenario_name)
+    temp = tempfile.TemporaryDirectory(prefix=f"agent-step-{scenario_name}-")
+    test.addCleanup(temp.cleanup)
+    root = Path(temp.name).resolve()
+    workspace = root / "project"
+    shutil.copytree(scenario.dir / "seed", workspace)
+    git = ["git", "-C", str(workspace), "-c", "user.name=T", "-c", "user.email=t@example.test"]
+    subprocess.run(["git", "init", "-q", str(workspace)], check=True)
+    subprocess.run([*git, "add", "."], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "base"], check=True)
+    flags, env = driver.fake_setup(scenario, root / "fake", scenario.dir / "reference")
+    if forced_job is not None:
+        provider = Path(env["PATH"].split(os.pathsep)[0]) / "codex"
+        anchor = '    _report(report, sys.argv[sys.argv.index("-o") + 1])'
+        source = provider.read_text(encoding="utf-8")
+        test.assertIn(anchor, source)
+        amendment = textwrap.dedent(f"""
+            if stage == "requirements_gather" and isinstance(report, dict) and "job" in report:
+                report["job"] = {forced_job!r}
+        """)
+        provider.write_text(
+            source.replace(anchor, textwrap.indent(amendment, "    ") + "\n" + anchor), encoding="utf-8"
+        )
+    return (
+        workspace,
+        {**env, "AUTOCODE_HOME": str(root / "registry"), "PYTHONDONTWRITEBYTECODE": "1"},
+        flags,
+        scenario.brief,
+    )
+
+
 def ask_one_question_once(test: unittest.TestCase, env: dict[str, str]) -> None:
     """Have the fixture's Requirements ask one genuine question, once: the plan that follows needs no answer again."""
     provider = Path(env["PATH"].split(os.pathsep)[0]) / "codex"
@@ -785,6 +820,92 @@ class VerifyChangeCommandLineTests(StepCommandLine):
         self.assertTrue(report["markdown"].startswith("## AutoCode evidence"))
         self.assertEqual(report["markdown"], self.step("evidence", "--markdown").stdout.removesuffix("\n"))
         self.assertEqual({"agent-step"}, callers(reviewed["run_dir"]))
+
+
+class DesignCritiqueCommandLineTests(StepCommandLine):
+    """#4629: unpinned design critiques route to design via agent-step, while --workflow review keeps Review only."""
+
+    def test_unpinned_design_critique_routes_to_design_even_when_requirements_returns_review(self):
+        self.workspace, self.env, self.flags, brief = design_review_workspace(
+            self, "design-review-planted", forced_job="review"
+        )
+        planned = self.summary("start", brief, "--wait", WAIT, "--", *self.flags)
+        self.assertEqual("approve_plan", planned["needs"]["kind"], planned)
+        self.assertEqual("design", planned["workflow"], planned)
+        done = self.summary(
+            "approve",
+            "-",
+            "--run-dir",
+            planned["run_dir"],
+            "--wait",
+            WAIT,
+            env={"AUTOCODE_APPROVE_GOAL_TOKEN": planned["needs"]["token"]},
+        )
+        self.assertEqual(("TASK_COMPLETE", True, "design"), (done["status"], done["done"], done["workflow"]), done)
+        state = json.loads((Path(done["run_dir"]) / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(("design", "model"), (state["workflow"]["kind"], state["workflow"]["source"]))
+        self.assertFalse((state.get("settings") or {}).get("review_only"))
+        reported = sorted(Path(done["run_dir"]).glob("iterations/*/requirements-gather-*.reported.json"))
+        self.assertTrue(reported, "raw Requirements output with job='review' is preserved")
+        self.assertEqual("review", json.loads(reported[0].read_text(encoding="utf-8"))["job"])
+        evidence = self.summary("evidence", "--run-dir", done["run_dir"])
+        self.assertIn("TASK_COMPLETE (design).", evidence["markdown"])
+
+    def test_pinned_review_on_design_proposal_preserves_review_only_mode_and_findings_path(self):
+        self.workspace, self.env, self.flags, brief = design_review_workspace(
+            self, "design-review-planted", forced_job="design"
+        )
+        ref_dir = self.workspace.parent / "review-only-reference"
+        (ref_dir / "review").mkdir(parents=True)
+        (ref_dir / "review" / "findings.json").write_text(
+            json.dumps(
+                {
+                    "verdict": "request_changes",
+                    "change_under_review": "docs/design/kafka-events.md",
+                    "findings": [
+                        {
+                            "id": "F1",
+                            "severity": "blocking",
+                            "file": "docs/design/kafka-events.md",
+                            "lines": [15, 22],
+                            "summary": "Partitioning by event kind breaks per-domain ordering.",
+                            "evidence": "events/processor.py enforces per-domain last_seq.",
+                        }
+                    ],
+                    "tests_run": ["python3 -c \"import json; json.load(open('review/findings.json'))\""],
+                }
+            ),
+            encoding="utf-8",
+        )
+        config_path = Path(self.env["SCENARIO_FAKE_CONFIG"])
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        config.update(
+            reference=str(ref_dir),
+            paths=["review/findings.json"],
+            check="python3 -c \"import json; json.load(open('review/findings.json')); print('ok')\"",
+        )
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+
+        before_doc = (self.workspace / "docs" / "design" / "kafka-events.md").read_bytes()
+        planned = self.summary("start", brief, "--workflow", "review", "--wait", WAIT, "--", *self.flags)
+        self.assertEqual("approve_plan", planned["needs"]["kind"], planned)
+        self.assertEqual("review", planned["workflow"], planned)
+        done = self.summary(
+            "approve",
+            "-",
+            "--run-dir",
+            planned["run_dir"],
+            "--wait",
+            WAIT,
+            env={"AUTOCODE_APPROVE_GOAL_TOKEN": planned["needs"]["token"]},
+        )
+        self.assertEqual(("TASK_COMPLETE", True, "review"), (done["status"], done["done"], done["workflow"]), done)
+        self.assertEqual("folder", done["worktree"]["kind"], done["worktree"])
+        state = json.loads((Path(done["run_dir"]) / "state.json").read_text(encoding="utf-8"))
+        self.assertTrue(state["settings"]["review_only"])
+        self.assertEqual(("review", "user"), (state["workflow"]["kind"], state["workflow"]["source"]))
+        self.assertTrue((self.workspace / "review" / "findings.json").is_file())
+        self.assertEqual(before_doc, (self.workspace / "docs" / "design" / "kafka-events.md").read_bytes())
 
 
 class AgentStepTests(unittest.TestCase):

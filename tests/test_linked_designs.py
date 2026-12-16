@@ -140,6 +140,22 @@ class LinkedDesignGroundingTests(unittest.TestCase):
             linked_designs.buildable_turn_paths(state["turns"]),
         )
 
+    def test_extract_paths_allows_sentence_ending_period_but_rejects_compound_extensions(self) -> None:
+        self.assertEqual(
+            ["docs/design/rate-limiter.md"],
+            linked_designs.extract_paths("Implement the approved design in docs/design/rate-limiter.md."),
+        )
+        self.assertEqual(
+            ["docs/rfc/005-queue.md"],
+            linked_designs.extract_paths("Critique docs/rfc/005-queue.md."),
+        )
+        self.assertEqual(
+            [],
+            linked_designs.extract_paths(
+                "Ignore docs/design/foo.md.bak, docs/design/foo.md/bar, and docs/design/foo.md-old."
+            ),
+        )
+
 
 class AssumptionTextBackfillTests(unittest.TestCase):
     def test_apply_planning_backfills_missing_assumption_text_from_rationale_and_still_rejects_blank(self) -> None:

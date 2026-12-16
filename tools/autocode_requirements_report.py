@@ -157,14 +157,11 @@ def normalize(value, state: RunState | None, schema, record):
             if workflow.get("source") == "user" and workflow.get("kind") in workflows.WORKFLOWS
             else None
         )
-        if (
-            stage == "requirements_gather"
-            and pinned_kind is not None
-            and "job" in value
-            and value.get("job") not in ("publish", pinned_kind)
-        ):
-            value = {**value, "job": pinned_kind}
-            record["defaulted_fields"] = sorted({*record.get("defaulted_fields", []), "job"})
+        if stage == "requirements_gather" and "job" in value:
+            target_job = pinned_kind if pinned_kind is not None else workflows.named_by_requirements(value, state)
+            if target_job is not None and value.get("job") not in ("publish", target_job):
+                value = {**value, "job": target_job}
+                record["defaulted_fields"] = sorted({*record.get("defaulted_fields", []), "job"})
         if pinned_kind == "bugfix":
             if "task_kind" in value and value.get("task_kind") != "bugfix":
                 value = {**value, "task_kind": "bugfix"}

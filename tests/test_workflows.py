@@ -365,5 +365,317 @@ class JobRouteTests(unittest.TestCase):
         self.assertEqual({"fixture": "opencode"}, state["settings"]["transport_identities"]["opencode"])
 
 
+class DesignCritiqueRoutingTests(unittest.TestCase):
+    """#4629: unpinned design critiques route to ``design`` while preserving PR/diff reviews and --review-only."""
+
+    def test_unpinned_design_critique_briefs_replayed_with_wrong_review_job_route_to_design(self):
+        import shutil
+
+        import autocode_evidence_document as evidence_document
+        import autocode_requirement_cues as cues
+        import autocode_requirements_handoff as requirements_handoff
+        import autocode_requirements_report as requirements_report
+        import autocode_source_log as source_log
+        import autocode_test_cases as test_cases
+
+        root = Path(__file__).resolve().parents[1]
+        for scenario in ("design-review-planted", "design-review-sound"):
+            scen_dir = root / "scenarios" / "catalog" / scenario
+            brief = (scen_dir / "brief.md").read_text(encoding="utf-8").strip()
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
+                ws = Path(tmp) / "ws"
+                shutil.copytree(scen_dir / "seed", ws)
+                state = {
+                    **fresh(task=brief),
+                    "workspace": str(ws),
+                    "phase": "DISCOVERING",
+                    "user_events": [],
+                    "brief_feedback": [],
+                    "answers": {},
+                }
+                source_log.seed(state)
+                workflows.begin_requirements(state)
+                checklist = cues.coverage_checklist(state)
+                reqs = [{"id": f"R{i}", "text": s, "source_quote": s} for i, s in enumerate(checklist, 1)]
+                design_path = source_log.linked_design_records(state)[0]["path"]
+                raw_report = {
+                    "summary": f"Review the design in {design_path} and write review/design-review.json.",
+                    "intended_outcome": f"Critique the design in {design_path} without code changes",
+                    "job": "review",
+                    "design_document": "",
+                    "required_behaviors": [],
+                    "constraints": ["Do not write code and do not edit the design"],
+                    "acceptance_tests": [],
+                    "source_refs": [design_path],
+                    "proposed_assumptions": [],
+                    "open_questions": [],
+                    "requirements": reqs,
+                    "ignored_statements": [],
+                    "conflicts": [],
+                    "proposed_reframes": [],
+                    "ignored_requirements": [],
+                }
+                schema = autoplanner.schema_for(state, "requirements_gather")
+                record = {"stage": "requirements_gather", "output": str(ws / "req.json")}
+                normalized = requirements_report.normalize(raw_report, state, schema, record)
+                self.assertEqual("design", normalized["job"])
+                self.assertIn("job", record.get("defaulted_fields", []))
+
+                queued = []
+                requirements_handoff.accept(
+                    state,
+                    normalized,
+                    record,
+                    check_code_refs=lambda *a, **kw: None,
+                    queue=lambda *a, **kw: queued.append(kw),
+                )
+                self.assertEqual([], queued)
+                self.assertEqual("design", state["requirements_handoff"]["report"]["job"])
+                self.assertEqual(("design", "model"), (state["workflow"]["kind"], state["workflow"]["source"]))
+                self.assertTrue(test_cases.design_only(state))
+
+                view = run_view.view(state)
+                self.assertEqual("design", view["workflow"])
+                self.assertEqual("design", view["requirements"]["job"])
+
+                state["status"] = "TASK_COMPLETE"
+                done_view = run_view.view(state)
+                doc = evidence_document.build(
+                    done_view,
+                    run_identity="run-1",
+                    completed_at="2026-12-16T00:00:00Z",
+                    provenance={"kind": "fake", "basis": "declared", "declaration": "fake"},
+                    binding="recorded",
+                )
+                self.assertEqual("design", doc["run"]["workflow"])
+                self.assertIn("TASK_COMPLETE (design).", evidence_document.render(doc))
+
+    def test_unpinned_design_critique_generalizes_across_paths_and_phrasings_without_misrouting_change_reviews(self):
+        design_cases = (
+            "Review this design for moving registry event processing to a message queue: docs/design/queue.md",
+            "Critique docs/rfc/004-cache.md without changing code.",
+            "Evaluate specs/billing-spec.md against billing/ledger.py; do not edit code.",
+            "Review architecture/event-bus.md for failure modes.",
+            "Review design.md for correctness and rollback.",
+            "Critique docs/kafka-migration.md (our proposed design); do not write code.",
+            "Critique our architecture proposal for distributed locks; do not write code.",
+            "Review the design in docs/design/charge-once.md for atomic database commits and HTTP PATCH retries.",
+            "Do a design review of docs/proposals/sharding.md; no code changes.",
+            # Defect 2: secondary code inspection, HTTP PATCH, domain prose (merge/branch/ranges), 4+ modifiers.
+            (
+                "Review our proposed payment architecture in docs/payments-design.md. "
+                "Inspect the implementation in src/payments.py so you understand the current invariants. "
+                "Do not write code."
+            ),
+            (
+                "Review our architecture RFC in docs/rfcs/cache.md; inspect cache/store.py so you know "
+                "how keys are structured today. No code changes."
+            ),
+            "Review the design in docs/design/api.md for a PATCH endpoint and retry semantics; do not write code.",
+            "Review our design in docs/design/users.md for the PATCH handler and idempotency; no code changes.",
+            "Review the design in docs/design/users.md for PATCH on /users/{id} concurrency. Do not write code.",
+            "Review the design in docs/design/dedup.md for how we merge the duplicate customer records. Do not write code.",
+            "Review the design in docs/design/workflow.md for how a branch is selected in the decision tree. Do not edit code.",
+            "Review the design in docs/design/workflow.md for the branch that handles retries. Do not edit code.",
+            "Review the design in docs/design/workflow.md for our fallback branch. Do not edit code.",
+            "Review the design in docs/design/wal.md for the commits that flush to disk. Do not edit code.",
+            "Review the design in docs/design/retries.md for backoff intervals (min..max). Do not write code.",
+            "Review the design in docs/design/queue.md covering ingest...delivery guarantees.",
+            "Review the design in docs/design/migration.md for v1..v2 compatibility. Do not write code.",
+            (
+                "Review the design in docs/design/foo.md. Look at src/foo.py to see how keys are structured today. "
+                "No code changes."
+            ),
+            "Review our new proposed payment architecture for the checkout service without changing code.",
+        )
+        for task in design_cases:
+            with self.subTest(expected="design", task=task):
+                state = fresh(task=task)
+                workflows.begin_requirements(state)
+                workflows.from_requirements(state, {"job": "review", "intended_outcome": "Critique design"})
+                self.assertEqual(("design", "model"), (state["workflow"]["kind"], state["workflow"]["source"]))
+
+        review_cases = (
+            "Review pr-184.patch before I merge it.",
+            "Can you look over the change in pr-184.patch and tell me if it's safe?",
+            "Review PR #205 which updates docs/design/kafka-events.md and events/processor.py.",
+            "Review https://github.com/acme/repo/pull/42 updating docs/design/queue.md.",
+            "Review the branch feat/design-v2 that edits docs/design/charge-once.md.",
+            "Review branch docs-update against main (it changes docs/design/queue.md).",
+            # Defect 1: named branches, counted commits, backticked commit SHAs, MR-N.
+            "Please review the feat-cache branch which edits docs/design/cache.md",
+            "Review the `feat-cache` branch updating docs/design/cache.md.",
+            "Review my feat/design-v2 branch updating docs/design/cache.md",
+            "Review the two commits modifying docs/design/queue.md",
+            "Please look at commit `deadbeef` which updates docs/design/queue.md",
+            "Review MR-18 updating docs/design/auth.md",
+            "Review the diff in docs/design/kafka-events.md (git diff HEAD).",
+            "Review main..HEAD changes to docs/design/kafka-events.md.",
+            "Review the uncommitted changes to docs/design/charge-once.md.",
+            "Review commit deadbeef which modifies docs/design/kafka-events.md.",
+            "Review my changes to docs/design/kafka-events.md before merging.",
+            "Review changes to docs/design/kafka-events.md.",
+            "Review events/processor.py against docs/design/kafka-events.md.",
+            "Review `events/processor.py` against docs/design/kafka-events.md.",
+            # Defect 3: code reviews referencing spec / RFC / architecture / design docs.
+            "Review the billing module in src/billing.py against the spec in docs/specs/billing.md",
+            "Review the billing module in src/billing.py against the RFC in docs/rfcs/billing.md",
+            "Review the checkout handler against the architecture doc in docs/arch/checkout.md",
+            "Review the billing service in src/billing.py and verify it matches docs/design/billing.md",
+            "Review the new rate limiter in src/limiter.py; the spec is in docs/specs/limiter.md",
+            "Review the implementation of docs/design/rate-limiter.md.",
+            "Review the code in billing/ledger.py and check if our design invariants hold.",
+            "Review issue #4549",
+            "Review docs/cli.md for typos.",
+        )
+        for task in review_cases:
+            with self.subTest(expected="review", task=task):
+                state = fresh(task=task)
+                workflows.begin_requirements(state)
+                workflows.from_requirements(state, {"job": "review", "intended_outcome": "Review change"})
+                self.assertEqual(("review", "model"), (state["workflow"]["kind"], state["workflow"]["source"]))
+
+    def test_follow_up_after_design_review_routes_to_design_unless_reviewing_a_change(self):
+        import autocode_follow_up as follow_up
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            for say, expected in (
+                ("Ordering is per-domain.", "design"),
+                ("Also check rollback semantics.", "design"),
+                ("Also review sync/async failure modes.", "design"),
+                ("Also review v1.2 rollback behavior.", "design"),
+                ("Also check how it interacts with src/payments.py.", "design"),
+                ("Now critique docs/rfc/005-queue.md.", "design"),
+                ("Review pr-184.patch before I merge it.", "review"),
+                ("Now review issue #4549.", "review"),
+                ("Now review docs/cli.md for typos.", "review"),
+                ("Now review README.md for broken links.", "review"),
+                ("Now inspect src/billing.py.", "review"),
+                ("Now review the billing service in src/billing.py.", "review"),
+                ("Now review the checkout handler against the architecture doc in docs/arch/checkout.md.", "review"),
+                ("Now review the feat-cache branch.", "review"),
+            ):
+                with self.subTest(say=say, expected=expected):
+                    state = {
+                        **fresh(task="Review the design in docs/design/queue.md."),
+                        "workspace": str(ws),
+                        "status": "TASK_COMPLETE",
+                        "workflow": {
+                            "kind": "design",
+                            "source": "model",
+                            "reason": "Design review",
+                            "signals": [],
+                            "then": "draft_plan",
+                        },
+                        "user_events": [],
+                        "brief_feedback": [],
+                        "answers": {},
+                        "turns": [],
+                    }
+                    follow_up.accept(state, say, ws, now="2026-12-16T00:00:00Z")
+                    workflows.from_requirements(state, {"job": "review", "intended_outcome": say})
+                    self.assertEqual(expected, workflows.kind(state))
+
+    def test_mid_turn_feedback_on_already_named_review_turn_does_not_drift_requirements_job(self):
+        import autocode_requirements_handoff as requirements_handoff
+        import autocode_requirements_report as requirements_report
+
+        state = {
+            **fresh(task="Review docs/cli.md for typos."),
+            "phase": "DISCOVERING",
+            "user_events": [],
+            "brief_feedback": [],
+            "answers": {},
+        }
+        workflows.begin_requirements(state)
+        workflows.from_requirements(state, {"job": "review", "intended_outcome": "Review docs/cli.md"})
+        self.assertEqual(("review", "model"), (state["workflow"]["kind"], state["workflow"]["source"]))
+
+        # Mid-turn feedback mentioning a design doc on an already-named model review turn must not
+        # rewrite requirements.job to "design" while workflow.kind remains fixed at "review".
+        feedback = {
+            "id": "fb-1",
+            "kind": "brief_feedback",
+            "actor": "user_cli",
+            "text": "Also check the design in docs/design/cache.md.",
+        }
+        state["user_events"].append(feedback)
+        state["brief_feedback"].append(feedback)
+        raw = {
+            "summary": "Review docs/cli.md and cache design note",
+            "intended_outcome": "Review docs/cli.md",
+            "job": "review",
+            "design_document": "",
+            "required_behaviors": [],
+            "constraints": [],
+            "acceptance_tests": [],
+            "source_refs": ["task"],
+            "proposed_assumptions": [],
+            "open_questions": [],
+            "requirements": [{"id": "R1", "text": "Review docs/cli.md", "source_quote": state["task"]}],
+            "ignored_statements": [],
+            "conflicts": [],
+            "proposed_reframes": [],
+            "ignored_requirements": [],
+        }
+        schema = autoplanner.schema_for(state, "requirements_gather")
+        record = {"stage": "requirements_gather", "output": "/tmp/req-midturn.json"}
+        normalized = requirements_report.normalize(raw, state, schema, record)
+        self.assertEqual("review", normalized["job"])
+        self.assertNotIn("job", record.get("defaulted_fields", []))
+        requirements_handoff.accept(
+            state,
+            normalized,
+            record,
+            check_code_refs=lambda *a, **kw: None,
+            queue=lambda *a, **kw: None,
+        )
+        view = run_view.view(state)
+        self.assertEqual(("review", "review"), (view["workflow"], view["requirements"]["job"]))
+
+    def test_explicitly_pinned_review_and_review_only_never_reroute_design_critiques(self):
+        import autocode_requirements_report as requirements_report
+
+        brief = "Review the design in docs/design/kafka-events.md. Do not write code and do not edit the design."
+        for label, extra in (
+            ("review_only_turn0", {"settings": {**fresh()["settings"], "review_only": True}}),
+            (
+                "review_only_followup",
+                {
+                    "settings": {**fresh()["settings"], "review_only": True},
+                    "turns": [
+                        {
+                            "at": "t1",
+                            "say": brief,
+                            "stage_index": 1,
+                            "event_id": "fb-1",
+                            "previous": {"task": brief, "workflow": "review"},
+                        }
+                    ],
+                },
+            ),
+            ("pinned_workflow_review", {}),
+        ):
+            with self.subTest(label=label):
+                state = {**fresh(task=brief), **extra}
+                workflows.begin_requirements(state)
+                schema = autoplanner.schema_for(state, "requirements_gather")
+                record = {"stage": "requirements_gather"}
+                if label == "pinned_workflow_review":
+                    workflows.pin(state, "review")
+                    normalized = requirements_report.normalize(
+                        {"job": "review", "intended_outcome": "Review design"}, state, schema, record
+                    )
+                    self.assertEqual("review", normalized["job"])
+                else:
+                    normalized = requirements_report.normalize(
+                        {"job": "review", "intended_outcome": "Review design"}, state, schema, record
+                    )
+                    self.assertEqual("review", normalized["job"])
+                    workflows.from_requirements(state, {"job": "review", "intended_outcome": "Review design"})
+                self.assertEqual("review", workflows.kind(state))
+
+
 if __name__ == "__main__":
     unittest.main()
