@@ -644,6 +644,176 @@ class ResolverHumanTests(unittest.TestCase):
             any(ev.get("kind") == "answer" and ev.get("question_id") == qid for ev in self.state["user_events"])
         )
 
+    def test_waiting_for_user_to_resolver_pending_exposes_consistent_status_summary_explain_and_next_action(self):
+        import io
+        from contextlib import redirect_stdout
+        from types import SimpleNamespace
+
+        import autocode as runner
+        import autocode_arena_policy as arena_policy
+        import autocode_events_command as events
+        import autocode_progress_view as progress_view
+        import autocode_run_view as run_view
+        import autocode_runs_command as runs
+        import autocode_status_command as status_command
+        import autocode_status_summary as status_summary
+        import autocode_stop_explanations as stop_explanations
+        import autocode_wait_command as wait
+
+        # Case 1: Published WAITING_FOR_USER whose binding drifted (e.g. later read under changed runtime/source).
+        self.queue_question()
+        self.assertEqual("escalate", human.evaluate(self.state))
+        binding = human._binding(self.state)
+        directory = Path(self.state["run_dir"])
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "state.json").write_text(json.dumps(self.state))
+
+        with patch.object(human, "_binding", return_value={**binding, "runtime_sources": "newer-runner"}):
+            view = run_view.view(self.state, run_dir=directory, workspace=self.root)
+            self.assertEqual("RESOLVER_PENDING", view["status"])
+            self.assertEqual("continue", view["needs"]["kind"])
+            self.assertEqual("--no-chat", view["needs"]["action"])
+            self.assertEqual("WAITING_FOR_USER", view["needs"].get("saved_status"))
+            self.assertTrue(view["needs"].get("reason"))
+            self.assertIn("--no-chat", view["next_command"])
+
+            view["progress"] = progress_view.progress(
+                human.decision_state(self.state),
+                accepted=(),
+                stage="Planner",
+                needs=view["needs"],
+                controller_running=False,
+            )
+            self.assertNotEqual("Waiting for you", view["progress"]["headline"])
+            self.assertEqual("Pending decision refresh", view["progress"]["headline"])
+            self.assertEqual("refresh pending decision", view["progress"]["needs_you"])
+
+            summary = status_summary.project(view)
+            self.assertEqual("needs_you", summary["state"])
+            self.assertEqual(view["next_command"], summary["next_command"])
+            self.assertNotIn("Stopped at RESOLVER_PENDING", summary["sentence"])
+
+            explained = stop_explanations.explain(view["status"], needs=view["needs"])
+            self.assertIn("--no-chat", explained["what_the_command_does"])
+            self.assertNotIn("--resume-paused", explained["what_the_command_does"])
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                status_command.render(
+                    runner, copy.deepcopy(self.state), SimpleNamespace(explain=True), self.root, directory
+                )
+            cli_explain = buf.getvalue()
+            self.assertIn("--no-chat", cli_explain)
+            self.assertNotIn("--resume-paused", cli_explain)
+
+            self.assertEqual("STOPPED", arena_policy.verdict("RESOLVER_PENDING", [{"ok": True}]))
+
+        # Case 2: Unpublished private proposal queued at RESOLVER_PENDING with no live controller.
+        self.queue_question()
+        self.assertEqual("RESOLVER_PENDING", self.state["status"])
+        (directory / "state.json").write_text(json.dumps(self.state))
+        row = runs.row(self.root, directory, now=0)
+        self.assertEqual(("RESOLVER_PENDING", "continue", "needs you"), (row["status"], row["needs"], row["bucket"]))
+        waited = wait.outcome(self.state, directory, self.root)
+        self.assertEqual(("needs_you", "continue"), (waited["outcome"], waited["needs"]))
+        self.assertEqual(row["next_command"], waited["next_command"])
+        code, note = events.settled(self.state, directory, self.root)
+        self.assertEqual(2, code)
+        self.assertIn("run needs you", note)
+        priv_view = run_view.view(self.state, run_dir=directory, workspace=self.root)
+        priv_summary = status_summary.project(priv_view)
+        self.assertEqual("needs_you", priv_summary["state"])
+        self.assertEqual(priv_view["next_command"], priv_summary["next_command"])
+
+    def test_resolver_blocker_and_goal_change_reject_unanchored_runtime_limits_and_unrelated_flaky_tests(self):
+        # #4626: both Resolver blocker and goal_change proposals must enforce the shared scope gate.
+        self.contract()
+        resolve_out = self.root / "resolve.json"
+        resolve_out.write_text("{}", encoding="utf-8")
+        self.state["task"] = "Stop fixture teardown cleanly when a fixture fails."
+        self.state["stages"] = [{"stage": "resolve", "output": str(resolve_out), "exit_code": 0, "rejected": False}]
+        self.state["regression_proof"] = {
+            "suite_flakes": {
+                "pre_existing": {
+                    "tests": [
+                        {
+                            "test": "github.com/hashicorp/golang-lru/v2/expirable/TestExpirableLRU",
+                            "verdict": "flaky",
+                            "base": ["fail", "pass", "pass"],
+                            "candidate": ["fail", "pass", "pass"],
+                        }
+                    ]
+                }
+            }
+        }
+
+        # 1. Resolver blocker asking about exception formatting beyond recursion limit is rejected.
+        human.queue(
+            self.state,
+            "blocker",
+            {"stage": "resolve", "output": str(resolve_out)},
+            request={
+                "kind": "blocker",
+                "decision_needed": "How should exception formatting behave beyond Python's recursion limit?",
+                "impact": "Deeply nested teardown failures could raise RecursionError.",
+                "options": ["Format iteratively beyond recursion limit", "Preserve default recursion limit"],
+            },
+            evidence={"diagnosis": "Late recursion limit question", "output": str(resolve_out)},
+        )
+        self.assertEqual("reject", human.evaluate(self.state))
+        self.assertNotEqual("WAITING_FOR_USER", self.state["status"])
+
+        # 2. Resolver goal_change proposing to edit observed Go flaky test's 12 ms wait is rejected.
+        human.queue(
+            self.state,
+            "goal_change",
+            {"stage": "resolve", "output": str(resolve_out)},
+            request={
+                "kind": "goal_change",
+                "decision_needed": "Modify TestExpirableLRU to replace the 12 ms wait with a longer sleep?",
+                "impact": "Timing test flaked intermittently on both base and candidate.",
+                "options": ["Replace 12 ms wait", "Keep test unchanged"],
+            },
+            evidence={"diagnosis": "Timing flake", "output": str(resolve_out)},
+        )
+        self.assertEqual("reject", human.evaluate(self.state))
+        self.assertNotEqual("WAITING_FOR_USER", self.state["status"])
+
+        # 3. Resolver goal_change asking about unanchored int_max_str_digits limit is rejected.
+        human.queue(
+            self.state,
+            "goal_change",
+            {"stage": "resolve", "output": str(resolve_out)},
+            request={
+                "kind": "goal_change",
+                "decision_needed": "Should formatting exceed Python's 4,300-digit int_max_str_digits limit?",
+                "impact": "Conversion raises ValueError above 4300 digits.",
+                "options": ["Bypass int_max_str_digits", "Keep default limit"],
+            },
+            evidence={"diagnosis": "Digit limit hypothetical", "output": str(resolve_out)},
+        )
+        self.assertEqual("reject", human.evaluate(self.state))
+        self.assertNotEqual("WAITING_FOR_USER", self.state["status"])
+
+        # 4. Control: explicit recursion-limit request in brief allows the blocker to escalate cleanly.
+        self.state["task"] = (
+            "Stop fixture teardown cleanly and handle exception formatting beyond Python's recursion limit."
+        )
+        human.queue(
+            self.state,
+            "blocker",
+            {"stage": "resolve", "output": str(resolve_out)},
+            request={
+                "kind": "blocker",
+                "decision_needed": "How should exception formatting behave beyond Python's recursion limit?",
+                "impact": "Requested beyond-limit formatting behavior has two options.",
+                "options": ["Truncate frames cleanly", "Format full chain iteratively"],
+            },
+            evidence={"diagnosis": "Explicit recursion limit ambiguity", "output": str(resolve_out)},
+        )
+        self.assertEqual("escalate", human.evaluate(self.state))
+        self.assertEqual("WAITING_FOR_USER", self.state["status"])
+
 
 class WithdrawnOperationalRequestTests(unittest.TestCase):
     def sealed_entry(self, cause, *, issued_at, status="superseded", worker=None):

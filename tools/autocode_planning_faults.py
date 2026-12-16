@@ -30,6 +30,7 @@ try:
     from . import autocode_plan_consistency as plan_consistency
     from . import autocode_plan_defects as plan_defects
     from . import autocode_proof_declarations as proof_declarations
+    from . import autocode_suite_flakes as suite_flakes
     from . import autocode_superseded_tests as superseded_tests
     from . import autocode_task_feasibility as task_feasibility
     from . import autocode_test_cases as test_cases
@@ -45,6 +46,7 @@ except ImportError:
     import autocode_plan_consistency as plan_consistency
     import autocode_plan_defects as plan_defects
     import autocode_proof_declarations as proof_declarations
+    import autocode_suite_flakes as suite_flakes
     import autocode_superseded_tests as superseded_tests
     import autocode_task_feasibility as task_feasibility
     import autocode_test_cases as test_cases
@@ -120,6 +122,8 @@ def context(state: RunState, stage: str) -> dict[str, Any]:
         "has_investigation_request": isinstance(inv, dict) and inv.get("stage") == stage,
         "prior_contract_body": prior_body if isinstance(prior_body, dict) else {},
         "authorized_texts": plan_consistency.authorized_texts(state),
+        "source_texts": goals.source_texts(state),
+        "flaky_tests": suite_flakes.observed_flaky_tests(state),
     }
 
 
@@ -185,7 +189,11 @@ def _check_body_structure(contract: dict[str, Any], ctx: dict[str, Any], errors:
         | set(plan_defects.SINGLE_ROUND_IDS)
     )
     if refused := plan_defects.question_refusal(
-        contract, exempt=exempt_qids, greenfield=not ctx.get("has_inventory", True)
+        contract,
+        exempt=exempt_qids,
+        greenfield=not ctx.get("has_inventory", True),
+        source_texts=ctx.get("source_texts"),
+        flaky_tests=ctx.get("flaky_tests") or (),
     ):
         errors.append(refused)
     if not questions and not criteria and "acceptance_criteria" in contract:

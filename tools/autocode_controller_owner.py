@@ -327,14 +327,17 @@ PERSON_WAITS = ("WAITING_FOR_USER", "AWAITING_GOAL_APPROVAL")
 
 
 def unpublished_wait(state: RunState, human_projection, run_dir, workspace) -> bool:
-    """A run saved waiting on the person whose question or plan reads as RESOLVER_PENDING with nothing to publish it.
+    """A run waiting on a decision that reads as RESOLVER_PENDING with nothing to publish it.
 
     A newer controller reads a question its older writer bound to its own sources as RESOLVER_PENDING
-    (``resolver_human.projection``). With no live controller, nothing republishes it, so the run waits on the
-    person to continue it, not on itself (#4423). The run inventory, ``autocode wait`` and ``autocode events``
-    read this one answer, so none of them calls it working while the others call it waiting.
+    (``resolver_human.projection``), and an unpublished private proposal sits at RESOLVER_PENDING with
+    ``needs_publication`` True. With no live controller, nothing republishes it, so the run waits on the
+    person to continue it, not on itself (#4423, #4626). The run inventory, ``autocode wait`` and
+    ``autocode events`` read this one answer, so none of them calls it working while the others call it waiting.
     """
-    if (human_projection or {}).get("status") != "RESOLVER_PENDING" or state.get("status") not in PERSON_WAITS:
+    if (human_projection or {}).get("status") != "RESOLVER_PENDING":
+        return False
+    if state.get("status") not in PERSON_WAITS and not (human_projection or {}).get("needs_publication"):
         return False
     return inspect(state, run_dir, workspace).get("kind") not in ("running", "busy", "unknown")
 

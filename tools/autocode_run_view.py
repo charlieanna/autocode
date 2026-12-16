@@ -1840,7 +1840,19 @@ def needs(
     # A proposal or expired publication has no answer authority. The writer must
     # re-evaluate and publish the current decision before a client offers it.
     if human_projection.get("status") == "RESOLVER_PENDING" and refreshing_decision:
-        return {"kind": "continue", "action": "--no-chat"}
+        saved_status = human_projection.get("saved_status")
+        need: dict = {
+            "kind": "continue",
+            "action": "--no-chat",
+            "reason": (
+                f"The saved {saved_status} decision is bound to an earlier state and must be refreshed before answering."
+                if saved_status in ("WAITING_FOR_USER", "AWAITING_GOAL_APPROVAL")
+                else "A pending Resolver decision must be published before answering."
+            ),
+        }
+        if saved_status in ("WAITING_FOR_USER", "AWAITING_GOAL_APPROVAL"):
+            need["saved_status"] = saved_status
+        return need
     # Recovery owners inspect the saved checkpoint above. Only decision display
     # uses this projection; it cannot erase retained evidence or authorize it.
     state = resolver_human.decision_state(state, human_projection)

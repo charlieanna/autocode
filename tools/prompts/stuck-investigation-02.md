@@ -17,7 +17,9 @@ Decide what is actually wrong:
   it lives.
 - environment: tooling, dependencies or the machine are broken. Say what is broken; another attempt will not help.
 - needs_user: only the user can settle it (a product decision, work in another repository, or a user-owned
-  permission or budget — never AutoCode's own plan file list `affected_paths` or `supersedes`).
+  permission or budget — never AutoCode's own plan file list `affected_paths` or `supersedes`, and never a
+  proposal to modify or relax an unrelated pre-existing flaky test such as replacing a short timing wait; retain
+  baseline flake evidence instead).
 - other: say what you found.
 
 Return:

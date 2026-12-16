@@ -21,12 +21,14 @@ if TYPE_CHECKING:
 try:
     from . import autocode_plan_defects as plan_defects
     from . import autocode_plan_revision_scope as revision_scope
+    from . import autocode_planning_calls as planning_calls
     from . import autocode_roles as role_names
     from . import autocode_run_status as run_status
     from . import autocode_stage_gate as stage_gate
 except ImportError:
     import autocode_plan_defects as plan_defects
     import autocode_plan_revision_scope as revision_scope
+    import autocode_planning_calls as planning_calls
     import autocode_roles as role_names
     import autocode_run_status as run_status
     import autocode_stage_gate as stage_gate
@@ -34,12 +36,18 @@ except ImportError:
 
 def planning_inputs(state: RunState):
     """What may renew a v2 planning cycle, as sorted IDs: the user's answers and brief feedback (corrections,
-    queued interventions and follow-ups). Model output adds none of them."""
+    queued interventions and follow-ups). Model output and non-renewing answers (unattended skip_requirements,
+    plain requirements-review confirmations, repeated answers) add none of them."""
+    excluded = planning_calls.non_renewing_answer_ids(state)
+    answers = state.get("answers") or {}
+    answer_ids = [
+        "answer:" + str(key)
+        for key, value in answers.items()
+        if str(key) not in excluded
+        and not (isinstance(value, dict) and value.get("source") in planning_calls.UNATTENDED_SOURCES)
+    ]
     feedback = [row for row in state.get("brief_feedback") or [] if isinstance(row, dict) and row.get("id")]
-    return sorted(
-        ["answer:" + str(key) for key in state.get("answers") or {}]
-        + ["feedback:" + str(row["id"]) for row in feedback]
-    )
+    return sorted(answer_ids + ["feedback:" + str(row["id"]) for row in feedback])
 
 
 def draft_waits(state: RunState, body) -> bool:

@@ -111,6 +111,15 @@ def project(
         state = NEEDS_YOU
         sentence = "Saved and ready to continue; nothing runs it until you do."
     elif (
+        status == "RESOLVER_PENDING"
+        and kind == "continue"
+        and command
+        and (view.get("controller") or {}).get("kind") not in ("running", "busy", "unknown")
+    ):
+        # Matches runs/wait/events (unpublished_wait): no live controller is publishing the pending decision (#4626).
+        state = NEEDS_YOU
+        sentence = _sentence(_plain(need.get("reason")) or "A pending decision must be refreshed before continuing")
+    elif (
         status in WORKING_STATUSES
         or (status == "PAUSED_SOURCE_UNAVAILABLE" and kind == "continue")
         or kind == "dependency"

@@ -311,6 +311,35 @@ def _evidence_valid(proposal):
         return False
 
 
+def _scope_proposal_refusal(state: RunState, proposal: dict) -> str | None:
+    """Apply the shared runtime-limit and unrelated flaky-test refusal to a Resolver human proposal (#4626)."""
+    try:
+        from . import autocode_goals as goals
+        from . import autocode_plan_defects as plan_defects
+        from . import autocode_suite_flakes as suite_flakes
+    except ImportError:
+        import autocode_goals as goals
+        import autocode_plan_defects as plan_defects
+        import autocode_suite_flakes as suite_flakes
+    req = proposal.get("request") or {}
+    candidates = list(proposal.get("questions") or [])
+    if req:
+        candidates.append(
+            {
+                "id": str(proposal.get("scope") or "blocker"),
+                "question": req.get("decision_needed") or "",
+                "why": req.get("impact") or "",
+                "options": req.get("options") or [],
+            }
+        )
+    sources = goals.source_texts(state)
+    flaky_tests = suite_flakes.observed_flaky_tests(state)
+    for item in candidates:
+        if isinstance(item, dict) and (refused := plan_defects.scope_question_refusal(item, sources, flaky_tests)):
+            return refused
+    return None
+
+
 def _decision(state: RunState, proposal):
     """Evaluate permitted recovery or established human-only authority."""
     scope = proposal["scope"]
@@ -385,6 +414,8 @@ def _decision(state: RunState, proposal):
         request = proposal["request"]
         if request.get("kind") != scope or not request.get("decision_needed") or not request.get("impact"):
             return "reject", "Material decisions need the exact structured request and impact"
+        if scope == "goal_change" and (refused := _scope_proposal_refusal(state, proposal)):
+            return "reject", refused
         return "escalate", "The requested change is outside autonomous permission or contract authority"
     if scope == "human_review":
         requested = set(proposal["request"].get("criteria") or [])
@@ -419,6 +450,8 @@ def _decision(state: RunState, proposal):
     evidence = proposal["evidence"]
     if disposition.refused(state, proposal):
         return "hold", disposition.MESSAGE
+    if scope == "blocker" and (refused := _scope_proposal_refusal(state, proposal)):
+        return "reject", refused
     if scope != disposition.SCOPE and evidence.get("recovery_available"):
         return "recover", "A permitted bounded recovery remains; do not ask the user yet"
     # These references must be constructed from recorded runner evidence, not
@@ -814,7 +847,7 @@ def projection(state: RunState):
         if not public and saved_status in ("WAITING_FOR_USER", "AWAITING_GOAL_APPROVAL")
         else saved_status
     )
-    return {
+    result = {
         "status": status,
         "saved_status": saved_status,
         "human_request_authorized": public is not None,
@@ -822,6 +855,8 @@ def projection(state: RunState):
         "pending_questions": public["questions"] if public else [],
         "user_request": public["request"] if public else None,
     }
+    result["needs_publication"] = needs_publication(state, result)
+    return result
 
 
 def needs_publication(state: RunState, public=None) -> bool:

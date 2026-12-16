@@ -219,6 +219,11 @@ def progress(
         # The plan is saved but its approval token is not yet (needs.kind "continue"); a
         # --chat run is asking at its prompt, and otherwise the next launch shows it.
         headline, asked = "Waiting for you", "plan approval needed"
+    elif status == "RESOLVER_PENDING" and kind == "continue" and (needs or {}).get("action") == "--no-chat":
+        if controller_running:
+            headline, asked = "Publishing decision", "nothing needed from you"
+        else:
+            headline, asked = "Pending decision refresh", "refresh pending decision"
     elif stage and active and finished:
         # The attempt saved its report. Name the job that comes next when the run
         # already knows it, so a finished Builder does not keep the headline while

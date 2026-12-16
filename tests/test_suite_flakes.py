@@ -556,6 +556,147 @@ class ProjectSuiteHealthFlakeTests(unittest.TestCase):
         row = proof2["suite_flakes"]["pre_existing"]["tests"][0]
         self.assertEqual("project_baseline", row.get("source"))
 
+    def test_reproducible_baseline_flake_retains_evidence_and_refuses_unrelated_test_edit_questions(self):
+        import autocode_goal_lifecycle as lifecycle
+        import autocode_resolver_human as human
+        import autocode_util as util
+
+        root, tmp, sched_path, _log_path = self._setup_flaky_repo()
+        base = git(root, "rev-parse", "HEAD")
+        (root / "clocked.py").write_text("def answer(n):\n    if n > 1:\n        return 9\n    return 1\n")
+        (root / "tests" / "test_clocked.py").write_text(
+            "import unittest\n\nimport clocked\n\n\nclass ClockedTests(unittest.TestCase):\n"
+            "    def test_c1_answers_nine(self):\n"
+            "        self.assertEqual(9, clocked.answer(2))\n"
+            "        self.assertEqual(1, clocked.answer(1))\n"
+        )
+        # Reproducible baseline flake: fails on trial 1 and passes reruns 2 & 3 on BOTH base and candidate.
+        sched_path.write_text(json.dumps({"candidate": [1], "base": [1]}), encoding="utf-8")
+        st = self._state(base, root)
+        st.update(task_id="t-flake", task="Return 9 when answer(n) receives n > 1.", user_events=[], answers={})
+        proof = regression.prove(st, root, tmp / ".autocode" / "runs" / "20261216-baseline-flake")
+        self.assertEqual(verify.PASS, proof["verdict"], proof["failures"] + proof["unverified"])
+        pre_row = proof["suite_flakes"]["pre_existing"]["tests"][0]
+        self.assertEqual("flaky", pre_row["verdict"])
+        self.assertEqual([FLAKY], [r["test"] for r in flakes.baseline_flaky(proof["suite_flakes"])])
+        self.assertIn(FLAKY, flakes.observed_flaky_tests(st))
+        # Retained flake evidence must appear in proof notes and review_reasons without modifying the suite.
+        self.assertTrue(any(FLAKY in note and "flak" in note.lower() for note in proof["notes"]), proof["notes"])
+        self.assertTrue(
+            any(FLAKY in reason and "flak" in reason.lower() for reason in proof["review_reasons"]),
+            proof["review_reasons"],
+        )
+
+        # A late planning question proposing to replace a 12 ms wait / edit that unrelated flaky test is refused.
+        flake_question = {
+            "id": "q-replace-wait",
+            "question": f"Should we replace the 12 ms wait in existing flaky test {FLAKY} to avoid intermittent failures?",
+            "why": "Both base and candidate failed intermittently on the 12 ms wait.",
+            "options": [
+                f"Modify {FLAKY} to replace the 12 ms wait with a longer sleep",
+                f"Leave {FLAKY} unchanged",
+            ],
+            "proposed_default": f"Leave {FLAKY} unchanged",
+            "kind": "decision",
+            "category": "behavior",
+            "delegable": False,
+        }
+        draft_body = {
+            "intended_outcome": "Return 9 when n > 1.",
+            "intended_user": "Caller",
+            "deliverables": ["clocked.py"],
+            "required_behaviors": ["Return 9 when n > 1."],
+            "important_failure_cases": ["Return 1 for n <= 1."],
+            "scope_exclusions": [],
+            "constraints": [],
+            "permission_boundaries": ["Edit repository files only."],
+            "accepted_assumptions": [],
+            "delegated_decisions": [],
+            "acceptance_criteria": [
+                {
+                    "id": "C1",
+                    "criterion": "Given n=2; when answer(2); then returns 9.",
+                    "verification_method": "test: test_c1_answers_nine",
+                    "human_review": False,
+                }
+            ],
+            "open_blocking_questions": [flake_question],
+            "end_to_end_flow": [],
+            "technical_approach": [],
+            "milestones": [],
+            "initial_task": {
+                "objective": "",
+                "affected_paths": [],
+                "kind": "none",
+                "milestone_id": "",
+                "requirements": [],
+                "acceptance_criteria": [],
+                "validation_plan": [],
+            },
+        }
+        with self.assertRaisesRegex(ValueError, "flaky"):
+            lifecycle.install_draft(st, draft_body, origin="finalize_plan")
+
+        # A Resolver blocker proposal asking the person to edit that unrelated flaky test is also rejected.
+        resolve_out = tmp / "resolve.json"
+        resolve_out.write_text("{}", encoding="utf-8")
+        st["goal_contract"] = {
+            "task_id": "t-flake",
+            "revision": 1,
+            "body": st["goal_contract"]["body"],
+        }
+        st["goal_contract"]["hash"] = util.digest(st["goal_contract"])
+        st["stages"] = [{"stage": "resolve", "output": str(resolve_out), "exit_code": 0, "rejected": False}]
+        human.queue(
+            st,
+            "blocker",
+            {"stage": "resolve", "output": str(resolve_out)},
+            request={
+                "kind": "blocker",
+                "decision_needed": f"Should we replace the 12 ms wait in flaky test {FLAKY}?",
+                "impact": "Pre-existing timing test fails intermittently on both base and candidate.",
+                "options": ["Replace the 12 ms wait in the test", "Leave the test unchanged"],
+            },
+            evidence={"diagnosis": "Pre-existing flake", "output": str(resolve_out)},
+        )
+        self.assertEqual("reject", human.evaluate(st))
+        self.assertNotEqual("WAITING_FOR_USER", st["status"])
+
+        # Control: if the brief explicitly asks to fix that flaky wait test, asking about it is allowed.
+        explicit_state = {
+            **st,
+            "task": f"Fix the flaky 12 ms wait in {FLAKY}.",
+        }
+        explicit_state.pop("resolver_human_proposal", None)
+        explicit_state.pop("resolver_human_request", None)
+        lifecycle.install_draft(explicit_state, draft_body, origin="planner_draft")
+        self.assertEqual("escalate", human.evaluate(explicit_state))
+        self.assertEqual("WAITING_FOR_USER", explicit_state["status"])
+
+        # Direct Builder round after a lone candidate flake still warns not to edit unrelated tests or timing waits.
+        flake_state = {
+            "version": 3,
+            "iteration": 1,
+            "status": "RUNNING",
+            "next_stage": "tester",
+            "stages": [],
+            "regression_proof": {
+                "source_revision": "rev-flake",
+                "verdict": "FAIL",
+                "path": "/run/proof.json",
+                "failures": [f"{proof_findings.REGRESSED}: {FLAKY}"],
+                "unverified": [],
+                "suite_flakes": {
+                    "tests": [{"test": FLAKY, "candidate": ["fail", "pass", "pass"], "verdict": "regression"}]
+                },
+            },
+        }
+        proof_findings.reconcile(
+            flake_state, "rev-flake", required=True, proved=False, reason=f"{proof_findings.REGRESSED}: {FLAKY}"
+        )
+        self.assertTrue(proof_findings.builder_round(flake_state, "rev-flake"))
+        self.assertIn("do not modify unrelated existing tests or timing waits", flake_state["next_action"])
+
 
 if __name__ == "__main__":
     unittest.main()

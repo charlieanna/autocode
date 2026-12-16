@@ -663,6 +663,24 @@ def explain(
             "what_the_command_does": does,
             "explanation": f"{happened} {means} {does}",
         }
+    if (
+        status == "RESOLVER_PENDING"
+        and isinstance(needs, dict)
+        and needs.get("kind") == "continue"
+        and needs.get("action") == "--no-chat"
+    ):
+        happened = (
+            str(needs.get("reason") or "").strip()
+            or "A pending Resolver decision must be refreshed or published against the current run state."
+        )
+        means = "AutoCode will not accept answers against a stale or unpublished decision."
+        does = "--no-chat refreshes and publishes the current decision without approving work or advancing past it."
+        return {
+            "what_happened": happened,
+            "what_it_means": means,
+            "what_the_command_does": does,
+            "explanation": f"{happened} {means} {does}",
+        }
     if status == "PAUSED_INTERVENTION" and stop_reason.startswith(run_status.ENDED_PREFIX):
         # AutoCode ended the run itself with a recorded outcome (autocode_stop.end, #2485): a finished,
         # failed run, not a person's intervention, and no command continues it.

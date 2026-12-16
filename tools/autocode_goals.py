@@ -44,6 +44,7 @@ try:
     from . import autocode_human_review_artifact as human_review_artifact
     from . import autocode_human_review_flow as human_review_flow
     from . import autocode_operational_change as operational_change
+    from . import autocode_plan_defects as plan_defects
     from . import autocode_planning_feedback as planning_feedback
     from . import autocode_requirement_quotes as requirement_quotes
     from . import autocode_requirement_retention as requirement_retention
@@ -51,6 +52,7 @@ try:
     from . import autocode_run_status as run_status
     from . import autocode_scope_question as scope_question
     from . import autocode_source_log as source_log
+    from . import autocode_suite_flakes as suite_flakes
     from . import autocode_util as s
     from . import autocode_workflows as workflows
     from .autocode_contract_revision import PLANNER_ORIGINS as PLANNER_ORIGINS
@@ -73,6 +75,7 @@ except ImportError:
     import autocode_human_review_artifact as human_review_artifact
     import autocode_human_review_flow as human_review_flow
     import autocode_operational_change as operational_change
+    import autocode_plan_defects as plan_defects
     import autocode_planning_feedback as planning_feedback
     import autocode_requirement_quotes as requirement_quotes
     import autocode_requirement_retention as requirement_retention
@@ -80,6 +83,7 @@ except ImportError:
     import autocode_run_status as run_status
     import autocode_scope_question as scope_question
     import autocode_source_log as source_log
+    import autocode_suite_flakes as suite_flakes
     import autocode_util as s
     import autocode_workflows as workflows  # noqa: F401 - goal compatibility API
     from autocode_contract_revision import PLANNER_ORIGINS as PLANNER_ORIGINS
@@ -398,6 +402,12 @@ def check_requirement_handoff(state: RunState, report):
         agent_context_text=assumption_ledger.agent_context_for(state),
     )
     check_delegable(report.get("open_questions", []))
+    flaky_tests = suite_flakes.observed_flaky_tests(state)
+    for question in report.get("open_questions", []):
+        if not isinstance(question, dict) or question.get("kind") == "discoverable":
+            continue
+        if refused := plan_defects.scope_question_refusal(question, sources, flaky_tests):
+            raise ValueError(refused)
     requirement_retention.check(
         previous_requirements,
         report,
