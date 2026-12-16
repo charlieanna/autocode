@@ -43,8 +43,8 @@ SCOPE_REPLAN_KIND = "plan_scope_replan"
 GRANT_KIND = "plan_defect_grant"
 STALLED_STATUS = "PAUSED_PLANNING_STALLED"
 MAX_DEFECT_ROUNDS = 1
-# Runner-synthesized pre-approval checks (#4015) get one pass per question without spending reviewer defect rounds.
-SINGLE_ROUND_IDS = frozenset({"plan-tool-boundary", "plan-guard-base"})
+# Runner-synthesized pre-approval checks (#4015, #4627) get one pass per question without spending reviewer defect rounds.
+SINGLE_ROUND_IDS = frozenset({"plan-tool-boundary", "plan-guard-base", "plan-worktree-git-inventory"})
 # The person's input that starts a new round. Approving the corrected plan is one: a defect found after
 # it (the tool boundary refusing an approved plan's command) is a new correction, not the same loop.
 USER_INPUT = ("answer", "brief_feedback", "goal_edit", "goal_approval")

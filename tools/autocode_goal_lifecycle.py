@@ -119,6 +119,7 @@ try:
     from . import autocode_util as s
     from . import autocode_verification_plan as verification_plan
     from . import autocode_workflows as workflows
+    from . import autocode_worktree_inventory as worktree_inventory
     from .autocode_contract_identity import equivalent_reviewed_body, historical_approval
     from .autocode_goals import (
         BODY_SCHEMA,
@@ -187,6 +188,7 @@ except ImportError:
     import autocode_util as s
     import autocode_verification_plan as verification_plan
     import autocode_workflows as workflows
+    import autocode_worktree_inventory as worktree_inventory
     from autocode_contract_identity import equivalent_reviewed_body, historical_approval
     from autocode_goals import (
         BODY_SCHEMA,
@@ -403,7 +405,11 @@ def _concrete_plan_body_at_cap(state: RunState, body: dict, *, origin=None) -> d
             validate_initial_task(state, candidate)
         except (ValueError, KeyError, TypeError):
             return False
-        return not (plan_tool_admission.defect(state, candidate) or plan_base_guards.defect(state, candidate))
+        return not (
+            plan_tool_admission.defect(state, candidate)
+            or plan_base_guards.defect(state, candidate)
+            or verification_plan.worktree_git_inventory_problems(candidate)
+        )
 
     direct = {**copy.deepcopy(body), "open_blocking_questions": []}
     if _valid(direct):
@@ -1867,6 +1873,12 @@ def wait_for_user(state: RunState, request, *, origin=None, evidence=None, next_
             )
             return
     state.pop("permission_reuse_context", None)
+    if (
+        request.get("kind") in ("permission", "blocker")
+        and approved(state)
+        and worktree_inventory.intercept_user_request(state, request)
+    ):
+        return
     if request.get("kind") == "permission" and approved(state) and operational_settle.settle(state, request, s.now()):
         # A check's timeout is AutoCode's machinery: settled and recorded, then checked again (#4438).
         state.pop("user_request", None)

@@ -498,16 +498,7 @@ def apply_planning(state: RunState, stage, value, record, *, run_dir=None):
                 lifecycle.install_draft(state, value["contract"], origin="plan", record=record)
                 planning["derived_graph"] = derived
             elif stage == "plan_review":
-                concerns = value["concerns"]
-                ids = [concern["id"] for concern in concerns]
-                if len(ids) != len(set(ids)) or any(not item.strip() for item in ids):
-                    raise ValueError("Concern IDs must be nonempty and unique")
-                if any(
-                    not concern[key].strip()
-                    for concern in concerns
-                    for key in ("concern", "requested_change", "acceptance_test")
-                ):
-                    raise ValueError("Each concern needs a concrete change and acceptance test")
+                planning_unit.validate_concerns(value["concerns"])
                 state["next_stage"] = "plan_revise"
             elif stage == "plan_revise":
                 if any(not response["evidence_refs"] for response in value["responses"]):
@@ -586,12 +577,7 @@ def apply_planning(state: RunState, stage, value, record, *, run_dir=None):
     reports = planning["reports"]
     if stage == "review_plan":
         planning_unit.proxy_concerns(state, value)
-        concerns = value["concerns"]
-        ids = [c["id"] for c in concerns]
-        if len(ids) != len(set(ids)) or any(not x.strip() for x in ids):
-            raise ValueError("Concern IDs must be nonempty and unique")
-        if any(not c[k].strip() for c in concerns for k in ("concern", "requested_change", "acceptance_test")):
-            raise ValueError("Each concern needs a concrete change and acceptance test")
+        planning_unit.validate_concerns(value["concerns"])
         planning_unit.after_challenge(state, value, record)
     elif stage == "revise_plan":
         concerns = reports["review_plan"]["report"]["concerns"]

@@ -241,6 +241,8 @@ EVIDENCE_FACTS = (
     + verification_plan.GIT_STATUS_RULE
     + "\n"
     + verification_plan.SHELL_SYNTAX_RULE
+    + "\n"
+    + verification_plan.WORKTREE_GIT_METADATA_RULE
     + prompts.get("fragments/autoplanner/evidence-facts.md")
 )
 REVISION_CONFLICT_RULE = prompts.get("fragments/autoplanner/revision-conflict-rule.md")
@@ -2076,6 +2078,20 @@ def proxy_concerns(state: RunState, value):
         raised.append(cid)
 
 
+def validate_concerns(concerns) -> None:
+    """Validate Plan Reviewer concern structure and check commands across v2 and v3 reviews."""
+    ids = [concern["id"] for concern in concerns]
+    if len(ids) != len(set(ids)) or any(not item.strip() for item in ids):
+        raise ValueError("Concern IDs must be nonempty and unique")
+    if any(
+        not concern[key].strip() for concern in concerns for key in ("concern", "requested_change", "acceptance_test")
+    ):
+        raise ValueError("Each concern needs a concrete change and acceptance test")
+    verification_plan.refuse_new_plan(
+        [(f"Concern {concern['id']}'s acceptance_test", concern["acceptance_test"]) for concern in concerns]
+    )
+
+
 def after_challenge(state: RunState, value, record):
     """Where the first review leads. In an adaptive run, a review with no blocking concern approves
     the Planner's draft as the final plan (autocode_adaptive_planning); otherwise the Planner revises."""
@@ -2144,6 +2160,7 @@ def after_challenge(state: RunState, value, record):
             record,
             changes=value.get("risk_observation_changes") or [],
         )
+        verification_plan.refuse_worktree_git_inventory(body)
         lifecycle.install_draft(state, body, origin="adaptive_review_approval", record=record, defer_approval=True)
     except brief_acceptance.ObservationProposalError:
         # The Reviewer owns these proposals. Let the ordinary bounded report-repair path correct them;

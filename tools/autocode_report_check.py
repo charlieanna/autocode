@@ -456,6 +456,11 @@ def _check_planning(stage: str, data: dict[str, Any], spec: dict[str, Any], erro
             errors.append(refused)
         if refused := expected_exit.refusal(*expected_exit.contract_rows(contract)):
             errors.append(refused)
+        if not isinstance(spec.get(planning_faults.SPEC_KEY), dict):
+            try:
+                verification_plan.refuse_worktree_git_inventory(contract)
+            except ValueError as exc:
+                errors.append(str(exc))
         first = contract.get("initial_task")
         entries = first.get("acceptance_criteria") if isinstance(first, dict) else None
         if isinstance(entries, list) and criteria_wording.unknown(entries, contract.get("acceptance_criteria")):

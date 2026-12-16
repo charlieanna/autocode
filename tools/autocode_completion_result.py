@@ -29,10 +29,12 @@ def before_review(state: RunState, stage, workspace, run_dir):
     """
     try:
         from . import autocode_plan_tool_admission as plan_tool_admission
+        from . import autocode_worktree_inventory as worktree_inventory
     except ImportError:
         import autocode_plan_tool_admission as plan_tool_admission
-    # First, so no proof is spent on a launch the boundary would refuse: the plan's commands cannot change.
-    if plan_tool_admission.reopen(state):
+        import autocode_worktree_inventory as worktree_inventory
+    # First, so no proof is spent on a launch the boundary would refuse or on a known worktree-unsafe inventory.
+    if plan_tool_admission.reopen(state) or worktree_inventory.reopen(state):
         return True
     if _before_review(state, stage, workspace, run_dir) is True:
         return True

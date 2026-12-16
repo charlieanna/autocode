@@ -73,6 +73,7 @@ try:
     from . import autocode_util as util
     from . import autocode_verification_plan as verification_plan
     from . import autocode_verification_schedule as schedule
+    from . import autocode_worktree_inventory as worktree_inventory
 except ImportError:
     import autocode_acceptance_policy as acceptance_policy
     import autocode_base_attribution as base_attribution
@@ -88,6 +89,7 @@ except ImportError:
     import autocode_util as util
     import autocode_verification_plan as verification_plan
     import autocode_verification_schedule as schedule
+    import autocode_worktree_inventory as worktree_inventory
 
 PASS, FAIL = "PASS", "FAIL"
 LifecycleFailure = risk_evidence.LifecycleFailure
@@ -683,10 +685,39 @@ def replay(
         ),
         "duration_basis": "Original command subprocess seconds, not net wall-time savings or scheduling overhead",
     }
+    wt_defect = None
+    if failed:
+        first_failed = failed[0]
+        if (
+            first_failed.get("phase") != "baseline"
+            and first_failed["command"] in prescribed
+            and not first_failed.get("timed_out")
+            and not first_failed.get("error")
+            and first_failed.get("exit_code") not in (None, 0)
+            and native_execution is None
+        ):
+            wt_defect = worktree_inventory.diagnose_command(
+                first_failed["command"],
+                workspace,
+                tail=first_failed.get("tail") or "",
+                timeout=min(timeout, 30),
+            )
+            if wt_defect is not None:
+                result["worktree_git_file_defect"] = wt_defect
     result["receipt_path"] = str(out / "replay.json")
     (out / "replay.json").write_text(json.dumps(result, indent=2) + "\n")
     if failed:
         row = failed[0]
+        if wt_defect is not None:
+            wt_failure = PlannedCheckFailure(
+                f"Approved check `{row['command']}` passes when `.git` is a directory (regular checkout) but fails "
+                f"in AutoCode's linked-worktree clean copy where `.git` is a regular file (exit {row.get('exit_code')})"
+                + (f"; its output ended: {row['tail'].strip()[-300:]}" if row["tail"].strip() else "")
+                + f". Replay summary: {out / 'replay.json'}. "
+                + verification_plan.WORKTREE_GIT_METADATA_RULE
+            )
+            wt_failure.command, wt_failure.tail, wt_failure.worktree_git_file = row["command"], row["tail"], True
+            raise wt_failure
         if row.get("phase") == "baseline":
             detail = row.get("source_uncertain") or row.get("error") or row.get("tail")
             baseline_failure = PlannedCheckFailure(

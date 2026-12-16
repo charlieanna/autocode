@@ -25,6 +25,7 @@ try:
     from . import autocode_rewording_question as rewording
     from . import autocode_scope_correction as scope_correction
     from . import autocode_superseded_correction as replanned
+    from . import autocode_worktree_inventory as worktree_inventory
 except ImportError:
     import autocode_planned_check_rework as planned_check_rework
     import autocode_repair_triage as repair_triage
@@ -32,6 +33,7 @@ except ImportError:
     import autocode_rewording_question as rewording
     import autocode_scope_correction as scope_correction
     import autocode_superseded_correction as replanned
+    import autocode_worktree_inventory as worktree_inventory
 
 
 def reroute(state: RunState, record, error, ask) -> bool:
@@ -40,6 +42,7 @@ def reroute(state: RunState, record, error, ask) -> bool:
         rewording.ask(state, record, error, ask)
         or scope_correction.send_back(state, record, error)
         or replanned.send_back(state, record, error)
+        or worktree_inventory.send_back(state, record, error)
         or planned_check_rework.send_back(state, record, error)
         or reported_check_rerun.run_again(state, record, error)
         or repair_triage.reroute(state, record, error)
