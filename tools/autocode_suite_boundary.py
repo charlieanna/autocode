@@ -111,7 +111,7 @@ def analyze(
                 queue.append(target)
     found.sourced = definition_scan.sourced_product(tests, tracked, read)
 
-    def shell_bindings(command, directory):
+    def shell_bindings(command, directory, script_dir=None):
         # shlex keeps an ordinary quoted filename as one operand. A shell's
         # -c operand is itself a command line, expanded in the directory
         # active where that shell appears, so `sh -c 'node run-tests.js'`
@@ -119,12 +119,19 @@ def analyze(
         # moves that directory for what follows: `sh -c 'cd lib && node
         # run-tests.js'` must pin lib/run-tests.js, not a root file of the
         # same name. A computed cd target cannot establish the boundary.
-        try:
-            lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|\n<>")
+        def tokenize(text):
+            lexer = shlex.shlex(text, posix=True, punctuation_chars=";&|\n<>")
             lexer.whitespace_split = True
             lexer.whitespace = " \t\r"
             lexer.commenters = ""
-            parsed = list(lexer)
+            return list(lexer)
+
+        try:
+            parsed = tokenize(command)
+            if "#" in command:
+                stripped_comments = definition_scan._strip_shell_comments(command)
+                if stripped_comments != command:
+                    parsed = tokenize(stripped_comments)
         except ValueError:
             return [], "a shell command could not be parsed, so the suite definition boundary is unestablished"
         bindings, segment, current = [], [], directory
@@ -132,15 +139,21 @@ def analyze(
         def finish(keep_directory):
             nonlocal current
             if segment[:1] == ["cd"] and keep_directory:
-                target = segment[1] if len(segment) == 2 else ""
-                if (
-                    len(segment) != 2
-                    or not target
-                    or target.startswith(("-", "/", "~"))
-                    or any(mark in target for mark in definition_scan._SHELL_EXPANSION)
-                ):
-                    return "a cd target is computed, so the suite definition boundary is unestablished"
-                landed = posixpath.normpath(posixpath.join(current, target))
+                cd_args = segment[2:] if segment[1:2] == ["--"] else segment[1:]
+                script_landed = definition_scan._script_relative_cd_target(cd_args, script_dir)
+                if script_landed is not None:
+                    target = " ".join(cd_args)
+                    landed = script_landed
+                else:
+                    target = cd_args[0] if len(cd_args) == 1 else ""
+                    if (
+                        len(cd_args) != 1
+                        or not target
+                        or target.startswith(("-", "/", "~"))
+                        or any(mark in target for mark in definition_scan._SHELL_EXPANSION)
+                    ):
+                        return "a cd target is computed, so the suite definition boundary is unestablished"
+                    landed = posixpath.normpath(posixpath.join(current, target))
                 inside = landed in ("", ".") or (
                     not landed.startswith("../")
                     and any(path == landed or path.startswith(landed + "/") for path in tracked)
@@ -239,10 +252,10 @@ def analyze(
             pinned.add(candidate)
         queue.append(key)
 
-    def follow_shell(command, directory):
+    def follow_shell(command, directory, *, script_dir=None):
         if any("npm_package_" + field in command for field in definition_policy.LOADING_FIELDS):
             loading_readers.add("package script environment")
-        bindings, reason = shell_bindings(command, directory)
+        bindings, reason = shell_bindings(command, directory, script_dir=script_dir)
         if reason:
             return reason
         for word, effective, interpreter in bindings:
@@ -301,7 +314,7 @@ def analyze(
         if active == "shell":
             # A test-directory script is pinned wholesale and would otherwise not be read,
             # which hides `sh test/run.sh` -> `node list.js` (#662).
-            unestablished = follow_shell(text, cwd)
+            unestablished = follow_shell(text, cwd, script_dir=file_dir)
             continue
         if is_test(path) or active not in (None, "js"):
             continue  # JS tests and explicitly non-JS scripts are pinned wholesale, never JS-scanned

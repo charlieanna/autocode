@@ -63,6 +63,15 @@ _JS_READ_CALL = re.compile(r"\b(?:readFileSync|readFile|createReadStream)\s*\(")
 _SHELL_INTERPRETERS = frozenset({"sh", "bash", "dash", "zsh"})
 _SHELL_EXPANSION = ("$", "`", "*", "?")
 _ENV_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z_0-9]*=")
+_SCRIPT_SELF = r"(?:\$0|\$\{0\}|\$\{BASH_SOURCE\[0\]\}|\$BASH_SOURCE|\$\{BASH_SOURCE\})"
+_SCRIPT_DIR_EXPR = (
+    rf"(?:"
+    rf"\$\(\s*dirname(?:\s+--)?\s+{_SCRIPT_SELF}\s*\)"
+    rf"|`\s*dirname(?:\s+--)?\s+{_SCRIPT_SELF}\s*`"
+    rf"|\$\(\s*cd(?:\s+--)?\s+\$\(\s*dirname(?:\s+--)?\s+{_SCRIPT_SELF}\s*\)\s*&&\s*pwd(?:\s+-[LP])?\s*\)"
+    rf")"
+)
+_SCRIPT_DIR_TARGET = re.compile(rf"^{_SCRIPT_DIR_EXPR}(?:/(.*))?$")
 _PYTHON_INTERPRETER = re.compile(r"(?:python|pypy)(?:\d+(?:\.\d+)*)?")
 _RUBY_INTERPRETER = re.compile(r"j?ruby(?:\d+(?:\.\d+)*)?")
 _PERL_INTERPRETER = re.compile(r"perl(?:\d+(?:\.\d+)*)?")
@@ -287,6 +296,73 @@ def _import_sites(text):
             if quote in by_start:  # a real literal, not text inside a comment
                 sites.append((by_start[quote][1], False))
     return sites
+
+
+def _strip_shell_comments(command: str) -> str:
+    """Strip unquoted word-initial POSIX ``#`` comments up to ``\\n``, preserving ``\\n``."""
+    out: list[str] = []
+    quote: str | None = None
+    at_word_start = True
+    i, n = 0, len(command)
+    while i < n:
+        ch = command[i]
+        if quote is None:
+            if ch == "\\":
+                out.append(command[i : i + 2])
+                i += 2
+                at_word_start = False
+            elif ch in "'\"":
+                quote = ch
+                out.append(ch)
+                i += 1
+                at_word_start = False
+            elif ch == "#" and at_word_start:
+                while i < n and command[i] != "\n":
+                    i += 1
+            else:
+                out.append(ch)
+                at_word_start = ch in " \t\r\n;&|<>"
+                i += 1
+        elif quote == "'":
+            out.append(ch)
+            if ch == "'":
+                quote = None
+            i += 1
+        else:
+            if ch == "\\" and i + 1 < n:
+                out.append(command[i : i + 2])
+                i += 2
+            else:
+                out.append(ch)
+                if ch == '"':
+                    quote = None
+                i += 1
+    return "".join(out)
+
+
+def _script_relative_cd_target(args: list[str], script_dir: str | None) -> str | None:
+    """Resolve a static script-relative ``cd`` idiom (e.g. ``cd "$(dirname "$0")"``) to a
+    normalized tree-relative directory when ``script_dir`` is a known tracked script's folder."""
+    if script_dir is None or not args:
+        return None
+    if len(args) > 1:
+        if args[0].startswith("$("):
+            if args[0].count("(") <= args[0].count(")") or ")" not in args[-1]:
+                return None
+        elif args[0].startswith("`"):
+            if args[0].count("`") % 2 == 0 or "`" not in args[-1]:
+                return None
+        else:
+            return None
+    match = _SCRIPT_DIR_TARGET.fullmatch(" ".join(args))
+    if match is None:
+        return None
+    suffix = match.group(1)
+    if not suffix:
+        return script_dir
+    if suffix.startswith("/") or any(mark in suffix for mark in _SHELL_EXPANSION):
+        return None
+    return posixpath.normpath(posixpath.join(script_dir, suffix))
 
 
 def _interpreter_kind(word: str) -> str | None:

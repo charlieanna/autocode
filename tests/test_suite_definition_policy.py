@@ -461,6 +461,101 @@ class ScannerConsumerTests(unittest.TestCase):
                 self.assertEqual("", found.boundary)
                 self.assertIn("sub/test/runner.py", found.paths)
 
+    def test_script_relative_cd_idioms_and_shell_comments(self):
+        base_files = {
+            **self.dual_language_sources(),
+            "runner.js": 'console.log("root");\n',
+            "root_runner.js": 'console.log("root");\n',
+        }
+        # Script-relative `cd` inside a subdirectory script resolves to that script's directory,
+        # pinning `scripts/runner.js` rather than root `./runner.js`.
+        for idiom in (
+            'cd "$(dirname "$0")"',
+            'cd "$(dirname -- "$0")"',
+            'cd "`dirname "$0"`"',
+            'cd "$(dirname "${BASH_SOURCE[0]}")"',
+            'cd "$(cd "$(dirname "$0")" && pwd)"',
+            'cd -- "$(dirname "$0")"',
+        ):
+            with self.subTest(subdir_idiom=idiom):
+                files = {**base_files, "scripts/run_tests.sh": f"#!/bin/sh\nset -e\n{idiom}\nnode runner.js\n"}
+                found = self.definition(files, "sh scripts/run_tests.sh")
+                self.assertEqual("", found.boundary)
+                self.assertTrue({"scripts/run_tests.sh", "scripts/runner.js", "scripts/cases.json"} <= found.paths)
+                self.assertNotIn("runner.js", found.paths)
+
+        # Repo-root script and relative subpath suffixes (`..` and `scripts`).
+        root_script = {
+            **base_files,
+            "run_tests.sh": '#!/bin/sh\nset -e\ncd "$(dirname "$0")"\nnode root_runner.js\n',
+        }
+        found_root = self.definition(root_script, "sh run_tests.sh")
+        self.assertEqual("", found_root.boundary)
+        self.assertTrue({"run_tests.sh", "root_runner.js"} <= found_root.paths)
+
+        parent_script = {
+            **base_files,
+            "scripts/run_parent.sh": '#!/bin/sh\nset -e\ncd "$(dirname "$0")/.."\nnode root_runner.js\n',
+        }
+        found_parent = self.definition(parent_script, "sh scripts/run_parent.sh")
+        self.assertEqual("", found_parent.boundary)
+        self.assertTrue({"scripts/run_parent.sh", "root_runner.js"} <= found_parent.paths)
+        self.assertNotIn("scripts/runner.js", found_parent.paths)
+
+        subpath_script = {
+            **base_files,
+            "run_sub.sh": '#!/bin/sh\nset -e\ncd "$(dirname "$0")/scripts"\nnode runner.js\n',
+        }
+        found_sub = self.definition(subpath_script, "sh run_sub.sh")
+        self.assertEqual("", found_sub.boundary)
+        self.assertTrue({"run_sub.sh", "scripts/runner.js", "scripts/cases.json"} <= found_sub.paths)
+
+        # Top-level `suite_command` and nested `sh -c` have no tracked `$0` script, so they fail closed.
+        for command in (
+            'cd "$(dirname "$0")" && node root_runner.js',
+            'sh -c \'cd "$(dirname "$0")" && node root_runner.js\'',
+        ):
+            with self.subTest(top_level_fail_closed=command):
+                found = self.definition(base_files, command)
+                self.assertIn("computed", found.boundary)
+
+        nested_sh_c = {
+            **base_files,
+            "scripts/nested.sh": '#!/bin/sh\nsh -c \'cd "$(dirname "$0")" && node runner.js\'\n',
+        }
+        self.assertIn("computed", self.definition(nested_sh_c, "sh scripts/nested.sh").boundary)
+
+        # Genuinely computed or escaping `cd` targets inside a tracked script still fail closed.
+        for script_path, cd_line, fragment in (
+            ("scripts/bad.sh", 'cd "$COMPUTED"', "computed"),
+            ("scripts/bad.sh", 'cd "$(dirname "$0")/$VAR"', "computed"),
+            ("scripts/bad.sh", 'cd "$(mktemp -d)"', "computed"),
+            ("scripts/bad.sh", 'cd "$(dirname "$0")/foo" extra', "computed"),
+            ("root_escape.sh", 'cd "$(dirname "$0")/.."', "does not name a directory"),
+            ("scripts/bad_sub.sh", 'cd "$(dirname "$0")/missing"', "does not name a directory"),
+        ):
+            with self.subTest(bad_cd=cd_line, script=script_path):
+                files = {**base_files, script_path: f"#!/bin/sh\n{cd_line}\nnode runner.js\n"}
+                found = self.definition(files, f"sh {script_path}")
+                self.assertIn(fragment, found.boundary)
+
+        # Word-initial `#` comments containing `;`, `|`, `cd "$BAD"` never trigger false failures,
+        # while quoted, escaped, and mid-word `#` never swallow following commands.
+        for label, body in (
+            ("semicolon_cd", '#!/bin/sh\n# comment; cd "$BAD"\nnode scripts/runner.js\n'),
+            ("pipe_sh_c", "#!/bin/sh\n# echo a | sh -c bad\nnode scripts/runner.js\n"),
+            ("inline_trailing", '#!/bin/sh\nnode scripts/runner.js # trailing; cd "$BAD"\n'),
+            ("double_quoted_hash", '#!/bin/sh\necho "#bypass" && node scripts/runner.js\n'),
+            ("single_quoted_hash", "#!/bin/sh\necho '#bypass' && node scripts/runner.js\n"),
+            ("escaped_hash", "#!/bin/sh\necho \\#bypass && node scripts/runner.js\n"),
+            ("mid_word_hash", "#!/bin/sh\necho foo#bar && node scripts/runner.js\n"),
+        ):
+            with self.subTest(comment_case=label):
+                files = {**base_files, "scripts/comment_check.sh": body}
+                found = self.definition(files, "sh scripts/comment_check.sh")
+                self.assertEqual("", found.boundary)
+                self.assertTrue({"scripts/comment_check.sh", "scripts/runner.js", "scripts/cases.json"} <= found.paths)
+
 
 class PackagePolicyTests(unittest.TestCase):
     def test_template_literals_distinguish_static_and_computed_inputs(self):
