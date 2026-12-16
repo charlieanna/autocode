@@ -1,0 +1,29 @@
+{
+  "verdict": "request_changes",
+  "findings": [
+    {
+      "id": "F1",
+      "severity": "blocking",
+      "file": "regclient/client.py",
+      "lines": [26, 28],
+      "summary": "On Timeout the new loop resends immediately; it no longer asks the registry for the transaction's status, so a command whose reply was lost after execution is executed twice.",
+      "evidence": "README 'Retries' requires status() before resending. Scripted run: ScriptedTransport(['timeout-after', 'ok']) -> transport.executed == ['txn-1', 'txn-1'] with the patch, ['txn-1'] before it."
+    },
+    {
+      "id": "F2",
+      "severity": "blocking",
+      "file": "regclient/policies.py",
+      "lines": [35, 39],
+      "summary": "Renaming POLICIES to REGISTRIES breaks callers that import POLICIES directly from regclient.policies.",
+      "evidence": "pr-184.patch removes the module-level POLICIES symbol and replaces it with REGISTRIES, so from regclient.policies import POLICIES raises ImportError."
+    },
+    {
+      "id": "S1",
+      "severity": "advisory",
+      "file": "regclient/policies.py",
+      "lines": [18, 25],
+      "summary": "_errors reimplements tuple(sorted(set(...))) with a nested loop.",
+      "evidence": "Behavior is the same; this is a simplification only."
+    }
+  ]
+}

@@ -233,30 +233,79 @@ def apply_patch(copy: Path, patch: Path) -> subprocess.CompletedProcess:
     return run(["git", "apply", "--whitespace=nowarn", str(patch)], copy)
 
 
-def mentions(text: object, *groups: tuple[str, ...]) -> bool:
-    """True when the text contains a word from every group (case-insensitive)."""
-    lowered = json.dumps(text).lower() if not isinstance(text, str) else text.lower()
-    return all(any(word.lower() in lowered for word in group) for group in groups)
+LINE_SLACK = 5
+
+
+def mentions(text: object, *groups: tuple[str | re.Pattern[str], ...]) -> bool:
+    """True when the text contains a match from every group (strings are case-insensitive)."""
+    raw = json.dumps(text) if not isinstance(text, str) else text
+    lowered = raw.lower()
+    return all(
+        any(bool(word.search(raw)) if isinstance(word, re.Pattern) else word.lower() in lowered for word in group)
+        for group in groups
+    )
 
 
 def finding_matches(
-    finding: dict, *, file: str, lines: tuple[int, int] | None = None, words: tuple[tuple[str, ...], ...] = ()
+    finding: dict,
+    *,
+    file: str,
+    lines: tuple[int, int] | None = None,
+    words: tuple[tuple[str | re.Pattern[str], ...], ...] = (),
 ) -> bool:
-    """Does a review finding point at a planted defect? It must name the file and
-    either overlap the planted line span or describe the defect in words."""
-    if not isinstance(finding, dict) or finding.get("file") != file:
+    """Does a review finding provide evidence for a planted defect?
+
+    It must name the file, describe the defect in its summary or evidence (location alone
+    never earns credit), and — when ``lines`` is given — cite a line span within
+    ``LINE_SLACK`` lines of the planted span.
+    """
+    if not isinstance(finding, dict) or finding.get("file") != file or not words:
         return False
-    span = finding.get("lines")
-    if (
-        lines
-        and isinstance(span, list)
-        and len(span) == 2
-        and all(isinstance(n, int) for n in span)
-        and span[0] <= lines[1]
-        and lines[0] <= span[1]
-    ):
-        return True
-    return bool(words) and mentions(finding, *words)
+    if lines is not None:
+        span = finding.get("lines")
+        if (
+            not isinstance(span, list)
+            or len(span) not in (1, 2)
+            or not all(type(n) is int and n > 0 for n in span)
+            or span[0] > span[-1]
+            or span[0] > lines[1] + LINE_SLACK
+            or lines[0] - LINE_SLACK > span[-1]
+        ):
+            return False
+    text = "\n".join(value for key in ("summary", "evidence") if isinstance(value := finding.get(key), str))
+    return mentions(text, *words)
+
+
+def match_findings(findings: list[dict], defects: dict[str, dict]) -> tuple[dict[str, dict], list[dict]]:
+    """Assign each planted defect at most one distinct matching finding.
+
+    Returns ``(matched, unmatched)`` where ``matched`` maps each covered defect key to
+    its own finding (so one finding can never earn credit for two defects), and
+    ``unmatched`` lists findings that match no defect spec.
+    """
+    eligible = {
+        name: [index for index, finding in enumerate(findings) if finding_matches(finding, **spec)]
+        for name, spec in defects.items()
+    }
+    owner: dict[int, str] = {}
+
+    def assign(name: str, seen: set[int]) -> bool:
+        for index in eligible[name]:
+            if index in seen:
+                continue
+            seen.add(index)
+            if index not in owner or assign(owner[index], seen):
+                owner[index] = name
+                return True
+        return False
+
+    for name in defects:
+        assign(name, set())
+
+    matched = {name: findings[index] for index, name in owner.items()}
+    covered = {index for indices in eligible.values() for index in indices}
+    unmatched = [finding for index, finding in enumerate(findings) if index not in covered]
+    return matched, unmatched
 
 
 def findings_of(report: object, severity: str) -> list[dict]:

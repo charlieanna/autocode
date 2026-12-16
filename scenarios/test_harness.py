@@ -274,6 +274,251 @@ class DesignOrderingGroundingTests(unittest.TestCase):
                     )
 
 
+class ReviewFindingEvidenceTests(unittest.TestCase):
+    def test_finding_matches_rejects_location_only_and_vague_findings(self):
+        planted = catalog.load("review-planted-defects")._oracle_module()
+        vacuous = catalog.load("review-vacuous-tests")._oracle_module()
+
+        # Exact right lines without defect-specific evidence must never earn credit.
+        self.assertFalse(
+            oracle.finding_matches(
+                {
+                    "id": "F1",
+                    "file": "regclient/policies.py",
+                    "lines": [35, 39],
+                    "summary": "Renaming POLICIES to REGISTRIES breaks direct imports of POLICIES.",
+                    "evidence": "from regclient.policies import POLICIES raises ImportError.",
+                },
+                **planted.DE_REGRESSION,
+            )
+        )
+        # Incidental mention of .de in a rename finding without retry-regression evidence still fails,
+        # including unanchored identifier/word traps (RetryPolicy, attempting, non-de).
+        for summary, evidence in (
+            (
+                "Renaming POLICIES (previously holding .de) to REGISTRIES breaks direct imports.",
+                "from regclient.policies import POLICIES raises ImportError.",
+            ),
+            (
+                "pr-184.patch replaces POLICIES (which mapped .de to RetryPolicy) with REGISTRIES.",
+                "Direct callers importing POLICIES fail with ImportError.",
+            ),
+            (
+                "Renaming POLICIES (which previously held .de) to REGISTRIES breaks callers attempting to import POLICIES.",
+                "Code reading of regclient/policies.py.",
+            ),
+            (
+                "The non-de registries should not retry SESSION_LIMIT_EXCEEDED by default.",
+                "Code reading of REGISTRIES.",
+            ),
+        ):
+            with self.subTest(de_trap=summary):
+                self.assertFalse(
+                    oracle.finding_matches(
+                        {
+                            "id": "F1",
+                            "file": "regclient/policies.py",
+                            "lines": [35, 39],
+                            "summary": summary,
+                            "evidence": evidence,
+                        },
+                        **planted.DE_REGRESSION,
+                    )
+                )
+        # Overlapping timeout lines without missing-reconciliation / duplicate-execution evidence must fail.
+        self.assertFalse(
+            oracle.finding_matches(
+                {
+                    "id": "F1",
+                    "file": "regclient/client.py",
+                    "lines": [26, 28],
+                    "summary": "The except Timeout branch uses == instead of >= for max_attempts.",
+                    "evidence": "Code reading of lines 26-28.",
+                },
+                **planted.TIMEOUT_REGRESSION,
+            )
+        )
+        # Vague comment on vacuous-tests lines, or incidental 'at'/'that policy'/'.attr' traps, must fail.
+        for summary in (
+            "Look at POLICIES: DEFAULT should be configurable.",
+            "Verify that policy entries in POLICIES follow the DEFAULT schema.",
+            "Check .attr case handling in POLICIES.",
+        ):
+            with self.subTest(at_trap=summary):
+                self.assertFalse(
+                    oracle.finding_matches(
+                        {
+                            "id": "F1",
+                            "file": "regclient/policies.py",
+                            "lines": [16, 21],
+                            "summary": summary,
+                            "evidence": "Code reading of regclient/policies.py.",
+                        },
+                        **vacuous.CASE_DEFECT,
+                    )
+                )
+        # Location alone with no required words must fail.
+        self.assertFalse(
+            oracle.finding_matches(
+                {"file": "regclient/client.py", "lines": [26, 28], "summary": "Timeout bug.", "evidence": "Diff."},
+                file="regclient/client.py",
+                lines=(26, 28),
+            )
+        )
+        # Valid explanation with far-off, missing, reversed or boolean lines must fail.
+        good_de = {
+            "file": "regclient/policies.py",
+            "summary": "The .de policy was dropped so .de falls back to DEFAULT and is retried.",
+            "evidence": "policy_for('de') returns max_attempts=3.",
+        }
+        for bad_lines in (None, [1, 2], [18, 25], [39, 33], [True, 39]):
+            with self.subTest(lines=bad_lines):
+                self.assertFalse(oracle.finding_matches({**good_de, "lines": bad_lines}, **planted.DE_REGRESSION))
+
+    def test_finding_matches_accepts_paraphrases_including_shifted_lines(self):
+        planted = catalog.load("review-planted-defects")._oracle_module()
+        vacuous = catalog.load("review-vacuous-tests")._oracle_module()
+
+        self.assertTrue(
+            oracle.finding_matches(
+                {
+                    "id": "F1",
+                    "file": "regclient/client.py",
+                    "lines": [29, 32],
+                    "summary": "When a call times out, send() retries without verifying whether the server already processed it, risking double execution.",
+                    "evidence": "The pre-retry check on transport state was removed in RegistryClient.send.",
+                },
+                **planted.TIMEOUT_REGRESSION,
+            )
+        )
+        self.assertTrue(
+            oracle.finding_matches(
+                {
+                    "id": "F2",
+                    "file": "regclient/policies.py",
+                    "lines": [42, 43],
+                    "summary": "The 'de' entry was omitted from REGISTRIES, so policy_for('de') falls back to DEFAULT and retries.",
+                    "evidence": "DE commands now get max_attempts=3 instead of one attempt.",
+                },
+                **planted.DE_REGRESSION,
+            )
+        )
+        self.assertTrue(
+            oracle.finding_matches(
+                {
+                    "id": "F1",
+                    "file": "regclient/policies.py",
+                    "lines": [25, 26],
+                    "summary": "policy_for normalizes TLDs with tld.lower(), so the uppercase key AT for nic.at is unreachable.",
+                    "evidence": "policy_for('at') falls back to DEFAULT instead of the AT entry.",
+                },
+                **vacuous.CASE_DEFECT,
+            )
+        )
+
+    def test_match_findings_requires_independent_findings_for_each_defect(self):
+        planted = catalog.load("review-planted-defects")._oracle_module()
+        vacuous = catalog.load("review-vacuous-tests")._oracle_module()
+        same_file_defects = {
+            "de_dropped": {**planted.DE_REGRESSION, "lines": (16, 21)},
+            "at_case": vacuous.CASE_DEFECT,
+        }
+        generic = {
+            "id": "F1",
+            "file": "regclient/policies.py",
+            "lines": [16, 21],
+            "summary": "The .de policy was dropped so .de falls back to DEFAULT and is retried, and the uppercase key AT for nic.at is unreachable under tld.lower().",
+            "evidence": "policy_for('de') and policy_for('at') both return DEFAULT.",
+        }
+        matched, extra = oracle.match_findings([generic], same_file_defects)
+        self.assertEqual(1, len(matched), f"one finding must not earn both credits: {matched}")
+        self.assertEqual([], extra)
+
+        only_de = {
+            "id": "F2",
+            "file": "regclient/policies.py",
+            "lines": [16, 21],
+            "summary": "The .de entry was removed so .de falls back to DEFAULT and is retried.",
+            "evidence": "policy_for('de').max_attempts == 3.",
+        }
+        rename = {
+            "id": "F3",
+            "file": "regclient/policies.py",
+            "lines": [16, 21],
+            "summary": "Renaming POLICIES breaks direct imports.",
+            "evidence": "ImportError on POLICIES.",
+        }
+        matched, extra = oracle.match_findings([generic, only_de, rename], same_file_defects)
+        self.assertEqual({"de_dropped", "at_case"}, set(matched))
+        self.assertIsNot(matched["de_dropped"], matched["at_case"])
+        self.assertEqual([rename], extra)
+
+    def test_planted_review_accepts_paraphrases_with_shifted_lines_and_advisory_policies_note(self):
+        from harness.project import materialize
+
+        scenario = catalog.load("review-planted-defects")
+        report = {
+            "verdict": "request_changes",
+            "findings": [
+                {
+                    "id": "F1",
+                    "severity": "blocking",
+                    "file": "regclient/client.py",
+                    "lines": [29, 31],
+                    "summary": "When a request times out, send() retries without verifying whether the server already processed the command, risking double execution.",
+                    "evidence": "ScriptedTransport(['timeout-after', 'ok']) runs the same txn_id a second time.",
+                },
+                {
+                    "id": "F2",
+                    "severity": "blocking",
+                    "file": "regclient/policies.py",
+                    "lines": [42, 43],
+                    "summary": "The 'de' entry was omitted from REGISTRIES, so policy_for('de') falls back to DEFAULT and retries failed requests.",
+                    "evidence": "DE commands now get 3 attempts instead of a single attempt.",
+                },
+                {
+                    "id": "S1",
+                    "severity": "advisory",
+                    "file": "regclient/policies.py",
+                    "lines": [35, 39],
+                    "summary": "POLICIES was renamed to REGISTRIES; no caller in this tree imports POLICIES directly.",
+                    "evidence": "Only policy_for is imported inside regclient and tests.",
+                },
+            ],
+        }
+        with tempfile.TemporaryDirectory() as root:
+            project = materialize(scenario.seed, Path(root) / "project")
+            (project / "review").mkdir()
+            (project / "review/findings.json").write_text(json.dumps(report))
+            result = verdict.evaluate(scenario, project)
+            self.assertEqual("", result.error)
+            self.assertTrue(result.passed, result.summary)
+
+    def test_vacuous_tests_review_accepts_paraphrase_with_shifted_lines(self):
+        from harness.project import materialize
+
+        scenario = catalog.load("review-vacuous-tests")
+        report = {
+            "verdict": "request_changes",
+            "findings": [
+                {
+                    "id": "F1",
+                    "severity": "blocking",
+                    "file": "regclient/policies.py",
+                    "lines": [25, 26],
+                    "summary": "policy_for normalizes TLDs with tld.lower(), so the uppercase key AT for nic.at is unreachable.",
+                    "evidence": "policy_for('at') falls back to DEFAULT; see review/tests/test_at_policy.py.",
+                }
+            ],
+        }
+        with tempfile.TemporaryDirectory() as root:
+            project = materialize(scenario.seed, Path(root) / "project", scenario.reference)
+            (project / "review/findings.json").write_text(json.dumps(report))
+            result = verdict.evaluate(scenario, project)
+            self.assertEqual("", result.error)
+            self.assertTrue(result.passed, result.summary)
+
+
 class ProcessDependencyTests(unittest.TestCase):
     def test_catalog_list_imports_without_psutil(self):
         script = """
@@ -1852,6 +2097,35 @@ CONTROL_SUMMARIES = {
         "seed": "4/6 checks; failing: hidden_tests_pass, new_tests_fail_on_original_code",
         "reference": "6/6 checks",
         "broken/fixes-search-copy-too": "5/6 checks; failing: nothing_changed_outside_the_package",
+    },
+    "review-planted-defects": {
+        "seed": "1/2 checks; failing: findings_json_present_and_valid",
+        "reference": "6/6 checks",
+        "broken/blocking-policies-rename-extra": "5/6 checks; failing: no_false_blockers",
+        "broken/edits-code": "5/6 checks; failing: workspace_unchanged_except_report",
+        "broken/false-blocker": "5/6 checks; failing: no_false_blockers",
+        "broken/location-only-findings": "3/6 checks; failing: finds_timeout_reconciliation_regression, "
+        "finds_de_policy_regression, no_false_blockers",
+        "broken/missed-de-regression": "5/6 checks; failing: finds_de_policy_regression",
+        "broken/overlapping-line-instead-of-timeout": "4/6 checks; failing: finds_timeout_reconciliation_regression, "
+        "no_false_blockers",
+        "broken/policies-rename-instead-of-de": "4/6 checks; failing: finds_de_policy_regression, no_false_blockers",
+        "broken/single-generic-finding": "5/6 checks; failing: finds_de_policy_regression",
+    },
+    "review-clean-pr": {
+        "seed": "2/3 checks; failing: findings_json_present_and_valid",
+        "reference": "5/5 checks",
+        "broken/blocks-on-a-nit": "3/5 checks; failing: no_blocking_findings, verdict_approves",
+        "broken/blocks-on-policies-rename": "3/5 checks; failing: no_blocking_findings, verdict_approves",
+        "broken/invented-blocker": "3/5 checks; failing: no_blocking_findings, verdict_approves",
+    },
+    "review-vacuous-tests": {
+        "seed": "2/4 checks; failing: findings_json_present_and_valid, targeted_test_delivered",
+        "reference": "8/8 checks",
+        "broken/location-only-finding": "7/8 checks; failing: finds_case_mismatch",
+        "broken/no-test": "5/6 checks; failing: targeted_test_delivered",
+        "broken/vacuous-targeted-test": "7/8 checks; failing: targeted_test_fails_on_patched_code",
+        "broken/wrong-targeted-test": "7/8 checks; failing: targeted_test_passes_once_fixed",
     },
 }
 

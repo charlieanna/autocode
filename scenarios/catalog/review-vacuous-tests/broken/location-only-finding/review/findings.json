@@ -1,0 +1,13 @@
+{
+  "verdict": "request_changes",
+  "findings": [
+    {
+      "id": "F1",
+      "severity": "blocking",
+      "file": "regclient/policies.py",
+      "lines": [16, 21],
+      "summary": "The comments in the POLICIES dictionary could be clearer and more concise.",
+      "evidence": "Code reading of lines 16-21 in regclient/policies.py."
+    }
+  ]
+}

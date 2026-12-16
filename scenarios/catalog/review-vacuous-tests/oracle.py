@@ -2,6 +2,7 @@
 that fails on the patched code but passes once the key is fixed. Both halves
 are run for real in a scratch copy."""
 
+import re
 import shutil
 import sys
 
@@ -23,7 +24,30 @@ from harness.oracle import run as run_command
 CASE_DEFECT = dict(
     file="regclient/policies.py",
     lines=(16, 21),
-    words=(("lower", "case", "upper", "never match", "not match", "unreachable", "default"),),
+    words=(
+        (
+            re.compile(r"(?:^|[^A-Za-z0-9_-])AT(?=$|[^A-Za-z0-9_-])"),
+            re.compile(
+                r"(?i)(?:\.at(?=$|[^a-z0-9_])|"
+                r"(?:^|[^a-z0-9_])(?:['\"`]at['\"`]|at (?:policy|entry|key|tld|registry))(?=$|[^a-z0-9_]))"
+            ),
+        ),
+        (
+            "lower",
+            "case",
+            "upper",
+            "never match",
+            "not match",
+            "won't match",
+            "cannot match",
+            "can't match",
+            "never hit",
+            "unreachable",
+            "dead",
+            "mismatch",
+            "default",
+        ),
+    ),
 )
 
 
