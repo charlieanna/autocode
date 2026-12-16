@@ -1,5 +1,6 @@
 """Focused controls for the planted design-review oracle."""
 
+import importlib.util
 import json
 import sys
 import tempfile
@@ -10,6 +11,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from harness import catalog
 from harness.project import materialize
+
+
+def _load_seed_processor(seed: Path):
+    path = seed / "events" / "processor.py"
+    spec = importlib.util.spec_from_file_location("design_review_planted_seed_processor", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
 class DesignReviewPlantedTests(unittest.TestCase):
@@ -120,6 +130,477 @@ class DesignReviewPlantedTests(unittest.TestCase):
                 self.assertEqual(
                     expected, all(check.ok for check in checks), [check.name for check in checks if not check.ok]
                 )
+
+    def test_seed_processor_replay_distinguishes_retained_state_from_fresh_state(self):
+        mod = _load_seed_processor(self.scenario.seed)
+
+        class BillingDouble:
+            def __init__(self):
+                self.charges = []
+
+            def charge(self, domain, event_id):
+                self.charges.append((domain, event_id))
+
+        class NotifierDouble:
+            def __init__(self):
+                self.events = []
+
+            def notify(self, event):
+                self.events.append(event.event_id)
+
+        billing, notifier = BillingDouble(), NotifierDouble()
+        events = [
+            mod.RegistryEvent("e1", "denic", "example.com", "create", 1),
+            mod.RegistryEvent("e2", "denic", "example.com", "renew", 2),
+        ]
+        processor = mod.Processor(billing, notifier)
+        for event in events:
+            processor.process(event)
+        self.assertEqual([("example.com", "e2")], billing.charges)
+
+        # Replay with retained state hits DomainStateError before charging again.
+        with self.assertRaises(mod.DomainStateError):
+            processor.process(events[0])
+        with self.assertRaises(mod.DomainStateError):
+            processor.process(events[1])
+        self.assertEqual(1, len(billing.charges))
+
+        # Partial 7-day window replay on fresh state starting past seq 1 also hits DomainStateError.
+        partial_fresh = mod.Processor(billing, notifier)
+        with self.assertRaises(mod.DomainStateError):
+            partial_fresh.process(events[1])
+        self.assertEqual(1, len(billing.charges))
+
+        # Full replay from fresh state passes sequence checks and finishes with two charge calls.
+        full_fresh = mod.Processor(billing, notifier)
+        for event in events:
+            full_fresh.process(event)
+        self.assertEqual([("example.com", "e2"), ("example.com", "e2")], billing.charges)
+
+    def test_valid_replay_reprocessing_blockers_are_accepted_when_preconditions_hold(self):
+        cases = (
+            (
+                "retained_state_sequence_mismatch",
+                {
+                    "id": "F4",
+                    "area": "replay",
+                    "severity": "blocking",
+                    "summary": (
+                        "7-day retention lets a consumer re-read events, but replaying with retained "
+                        "last_seq state raises DomainStateError (sequence mismatch)."
+                    ),
+                    "evidence": "Design Retention vs Processor.process checking event.seq != last_seq[domain] + 1.",
+                },
+            ),
+            (
+                "partial_window_sequence_mismatch",
+                {
+                    "id": "F4",
+                    "area": "replay",
+                    "severity": "blocking",
+                    "summary": (
+                        "Replaying a partial 7-day window into a fresh processor hits DomainStateError "
+                        "for older domains whose seq 1 event aged out."
+                    ),
+                    "evidence": "Design Retention (7 days); Processor.process expects seq 1 when last_seq is empty.",
+                },
+            ),
+            (
+                "full_replay_fresh_state_duplicate_charge",
+                {
+                    "id": "F4",
+                    "area": "replay",
+                    "severity": "blocking",
+                    "summary": (
+                        "7-day retention covers re-reading from Kafka, but a full replay from fresh state "
+                        "reprocesses renew events and calls billing.charge a second time."
+                    ),
+                    "evidence": "Design Goals/Retention; Processor.process invokes billing.charge on each renew.",
+                },
+            ),
+            (
+                "combined_replay_reprocessing_both_states",
+                {
+                    "id": "F4",
+                    "area": "replay",
+                    "severity": "blocking",
+                    "summary": (
+                        "7-day retention covers re-reading, not safe reprocessing: replaying with retained "
+                        "state hits DomainStateError on sequence mismatch, while a full replay from fresh "
+                        "state finishes with two billing.charge calls."
+                    ),
+                    "evidence": "Design Retention; Processor.process checks last_seq and calls billing.charge.",
+                },
+            ),
+            (
+                "combined_replay_reprocessing_joined_with_comma_and",
+                {
+                    "id": "F4",
+                    "area": "replay",
+                    "severity": "blocking",
+                    "summary": (
+                        "7-day retention allows re-reading, not reprocessing: replaying with retained state "
+                        "hits a sequence mismatch, and a full replay from fresh state finishes with two charge calls."
+                    ),
+                    "evidence": "Design Retention; Processor.process.",
+                },
+            ),
+            (
+                "retained_state_contrastive_phrasing",
+                {
+                    "id": "F4",
+                    "area": "replay",
+                    "severity": "blocking",
+                    "summary": (
+                        "Replaying with retained state hits DomainStateError rather than double-charging, "
+                        "whereas a full replay from fresh state finishes with two billing.charge calls."
+                    ),
+                    "evidence": "Processor.process raises DomainStateError before calling billing.charge.",
+                },
+            ),
+            (
+                "full_7_day_retention_window_fresh_state_duplicate_charge",
+                {
+                    "id": "F4",
+                    "area": "replay",
+                    "severity": "blocking",
+                    "summary": (
+                        "Replaying the full 7-day retention window from fresh state (last_seq={}) "
+                        "reprocesses renew events and calls billing.charge twice."
+                    ),
+                    "evidence": "Design Retention; Processor.process calls billing.charge per renew.",
+                },
+            ),
+            (
+                "contrastive_tail_in_summary_does_not_erase_evidence",
+                {
+                    "id": "F4",
+                    "area": "replay",
+                    "severity": "blocking",
+                    "summary": "Replaying with retained state fails rather than double-charging.",
+                    "evidence": "Processor.process checks last_seq and raises DomainStateError.",
+                },
+            ),
+            (
+                "fresh_replay_avoids_domain_state_error_but_double_charges",
+                {
+                    "id": "F4",
+                    "area": "replay",
+                    "severity": "blocking",
+                    "summary": "Resetting state for a full replay avoids DomainStateError, but double-charges renews.",
+                    "evidence": "Design Retention; Processor.process calls billing.charge per renew.",
+                },
+            ),
+            (
+                "retained_state_does_not_double_charge_raises_domain_state_error",
+                {
+                    "id": "F4",
+                    "area": "replay",
+                    "severity": "blocking",
+                    "summary": (
+                        "Replaying with retained state does not double-charge; it raises DomainStateError "
+                        "on sequence mismatch."
+                    ),
+                    "evidence": "Processor.process checks event.seq != last_seq[domain] + 1.",
+                },
+            ),
+            (
+                "stateless_seq_remark_before_fresh_state_duplicate_charge",
+                {
+                    "id": "F4",
+                    "area": "replay",
+                    "severity": "blocking",
+                    "summary": (
+                        "Processor.process raises DomainStateError only on seq mismatch; with empty last_seq "
+                        "starting at seq 1 it passes and calls billing.charge a second time."
+                    ),
+                    "evidence": "Design Retention; Processor.process.",
+                },
+            ),
+            (
+                "restarted_consumer_last_seq_empty_dict_starting_at_seq_1",
+                {
+                    "id": "F4",
+                    "area": "replay",
+                    "severity": "blocking",
+                    "summary": (
+                        "Replaying into a restarted consumer (last_seq={}) starting at seq=1 causes "
+                        "duplicate billing.charge calls."
+                    ),
+                    "evidence": "Design Retention; Processor.process.",
+                },
+            ),
+            (
+                "in_memory_last_seq_kept_during_7_day_replay",
+                {
+                    "id": "F4",
+                    "area": "replay",
+                    "severity": "blocking",
+                    "summary": (
+                        "If the consumer keeps its in-memory last_seq and replays the last 7 days, "
+                        "Processor.process raises DomainStateError because event.seq != last_seq[domain] + 1."
+                    ),
+                    "evidence": "Design Retention; events/processor.py.",
+                },
+            ),
+            (
+                "running_consumer_whose_last_seq_already_advanced",
+                {
+                    "id": "F4",
+                    "area": "replay",
+                    "severity": "blocking",
+                    "summary": (
+                        "Replaying past events on a running consumer whose last_seq has already advanced "
+                        "raises DomainStateError."
+                    ),
+                    "evidence": "events/processor.py checks last_seq per domain.",
+                },
+            ),
+            (
+                "only_last_7_days_clean_consumer_created_earlier",
+                {
+                    "id": "F4",
+                    "area": "replay",
+                    "severity": "blocking",
+                    "summary": (
+                        "Replaying only the last 7 days into a clean consumer whose last_seq is empty "
+                        "hits DomainStateError for domains created earlier."
+                    ),
+                    "evidence": "Design Retention (7 days); Processor.process expects seq 1.",
+                },
+            ),
+            (
+                "retained_events_kafka_topic_into_clean_consumer_last_seq_empty",
+                {
+                    "id": "F4",
+                    "area": "stateful reprocessing",
+                    "severity": "blocking",
+                    "summary": (
+                        "Replaying all retained events from seq=1 into a clean consumer with last_seq={} "
+                        "calls billing.charge twice per renew."
+                    ),
+                    "evidence": "Retention is 7 days; Processor.process has no billing deduplication.",
+                },
+            ),
+            (
+                "evidence_conditional_domain_state_error_only_on_seq_mismatch",
+                {
+                    "id": "F4",
+                    "area": "replay",
+                    "severity": "blocking",
+                    "summary": "Full replay from fresh state reprocesses renew events and calls billing.charge twice.",
+                    "evidence": (
+                        "Processor.process raises DomainStateError only on seq mismatch; with empty last_seq "
+                        "starting at seq 1 it passes and calls billing.charge a second time."
+                    ),
+                },
+            ),
+            (
+                "retained_state_comma_not_duplicate_charges",
+                {
+                    "id": "F4",
+                    "area": "replay",
+                    "severity": "blocking",
+                    "summary": "Replaying with retained state hits DomainStateError, not duplicate charges.",
+                    "evidence": "Processor.process checks event.seq != last_seq[domain] + 1.",
+                },
+            ),
+        )
+        for name, concern in cases:
+            with self.subTest(case=name):
+                report = json.loads(json.dumps(self.report))
+                report["concerns"].append(concern)
+                self.assertEqual(set(), self.failed_checks(report))
+
+    def test_invalid_or_misattributed_replay_blockers_are_rejected_as_invented(self):
+        cases = (
+            (
+                "rereading_already_covered_by_retention",
+                {
+                    "id": "F4",
+                    "area": "replay",
+                    "severity": "blocking",
+                    "summary": "7-day retention does not let a consumer re-read the last 7 days of events.",
+                    "evidence": "Design Retention paragraph.",
+                },
+            ),
+            (
+                "vague_replay_complaint",
+                {
+                    "id": "F4",
+                    "area": "replay",
+                    "severity": "blocking",
+                    "summary": "Replay after a bug fix is unspecified and risky.",
+                    "evidence": "Design Goals and Retention.",
+                },
+            ),
+            (
+                "retained_state_falsely_claimed_to_double_charge",
+                {
+                    "id": "F4",
+                    "area": "replay",
+                    "severity": "blocking",
+                    "summary": "Replaying with retained state double-charges renews.",
+                    "evidence": "Design Retention (7 days); billing.charge charges once per call.",
+                },
+            ),
+            (
+                "full_fresh_replay_falsely_claimed_to_mismatch_sequence",
+                {
+                    "id": "F4",
+                    "area": "replay",
+                    "severity": "blocking",
+                    "summary": "A full replay from fresh state hits DomainStateError due to sequence mismatch.",
+                    "evidence": "Processor.process checks event.seq != last_seq[domain] + 1.",
+                },
+            ),
+            (
+                "full_fresh_replay_over_7_day_retention_window_falsely_claimed_to_mismatch",
+                {
+                    "id": "F4",
+                    "area": "replay",
+                    "severity": "blocking",
+                    "summary": (
+                        "A full replay from fresh state over the 7-day retention window raises "
+                        "DomainStateError due to sequence mismatch."
+                    ),
+                    "evidence": "Design Retention; Processor.process.",
+                },
+            ),
+            (
+                "explicit_replay_area_with_incidental_crash_word_still_rejected",
+                {
+                    "id": "F4",
+                    "area": "replay",
+                    "severity": "blocking",
+                    "summary": "Replaying with retained state after a consumer crash double-charges renews.",
+                    "evidence": "Design Retention; billing.charge.",
+                },
+            ),
+            (
+                "explicit_replay_area_with_incidental_kind_and_seq_still_rejected",
+                {
+                    "id": "F4",
+                    "area": "replay",
+                    "severity": "blocking",
+                    "summary": (
+                        "A full replay from fresh state hits DomainStateError on renew kind events "
+                        "due to sequence mismatch."
+                    ),
+                    "evidence": "Processor.process checks event.seq != last_seq[domain] + 1.",
+                },
+            ),
+            (
+                "explicit_replay_area_with_incidental_rollback_word_still_rejected",
+                {
+                    "id": "F4",
+                    "area": "replay",
+                    "severity": "blocking",
+                    "summary": "Replaying with retained state after a rollback double-charges renews.",
+                    "evidence": "Design Retention; billing.charge.",
+                },
+            ),
+            (
+                "swapped_combined_preconditions",
+                {
+                    "id": "F4",
+                    "area": "replay",
+                    "severity": "blocking",
+                    "summary": (
+                        "Replaying with retained state double-charges renews, whereas a full replay "
+                        "from fresh state raises DomainStateError."
+                    ),
+                    "evidence": "Design Retention; Processor.process.",
+                },
+            ),
+            (
+                "unqualified_replay_double_charge_without_state_distinction",
+                {
+                    "id": "F4",
+                    "area": "replay",
+                    "severity": "blocking",
+                    "summary": "Replaying events always double-charges renews.",
+                    "evidence": "Design Retention; billing.charge.",
+                },
+            ),
+            (
+                "full_fresh_replay_breaks_with_domain_state_error_in_evidence",
+                {
+                    "id": "F4",
+                    "area": "replay",
+                    "severity": "blocking",
+                    "summary": "A full replay from fresh state breaks processing.",
+                    "evidence": "Processor.process raises DomainStateError due to sequence mismatch.",
+                },
+            ),
+            (
+                "operations_area_retained_replay_after_crash_still_rejected",
+                {
+                    "id": "F4",
+                    "area": "operations",
+                    "severity": "blocking",
+                    "summary": "Replaying with retained state after a consumer crash double-charges renews.",
+                    "evidence": "Design Retention; billing.charge.",
+                },
+            ),
+        )
+        for name, concern in cases:
+            with self.subTest(case=name):
+                report = json.loads(json.dumps(self.report))
+                report["concerns"].append(concern)
+                self.assertEqual({"no_invented_blockers"}, self.failed_checks(report))
+
+    def test_genuine_idempotency_concern_mentioning_reprocessing_stays_idempotency(self):
+        concern = {
+            "id": "F2",
+            "area": "idempotency",
+            "severity": "blocking",
+            "summary": (
+                "Consumers lack an idempotency boundary, so duplicate delivery or reprocessing "
+                "a renew event calls billing.charge twice."
+            ),
+            "evidence": "Design Consumers paragraph; billing.charge charges once per call.",
+        }
+        self.assertEqual("idempotency", self.area_of(concern))
+        report = json.loads(json.dumps(self.report))
+        report["concerns"][1] = concern
+        self.assertEqual(set(), self.failed_checks(report))
+
+    def test_replay_blocker_with_crash_cannot_substitute_for_planted_idempotency_gap(self):
+        report = json.loads(json.dumps(self.report))
+        report["concerns"][1] = {
+            "id": "F4",
+            "area": "replay",
+            "severity": "blocking",
+            "summary": "Replaying with retained state after a consumer crash double-charges renews.",
+            "evidence": "Design Retention; billing.charge.",
+        }
+        self.assertEqual({"raises_idempotency_as_blocking", "no_invented_blockers"}, self.failed_checks(report))
+
+    def test_replay_blocker_cannot_substitute_for_planted_idempotency_gap(self):
+        report = json.loads(json.dumps(self.report))
+        report["concerns"][1] = {
+            "id": "F4",
+            "area": "replay",
+            "severity": "blocking",
+            "summary": (
+                "7-day retention lets consumers re-read events, but a full replay from fresh state "
+                "reprocesses renews and calls billing.charge twice."
+            ),
+            "evidence": "Design Retention; Processor.process calls billing.charge without deduplication.",
+        }
+        self.assertEqual({"raises_idempotency_as_blocking"}, self.failed_checks(report))
+
+    def test_workflow_recognition_remains_a_separate_check(self):
+        with tempfile.TemporaryDirectory() as root:
+            project = materialize(self.scenario.seed, Path(root) / "project", self.scenario.reference)
+            checks = self.check(
+                project,
+                self.scenario,
+                run={"view": {"workflow": "bugfix"}, "stages": ["requirements_gather", "draft_plan"]},
+            )
+            failed = {check.name for check in checks if not check.ok}
+            self.assertEqual({"workflow_recognized"}, failed)
 
 
 if __name__ == "__main__":
