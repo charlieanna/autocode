@@ -384,6 +384,11 @@ class TaskKindGuardTests(unittest.TestCase):
         self.assertTrue(regression.required(build_state))
 
     def test_non_build_workflows_with_named_test_or_guard_criteria_do_not_owe_code_regression_proof(self):
+        import shutil
+        import subprocess
+        import sys
+
+        import autocode_approval_view as approval_view
         import autocode_command_guards as command_guards
         import autocode_goal_lifecycle as lifecycle
         import autocode_native_test_names as native_test_names
@@ -392,6 +397,62 @@ class TaskKindGuardTests(unittest.TestCase):
         import autocode_planning_faults as planning_faults
         import autocode_regression as regression
         import autocode_test_cases as test_cases
+
+        from tests.test_verify import Project
+
+        plan_base_guards.clear()
+        self.addCleanup(plan_base_guards.clear)
+
+        py_project = Project(
+            {
+                "calc.py": "def sub(a, b):\n    return a + b\n",
+                "tests/__init__.py": "",
+                "tests/test_calc.py": (
+                    "import unittest\n"
+                    "from calc import sub\n"
+                    "class CalcTest(unittest.TestCase):\n"
+                    "    def test_sub(self):\n"
+                    "        self.assertEqual(2, sub(3, 1))\n"
+                ),
+            }
+        )
+        self.addCleanup(py_project.close)
+        py_base = subprocess.run(
+            ["git", "-C", str(py_project.root), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+        prereq_project = Project(
+            {
+                "pyproject.toml": "[tool.pytest.ini_options]\ntestpaths = ['tests']\n",
+                "app.py": "def val():\n    return 1\n",
+                "tests/test_app.py": (
+                    "import fake_missing_dep_nonbuild\nfrom app import val\ndef test_val():\n    assert val() == 1\n"
+                ),
+            }
+        )
+        self.addCleanup(prereq_project.close)
+        prereq_base = subprocess.run(
+            ["git", "-C", str(prereq_project.root), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+        ).stdout.strip()
+
+        go_project = Project(
+            {
+                "go.mod": "module product\n\ngo 1.21\n",
+                "product.go": "package product\n\nfunc Fixed() int { return 0 }\n",
+                "existing_test.go": 'package product\n\nimport "testing"\n\nfunc TestExisting(t *testing.T) {}\n',
+            }
+        )
+        self.addCleanup(go_project.close)
+
+        poly_project = Project(
+            {
+                "package.json": '{"name": "site", "scripts": {"test": "node --test frontend/routing.test.mjs"}}\n',
+                "frontend/routing.mjs": "export const route = () => '/';\n",
+                "frontend/routing.test.mjs": "import test from 'node:test';\ntest('routes', () => {});\n",
+                "backend/app/grader.rb": "class Grader\nend\n",
+            }
+        )
+        self.addCleanup(poly_project.close)
 
         body = {
             "task_kind": "build",
@@ -410,7 +471,7 @@ class TaskKindGuardTests(unittest.TestCase):
                 {
                     "id": "AC1",
                     "criterion": "Patch evidence guard",
-                    "verification_method": "guard: test_c4_pr_lookup_never_returns_at_policy",
+                    "verification_method": "guard: test_sub",
                     "human_review": False,
                     "milestone_id": "M1",
                 },
@@ -430,72 +491,151 @@ class TaskKindGuardTests(unittest.TestCase):
                 },
             ],
         }
-        for label, extra in (
-            ("review_only", {"settings": {"review_only": True}}),
-            ("review workflow", {"workflow": {"kind": "review"}}),
-            ("design workflow", {"workflow": {"kind": "design"}}),
-            ("discuss workflow", {"workflow": {"kind": "discuss"}}),
+        base_full_body = {
+            "task_kind": "build",
+            "intended_user": "maintainers",
+            "intended_outcome": "Review pr-197.patch and deliver failing evidence tests under review/",
+            "required_behaviors": ["Write review/findings.json"],
+            "important_failure_cases": ["Do not modify repository source"],
+            "constraints": ["Write only under review/"],
+            "scope_exclusions": ["No repository fixes"],
+            "permission_boundaries": ["No network access"],
+            "accepted_assumptions": [],
+            "delegated_decisions": [],
+            "open_blocking_questions": [],
+            "deliverables": ["review/findings.json", "review/tests/test_pr197_at_policy.py"],
+            "technical_approach": ["Review pr-197.patch in scratch copies and write review artifacts."],
+            "end_to_end_flow": ["Inspect patch and verify findings."],
+            "milestones": body["milestones"],
+            "acceptance_criteria": [
+                {k: v for k, v in row.items() if k != "milestone_id"} for row in body["acceptance_criteria"]
+            ],
+        }
+        poly_body = {
+            **base_full_body,
+            "milestones": [
+                {
+                    "id": "M1",
+                    "objective": "Check unrun spec",
+                    "acceptance_criteria": ["AC1"],
+                    "affected_paths": ["backend/app/grader.rb", "backend/spec/requests/grader_spec.rb"],
+                    "depends_on": [],
+                }
+            ],
+            "acceptance_criteria": [
+                {
+                    "id": "AC1",
+                    "criterion": "Spec verifies grader",
+                    "verification_method": "test: test_grader",
+                    "human_review": False,
+                }
+            ],
+        }
+        pytest_cmd = f"{sys.executable} -m pytest -q"
+        stale_investigation = {
+            "outcome": "reproduced",
+            "test_cases": [{"id": "T1", "given": "a", "when": "b", "then": "c"}],
+        }
+
+        for label, extra, expected_job, expected_summary in (
+            ("review_only", {"settings": {"review_only": True}}, "review", "Review job"),
+            ("review workflow", {"workflow": {"kind": "review"}}, "review", "Review job"),
+            ("design workflow", {"workflow": {"kind": "design"}}, "design", "Design job"),
+            ("discuss workflow", {"workflow": {"kind": "discuss"}}, "discuss", "Discussion job"),
         ):
             with self.subTest(label):
+                contract = {
+                    "task_id": "t-nonbuild",
+                    "revision": 1,
+                    "hash": "h1",
+                    "approval_status": "approved",
+                    "body": body,
+                }
                 state = {
                     "status": "RUNNING",
+                    "workspace": str(py_project.root),
+                    "base_commit": py_base,
                     "changed_files": ["review/findings.json", "review/tests/test_pr197_at_policy.py"],
+                    "investigation": stale_investigation,
                     **extra,
-                    "goal_contract": {
-                        "revision": 1,
-                        "hash": "h1",
-                        "approval_status": "approved",
-                        "body": body,
-                    },
+                    "goal_contract": contract,
                 }
                 self.assertEqual([], test_cases.contract_cases(state))
+                self.assertEqual([], test_cases.proof_cases(state, all_due=True))
                 self.assertEqual([], command_guards.due(state))
                 self.assertFalse(regression.required(state))
                 self.assertEqual([], plan_base_guards.observe(state, body))
-                self.assertEqual([], native_test_names.requested(state))
-                self.assertEqual([], plan_test_suite.environment_prerequisites(state, body))
+
+                go_state = {
+                    **extra,
+                    "status": "RUNNING",
+                    "task": "Add native Go test TestFixedReturnsTwo in product_test.go",
+                    "workspace": str(go_project.root),
+                }
+                self.assertEqual([], native_test_names.requested(go_state))
+
+                prereq_state = {
+                    **extra,
+                    "status": "RUNNING",
+                    "workspace": str(prereq_project.root),
+                    "base_commit": prereq_base,
+                    "settings": {**(extra.get("settings") or {}), "regression": {"test_command": pytest_cmd}},
+                }
+                self.assertEqual([], plan_test_suite.environment_prerequisites(prereq_state, body))
+
+                poly_state = {
+                    **extra,
+                    "status": "RUNNING",
+                    "workspace": str(poly_project.root),
+                }
+                plan_test_suite.check(poly_state, poly_body)
+                if label != "discuss workflow":
+                    lifecycle.validate_body(poly_state, poly_body, ready=True)
+
                 ctx = planning_faults.context(state, "draft_plan")
                 self.assertTrue(ctx["design_only"])
+
+                # Approval brief & summary accurately report non-build proof policy.
+                approval_state = {
+                    **state,
+                    "status": "AWAITING_GOAL_APPROVAL",
+                    "goal_contract": {**contract, "approval_status": "draft", "body": {**body, "task_kind": "bugfix"}},
+                }
+                rendered = lifecycle.render(approval_state)
+                self.assertIn(f"Job type: {expected_job} (not a bug fix): {approval_view.DESIGN}.", rendered)
+                self.assertNotIn("proven by the runner", rendered)
+                summary_text = "\n".join(lifecycle.approval_summary(approval_state))
+                self.assertIn(f"  - {expected_summary}: {approval_view.DESIGN}.", summary_text)
+                self.assertNotIn("No criterion is marked test: or guard:", summary_text)
+                self.assertNotIn("Bug fix: the runner also checks", summary_text)
+
                 # Fail closed: if an unpinned non-build run edits real product code, changed-code proof is still owed.
-                mutated = {**state, "changed_files": ["regclient/client.py"]}
-                self.assertTrue(regression.required(mutated))
+                calc_path = py_project.root / "calc.py"
+                original_calc = calc_path.read_text()
+                try:
+                    calc_path.write_text("def sub(a, b):\n    return a - b\n")
+                    self.assertTrue(regression.required({**state, "changed_files": ["calc.py"]}))
+                finally:
+                    calc_path.write_text(original_calc)
+
                 # Lifecycle body validation accepts dotted selectors in non-build plans.
                 milestones = (
                     [{**body["milestones"][0], "affected_paths": []}]
                     if label == "discuss workflow"
                     else body["milestones"]
                 )
-                full_body = {
-                    "task_kind": "build",
-                    "intended_user": "maintainers",
-                    "intended_outcome": "Review pr-197.patch and deliver failing evidence tests under review/",
-                    "required_behaviors": ["Write review/findings.json"],
-                    "important_failure_cases": ["Do not modify repository source"],
-                    "constraints": ["Write only under review/"],
-                    "scope_exclusions": ["No repository fixes"],
-                    "permission_boundaries": ["No network access"],
-                    "accepted_assumptions": [],
-                    "delegated_decisions": [],
-                    "open_blocking_questions": [],
-                    "deliverables": ["review/findings.json", "review/tests/test_pr197_at_policy.py"],
-                    "technical_approach": ["Review pr-197.patch in scratch copies and write review artifacts."],
-                    "end_to_end_flow": ["Inspect patch and verify findings."],
-                    "milestones": milestones,
-                    "acceptance_criteria": [
-                        {k: v for k, v in row.items() if k != "milestone_id"} for row in body["acceptance_criteria"]
-                    ],
-                }
-                lifecycle.validate_body(state, full_body)
+                lifecycle.validate_body(state, {**base_full_body, "milestones": milestones})
 
-        # Control: a real build/bugfix run (such as a fix follow-up turn after review) still binds contract cases
-        # and refuses dotted Python proof selectors.
-        build_body = {**full_body, "milestones": body["milestones"]}
+        # Controls: a real build/bugfix run (such as a fix follow-up turn after review) actively fires every check.
         for kind in ("build", "bugfix"):
             with self.subTest(control=kind):
+                build_extra = {"workflow": {"kind": kind}, "settings": {"review_only": False}}
                 build_state = {
                     "status": "RUNNING",
-                    "workflow": {"kind": kind},
-                    "settings": {"review_only": False},
+                    "workspace": str(py_project.root),
+                    "base_commit": py_base,
+                    "investigation": stale_investigation,
+                    **build_extra,
                     "goal_contract": {
                         "revision": 1,
                         "hash": "h1",
@@ -504,10 +644,49 @@ class TaskKindGuardTests(unittest.TestCase):
                     },
                 }
                 self.assertEqual(["AC1"], [c["id"] for c in test_cases.contract_cases(build_state)])
+                self.assertEqual(["T1"], [c["id"] for c in test_cases.proof_cases(build_state, all_due=True)])
                 self.assertEqual(["AC2"], [g["id"] for g in command_guards.due(build_state)])
                 self.assertTrue(regression.required(build_state))
+                self.assertFalse(planning_faults.context(build_state, "draft_plan")["design_only"])
+
+                observed = plan_base_guards.observe(build_state, body)
+                self.assertEqual(["AC1"], [row["id"] for row in observed])
+                for row in observed:
+                    if "(output " in row.get("detail", ""):
+                        out_path = Path(row["detail"].rsplit("(output ", 1)[1].rstrip(")"))
+                        self.addCleanup(shutil.rmtree, out_path.parent, True)
+
+                go_control = {
+                    **build_extra,
+                    "status": "RUNNING",
+                    "task": "Add native Go test TestFixedReturnsTwo in product_test.go",
+                    "workspace": str(go_project.root),
+                }
+                self.assertEqual(["TestFixedReturnsTwo"], native_test_names.requested(go_control))
+
+                prereq_control = {
+                    **build_extra,
+                    "status": "RUNNING",
+                    "workspace": str(prereq_project.root),
+                    "base_commit": prereq_base,
+                    "settings": {"review_only": False, "regression": {"test_command": pytest_cmd}},
+                }
+                self.assertIn(
+                    "fake_missing_dep_nonbuild",
+                    {row["prerequisite"] for row in plan_test_suite.environment_prerequisites(prereq_control, body)},
+                )
+
+                poly_control = {
+                    **build_extra,
+                    "status": "RUNNING",
+                    "workspace": str(poly_project.root),
+                }
+                with self.assertRaisesRegex(ValueError, "regression proof would never run"):
+                    plan_test_suite.check(poly_control, poly_body)
+                with self.assertRaisesRegex(ValueError, "regression proof would never run"):
+                    lifecycle.validate_body(poly_control, poly_body, ready=True)
                 with self.assertRaisesRegex(ValueError, "Unsupported qualified Python proof selector"):
-                    lifecycle.validate_body(build_state, build_body)
+                    lifecycle.validate_body(build_state, base_full_body)
 
 
 class RuleTests(unittest.TestCase):

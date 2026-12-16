@@ -426,6 +426,8 @@ def proof_cases(state: RunState, *, all_due: bool = False) -> list[dict]:
     diagnosis, else the plan's ``contract_cases``. The plan approval summary (autocode_approval_view) states
     the same cases with ``all_due``. Explicit approved test names can scope diagnosis cases to a checkpoint;
     incomplete mappings preserve the full requirement."""
+    if non_build(state):
+        return []
     cases = diagnosis_cases(state)
     if not cases:
         return contract_cases(state, all_due=all_due)

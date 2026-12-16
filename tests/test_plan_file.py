@@ -247,6 +247,7 @@ class PlanFileTests(unittest.TestCase):
         self.assertIn("Job type: design", shown)
         self.assertNotIn("Job type: build", shown)
 
+        import autocode_approval_view as approval_view
         import autocode_goal_lifecycle as lifecycle
         import goal_fixtures
 
@@ -260,7 +261,8 @@ class PlanFileTests(unittest.TestCase):
                     "goal_contract": fixture_contract,
                 }
             )
-            self.assertIn(f"Job type: {kind} (not a bug fix).", rendered_brief)
+            self.assertIn(f"Job type: {kind} (not a bug fix): {approval_view.DESIGN}.", rendered_brief)
+            self.assertNotIn("proven by the runner", rendered_brief)
         self.assertIn(
             "Job type: design",
             plan_file.review_markdown({"intended_outcome": "Write design doc"}, workflow="design"),
