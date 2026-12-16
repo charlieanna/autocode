@@ -1,0 +1,8 @@
+{
+  "edges": [
+    [
+      "link-service",
+      "analytics-service"
+    ]
+  ]
+}

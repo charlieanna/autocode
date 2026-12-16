@@ -1,0 +1,14 @@
+{
+  "edges": [
+    [
+      "analytics-service",
+      "link-service"
+    ],
+    [
+      "analytics-service",
+      "ghost",
+      "extra"
+    ],
+    "junk"
+  ]
+}
