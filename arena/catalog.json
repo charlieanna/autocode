@@ -219,6 +219,28 @@
       ]
     },
     {
+      "id": "go-http2-hung-reset-health-v2",
+      "project": "Go x/net/http2",
+      "repository": "https://github.com/golang/net.git",
+      "source": "https://github.com/golang/go/issues/59690",
+      "base_commit": "e883daec587fecbebb6434e53c153335e8bdeaef",
+      "reference_commit": "f35fec92ec9213ee211cf45f451a5970386f7978",
+      "split": "regression",
+      "checks": [
+        "reset_capacity_accounting",
+        "strict_gate_ack_epoch",
+        "pool_reservation_accounting",
+        "healthy_cancel_reuse",
+        "dead_pool_replacement",
+        "single_use_preservation"
+      ],
+      "issue_ref": "golang/go#59690",
+      "tier": "hard",
+      "production_modules_changed": 1,
+      "fixture_case": "go-http2-hung-reset-health",
+      "successor_of": "go-http2-hung-reset-health"
+    },
+    {
       "id": "more-itertools-subfactorial",
       "project": "More Itertools",
       "repository": "https://github.com/more-itertools/more-itertools.git",

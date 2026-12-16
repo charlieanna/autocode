@@ -4,8 +4,9 @@ The [catalog](catalog.json) contains eight original pinned open-source bug cases
 starter Python cases and five hard cases across Python, TypeScript and Go. Ten
 `kinds` cases add one feature and one refactor in each of Python, JavaScript, Go,
 Rust and Java.
-It also declares a separate corrected TypeScript successor. Original case
-definitions and results remain independent of that successor.
+It also declares separate versioned successors (`typescript-dependent-destructuring-baselines-v2`
+and `go-http2-hung-reset-health-v2`). Original case definitions and results remain
+independent of those successors.
 
 ## Starter cases
 
@@ -105,6 +106,17 @@ Prepare it in a fresh directory after the TypeScript setup in the Arena guide:
 
 No qualification result is asserted by this declaration. Retain original attempts
 and report successor attempts under their separate case ID and cohort.
+
+## Clarified Go HTTP/2 declaration
+
+`go-http2-hung-reset-health-v2` retains the original upstream commits, oracle and
+all six behavioral checks via `fixture_case`. Its brief states explicitly what the
+original brief left implicit: cancellations occurring while a health probe PING is
+already in flight share that single probe epoch and release all accumulated reset
+capacity together on the first matching PING acknowledgment without requiring a
+follow-up PING. Original `go-http2-hung-reset-health` definitions and recorded
+results remain untouched; see
+[`docs/bugs/2026-12-16-go-sympy-benchmark-assumptions.md`](../docs/bugs/2026-12-16-go-sympy-benchmark-assumptions.md).
 
 ## Planned reliability protocol
 
