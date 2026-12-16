@@ -1104,6 +1104,102 @@ class SourceBindingTests(unittest.TestCase):
                 self.assertEqual(source_binding.UNOBSERVED, result["status"], result)
                 self.assertIn("import", result["reason"])
 
+    def test_python_directory_node_id_and_discover_selectors_scope_observation(self):
+        # Live django-filteredrelation-join-lifecycle (2026-12-16): `pytest tests/filtered_relation tests/queries`
+        # fell through to scanning all 3,134 repo test files and timed out at 90s because _python_targets did not
+        # recognize directory selectors (or pytest :: node IDs or unittest discover -s directories).
+        import autocode_source_probe as probe
+
+        self.write(
+            self.tree,
+            {
+                "app.py": "VALUE = 1\n",
+                "tests/__init__.py": "",
+                "tests/filtered_relation/__init__.py": "",
+                "tests/filtered_relation/tests.py": "from app import VALUE\ndef test_fr():\n    assert VALUE == 1\n",
+                "tests/queries/__init__.py": "",
+                "tests/queries/test_q.py": "from app import VALUE\ndef test_q():\n    assert VALUE == 1\n",
+                "tests/unrelated/test_other.py": "import importlib\ndef test_other():\n    assert True\n",
+                "tests/empty/.keep": "",
+                "tests/ignored/test_skip.py": "import importlib\ndef test_skip():\n    assert True\n",
+            },
+        )
+        # 1. Directory selectors observe only tests under those directories (and resolve nested package names).
+        dir_targets = probe._python_targets(
+            ["-q", "-o", "python_files=test*.py", "tests/filtered_relation", "tests/queries"],
+            "pytest",
+            self.tree,
+        )
+        self.assertEqual(
+            [
+                ("tests.filtered_relation.tests", (self.tree / "tests/filtered_relation/tests.py").resolve()),
+                ("tests.queries.test_q", (self.tree / "tests/queries/test_q.py").resolve()),
+            ],
+            dir_targets,
+        )
+        dir_result = self.probe(
+            "pytest",
+            f"{sys.executable} -m pytest -q tests/filtered_relation tests/queries",
+        )
+        self.assertEqual("established", dir_result["status"], dir_result)
+        observed_tests = {row["path"] for row in dir_result["observations"] if row.get("kind") == "python_test"}
+        self.assertEqual(
+            {
+                str((self.tree / "tests/filtered_relation/tests.py").resolve()),
+                str((self.tree / "tests/queries/test_q.py").resolve()),
+            },
+            observed_tests,
+        )
+
+        # 2. Mixed file + directory selectors keep both instead of dropping the directory.
+        mixed = probe._python_targets(
+            ["tests/filtered_relation/tests.py", "tests/queries"],
+            "pytest",
+            self.tree,
+        )
+        self.assertEqual(dir_targets, mixed)
+
+        # 3. Pytest :: node ID selector maps to its test file instead of scanning the whole repository.
+        node_id = probe._python_targets(
+            ["tests/queries/test_q.py::TestQ::test_q[a/b]"],
+            "pytest",
+            self.tree,
+        )
+        self.assertEqual([("tests.queries.test_q", (self.tree / "tests/queries/test_q.py").resolve())], node_id)
+
+        # 4. Empty directory selector returns [] rather than falling back to the whole repo.
+        self.assertEqual([], probe._python_targets(["tests/empty"], "pytest", self.tree))
+
+        # 5. Directory --ignore excludes files under the ignored directory.
+        without_ignored = probe._python_targets(
+            ["--ignore", "tests/ignored", "tests/queries", "tests/ignored"],
+            "pytest",
+            self.tree,
+        )
+        self.assertEqual([("tests.queries.test_q", (self.tree / "tests/queries/test_q.py").resolve())], without_ignored)
+
+        # 6. unittest discover -s / --start-directory scopes observation to the start directory.
+        for discover_args in (
+            ["discover", "-s", "tests/queries", "-t", "."],
+            ["discover", "--start-directory=tests/queries", "-t", "."],
+            ["discover", "tests/queries"],
+        ):
+            with self.subTest(discover=discover_args):
+                self.assertEqual(
+                    [("tests.queries.test_q", (self.tree / "tests/queries/test_q.py").resolve())],
+                    probe._python_targets(discover_args, "unittest", self.tree),
+                )
+
+        # 7. Fail-closed: an escape inside a selected directory or an outside directory selector is still held.
+        self.write(
+            self.workspace,
+            {"escape/test_live.py": "def test_live():\n    assert True\n"},
+        )
+        outside_rel = os.path.relpath(self.workspace / "escape", self.tree)
+        escaped = self.probe("pytest", f"{sys.executable} -m pytest -q {outside_rel}")
+        self.assertEqual("unverified", escaped["status"], escaped)
+        self.assertIn("live workspace", escaped["reason"])
+
     @unittest.skipUnless(shutil.which("node"), "Node is not installed")
     def test_node_relative_import_resolves_from_the_importing_file(self):
         # import.meta.resolve ignores its parent URL in the observer's -e module: a nested

@@ -594,9 +594,32 @@ def _module_name(path, root):
 
 
 def _python_targets(words, kind, root, *, script=False):
-    values = [] if script else _selectors(words, PYTHON_VALUE_OPTIONS, stop=("--",))
+    root = Path(root).resolve()
+    value_options = PYTHON_VALUE_OPTIONS | ({"-s"} if kind == "unittest" else set())
+    values = [] if script else _selectors(words, value_options, stop=("--",))
+    discover_start = None
     if kind == "unittest" and values[:1] == ["discover"]:
+        discover_args = values[1:]
         values = []
+        index = 0
+        while index < len(words):
+            word = words[index]
+            if word == "--":
+                break
+            if word in ("-s", "--start-directory") and index + 1 < len(words):
+                discover_start = (root / words[index + 1]).resolve()
+                index += 2
+                continue
+            if word.startswith(("-s=", "--start-directory=")):
+                discover_start = (root / word.split("=", 1)[1]).resolve()
+                index += 1
+                continue
+            if word in value_options:
+                index += 2
+                continue
+            index += 1
+        if discover_start is None and discover_args:
+            discover_start = (root / discover_args[0]).resolve()
     ignored = set()
     index = 0
     while index < len(words):
@@ -610,29 +633,66 @@ def _python_targets(words, kind, root, *, script=False):
         index += 1
     targets = []
 
+    def is_ignored(path):
+        if not ignored or not path.is_relative_to(root):
+            return False
+        relative = path.relative_to(root).as_posix()
+        return relative in ignored or any(
+            (prefix := item.strip("/")) and relative.startswith(prefix + "/") for item in ignored
+        )
+
     def importable_name(path):
         # A file inside an __init__ chain imports by its dotted path from the root; below one,
         # the runner imports it as a top-level module from its own directory (pytest, unittest).
+        if not path.is_relative_to(root):
+            return path.stem
         relative = path.relative_to(root)
-        parents = [root / part for part in relative.parts[:-1]]
-        if all((parent / "__init__.py").is_file() for parent in parents):
+        parents = [root]
+        for part in relative.parts[:-1]:
+            parents.append(parents[-1] / part)
+        if all((parent / "__init__.py").is_file() for parent in parents[1:]):
             return _module_name(path, root)
         return path.stem
 
+    def collect_directory(directory):
+        return [
+            (importable_name(member), member)
+            for member in sorted(
+                path.resolve()
+                for path in directory.rglob("*.py")
+                if python_tests.TEST_MODULE.match(path.name) and not is_ignored(path.resolve())
+            )
+        ]
+
+    matched_directory = False
     for value in values:
-        path = (root / value).resolve()
+        selector = value.partition("::")[0] if kind == "pytest" and "::" in value else value
+        if not selector:
+            continue
+        if any(char in selector for char in "*?["):
+            for entry in sorted(root.glob(selector)):
+                resolved = entry.resolve()
+                if resolved.suffix == ".py" and resolved.is_file() and not is_ignored(resolved):
+                    targets.append((importable_name(resolved), resolved))
+                elif resolved.is_dir():
+                    matched_directory = True
+                    targets.extend(collect_directory(resolved))
+            continue
+        path = (root / selector).resolve()
         if path.suffix == ".py" and path.is_file():
-            targets.append((importable_name(path), path))
+            if not is_ignored(path):
+                targets.append((importable_name(path), path))
+        elif path.is_dir():
+            matched_directory = True
+            targets.extend(collect_directory(path))
         elif re.match(r"^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$", value):
             targets.append((value, None))
-    if targets:
-        return targets
-    files = sorted(
-        path.resolve()
-        for path in root.rglob("*.py")
-        if python_tests.TEST_MODULE.match(path.name) and path.relative_to(root).as_posix() not in ignored
-    )
-    return [(importable_name(path), path) for path in files]
+    if targets or matched_directory:
+        return list(dict.fromkeys(targets))
+    start = discover_start if discover_start is not None else root
+    if not start.is_dir():
+        return []
+    return collect_directory(start)
 
 
 def _python_file_root(node, filename):
@@ -762,8 +822,9 @@ def _python_import_paths(parsed, filename):
         if prelude and _stdlib_only(statement):
             continue
         prelude = False
+    nodes = list(ast.walk(parsed))
     sys_aliases = {"sys"}
-    for node in ast.walk(parsed):
+    for node in nodes:
         if isinstance(node, ast.Import):
             sys_aliases.update(alias.asname or alias.name for alias in node.names if alias.name == "sys")
             if any(alias.name.partition(".")[0] in {"builtins", "importlib"} for alias in node.names):
@@ -773,9 +834,12 @@ def _python_import_paths(parsed, filename):
                 raise ValueError("Python dynamic source resolution or import machinery mutation is not observed")
             if node.module == "sys" and any(alias.name in {"path", "modules"} for alias in node.names):
                 raise ValueError("Python dynamic source resolution or import machinery mutation is not observed")
-    for node in ast.walk(parsed):
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Name) and node.value.id in sys_aliases:
-            sys_aliases.update(target.id for target in node.targets if isinstance(target, ast.Name))
+    assigns = []
+    for node in nodes:
+        if isinstance(node, ast.Assign):
+            assigns.append(node)
+            if isinstance(node.value, ast.Name) and node.value.id in sys_aliases:
+                sys_aliases.update(target.id for target in node.targets if isinstance(target, ast.Name))
         elif (
             isinstance(node, ast.AnnAssign)
             and isinstance(node.value, ast.Name)
@@ -783,8 +847,6 @@ def _python_import_paths(parsed, filename):
             and isinstance(node.target, ast.Name)
         ):
             sys_aliases.add(node.target.id)
-
-    for node in ast.walk(parsed):
         if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete)):
             targets = (
                 node.targets
@@ -805,8 +867,8 @@ def _python_import_paths(parsed, filename):
     changed = True
     while changed:
         changed = False
-        for node in ast.walk(parsed):
-            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Name) and node.value.id in computed_aliases:
+        for node in assigns:
+            if isinstance(node.value, ast.Name) and node.value.id in computed_aliases:
                 for target in node.targets:
                     if isinstance(target, ast.Name) and target.id not in computed_aliases:
                         computed_aliases.add(target.id)
@@ -823,7 +885,7 @@ def _python_import_paths(parsed, filename):
         "spec_from_file_location",
         "addsitedir",
     }
-    for node in ast.walk(parsed):
+    for node in nodes:
         if isinstance(node, ast.Name) and node.id in {"__import__", "__builtins__"}:
             raise ValueError("Python dynamic source resolution or import machinery mutation is not observed")
         if isinstance(node, ast.Attribute):
@@ -861,7 +923,7 @@ def _python_import_paths(parsed, filename):
             raise ValueError("Python dynamic source resolution or import machinery mutation is not observed")
     if mutations:
         protected = {"sys", "Path", "str", "__file__"}
-        for node in ast.walk(parsed):
+        for node in nodes:
             if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)) and node.id in protected:
                 raise ValueError(f"import bootstrap name is reassigned: {node.id}")
             if isinstance(node, ast.Assign) and isinstance(node.value, ast.Name) and node.value.id in sys_aliases:
@@ -1510,7 +1572,7 @@ def _python(request):
         target_paths = {path.resolve() for _name, path in targets if path is not None}
         for name, path in targets:
             context = path
-            scoped = (("insert", 0, path.parent),) if path is not None else ()
+            scoped = (("insert", 0, path.parent),) if path is not None and "." not in name else ()
             if path is not None:
                 observe_file(path, "test")
             elif "." in name:
