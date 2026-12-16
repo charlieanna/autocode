@@ -20,3 +20,10 @@ class WordFrequencyTests(unittest.TestCase):
 
     def test_limit(self):
         self.assertEqual(json.loads(self.invoke("red red blue", "--limit", "1").stdout), [{"word": "red", "count": 2}])
+
+    def test_nonpositive_limit_rejected(self):
+        for limit in ("0", "-1"):
+            with self.subTest(limit=limit):
+                p = self.invoke("red blue", "--limit", limit)
+                self.assertEqual((p.returncode, p.stdout), (2, ""))
+                self.assertTrue(p.stderr)

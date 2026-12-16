@@ -23,3 +23,13 @@ class RecordQueryTests(unittest.TestCase):
 
     def test_descending(self):
         self.assertEqual([r["score"] for r in query([{"score": 1}, {"score": 3}], descending=True)], [3, 1])
+
+    def test_zero_limit_and_invalid_parameters(self):
+        rows = [{"id": "a", "score": 1}]
+        self.assertEqual(query(rows, limit=0), [])
+        with self.assertRaises(ValueError):
+            query(rows, sort_by="unknown")
+        with self.assertRaises(ValueError):
+            query(rows, offset=-1)
+        with self.assertRaises(ValueError):
+            query(rows, limit=-1)
