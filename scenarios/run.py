@@ -185,8 +185,51 @@ def evidence_directory(root: Path, label: str) -> tuple[str, Path]:
 
 def interrupted_result(out, result, driver, started, error):
     """Retain a cutoff without grading or starting any further invocation."""
+    attempt = attempts.read(Path(out) / "attempt.json") or {}
+    last_view = getattr(driver, "last_view", None)
+    if not isinstance(last_view, dict):
+        last_view = {}
+    run_dir = getattr(driver, "run_dir", None)
+    run_dir_str = (
+        str(run_dir)
+        if isinstance(run_dir, (str, Path)) and str(run_dir)
+        else attempt.get("run_dir")
+        if isinstance(attempt.get("run_dir"), str)
+        else last_view.get("run_dir")
+        if isinstance(last_view.get("run_dir"), str)
+        else None
+    )
+    runner_status = (
+        last_view.get("status")
+        if isinstance(last_view.get("status"), str)
+        else attempt.get("runner_status")
+        if isinstance(attempt.get("runner_status"), str)
+        else None
+    )
+    usage_snapshot = (
+        attempt.get("usage_snapshot")
+        if isinstance(attempt.get("usage_snapshot"), dict)
+        else attempts.totals(last_view["usage"])
+        if isinstance(last_view.get("usage"), dict)
+        else None
+    )
+    cost_snapshot = (
+        attempt.get("cost_snapshot")
+        if isinstance(attempt.get("cost_snapshot"), dict)
+        else last_view.get("cost")
+        if isinstance(last_view.get("cost"), dict)
+        else None
+    )
+    marks = getattr(driver, "turn_marks", None)
+    turn = len(marks) + 1 if isinstance(marks, list) else 1
+    reason = getattr(error, "reason", None)
+    cleanup_errors = getattr(error, "cleanup_errors", None)
     result.update(
         harness_error=str(error),
+        interruption_reason=reason if isinstance(reason, str) else None,
+        cleanup_errors=list(cleanup_errors) if isinstance(cleanup_errors, list) else [],
+        run_dir=run_dir_str,
+        turn=turn,
         diagnosis=None,
         oracle_passed=None,
         usage_status="unknown",
@@ -198,6 +241,12 @@ def interrupted_result(out, result, driver, started, error):
         rejected_model_calls=None,
         metrics={"model_seconds": None, "model_stages": None, "report_repairs": None, "tokens": None},
     )
+    if runner_status is not None:
+        result["runner_status"] = runner_status
+    if usage_snapshot is not None:
+        result["usage_snapshot"] = usage_snapshot
+    if cost_snapshot is not None:
+        result["cost_snapshot"] = cost_snapshot
     return finish(out, result, verdict.INTERRUPTED_UNGRADED, str(error))
 
 

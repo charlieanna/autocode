@@ -192,33 +192,99 @@ def _free_lock(path):
             util.unlock_file(stream.fileno())
 
 
-def _worker_ownership(state: RunState, run_dir):
+def workers_state(state: RunState, run_dir):
     """Distinguish positively live workers from absent or uninspectable ownership."""
-    records = []
-    for record in (state.get("active_stage"), state.get("active_runner_check")):
-        if record:
-            records.append(record)
-    for record in (state.get("orchestration_batch") or {}).get("workers", []):
-        if record.get("pid") or record.get("processes") or record.get("supervision"):
-            records.append(record)
-    uncertain = False
-    for record in records:
-        observed = processes.recorded_worker_state(record)
-        if observed.get("checked") is True and observed.get("alive") is True:
-            return "busy", "Birth-bound provider workers are still alive"
-        if observed.get("checked") is not True or observed.get("alive") is not False:
-            uncertain = True
-    marker = _read_json(Path(run_dir) / "active-processes.json", max_bytes=MAX_PROCESS_MARKER_BYTES)
-    if marker is not _MISSING:
-        if not isinstance(marker, dict) or not isinstance(marker.get("processes"), list) or not marker["processes"]:
-            uncertain = True
-        else:
-            observed = processes.recorded_worker_state({"processes": marker["processes"]})
+    invalid = {"kind": "unknown", "reason": "Provider ownership metadata is invalid", "checked_workers": False}
+    try:
+        entries = []
+        for record in (state.get("active_stage"), state.get("active_runner_check")):
+            if record:
+                if not isinstance(record, dict):
+                    return invalid
+                entries.append(record)
+        batch = state.get("orchestration_batch")
+        if batch is not None:
+            if not isinstance(batch, dict) or not isinstance(batch.get("workers", []), list):
+                return invalid
+            for record in batch.get("workers", []):
+                if not isinstance(record, dict):
+                    return invalid
+                if record.get("pid") or record.get("processes") or record.get("supervision"):
+                    entries.append(record)
+        receipt_states = []
+        for record in list(entries):
+            meta = record.get("supervision")
+            if isinstance(meta, dict) and "receipt" in meta:
+                rec_obs = supervision.receipt_state(meta)["processes"]
+                if rec_obs is not None:
+                    receipt_states.append(rec_obs)
+        uncertain = False
+        if run_dir is not None:
+            marker = _read_json(Path(run_dir) / "active-processes.json", max_bytes=MAX_PROCESS_MARKER_BYTES)
+            if marker is not _MISSING:
+                if (
+                    not isinstance(marker, dict)
+                    or not isinstance(marker.get("processes"), list)
+                    or not marker["processes"]
+                ):
+                    uncertain = True
+                else:
+                    entries.append({"processes": marker["processes"]})
+        checked_workers = False
+        observations = [
+            (processes.recorded_worker_state(record), processes.has_recorded_workers(record)) for record in entries
+        ] + [(obs, True) for obs in receipt_states]
+        for observed, counts_as_worker in observations:
             if observed.get("checked") is True and observed.get("alive") is True:
-                return "busy", "Birth-bound provider workers are still alive"
+                return {
+                    "kind": "busy",
+                    "reason": "Birth-bound provider workers are still alive",
+                    "checked_workers": True,
+                }
             if observed.get("checked") is not True or observed.get("alive") is not False:
                 uncertain = True
-    return ("unknown", "Provider ownership cannot be verified absent") if uncertain else ("absent", None)
+            elif counts_as_worker:
+                checked_workers = True
+        if uncertain:
+            return {
+                "kind": "unknown",
+                "reason": "Provider ownership cannot be verified absent",
+                "checked_workers": False,
+            }
+        return {"kind": "absent", "reason": None, "checked_workers": checked_workers}
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, OverflowError, processes.ProcessError) as error:
+        return {
+            "kind": "unknown",
+            "reason": f"Provider ownership could not be inspected: {error}",
+            "checked_workers": False,
+        }
+
+
+def clear_dead_worker_marker(run_dir) -> bool:
+    """Remove stale active-processes.json only when every recorded process is freshly confirmed dead."""
+    if run_dir is None:
+        return False
+    path = Path(run_dir) / "active-processes.json"
+    try:
+        marker = _read_json(path, max_bytes=MAX_PROCESS_MARKER_BYTES)
+    except (OSError, ValueError, TypeError):
+        return False
+    if marker is _MISSING or not isinstance(marker, dict):
+        return False
+    rows = marker.get("processes")
+    if not isinstance(rows, list) or not rows:
+        return False
+    observed = processes.recorded_worker_state({"processes": rows})
+    if observed.get("checked") is not True or observed.get("alive") is not False:
+        return False
+    path.unlink(missing_ok=True)
+    return True
+
+
+def _worker_ownership(state: RunState, run_dir):
+    """Distinguish positively live workers from absent or uninspectable ownership."""
+    observed = workers_state(state, run_dir)
+    return observed["kind"], observed["reason"]
 
 
 def _completed_stage(state: RunState, run_dir):

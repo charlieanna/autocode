@@ -116,6 +116,17 @@ class UserAnswerRequired(DriveError):
 class InterruptedDrive(DriveError):
     """The CLI was interrupted; its delivery and remaining usage are ungraded."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str | None = None,
+        cleanup_errors: list[str] | None = None,
+    ):
+        super().__init__(message)
+        self.reason = reason
+        self.cleanup_errors = list(cleanup_errors) if cleanup_errors else []
+
 
 class TurnNotReached(DriveError):
     """The run stopped before a follow-up turn could be said: the product stopped, not the harness.
@@ -410,6 +421,7 @@ class Driver:
         # its task runs also names that run (``attribute``).
         self.approvals: list[dict] = []
         self.run_dir: Path | None = None
+        self.last_view: dict | None = None
         self.log = root / "steps.jsonl"
         # One mark per turn after the first: when it was said, how many CLI calls
         # and answers came before it, the view the previous turn ended with, and
@@ -429,6 +441,7 @@ class Driver:
             view = json.loads(proc.stdout)["view"]
         except (ValueError, KeyError) as error:
             raise DriveError(f"--status returned no status view: {error}") from None
+        self.last_view = view
         attempts.observe(self.root, view)
         return view
 
@@ -440,6 +453,7 @@ class Driver:
         action: bool = False,
         record: bool = True,
         bare: bool = False,
+        extra_env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess:
         """One CLI invocation. Actions must exit 0; launches may also exit 2 (stopped for input).
         A ``bare`` call is `autocode` followed by ``extra`` alone (``plan --check FILE``), and its
@@ -471,7 +485,7 @@ class Driver:
         try:
             proc = run_cli(
                 cmd,
-                env=self.env,
+                env={**self.env, **extra_env} if extra_env else self.env,
                 cwd=self.root,
                 timeout=remaining,
                 lifeline={"root": self.root / "cli-calls", "kind": kind, "deadline": self.deadline},
@@ -488,7 +502,9 @@ class Driver:
             account = self.budget_account(stopped, (kind, remaining, stopped - started))
             self.spent.append((f"{kind} (stopped)", stopped - started))
             raise InterruptedDrive(
-                f"{kind} was still running when the time budget ran out{detail}. {account}"
+                f"{kind} was still running when the time budget ran out{detail}. {account}",
+                reason="scenario_deadline",
+                cleanup_errors=error.cleanup_errors,
             ) from None
         seconds = time.monotonic() - started
         if not record:
@@ -510,7 +526,10 @@ class Driver:
         # Usage errors also exit 2, so recognize argparse's message rather than trusting the code.
         usage_error = proc.returncode == 2 and proc.stderr.startswith("usage:")
         if proc.returncode < 0:
-            raise InterruptedDrive(f"{kind} exited on signal {-proc.returncode}; delivery and usage remain ungraded")
+            raise InterruptedDrive(
+                f"{kind} exited on signal {-proc.returncode}; delivery and usage remain ungraded",
+                reason=f"signal_{-proc.returncode}",
+            )
         if usage_error or (not bare and proc.returncode not in ((0,) if action else (0, 2))):
             raise DriveError(f"{kind} exited {proc.returncode}: {(proc.stderr or proc.stdout).strip()[-500:]}")
         return proc
@@ -542,8 +561,16 @@ class Driver:
     def drive(self, brief: str, turns=()) -> dict:
         self.start_files = workspace_files(self.project)
         self.brief = brief
-        self.call("start", task=brief)
         runs = self.project / ".autocode" / "runs"
+        before = set(runs.glob("*/state.json")) if runs.is_dir() else set()
+        try:
+            self.call("start", task=brief)
+        except InterruptedDrive:
+            if self.run_dir is None and runs.is_dir():
+                created = sorted(set(runs.glob("*/state.json")) - before, key=lambda path: path.stat().st_mtime)
+                if len(created) == 1:
+                    self.run_dir = created[0].parent
+            raise
         candidates = sorted(runs.glob("*/state.json"), key=lambda path: path.stat().st_mtime) if runs.is_dir() else []
         if not candidates:
             last = self.steps[-1]
@@ -638,13 +665,26 @@ class Driver:
                 return view
             if need["kind"] == "continue":
                 action = need.get("action")
-                flags = [action] if action == "--resume-paused" else []
-                self.call("resume", *flags)
+                if isinstance(action, str) and action.startswith("--reconcile-only "):
+                    token = action.removeprefix("--reconcile-only ").strip()
+                    if not token:
+                        raise DriveError(f"missing --reconcile-only token at {view['status']!r}")
+                    self.call(
+                        "reconcile",
+                        "--reconcile-only",
+                        "-",
+                        action=True,
+                        extra_env={"AUTOCODE_RECONCILE_ONLY_TOKEN": token},
+                    )
+                else:
+                    flags = [action] if action == "--resume-paused" else []
+                    self.call("resume", *flags)
                 after = self.view()
                 keys = ("status", "next_stage", "iteration", "phase")
                 if (
                     not after["done"]
                     and (after["needs"] or {}).get("kind") == "continue"
+                    and (after["needs"] or {}).get("action") == action
                     and all(after[key] == view[key] for key in keys)
                 ):
                     raise DriveError(f"no progress at {view['status']!r} (next_stage={view['next_stage']!r})")

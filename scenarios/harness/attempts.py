@@ -135,14 +135,23 @@ def observe(root, view):
     ``cost`` stays unknown (``unfinished``)."""
     path = Path(root) / "attempt.json"
     value = read(path)
-    if value is not None and isinstance(view.get("usage"), dict):
+    if value is None or not isinstance(view, dict):
+        return
+    updates = {}
+    if isinstance(view.get("run_dir"), str) and view["run_dir"]:
+        updates["run_dir"] = view["run_dir"]
+    if isinstance(view.get("usage"), dict):
         cost = view.get("cost")
-        value.update(
+        updates.update(
             usage_snapshot=totals(view["usage"]),
             cost_snapshot=cost if isinstance(cost, dict) else None,
             runner_status=view.get("status"),
             usage_observed_at=time.time(),
         )
+    elif isinstance(view.get("status"), str) and view["status"] and updates:
+        updates["runner_status"] = view["status"]
+    if updates:
+        value.update(updates)
         atomic_json(path, value)
 
 

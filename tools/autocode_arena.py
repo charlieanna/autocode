@@ -991,10 +991,15 @@ def attempt(args, store: Store):
         row.update(verdict="ERROR", error=str(error))
         if isinstance(error, TaskRunError) and error.run_dir is not None:
             row["run_dir"] = str(error.run_dir)
+        if isinstance(error, TaskRunError) and error.interruption_reason:
+            row["interruption_reason"] = error.interruption_reason
+        elif isinstance(error, subprocess.TimeoutExpired):
+            row["interruption_reason"] = "advance_timeout"
         if arm == "autocode" and command and workspace.is_dir():
             # One more read of the run's public status view, kept as the attempt's last observation.
             with contextlib.suppress(OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                 reread_view: Any
+                target = run.run_dir if run is not None else None
                 if run is not None and callable(raw_status):
                     reread_view = raw_status()
                 else:
@@ -1012,6 +1017,15 @@ def attempt(args, store: Store):
                     if target is not None:
                         row["run_dir"] = str(target)
                 if isinstance(reread_view, dict):
+                    reread_view = _reconcile_view(
+                        reread_view,
+                        workspace=workspace,
+                        run_dir=target,
+                        command=command,
+                        persist_opts=persist_opts,
+                        env=env,
+                        runner=runner,
+                    )
                     row.update(observation(reread_view, "error_reread"))
                     if not (directory / "status.json").exists():
                         write_json(directory / "status.json", reread_view)
@@ -1021,6 +1035,25 @@ def attempt(args, store: Store):
     store.finish(row)
     write_json(directory / "result.json", row)
     return row
+
+
+def _reconcile_view(view, *, workspace, run_dir, command, persist_opts, env, runner):
+    """Apply a bounded metadata-only checkpoint reconciliation offered by ``view``, if any."""
+    if run_dir is None or not isinstance(view, dict) or not callable(getattr(TaskRun, "reconcile_only", None)):
+        return view
+    with contextlib.suppress(OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        reconciled = TaskRun(
+            workspace,
+            run_dir,
+            command=command,
+            options=persist_opts,
+            env=env,
+            timeout=60,
+            cwd=runner,
+        ).reconcile_only(view)
+        if isinstance(reconciled, dict):
+            return reconciled
+    return view
 
 
 def reconcile(args, store: Store) -> dict:
@@ -1054,10 +1087,11 @@ def reconcile(args, store: Store) -> dict:
         runner,
         candidate_entry,
     )
+    command = resolve_autocode_command(runner, candidate_entry)
     view = TaskRun(
         workspace,
         run_dir,
-        command=resolve_autocode_command(runner, candidate_entry),
+        command=command,
         options=persist_opts,
         env=env,
         timeout=60,
@@ -1065,6 +1099,15 @@ def reconcile(args, store: Store) -> dict:
     ).status()
     if not isinstance(view, dict):
         raise ArenaError("the run's status view is not readable")
+    view = _reconcile_view(
+        view,
+        workspace=workspace,
+        run_dir=run_dir,
+        command=command,
+        persist_opts=persist_opts,
+        env=env,
+        runner=runner,
+    )
     record = {**observation(view, "reconcile"), "run_dir": str(run_dir)}
     store.reconcile(args.attempt, record)
     return {"attempt": args.attempt, "reconciliation": record, "summary": spend_summary(record["spend"])}

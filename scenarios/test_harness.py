@@ -5204,6 +5204,254 @@ class InterruptedRunTests(unittest.TestCase):
         (row,) = stats.summarize([saved])
         self.assertEqual((0, 1, 1), (row["person_answers"], row["default_answers"], row["approvals"]))
 
+    def test_scenario_deadline_cutoff_preserves_run_identity_usage_turn_and_reason(self):
+        """A scenario deadline cutoff preserves run_dir, turn, usage/cost snapshot and scenario_deadline reason (#4620)."""
+        last_cost = {
+            "reported_usd": 1.25,
+            "estimated_usd": None,
+            "inherited_usd": None,
+            "running_usd": None,
+            "spent_usd": 1.25,
+            "complete": False,
+        }
+        last_usage = {
+            "cost_usd": {"complete": False, "reported": 1.25},
+            "accounting": {"attempts": [{"stage": "requirements_gather"}, {"stage": "draft_plan"}]},
+        }
+
+        for cleanup_errors in ([], ["owned PID 9999 remains alive after cleanup"]):
+            with (
+                self.subTest(cleanup_errors=cleanup_errors),
+                tempfile.TemporaryDirectory(prefix="scenario-test-") as out,
+            ):
+                saved_run: dict[str, Path] = {}
+                turn_seen = {"follow_up": False}
+
+                def fake_run_cli(cmd, *, env, cwd, timeout, lifeline=None):
+                    ws = Path(cmd[cmd.index("--workspace") + 1])
+                    if "--status" in cmd:
+                        run_dir = saved_run["path"]
+                        status = "RUNNING" if turn_seen["follow_up"] else "TASK_COMPLETE"
+                        view_doc = {
+                            "view": {
+                                "status": status,
+                                "done": not turn_seen["follow_up"],
+                                "needs": {"kind": "continue"} if turn_seen["follow_up"] else None,
+                                "run_dir": str(run_dir),
+                                "workflow": "discuss",
+                                "usage": last_usage,
+                                "cost": last_cost,
+                            }
+                        }
+                        return subprocess.CompletedProcess(cmd, 0, json.dumps(view_doc), "")
+                    if "--follow-up" in cmd:
+                        turn_seen["follow_up"] = True
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    if not saved_run:
+                        run_dir = ws / ".autocode/runs/turn-cutoff-run"
+                        run_dir.mkdir(parents=True)
+                        (run_dir / "state.json").write_text("{}\n")
+                        saved_run["path"] = run_dir
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    raise processes.CallTimeout(cmd, timeout, list(cleanup_errors))
+
+                args = argparse.Namespace(
+                    fake=True,
+                    profile=None,
+                    provider=None,
+                    hybrid=False,
+                    fake_solution="reference",
+                    out=Path(out),
+                    autocode=None,
+                    max_steps=None,
+                    timeout_minutes=1,
+                    i_authorize_live_model_spend=False,
+                )
+                with (
+                    patch("harness.driver.run_cli", side_effect=fake_run_cli),
+                    patch.object(Driver, "state") as private_state,
+                    patch.object(verdict, "evaluate") as grade,
+                ):
+                    result = run.run_one(catalog.load("discuss-then-design-then-build"), args)
+                    saved = json.loads((Path(result["evidence"]) / "result.json").read_text())
+                private_state.assert_not_called()
+                grade.assert_not_called()
+                self.assertEqual(verdict.INTERRUPTED_UNGRADED, saved["verdict"])
+                self.assertIsNone(saved["cost"])
+                self.assertEqual("unknown", saved["usage_status"])
+                self.assertIsNone(saved["oracle_passed"])
+                self.assertEqual(str(saved_run["path"]), saved["run_dir"])
+                self.assertEqual("RUNNING", saved["runner_status"])
+                self.assertEqual(last_cost, saved["cost_snapshot"])
+                self.assertEqual(attempts.totals(last_usage), saved["usage_snapshot"])
+                self.assertEqual(2, saved["turn"])
+                self.assertEqual("scenario_deadline", saved["interruption_reason"])
+                self.assertEqual(cleanup_errors, saved["cleanup_errors"])
+
+    def test_scenario_deadline_on_start_discovers_saved_run_dir_and_stops_detached_worker(self):
+        """A short fake deadline during start stops detached workers, preserves sentinel, and records run_dir (#4620)."""
+        with tempfile.TemporaryDirectory(prefix="scenario-start-cutoff-") as tmp:
+            root = Path(tmp).resolve()
+            project = root / "project"
+            project.mkdir()
+            ready = root / "ready.json"
+            stub = root / "stub_cli.py"
+            stub.write_text(
+                "import json, os, pathlib, subprocess, sys, time\n"
+                "args = sys.argv[1:]\n"
+                "ws = pathlib.Path(args[args.index('--workspace') + 1])\n"
+                "run_dir = ws / '.autocode/runs/started-before-deadline'\n"
+                "run_dir.mkdir(parents=True, exist_ok=True)\n"
+                "(run_dir / 'state.json').write_text('{}')\n"
+                "worker = subprocess.Popen([sys.executable, '-c', "
+                "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'], "
+                "start_new_session=True)\n"
+                f"pathlib.Path({str(ready)!r}).write_text(json.dumps({{'worker_pid': worker.pid}}))\n"
+                "time.sleep(60)\n"
+            )
+            sentinel = subprocess.Popen(
+                [sys.executable, "-c", "import sys; sys.stdin.read()"],
+                stdin=subprocess.PIPE,
+                start_new_session=True,
+            )
+            try:
+                driver = Driver(
+                    project,
+                    root,
+                    [],
+                    {},
+                    autocode=[sys.executable, str(stub)],
+                    max_steps=5,
+                    timeout_seconds=1,
+                )
+                with (
+                    patch.object(processes, "CLI_SETTLE_SECONDS", 1),
+                    self.assertRaises(InterruptedDrive) as caught,
+                ):
+                    driver.drive("Build a CLI")
+                self.assertEqual("scenario_deadline", caught.exception.reason)
+                self.assertEqual([], caught.exception.cleanup_errors)
+                self.assertEqual(project / ".autocode/runs/started-before-deadline", driver.run_dir)
+                worker_pid = json.loads(ready.read_text())["worker_pid"]
+                self.assertFalse(processes.psutil.pid_exists(worker_pid))
+                self.assertIsNone(sentinel.poll())
+            finally:
+                sentinel.stdin.close()
+                sentinel.wait(timeout=5)
+
+    def test_until_stopped_takes_reconcile_only_action_with_private_token(self):
+        """Driver.until_stopped takes view-offered --reconcile-only with private token and no launch flags (#4620)."""
+        token = "checkpoint-v1:" + "a" * 64
+        with tempfile.TemporaryDirectory(prefix="scenario-reconcile-") as tmp:
+            root = Path(tmp).resolve()
+            project = root / "project"
+            project.mkdir()
+            run_dir = project / ".autocode/runs/cleanup-run"
+            run_dir.mkdir(parents=True)
+            (run_dir / "state.json").write_text("{}\n")
+
+            reconcile_cmd = (
+                f"AUTOCODE_RECONCILE_ONLY_TOKEN={token} autocode "
+                f"--workspace {project} --run-dir {run_dir} --reconcile-only -"
+            )
+            sequences = (
+                (
+                    "paused_cleanup_to_uncertain",
+                    [
+                        {
+                            "status": "PAUSED_PROCESS_CLEANUP",
+                            "done": False,
+                            "next_stage": "builder",
+                            "iteration": 1,
+                            "phase": "EXECUTING",
+                            "needs": {"kind": "continue", "action": f"--reconcile-only {token}"},
+                            "next_command": reconcile_cmd,
+                            "run_dir": str(run_dir),
+                        },
+                        {
+                            "status": "PAUSED_UNCERTAIN_STAGE",
+                            "done": False,
+                            "next_stage": "builder",
+                            "iteration": 1,
+                            "phase": "EXECUTING",
+                            "needs": None,
+                            "next_command": None,
+                            "run_dir": str(run_dir),
+                        },
+                    ],
+                    "PAUSED_UNCERTAIN_STAGE",
+                ),
+                (
+                    "running_reconcile_to_continue",
+                    [
+                        {
+                            "status": "RUNNING",
+                            "done": False,
+                            "next_stage": "review_completion",
+                            "iteration": 1,
+                            "phase": "EXECUTING",
+                            "needs": {"kind": "continue", "action": f"--reconcile-only {token}"},
+                            "next_command": reconcile_cmd,
+                            "run_dir": str(run_dir),
+                        },
+                        {
+                            "status": "RUNNING",
+                            "done": False,
+                            "next_stage": "review_completion",
+                            "iteration": 1,
+                            "phase": "EXECUTING",
+                            "needs": {"kind": "continue"},
+                            "next_command": None,
+                            "run_dir": str(run_dir),
+                        },
+                        {
+                            "status": "TASK_COMPLETE",
+                            "done": True,
+                            "next_stage": None,
+                            "iteration": 1,
+                            "phase": "COMPLETE",
+                            "needs": None,
+                            "next_command": None,
+                            "run_dir": str(run_dir),
+                        },
+                    ],
+                    "TASK_COMPLETE",
+                ),
+            )
+            for label, views, expected_status in sequences:
+                with self.subTest(case=label):
+                    queue = list(views)
+                    seen: list[tuple[list[str], dict]] = []
+
+                    def fake_run_cli(cmd, *, env, cwd, timeout, lifeline=None):
+                        if "--status" in cmd:
+                            return subprocess.CompletedProcess(cmd, 0, json.dumps({"view": queue.pop(0)}), "")
+                        seen.append((list(cmd), dict(env)))
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+                    driver = Driver(
+                        project,
+                        root,
+                        ["--engine", "codex"],
+                        {},
+                        autocode=["autocode"],
+                        max_steps=10,
+                        timeout_seconds=30,
+                    )
+                    driver.run_dir = run_dir
+                    with (
+                        patch("harness.driver.run_cli", side_effect=fake_run_cli),
+                        patch.object(driver, "assert_needs_command_accepted"),
+                    ):
+                        final = driver.until_stopped()
+                    self.assertEqual(expected_status, final["status"])
+                    cmd, env = seen[0]
+                    self.assertIn("--reconcile-only", cmd)
+                    self.assertEqual("-", cmd[cmd.index("--reconcile-only") + 1])
+                    self.assertNotIn("--no-chat", cmd)
+                    self.assertNotIn("--engine", cmd)
+                    self.assertEqual(token, env.get("AUTOCODE_RECONCILE_ONLY_TOKEN"))
+
 
 class FakeRunTests(unittest.TestCase):
     """End to end through AutoCode's real CLI, with the scripted model (about 30 s each)."""

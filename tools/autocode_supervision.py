@@ -291,6 +291,31 @@ def receipt(metadata):
     return _read_receipt(metadata)[0]
 
 
+def receipt_state(metadata):
+    """Read a bound receipt and classify its worker-process inventory.
+
+    Only a genuinely absent receipt (``("open", "not_found")``) has no receipt
+    inventory. Any unreadable, corrupt or unauthenticated receipt, or a receipt
+    whose ``processes`` inventory is missing, empty or malformed, fails closed.
+    """
+    if metadata is None:
+        return {"receipt": None, "diagnostic": None, "processes": None}
+    current_receipt, diagnostic = _read_receipt(metadata)
+    if current_receipt is None:
+        if diagnostic == ("open", "not_found"):
+            return {"receipt": None, "diagnostic": diagnostic, "processes": None}
+        return {"receipt": None, "diagnostic": diagnostic, "processes": {"checked": False, "alive": None}}
+    raw = current_receipt.get("processes")
+    if not isinstance(raw, list) or not raw:
+        return {"receipt": current_receipt, "diagnostic": None, "processes": {"checked": False, "alive": None}}
+    observed = processes.recorded_worker_state({"processes": raw})
+    return {
+        "receipt": current_receipt,
+        "diagnostic": None,
+        "processes": {"checked": observed["checked"], "alive": observed["alive"]},
+    }
+
+
 def _boot():
     """The boot a launch runs in, so a later reader can tell that the host restarted since (#3965)."""
     boot = processes.boot_id()
@@ -299,7 +324,8 @@ def _boot():
 
 def observe(metadata):
     """Fresh, read-only owner/keeper/provider liveness; denied access is unknown."""
-    current_receipt, diagnostic = _read_receipt(metadata)
+    inspected = receipt_state(metadata)
+    current_receipt, diagnostic = inspected["receipt"], inspected["diagnostic"]
     result = {"receipt": current_receipt, "owner": None, "keeper": None, "provider": None}
     if stage_family.clean(metadata):
         result["family_cleanup"] = True
@@ -316,6 +342,8 @@ def observe(metadata):
             result[key] = {"checked": True, "alive": bool(processes.live_processes([saved]))}
         except (processes.ProcessError, OSError, ValueError, KeyError, TypeError):
             result[key] = {"checked": False, "alive": None}
+    if inspected["processes"] is not None:
+        result["processes"] = inspected["processes"]
     return result
 
 

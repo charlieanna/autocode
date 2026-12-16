@@ -329,3 +329,256 @@ class CheckpointCliTests(unittest.TestCase):
         self.assertIn("stop is pending", result.stderr.lower())
         self.assertEqual(original, self.path.read_bytes())
         self.assertEqual("owner-stop", interventions.pending(self.run)[0]["id"])
+
+    def _spawn_detached(self):
+        import subprocess
+        import sys
+
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.read()"],
+            stdin=subprocess.PIPE,
+            start_new_session=True,
+        )
+
+        def cleanup():
+            if proc.stdin and not proc.stdin.closed:
+                proc.stdin.close()
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=5)
+
+        self.addCleanup(cleanup)
+        return proc
+
+    def test_verification_timeout_running_runner_check_reconciles_only_when_detached_worker_exits(self):
+        """A verification check left RUNNING reconciles to PAUSED_VERIFICATION_UNCERTAIN only after worker exit (#4620)."""
+        import json
+
+        import autocode_checkpoint_reconciliation as reconciliation
+        import autocode_process as processes
+
+        worker = self._spawn_detached()
+        sentinel = self._spawn_detached()
+        worker_id = processes.identity(processes.process_table({worker.pid})[worker.pid])
+        dead_owner = {"pid": 2**22 - 2, "birth_identity": 100.0, "started": "saved"}
+        dead_keeper = {"pid": 2**22 - 3, "birth_identity": 101.0, "started": "saved"}
+        self.state.pop("active_stage", None)
+        self.state["status"] = "RUNNING"
+        self.state["active_runner_check"] = {
+            "stage": "regression_proof",
+            "summary": "Running regression proof",
+            "started_at": "2026-12-16T00:00:00Z",
+            "processes": [dead_owner],
+            "supervision": {
+                "schema": 1,
+                "nonce": "b" * 32,
+                "receipt": str(self.run / "missing-check-receipt.json"),
+                "owner": dead_owner,
+                "keeper": dead_keeper,
+                "provider": worker_id,
+                "started_at": "2026-12-16T00:00:00Z",
+            },
+        }
+        (self.run / "active-processes.json").unlink(missing_ok=True)
+        self.path.write_text(json.dumps(self.state))
+
+        # While the detached verification worker is still alive, status must NOT offer reconciliation and CLI refuses.
+        live_status = self.invoke("--status", "--json")
+        self.assertEqual(0, live_status.returncode, live_status.stderr)
+        live_view = json.loads(live_status.stdout)["view"]
+        self.assertNotIn("--reconcile-only", live_view.get("next_command") or "")
+        refused = self.invoke("--reconcile-only", reconciliation.token(self.state))
+        self.assertEqual(2, refused.returncode)
+        self.assertEqual("RUNNING", json.loads(self.path.read_text())["status"])
+        self.assertIsNone(sentinel.poll())
+
+        # Once the detached worker exits (sentinel stays alive), status offers --reconcile-only without mutating state.
+        worker.stdin.close()
+        worker.wait(timeout=5)
+        before = self.path.read_bytes()
+        status = self.invoke("--status", "--json")
+        self.assertEqual(0, status.returncode, status.stderr)
+        self.assertEqual(before, self.path.read_bytes(), "Status read must stay read-only")
+        view = json.loads(status.stdout)["view"]
+        command = client.named(view, self.workspace, self.run)
+        self.assertEqual(["--reconcile-only", "-"], command.argv)
+
+        reconciled = self.invoke(*command.argv, "--json", env=command.env)
+        self.assertEqual(0, reconciled.returncode, reconciled.stderr + reconciled.stdout)
+        payload = json.loads(reconciled.stdout)
+        self.assertEqual("PAUSED_VERIFICATION_UNCERTAIN", payload["view"]["status"])
+        self.assertFalse(payload["view"]["done"])
+        current = json.loads(self.path.read_text())
+        self.assertEqual("PAUSED_VERIFICATION_UNCERTAIN", current["status"])
+        self.assertEqual(self.state["active_runner_check"], current["active_runner_check"])
+        self.assertEqual(self.state["active_seconds"], current["active_seconds"])
+        self.assertEqual("retained partial work\n", self.source.read_text())
+        self.assertFalse((self.run / "iterations").exists())
+        self.assertIsNone(sentinel.poll())
+
+    def test_paused_process_cleanup_reconciles_only_after_matching_detached_worker_exits(self):
+        """PAUSED_PROCESS_CLEANUP reconciles only when every matching worker is confirmed dead (#4620)."""
+        import json
+
+        import autocode_checkpoint_reconciliation as reconciliation
+        import autocode_process as processes
+        import autocode_stop_explanations as stop_explanations
+
+        worker = self._spawn_detached()
+        sentinel = self._spawn_detached()
+        worker_id = processes.identity(processes.process_table({worker.pid})[worker.pid])
+        cleanup_reason = "Provider commands remain alive after cleanup; the workspace remains blocked"
+        self.state["status"] = "PAUSED_PROCESS_CLEANUP"
+        self.state["stop_reason"] = cleanup_reason
+        self.state["active_stage"].update(
+            finished_at="2026-12-16T00:05:00Z",
+            exit_code=0,
+            cleanup_error=cleanup_reason,
+            processes=[worker_id],
+        )
+        self.state["active_stage"]["supervision"]["provider"] = worker_id
+        self.path.write_text(json.dumps(self.state))
+        marker = self.run / "active-processes.json"
+        marker.write_text(json.dumps({"processes": [worker_id], "cleanup_error": cleanup_reason}))
+
+        # 1. Still-live detached worker: stays PAUSED_PROCESS_CLEANUP, no reconciliation offered, CLI refuses.
+        live_status = self.invoke("--status", "--json")
+        self.assertEqual(0, live_status.returncode, live_status.stderr)
+        live_view = json.loads(live_status.stdout)["view"]
+        self.assertEqual("PAUSED_PROCESS_CLEANUP", live_view["status"])
+        self.assertNotIn("--reconcile-only", live_view.get("next_command") or "")
+        self.assertIsNone(live_view.get("next_command"))
+        refused = self.invoke("--reconcile-only", reconciliation.token(self.state))
+        self.assertEqual(2, refused.returncode)
+        self.assertTrue(marker.is_file())
+        self.assertIsNone(sentinel.poll())
+
+        # Stop the detached worker (exit after cleanup); sentinel stays live.
+        worker.stdin.close()
+        worker.wait(timeout=5)
+
+        # 2. Unconfirmable empty active-processes.json: must NOT reconcile.
+        marker.write_text(json.dumps({"processes": []}))
+        empty_status = self.invoke("--status", "--json")
+        self.assertEqual(0, empty_status.returncode, empty_status.stderr)
+        self.assertNotIn("--reconcile-only", json.loads(empty_status.stdout)["view"].get("next_command") or "")
+        self.assertEqual(2, self.invoke("--reconcile-only", reconciliation.token(self.state)).returncode)
+
+        # 3. Host admission refusal (HOST_CAUSES): must NOT reconcile even with dead workers.
+        marker.write_text(json.dumps({"processes": [worker_id], "cleanup_error": cleanup_reason}))
+        host_state = copy.deepcopy(self.state)
+        host_state["stop_reason"] = f"Provider session {stop_explanations.HOST_CAUSES[0][0]} here"
+        self.path.write_text(json.dumps(host_state))
+        host_status = self.invoke("--status", "--json")
+        self.assertEqual(0, host_status.returncode, host_status.stderr)
+        self.assertNotIn("--reconcile-only", json.loads(host_status.stdout)["view"].get("next_command") or "")
+        self.assertEqual(2, self.invoke("--reconcile-only", reconciliation.token(host_state)).returncode)
+
+        # 4. Confirmed dead matching worker: status stays read-only and offers --reconcile-only;
+        # reconciling settles to PAUSED_UNCERTAIN_STAGE, removes stale active-processes.json, preserves work/reason.
+        self.path.write_text(json.dumps(self.state))
+        before = self.path.read_bytes()
+        status = self.invoke("--status", "--json")
+        self.assertEqual(0, status.returncode, status.stderr)
+        self.assertEqual(before, self.path.read_bytes(), "Status read must stay read-only")
+        view = json.loads(status.stdout)["view"]
+        self.assertEqual("PAUSED_PROCESS_CLEANUP", view["status"])
+        command = client.named(view, self.workspace, self.run)
+        self.assertEqual(["--reconcile-only", "-"], command.argv)
+
+        reconciled = self.invoke(*command.argv, "--json", env=command.env)
+        self.assertEqual(0, reconciled.returncode, reconciled.stderr + reconciled.stdout)
+        payload = json.loads(reconciled.stdout)
+        self.assertEqual("PAUSED_UNCERTAIN_STAGE", payload["view"]["status"])
+        self.assertFalse(payload["view"]["done"])
+        current = json.loads(self.path.read_text())
+        self.assertEqual("PAUSED_UNCERTAIN_STAGE", current["status"])
+        receipts = list(((current.get("resolver") or {}).get("operational_receipts") or {}).values())
+        self.assertTrue(
+            any(cleanup_reason in ((row.get("decision") or {}).get("rationale") or "") for row in receipts),
+            receipts,
+        )
+        self.assertEqual(cleanup_reason, current["active_stage"]["cleanup_error"])
+        self.assertFalse(marker.exists(), "Stale active-processes.json must be removed after confirming exit")
+        self.assertEqual(self.state["active_stage"], current["active_stage"])
+        self.assertEqual(self.state["active_seconds"], current["active_seconds"])
+        self.assertEqual("retained partial work\n", self.source.read_text())
+        self.assertFalse((self.run / "iterations").exists(), "No provider or duplicate attempt may run")
+        self.assertIsNone(sentinel.poll(), "Unrelated live process must never be touched")
+
+    def test_unreadable_corrupt_or_tampered_supervision_receipt_fails_closed(self):
+        """Unreadable (chmod 000), corrupt, tampered, or empty-processes receipts must never reconcile (#4620)."""
+        import json
+
+        import autocode_checkpoint_reconciliation as reconciliation
+        import autocode_controller_owner as controller_owner
+        import autocode_process as processes
+        import autocode_supervision as supervision
+
+        worker = self._spawn_detached()
+        worker_id = processes.identity(processes.process_table({worker.pid})[worker.pid])
+        receipt_path = self.run / "attempt.supervision.json"
+        self.state["active_stage"]["supervision"]["receipt"] = str(receipt_path)
+        (self.run / "active-processes.json").unlink(missing_ok=True)
+        self.path.write_text(json.dumps(self.state))
+
+        valid_receipt = {
+            **self.state["active_stage"]["supervision"],
+            "phase": "stopping",
+            "cause": "owner_lost",
+            "cleanup_error": None,
+            "observed_at": "2026-12-16T00:05:00Z",
+            "processes": [worker_id],
+        }
+        cases = [
+            ("corrupt_json", "{not valid json", 0o600),
+            ("tampered_nonce", json.dumps({**valid_receipt, "nonce": "f" * 32}), 0o600),
+            ("empty_processes", json.dumps({**valid_receipt, "processes": []}), 0o600),
+        ]
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            cases.insert(0, ("unreadable_chmod_000", json.dumps(valid_receipt), 0o000))
+
+        self.addCleanup(lambda: receipt_path.exists() and receipt_path.chmod(0o600))
+        for label, content, mode in cases:
+            with self.subTest(case=label):
+                if receipt_path.exists():
+                    receipt_path.chmod(0o600)
+                receipt_path.write_text(content)
+                receipt_path.chmod(mode)
+                try:
+                    obs = supervision.observe(self.state["active_stage"]["supervision"])
+                    self.assertEqual({"checked": False, "alive": None}, obs.get("processes"))
+                    ws = controller_owner.workers_state(self.state, self.run)
+                    self.assertEqual("unknown", ws["kind"])
+                    before = self.path.read_bytes()
+                    status = self.invoke("--status", "--json")
+                    self.assertEqual(0, status.returncode, status.stderr)
+                    view = json.loads(status.stdout)["view"]
+                    self.assertNotIn("--reconcile-only", view.get("next_command") or "")
+                    refused = self.invoke("--reconcile-only", reconciliation.token(self.state))
+                    self.assertEqual(2, refused.returncode)
+                    self.assertEqual(before, self.path.read_bytes())
+                finally:
+                    receipt_path.chmod(0o600)
+
+    def test_native_visual_cleanup_pause_keeps_native_cleanup_need_when_workers_busy_or_unknown(self):
+        """Busy/unknown worker observation must not clobber native_cleanup_need on visual PAUSED_PROCESS_CLEANUP (#4620)."""
+        state = checkpoint()
+        state["task"] = "VISUAL_REVIEW_PROFILE=web\nInspect the landing page"
+        state["status"] = "PAUSED_PROCESS_CLEANUP"
+        state["stop_reason"] = "Provider commands remain alive after cleanup"
+        for obs in (
+            {"kind": "busy", "reason": "Birth-bound provider workers are still alive", "checked_workers": True},
+            {"kind": "unknown", "reason": "Provider ownership cannot be verified absent", "checked_workers": False},
+        ):
+            with self.subTest(workers_kind=obs["kind"]):
+                view = run_view.view(
+                    state,
+                    run_dir=Path("/r"),
+                    workspace=Path("/w"),
+                    workers_observation=obs,
+                )
+                need = view["needs"]
+                self.assertEqual("recover_source", need["kind"])
+                self.assertTrue(need.get("native_cleanup"))
+                self.assertTrue(need.get("recovery_hint"))
