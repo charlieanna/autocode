@@ -70,6 +70,149 @@ class PersonAnswerTests(unittest.TestCase):
         self.driver.serve({"kind": "answer", "questions": [question]})
         self.call.assert_called_once_with("answer", "--answer", "Q=First wins", action=True)
 
+    def test_allow_custom_uses_person_answer_when_no_option_matches(self):
+        question = {
+            "id": "Q",
+            "question": "Duplicate keys?",
+            "options": ["First wins", "Error out"],
+            "proposed_default": "First wins",
+            "allow_custom": True,
+        }
+        self.assertEqual("The last file wins.", person_answers.answer_for(ENTRIES, question))
+        self.driver.serve({"kind": "answer", "questions": [question]})
+        self.call.assert_called_once_with("answer", "--answer", "Q=The last file wins.", action=True)
+        self.assertEqual("person", self.driver.answers[0]["source"])
+
+    def test_turn_scoped_person_answers_apply_only_on_their_turns(self):
+        scoped = (
+            {"turns": (1,), "match": "ordering", "choose": "open", "answer": "Keep open in turn 1."},
+            {"turns": (2,), "match": "ordering", "choose": "domain", "answer": "Per-domain."},
+        )
+        question = {
+            "id": "Q",
+            "question": "Which ordering?",
+            "options": ["Per-domain", "Per-registry"],
+            "allow_custom": True,
+        }
+        self.assertEqual("Keep open in turn 1.", person_answers.answer_for(scoped, question, turn=1))
+        self.assertEqual("Per-domain", person_answers.answer_for(scoped, question, turn=2))
+        self.assertIsNone(person_answers.answer_for(scoped, question, turn=3))
+
+    def test_question_text_match_beats_incidental_option_match(self):
+        """Audit defect 3: a question about hosts must not be hijacked by 'traffic' inside its options."""
+        scenario = catalog.load("discuss-then-design-then-build")
+        question = {
+            "id": "Q-hosts",
+            "question": "How many hosts run this service?",
+            "options": ["Multiple hosts (high traffic)", "Single host (low traffic)"],
+            "proposed_default": "Multiple hosts (high traffic)",
+            "allow_custom": True,
+        }
+        self.assertEqual(
+            "Single host (low traffic)",
+            person_answers.answer_for(scenario.person_answers, question, turn=1),
+        )
+
+    def test_conversation_scenario_filename_paraphrases_and_negation_probes(self):
+        """Audit defect 4: filename paraphrases must match, and negated options/confirmations must be rejected."""
+        dr = catalog.load("design-review-with-answers")
+        dd = catalog.load("discuss-then-design-then-build")
+        dc = catalog.load("discuss-cache-choice")
+        rf = catalog.load("review-then-fix")
+
+        # Filename paraphrases must match and pick the JSON report contract.
+        q_dr = {
+            "id": "Q1",
+            "question": "Should I create docs/design/registry-events-kafka-review.md or review/design-review.json?",
+            "options": ["docs/design/registry-events-kafka-review.md", "review/design-review.json"],
+            "allow_custom": True,
+        }
+        self.assertEqual("review/design-review.json", person_answers.answer_for(dr.person_answers, q_dr, turn=1))
+
+        q_dd = {
+            "id": "Q1",
+            "question": "Should I write docs/decisions/metadata-cache.md or docs/decisions/metadata-cache.json?",
+            "options": ["docs/decisions/metadata-cache.md", "docs/decisions/metadata-cache.json"],
+            "allow_custom": True,
+        }
+        self.assertEqual(
+            "docs/decisions/metadata-cache.json", person_answers.answer_for(dd.person_answers, q_dd, turn=1)
+        )
+
+        q_dc = {
+            "id": "Q1",
+            "question": "Should I create docs/decisions/metadata-cache.md next to the design?",
+            "options": ["Yes, write docs/decisions/metadata-cache.md", "No, write docs/decisions/metadata-cache.json"],
+            "allow_custom": True,
+        }
+        self.assertEqual(
+            "No, write docs/decisions/metadata-cache.json", person_answers.answer_for(dc.person_answers, q_dc, turn=1)
+        )
+
+        q_rf_file = {
+            "id": "Q1",
+            "question": "Should I write review/findings.md or review/findings.json?",
+            "options": ["review/findings.md", "review/findings.json"],
+            "allow_custom": True,
+        }
+        self.assertEqual("review/findings.json", person_answers.answer_for(rf.person_answers, q_rf_file, turn=1))
+
+        q_rf_apply = {
+            "id": "Q2",
+            "question": "Should I apply the diff and resolve the bugs right away?",
+            "options": ["Apply now and fix", "Review-only: leave the workspace untouched"],
+            "allow_custom": True,
+        }
+        self.assertEqual(
+            "Review-only: leave the workspace untouched",
+            person_answers.answer_for(rf.person_answers, q_rf_apply, turn=1),
+        )
+
+        # Negated traffic/freshness/report options must never be chosen.
+        for sc in (dd, dc):
+            for bad_option in ("Low traffic (does not exceed 60 req/hr)", "Not high traffic (<5 TLDs)"):
+                q_neg_traffic = {
+                    "id": "Qt",
+                    "question": "What traffic level should the analysis assume?",
+                    "options": [bad_option],
+                    "proposed_default": bad_option,
+                    "allow_custom": True,
+                }
+                ans = person_answers.answer_for(sc.person_answers, q_neg_traffic, turn=1)
+                self.assertIsNotNone(ans)
+                self.assertNotEqual(bad_option, ans)
+
+            q_neg_fresh = {
+                "id": "Qf",
+                "question": "What cache freshness/TTL policy should apply?",
+                "options": ["No stale data ever (TTL=0, bypass cache)"],
+                "proposed_default": "No stale data ever (TTL=0, bypass cache)",
+                "allow_custom": True,
+            }
+            ans = person_answers.answer_for(sc.person_answers, q_neg_fresh, turn=1)
+            self.assertIsNotNone(ans)
+            self.assertNotEqual("No stale data ever (TTL=0, bypass cache)", ans)
+
+        q_neg_json = {
+            "id": "Qr",
+            "question": "Where should the review report be written?",
+            "options": ["Markdown beside the design (not JSON)"],
+            "proposed_default": "Markdown beside the design (not JSON)",
+            "allow_custom": True,
+        }
+        ans = person_answers.answer_for(dr.person_answers, q_neg_json, turn=1)
+        self.assertIsNotNone(ans)
+        self.assertNotEqual("Markdown beside the design (not JSON)", ans)
+
+        # Negated confirmation must trigger a correction, not silently approve.
+        confirm_bad = {
+            "id": "requirements-review-1",
+            "question": "Understood:\n- Write a Markdown report beside the design (not JSON).",
+            "proposed_default": "plan",
+        }
+        _, correction = person_answers.corrections_for(dr.person_answers, confirm_bad, set(), turn=1)
+        self.assertIn("review/design-review.json", correction)
+
     def test_requirements_confirmation_is_corrected_once_then_approved(self):
         review = {
             "id": "requirements-review-abc",
@@ -118,6 +261,10 @@ class PersonCatalogTests(unittest.TestCase):
             {"answers": [{"match": "x"}]},
             {"answers": [{"match": "(", "answer": "a"}]},
             {"answers": [{"match": "x", "answer": "a", "extra": "b"}]},
+            {"answers": [{"match": "x", "answer": "a", "turns": []}]},
+            {"answers": [{"match": "x", "answer": "a", "turns": [0]}]},
+            {"answers": [{"match": "x", "answer": "a", "turns": [True]}]},
+            {"answers": [{"match": "x", "reject": "(", "answer": "a"}]},
             {"other": []},
         ):
             with self.subTest(table=table), self.assertRaises(ValueError):

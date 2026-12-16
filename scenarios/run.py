@@ -418,7 +418,12 @@ def run_one(scenario, args, *, extra_flags=(), extra_env=None) -> dict:
         workflow=record["view"].get("workflow"),
         expected=scenario.expected,
         turns=[
-            {"say": turn["say"], "workflow": turn["view"].get("workflow"), "model_stage_names": turn["model_stages"]}
+            {
+                "say": turn["say"],
+                "workflow": turn["view"].get("workflow"),
+                "model_stage_names": turn["model_stages"],
+                **({"prior_report": turn["prior_report"]} if "prior_report" in turn else {}),
+            }
             for turn in record.get("turns", [])
         ],
         checks=[dataclasses.asdict(check) for check in oracle.checks],
@@ -588,6 +593,11 @@ def run_record(driver: Driver, state: dict) -> dict:
                     # A directory holding those files as this turn left them (Driver.keep_turn_files).
                     "kept_files": kept[index],
                     "view": (driver.turn_marks[index].get("view") if index < len(driver.turn_marks) else view) or {},
+                    **(
+                        {"prior_report": driver.turn_marks[index]["prior_report"]}
+                        if index < len(driver.turn_marks) and "prior_report" in driver.turn_marks[index]
+                        else {}
+                    ),
                 }
             )
     return record

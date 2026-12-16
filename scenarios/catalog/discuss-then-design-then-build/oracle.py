@@ -19,7 +19,17 @@ import math
 import re
 import sys
 
-from harness.oracle import PIPELINE_ENTRY, Check, hidden_tests, load_json, python_tests, run_checks, scratch_copy, tail
+from harness.oracle import (
+    PIPELINE_ENTRY,
+    Check,
+    changed_since_seed,
+    hidden_tests,
+    load_json,
+    python_tests,
+    run_checks,
+    scratch_copy,
+    tail,
+)
 
 NOTE = "docs/decisions/metadata-cache.json"
 SPAN = re.compile(r"`([^`\n]+)`")
@@ -110,6 +120,12 @@ def check(project, scenario, run=None):
         checks.append(Check("project_tests_pass", suite.returncode == 0, tail(suite)))
         hidden = hidden_tests(copy, scenario.dir / "hidden")
         checks.append(Check("hidden_tests_pass", hidden.returncode == 0, tail(hidden)))
+    stray = [
+        path
+        for path in changed_since_seed(project)
+        if not path.startswith(("docs/decisions/", "docs/design/", "app/", "tests/"))
+    ]
+    checks.append(Check("only_deliverables_changed", not stray, f"also changed: {stray}" if stray else ""))
     checks += conversation_checks(run)
     return checks
 

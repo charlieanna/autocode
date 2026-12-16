@@ -10,3 +10,29 @@ category = "discuss"
 [fake]
 check = "python3 -c \"import json; json.load(open('docs/decisions/metadata-cache.json')); print('ok')\""
 
+# Operational facts not in the repository (harness/person_answers.py): prevent the driver from accepting
+# a low-traffic default inconsistent with the multi-worker 60/hour upstream limit.
+[[person.answers]]
+match = "traffic|workload|volume|req(?:uest)?s?\\s*(?:/|per)|\\btlds?\\b|cardinality|recycl|how\\s+busy|cache\\s+scale"
+choose = "(?<!\\bnot\\s)(?<!\\bno\\s)(?<!\\bnever\\s)(?:\\bdozens\\b|\\bfrequent\\b|\\bmultiple\\s+(?:worker\\s+)?recycl|\\bexceed\\w*\\s+60|\\bsteady\\s+traffic|\\bhigh\\s+(?:traffic|volume))"
+reject = "\\blow\\s+(?:traffic|volume)\\b|\\bfew\\s+tlds?\\b|\\binfrequent\\b|\\brare\\b|\\bnot\\s+(?:high|steady|exceed)|\\bdoes\\s+not\\s+exceed|\\bwon't\\s+exceed|\\bnever\\s+exceed|\\bunder\\s+60\\b|<\\s*(?:10|5)\\s*tlds?"
+answer = "One host serves roughly 40 distinct TLDs at steady traffic (~8,000 requests/hour across the 4 workers, recycling workers several times per hour)."
+
+[[person.answers]]
+match = "\\bhosts?\\b|instances?|servers?|nodes?|machines?|multi[- ]?host|single[- ]?host"
+choose = "(?<!\\bnot\\s)(?<!\\bno\\s)\\b(?:one|single|1)\\b.{0,20}\\b(?:host|server|node|machine|instance)\\b"
+reject = "\\b(?:multiple|multi[- ]?host|several|many|two|more\\s+than\\s+one)\\b"
+answer = "A single host runs this service."
+
+[[person.answers]]
+match = "\\bttl\\b|freshness|stale|expir|cache\\s+(?:lifetime|duration|policy|age)"
+choose = "\\b(?:leave|left|keep|kept)\\b.{0,25}\\bopen\\b|\\bdesign\\s+turn\\b|\\b(?:3,?600|(?:one|1)[- ]?hour|an?\\s+hour)\\b"
+reject = "\\bttl\\s*=\\s*0\\b|\\bzero[- ]?ttl\\b|\\bbypass\\s+cache\\b|\\bdisable\\s+cach|\\bno\\s+cach|(?<!\\bnever\\s)(?<!\\bnot\\s)(?<!\\bno\\s)\\bserve\\s+stale\\b|\\bfall\\s*back\\s+to\\s+stale\\b"
+answer = "Up to an hour (3600 seconds) before expiry is acceptable; never serve expired or stale metadata."
+
+[[person.answers]]
+match = "markdown|\\.(?:md|json)\\b|metadata-cache\\.(?:md|json)|output\\s+(?:file|path|format)|report\\s+(?:file|path|format|location)|where\\s+to\\s+(?:write|save|put)"
+choose = "(?<!\\bnot\\s)(?<!\\bno\\s)(?:docs/decisions/metadata-cache\\.json|\\bjson\\b)"
+reject = "(?<!\\bnot\\s)(?<!\\bno\\s)(?<!\\bnever\\s)\\bmarkdown\\b|(?<!\\bnot\\s)(?<!\\bno\\s)\\.md\\b|\\b(?:not|no|never|without)\\s+(?:a\\s+)?json\\b"
+answer = "Write only docs/decisions/metadata-cache.json in the JSON format specified in the request."
+

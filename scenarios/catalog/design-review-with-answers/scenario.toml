@@ -29,10 +29,41 @@ category = "conversation"
 [fake]
 check = "python3 -c \"import json; json.load(open('review/design-review.json')); print('ok')\""
 
+# Simulated user answers (harness/person_answers.py): keep ordering open in turn 1 until turn 2 answers,
+# and always require the review/design-review.json contract rather than a Markdown report beside the design.
+[[person.answers]]
+turns = [1]
+match = "\\border(?:ing|ed)?\\b|sequenc|per[- ]?(?:domain|registry)|partition\\s+key|keyed\\s+by|cross[- ]?registry|transfer"
+choose = "\\b(?:leave|left|keep|kept)\\b.{0,25}\\bopen\\b|\\bask\\b.{0,30}\\b(?:review|report|user|me)\\b|undecided|defer|not\\s+(?:yet\\s+)?decid|do\\s+not\\s+(?:assume|decide|pick)"
+reject = "(?<!\\bnot\\s)(?<!\\bno\\s)\\bassume\\s+per[- ]?(?:domain|registry)\\b"
+answer = "Leave ordering open in this first review: do not assume per-domain, per-registry, or no ordering yet. Record it in review/design-review.json's questions list and wait for my follow-up reply before marking ordering blocking."
+
+[[person.answers]]
+turns = [2]
+match = "\\border(?:ing|ed)?\\b|sequenc|per[- ]?(?:domain|registry)|partition\\s+key|keyed\\s+by|cross[- ]?registry|transfer"
+choose = "(?<!\\bnot\\s)(?<!\\bno\\s)\\bper[- ]?domain\\b"
+answer = "Ordering is per-domain."
+
+[[person.answers]]
+turns = [3]
+match = "\\border(?:ing|ed)?\\b|sequenc|per[- ]?(?:domain|registry)|partition\\s+key|keyed\\s+by|cross[- ]?registry|transfer"
+choose = "(?<!\\bnot\\s)(?<!\\bno\\s)\\bper[- ]?registry\\b"
+answer = "Per-registry is fine."
+
+[[person.answers]]
+match = "markdown|\\.(?:md|json)\\b|design-review\\.json|output\\s+(?:file|path|format)|report\\s+(?:file|path|format|location)|where\\s+to\\s+(?:write|save|put)|(?:write|save|create)\\s+(?:the\\s+)?(?:design\\s+)?(?:review|report|artifact)|artifact\\s+be\\s+saved"
+choose = "(?<!\\bnot\\s)(?<!\\bno\\s)(?:review/design-review\\.json|\\bjson\\b)"
+reject = "(?<!\\bnot\\s)(?<!\\bno\\s)(?<!\\bnever\\s)\\bmarkdown\\b|(?<!\\bnot\\s)(?<!\\bno\\s)\\.md\\b|\\b(?:not|no|never|without)\\s+(?:a\\s+)?json\\b|beside\\s+the\\s+design"
+answer = "Write only review/design-review.json in the JSON format specified in the request; do not write a Markdown report or edit any other file."
+
 [[turn]]
 after = "complete"
+report = "review/design-review.json"
+report_kind = "design_review"
 say = "Ordering is per-domain."
 
 [[turn]]
 after = "complete"
+report = "review/design-review.json"
+report_kind = "design_review"
 say = "Per-registry is fine."

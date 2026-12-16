@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import importlib.util
 import shutil
+import string
 import subprocess
 import tomllib
 from dataclasses import dataclass, field
@@ -96,12 +97,19 @@ CONFORMANCE_MOMENTS = {"interrupt": {"stage", "job", "after_failed"}, "feedback"
 # could never be said; a job whose report asks questions completes, and the
 # next turn is the reply.
 TURN_AFTER = ("complete",)
+TURN_KEYS = {"after", "say", "report", "report_kind", "if_different"}
+REPORT_KINDS = ("findings", "design_review")
+IF_DIFFERENT_KEYS = {"field", "expected", "replace", "with"}
+IF_DIFFERENT_FIELDS = {"report", "actual"}
 
 
 @dataclass(frozen=True)
 class Turn:
     after: str
     say: str
+    report: str = ""
+    report_kind: str = ""
+    if_different: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -284,14 +292,70 @@ def load(scenario_id: str) -> Scenario:
     acknowledge = _acknowledge(scenario_id, meta, fake)
     turns = []
     for number, turn in enumerate(meta.get("turn", []), start=1):
-        if set(turn) != {"after", "say"} or not str(turn["say"]).strip():
-            raise ValueError(f"{scenario_id}: [[turn]] {number} needs exactly `after` and a nonempty `say`")
+        if (
+            not isinstance(turn, dict)
+            or set(turn) - TURN_KEYS
+            or not {"after", "say"} <= set(turn)
+            or not isinstance(turn["say"], str)
+            or not turn["say"].strip()
+        ):
+            raise ValueError(
+                f"{scenario_id}: [[turn]] {number} needs exactly `after` and a nonempty `say` "
+                "(plus optional `report` and `if_different`)"
+            )
         if turn["after"] not in TURN_AFTER:
             raise ValueError(
                 f'{scenario_id}: [[turn]] {number} after must be "complete": a follow-up '
                 "continues only a finished run (docs/cli.md)"
             )
-        turns.append(Turn(turn["after"], turn["say"].strip()))
+        if "report" in turn:
+            report = turn["report"]
+            if (
+                not isinstance(report, str)
+                or not report.strip()
+                or report != report.strip()
+                or report.startswith("/")
+                or "\\" in report
+                or ".." in report.split("/")
+            ):
+                raise ValueError(f"{scenario_id}: [[turn]] {number} report must be a relative workspace path")
+        else:
+            report = ""
+        report_kind = turn.get("report_kind", "")
+        if_different = turn.get("if_different")
+        if if_different is not None:
+            if (
+                not report
+                or report_kind
+                or not isinstance(if_different, dict)
+                or set(if_different) != IF_DIFFERENT_KEYS
+                or not all(isinstance(if_different[k], str) and if_different[k].strip() for k in IF_DIFFERENT_KEYS)
+                or if_different["replace"] not in turn["say"]
+            ):
+                raise ValueError(
+                    f"{scenario_id}: [[turn]] {number} if_different needs `report` (without `report_kind`) and "
+                    f"nonempty {sorted(IF_DIFFERENT_KEYS)} with `replace` present in `say`"
+                )
+            try:
+                for _, field_name, format_spec, conversion in string.Formatter().parse(if_different["with"]):
+                    if field_name is not None and (
+                        field_name not in IF_DIFFERENT_FIELDS or format_spec or conversion is not None
+                    ):
+                        raise ValueError("unsupported placeholder")
+            except ValueError:
+                raise ValueError(
+                    f"{scenario_id}: [[turn]] {number} if_different.with may only use "
+                    "{report} and {actual} placeholders"
+                ) from None
+            if_different = dict(if_different)
+        elif report:
+            if report_kind not in REPORT_KINDS:
+                raise ValueError(
+                    f"{scenario_id}: [[turn]] {number} report without if_different needs report_kind in {REPORT_KINDS}"
+                )
+        elif report_kind:
+            raise ValueError(f"{scenario_id}: [[turn]] {number} report_kind requires `report`")
+        turns.append(Turn(turn["after"], turn["say"].strip(), report, report_kind, if_different))
     turn_paths = fake.get("turn_paths", [])
     if turn_paths and (
         len(turn_paths) != len(turns) + 1
@@ -346,6 +410,10 @@ def load(scenario_id: str) -> Scenario:
         brief.startswith(say) for say in says
     ):
         raise ValueError(f"{scenario_id}: no turn's message may begin another's or the brief")
+    parsed_person = person_answers.parse(scenario_id, meta.get("person"))
+    max_turn = len(turns) + 1
+    if any(t > max_turn for entry in parsed_person for t in entry.get("turns") or ()):
+        raise ValueError(f"{scenario_id}: [person] answers turns cannot exceed the scenario's {max_turn} turn(s)")
     conformance = _conformance(scenario_id, meta)
     pinned = None
     if "seed" in meta:
@@ -379,7 +447,7 @@ def load(scenario_id: str) -> Scenario:
         fake_turn_paths=tuple(tuple(row) for row in turn_paths),
         fake_answers=tuple(sorted(answers.items())),
         fake_acknowledge=acknowledge,
-        person_answers=person_answers.parse(scenario_id, meta.get("person")),
+        person_answers=parsed_person,
         person_spec=_person_spec(scenario_id, meta.get("person")),
         hybrid_scripted=tuple(hybrid.get("scripted", ())),
         hybrid_first_attempt=tuple(hybrid.get("first_attempt", ())),
