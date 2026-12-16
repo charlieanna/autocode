@@ -114,6 +114,8 @@
           "required": ["kind"],
           "properties": {
             "kind": {"type": "string"},
+            "reason": {"type": ["string", "null"], "description": "Plain explanation of why this run needs the named action."},
+            "saved_status": {"type": ["string", "null"], "description": "Saved waiting status (WAITING_FOR_USER or AWAITING_GOAL_APPROVAL) when a stale decision is projected as RESOLVER_PENDING."},
             "automatic_reconciliation": {"type": "boolean", "description": "True only when the core offers this exact token-bound continue action for automatic recovery. The writer independently rechecks the saved frontier and normal work admission."},
             "replay_job": {"type": "boolean", "description": "True when continue names the exact next recorded job route or retry; it asks for no new model decision."},
             "resume_unavailable": {"type": "string", "description": "Why the saved frontier cannot take its named resume or retry yet; the view offers no next command for it."},
@@ -447,8 +449,30 @@
           "additionalProperties": false,
           "properties": {
             "used": {"type": "integer", "minimum": 0},
+            "total_used": {"type": "integer", "minimum": 0, "description": "Total countable planning model calls across all planning cycles."},
             "cap": {"type": ["integer", "null"], "minimum": 1, "description": "Null when the run has no cap: 0 was chosen, or the run was saved before the cap existed."},
-            "renewed_at": {"type": ["string", "null"], "description": "When the person's last answer or feedback started the count again; null before any."}
+            "renewed_at": {"type": ["string", "null"], "description": "When the person's last renewing answer or feedback started the count again; null before any."},
+            "cycles": {"type": "integer", "minimum": 1, "description": "Count of distinct planning-call cycles (incremented only by legitimate new user input, not confirmation or repetition)."},
+            "answer_effects": {
+              "type": "array",
+              "description": "Per-answer accounting of how each user input event affected the planning-call budget.",
+              "items": {
+                "type": "object",
+                "required": ["at", "kind", "id", "actor", "effect", "reason", "calls_before", "cycle"],
+                "additionalProperties": false,
+                "properties": {
+                  "at": {"type": ["string", "null"]},
+                  "kind": {"type": "string"},
+                  "id": {"type": ["string", "null"]},
+                  "actor": {"type": ["string", "null"]},
+                  "source": {"type": ["string", "null"]},
+                  "effect": {"type": "string", "enum": ["renewed", "same_cycle", "not_renewed"]},
+                  "reason": {"type": "string"},
+                  "calls_before": {"type": "integer", "minimum": 0},
+                  "cycle": {"type": "integer", "minimum": 1}
+                }
+              }
+            }
           }
         },
         "progress": {
