@@ -223,7 +223,9 @@ def conversation_checks(run, report):
     for number, turn in enumerate(turns, start=1):
         checks += [
             Check(f"turn{number}_{c.name}", c.ok, c.detail)
-            for c in run_checks(turn, workflow="design", after_requirements=PIPELINE_ENTRY, max_questions=0)
+            for c in run_checks(
+                turn, workflow="design", after_requirements=PIPELINE_ENTRY, max_questions=2 if number == 1 else 0
+            )
         ]
         changed = turn.get("changed_files")
         checks.append(Check(f"turn{number}_changed_only_the_review", changed == [REPORT], f"changed {changed}"))

@@ -102,7 +102,16 @@ def turn_number() -> int:
     task = resolved_task()
     if not task:
         return json.loads(seen.read_text()) if seen.is_file() else 0
-    number = max((n for n, say in enumerate(CONFIG.get("turns") or [], start=1) if task.startswith(say)), default=0)
+    turns = CONFIG.get("turns") or []
+    alts = CONFIG.get("turn_alt_prefixes") or [""] * len(turns)
+    number = max(
+        (
+            n
+            for n, (say, alt) in enumerate(zip(turns, alts, strict=False), start=1)
+            if task.startswith(say) or (alt and task.startswith(alt))
+        ),
+        default=0,
+    )
     seen.write_text(json.dumps(number))
     return number
 
@@ -118,8 +127,13 @@ def turn_paths() -> list[str]:
     table = CONFIG.get("turn_paths") or []
     if not table:
         return ALL_PATHS
-    prefixes = tuple(table[turn_number()])
-    return [path for path in ALL_PATHS if path.startswith(prefixes)]
+    current = turn_number()
+    prefixes = tuple(table[current])
+    matched = [path for path in ALL_PATHS if path.startswith(prefixes)]
+    if current == len(table) - 1:
+        assigned = tuple(prefix for row in table for prefix in row)
+        matched += [path for path in ALL_PATHS if not path.startswith(assigned)]
+    return matched
 
 
 def turn_permissions() -> list[str]:

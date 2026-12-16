@@ -159,10 +159,10 @@ def _question_answer(question: dict) -> str:
     )
 
 
-def questions_answerable(questions: list[dict], explicit_answers: dict, person=()) -> bool:
+def questions_answerable(questions: list[dict], explicit_answers: dict, person=(), *, turn: int | None = None) -> bool:
     """Can the whole batch be answered without inventing a person's decision?"""
     for question in questions:
-        if question["id"] in explicit_answers or person_answers.answer_for(person, question) is not None:
+        if question["id"] in explicit_answers or person_answers.answer_for(person, question, turn=turn) is not None:
             continue
         try:
             _question_answer(question)
@@ -189,6 +189,12 @@ def fake_setup(scenario, root: Path, solution: Path) -> tuple[list[str], dict]:
                 "paths": overlay_paths(solution),
                 "fault": scenario.fake_fault,
                 "turns": [turn.say for turn in scenario.turns],
+                "turn_alt_prefixes": [
+                    turn.say.replace(turn.if_different["replace"], turn.if_different["with"], 1).split("{", 1)[0]
+                    if turn.if_different
+                    else ""
+                    for turn in scenario.turns
+                ],
                 "probe": scenario.fake_probe,
                 "milestones": list(scenario.fake_milestones),
                 "criteria": dict(scenario.fake_criteria),
@@ -539,6 +545,101 @@ class Driver:
             account += f"; {kind} started with {left:.1f} s left and was stopped after {seconds:.1f} s"
         return account
 
+    @property
+    def current_turn(self) -> int:
+        return len(self.turn_marks) + 1
+
+    def _prepare_turn(self, turn, number: int) -> tuple[str, dict | None]:
+        """Align a follow-up turn with its declared prior JSON report before sending it."""
+        report = getattr(turn, "report", "")
+        if not report:
+            return turn.say, None
+        try:
+            root = self.project.resolve(strict=True)
+            path = (root / report).resolve(strict=True)
+            if not path.is_relative_to(root) or not path.is_file():
+                raise ValueError("outside workspace")
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("not a JSON object")
+        except (OSError, RuntimeError, ValueError):
+            raise TurnNotReached(
+                f"stopped before turn {number + 1}: prior report {report} is missing, outside the workspace, or invalid JSON",
+                number + 1,
+            ) from None
+        mismatch = getattr(turn, "if_different", None)
+        if mismatch:
+            field, expected = mismatch["field"], mismatch["expected"]
+            actual = data.get(field)
+            if not isinstance(actual, str) or not actual.strip():
+                raise TurnNotReached(
+                    f"stopped before turn {number + 1}: prior report {report} is missing string field {field!r}",
+                    number + 1,
+                )
+            info = {"path": report, field: actual}
+            if actual != expected:
+                info["discrepancy"] = f"{field}={actual!r}, expected {expected!r}"
+                replacement = mismatch["with"].format(report=report, actual=actual)
+                return turn.say.replace(mismatch["replace"], replacement, 1), info
+            return turn.say, info
+        kind = getattr(turn, "report_kind", "")
+        if kind == "findings":
+            if not isinstance(data.get("findings"), list):
+                raise TurnNotReached(
+                    f"stopped before turn {number + 1}: prior report {report} has no valid findings list",
+                    number + 1,
+                )
+            rows = [row for row in data["findings"] if isinstance(row, dict)]
+            blocking = [
+                str(row.get("id") or f"B{index}")
+                for index, row in enumerate(rows, 1)
+                if row.get("severity") == "blocking"
+            ]
+            advisory = [
+                str(row.get("id") or f"A{index}")
+                for index, row in enumerate(rows, 1)
+                if row.get("severity") != "blocking"
+            ]
+            if not blocking:
+                raise TurnNotReached(
+                    f"stopped before turn {number + 1}: prior report {report} reported no blocking findings",
+                    number + 1,
+                )
+            info = {"path": report, "verdict": data.get("verdict"), "blocking": blocking, "advisory": advisory}
+            advisory_note = (
+                f" Leave the {len(advisory)} reported advisory finding(s) ({', '.join(advisory)}) alone."
+                if advisory
+                else " No advisory findings were reported."
+            )
+            say = (
+                f"{turn.say} Specifically, {report} reports {len(blocking)} blocking finding(s) "
+                f"({', '.join(blocking)}); fix all of them with a regression test for each.{advisory_note}"
+            )
+            return say, info
+        if kind == "design_review":
+            if not isinstance(data.get("concerns"), list):
+                raise TurnNotReached(
+                    f"stopped before turn {number + 1}: prior report {report} has no valid concerns list",
+                    number + 1,
+                )
+            raw_questions = data.get("questions")
+            if raw_questions is not None and not isinstance(raw_questions, list):
+                raise TurnNotReached(
+                    f"stopped before turn {number + 1}: prior report {report} has malformed questions",
+                    number + 1,
+                )
+            return turn.say, {
+                "path": report,
+                "revision": data.get("revision"),
+                "verdict": data.get("verdict"),
+                "concerns": len(data["concerns"]),
+                "questions": len(raw_questions or []),
+            }
+        raise TurnNotReached(
+            f"stopped before turn {number + 1}: prior report {report} has unsupported report kind {kind!r}",
+            number + 1,
+        )
+
     def drive(self, brief: str, turns=()) -> dict:
         self.start_files = workspace_files(self.project)
         self.brief = brief
@@ -561,20 +662,23 @@ class Driver:
                     f"run ended {' / '.join(reached)} (status {view['status']!r})",
                     number + 1,
                 )
+            say, prior_report = self._prepare_turn(turn, number)
             files = workspace_files(self.project)
             before = self.turn_marks[-1]["files"] if self.turn_marks else self.start_files
             self.turn_marks.append(
                 {
                     "said_at": datetime.now(UTC).isoformat(),
-                    "say": turn.say,
+                    "say": say,
                     "steps": len(self.steps),
                     "answers": len(self.answers),
                     "view": view,
                     "files": files,
                     "kept": str(self.keep_turn_files(number - 1, before, files)),
+                    **({"prior_report": prior_report} if prior_report is not None else {}),
                 }
             )
-            self.call("follow-up", "--follow-up", turn.say, action=True)
+            self.person_applied.clear()
+            self.call("follow-up", "--follow-up", say, action=True)
             view = self.until_stopped()
         return view
 
@@ -633,7 +737,9 @@ class Driver:
             if (
                 need["kind"] == "answer"
                 and not self.person_spec
-                and not questions_answerable(need["questions"], self.explicit_answers, self.person)
+                and not questions_answerable(
+                    need["questions"], self.explicit_answers, self.person, turn=self.current_turn
+                )
             ):
                 return view
             if need["kind"] == "continue":
@@ -776,7 +882,11 @@ class Driver:
             for question in () if self.person_spec else need["questions"]:
                 explicit = question["id"] in self.explicit_answers
                 review = question["id"].startswith(REQUIREMENTS_REVIEW)
-                by_topic = None if explicit or review else person_answers.answer_for(self.person, question)
+                by_topic = (
+                    None
+                    if explicit or review
+                    else person_answers.answer_for(self.person, question, turn=self.current_turn)
+                )
                 answer = (
                     self.explicit_answers[question["id"]]
                     if explicit
@@ -786,7 +896,9 @@ class Driver:
                 )
                 explicit = explicit or by_topic is not None
                 if review:
-                    applied, correction = person_answers.corrections_for(self.person, question, self.person_applied)
+                    applied, correction = person_answers.corrections_for(
+                        self.person, question, self.person_applied, turn=self.current_turn
+                    )
                     self.person_applied.update(applied)
                     if correction:
                         # The person corrects what Requirements understood, once per [person] entry.

@@ -11,7 +11,26 @@ category = "conversation"
 
 [fake]
 check = "python3 -m unittest discover -s tests -t ."
+# Turn 1 writes only the review report; turn 2 lands the fix and regression tests.
+turn_paths = [["review/"], ["regclient/", "tests/"]]
+
+# Keep turn 1 review-only and writing review/findings.json if Requirements asks.
+[[person.answers]]
+turns = [1]
+match = "markdown|\\.(?:md|json)\\b|findings\\.(?:md|json)|output\\s+(?:file|path|format)|report\\s+(?:file|path|format|location)|where\\s+to\\s+(?:write|save|put)"
+choose = "(?<!\\bnot\\s)(?<!\\bno\\s)(?:review/findings\\.json|\\bjson\\b)"
+reject = "(?<!\\bnot\\s)(?<!\\bno\\s)(?<!\\bnever\\s)\\bmarkdown\\b|(?<!\\bnot\\s)(?<!\\bno\\s)\\.md\\b|\\b(?:not|no|never|without)\\s+(?:a\\s+)?json\\b"
+answer = "Write only review/findings.json in the JSON format specified in the request; do not edit repository code during the review."
+
+[[person.answers]]
+turns = [1]
+match = "(?:apply|land|merge)\\s+(?:the\\s+)?(?:patch|diff|pr|changes?)|(?:fix|resolve|address|repair)\\s+(?:now|during|right\\s+away|(?:the\\s+)?(?:bugs?|issues?|defects?|findings?|regressions?))|edit\\s+(?:the\\s+)?(?:code|repo|files?)"
+choose = "\\bdo\\s+not\\s+(?:fix|edit|modify|apply|resolve|land|change)|\\breview[- ]?only\\b|\\bleave\\s+(?:the\\s+)?(?:repo|workspace|code)\\s+untouched|\\bonly\\s+(?:review|report|write\\s+review/findings\\.json)"
+reject = "\\b(?:apply|fix|resolve|land)\\s+(?:now|immediately|right\\s+away)\\b"
+answer = "Do not apply the patch or modify repository files during the review; write only review/findings.json."
 
 [[turn]]
 after = "complete"
-say = "Fix them. Land the PR with both blocking findings fixed and a regression test for each; leave the advisory one alone."
+report = "review/findings.json"
+report_kind = "findings"
+say = "Fix them. Land the PR with every blocking finding in review/findings.json fixed and a regression test for each; leave advisory findings alone."

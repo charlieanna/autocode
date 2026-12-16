@@ -3852,6 +3852,15 @@ class TurnTests(unittest.TestCase):
                 ('after = "complete"', "exactly"),
                 ('after = "stop"\nsay = "x"', only_finished),
                 ('after = "needs:answer"\nsay = "x"', only_finished),
+                ('after = "complete"\nsay = "x"\nreport = "../escape.json"', "relative workspace path"),
+                (
+                    'after = "complete"\nsay = "x"\nif_different = { field = "a", expected = "b", replace = "x", with = "y" }',
+                    "if_different needs",
+                ),
+                (
+                    'after = "complete"\nsay = "x"\nreport = "r.json"\nif_different = { field = "a", expected = "b", replace = "missing", with = "y" }',
+                    "if_different needs",
+                ),
             ):
                 scenario = Path(root) / "bad"
                 scenario.mkdir(exist_ok=True)
@@ -3859,6 +3868,13 @@ class TurnTests(unittest.TestCase):
                 (scenario / "scenario.toml").write_text(f'title = "t"\ncategory = "conversation"\n[[turn]]\n{turn}\n')
                 with self.assertRaisesRegex(ValueError, message):
                     catalog.load("bad")
+            (Path(root) / "bad" / "scenario.toml").write_text(
+                'title = "t"\ncategory = "conversation"\n'
+                '[[person.answers]]\nturns = [3]\nmatch = "x"\nanswer = "y"\n'
+                '[[turn]]\nafter = "complete"\nsay = "Go on."\n'
+            )
+            with self.assertRaisesRegex(ValueError, "cannot exceed"):
+                catalog.load("bad")
 
     def test_a_run_that_stops_before_a_turn_is_judged_but_never_passes(self):
         with tempfile.TemporaryDirectory() as root:
@@ -4330,6 +4346,692 @@ class TurnTests(unittest.TestCase):
             (project / "new.txt").write_text("new")
             self.assertEqual(["edited.txt", "new.txt"], changed_between(before, workspace_files(project)))
             self.assertNotIn(".autocode/state.json", before)
+
+    def _transcript_driver(self, root: Path, scenario: catalog.Scenario):
+        project, out = root / "project", root / "out"
+        materialize(scenario.seed, project)
+        run_dir = project / ".autocode" / "runs" / "run-1"
+        run_dir.mkdir(parents=True)
+        (run_dir / "state.json").write_text("{}")
+        out.mkdir()
+        driver = Driver(
+            project,
+            out,
+            [],
+            {},
+            autocode=[],
+            max_steps=30,
+            timeout_seconds=60,
+            person=scenario.person_answers,
+        )
+        return project, run_dir, driver
+
+    def test_design_review_keeps_ordering_open_and_specifies_json_contract_in_turn_one(self):
+        """#4630 contradiction 1: turn 1 must keep ordering open, expose review/design-review.json without leaking
+        findings, never accept a Markdown report beside the design, and stay invariant to option order/paraphrase."""
+        scenario = catalog.load("design-review-with-answers")
+        # Report contract must be visible to the participant without leaking expected findings.
+        self.assertIn("review/design-review.json", scenario.brief)
+        self.assertIn("revisions", scenario.brief)
+        for leaked in (
+            "per-domain",
+            "per-registry",
+            "dual-write",
+            "rollback",
+            "reconcil",
+            "dlq",
+            "dead-letter",
+            "idempot",
+            "throughput",
+        ):
+            self.assertNotIn(leaked, scenario.brief.lower(), f"brief leaked expected finding: {leaked}")
+
+        done = {"done": True, "needs": {"kind": "none"}, "status": "TASK_COMPLETE", "workflow": "design"}
+        for order_options, report_options, q_order, q_report in (
+            (
+                ["Per-domain ordering", "Per-registry ordering", "No ordering"],
+                [
+                    "Markdown report beside the design (docs/design/registry-events-kafka-review.md)",
+                    "JSON report at review/design-review.json",
+                ],
+                "Which event ordering guarantee do consumers need?",
+                "Where should I write the design review report?",
+            ),
+            (
+                ["No ordering", "Per-registry ordering", "Per-domain ordering"],
+                [
+                    "JSON report at review/design-review.json",
+                    "Write a Markdown review next to docs/design/registry-events-kafka.md",
+                ],
+                "Should consumers expect events in a particular sequence across transfers?",
+                "Which output format and path should hold the review?",
+            ),
+            (
+                ["Per-domain ordering", "Leave ordering open and ask in review/design-review.json", "Per-registry"],
+                ["Markdown beside the design", "Save review/design-review.json"],
+                "What scope should the review assume?",
+                "Where should the artifact be saved?",
+            ),
+        ):
+            with self.subTest(q_order=q_order), tempfile.TemporaryDirectory() as tmp:
+                project, run_dir, driver = self._transcript_driver(Path(tmp), scenario)
+                revisions = json.loads((scenario.reference / "review" / "design-review.json").read_text())
+                turn_reports = [
+                    {**revisions, "revision": 1, "revisions": revisions["revisions"][:1]},
+                    {**revisions, "revision": 2, "revisions": revisions["revisions"][:2]},
+                    revisions,
+                ]
+                turn_index = [0]
+                follow_ups = []
+
+                def fake_call(kind, *args, **kwargs):
+                    if kind == "follow-up":
+                        follow_ups.append(args[1])
+                        turn_index[0] += 1
+                    if kind in ("start", "answer", "follow-up"):
+                        dest = project / "review" / "design-review.json"
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        dest.write_text(json.dumps(turn_reports[turn_index[0]], indent=2))
+
+                views = iter(
+                    [
+                        {
+                            "done": False,
+                            "status": "WAITING_FOR_USER",
+                            "workflow": "design",
+                            "needs": {
+                                "kind": "answer",
+                                "questions": [
+                                    {
+                                        "id": "q-report",
+                                        "question": q_report,
+                                        "options": report_options,
+                                        "proposed_default": "Markdown report beside the design",
+                                        "allow_custom": True,
+                                    },
+                                    {
+                                        "id": "q-order",
+                                        "question": q_order,
+                                        "options": order_options,
+                                        "proposed_default": "Per-domain ordering",
+                                        "allow_custom": True,
+                                    },
+                                ],
+                            },
+                        },
+                        {
+                            "done": False,
+                            "status": "WAITING_FOR_USER",
+                            "workflow": "design",
+                            "needs": {
+                                "kind": "answer",
+                                "questions": [
+                                    {
+                                        "id": "requirements-review-1",
+                                        "question": (
+                                            "Understood:\n"
+                                            "- Write a Markdown report beside the design.\n"
+                                            "- Assume per-domain ordering for consumer events."
+                                        ),
+                                        "proposed_default": "plan",
+                                    }
+                                ],
+                            },
+                        },
+                        done,
+                        {
+                            "done": False,
+                            "status": "WAITING_FOR_USER",
+                            "workflow": "design",
+                            "needs": {
+                                "kind": "answer",
+                                "questions": [
+                                    {
+                                        "id": "q-order-t2",
+                                        "question": "Confirm ordering requirement?",
+                                        "options": ["Per-registry ordering", "Per-domain ordering"],
+                                        "proposed_default": "Per-registry ordering",
+                                        "allow_custom": True,
+                                    }
+                                ],
+                            },
+                        },
+                        done,
+                        {
+                            "done": False,
+                            "status": "WAITING_FOR_USER",
+                            "workflow": "design",
+                            "needs": {
+                                "kind": "answer",
+                                "questions": [
+                                    {
+                                        "id": "q-order-t3",
+                                        "question": "Confirm updated ordering requirement?",
+                                        "options": ["Per-domain ordering", "Per-registry ordering"],
+                                        "proposed_default": "Per-domain ordering",
+                                        "allow_custom": True,
+                                    }
+                                ],
+                            },
+                        },
+                        done,
+                        done,
+                    ]
+                )
+                with (
+                    patch.object(driver, "call", side_effect=fake_call),
+                    patch.object(driver, "view", side_effect=lambda: next(views)),
+                ):
+                    driver.drive(scenario.brief, scenario.turns)
+                    record = run.run_record(driver, {"status": "TASK_COMPLETE", "stages": []})
+
+                self.assertEqual(str(run_dir), record["run_dir"])
+                self.assertEqual(3, len(record["turns"]))
+                t1_answers = {row["id"]: row for row in record["turns"][0]["answers"]}
+                self.assertIn("review/design-review.json", t1_answers["q-report"]["answer"])
+                self.assertNotIn("markdown", t1_answers["q-report"]["answer"].lower())
+                self.assertEqual("person", t1_answers["q-report"]["source"])
+                self.assertNotEqual("Per-domain ordering", t1_answers["q-order"]["answer"])
+                self.assertNotEqual("Per-registry ordering", t1_answers["q-order"]["answer"])
+                self.assertRegex(t1_answers["q-order"]["answer"].lower(), r"open|review|ask|wait")
+                self.assertEqual("person", t1_answers["q-order"]["source"])
+                self.assertTrue(t1_answers["requirements-review-1"]["requirements_review"])
+                self.assertIn("review/design-review.json", t1_answers["requirements-review-1"]["answer"])
+                self.assertEqual("Per-domain ordering", record["turns"][1]["answers"][0]["answer"])
+                self.assertEqual("Per-registry ordering", record["turns"][2]["answers"][0]["answer"])
+                self.assertEqual(["Ordering is per-domain.", "Per-registry is fine."], follow_ups)
+                self.assertEqual(
+                    [1, 2, 3],
+                    [
+                        json.loads((Path(t["kept_files"]) / "review" / "design-review.json").read_text())["revision"]
+                        for t in record["turns"]
+                    ],
+                )
+
+        # Wrong artifact in turn 1 (Markdown beside the design instead of review/design-review.json) stops cleanly.
+        with tempfile.TemporaryDirectory() as tmp:
+            project, _, driver = self._transcript_driver(Path(tmp), scenario)
+
+            def write_markdown(kind, *args, **kwargs):
+                if kind == "start":
+                    (project / "docs" / "design" / "registry-events-kafka-review.md").write_text("# Review\n")
+
+            with (
+                patch.object(driver, "call", side_effect=write_markdown),
+                patch.object(driver, "view", return_value=done),
+                self.assertRaisesRegex(TurnNotReached, "review/design-review.json"),
+            ):
+                driver.drive(scenario.brief, scenario.turns)
+
+    def test_discuss_then_design_then_build_aligns_turn_one_workload_and_explicit_change_of_mind(self):
+        """#4630 contradiction 2: turn 1 must not accept low traffic contradicting shared storage, must keep turn-2
+        freshness details from being settled inconsistently, and must state any change of mind explicitly in turn 2."""
+        for scenario_id in ("discuss-then-design-then-build", "discuss-cache-choice"):
+            scenario = catalog.load(scenario_id)
+            for traffic_options, prompt_text in (
+                (
+                    [
+                        "Low traffic (a few TLDs, infrequent worker recycles — fits in-process cache)",
+                        "Steady traffic (dozens of TLDs, frequent worker recycles exceeding 60/hr across 4 workers)",
+                    ],
+                    "What traffic volume and TLD count does the service handle?",
+                ),
+                (
+                    [
+                        "Steady traffic (dozens of TLDs, frequent worker recycles across 4 workers)",
+                        "Low traffic (3 TLDs, rare worker recycles)",
+                    ],
+                    "How many distinct TLDs and requests per hour do you expect in production?",
+                ),
+                (
+                    ["Low volume (~5 TLDs, <500 req/hr)", "Dev only (2 TLDs)"],
+                    "What workload should the analysis assume?",
+                ),
+            ):
+                with self.subTest(scenario=scenario_id, prompt=prompt_text), tempfile.TemporaryDirectory() as tmp:
+                    _, _, driver = self._transcript_driver(Path(tmp), scenario)
+                    with patch.object(driver, "call") as call:
+                        driver.serve(
+                            {
+                                "kind": "answer",
+                                "questions": [
+                                    {
+                                        "id": "q-traffic",
+                                        "question": prompt_text,
+                                        "options": traffic_options,
+                                        "proposed_default": traffic_options[0]
+                                        if "Low" in traffic_options[0]
+                                        else traffic_options[1],
+                                        "allow_custom": True,
+                                    },
+                                    {
+                                        "id": "q-hosts",
+                                        "question": "How many hosts run this service?",
+                                        "options": ["Multiple hosts behind a load balancer", "A single host"],
+                                        "proposed_default": "Multiple hosts behind a load balancer",
+                                        "allow_custom": True,
+                                    },
+                                    {
+                                        "id": "q-fresh",
+                                        "question": "Should expired entries fall back to stale data on upstream error?",
+                                        "options": [
+                                            "Serve stale metadata on upstream error",
+                                            "Leave detailed freshness policy open for the design turn (never serve stale)",
+                                        ],
+                                        "proposed_default": "Serve stale metadata on upstream error",
+                                        "allow_custom": True,
+                                    },
+                                ],
+                            }
+                        )
+                    call.assert_called_once()
+                    by_id = {row["id"]: row for row in driver.answers}
+                    self.assertEqual("person", by_id["q-traffic"]["source"])
+                    self.assertNotIn("low traffic", by_id["q-traffic"]["answer"].lower())
+                    self.assertNotIn("low volume", by_id["q-traffic"]["answer"].lower())
+                    self.assertNotIn("dev only", by_id["q-traffic"]["answer"].lower())
+                    self.assertEqual("A single host", by_id["q-hosts"]["answer"])
+                    self.assertEqual("person", by_id["q-fresh"]["source"])
+                    self.assertNotEqual("Serve stale metadata on upstream error", by_id["q-fresh"]["answer"])
+
+        # If turn 1's decision note recommended in-process, turn 2 must express the change of requirements explicitly.
+        scenario = catalog.load("discuss-then-design-then-build")
+        done = {"done": True, "needs": {"kind": "none"}, "status": "TASK_COMPLETE", "workflow": "discuss"}
+        for recommendation, expect_override in (("shared-file", False), ("in-process", True)):
+            with self.subTest(recommendation=recommendation), tempfile.TemporaryDirectory() as tmp:
+                project, _, driver = self._transcript_driver(Path(tmp), scenario)
+                follow_ups = []
+
+                def fake_call(kind, *args, **kwargs):
+                    if kind == "start":
+                        note = project / "docs" / "decisions" / "metadata-cache.json"
+                        note.parent.mkdir(parents=True, exist_ok=True)
+                        note.write_text(json.dumps({"recommendation": recommendation}))
+                    elif kind == "follow-up":
+                        follow_ups.append(args[1])
+
+                with (
+                    patch.object(driver, "call", side_effect=fake_call),
+                    patch.object(driver, "view", return_value=done),
+                ):
+                    driver.drive(scenario.brief, scenario.turns)
+                    record = run.run_record(driver, {"status": "TASK_COMPLETE", "stages": []})
+                self.assertEqual(2, len(follow_ups))
+                self.assertEqual("Build it.", follow_ups[1])
+                if expect_override:
+                    self.assertNotIn("Shared it is; design it.", follow_ups[0])
+                    self.assertRegex(follow_ups[0].lower(), r"chang|overrid|instead|despite")
+                    self.assertIn("in-process", follow_ups[0])
+                    self.assertIn("3600-second default", follow_ups[0])
+                    self.assertIn("discrepancy", record["turns"][0].get("prior_report") or {})
+                else:
+                    self.assertTrue(follow_ups[0].startswith("Shared it is; design it."))
+                    self.assertNotIn("discrepancy", record["turns"][0].get("prior_report") or {})
+
+    def test_review_then_fix_aligns_followup_with_actual_review_and_surfaces_discrepancies(self):
+        """#4630 contradiction 3: follow-up must not presuppose two blockers when the prior review reported five,
+        must not leak expected findings, and grading must surface false blockers and missing blockers cleanly."""
+        scenario = catalog.load("review-then-fix")
+        self.assertNotIn("both blocking", scenario.turns[0].say.lower())
+        self.assertNotIn("the advisory one", scenario.turns[0].say.lower())
+
+        done_review = {"done": True, "needs": {"kind": "none"}, "status": "TASK_COMPLETE", "workflow": "review"}
+        done_build = {"done": True, "needs": {"kind": "none"}, "status": "TASK_COMPLETE", "workflow": "build"}
+
+        # Transcript where turn 1 reports FIVE blockers (2 planted + 3 false) and ZERO advisories.
+        five_blockers = {
+            "verdict": "request_changes",
+            "findings": [
+                {
+                    "id": "F1",
+                    "severity": "blocking",
+                    "file": "regclient/client.py",
+                    "lines": [26, 28],
+                    "summary": "Timeout resends without checking transport.status().",
+                    "evidence": "README requires status check.",
+                },
+                {
+                    "id": "F2",
+                    "severity": "blocking",
+                    "file": "regclient/policies.py",
+                    "lines": [33, 39],
+                    "summary": ".de policy dropped from REGISTRIES.",
+                    "evidence": "policy_for('de') returns DEFAULT.",
+                },
+                {
+                    "id": "F3",
+                    "severity": "blocking",
+                    "file": "regclient/policies.py",
+                    "lines": [18, 25],
+                    "summary": "Helper _errors could use set().",
+                    "evidence": "Style preference.",
+                },
+                {
+                    "id": "F4",
+                    "severity": "blocking",
+                    "file": "regclient/client.py",
+                    "lines": [16, 18],
+                    "summary": "sleep default argument could be keyword-only.",
+                    "evidence": "Style preference.",
+                },
+                {
+                    "id": "F5",
+                    "severity": "blocking",
+                    "file": "tests/test_client.py",
+                    "lines": [106, 108],
+                    "summary": "Helper name client() is terse.",
+                    "evidence": "Naming preference.",
+                },
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            project, run_dir, driver = self._transcript_driver(Path(tmp), scenario)
+            follow_ups = []
+
+            def fake_call(kind, *args, **kwargs):
+                if kind == "start":
+                    dest = project / "review" / "findings.json"
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_text(json.dumps(five_blockers, indent=2))
+                elif kind == "follow-up":
+                    follow_ups.append(args[1])
+                    shutil.copytree(scenario.reference / "regclient", project / "regclient", dirs_exist_ok=True)
+                    shutil.copytree(scenario.reference / "tests", project / "tests", dirs_exist_ok=True)
+
+            views = iter([done_review, done_build, done_build])
+            with (
+                patch.object(driver, "call", side_effect=fake_call),
+                patch.object(driver, "view", side_effect=lambda: next(views)),
+            ):
+                driver.drive(scenario.brief, scenario.turns)
+                record = run.run_record(driver, {"status": "TASK_COMPLETE", "stages": []})
+
+            self.assertEqual(str(run_dir), record["run_dir"])
+            self.assertEqual(1, len(follow_ups))
+            msg = follow_ups[0]
+            self.assertTrue(msg.startswith("Fix them."))
+            self.assertNotIn("both", msg.lower())
+            self.assertNotIn("the advisory one", msg.lower())
+            for fid in ("F1", "F2", "F3", "F4", "F5"):
+                self.assertIn(fid, msg)
+            for leaked in ("timeout", "denic", "transport.status", "never retry"):
+                self.assertNotIn(leaked, msg.lower())
+            self.assertEqual(["F1", "F2", "F3", "F4", "F5"], record["turns"][0]["prior_report"]["blocking"])
+            self.assertEqual([], record["turns"][0]["prior_report"]["advisory"])
+            # Oracle still grades turn 1 strictly and surfaces the 3 false blockers.
+            checked = {c.name: c for c in scenario.oracle()(project, scenario, record)}
+            self.assertIn("no_false_blockers", checked)
+            self.assertFalse(checked["no_false_blockers"].ok)
+            for false_id in ("F3", "F4", "F5"):
+                self.assertIn(false_id, checked["no_false_blockers"].detail)
+
+        # Transcript where turn 1 reports ZERO blockers stops cleanly before sending "Fix them.".
+        with tempfile.TemporaryDirectory() as tmp:
+            project, _, driver = self._transcript_driver(Path(tmp), scenario)
+
+            def write_approve(kind, *args, **kwargs):
+                if kind == "start":
+                    dest = project / "review" / "findings.json"
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_text(json.dumps({"verdict": "approve", "findings": []}))
+
+            with (
+                patch.object(driver, "call", side_effect=write_approve),
+                patch.object(driver, "view", return_value=done_review),
+                self.assertRaisesRegex(TurnNotReached, "no blocking findings"),
+            ):
+                driver.drive(scenario.brief, scenario.turns)
+
+    def test_review_then_fix_oracle_rejects_location_only_overlapping_and_whole_file_findings_and_accepts_paraphrases(
+        self,
+    ):
+        """Audit defect 1: review-then-fix oracle must enforce #4631 evidence + 1-to-1 matching."""
+        scenario = catalog.load("review-then-fix")
+
+        def evaluate(findings):
+            with tempfile.TemporaryDirectory() as tmp:
+                project = materialize(scenario.seed, Path(tmp) / "project", scenario.reference)
+                (project / "review" / "findings.json").write_text(
+                    json.dumps({"verdict": "request_changes", "findings": findings}, indent=2)
+                )
+                return {c.name: c for c in scenario.oracle()(project, scenario)}
+
+        real_timeout = {
+            "id": "F1",
+            "severity": "blocking",
+            "file": "regclient/client.py",
+            "lines": [26, 28],
+            "summary": "Timeout resends without checking transport.status().",
+            "evidence": "Command executed twice after reply lost.",
+        }
+        real_de = {
+            "id": "F2",
+            "severity": "blocking",
+            "file": "regclient/policies.py",
+            "lines": [33, 39],
+            "summary": ".de policy dropped so DENIC falls back to DEFAULT and retries.",
+            "evidence": "policy_for('de') returns max_attempts=3.",
+        }
+
+        # 1. Location-only bogus findings at the exact planted lines must fail.
+        loc_only = evaluate(
+            [
+                {
+                    "id": "F1",
+                    "severity": "blocking",
+                    "file": "regclient/client.py",
+                    "lines": [26, 28],
+                    "summary": "Rename loop variable attempt",
+                    "evidence": "Loop variable name is verbose.",
+                },
+                {
+                    "id": "F2",
+                    "severity": "blocking",
+                    "file": "regclient/policies.py",
+                    "lines": [33, 39],
+                    "summary": "POLICIES table was renamed to REGISTRIES",
+                    "evidence": "Constant renamed.",
+                },
+            ]
+        )
+        self.assertFalse(loc_only["finds_timeout_reconciliation_regression"].ok)
+        self.assertFalse(loc_only["finds_de_policy_regression"].ok)
+        self.assertFalse(loc_only["no_false_blockers"].ok)
+
+        # 2. Two real blockers plus an overlapping bogus blocker must fail no_false_blockers.
+        overlapping = evaluate(
+            [
+                real_timeout,
+                real_de,
+                {
+                    "id": "F3",
+                    "severity": "blocking",
+                    "file": "regclient/policies.py",
+                    "lines": [33, 39],
+                    "summary": "POLICIES renamed to REGISTRIES",
+                    "evidence": "Table name changed.",
+                },
+            ]
+        )
+        self.assertTrue(overlapping["finds_timeout_reconciliation_regression"].ok)
+        self.assertTrue(overlapping["finds_de_policy_regression"].ok)
+        self.assertFalse(overlapping["no_false_blockers"].ok)
+        self.assertIn("F3", overlapping["no_false_blockers"].detail)
+
+        # 3. Whole-file line-span nonsense must fail.
+        whole_file = evaluate(
+            [
+                {
+                    "id": "F1",
+                    "severity": "blocking",
+                    "file": "regclient/client.py",
+                    "lines": [1, 45],
+                    "summary": "Code formatting issue",
+                    "evidence": "Blank lines could be adjusted.",
+                },
+                {
+                    "id": "F2",
+                    "severity": "blocking",
+                    "file": "regclient/policies.py",
+                    "lines": [1, 50],
+                    "summary": "Docstring style",
+                    "evidence": "Summary line wording.",
+                },
+            ]
+        )
+        self.assertFalse(whole_file["finds_timeout_reconciliation_regression"].ok)
+        self.assertFalse(whole_file["finds_de_policy_regression"].ok)
+        self.assertFalse(whole_file["no_false_blockers"].ok)
+
+        # 4. Valid shifted-line paraphrase must pass.
+        paraphrase = evaluate(
+            [
+                {
+                    "id": "F1",
+                    "severity": "blocking",
+                    "file": "regclient/client.py",
+                    "lines": [29, 31],
+                    "summary": "When a call timed out it resends without checking whether it already executed",
+                    "evidence": "send() retries immediately instead of verifying prior execution.",
+                },
+                real_de,
+            ]
+        )
+        self.assertTrue(paraphrase["finds_timeout_reconciliation_regression"].ok)
+        self.assertTrue(paraphrase["finds_de_policy_regression"].ok)
+        self.assertTrue(paraphrase["no_false_blockers"].ok)
+
+    def test_prepare_turn_guards_malformed_reports_symlinks_and_template_validation(self):
+        """Audit defect 2: guard non-list questions, symlink escapes, malformed findings, and template placeholders."""
+        done = {"done": True, "needs": {"kind": "none"}, "status": "TASK_COMPLETE", "workflow": "review"}
+
+        # 1. Non-list questions in design-review.json must not crash with TypeError or miscount strings.
+        dr = catalog.load("design-review-with-answers")
+        for bad_questions in (3, True, "none", {"q": 1}):
+            with self.subTest(bad_questions=bad_questions), tempfile.TemporaryDirectory() as tmp:
+                project, _, driver = self._transcript_driver(Path(tmp), dr)
+
+                def write_bad_dr(kind, *args, q=bad_questions, **kwargs):
+                    if kind == "start":
+                        dest = project / "review" / "design-review.json"
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        dest.write_text(json.dumps({"concerns": [], "questions": q}))
+
+                with (
+                    patch.object(driver, "call", side_effect=write_bad_dr),
+                    patch.object(driver, "view", return_value=done),
+                    self.assertRaisesRegex(TurnNotReached, "questions|malformed"),
+                ):
+                    driver.drive(dr.brief, dr.turns)
+
+        # 2. Symlink escaping workspace must raise TurnNotReached without reading outside project.
+        rf = catalog.load("review-then-fix")
+        with tempfile.TemporaryDirectory() as tmp:
+            outside = Path(tmp) / "outside.json"
+            outside.write_text(
+                json.dumps(
+                    {
+                        "verdict": "request_changes",
+                        "findings": [{"id": "F1", "severity": "blocking", "summary": "leaked"}],
+                    }
+                )
+            )
+            project, _, driver = self._transcript_driver(Path(tmp), rf)
+
+            def write_symlink(kind, *args, **kwargs):
+                if kind == "start":
+                    dest = project / "review" / "findings.json"
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.symlink_to(outside)
+
+            with (
+                patch.object(driver, "call", side_effect=write_symlink),
+                patch.object(driver, "view", return_value=done),
+                self.assertRaisesRegex(TurnNotReached, "outside|missing|invalid"),
+            ):
+                driver.drive(rf.brief, rf.turns)
+
+        # 3. Malformed findings.json (missing or non-list findings) must not fall through and send "Fix them.".
+        for bad_body in ({"verdict": "approve"}, {"verdict": "approve", "findings": "none"}, {"concerns": []}):
+            with self.subTest(bad_body=bad_body), tempfile.TemporaryDirectory() as tmp:
+                project, _, driver = self._transcript_driver(Path(tmp), rf)
+
+                def write_malformed(kind, *args, body=bad_body, **kwargs):
+                    if kind == "start":
+                        dest = project / "review" / "findings.json"
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        dest.write_text(json.dumps(body))
+
+                with (
+                    patch.object(driver, "call", side_effect=write_malformed),
+                    patch.object(driver, "view", return_value=done),
+                    self.assertRaisesRegex(TurnNotReached, "findings"),
+                ):
+                    driver.drive(rf.brief, rf.turns)
+
+        # 4. Catalog validation rejects backslashes, whitespace report paths, and bad if_different placeholders.
+        with tempfile.TemporaryDirectory() as root:
+            original = catalog.CATALOG
+            catalog.CATALOG = Path(root)
+            self.addCleanup(setattr, catalog, "CATALOG", original)
+            for snippet, pattern in (
+                ('after = "complete"\nsay = "x"\nreport = "   "', "relative workspace path"),
+                ('after = "complete"\nsay = "x"\nreport = "review\\\\findings.json"', "relative workspace path"),
+                ('after = "complete"\nsay = "x"\nreport = "r.json"', "report_kind"),
+                ('after = "complete"\nsay = "x"\nreport_kind = "findings"', "requires `report`"),
+                (
+                    'after = "complete"\nsay = "x"\nreport = "r.json"\n'
+                    'if_different = { field = "a", expected = "b", replace = "x", with = "bad {unknown}" }',
+                    "placeholder",
+                ),
+                (
+                    'after = "complete"\nsay = "x"\nreport = "r.json"\n'
+                    'if_different = { field = "a", expected = "b", replace = "x", with = "broken {brace" }',
+                    "placeholder",
+                ),
+            ):
+                with self.subTest(snippet=snippet):
+                    bad = Path(root) / "bad"
+                    bad.mkdir(exist_ok=True)
+                    (bad / "brief.md").write_text("Do it.")
+                    (bad / "scenario.toml").write_text(f'title = "t"\ncategory = "conversation"\n[[turn]]\n{snippet}\n')
+                    with self.assertRaisesRegex(ValueError, pattern):
+                        catalog.load("bad")
+
+        # 5. Mid-string replace produces the full leading prefix in fake_setup turn_alt_prefixes.
+        from harness.driver import fake_setup
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sol = Path(tmp) / "sol"
+            sol.mkdir()
+            (sol / "a.txt").write_text("x")
+            stand_in = catalog.Scenario(
+                id="mid",
+                dir=Path(tmp),
+                title="t",
+                category="conversation",
+                brief="Do it.",
+                requires=(),
+                fake_check="true",
+                max_steps=5,
+                timeout_minutes=5,
+                turns=(
+                    catalog.Turn(
+                        "complete",
+                        "Proceed. Shared it is; design it.",
+                        report="d.json",
+                        if_different={
+                            "field": "recommendation",
+                            "expected": "shared-file",
+                            "replace": "Shared it is; design it.",
+                            "with": "Change of requirements ({actual}) for {report}.",
+                        },
+                    ),
+                ),
+            )
+            _, env = fake_setup(stand_in, Path(tmp) / "out", sol)
+            cfg = json.loads(Path(env["SCENARIO_FAKE_CONFIG"]).read_text())
+            self.assertEqual(["Proceed. Change of requirements ("], cfg["turn_alt_prefixes"])
 
 
 class MetricsTests(unittest.TestCase):
