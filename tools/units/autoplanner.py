@@ -241,8 +241,6 @@ EVIDENCE_FACTS = (
     + verification_plan.GIT_STATUS_RULE
     + "\n"
     + verification_plan.SHELL_SYNTAX_RULE
-    + "\n"
-    + verification_plan.WORKTREE_GIT_METADATA_RULE
     + prompts.get("fragments/autoplanner/evidence-facts.md")
 )
 REVISION_CONFLICT_RULE = prompts.get("fragments/autoplanner/revision-conflict-rule.md")
@@ -1651,6 +1649,7 @@ def context(state: RunState, stage, state_path, *, response_schema=None):
             + ("" if compact_final or fresh_draft else examples.RULE)
             + author_rules["milestone_handoff"]
             + EVIDENCE_FACTS
+            + ("" if stage == "requirements" else "\n" + verification_plan.WORKTREE_GIT_METADATA_RULE)
             + ("" if fresh_bugfix_draft else author_rules["revision_conflicts"])
             + ("" if compact_final or stage in ("review_plan", "plan_review") else CONTRACT_FIELDS_RULE)
         )

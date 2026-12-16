@@ -165,7 +165,8 @@ def _shell_segments(command: str) -> list[list[str]]:
         tokens = list(lexer)
     except ValueError:
         return []
-    segments, current = [], []
+    segments: list[list[str]] = []
+    current: list[str] = []
     for token in tokens:
         if token in (";", "&", "|", "&&", "||"):
             if current:

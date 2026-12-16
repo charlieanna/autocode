@@ -418,7 +418,33 @@ class PlanningAndPlanReviewTests(unittest.TestCase):
             task_steps.refuse(state, task, {}, ".", ".", object(), continuation=True)
         self.assertIn(plan.WORKTREE_GIT_METADATA_RULE, str(refused.exception))
 
-        self.assertIn(plan.WORKTREE_GIT_METADATA_RULE, autoplanner.EVIDENCE_FACTS)
+        plan_state = {
+            "version": 3,
+            "task_id": "t-prompts",
+            "task": "Design two services",
+            "workspace": ".",
+            "settings": {
+                "joint_planning": True,
+                "roles": {
+                    "requirements": {"engine": "codex"},
+                    "task_planner": {"engine": "codex"},
+                    "plan_reviewer": {"engine": "codex"},
+                },
+            },
+            "answers": {},
+            "user_events": [],
+        }
+        for stage in ("draft_plan", "review_plan"):
+            prompt = autoplanner.prepare(plan_state, stage, "/run/state.json", runner.SCHEMA_DIR).prompt
+            self.assertIn(plan.WORKTREE_GIT_METADATA_RULE, prompt)
+        for stage in ("requirements_gather", "requirements"):
+            req_state = (
+                {**plan_state, "settings": {**plan_state["settings"], "planning_flow": "v2"}}
+                if stage == "requirements"
+                else plan_state
+            )
+            prompt = autoplanner.prepare(req_state, stage, "/run/state.json", runner.SCHEMA_DIR).prompt
+            self.assertNotIn(plan.WORKTREE_GIT_METADATA_RULE, prompt)
         upstream = ModelRequest(
             "task_planner",
             "review_completion",

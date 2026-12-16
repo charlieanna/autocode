@@ -272,7 +272,9 @@ def reopen(
     found = approved_defect(state, command=command, tail=tail, observe=observe, diagnosed=diagnosed)
     if found is None:
         return False
-    contract = state["goal_contract"]
+    contract = state.get("goal_contract")
+    if not isinstance(contract, dict) or not isinstance(contract.get("body"), dict):
+        return False
     body = contract["body"]
     plan_defects.settle(state, [found], body, contract_identity.token(contract))
     state.pop("user_request", None)
