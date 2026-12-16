@@ -433,8 +433,8 @@ def view(
     if reconcile is not None:
         next_action = {
             "needs": reconcile,
-            "pause_category": None,
-            "pause_category_label": None,
+            "pause_category": next_action.get("pause_category"),
+            "pause_category_label": next_action.get("pause_category_label"),
             "next_command": pause_command.command(
                 {**reconcile, "kind": "resume"},
                 for_client=True,

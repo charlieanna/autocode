@@ -483,6 +483,8 @@ class CheckpointCliTests(unittest.TestCase):
         self.assertEqual(before, self.path.read_bytes(), "Status read must stay read-only")
         view = json.loads(status.stdout)["view"]
         self.assertEqual("PAUSED_PROCESS_CLEANUP", view["status"])
+        self.assertEqual("autocode", view["pause_category"])
+        self.assertEqual("AutoCode", view["pause_category_label"])
         command = client.named(view, self.workspace, self.run)
         self.assertEqual(["--reconcile-only", "-"], command.argv)
 
@@ -490,14 +492,13 @@ class CheckpointCliTests(unittest.TestCase):
         self.assertEqual(0, reconciled.returncode, reconciled.stderr + reconciled.stdout)
         payload = json.loads(reconciled.stdout)
         self.assertEqual("PAUSED_UNCERTAIN_STAGE", payload["view"]["status"])
+        self.assertEqual("autocode", payload["view"]["pause_category"])
         self.assertFalse(payload["view"]["done"])
+        self.assertIn(cleanup_reason, payload["view"]["stop_reason"])
+        self.assertEqual("resume", (payload["view"].get("needs") or {}).get("kind"))
         current = json.loads(self.path.read_text())
         self.assertEqual("PAUSED_UNCERTAIN_STAGE", current["status"])
-        receipts = list(((current.get("resolver") or {}).get("operational_receipts") or {}).values())
-        self.assertTrue(
-            any(cleanup_reason in ((row.get("decision") or {}).get("rationale") or "") for row in receipts),
-            receipts,
-        )
+        self.assertIn(cleanup_reason, current["stop_reason"])
         self.assertEqual(cleanup_reason, current["active_stage"]["cleanup_error"])
         self.assertFalse(marker.exists(), "Stale active-processes.json must be removed after confirming exit")
         self.assertEqual(self.state["active_stage"], current["active_stage"])
@@ -634,3 +635,67 @@ class CheckpointCliTests(unittest.TestCase):
             )
         self.assertEqual({"kind": "continue", "action": "--resume-paused"}, view["needs"])
         self.assertNotIn("--reconcile-only", view.get("next_command") or "")
+
+    def test_reconciliation_preserves_pause_category_and_allows_unfinished_cleanup_to_continue(self):
+        """Reconciling PAUSED_PROCESS_CLEANUP keeps pause_category='autocode' (None for RUNNING) and lets unfinished stages continue (#4620)."""
+        import json
+
+        dead_workers = {"kind": "absent", "reason": None, "checked_workers": True}
+
+        # 1. Stale RUNNING reconciliation keeps pause_category=None / pause_category_label=None.
+        running = checkpoint()
+        running_fresh = inspection(running["active_stage"]["supervision"], owner=False, keeper=False, provider=False)
+        running_view = run_view.view(
+            running,
+            run_dir=Path("/r"),
+            workspace=Path("/w"),
+            liveness=running_fresh,
+            controller={"kind": "ended"},
+            workers_observation=dead_workers,
+        )
+        self.assertIn("--reconcile-only", running_view.get("next_command") or "")
+        self.assertIsNone(running_view["pause_category"])
+        self.assertIsNone(running_view["pause_category_label"])
+
+        # 2. Reconcilable PAUSED_PROCESS_CLEANUP keeps pause_category='autocode' / 'AutoCode'.
+        paused = copy.deepcopy(running)
+        paused["status"] = "PAUSED_PROCESS_CLEANUP"
+        paused["stop_reason"] = "Independent keeper stopped without verified cleanup"
+        paused_view = run_view.view(
+            paused,
+            run_dir=Path("/r"),
+            workspace=Path("/w"),
+            liveness=running_fresh,
+            controller={"kind": "boundary"},
+            workers_observation=dead_workers,
+        )
+        self.assertIn("--reconcile-only", paused_view.get("next_command") or "")
+        self.assertEqual("autocode", paused_view["pause_category"])
+        self.assertEqual("AutoCode", paused_view["pause_category_label"])
+
+        # 3. End-to-end CLI reconciliation of an unfinished PAUSED_PROCESS_CLEANUP preserves stop_reason
+        # and leaves needs={'kind': 'continue', 'abandon_stage': ...} so agent-step continue can advance to completion.
+        self.state["status"] = "PAUSED_PROCESS_CLEANUP"
+        self.state["stop_reason"] = "Independent keeper stopped without verified cleanup"
+        self.state["active_stage"].pop("finished_at", None)
+        self.state["active_stage"].pop("exit_code", None)
+        self.path.write_text(json.dumps(self.state))
+
+        status = self.invoke("--status", "--json")
+        self.assertEqual(0, status.returncode, status.stderr)
+        before_view = json.loads(status.stdout)["view"]
+        self.assertEqual("autocode", before_view["pause_category"])
+        self.assertEqual("AutoCode", before_view["pause_category_label"])
+        command = client.named(before_view, self.workspace, self.run)
+        self.assertEqual(["--reconcile-only", "-"], command.argv)
+
+        reconciled = self.invoke(*command.argv, "--json", env=command.env)
+        self.assertEqual(0, reconciled.returncode, reconciled.stderr + reconciled.stdout)
+        after_view = json.loads(reconciled.stdout)["view"]
+        self.assertEqual("PAUSED_UNCERTAIN_STAGE", after_view["status"])
+        self.assertEqual("autocode", after_view["pause_category"])
+        self.assertIn("Independent keeper stopped without verified cleanup", after_view["stop_reason"])
+        self.assertIsNotNone(after_view["needs"])
+        self.assertEqual("continue", after_view["needs"]["kind"])
+        self.assertEqual("001/review-change-01", after_view["needs"].get("abandon_stage"))
+        self.assertIn("--abandon-stage", after_view.get("next_command") or "")

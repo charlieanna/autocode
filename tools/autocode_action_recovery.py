@@ -167,10 +167,12 @@ def reconcile_checkpoint(runner, args, parser, state: RunState, state_path, run_
         controller_owner.clear_dead_worker_marker(run_dir)
         print("Stopped read-only attempt archived; the run can continue under its saved limits and model choices.")
         return 0
+    prior_status = state.get("status")
     state.update(changed)
-    resolver_runtime.record_operational_exhaustion(
-        runner, state, run_dir, support.Paused(state["status"], state["stop_reason"])
-    )
+    if prior_status != "PAUSED_PROCESS_CLEANUP":
+        resolver_runtime.record_operational_exhaustion(
+            runner, state, run_dir, support.Paused(state["status"], state["stop_reason"])
+        )
     runner.write_json(state_path, state)
     controller_owner.clear_dead_worker_marker(run_dir)
     print(state["stop_reason"])
