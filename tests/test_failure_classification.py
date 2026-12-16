@@ -1,5 +1,6 @@
 import unittest
 
+import autocode_failure_classification as classification
 from autocode_failure_classification import classify
 
 
@@ -169,3 +170,135 @@ class ClassificationTests(unittest.TestCase):
         for evidence in (None, [], {"record": []}, {"diagnosis": []}, {"checks_verified": True, "checks": [None]}):
             with self.subTest(evidence=evidence):
                 self.assertEqual("unknown", classify(evidence))
+
+    def test_verified_blocking_review_findings_with_passing_checks_classify_as_execution(self):
+        # Shared cause (#4628): passing external checks (exit_code=0) paired with a verified
+        # blocking scope-exclusion/bloat review finding is an execution defect, not unknown.
+        for label, finding in (
+            (
+                "go-test-helpers",
+                {
+                    "severity": "high",
+                    "blocking": True,
+                    "finding": "tree_test.go:25 adds 5 package-level test helpers violating scope_exclusions",
+                    "evidence": "tree_test.go diff",
+                },
+            ),
+            (
+                "python-excluded-flag",
+                {
+                    "severity": "high",
+                    "finding": "router.py:12 adds disallowed DEBUG_OVERRIDE flag excluded by scope_exclusions",
+                    "evidence": "router.py diff",
+                },
+            ),
+        ):
+            with self.subTest(label=label):
+                self.assertEqual(
+                    "execution",
+                    classify(
+                        {
+                            "checks_verified": True,
+                            "checks": [{"command": "check", "exit_code": 0, "evidence_ref": "event:c1"}],
+                            "review_findings_verified": True,
+                            "review_findings": [finding],
+                        }
+                    ),
+                )
+
+    def test_verified_blocking_review_findings_preserve_operational_plan_and_unverified_refusals(self):
+        finding = {"severity": "high", "blocking": True, "finding": "tree_test.go adds disallowed helper"}
+        # Operational failures and verified replan checkpoints still outrank blocking findings.
+        self.assertEqual(
+            "operational",
+            classify(
+                {
+                    "checks_verified": True,
+                    "checks": [{"exit_code": 0, "timed_out": True}],
+                    "review_findings_verified": True,
+                    "review_findings": [finding],
+                }
+            ),
+        )
+        self.assertEqual(
+            "plan",
+            classify(
+                {
+                    "checks_verified": True,
+                    "checks": [{"exit_code": 0}],
+                    "checkpoint_verified": True,
+                    "checkpoint": {"decision": "needs_replan"},
+                    "review_findings_verified": True,
+                    "review_findings": [finding],
+                }
+            ),
+        )
+        # Unverified findings, non-blocking notes, missing/unverified checks, or non-int exit codes fail closed.
+        for evidence in (
+            {"checks_verified": True, "checks": [{"exit_code": 0}], "review_findings": [finding]},
+            {
+                "checks_verified": True,
+                "checks": [{"exit_code": 0}],
+                "review_findings_verified": False,
+                "review_findings": [finding],
+            },
+            {
+                "checks_verified": True,
+                "checks": [{"exit_code": 0}],
+                "review_findings_verified": True,
+                "review_findings": [{"blocking": False, "finding": "style nit"}],
+            },
+            {
+                "checks_verified": True,
+                "checks": [{"exit_code": 0}],
+                "review_findings_verified": True,
+                "review_findings": [{"blocking": True, "finding": "   "}],
+            },
+            {
+                "checks_verified": False,
+                "checks": [{"exit_code": 0}],
+                "review_findings_verified": True,
+                "review_findings": [finding],
+            },
+            {
+                "checks_verified": True,
+                "checks": [],
+                "review_findings_verified": True,
+                "review_findings": [finding],
+            },
+            {
+                "checks_verified": True,
+                "checks": [{"exit_code": None}],
+                "review_findings_verified": True,
+                "review_findings": [finding],
+            },
+        ):
+            with self.subTest(evidence=evidence):
+                self.assertEqual("unknown", classify(evidence))
+
+    def test_blocking_review_findings_helper_accepts_rework_and_open_ledger_only(self):
+        passing = {"verdict": "PASS", "checks": [{"exit_code": 0}], "findings": []}
+        rework = {
+            "status": "REWORK",
+            "user_request": {"kind": "none"},
+            "evidence": ["tree_test.go adds 5 disallowed helpers"],
+            "findings": [{"blocking": True, "finding": "tree_test.go:25 violates scope_exclusions"}],
+        }
+        self.assertEqual(1, len(classification.blocking_review_findings(rework, passing)))
+        # Round 2 repeated rework keeping an open ledger finding without re-emitting it in review.findings.
+        repeat = {**rework, "findings": []}
+        ledger = [
+            {"id": "F-1", "status": "open", "blocking": True, "finding": "tree_test.go:25 violates scope_exclusions"}
+        ]
+        self.assertEqual(1, len(classification.blocking_review_findings(repeat, passing, ledger=ledger)))
+        # Closed ledger findings, BLOCKED reviews, user_request escalations, or empty evidence return [].
+        for review, validation, rows in (
+            ({**rework, "status": "BLOCKED"}, passing, ledger),
+            ({**rework, "user_request": {"kind": "goal_change"}}, passing, ledger),
+            ({**rework, "evidence": []}, passing, ledger),
+            ({**rework, "findings": [{"blocking": False, "finding": "nit"}]}, passing, []),
+            (repeat, passing, [{"id": "F-1", "status": "resolved", "blocking": True, "finding": "done"}]),
+            (rework, {"verdict": "BLOCKED", "checks": [{"exit_code": 0}]}, ledger),
+        ):
+            with self.subTest(status=review["status"], req=review["user_request"]["kind"]):
+                self.assertEqual([], classification.blocking_review_findings(review, validation, ledger=rows))
