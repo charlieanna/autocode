@@ -77,19 +77,20 @@ def _definition_file(path: str) -> bool:
 
 
 _CODE_TOKEN = re.compile(r"//|/\*|[\"'`{}]")
-_QUOTED = {quote: re.compile(quote + r"((?:[^" + quote + r"\\]|\\.)*)(?:" + quote + r"|\Z)", re.S) for quote in "'\""}
+_QUOTED = {quote: re.compile(quote + r"((?:[^" + quote + r"\\]|\\.)*)" + quote, re.S) for quote in "'\""}
 _TEMPLATE_CHUNK = re.compile(r"(?:[^`\\$]|\\.|\$(?!\{))*", re.S)
 _ESCAPE = re.compile(r"\\(.)", re.S)
 
 
 def _js_scan(text):
     """(mask, strings): ``mask`` blanks comments and quoted literals (same length), and
-    ``strings`` lists each literal as (start, end, value), so call structure and literal
-    arguments can be read without executing anything.
+    ``strings`` lists each closed literal as (start, end, value), so call structure and
+    literal arguments can be read without executing anything.
 
-    A template literal without substitutions is a literal. One with ``${...}`` is computed:
-    its text is blanked but its opening backtick is not, so a call taking it as an argument
-    is never read as a literal, and the code inside each substitution stays visible."""
+    A template literal without substitutions is a literal. One with ``${...}``, or any
+    unterminated literal at EOF, leaves its opening delimiter unblanked while blanking
+    its body, so a call taking it as an argument is never read as a literal and the code
+    inside template substitutions stays visible."""
     mask, strings, n = list(text), [], len(text)
     depths = []  # open braces inside each enclosing template substitution
 
@@ -99,11 +100,12 @@ def _js_scan(text):
     def template(start):
         """Scan template text from ``start``: (index after it, closed, the cooked text)."""
         end = _TEMPLATE_CHUNK.match(text, start).end()
-        value = _ESCAPE.sub(r"\1", text[start:end])
         if text.startswith("${", end):
             depths.append(0)
-            return end + 2, False, value
-        return min(end + 1, n), True, value  # the closing backtick, or an unterminated literal
+            return end + 2, False, ""
+        if text.startswith("`", end):
+            return end + 1, True, _ESCAPE.sub(r"\1", text[start:end])
+        return n, False, ""  # unterminated template literal (including a trailing backslash)
 
     i = 0
     while True:
@@ -121,9 +123,13 @@ def _js_scan(text):
             blank(start, end)
         elif kind in "'\"":
             quoted = _QUOTED[kind].match(text, start)
-            end = quoted.end()
-            strings.append((start, end, _ESCAPE.sub(r"\1", quoted.group(1))))
-            blank(start, end)
+            if quoted is None:
+                end = n
+                blank(start + 1, end)
+            else:
+                end = quoted.end()
+                strings.append((start, end, _ESCAPE.sub(r"\1", quoted.group(1))))
+                blank(start, end)
         elif kind == "`":
             end, closed, value = template(start + 1)
             if closed:
@@ -174,14 +180,11 @@ def _import_sites(text):
     for match in _JS_MODULE_CALL.finditer(mask):
         open_paren = match.end() - 1
         start, end = _argument_span(mask, open_paren)
-        inner = [literal for literal in strings if start < literal[0] < end]
-        covered = {index for literal in inner for index in range(literal[0], literal[1])}
-        residue = "".join(
-            text[index]
-            for index in range(start + 1, end)
-            if index not in covered and not text[index].isspace() and mask[index] == text[index]
-        )
-        specifier = "".join(literal[2] for literal in inner) if not residue.strip("+") else None
+        if end >= len(mask):
+            specifier = None
+        else:
+            literals, residue = _argument_parts(text, mask, strings, start, end)
+            specifier = "".join(literals) if literals and residue == "+" * (len(literals) - 1) else None
         sites.append((specifier, any(a <= open_paren < b for a, b in exec_spans)))
     for pattern in (r"\bfrom\s*(['\"])", r"(?m)^\s*import\s*(['\"])"):
         for match in re.finditer(pattern, text):
@@ -245,7 +248,7 @@ def sourced_product(tests, tracked, read) -> set[str]:
 def _first_argument_end(mask, open_paren, close):
     """Index of the first-argument comma at parenthesis depth 1, else ``close``."""
     depth = 0
-    for index in range(open_paren, close + 1):
+    for index in range(open_paren, min(close, len(mask))):
         if mask[index] == "(":
             depth += 1
         elif mask[index] == ")":
@@ -263,7 +266,7 @@ def _static_path(literals, residue):
     the file. A computed path (``path.join(__dirname, name)``, a variable) is None.
     """
     compact = "".join(char for char in residue if not char.isspace())
-    if not compact.strip("+"):
+    if literals and compact == "+" * (len(literals) - 1):
         folded = "".join(literals)
         return ("cwd", folded) if folded else None
     if literals and re.fullmatch(r"(?:path\.)?join\(__dirname(?:,)+\)", compact):
@@ -271,7 +274,7 @@ def _static_path(literals, residue):
     return None
 
 
-def _specifier_between(text, mask, strings, start, end):
+def _argument_parts(text, mask, strings, start, end):
     inner = [literal for literal in strings if start < literal[0] < end]
     covered = {index for literal in inner for index in range(literal[0], literal[1])}
     residue = "".join(
@@ -279,7 +282,11 @@ def _specifier_between(text, mask, strings, start, end):
         for index in range(start + 1, end)
         if index not in covered and not text[index].isspace() and mask[index] == text[index]
     )
-    return _static_path([literal[2] for literal in inner], residue)
+    return [literal[2] for literal in inner], residue
+
+
+def _specifier_between(text, mask, strings, start, end):
+    return _static_path(*_argument_parts(text, mask, strings, start, end))
 
 
 def _read_paths(text):
@@ -294,6 +301,8 @@ def _read_paths(text):
         open_paren = match.end() - 1
         _start, close = _argument_span(mask, open_paren)
         end = _first_argument_end(mask, open_paren, close)
+        if end >= len(mask):
+            continue
         specifier = _specifier_between(text, mask, strings, open_paren, end)
         if specifier:
             paths.append(specifier)

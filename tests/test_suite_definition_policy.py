@@ -97,6 +97,136 @@ class ScannerConsumerTests(unittest.TestCase):
         reader.assert_called()
         self.assertIn("policy.json", found.paths)
 
+    def test_truncated_literals_and_eof_escapes_preserve_earlier_dependencies_without_crashing(self):
+        truncated_tails = (
+            '"\\',
+            "'\\",
+            "`\\",
+            '"',
+            "'",
+            "`",
+            '"./unused.js',
+            "'./unused.js",
+            "`./unused.js",
+            '"./unused.js\\',
+            "'./unused.js\\",
+            "`./unused.js\\",
+            '"./unused.js\\"',
+            "'./unused.js\\'",
+            "`./unused.js\\`",
+            "`${x}\\",
+            "`${x}tail",
+            "`${",
+            'const re = /"\\',
+            "// trailing escape \\",
+            "/* unterminated \\",
+            "/*/",
+        )
+        for tail in truncated_tails:
+            with self.subTest(tail=tail):
+                source = f'require("./real.js"); {tail}'
+                mask, strings = scan._js_scan(source)
+                self.assertEqual(len(source), len(mask))
+                self.assertEqual(["./real.js"], [value for _, _, value in strings])
+                self.assertEqual([("./real.js", False)], scan._import_sites(source))
+
+        # Unterminated static and dynamic specifiers never resolve to a partial path.
+        for tail in (
+            'require("./unused.js',
+            'require("./unused.js\\',
+            "require('./unused.js",
+            "require('./unused.js\\",
+            "require(`./unused.js",
+            "require(`./unused.js\\",
+            'require("./unused.js"',
+            'require("./unused" + "./js',
+            'require("./unused" + ',
+            "require(",
+        ):
+            with self.subTest(call=tail):
+                self.assertEqual(
+                    [("./real.js", False), (None, False)],
+                    scan._import_sites(f'require("./real.js"); {tail}'),
+                )
+        for tail in (
+            'import "./unused.js',
+            'import "./unused.js\\',
+            "export * from './unused.js",
+            "export * from './unused.js\\",
+        ):
+            with self.subTest(static_import=tail):
+                self.assertEqual(
+                    [("./real.js", False)],
+                    scan._import_sites(f'import "./real.js";\n{tail}'),
+                )
+        for tail in (
+            'execSync("node unused.js',
+            'execSync("node unused.js\\',
+            "execSync('node unused.js\\",
+            "execSync(`node unused.js",
+            "execSync(`node unused.js\\",
+        ):
+            with self.subTest(exec_call=tail):
+                self.assertEqual(
+                    ["node scripts/child.js"],
+                    scan._exec_command_literals(f'execSync("node scripts/child.js"); {tail}'),
+                )
+
+    def test_incomplete_file_read_calls_never_crash_or_resolve_partial_paths(self):
+        for tail in (
+            'fs.readFileSync("unused.js',
+            'fs.readFileSync("unused.js\\',
+            "fs.readFileSync('unused.js\\",
+            "fs.readFileSync(`unused.js",
+            "fs.readFileSync(`unused.js\\",
+            'fs.readFileSync("unused.js"',
+            'fs.readFileSync("unused" + ".js',
+            'fs.readFileSync("unused" + ',
+            'fs.readFileSync(path.join(__dirname, "unused.js"',
+            "fs.readFileSync(",
+        ):
+            with self.subTest(read_call=tail):
+                source = f'fs.readFileSync(path.join(__dirname, "cases.json")); {tail}'
+                self.assertEqual([("file", "cases.json")], scan._read_paths(source))
+        self.assertEqual(
+            [("cwd", "cases.json")],
+            scan._read_paths('fs.readFile("cases.json", (err, data) => /[(]/.test(data));'),
+        )
+        # Direct boundary check on _first_argument_end when _argument_span hits EOF.
+        mask, _ = scan._js_scan('fs.readFileSync("unused.js"')
+        open_paren = mask.index("(")
+        self.assertEqual(len(mask), scan._first_argument_end(mask, open_paren, len(mask)))
+
+    def test_suite_discovery_survives_truncated_ts_fixture_and_incomplete_runner_read(self):
+        files = self.sources()
+        # Reduced TypeScript compiler fixture: two bytes 22 5c (`"\`).
+        files["tests/cases/compiler/unterminatedStringLiteralWithBackslash1.ts"] = b'"\\'.decode("ascii")
+        # If the truncated require wrongly resolved "../scripts/cases.json" as product,
+        # consider() would stop pinning scripts/cases.json in found.paths.
+        files["tests/truncated_import.ts"] = 'require("../src/app.js");\nrequire("../scripts/cases.json'
+        files["scripts/runner.js"] = (
+            'fs.readFileSync(path.join(__dirname, "cases.json"));'
+            'execSync("node scripts/child.js");'
+            'fs.readFileSync("unused.js\\'
+        )
+        found = self.definition(files)
+        self.assertEqual("", found.boundary)
+        self.assertEqual(
+            {
+                "package.json",
+                "test/run.sh",
+                "scripts/runner.js",
+                "scripts/cases.json",
+                "scripts/child.js",
+                "tests/test.js",
+                "tests/cases/compiler/unterminatedStringLiteralWithBackslash1.ts",
+                "tests/truncated_import.ts",
+            },
+            found.paths,
+        )
+        self.assertNotIn("unused.js", found.paths)
+        self.assertNotIn("src/app.js", found.paths)
+
 
 class PackagePolicyTests(unittest.TestCase):
     def test_template_literals_distinguish_static_and_computed_inputs(self):
