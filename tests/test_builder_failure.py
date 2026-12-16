@@ -372,6 +372,57 @@ class ScopeExclusionReworkRoutingTests(unittest.TestCase):
         self.assertNotIn("stuck_investigation", state)
         self.assertNotIn("builder_failure_hold", state)
 
+    def _exhausted_packet(self, state, tester_events, *, packet_findings=None):
+        state["settings"]["roles"]["builder"]["model_pinned"] = True
+        state["settings"]["builder_retry"]["strong_model"] = "strong"
+        first_action = policy.failure(state, str(self.iter_dir / "earlier-review.json"), "First violation")
+        self.assertEqual("retry", first_action)
+        request = state["resolution_request"]
+        return request, {
+            "binding": {"task_id": "T1", "source_revision": "rev-1", "contract_hash": "C1"},
+            "current_error": copy.deepcopy(request["review"]),
+            "validation": copy.deepcopy(state["validation"]),
+            "findings": copy.deepcopy(state["findings_ledger"]) if packet_findings is None else packet_findings,
+            "prior_attempts": [row for row in state["stages"] if row["stage"] != "review_completion"],
+            "originals": [
+                {"original_path": str(tester_events), "sha256": util.file_hash(tester_events)},
+            ],
+        }
+
+    def test_exhausted_builder_does_not_pause_pass_validation_with_expected_nonzero_check_and_blocked_review(self):
+        # Defect 1: PASS validation with an expected-nonzero check (exit_code == 2) and BLOCKED
+        # clarification review (no blocking REWORK findings) must not falsely raise PAUSED_INTERVENTION.
+        state, _, _, _, tester_events = self.fixture(review_status="BLOCKED", user_request_kind="clarification")
+        state["validation"]["checks"][0]["exit_code"] = 2
+        lines = [json.loads(line) for line in tester_events.read_text().splitlines()]
+        lines[0]["item"]["exit_code"] = 2
+        tester_events.write_text("\n".join(json.dumps(row) for row in lines) + "\n")
+        state["validation"]["evidence_hashes"][str(tester_events)] = util.file_hash(tester_events)
+        request, packet = self._exhausted_packet(state, tester_events)
+        before = copy.deepcopy(state)
+        self.assertIsNone(resolver_recovery._exhausted_builder(state, request, packet))
+        self.assertEqual(before, state)
+
+    def test_exhausted_builder_respects_sealed_empty_packet_findings_over_mutable_state_ledger(self):
+        # Defect 3: explicit sealed packet["findings"] == [] must not fall back to mutable state["findings_ledger"].
+        state, _, _, _, tester_events = self.fixture()
+        state["resolution_request"]["review"]["findings"] = []
+        request, packet = self._exhausted_packet(state, tester_events, packet_findings=[])
+        before = copy.deepcopy(state)
+        self.assertIsNone(resolver_recovery._exhausted_builder(state, request, packet))
+        self.assertEqual(before, state)
+
+    def test_exhausted_builder_rejects_mismatched_source_revision_on_review_record(self):
+        # Defect 4: source_record.source_revision must match binding.source_revision.
+        state, _, _, _, tester_events = self.fixture()
+        for row in state["stages"]:
+            if row.get("stage") == "review_completion":
+                row["source_revision"] = "stale-rev"
+        request, packet = self._exhausted_packet(state, tester_events)
+        before = copy.deepcopy(state)
+        self.assertIsNone(resolver_recovery._exhausted_builder(state, request, packet))
+        self.assertEqual(before, state)
+
 
 if __name__ == "__main__":
     unittest.main()

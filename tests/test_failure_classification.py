@@ -272,6 +272,20 @@ class ClassificationTests(unittest.TestCase):
                 "review_findings_verified": True,
                 "review_findings": [finding],
             },
+            {
+                "checks_verified": True,
+                "checks": [{"exit_code": 0}],
+                "review_findings_verified": True,
+                "review_findings": [{"severity": "advisory", "finding": "advisory note without blocking flag"}],
+            },
+            {
+                "checks_verified": True,
+                "checks": [{"exit_code": 0}],
+                "review_findings_verified": True,
+                "review_findings": [
+                    {"severity": "advisory", "blocking": True, "finding": "advisory note marked blocking"}
+                ],
+            },
         ):
             with self.subTest(evidence=evidence):
                 self.assertEqual("unknown", classify(evidence))
@@ -291,14 +305,41 @@ class ClassificationTests(unittest.TestCase):
             {"id": "F-1", "status": "open", "blocking": True, "finding": "tree_test.go:25 violates scope_exclusions"}
         ]
         self.assertEqual(1, len(classification.blocking_review_findings(repeat, passing, ledger=ledger)))
-        # Closed ledger findings, BLOCKED reviews, user_request escalations, or empty evidence return [].
+        # Closed ledger findings, advisory severity, malformed/empty user_request, BLOCKED reviews, or empty evidence return [].
         for review, validation, rows in (
             ({**rework, "status": "BLOCKED"}, passing, ledger),
             ({**rework, "user_request": {"kind": "goal_change"}}, passing, ledger),
+            ({**rework, "user_request": {}}, passing, ledger),
             ({**rework, "evidence": []}, passing, ledger),
             ({**rework, "findings": [{"blocking": False, "finding": "nit"}]}, passing, []),
+            ({**rework, "findings": [{"severity": "advisory", "finding": "advisory note"}]}, passing, []),
+            (
+                {**rework, "findings": [{"severity": "advisory", "blocking": True, "finding": "advisory blocking"}]},
+                passing,
+                [],
+            ),
+            (
+                repeat,
+                passing,
+                [{"id": "F-1", "status": "open", "severity": "advisory", "blocking": True, "finding": "advisory"}],
+            ),
             (repeat, passing, [{"id": "F-1", "status": "resolved", "blocking": True, "finding": "done"}]),
             (rework, {"verdict": "BLOCKED", "checks": [{"exit_code": 0}]}, ledger),
         ):
-            with self.subTest(status=review["status"], req=review["user_request"]["kind"]):
+            with self.subTest(status=review["status"], req=review.get("user_request")):
                 self.assertEqual([], classification.blocking_review_findings(review, validation, ledger=rows))
+
+        base_record = {"stage": "review_completion", "exit_code": 0, "changed_files": []}
+        self.assertEqual(1, len(classification.blocking_review_findings(rework, passing, record=base_record)))
+        for operational in (
+            {"timed_out": True},
+            {"interrupted": True},
+            {"cleanup_error": "owned process remains"},
+            {"supervision_errors": ["inspection denied"]},
+            {"error_class": "PAUSED_PROVIDER_TIMEOUT"},
+        ):
+            with self.subTest(operational=operational):
+                self.assertEqual(
+                    [],
+                    classification.blocking_review_findings(rework, passing, record={**base_record, **operational}),
+                )

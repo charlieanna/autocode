@@ -27,9 +27,22 @@ _OPERATIONAL = (
 )
 
 
+def _operational_record(record, *extra_statuses) -> bool:
+    statuses = (*extra_statuses, record.get("error_class"))
+    return bool(
+        any(isinstance(status, str) and status.startswith(_OPERATIONAL) for status in statuses)
+        or record.get("timed_out") is True
+        or record.get("interrupted") is True
+        or (type(record.get("exit_code")) is int and record["exit_code"] < 0)
+        or record.get("cleanup_error")
+        or record.get("supervision_errors")
+    )
+
+
 def _is_blocking_finding(item) -> bool:
     return (
         isinstance(item, dict)
+        and item.get("severity") != "advisory"
         and item.get("blocking", True) is True
         and isinstance(item.get("finding"), str)
         and bool(item["finding"].strip())
@@ -58,16 +71,14 @@ def blocking_review_findings(review, validation, *, ledger=(), request=None, rec
         or type(record.get("exit_code", 0)) is not int
         or record.get("exit_code", 0) != 0
         or record.get("changed_files")
+        or _operational_record(record)
     ):
         return []
     if not isinstance(review, dict) or review.get("status") != "REWORK":
         return []
     user_request = review.get("user_request")
     if (
-        (
-            user_request is not None
-            and (not isinstance(user_request, dict) or user_request.get("kind", "none") != "none")
-        )
+        (user_request is not None and (not isinstance(user_request, dict) or user_request.get("kind") != "none"))
         or not isinstance(review.get("evidence"), list)
         or not any(isinstance(item, str) and item.strip() for item in review["evidence"])
         or not isinstance(validation, dict)
@@ -94,15 +105,7 @@ def classify(evidence):
     record = evidence.get("record") or {}
     if not isinstance(record, dict):
         record = {}
-    statuses = (evidence.get("error_class"), record.get("error_class"), evidence.get("provider_error_class"))
-    if (
-        any(isinstance(status, str) and status.startswith(_OPERATIONAL) for status in statuses)
-        or record.get("timed_out") is True
-        or record.get("interrupted") is True
-        or (type(record.get("exit_code")) is int and record["exit_code"] < 0)
-        or record.get("cleanup_error")
-        or record.get("supervision_errors")
-    ):
+    if _operational_record(record, evidence.get("error_class"), evidence.get("provider_error_class")):
         return "operational"
     probe = evidence.get("output_probe") or {}
     if isinstance(probe, dict):
