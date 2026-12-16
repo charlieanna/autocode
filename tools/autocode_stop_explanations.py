@@ -12,9 +12,18 @@ client reads it from the view without a change of its own.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .autocode_run_state import RunState
+
 try:
+    from . import autocode_provider_auth as provider_auth
+    from . import autocode_provider_exit as provider_exit
     from . import autocode_run_status as run_status
 except ImportError:
+    import autocode_provider_auth as provider_auth
+    import autocode_provider_exit as provider_exit
     import autocode_run_status as run_status
 
 # state -> (what it means, what the offered command does). Short enough to read
@@ -601,6 +610,7 @@ def explain(
     ended: bool = False,
     internal_failure=None,
     recovery=None,
+    state: RunState | None = None,
 ) -> dict:
     """Three short paragraphs for a person who did not watch the run (#715).
 
@@ -728,6 +738,19 @@ def explain(
             if phrase in (stop_reason or ""):
                 means, does = store_means, store_does
                 break
+    if status in ("PAUSED_PROVIDER_UNCERTAIN", "PAUSED_UNCERTAIN_STAGE"):
+        if auth_cause := provider_auth.account_cause(stop_reason):
+            means = auth_cause
+        elif provider_auth.helper_timed_out(stop_reason):
+            means = "Signing in to the model provider timed out; the attempt is retained without automatic replay."
+        elif evidence := provider_exit.from_state(state):
+            means = provider_exit.explanation_means(evidence, state=state)
+        attempt = (needs or {}).get("abandon_stage") if isinstance(needs, dict) else None
+        if attempt:
+            does = (
+                f"Inspect the saved attempt first. Run --abandon-stage {attempt} to retain it and set it aside "
+                "without treating it as proof, then --resume-paused to start a fresh attempt; no automatic replay runs."
+            )
     owner = (
         "a person"
         if status

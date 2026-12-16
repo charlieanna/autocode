@@ -59,7 +59,12 @@ def context_window(rows, request_context):
     return window or None
 
 
+def _nonneg_int(value) -> bool:
+    return type(value) is int and value >= 0
+
+
 def summarize(rows, request_context, reported_cost):
+    turn_rows = [r for r in rows if r.get("type") in ("turn.completed", "turn.failed")]
     completed = [r for r in rows if r.get("type") == "turn.completed" and isinstance(r.get("usage"), dict)]
     usages = [
         r["usage"]
@@ -67,12 +72,26 @@ def summarize(rows, request_context, reported_cost):
         if r.get("type") in ("turn.completed", "turn.failed", "usage.partial") and isinstance(r.get("usage"), dict)
     ]
     keys = ["input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens"]
-    usage = {k: sum(u[k] for u in usages) if usages and all(k in u for u in usages) else None for k in keys}
+    usage = {
+        k: sum(u[k] for u in usages) if usages and all(_nonneg_int(u.get(k)) for u in usages) else None for k in keys
+    }
     # Subsets of input that only some translators report (Claude Code): kept when every usage row has
     # them, never zero-filled, so an engine that does not report them stays unknown.
     for k in ("cache_write_tokens", "fresh_input_tokens"):
-        if usages and all(type(u.get(k)) is int for u in usages):
+        if usages and all(_nonneg_int(u.get(k)) for u in usages):
             usage[k] = sum(u[k] for u in usages)
+    malformed_usage = any(
+        ("usage" in r and not isinstance(r.get("usage"), dict))
+        or (
+            isinstance(r.get("usage"), dict)
+            and any(
+                k in r["usage"] and not _nonneg_int(r["usage"][k])
+                for k in (*keys, "cache_write_tokens", "fresh_input_tokens")
+            )
+        )
+        for r in turn_rows
+    )
+    missing_turn_usage = bool(usages) and any(not isinstance(r.get("usage"), dict) for r in turn_rows)
     # The CLI's saved cost-state records (#2592) and the sessions this provider activity
     # belongs to, so an amount can bind to the exact attempt that earned it. The thread's own
     # id names the session even when a failure stripped its diagnostics (#2599 review).
@@ -97,7 +116,9 @@ def summarize(rows, request_context, reported_cost):
         "provider_tokens": usage,
         "first_request_tokens": first_request,
         "request_context": request_context,
-        "provider_tokens_partial": any(r.get("type") == "usage.partial" for r in rows),
+        "provider_tokens_partial": any(r.get("type") == "usage.partial" for r in rows)
+        or malformed_usage
+        or missing_turn_usage,
         "provider_requests": None,
         "provider_retries": None,
         "completed_turns": len(completed),

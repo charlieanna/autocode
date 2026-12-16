@@ -592,6 +592,7 @@ def view(
             if report_incident_offer
             else operational_block.presentation(saved_state, include_hold=True),
             recovery=recovery,
+            state=saved_state,
         ),
         "current_task": {key: task.get(key) for key in ("id", "objective", "milestone_id")} if task else None,
         # The kind of job named for the request (autocode_workflows.WORKFLOWS);

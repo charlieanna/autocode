@@ -18,6 +18,7 @@ try:
     from . import autocode_permission_recovery as permission_recovery
     from . import autocode_preflight_stop as preflight_stop
     from . import autocode_provider_auth as provider_auth
+    from . import autocode_provider_exit as provider_exit
     from . import autocode_quota_route as quota_route
     from . import autocode_roles as roles
     from . import autocode_stop as stop
@@ -31,6 +32,7 @@ except ImportError:
     import autocode_permission_recovery as permission_recovery
     import autocode_preflight_stop as preflight_stop
     import autocode_provider_auth as provider_auth
+    import autocode_provider_exit as provider_exit
     import autocode_quota_route as quota_route
     import autocode_roles as roles
     import autocode_stop as stop
@@ -101,6 +103,9 @@ def cause(stage, status, rationale=None, state: RunState | None = None) -> str:
     elif status == "PAUSED_REPEATED_FAILURE":
         said = permission_recovery.exhausted_cause(rationale)
     if said is None:
+        job = roles.screen_name(stage, state) if isinstance(stage, str) and stage else ""
+        if exit_sentence := provider_exit.cause_sentence(job, status, state):
+            return exit_sentence
         said = next((text for keys, text in CAUSES if any(key in str(status or "") for key in keys)), None)
     running = str(((state or {}).get("active_stage") or {}).get("stage") or "")
     if said is not None and status in BOUNDARY_LIMIT_PAUSES and not running:

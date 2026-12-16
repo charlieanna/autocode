@@ -23,6 +23,8 @@ try:
     from . import autocode_gate_chat as gate_chat
     from . import autocode_pause_authority as pause_authority
     from . import autocode_planning_feedback as planning_feedback
+    from . import autocode_provider_auth as provider_auth
+    from . import autocode_provider_exit as provider_exit
     from . import autocode_requirements_chat as requirements_chat
     from . import autocode_requirements_review as requirements_review
     from . import autocode_run_status as run_status
@@ -35,6 +37,8 @@ except ImportError:
     import autocode_gate_chat as gate_chat
     import autocode_pause_authority as pause_authority
     import autocode_planning_feedback as planning_feedback
+    import autocode_provider_auth as provider_auth
+    import autocode_provider_exit as provider_exit
     import autocode_requirements_chat as requirements_chat
     import autocode_requirements_review as requirements_review
     import autocode_run_status as run_status
@@ -202,6 +206,14 @@ def notice(public, *, state: RunState | None = None):
         return recovery.get("what_happened")
     if status == "PAUSED_TRANSPORT_CHANGED":
         return "Your model connection settings changed. Check Connections before continuing."
+    if status in ("PAUSED_PROVIDER_UNCERTAIN", "PAUSED_UNCERTAIN_STAGE"):
+        saved_reason = (state or {}).get("stop_reason") or public.get("stop_reason")
+        if auth_cause := provider_auth.account_cause(saved_reason):
+            return auth_cause
+        if provider_auth.helper_timed_out(saved_reason):
+            return "Signing in to the model provider timed out. Check your provider auth helper, then try again."
+        if specific := provider_exit.chat_notice(state, status):
+            return specific
     if status == "PAUSED_PROVIDER_UNCERTAIN":
         return "I couldn’t confirm the model connection. Check Connections, then try again."
     ended = (public.get("recovery") or {}).get("outcome") if status == "PAUSED_INTERVENTION" else None

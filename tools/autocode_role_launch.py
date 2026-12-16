@@ -43,6 +43,7 @@ try:
     from . import autocode_prompt_layout as prompt_layout
     from . import autocode_provider_auth as provider_auth
     from . import autocode_provider_env as provider_env
+    from . import autocode_provider_exit as provider_exit
     from . import autocode_provider_launch as provider_launch
     from . import autocode_regression as regression
     from . import autocode_replay_context as recorded_context
@@ -85,6 +86,7 @@ except ImportError:
     import autocode_prompt_layout as prompt_layout
     import autocode_provider_auth as provider_auth
     import autocode_provider_env as provider_env
+    import autocode_provider_exit as provider_exit
     import autocode_provider_launch as provider_launch
     import autocode_regression as regression
     import autocode_replay_context as recorded_context
@@ -629,30 +631,83 @@ def raise_for_exit(
             if engine == "opencode" and configured_tool
             else ""
         )
+        exit_info = provider_exit.observe(events, record=record, output=output, exit_code=exit_code)
+        record["provider_exit"] = exit_info
         raise support.Paused(
             support.failure_status(events, record=record),
-            provider_auth.exit_message(role, exit_code, events, refused=refused or "", hint=hint or ""),
+            provider_auth.exit_message(
+                role,
+                exit_code,
+                events,
+                refused=refused or "",
+                hint=hint or "",
+                exit_tag=provider_exit.exit_tag(exit_info),
+            ),
         )
     if supports_sessions:
         thread = format_correction.event_thread_id(events)
         if not thread or (session and thread != session):
+            record["provider_exit"] = provider_exit.observe(
+                events, record=record, output=output, signal="unexpected_session", exit_code=exit_code
+            )
             raise support.Paused("PAUSED_UNCERTAIN_STAGE", "Provider returned a missing or unexpected session ID")
         if not session and not report_only:
             state["sessions"][route_role] = thread
             record["thread_id"] = thread
-        if not any(e.get("type") == "turn.completed" for e in support.events(events)):
+        lifecycle = provider_exit.turn_lifecycle(support.events(events))
+        if lifecycle != "completed":
             stage_stops.refused_at_clean_exit(state, record, role, events)
             stage_stops.stopped_at_context_window(state, record, role, events)
-            raise support.Paused(
+            signal = "turn_failed_at_clean_exit" if lifecycle == "failed" else "missing_turn_completed"
+            record["provider_exit"] = provider_exit.observe(
+                events, record=record, output=output, signal=signal, exit_code=exit_code
+            )
+            status = (
                 output_cap.STATUS
                 if support.failure_status(events, record=record) == output_cap.STATUS
-                else "PAUSED_UNCERTAIN_STAGE",
-                output_cap.explain(support.terminal_failure_reason(events), record.get("output_token_cap"))
-                or "Process exited without turn.completed",
+                else "PAUSED_UNCERTAIN_STAGE"
             )
+            reason = support.terminal_failure_reason(events)
+            message = (
+                output_cap.explain(reason, record.get("output_token_cap"))
+                if status == output_cap.STATUS
+                else reason
+                if reason == provider_exit.OPENCODE_TOOL_CALLS_STOP
+                else None
+            )
+            raise support.Paused(status, message or "Process exited without turn.completed")
+    elif (lifecycle := provider_exit.turn_lifecycle(support.events(events))) in ("failed", "open"):
+        stage_stops.refused_at_clean_exit(state, record, role, events)
+        stage_stops.stopped_at_context_window(state, record, role, events)
+        signal = "turn_failed_at_clean_exit" if lifecycle == "failed" else "missing_turn_completed"
+        record["provider_exit"] = provider_exit.observe(
+            events, record=record, output=output, signal=signal, exit_code=exit_code
+        )
+        status = (
+            output_cap.STATUS
+            if support.failure_status(events, record=record) == output_cap.STATUS
+            else "PAUSED_UNCERTAIN_STAGE"
+        )
+        reason = support.terminal_failure_reason(events)
+        message = (
+            output_cap.explain(reason, record.get("output_token_cap"))
+            if status == output_cap.STATUS
+            else reason
+            if reason == provider_exit.OPENCODE_TOOL_CALLS_STOP
+            else None
+        )
+        default_message = (
+            "Process recorded turn.failed without a final turn.completed; partial output is not accepted"
+            if lifecycle == "failed"
+            else "Process exited without a final turn.completed; partial output is not accepted"
+        )
+        raise support.Paused(status, message or default_message)
     elif not output.is_file():
         stage_stops.refused_at_clean_exit(state, record, role, events)
         stage_stops.stopped_at_context_window(state, record, role, events)
+        record["provider_exit"] = provider_exit.observe(
+            events, record=record, output=output, signal="missing_report_file", exit_code=exit_code
+        )
         rejections = sandbox_rejections.extract(events)
         if rejections:
             record["sandbox_write_rejections"] = rejections

@@ -110,12 +110,13 @@ def reason(path) -> str | None:
     return f"{_HELPER_PREFIX}{helper} timed out after {millis} ms; {_HELPER_ADVICE}"
 
 
-def exit_message(role, exit_code, events, *, refused="", hint="") -> str:
-    """Stage-exit detail: optional refusal and auth timeout, then the no-replay rule."""
+def exit_message(role, exit_code, events, *, refused="", hint="", exit_tag="") -> str:
+    """Stage-exit detail: optional refusal, auth timeout and sanitized exit phase, then no-replay rule."""
     auth = reason(events)
+    phase = f" ({exit_tag})" if exit_tag else ""
     return (
         (f"{refused}. " if refused else "")
         + (f"{auth}. " if auth else "")
-        + f"{role} exited {exit_code}; reconcile {events}, no automatic replay"
+        + f"{role} exited {exit_code}{phase}; reconcile {events}, no automatic replay"
         + (f". {hint}" if hint else "")
     )

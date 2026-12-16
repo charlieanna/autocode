@@ -32,6 +32,7 @@ try:
     from . import autocode_planning_cycle as planning_cycle
     from . import autocode_process as processes
     from . import autocode_progressive_state as progressive
+    from . import autocode_provider_exit as provider_exit
     from . import autocode_recovery_accounting as accounting
     from . import autocode_report_edits as report_edits
     from . import autocode_report_repair_queue as report_repair_queue
@@ -58,6 +59,7 @@ except ImportError:
     import autocode_planning_cycle as planning_cycle
     import autocode_process as processes
     import autocode_progressive_state as progressive
+    import autocode_provider_exit as provider_exit
     import autocode_recovery_accounting as accounting
     import autocode_report_edits as report_edits
     import autocode_report_repair_queue as report_repair_queue
@@ -598,7 +600,9 @@ def stage_completed(state: RunState, record):
     if stage_supports_sessions(state, record):
         if not record.get("events"):
             return False
-        return any(event.get("type") == "turn.completed" for event in support.events(record["events"]))
+        return provider_exit.turn_lifecycle(support.events(record["events"])) == "completed"
+    if record.get("events") and provider_exit.turn_lifecycle(support.events(record["events"])) in ("failed", "open"):
+        return False
     return record.get("exit_code") == 0 and bool(record.get("output")) and Path(record["output"]).is_file()
 
 
