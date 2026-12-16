@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import posixpath
 import re
+from dataclasses import dataclass
 from pathlib import PurePosixPath
 
 _MANIFEST_BASENAMES = frozenset(
@@ -60,6 +61,106 @@ _JS_MODULE_CALL = re.compile(r"\b(?:require|import)\s*\(")
 _JS_EXEC_CALL = re.compile(r"\b(?:exec(?:Sync|File(?:Sync)?)?|spawn(?:Sync)?|fork)\s*\(")
 _JS_READ_CALL = re.compile(r"\b(?:readFileSync|readFile|createReadStream)\s*\(")
 _SHELL_INTERPRETERS = frozenset({"sh", "bash", "dash", "zsh"})
+_SHELL_EXPANSION = ("$", "`", "*", "?")
+_ENV_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z_0-9]*=")
+_PYTHON_INTERPRETER = re.compile(r"(?:python|pypy)(?:\d+(?:\.\d+)*)?")
+_RUBY_INTERPRETER = re.compile(r"j?ruby(?:\d+(?:\.\d+)*)?")
+_PERL_INTERPRETER = re.compile(r"perl(?:\d+(?:\.\d+)*)?")
+_PHP_INTERPRETER = re.compile(r"php(?:\d+(?:\.\d+)*)?")
+
+
+@dataclass(frozen=True)
+class _InterpreterSpec:
+    short_stops: str = ""
+    short_values: str = ""
+    short_bools: str = ""
+    stop_flags: frozenset[str] = frozenset()
+    value_flags: frozenset[str] = frozenset()
+    bool_flags: frozenset[str] = frozenset()
+    double_dash: bool = True
+    plus_flags: bool = False
+
+
+_INTERPRETER_SPECS: dict[str, _InterpreterSpec] = {
+    "shell": _InterpreterSpec(
+        short_stops="cs",
+        short_values="oO",
+        short_bools="abefhimnpruvxl",
+        bool_flags=frozenset(
+            {"--login", "--noprofile", "--norc", "--posix", "--restricted", "--verbose", "--noediting"}
+        ),
+        plus_flags=True,
+    ),
+    "python": _InterpreterSpec(
+        short_stops="cm",
+        short_values="WXQ",
+        short_bools="bBdEiIOPqsSuvxhtV",
+        value_flags=frozenset({"--check-hash-based-pycs"}),
+        bool_flags=frozenset({"--help", "--version"}),
+        double_dash=False,
+    ),
+    "js": _InterpreterSpec(
+        short_stops="epi",
+        short_values="rC",
+        short_bools="cvh",
+        stop_flags=frozenset({"--eval", "--print", "--interactive", "--run"}),
+        value_flags=frozenset(
+            {"--require", "--import", "--loader", "--experimental-loader", "--conditions", "--env-file", "--input-type"}
+        ),
+        bool_flags=frozenset(
+            {
+                "--test",
+                "--check",
+                "--watch",
+                "--no-warnings",
+                "--enable-source-maps",
+                "--preserve-symlinks",
+                "--experimental-strip-types",
+                "--inspect",
+                "--inspect-brk",
+            }
+        ),
+    ),
+    "ruby": _InterpreterSpec(
+        short_stops="e",
+        short_values="IrCEFKTWx",
+        short_bools="0acdlnpsSUvwy",
+        value_flags=frozenset(
+            {"--encoding", "--external-encoding", "--internal-encoding", "--enable", "--disable", "--parser"}
+        ),
+    ),
+    "perl": _InterpreterSpec(
+        short_stops="eE",
+        short_values="IMmdFx",
+        short_bools="0aCcflnpsStTuUvVwW",
+    ),
+    "php": _InterpreterSpec(
+        short_stops="rRBE",
+        short_values="cdz",
+        short_bools="fnqlsS",
+    ),
+}
+
+# Leading wrappers that forward execution to a following command:
+# (bool_flags, value_flags, eq_prefixes, allow_assignments, trailing_operands).
+_PREFIX_WRAPPERS: dict[str, tuple[frozenset[str], frozenset[str], tuple[str, ...], bool, int]] = {
+    "env": (
+        frozenset({"-i", "-0", "--ignore-environment", "--null"}),
+        frozenset({"-u", "--unset"}),
+        ("--unset=",),
+        True,
+        0,
+    ),
+    "exec": (frozenset({"-c", "-l"}), frozenset({"-a"}), (), False, 0),
+    "command": (frozenset({"-p"}), frozenset(), (), False, 0),
+    "timeout": (
+        frozenset({"-v", "--verbose", "--foreground", "--preserve-status"}),
+        frozenset({"-s", "--signal", "-k", "--kill-after"}),
+        ("--signal=", "--kill-after="),
+        False,
+        1,
+    ),
+}
 
 
 def _definition_file(path: str) -> bool:
@@ -194,22 +295,176 @@ def _import_sites(text):
     return sites
 
 
-def _shell_script(path, text):
-    """True when ``path`` is a shell script the suite closure should read as a command line.
+def _interpreter_kind(word: str) -> str | None:
+    """Canonical interpreter family for a literal executable token, or None when unknown/computed."""
+    if not word or any(mark in word for mark in _SHELL_EXPANSION):
+        return None
+    name = PurePosixPath(word).name.lower().removesuffix(".exe")
+    if name in _SHELL_INTERPRETERS:
+        return "shell"
+    if _PYTHON_INTERPRETER.fullmatch(name):
+        return "python"
+    if name in {"node", "nodejs"}:
+        return "js"
+    if _RUBY_INTERPRETER.fullmatch(name):
+        return "ruby"
+    if _PERL_INTERPRETER.fullmatch(name):
+        return "perl"
+    if _PHP_INTERPRETER.fullmatch(name):
+        return "php"
+    return None
 
-    A ``.sh`` / ``.bash`` file, or a shebang for sh, bash, dash or zsh. ``#!/usr/bin/env node``
-    is not a shell script.
-    """
+
+def _unwrap_prefixes(segment: list[str]) -> int | None:
+    """Index of the executed command after leading assignments and env/exec/command/timeout wrappers."""
+    index = 0
+    while index < len(segment):
+        word = segment[index]
+        if _ENV_ASSIGNMENT.match(word):
+            index += 1
+            continue
+        if any(mark in word for mark in _SHELL_EXPANSION):
+            return None
+        base = PurePosixPath(word).name.lower().removesuffix(".exe")
+        wrapper = _PREFIX_WRAPPERS.get(base)
+        if wrapper is None:
+            return index
+        bool_flags, value_flags, eq_prefixes, allow_assignments, trailing = wrapper
+        index += 1
+        while index < len(segment):
+            arg = segment[index]
+            if arg == "--":
+                index += 1
+                break
+            if arg in bool_flags or (eq_prefixes and arg.startswith(eq_prefixes)):
+                index += 1
+            elif arg in value_flags:
+                index += 2
+            elif arg.startswith("-"):
+                return None  # unknown wrapper flag (e.g. env -C / env -S / command -v) -> fail closed
+            elif allow_assignments and _ENV_ASSIGNMENT.match(arg):
+                index += 1
+            else:
+                break
+        index += trailing
+        if index > len(segment):
+            return None
+    return None
+
+
+def _invoked_script(segment: list[str]) -> tuple[int, str] | None:
+    """``(word_index, interpreter_kind)`` for the script a simple command explicitly executes, else None."""
+    start = _unwrap_prefixes(segment)
+    if start is None or start >= len(segment):
+        return None
+    kind = _interpreter_kind(segment[start])
+    if kind is None:
+        return None
+    spec = _INTERPRETER_SPECS[kind]
+    pos = start + 1
+    while pos < len(segment):
+        arg = segment[pos]
+        if arg == "-":
+            return None
+        if spec.double_dash and arg == "--":
+            pos += 1
+            break
+        if arg.startswith("--"):
+            flag, has_eq, _ = arg.partition("=")
+            if flag in spec.stop_flags:
+                return None
+            if has_eq:
+                pos += 1
+                continue
+            if flag in spec.value_flags:
+                pos += 2
+                continue
+            if flag in spec.bool_flags:
+                pos += 1
+                continue
+            return None
+        if len(arg) > 1 and (arg[0] == "-" or (spec.plus_flags and arg[0] == "+")):
+            chars = arg[1:]
+            consumed = False
+            for offset, ch in enumerate(chars):
+                if ch in spec.short_stops:
+                    return None
+                if ch in spec.short_values:
+                    pos += 1 if offset + 1 < len(chars) else 2
+                    consumed = True
+                    break
+                if ch not in spec.short_bools:
+                    return None
+            if not consumed:
+                pos += 1
+            continue
+        break
+    if pos < len(segment) and not any(mark in segment[pos] for mark in _SHELL_EXPANSION):
+        return pos, kind
+    return None
+
+
+def _shell_c_operand(parsed: list[str], index: int) -> tuple[str, int] | None:
+    """``(command_text, next_index)`` when ``parsed[index:]`` starts ``sh [flags] -c <command>``, else None."""
+    if _interpreter_kind(parsed[index]) != "shell":
+        return None
+    spec = _INTERPRETER_SPECS["shell"]
+    pos = index + 1
+    while pos < len(parsed):
+        arg = parsed[pos]
+        if arg in {"-", "--"}:
+            return None
+        if arg.startswith("--"):
+            if arg in spec.bool_flags:
+                pos += 1
+                continue
+            return None
+        if len(arg) > 1 and arg[0] in "-+":
+            chars = arg[1:]
+            if arg[0] == "-" and "c" in chars and all(ch in spec.short_bools or ch == "c" for ch in chars):
+                return (parsed[pos + 1], pos + 2) if pos + 1 < len(parsed) else None
+            if chars in {"o", "O"}:
+                pos += 2
+                continue
+            if all(ch in spec.short_bools for ch in chars):
+                pos += 1
+                continue
+            return None
+        return None
+    return None
+
+
+def _active_interpreter(path: str, text: str, interpreter: str | None = None) -> str | None:
+    """Active interpreter family for ``path``: explicit invocation first, else suffix or shebang."""
+    if interpreter is not None:
+        active = interpreter if interpreter in _INTERPRETER_SPECS else _interpreter_kind(interpreter)
+        if active is not None:
+            return active
     if PurePosixPath(path).suffix.lower() in {".sh", ".bash"}:
-        return True
+        return "shell"
     line = text.lstrip("\ufeff").splitlines()[:1]
     if not line or not line[0].startswith("#!"):
-        return False
+        return None
     tokens = line[0][2:].split()
-    interpreter = PurePosixPath(tokens[-1]).name if tokens else ""
-    if interpreter in _SHELL_INTERPRETERS:
-        return True
-    return interpreter == "env" and any(token in _SHELL_INTERPRETERS for token in tokens)
+    if not tokens:
+        return None
+    if PurePosixPath(tokens[0]).name == "env":
+        target = next(
+            (token for token in tokens[1:] if not token.startswith("-") and not _ENV_ASSIGNMENT.match(token)), ""
+        )
+        return _interpreter_kind(target)
+    return _interpreter_kind(tokens[0])
+
+
+def _shell_script(path, text, interpreter=None):
+    """True when ``path`` is a shell script the suite closure should read as a command line.
+
+    When ``interpreter`` is explicitly known from the command invoking ``path``, it governs
+    instead of a polyglot shebang or filename suffix. Otherwise a ``.sh`` / ``.bash`` file or
+    a shebang for sh, bash, dash or zsh marks a shell script. ``#!/usr/bin/env node`` is not
+    a shell script.
+    """
+    return _active_interpreter(path, text, interpreter) == "shell"
 
 
 # ``. FILE`` or ``source FILE`` as a whole statement at the start of a line, with a literal path.

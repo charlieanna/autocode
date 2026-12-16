@@ -67,7 +67,7 @@ def analyze(
     runner_configs = definition_scan._RUNNER_CONFIG_BASENAMES
     import_sites = definition_scan._import_sites
     js_scan = definition_scan._js_scan
-    shell_script = definition_scan._shell_script
+    active_interpreter = definition_scan._active_interpreter
     exec_command_literals = definition_scan._exec_command_literals
 
     tracked = set(entries)
@@ -120,7 +120,11 @@ def analyze(
         # run-tests.js'` must pin lib/run-tests.js, not a root file of the
         # same name. A computed cd target cannot establish the boundary.
         try:
-            parsed = shlex.split(command)
+            lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|\n<>")
+            lexer.whitespace_split = True
+            lexer.whitespace = " \t\r"
+            lexer.commenters = ""
+            parsed = list(lexer)
         except ValueError:
             return [], "a shell command could not be parsed, so the suite definition boundary is unestablished"
         bindings, segment, current = [], [], directory
@@ -133,7 +137,7 @@ def analyze(
                     len(segment) != 2
                     or not target
                     or target.startswith(("-", "/", "~"))
-                    or any(mark in target for mark in ("$", "`", "*", "?"))
+                    or any(mark in target for mark in definition_scan._SHELL_EXPANSION)
                 ):
                     return "a cd target is computed, so the suite definition boundary is unestablished"
                 landed = posixpath.normpath(posixpath.join(current, target))
@@ -145,40 +149,33 @@ def analyze(
                     return f"cd {target} does not name a directory in the base tree"
                 current = "." if landed in ("", ".") else landed
             else:
-                bindings.extend((word, current) for word in segment)
+                invoked = definition_scan._invoked_script(segment)
+                for offset, word in enumerate(segment):
+                    interpreter = invoked[1] if invoked is not None and offset == invoked[0] else None
+                    bindings.append((word, current, interpreter))
             segment.clear()
             return ""
 
         index = 0
         while index < len(parsed):
             word = parsed[index]
-            if (
-                posixpath.basename(word) in {"sh", "bash", "dash", "zsh"}
-                and index + 2 < len(parsed)
-                and parsed[index + 1] == "-c"
-            ):
+            if nested_c := definition_scan._shell_c_operand(parsed, index):
                 if segment:
                     reason = finish(False)
                     if reason:
                         return [], reason
-                nested, reason = shell_bindings(parsed[index + 2], current)
+                nested_cmd, index = nested_c
+                nested, reason = shell_bindings(nested_cmd, current)
                 if reason:
                     return [], reason
                 bindings.extend(nested)
-                index += 3
                 continue
-            if word in {"&&", ";"}:
-                reason = finish(True)
+            stripped = word.strip("\n")
+            if word and (not stripped or (stripped in {"&&", ";", "||", "|", "&"} and set(word) <= set(";&|\n"))):
+                reason = finish(not stripped or stripped in {"&&", ";"})
                 if reason:
                     return [], reason
-                bindings.append((word, current))
-                index += 1
-                continue
-            if word in {"||", "|", "&"}:
-                reason = finish(False)
-                if reason:
-                    return [], reason
-                bindings.append((word, current))
+                bindings.append((stripped or ";", current, None))
                 index += 1
                 continue
             segment.append(word)
@@ -188,7 +185,6 @@ def analyze(
             return [], reason
         return bindings, ""
 
-    cwd_of = {}
     pinned, queue, queued, selected_scripts = set(), [], set(), set()
     loading_readers = set()
     package_names = set()
@@ -224,23 +220,23 @@ def analyze(
             if loading_reference(text) or "package.json" in text:
                 loading_readers.add(path)
 
-    def consider(candidate, directory):
+    def consider(candidate, directory, interpreter=None):
         """Queue a tracked file the suite command reaches. Tests are scanned only when they
         are shell scripts; product code and manifests are never queued from here."""
+        key = (candidate, directory, interpreter)
         if (
             not candidate
             or candidate.startswith("../")
             or candidate not in tracked
             or candidate in product
             or definition_file(candidate)
-            or candidate in queued
+            or key in queued
         ):
             return
-        cwd_of.setdefault(candidate, directory)
-        queued.add(candidate)
+        queued.add(key)
         if not is_test(candidate):
             pinned.add(candidate)
-        queue.append(candidate)
+        queue.append(key)
 
     def follow_shell(command, directory):
         if any("npm_package_" + field in command for field in definition_policy.LOADING_FIELDS):
@@ -248,14 +244,16 @@ def analyze(
         bindings, reason = shell_bindings(command, directory)
         if reason:
             return reason
-        for word, effective in bindings:
+        for word, effective, interpreter in bindings:
             # Inline JavaScript (node -e/--eval) is a runner input too. shlex
             # has removed its enclosing shell quotes from this operand.
             if loading_reference(word):
                 loading_readers.add("suite command")
-            consider(posixpath.normpath(posixpath.join(effective, word)), effective)
+            consider(posixpath.normpath(posixpath.join(effective, word)), effective, interpreter)
         try:
-            roots = list(definition_policy.script_roots(bindings, manifests))
+            roots = list(
+                definition_policy.script_roots([(word, effective) for word, effective, _ in bindings], manifests)
+            )
         except ValueError as error:
             return str(error)
         for manifest, name, script in roots:
@@ -289,22 +287,23 @@ def analyze(
                     break
             if unestablished or not queue:
                 break
-        path = queue.pop()
-        if path in scanned:
+        key = queue.pop()
+        if key in scanned:
             continue
-        scanned.add(path)
+        scanned.add(key)
+        path, cwd, interpreter = key
         text = read(path)
-        if loading_reference(text) or "package.json" in text:
+        active = active_interpreter(path, text, interpreter)
+        if (active in (None, "js") and loading_reference(text)) or "package.json" in text:
             loading_readers.add(path)
         file_dir = posixpath.dirname(path) or "."
-        cwd = cwd_of.get(path, ".")
-        if shell_script(path, text):
+        if active == "shell":
             # A test-directory script is pinned wholesale and would otherwise not be read,
             # which hides `sh test/run.sh` -> `node list.js` (#662).
             unestablished = follow_shell(text, cwd)
             continue
-        if is_test(path):
-            continue  # JS tests are pinned wholesale, never scanned
+        if is_test(path) or active not in (None, "js"):
+            continue  # JS tests and explicitly non-JS scripts are pinned wholesale, never JS-scanned
         for specifier, inside_exec in import_sites(text):
             if specifier is None:
                 unestablished = f"{path} selects its suite inputs through a computed path"

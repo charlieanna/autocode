@@ -64,12 +64,12 @@ class ScannerConsumerTests(unittest.TestCase):
             "unused.js": "module.exports = {};",
         }
 
-    def definition(self, files):
+    def definition(self, files, command="npm test"):
         entries = {path: ("100644", "object") for path in files}
         with mock.patch.object(
             verify, "_effective_base", return_value=nullcontext((entries, files.__getitem__, set()))
         ):
-            return verify._base_suite_definition("unused-workspace", "base", "npm test")
+            return verify._base_suite_definition("unused-workspace", "base", command)
 
     def test_transitive_shell_js_and_data_selectors_retain_only_suite_inputs(self):
         found = self.definition(self.sources())
@@ -226,6 +226,133 @@ class ScannerConsumerTests(unittest.TestCase):
         )
         self.assertNotIn("unused.js", found.paths)
         self.assertNotIn("src/app.js", found.paths)
+
+    def dual_language_sources(self):
+        polyglot_py = (
+            "#!/bin/sh\n"
+            "'''exec' python3 \"$0\" \"$@\" # '''\n"
+            '# Do not trigger JS scans on Python comments: import (dynamic), require(x), exec("x")\n'
+            "import sys\n"
+            "import unittest\n"
+            "import test_calc\n"
+            "\n"
+            'if __name__ == "__main__":\n'
+            "    suite = unittest.defaultTestLoader.loadTestsFromModule(test_calc)\n"
+            "    result = unittest.TextTestRunner().run(suite)\n"
+            "    sys.exit(0 if result.wasSuccessful() else 1)\n"
+        )
+        return {
+            "calc.py": "def add(a, b):\n    return a + b\n",
+            "runner.py": polyglot_py,
+            "sub/test/runner.py": polyglot_py,
+            "sub/test/run tests.py": polyglot_py,
+            "sub/test/test_calc.py": (
+                "import unittest\n"
+                "from calc import add\n"
+                "class CalcTests(unittest.TestCase):\n"
+                "    def test_add(self):\n"
+                "        self.assertEqual(add(2, 3), 5)\n"
+            ),
+            "polyglot.js": (
+                "#!/bin/sh\n//'''exec' node \"$0\" \"$@\" # '''\nfs.readFileSync(\"scripts/cases.json\");\n"
+            ),
+            "polyglot_dynamic.js": ("#!/bin/sh\n//'''exec' node \"$0\" \"$@\" # '''\nimport(`./${name}.js`);\n"),
+            "polyglot.rb": ('#!/bin/sh\nexec ruby -x "$0" "$@"\n#!ruby\nputs \'don\\\'t\'\n'),
+            "runner.sh": "#!/bin/sh\nnode scripts/runner.js\n",
+            "sub/runner.sh": "#!/bin/sh\nnode ../scripts/runner.js\n",
+            "scripts/run_all": "node scripts/runner.js\n",
+            "helper.sh": "#!/bin/sh\nnode scripts/runner.js\n",
+            "broken.sh": "#!/bin/sh\necho 'unterminated\n",
+            "scripts/runner.js": 'fs.readFileSync(path.join(__dirname, "cases.json"));\n',
+            "scripts/cases.json": "[]",
+        }
+
+    def test_explicit_python_through_shell_wrapper_scans_dual_language_runner_as_python(self):
+        files = self.dual_language_sources()
+        cases = (
+            ("sh -c 'cd sub/test && python3 runner.py'", "sub/test/runner.py"),
+            ("sh -c 'cd sub/test; python3 runner.py'", "sub/test/runner.py"),
+            ("sh -c 'python3 sub/test/runner.py'", "sub/test/runner.py"),
+            ("sh -c 'cd sub/test && python3 \"run tests.py\"'", "sub/test/run tests.py"),
+            ("bash -lc 'cd sub/test && python3 runner.py'", "sub/test/runner.py"),
+            ("sh -e -c 'cd sub/test && /usr/bin/python3 -B -W default runner.py'", "sub/test/runner.py"),
+            ("cd sub/test && python3 runner.py", "sub/test/runner.py"),
+            ("env PYTHONPATH=. python3 sub/test/runner.py", "sub/test/runner.py"),
+            ("timeout 120 python3 sub/test/runner.py", "sub/test/runner.py"),
+        )
+        for command, expected_runner in cases:
+            with self.subTest(command=command):
+                found = self.definition(files, command)
+                self.assertEqual("", found.boundary)
+                self.assertIn(expected_runner, found.paths)
+                self.assertIn("sub/test/test_calc.py", found.paths)
+                self.assertNotIn("calc.py", found.paths)
+
+    def test_direct_python_and_other_explicit_interpreters_override_polyglot_shebang(self):
+        files = self.dual_language_sources()
+        for command, expected_runner in (
+            ("python3 runner.py", "runner.py"),
+            ("python3 sub/test/runner.py", "sub/test/runner.py"),
+            ("/opt/venv/bin/python3 runner.py", "runner.py"),
+            ("/usr/bin/python3.12 -uB -Wdefault sub/test/runner.py", "sub/test/runner.py"),
+            ("ruby polyglot.rb", "polyglot.rb"),
+        ):
+            with self.subTest(command=command):
+                found = self.definition(files, command)
+                self.assertEqual("", found.boundary)
+                self.assertIn(expected_runner, found.paths)
+                self.assertIn("sub/test/test_calc.py", found.paths)
+                self.assertNotIn("calc.py", found.paths)
+
+        # Explicit `node` overrides a polyglot `#!/bin/sh` shebang AND still scans JS inputs.
+        found_js = self.definition(files, "node polyglot.js")
+        self.assertEqual("", found_js.boundary)
+        self.assertTrue({"polyglot.js", "scripts/cases.json"} <= found_js.paths)
+
+        # Direct _shell_script API respects an explicit interpreter and fails closed on computed ones.
+        polyglot = files["sub/test/runner.py"]
+        self.assertFalse(verify._shell_script("sub/test/runner.py", polyglot, interpreter="python3"))
+        self.assertTrue(verify._shell_script("scripts/run_all", "node list.js\n", interpreter="sh"))
+        self.assertTrue(verify._shell_script("sub/test/runner.py", polyglot, interpreter="$PYTHON"))
+        self.assertFalse(
+            verify._shell_script("sub/test/runner.py", "#!/usr/bin/env python3\n# import (x)\n", interpreter=None)
+        )
+
+    def test_genuine_shell_scripts_stay_scanned_as_shell_and_protected(self):
+        files = self.dual_language_sources()
+        for command, expected_script in (
+            ("sh runner.sh", "runner.sh"),
+            ("./runner.sh", "runner.sh"),
+            ("sh -c 'cd sub && ./runner.sh'", "sub/runner.sh"),
+            ("sh scripts/run_all", "scripts/run_all"),
+            ("python3 sub/test/runner.py helper.sh", "helper.sh"),
+        ):
+            with self.subTest(command=command):
+                found = self.definition(files, command)
+                self.assertEqual("", found.boundary)
+                self.assertTrue({expected_script, "scripts/runner.js", "scripts/cases.json"} <= found.paths)
+
+        # Dual invocation: invoking a polyglot file as Python AND as shell must still scan it as shell.
+        dual = self.definition(files, "python3 sub/test/runner.py && sh sub/test/runner.py")
+        self.assertIn("could not be parsed", dual.boundary)
+        broken = self.definition(files, "sh broken.sh")
+        self.assertIn("could not be parsed", broken.boundary)
+
+    def test_unresolved_and_computed_invocations_still_fail_closed(self):
+        files = self.dual_language_sources()
+        for command, fragment in (
+            ("$PYTHON sub/test/runner.py", "could not be parsed"),
+            ("$DIR/python3 sub/test/runner.py", "could not be parsed"),
+            ("cd $DIR && python3 runner.py", "computed"),
+            ("sh -c 'cd $DIR && python3 runner.py'", "computed"),
+            ("./sub/test/runner.py", "could not be parsed"),
+            ("sh sub/test/runner.py", "could not be parsed"),
+            ("python3 --unknown-flag sub/test/runner.py", "could not be parsed"),
+            ("node polyglot_dynamic.js", "computed path"),
+        ):
+            with self.subTest(command=command):
+                found = self.definition(files, command)
+                self.assertIn(fragment, found.boundary)
 
 
 class PackagePolicyTests(unittest.TestCase):
