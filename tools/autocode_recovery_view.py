@@ -30,6 +30,7 @@ try:
     from . import autocode_person_text as person_text
     from . import autocode_preflight_stop as preflight_stop
     from . import autocode_provider_auth as provider_auth
+    from . import autocode_provider_exit as provider_exit
     from . import autocode_quota_route as quota_route
     from . import autocode_recovery_limits as recovery_limits
     from . import autocode_rejection_summary as rejection_summary
@@ -50,6 +51,7 @@ except ImportError:
     import autocode_person_text as person_text
     import autocode_preflight_stop as preflight_stop
     import autocode_provider_auth as provider_auth
+    import autocode_provider_exit as provider_exit
     import autocode_quota_route as quota_route
     import autocode_recovery_limits as recovery_limits
     import autocode_rejection_summary as rejection_summary
@@ -616,6 +618,7 @@ def project(
             or _acceptance_tests_stop(state)
             or _job_model_stop(state, role, need)
             or (rejected or {}).get("what_happened")
+            or provider_exit.cause_sentence(role, cause, state)
             or _explanation(cause, role, bool(state.get("stop_reason")))
         ),
         "retained": f"{finished} finished attempt(s) remain in the history. Saved plan, messages and recorded evidence remain available; partial work still needs verification.",

@@ -14,10 +14,20 @@ import re
 from pathlib import Path
 
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-# ``ERROR:`` as ``codex exec`` prints it, ``Error:`` as Node and Rust CLIs do. Older Codex
-# releases put a bracketed timestamp first. Cursor prints an exhausted model quota
+# ``ERROR:`` as ``codex exec`` prints it, ``Error:`` as Node and Rust CLIs do, and Codex's
+# unbracketed ISO-8601 Rust tracing stderr lines (``2026-...Z ERROR codex_core::...: ...``).
+# Older Codex releases put a bracketed timestamp first. Cursor prints an exhausted model quota
 # as ``ActionRequiredError:``. A JSON event line starts with ``{`` and ends the run.
-_ERROR = re.compile(r"(?:\[[^\]]*\]\s*)?(?:error|actionrequirederror):\s*\S", re.I)
+_ERROR = re.compile(
+    r"(?:\[[^\]]*\]\s*|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\s+)?"
+    r"(?:(?:error|actionrequirederror):\s*\S|error\s+[a-z0-9_]+(?:::[a-z0-9_]+)+:\s*\S)",
+    re.I,
+)
+
+
+def is_error_line(line: str) -> bool:
+    """Whether one stripped log line is a provider plain-text or Rust tracing error line."""
+    return bool(_ERROR.match(_ANSI.sub("", line).strip()))
 
 
 def trailing(path) -> list[str]:

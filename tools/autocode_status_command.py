@@ -140,6 +140,7 @@ def render(runner, state: "RunState", args, workspace, run_dir, *, design_input_
             held_cause=pause_authority.answered_cause(state),
             ready=(owner or {}).get("kind") == "ready",
             internal_failure=operational_block.presentation(state, include_hold=True),
+            state=state,
         )
         print(text["what_happened"])
         print()

@@ -246,6 +246,7 @@ def stage_rows(state: RunState, estimator=None):
         # priced from a translator's session total, or saved without a request ledger, has
         # no such flag, and an authoritative whole-attempt amount supersedes it.
         unobserved_requests = bool(requests) and native.get("complete") is not True
+        unobserved_stream = not requests and bool(native.get("issues"))
         request_cost_partial = False
         if record.get("runner_owned") is True and record.get("engine") == "runner":
             cost, basis = 0.0, "runner"
@@ -253,8 +254,10 @@ def stage_rows(state: RunState, estimator=None):
             cost, basis = 0.0, "refused"
         elif _money(metrics.get("provider_cost_usd")) is not None:
             cost, basis = metrics["provider_cost_usd"], "reported"
+            request_cost_partial = unobserved_stream
         elif (observation := cost_state_cost(metrics)) is not None:
             cost, basis = observation, "reported"
+            request_cost_partial = unobserved_stream
         elif (request_sum := _request_reported_cost(requests)) is not None:
             # The provider reported per-request costs; use their sum even when the
             # model has no price-table rate (#2996). A stage is never zero-cost just
@@ -268,8 +271,8 @@ def stage_rows(state: RunState, estimator=None):
         elif (guess := estimator(model, tokens, record.get("finished_at"))) is not None:
             cost, basis = guess, "estimated"
             # The estimate prices only the tokens the ledger observed; unobserved
-            # requests are not in them, so the known estimate is a lower bound (#3911).
-            request_cost_partial = unobserved_requests
+            # requests or unparsed/truncated event lines make it a lower bound (#3911, #4621).
+            request_cost_partial = unobserved_requests or unobserved_stream
         else:
             cost, basis = None, "unknown"
         row_tokens = {key: _count(tokens.get(key)) for key in TOKEN_KEYS}
@@ -459,12 +462,15 @@ def accounting(state: RunState):
                 native = refreshed
         issues = [] if runner else list(native.get("issues") or [])
         requests = [] if runner else native.get("requests") or []
-        # A Claude Code stage runs on the OpenCode engine but reports Codex-shaped events: its usage is the
-        # translator's session total, as a Codex stage's is, not a stream of native request finishes.
-        translated = record.get("output_mode") == "codex_events"
-        if record.get("engine") == "opencode" and not requests and not translated:
+        # Only native OpenCode event streams report per-request step_finish records. Translated
+        # codex_events (Claude, Agy, Gemini) and report_file command tools (such as bundled
+        # codex.toml) report turn-level aggregates instead (#4621).
+        native_opencode = (
+            record.get("engine") == "opencode" and (record.get("output_mode") or "opencode_events") == "opencode_events"
+        )
+        if native_opencode and not requests:
             issues.append(cost_coverage.NO_FINISH_ISSUE)
-        if translated and not runner and metrics.get("provider_tokens_partial") is True:
+        if not native_opencode and not runner and metrics.get("provider_tokens_partial") is True:
             issues.append(cost_coverage.CUT_STREAM_ISSUE)
         tokens = {
             key: 0 if runner else _count(_dict(metrics.get("provider_tokens")).get(key))

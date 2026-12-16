@@ -42,6 +42,7 @@ try:
     from . import autocode_interventions as interventions
     from . import autocode_jobs as jobs
     from . import autocode_process as processes
+    from . import autocode_provider_exit as provider_exit
     from . import autocode_source_scope as source_scope
     from . import autocode_util as util
 except ImportError:
@@ -49,6 +50,7 @@ except ImportError:
     import autocode_interventions as interventions
     import autocode_jobs as jobs
     import autocode_process as processes
+    import autocode_provider_exit as provider_exit
     import autocode_source_scope as source_scope
     import autocode_util as util
 
@@ -486,7 +488,9 @@ def recover(runtime, state: RunState, run_dir, workspace, error):
         read_only = record.get("role") in READ_ONLY_ROLES
         raw = _read(record["events"], run_dir, PARTIAL_LIMIT)
         code = (
-            not clean_exit and len(raw) <= MAX_ERROR_BYTES and retryable_error(raw.decode("utf-8"))
+            not clean_exit
+            and len(raw) <= MAX_ERROR_BYTES
+            and (retryable_error(raw.decode("utf-8")) or provider_exit.pre_dispatch_retryable(raw.decode("utf-8")))
         ) or no_effect_stream(raw, read_only=read_only, clean_exit=clean_exit)
         if not code:
             return False
