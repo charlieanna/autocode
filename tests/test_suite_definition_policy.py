@@ -258,6 +258,9 @@ class ScannerConsumerTests(unittest.TestCase):
             ),
             "polyglot_dynamic.js": ("#!/bin/sh\n//'''exec' node \"$0\" \"$@\" # '''\nimport(`./${name}.js`);\n"),
             "polyglot.rb": ('#!/bin/sh\nexec ruby -x "$0" "$@"\n#!ruby\nputs \'don\\\'t\'\n'),
+            "plain.rb": "#!ruby\nputs 'ok'\n",
+            "plain.pl": '#!perl\nprint "ok\\n";\n',
+            "commented.sh": "#!/bin/sh\n# example: sh -c 'cd $NONEXISTENT && node x.js'\nnode scripts/runner.js\n",
             "runner.sh": "#!/bin/sh\nnode scripts/runner.js\n",
             "sub/runner.sh": "#!/bin/sh\nnode ../scripts/runner.js\n",
             "scripts/run_all": "node scripts/runner.js\n",
@@ -353,6 +356,95 @@ class ScannerConsumerTests(unittest.TestCase):
             with self.subTest(command=command):
                 found = self.definition(files, command)
                 self.assertIn(fragment, found.boundary)
+
+    def test_shell_c_trailing_args_comments_and_option_forms_stay_sound(self):
+        files = self.dual_language_sources()
+        # Trailing $0/$1 args after `sh -c <cmd>` must never be parsed as a fresh command or `cd`.
+        for command in (
+            "sh -c 'sh \"$1\"' python3 helper.sh",
+            "sh -c 'sh \"$2\"' env python3 helper.sh",
+            "sh -c 'echo ok' cd /etc && node scripts/runner.js",
+            "sh commented.sh",
+            "sh -c -- 'node scripts/runner.js'",
+            "sh -c -e 'node scripts/runner.js'",
+            "bash -eo pipefail -c 'node scripts/runner.js'",
+            "bash -ceo pipefail 'node scripts/runner.js'",
+            "sh -c -o errexit 'node scripts/runner.js'",
+        ):
+            with self.subTest(command=command):
+                found = self.definition(files, command)
+                self.assertEqual("", found.boundary)
+                self.assertTrue({"scripts/runner.js", "scripts/cases.json"} <= found.paths)
+
+        # Unsupported or malformed options around `-c` must fail closed rather than leave the script unparsed.
+        for command in (
+            "bash --rcfile foo -c 'node scripts/runner.js'",
+            "bash -c --rcfile foo 'node scripts/runner.js'",
+            "sh -Z -c 'node scripts/runner.js'",
+            "sh -c",
+            "sh -c --",
+        ):
+            with self.subTest(fail_closed=command):
+                found = self.definition(files, command)
+                self.assertIn("could not be parsed", found.boundary)
+
+    def test_optional_exit_unknown_and_post_wrapper_assignment_flags_fail_closed(self):
+        files = self.dual_language_sources()
+        # Optional-arg, cwd-changing, exit-only, unknown --flag=val, and post-wrapper assignments
+        # must never advance onto and mask a shell script argument (`helper.sh`).
+        for command in (
+            "ruby -x plain.rb helper.sh",
+            "perl -x plain.pl helper.sh",
+            "perl -d plain.pl helper.sh",
+            "ruby -W plain.rb helper.sh",
+            "ruby -K plain.rb helper.sh",
+            "ruby -T plain.rb helper.sh",
+            "ruby -F , helper.sh",
+            "ruby -C sub helper.sh",
+            "ruby --enable=yjit helper.sh",
+            "php -S 127.0.0.1:8000 helper.sh",
+            "python3 --unknown=1 helper.sh",
+            "node --unknown=1 helper.sh",
+            "python3 -V helper.sh",
+            "python3 --version helper.sh",
+            "python3 -h helper.sh",
+            "python3 --help helper.sh",
+            "node -v helper.sh",
+            "node --version helper.sh",
+            "perl -v helper.sh",
+            "exec FOO=1 python3 helper.sh",
+            "command FOO=1 python3 helper.sh",
+            "timeout 60 FOO=1 python3 helper.sh",
+        ):
+            with self.subTest(command=command):
+                found = self.definition(files, command)
+                self.assertEqual("", found.boundary)
+                self.assertTrue({"helper.sh", "scripts/runner.js", "scripts/cases.json"} <= found.paths)
+
+        # Same forms targeting the polyglot runner must fail closed (not trust the unverified invocation).
+        for command in (
+            "python3 --unknown=1 sub/test/runner.py",
+            "python3 -V sub/test/runner.py",
+            "python3 --version sub/test/runner.py",
+            "exec FOO=1 python3 sub/test/runner.py",
+            "command FOO=1 python3 sub/test/runner.py",
+            "timeout 60 FOO=1 python3 sub/test/runner.py",
+            "ruby -C sub polyglot.rb",
+        ):
+            with self.subTest(polyglot_fail_closed=command):
+                found = self.definition(files, command)
+                self.assertIn("could not be parsed", found.boundary)
+
+        # Valid assignments before `exec` or after `env` still work.
+        for command in (
+            "FOO=1 exec python3 sub/test/runner.py",
+            "exec env FOO=1 python3 sub/test/runner.py",
+            "timeout 60 env FOO=1 python3 sub/test/runner.py",
+        ):
+            with self.subTest(valid_wrapper=command):
+                found = self.definition(files, command)
+                self.assertEqual("", found.boundary)
+                self.assertIn("sub/test/runner.py", found.paths)
 
 
 class PackagePolicyTests(unittest.TestCase):

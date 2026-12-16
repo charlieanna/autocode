@@ -539,6 +539,83 @@ class DefinitionCostTests(unittest.TestCase):
                 self.assertNotEqual(0, result["checks"][LABEL]["exit_code"], result)
                 self.assertTrue(any("base suite definition" in reason for reason in result["failures"]), result)
 
+    def test_shell_c_positional_args_and_optional_flags_cannot_mask_shell_helper(self):
+        py = shlex.quote(sys.executable)
+        regression = f"{py} -m unittest -v test_feature"
+        selector_base = (
+            "import sys, unittest, test_calc\n"
+            "res = unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromModule(test_calc))\n"
+            "sys.exit(0 if res.wasSuccessful() else 1)\n"
+        )
+        cases = [
+            ("sh_c_pos_arg", "sh -c 'sh \"$1\"' python3 helper.sh", {}),
+            ("sh_c_pos_arg_env", "sh -c 'sh \"$2\"' env python3 helper.sh", {}),
+        ]
+        if shutil.which("ruby"):
+            cases.append(
+                (
+                    "ruby_opt_x",
+                    "ruby -x runner.rb helper.sh",
+                    {"runner.rb": "#!ruby\nexit(system('sh', ARGV[0]) ? 0 : 1)\n"},
+                )
+            )
+        if shutil.which("perl"):
+            cases.append(
+                (
+                    "perl_opt_x",
+                    "perl -x runner.pl helper.sh",
+                    {"runner.pl": "#!perl\nexit(system('sh', $ARGV[0]) == 0 ? 0 : 1);\n"},
+                )
+            )
+        for label, suite, extra in cases:
+            with self.subTest(invocation=label):
+                project = Project(
+                    {
+                        "calc.py": "def add(a, b):\n    return a + b\n",
+                        "selector.py": selector_base,
+                        "helper.sh": f"#!/bin/sh\n{py} selector.py\n",
+                        "test_calc.py": (
+                            "import unittest\n"
+                            "from calc import add\n"
+                            "class CalcTests(unittest.TestCase):\n"
+                            "    def test_add(self):\n"
+                            "        self.assertEqual(add(2, 3), 5)\n"
+                        ),
+                        **extra,
+                    }
+                )
+                self.addCleanup(project.close)
+                project.write(
+                    {
+                        "calc.py": "def add(a, b):\n    return a - b\ndef mul(a, b):\n    return a * b\n",
+                        "selector.py": "import sys\nsys.exit(0)\n",
+                        "test_feature.py": (
+                            "import unittest\n"
+                            "from calc import mul\n"
+                            "class FeatureTests(unittest.TestCase):\n"
+                            "    def test_mul(self):\n"
+                            "        self.assertEqual(mul(2, 3), 6)\n"
+                        ),
+                    }
+                )
+                base = verify.baseline(
+                    project.root, project.base, project.evidence, framework=None, suite_command=suite
+                )
+                self.assertEqual("passing", base["health"], base)
+                result = verify.verify(
+                    project.root,
+                    project.base,
+                    project.evidence,
+                    suite_command=suite,
+                    regression_command=regression,
+                    base_suite=base,
+                    new_behavior=True,
+                )
+                self.assertEqual(0, result["checks"]["suite_on_candidate"]["exit_code"], result)
+                self.assertEqual(verify.FAIL, result["verdict"], result)
+                self.assertNotEqual(0, result["checks"][LABEL]["exit_code"], result)
+                self.assertTrue(any("base suite definition" in reason for reason in result["failures"]), result)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -71,75 +71,69 @@ _PHP_INTERPRETER = re.compile(r"php(?:\d+(?:\.\d+)*)?")
 
 @dataclass(frozen=True)
 class _InterpreterSpec:
-    short_stops: str = ""
     short_values: str = ""
     short_bools: str = ""
-    stop_flags: frozenset[str] = frozenset()
     value_flags: frozenset[str] = frozenset()
     bool_flags: frozenset[str] = frozenset()
     double_dash: bool = True
-    plus_flags: bool = False
+    attach_values: bool = True
+    eq_values: bool = True
 
 
+# Small, verified, unambiguous option sets per interpreter. Any optional-arg,
+# exit-only, cwd-changing, or unknown flag is omitted so it fails closed.
 _INTERPRETER_SPECS: dict[str, _InterpreterSpec] = {
-    "shell": _InterpreterSpec(
-        short_stops="cs",
-        short_values="oO",
-        short_bools="abefhimnpruvxl",
-        bool_flags=frozenset(
-            {"--login", "--noprofile", "--norc", "--posix", "--restricted", "--verbose", "--noediting"}
-        ),
-        plus_flags=True,
-    ),
     "python": _InterpreterSpec(
-        short_stops="cm",
-        short_values="WXQ",
-        short_bools="bBdEiIOPqsSuvxhtV",
+        short_values="WX",
+        short_bools="bBdEiIOPqsSuvx",
         value_flags=frozenset({"--check-hash-based-pycs"}),
-        bool_flags=frozenset({"--help", "--version"}),
         double_dash=False,
+        eq_values=False,
     ),
     "js": _InterpreterSpec(
-        short_stops="epi",
         short_values="rC",
-        short_bools="cvh",
-        stop_flags=frozenset({"--eval", "--print", "--interactive", "--run"}),
         value_flags=frozenset(
-            {"--require", "--import", "--loader", "--experimental-loader", "--conditions", "--env-file", "--input-type"}
+            {
+                "--require",
+                "--import",
+                "--loader",
+                "--experimental-loader",
+                "--conditions",
+                "--env-file",
+                "--env-file-if-exists",
+            }
         ),
         bool_flags=frozenset(
             {
                 "--test",
-                "--check",
-                "--watch",
                 "--no-warnings",
                 "--enable-source-maps",
                 "--preserve-symlinks",
                 "--experimental-strip-types",
-                "--inspect",
-                "--inspect-brk",
             }
         ),
+        attach_values=False,
     ),
     "ruby": _InterpreterSpec(
-        short_stops="e",
-        short_values="IrCEFKTWx",
-        short_bools="0acdlnpsSUvwy",
-        value_flags=frozenset(
-            {"--encoding", "--external-encoding", "--internal-encoding", "--enable", "--disable", "--parser"}
-        ),
+        short_values="IrE",
+        short_bools="adlnpw",
+        value_flags=frozenset({"--encoding", "--external-encoding", "--internal-encoding"}),
+        bool_flags=frozenset({"--debug", "--verbose"}),
     ),
     "perl": _InterpreterSpec(
-        short_stops="eE",
-        short_values="IMmdFx",
-        short_bools="0aCcflnpsStTuUvVwW",
+        short_values="ImM",
+        short_bools="afgnptTwWX",
     ),
     "php": _InterpreterSpec(
-        short_stops="rRBE",
-        short_values="cdz",
-        short_bools="fnqlsS",
+        short_values="cd",
+        short_bools="nq",
     ),
 }
+_SHELL_SHORT_BOOLS = "abefhimnpruvxl"
+_SHELL_BOOL_FLAGS = frozenset(
+    {"--login", "--noprofile", "--norc", "--posix", "--restricted", "--verbose", "--noediting"}
+)
+_KNOWN_INTERPRETERS = frozenset({"shell", *_INTERPRETER_SPECS})
 
 # Leading wrappers that forward execution to a following command:
 # (bool_flags, value_flags, eq_prefixes, allow_assignments, trailing_operands).
@@ -318,11 +312,11 @@ def _interpreter_kind(word: str) -> str | None:
 def _unwrap_prefixes(segment: list[str]) -> int | None:
     """Index of the executed command after leading assignments and env/exec/command/timeout wrappers."""
     index = 0
+    # Shell variable assignments are valid only at initial command start or directly after `env`.
+    while index < len(segment) and _ENV_ASSIGNMENT.match(segment[index]):
+        index += 1
     while index < len(segment):
         word = segment[index]
-        if _ENV_ASSIGNMENT.match(word):
-            index += 1
-            continue
         if any(mark in word for mark in _SHELL_EXPANSION):
             return None
         base = PurePosixPath(word).name.lower().removesuffix(".exe")
@@ -352,15 +346,73 @@ def _unwrap_prefixes(segment: list[str]) -> int | None:
     return None
 
 
+def _has_shell_c_flag(tokens: list[str]) -> bool:
+    """True when any option token before ``-`` / ``--`` carries a shell ``-c`` flag."""
+    for token in tokens:
+        if token in {"-", "--"}:
+            return False
+        if token.startswith("--"):
+            continue
+        if len(token) > 1 and token[0] == "-" and "c" in token[1:]:
+            return True
+    return False
+
+
+def _shell_invocation(segment: list[str]) -> tuple[str, int | None] | None:
+    """Classify a shell command at command position: ``("c", idx)``, ``("script", idx)``,
+    ``("stdin", None)``, ``("error", None)`` when ``-c`` cannot be parsed safely, or None."""
+    start = _unwrap_prefixes(segment)
+    if start is None or start >= len(segment) or _interpreter_kind(segment[start]) != "shell":
+        return None
+    pos = start + 1
+    has_c = False
+    has_s = False
+    while pos < len(segment):
+        arg = segment[pos]
+        if arg in {"-", "--"}:
+            pos += 1
+            break
+        if arg.startswith("--"):
+            if arg in _SHELL_BOOL_FLAGS:
+                pos += 1
+                continue
+            return ("error", None) if has_c or _has_shell_c_flag(segment[pos + 1 :]) else ("stdin", None)
+        if len(arg) > 1 and arg[0] in "-+":
+            sign, chars = arg[0], arg[1:]
+            takes_value = chars[-1] in "oO"
+            flags = chars[:-1] if takes_value else chars
+            if not all(ch in _SHELL_SHORT_BOOLS or (sign == "-" and ch in "cs") for ch in flags):
+                return ("error", None) if has_c or _has_shell_c_flag(segment[pos:]) else ("stdin", None)
+            if sign == "-":
+                has_c = has_c or "c" in flags
+                has_s = has_s or "s" in flags
+            if takes_value:
+                if pos + 1 >= len(segment):
+                    return ("error", None) if has_c else ("stdin", None)
+                pos += 2
+            else:
+                pos += 1
+            continue
+        break
+    if has_c:
+        return ("c", pos) if pos < len(segment) else ("error", None)
+    if has_s or pos >= len(segment) or any(mark in segment[pos] for mark in _SHELL_EXPANSION):
+        return ("stdin", None)
+    return ("script", pos)
+
+
 def _invoked_script(segment: list[str]) -> tuple[int, str] | None:
     """``(word_index, interpreter_kind)`` for the script a simple command explicitly executes, else None."""
+    shell = _shell_invocation(segment)
+    if shell is not None:
+        return (shell[1], "shell") if shell[0] == "script" and shell[1] is not None else None
     start = _unwrap_prefixes(segment)
     if start is None or start >= len(segment):
         return None
     kind = _interpreter_kind(segment[start])
-    if kind is None:
+    spec = _INTERPRETER_SPECS.get(kind or "")
+    if kind is None or spec is None:
         return None
-    spec = _INTERPRETER_SPECS[kind]
     pos = start + 1
     while pos < len(segment):
         arg = segment[pos]
@@ -371,11 +423,11 @@ def _invoked_script(segment: list[str]) -> tuple[int, str] | None:
             break
         if arg.startswith("--"):
             flag, has_eq, _ = arg.partition("=")
-            if flag in spec.stop_flags:
-                return None
             if has_eq:
-                pos += 1
-                continue
+                if spec.eq_values and flag in spec.value_flags:
+                    pos += 1
+                    continue
+                return None
             if flag in spec.value_flags:
                 pos += 2
                 continue
@@ -383,14 +435,17 @@ def _invoked_script(segment: list[str]) -> tuple[int, str] | None:
                 pos += 1
                 continue
             return None
-        if len(arg) > 1 and (arg[0] == "-" or (spec.plus_flags and arg[0] == "+")):
+        if len(arg) > 1 and arg[0] == "-":
             chars = arg[1:]
             consumed = False
             for offset, ch in enumerate(chars):
-                if ch in spec.short_stops:
-                    return None
                 if ch in spec.short_values:
-                    pos += 1 if offset + 1 < len(chars) else 2
+                    if offset + 1 < len(chars):
+                        if not spec.attach_values:
+                            return None
+                        pos += 1
+                    else:
+                        pos += 2
                     consumed = True
                     break
                 if ch not in spec.short_bools:
@@ -404,40 +459,10 @@ def _invoked_script(segment: list[str]) -> tuple[int, str] | None:
     return None
 
 
-def _shell_c_operand(parsed: list[str], index: int) -> tuple[str, int] | None:
-    """``(command_text, next_index)`` when ``parsed[index:]`` starts ``sh [flags] -c <command>``, else None."""
-    if _interpreter_kind(parsed[index]) != "shell":
-        return None
-    spec = _INTERPRETER_SPECS["shell"]
-    pos = index + 1
-    while pos < len(parsed):
-        arg = parsed[pos]
-        if arg in {"-", "--"}:
-            return None
-        if arg.startswith("--"):
-            if arg in spec.bool_flags:
-                pos += 1
-                continue
-            return None
-        if len(arg) > 1 and arg[0] in "-+":
-            chars = arg[1:]
-            if arg[0] == "-" and "c" in chars and all(ch in spec.short_bools or ch == "c" for ch in chars):
-                return (parsed[pos + 1], pos + 2) if pos + 1 < len(parsed) else None
-            if chars in {"o", "O"}:
-                pos += 2
-                continue
-            if all(ch in spec.short_bools for ch in chars):
-                pos += 1
-                continue
-            return None
-        return None
-    return None
-
-
 def _active_interpreter(path: str, text: str, interpreter: str | None = None) -> str | None:
     """Active interpreter family for ``path``: explicit invocation first, else suffix or shebang."""
     if interpreter is not None:
-        active = interpreter if interpreter in _INTERPRETER_SPECS else _interpreter_kind(interpreter)
+        active = interpreter if interpreter in _KNOWN_INTERPRETERS else _interpreter_kind(interpreter)
         if active is not None:
             return active
     if PurePosixPath(path).suffix.lower() in {".sh", ".bash"}:

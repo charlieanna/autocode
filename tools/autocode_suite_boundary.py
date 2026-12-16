@@ -148,6 +148,18 @@ def analyze(
                 if not inside:
                     return f"cd {target} does not name a directory in the base tree"
                 current = "." if landed in ("", ".") else landed
+            elif (shell := definition_scan._shell_invocation(segment)) is not None and shell[0] in {"c", "error"}:
+                if shell[0] == "error" or shell[1] is None:
+                    return "a shell command could not be parsed, so the suite definition boundary is unestablished"
+                cmd_index = shell[1]
+                nested, reason = shell_bindings(segment[cmd_index], current)
+                if reason:
+                    return reason
+                bindings.extend(nested)
+                trailing = segment[cmd_index + 1 :]
+                if trailing:
+                    bindings.append((";", current, None))
+                    bindings.extend((word, current, None) for word in trailing)
             else:
                 invoked = definition_scan._invoked_script(segment)
                 for offset, word in enumerate(segment):
@@ -156,30 +168,15 @@ def analyze(
             segment.clear()
             return ""
 
-        index = 0
-        while index < len(parsed):
-            word = parsed[index]
-            if nested_c := definition_scan._shell_c_operand(parsed, index):
-                if segment:
-                    reason = finish(False)
-                    if reason:
-                        return [], reason
-                nested_cmd, index = nested_c
-                nested, reason = shell_bindings(nested_cmd, current)
-                if reason:
-                    return [], reason
-                bindings.extend(nested)
-                continue
+        for word in parsed:
             stripped = word.strip("\n")
             if word and (not stripped or (stripped in {"&&", ";", "||", "|", "&"} and set(word) <= set(";&|\n"))):
                 reason = finish(not stripped or stripped in {"&&", ";"})
                 if reason:
                     return [], reason
                 bindings.append((stripped or ";", current, None))
-                index += 1
                 continue
             segment.append(word)
-            index += 1
         reason = finish(False)
         if reason:
             return [], reason
