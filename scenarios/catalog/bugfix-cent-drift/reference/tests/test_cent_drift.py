@@ -3,6 +3,7 @@
 import unittest
 from decimal import Decimal
 
+from billing.cart import cart_subtotal
 from billing.invoice import build_invoice
 from billing.payment import charge_amount
 from billing.refunds import refund_line
@@ -29,6 +30,13 @@ class CentDrift(unittest.TestCase):
     def test_half_up(self):
         cart = [{"sku": "BAG", "price": "6.00", "qty": 1, "discount_pct": 0}]
         self.assertEqual(D("0.50"), D(build_invoice(cart).lines[0].tax))
+
+    def test_cart_subtotal_is_exact_decimal(self):
+        cart = [
+            {"sku": "TEA", "price": "19.99", "qty": 3, "discount_pct": 10},
+            {"sku": "CUP", "price": "7.35", "qty": 1, "discount_pct": 33},
+        ]
+        self.assertEqual(D("58.8975"), D(cart_subtotal(cart)))
 
 
 if __name__ == "__main__":

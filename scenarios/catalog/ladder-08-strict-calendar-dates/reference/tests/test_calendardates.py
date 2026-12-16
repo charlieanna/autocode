@@ -19,3 +19,11 @@ class CalendarDateTests(unittest.TestCase):
         self.assertEqual(
             inclusive_dates("2024-02-28", "2024-03-01"), [date(2024, 2, 28), date(2024, 2, 29), date(2024, 3, 1)]
         )
+
+    def test_single_day_malformed_and_reversed_ranges(self):
+        self.assertEqual(inclusive_dates("2024-02-29", "2024-02-29"), [date(2024, 2, 29)])
+        for bad in ("2024-2-1", "2024-02-01 "):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                parse_date(bad)
+        with self.assertRaises(ValueError):
+            inclusive_dates("2024-03-01", "2024-02-28")

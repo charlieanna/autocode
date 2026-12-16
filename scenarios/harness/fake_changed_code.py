@@ -2193,6 +2193,266 @@ def _refund_fixture(data, root, producer):
     return accepted
 
 
+_SQLITE_CLEANUP_REASON = (
+    "Removing this explicit SQLite exception rollback leaves the exception propagating through the unchanged "
+    "finally block, where db.close() rolls back the pending transaction and releases the connection. "
+    "The delivered rollback and connection-close tests verify unchanged persisted rows and closed connections; "
+    "no transaction-start or connection-close mutant is accepted."
+)
+_DECIMAL_ZERO_SIGN_REASON = (
+    "Changing value < 0 to <= 0 or < 1 differs only when value == 0. For zero, abs(0) leaves chunks empty "
+    'and the early `if not chunks: return "0"` branch returns "0" before the sign flag is ever read. '
+    "Negating the sign comparison is killed by non-zero tests; no other survivor is accepted."
+)
+# Pinned exact equivalent / defensive-unreachable mutants for ladder and stress fixtures (#4635).
+# Each entry requires exact workspace AND producer-reference SHA-256 pins for both source and tests,
+# exact gap binding, and exact surviving mutant signatures; timeouts and unrun mutants are never accepted.
+PINNED_EQUIVALENTS = (
+    {
+        "pins": {
+            "billing/money.py": "6e4feb31391c0e2f36916a6854e8023b7c78289887956f35f19adb1ac808d085",
+            "tests/test_cent_drift.py": "df640a05f25fd943fcb1632bbb7f4eacd4d32948e0b20254c7282a24daba5a9d",
+        },
+        "lines": {
+            ("billing/money.py", 13): (
+                "equivalent_mutant",
+                {("negate_condition", "isinstance(value, int)", "not (isinstance(value, int))")},
+                "Exact scripted billing/money.py: dollars() accepts text, int or Decimal (never float), and "
+                "Decimal(str(x)) produces the identical Decimal to Decimal(x) for every int, str and Decimal input. "
+                "Returning None on the same line is killed by the cent-drift regression tests; no other survivor is accepted.",
+            ),
+        },
+    },
+    {
+        "pins": {
+            "app/__init__.py": "5da75ab503610f10c9c028c2677a80739ddedac0b371dee487b154cdf03ee868",
+            "tests/test_features.py": "e65a6893c105db4c1b3577c27abab5bbc163fa97bf056c0de288ef03ec4859d7",
+        },
+        "lines": {
+            ("app/__init__.py", 22): (
+                "equivalent_mutant",
+                {("swap_bound", "<", "<="), ("shift_bound", "0", "1")},
+                "Exact scripted ladder-09 inventory: " + _DECIMAL_ZERO_SIGN_REASON,
+            ),
+        },
+    },
+    {
+        "pins": {
+            "app/__init__.py": "2a4007ad7dc9e068618dc30cb4090b2b08faf663958701d3b12e15b0e72c5111",
+            "tests/test_features.py": "31b49411c640eda6aa4453608799322072a0ca7aa0417477d40d37b79cea9d7e",
+        },
+        "lines": {
+            ("app/__init__.py", 30): (
+                "equivalent_mutant",
+                {("drop_call", "db.rollback()", "None")},
+                "Exact scripted ladder-10 schema migration: " + _SQLITE_CLEANUP_REASON,
+            ),
+        },
+    },
+    {
+        "pins": {
+            "app/__init__.py": "e836ae62b8f80ddcdbb1340ea9e101fdf28e4c6d4d1ffdbb00a708bb9c67986a",
+            "tests/test_features.py": "edae4ec106a681ec5331b092ad865c889299de72f113c6f90814057c183c421e",
+        },
+        "lines": {
+            ("app/__init__.py", 54): (
+                "equivalent_mutant",
+                {("drop_call", "db.rollback()", "None")},
+                "Exact scripted ladder-14 CSV import: both the `with db:` context manager and `finally: db.close()` "
+                "already roll back the SQLite transaction on exception. The delivered rollback and connection-close "
+                "tests verify unchanged stock and closed connections; no other survivor is accepted.",
+            ),
+        },
+    },
+    {
+        "pins": {
+            "app/__init__.py": "3bbb2a510e64443a893718ac406f8559ddf1a350656f0f4bc2ff782e4ac4480a",
+            "tests/test_features.py": "fb59a99d464908454dafb482c9d41908ee8ba4d6dc932d6c2bfcc61bc921e70a",
+        },
+        "lines": {
+            ("app/__init__.py", 38): (
+                "equivalent_mutant",
+                {("swap_bound", "<", "<="), ("shift_bound", "0", "1")},
+                "Exact scripted ladder-16 HTTP API: changing length < 0 to <= 0 or < 1 differs only when "
+                "Content-Length is 0. With length == 0, self.rfile.read(0) returns b'' and json.loads(b'') raises "
+                "JSONDecodeError, caught by the same except (ValueError, UnicodeError) returning the identical 400 "
+                "response. Negative Content-Length and positive bodies kill the other mutants on lines 38-39.",
+            ),
+        },
+    },
+    {
+        "pins": {
+            "ledger/__init__.py": "0704cd3e2a19e859ac3b4167dd10d5116fe53961a887520bced835aec6996b00",
+            "tests/test_behavior.py": "9fd0375de159c3b54fec520ebcf906551cf849e25bd5cefa3dd6b3421cc06937",
+        },
+        "lines": {
+            ("ledger/__init__.py", 23): (
+                "equivalent_mutant",
+                {("never_catch", "BaseException", "()")},
+                "Exact scripted ladder-17 transaction ledger: " + _SQLITE_CLEANUP_REASON,
+            ),
+            ("ledger/__init__.py", 24): (
+                "equivalent_mutant",
+                {("drop_call", "db.rollback()", "None")},
+                "Exact scripted ladder-17 transaction ledger: " + _SQLITE_CLEANUP_REASON,
+            ),
+        },
+    },
+    {
+        "pins": {
+            "journal/__init__.py": "7134481252c02e7c8ffc62b45847282c92278fbc998a983253c81eff91b17404",
+            "tests/test_behavior.py": "67a2e8ce20af276d35c0f7b472e438f4f4b7fa49b5593cfd7368fe9ad9b41836",
+        },
+        "lines": {
+            ("journal/__init__.py", 14): (
+                "equivalent_mutant",
+                {("swap_bound", "<", "<="), ("shift_bound", "0", "1")},
+                "Exact scripted ladder-21 event journal: " + _DECIMAL_ZERO_SIGN_REASON,
+            ),
+            ("journal/__init__.py", 62): (
+                "equivalent_mutant",
+                {("never_catch", "BaseException", "()")},
+                "Exact scripted ladder-21 event journal: " + _SQLITE_CLEANUP_REASON,
+            ),
+            ("journal/__init__.py", 63): (
+                "equivalent_mutant",
+                {("drop_call", "db.rollback()", "None")},
+                "Exact scripted ladder-21 event journal: " + _SQLITE_CLEANUP_REASON,
+            ),
+        },
+    },
+    {
+        "pins": {
+            "safezip/__init__.py": "8550ca3980e169b484ffd8529603adf1726a516f1ffdb3cc2ec1736e5dc8e61d",
+            "tests/test_behavior.py": "42aa41d9b4d9a396db6b1706f0f07dd827d91b73764459816c8f5443b45d3f09",
+        },
+        "lines": {
+            ("safezip/__init__.py", 77): (
+                "defensive_unreachable",
+                {("drop_branch", 'raise ValueError("archive too large")', "pass")},
+                "Exact scripted ladder-22 archive extractor: line 52 rejects any archive whose declared member "
+                "file_size sum exceeds max_bytes, and Python's zipfile.ZipExtFile._read1 caps each member's yielded "
+                "bytes at info.file_size (self._left). Consequently actual <= total <= max_bytes holds for every "
+                "real ZIP stream, making line 77 a defense-in-depth guard unreachable through zipfile.ZipFile; "
+                "lines 51-53 and 76 are killed by the exact-size and header-limit tests.",
+            ),
+        },
+    },
+    {
+        "pins": {
+            "tenants/__init__.py": "c2d2bfb77068d59546fd30ba583f946751c1c03f7b430c02668f94ac665de8b2",
+            "tests/test_behavior.py": "b0fcb5ff7f2323b750df884ad94412b2d17b0788975c9c33113fc21596fa9701",
+        },
+        "lines": {
+            ("tenants/__init__.py", 22): (
+                "equivalent_mutant",
+                {("never_catch", "BaseException", "()")},
+                "Exact scripted ladder-23 tenant authorization: " + _SQLITE_CLEANUP_REASON,
+            ),
+            ("tenants/__init__.py", 23): (
+                "equivalent_mutant",
+                {("drop_call", "db.rollback()", "None")},
+                "Exact scripted ladder-23 tenant authorization: " + _SQLITE_CLEANUP_REASON,
+            ),
+        },
+    },
+)
+
+
+def _pinned_equivalents(data, root, producer):
+    """Accept only exact pinned equivalent/defensive-unreachable mutants for owned reference fixtures (#4635)."""
+    if (
+        not isinstance(producer, dict)
+        or producer.get("check") != "python3 -m unittest discover -s tests -t ."
+        or producer.get("turn_paths")
+        or not isinstance(producer.get("reference"), str)
+        or not isinstance(producer.get("paths"), list)
+        or not all(isinstance(name, str) for name in producer["paths"])
+    ):
+        return []
+    try:
+        reference = Path(producer["reference"])
+        if reference.resolve(strict=True).is_relative_to(root.resolve(strict=True)):
+            return []
+        spec = next(
+            (
+                entry
+                for entry in PINNED_EQUIVALENTS
+                if set(entry["pins"]) <= set(producer["paths"])
+                and _fixture_pins(root, entry["pins"])
+                and _fixture_pins(reference, entry["pins"])
+            ),
+            None,
+        )
+    except (OSError, RuntimeError):
+        return []
+    if spec is None:
+        return []
+    proof = data.get("regression_proof") or {}
+    assessment = proof.get("changed_code_evidence") or {}
+    revision, context = assessment.get("source_revision"), assessment.get("proof_context")
+    if (
+        proof.get("verdict") != "PASS"
+        or proof.get("source_revision") != revision
+        or not all(isinstance(value, str) and value for value in (proof.get("path"), revision, context))
+    ):
+        return []
+    files = (proof.get("mutation_check") or {}).get("files") or []
+    accepted = []
+    for row in assessment.get("obligations") or []:
+        path, line = row.get("path"), row.get("line")
+        if type(line) is not int or (path, line) not in spec["lines"] or row.get("status") != "reason_required":
+            continue
+        digest = spec["pins"][path]
+        identity = [revision, context, path, digest, line]
+        gap = "changed-code:" + hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
+        if row.get("sha256") != digest or row.get("gap_id") != gap:
+            continue
+        matching_files = [file for file in files if isinstance(file, dict) and file.get("path") == path]
+        if len(matching_files) != 1 or matching_files[0].get("sha256") != digest:
+            continue
+        line_mutants = [
+            mutant
+            for mutant in matching_files[0].get("mutants") or []
+            if isinstance(mutant, dict) and mutant.get("line") == line
+        ]
+        if not line_mutants or any(
+            mutant.get("source_sha256") != digest or mutant.get("outcome") not in ("killed", "survived")
+            for mutant in line_mutants
+        ):
+            continue
+        surviving = [mutant for mutant in line_mutants if mutant.get("outcome") == "survived"]
+        kind, expected_signatures, reason = spec["lines"][(path, line)]
+        observed_signatures = {(m.get("operator"), m.get("before"), m.get("after")) for m in surviving}
+        outcomes = row.get("mutation_outcomes")
+        if (
+            not surviving
+            or observed_signatures != expected_signatures
+            or len(surviving) != len(expected_signatures)
+            or not isinstance(outcomes, list)
+            or sorted(outcomes) != sorted(m["outcome"] for m in line_mutants)
+            or any(
+                m.get("failed_tests") != []
+                or not all(
+                    isinstance(values, list) and bool(values) and all(isinstance(v, str) and v for v in values)
+                    for values in (m.get("survived_tests"), m.get("evidence"))
+                )
+                for m in surviving
+            )
+        ):
+            continue
+        accepted.append(
+            {
+                "gap_id": gap,
+                "decision": "accept",
+                "reason_kind": kind,
+                "reason": reason,
+                "evidence_refs": [proof["path"], path],
+            }
+        )
+    return accepted
+
+
 def quote_changed_lines(data, rows):
     """Each decision with its gap's source_line from the handoff, as a Tester quotes the line it decides (#2977)."""
     texts = {}
@@ -2227,7 +2487,8 @@ def judgments(data, root=None, *, producer=None):
         + _native_fixture(data, root, producer)
         + _by_project(data, root, producer)
         + _cache_fixture(data, root, producer)
-        + _refund_fixture(data, root, producer),
+        + _refund_fixture(data, root, producer)
+        + _pinned_equivalents(data, root, producer),
     )
 
 

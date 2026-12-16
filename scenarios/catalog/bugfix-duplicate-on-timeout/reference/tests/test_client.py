@@ -38,6 +38,25 @@ class RenewTests(unittest.TestCase):
             RenewClient(registry).renew("example.com")
         self.assertEqual(2027, registry.expiries["example.com"])
 
+    def test_distinct_renews_use_distinct_transaction_ids(self):
+        registry = FakeRegistry({"example.com": 2027})
+        client = RenewClient(registry)
+        client.renew("example.com")
+        client.renew("example.com")
+        self.assertEqual(2029, registry.expiries["example.com"])
+        self.assertEqual(2, len(registry.mutations))
+        ids = [trid for _, trid in registry.mutations]
+        self.assertTrue(all(isinstance(trid, str) and trid for trid in ids))
+        self.assertNotEqual(ids[0], ids[1])
+
+    def test_timeout_after_on_final_attempt_recovers_via_poll(self):
+        registry = FakeRegistry({"example.com": 2027})
+        registry.fail_next("timeout-after")
+        result = RenewClient(registry, max_attempts=1).renew("example.com")
+        self.assertEqual(1000, result.code)
+        self.assertEqual(2028, result.expiry_year)
+        self.assertEqual(1, len(registry.mutations))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,7 @@ import unittest
 from pathlib import Path
 
 import autocode_context as context
+import autocode_mutants as mutants
 
 from scenarios.harness import fake_changed_code as fixture
 from scenarios.harness import project_memory_provider as memory_fixture
@@ -1949,6 +1950,238 @@ class CompactFixtureReviewTests(unittest.TestCase):
             self.assertEqual([line_text], [row["source_line"] for row in decisions])
             packet["context_artifact"]["sha256"] = "0" * 64
             self.assertEqual([], memory_fixture.fixture_judgments(packet, producer=producer))
+
+
+class LadderAndStressFixtureEvidenceTests(unittest.TestCase):
+    """Issue #4635: reference tests kill real mutants and exact pins serve only proven equivalents."""
+
+    def _run_mutants(self, scenario_id, rel_path, *, lines=None, timeout=10):
+        scenario = REFERENCE.parents[1] / scenario_id
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "project"
+            shutil.copytree(scenario / "seed", root)
+            shutil.copytree(scenario / "reference", root, dirs_exist_ok=True)
+            target = root / rel_path
+            original = target.read_bytes()
+            all_lines = set(lines) if lines is not None else set(range(1, len(original.splitlines()) + 1))
+            made, _ = mutants.python_mutants(rel_path, original, all_lines, limit=max(1, len(original)))
+            survivors, timeouts = [], []
+            cmd = [sys.executable, "-B", "-m", "unittest", "discover", "-f", "-s", "tests", "-t", "."]
+            for mutant in made:
+                target.write_bytes(mutants.apply(original, mutant))
+                try:
+                    proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=timeout)
+                    if proc.returncode == 0:
+                        survivors.append((mutant.line, mutant.operator, mutant.before, mutant.after))
+                except subprocess.TimeoutExpired:
+                    timeouts.append((mutant.line, mutant.operator, mutant.before, mutant.after))
+                finally:
+                    target.write_bytes(original)
+            return survivors, timeouts
+
+    def test_ladder_01_and_non_equivalent_stress_fixtures_kill_mutants(self):
+        for scenario_id, rel_path in (
+            ("ladder-01-temperature-cli", "temperature/__init__.py"),
+            ("bugfix-duplicate-on-timeout", "epp/client.py"),
+            ("implement-locked-design", "ratelimit/__init__.py"),
+            ("implement-locked-design", "ratelimit/bucket.py"),
+            ("implement-locked-design", "ratelimit/registry.py"),
+            ("bugfix-cent-drift", "billing/cart.py"),
+        ):
+            with self.subTest(scenario=scenario_id, path=rel_path):
+                survivors, timeouts = self._run_mutants(scenario_id, rel_path)
+                self.assertEqual(([], []), (survivors, timeouts))
+
+    def test_timeout_loop_mutants_in_ladder_21_and_22_are_killed_promptly(self):
+        for scenario_id, rel_path, lines in (
+            ("ladder-09-sqlite-inventory", "app/__init__.py", (26,)),
+            ("ladder-15-ttl-lru-cache", "app/__init__.py", (39,)),
+            ("ladder-21-event-replay-snapshots", "journal/__init__.py", (17, 18)),
+            ("ladder-22-safe-archive-extraction", "safezip/__init__.py", (65, 73, 74)),
+        ):
+            with self.subTest(scenario=scenario_id, path=rel_path, lines=lines):
+                survivors, timeouts = self._run_mutants(scenario_id, rel_path, lines=lines, timeout=15)
+                self.assertEqual(([], []), (survivors, timeouts))
+
+    def test_equivalent_mutant_fixture_judgments_require_exact_pins_and_refuse_tampering(self):
+        cases = (
+            (
+                "bugfix-cent-drift",
+                "billing/money.py",
+                "tests/test_cent_drift.py",
+                13,
+                "equivalent_mutant",
+                [("negate_condition", "isinstance(value, int)", "not (isinstance(value, int))")],
+            ),
+            (
+                "ladder-09-sqlite-inventory",
+                "app/__init__.py",
+                "tests/test_features.py",
+                22,
+                "equivalent_mutant",
+                [("swap_bound", "<", "<="), ("shift_bound", "0", "1")],
+            ),
+            (
+                "ladder-10-atomic-schema-migration",
+                "app/__init__.py",
+                "tests/test_features.py",
+                30,
+                "equivalent_mutant",
+                [("drop_call", "db.rollback()", "None")],
+            ),
+            (
+                "ladder-14-transactional-csv-import",
+                "app/__init__.py",
+                "tests/test_features.py",
+                54,
+                "equivalent_mutant",
+                [("drop_call", "db.rollback()", "None")],
+            ),
+            (
+                "ladder-16-tenant-http-api",
+                "app/__init__.py",
+                "tests/test_features.py",
+                38,
+                "equivalent_mutant",
+                [("swap_bound", "<", "<="), ("shift_bound", "0", "1")],
+            ),
+            (
+                "ladder-17-transaction-ledger",
+                "ledger/__init__.py",
+                "tests/test_behavior.py",
+                23,
+                "equivalent_mutant",
+                [("never_catch", "BaseException", "()")],
+            ),
+            (
+                "ladder-17-transaction-ledger",
+                "ledger/__init__.py",
+                "tests/test_behavior.py",
+                24,
+                "equivalent_mutant",
+                [("drop_call", "db.rollback()", "None")],
+            ),
+            (
+                "ladder-21-event-replay-snapshots",
+                "journal/__init__.py",
+                "tests/test_behavior.py",
+                14,
+                "equivalent_mutant",
+                [("swap_bound", "<", "<="), ("shift_bound", "0", "1")],
+            ),
+            (
+                "ladder-21-event-replay-snapshots",
+                "journal/__init__.py",
+                "tests/test_behavior.py",
+                62,
+                "equivalent_mutant",
+                [("never_catch", "BaseException", "()")],
+            ),
+            (
+                "ladder-21-event-replay-snapshots",
+                "journal/__init__.py",
+                "tests/test_behavior.py",
+                63,
+                "equivalent_mutant",
+                [("drop_call", "db.rollback()", "None")],
+            ),
+            (
+                "ladder-22-safe-archive-extraction",
+                "safezip/__init__.py",
+                "tests/test_behavior.py",
+                77,
+                "defensive_unreachable",
+                [("drop_branch", 'raise ValueError("archive too large")', "pass")],
+            ),
+            (
+                "ladder-23-tenant-authorization",
+                "tenants/__init__.py",
+                "tests/test_behavior.py",
+                22,
+                "equivalent_mutant",
+                [("never_catch", "BaseException", "()")],
+            ),
+            (
+                "ladder-23-tenant-authorization",
+                "tenants/__init__.py",
+                "tests/test_behavior.py",
+                23,
+                "equivalent_mutant",
+                [("drop_call", "db.rollback()", "None")],
+            ),
+        )
+        for scenario_id, rel_path, test_path, line, expected_kind, survivors in cases:
+            with self.subTest(scenario=scenario_id, path=rel_path, line=line), tempfile.TemporaryDirectory() as folder:
+                base = Path(folder)
+                root, reference = base / "project", base / "reference"
+                scenario = REFERENCE.parents[1] / scenario_id
+                shutil.copytree(scenario / "seed", root)
+                shutil.copytree(scenario / "reference", reference)
+                shutil.copytree(reference, root, dirs_exist_ok=True)
+                digest = hashlib.sha256((root / rel_path).read_bytes()).hexdigest()
+                source_line = " ".join((root / rel_path).read_text().splitlines()[line - 1].split())
+                identity = ["a" * 64, "b" * 64, rel_path, digest, line]
+                gap = "changed-code:" + hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
+                muts = [
+                    {
+                        "line": line,
+                        "operator": op,
+                        "before": before,
+                        "after": after,
+                        "outcome": "survived",
+                        "source_sha256": digest,
+                        "failed_tests": [],
+                        "survived_tests": ["tests.test_selected"],
+                        "evidence": ["mutant.log"],
+                    }
+                    for op, before, after in survivors
+                ]
+                producer = {
+                    "reference": str(reference),
+                    "paths": [rel_path, test_path],
+                    "check": "python3 -m unittest discover -s tests -t .",
+                    "turn_paths": [],
+                }
+                data = {
+                    "regression_proof": {
+                        "verdict": "PASS",
+                        "path": "current-proof.json",
+                        "source_revision": identity[0],
+                        "mutation_check": {"files": [{"path": rel_path, "sha256": digest, "mutants": muts}]},
+                        "changed_code_evidence": {
+                            "source_revision": identity[0],
+                            "proof_context": identity[1],
+                            "obligations": [
+                                {
+                                    "gap_id": gap,
+                                    "path": rel_path,
+                                    "sha256": digest,
+                                    "line": line,
+                                    "source_line": source_line,
+                                    "status": "reason_required",
+                                    "mutation_outcomes": ["survived"] * len(muts),
+                                }
+                            ],
+                        },
+                    }
+                }
+                rows = fixture.judgments(data, root, producer=producer)
+                self.assertEqual([gap], [row["gap_id"] for row in rows])
+                self.assertEqual(expected_kind, rows[0]["reason_kind"])
+                self.assertEqual(source_line, rows[0]["source_line"])
+                # Tampered tests, missing producer, timeout, or altered mutant must be refused.
+                self.assertEqual([], fixture.judgments(data, root))
+                tampered_timeout = copy.deepcopy(data)
+                tampered_timeout["regression_proof"]["mutation_check"]["files"][0]["mutants"][0]["outcome"] = "timeout"
+                tampered_timeout["regression_proof"]["changed_code_evidence"]["obligations"][0]["mutation_outcomes"][
+                    0
+                ] = "timeout"
+                self.assertEqual([], fixture.judgments(tampered_timeout, root, producer=producer))
+                tampered_sig = copy.deepcopy(data)
+                tampered_sig["regression_proof"]["mutation_check"]["files"][0]["mutants"][0]["after"] = "tampered"
+                self.assertEqual([], fixture.judgments(tampered_sig, root, producer=producer))
+                (root / test_path).write_bytes((root / test_path).read_bytes() + b"\n# weakened\n")
+                self.assertEqual([], fixture.judgments(data, root, producer=producer))
 
 
 if __name__ == "__main__":
