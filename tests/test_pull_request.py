@@ -596,6 +596,8 @@ class LocalPriorReviewReportPullRequestTests(unittest.TestCase):
         project = Path(temp.name).resolve() / "project"
         project.mkdir()
         workspaces.git(project, "init", "-q")
+        workspaces.git(project, "config", "user.name", "T")
+        workspaces.git(project, "config", "user.email", "t@example.test")
         workspaces.git(project, "remote", "add", "origin", "git@github.com:acme/widgets.git")
         (project / "app.py").write_text("old\n")
         workspaces.git(project, "add", "app.py")

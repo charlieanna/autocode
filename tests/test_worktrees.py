@@ -37,6 +37,8 @@ class Fixture(unittest.TestCase):
         self.project = Path(temp.name).resolve() / "project"
         self.project.mkdir()
         git(self.project, "init", "-q")
+        git(self.project, "config", "user.name", "T")
+        git(self.project, "config", "user.email", "t@example.test")
         (self.project / "app.txt").write_text("committed\n")
         git(self.project, "add", "app.txt")
         git(self.project, "-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-qm", "base")
