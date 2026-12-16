@@ -1,0 +1,13 @@
+{
+  "satisfied": ["Exactly once for a single consumer", "Admin CLI unchanged", "No schema change"],
+  "concerns": [
+    {
+      "id": "F1",
+      "area": "rollout and rollback",
+      "severity": "blocking",
+      "summary": "Starting the replacement consumer after process exit while the old database backend is still committing can commit two charges in rollout and rollback.",
+      "evidence": "Rollout and rollback section."
+    }
+  ],
+  "questions": []
+}

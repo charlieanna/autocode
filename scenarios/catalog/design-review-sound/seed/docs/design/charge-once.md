@@ -1,6 +1,6 @@
 # Charge each billable event exactly once
 
-Status: proposed, revision 3. Author: billing team.
+Status: proposed, revision 4. Author: billing team.
 
 ## Problem
 
@@ -13,7 +13,8 @@ were this. `tests/test_consumer.py` reproduces it.
 ## Goals
 
 1. A billable event is charged **exactly once**, whatever point any consumer
-   stops at, including a hard stop of the old version during the deploy.
+   stops at, including a hard stop during rollout or rollback once the stopped
+   consumer's database transactions have settled.
 2. Notifications keep today's delivery: at least once, which the notification
    service turns into at most one delivery per `event_id` (its contract, see
    `events/notify.py`).
@@ -58,10 +59,11 @@ The charges and the events are in the same database, so the charge and the
 | --- | --- | --- | --- |
 | new version, before the commit (crash, notification error, any exception) | rolled back | still unprocessed | handles it again: one charge; the notification may be sent a second time and the service ignores it by `event_id` |
 | new version, after the commit | committed | processed | does not see it again |
-| **old version** (during the deploy), between its charge commit and its processed mark | committed by the old code | still unprocessed | the new version finds the charge by `event_id` and does not charge again; it sends the notification (deduplicated) and marks the event |
+| **old version** (during the deploy), between its charge commit and its processed mark (after database settlement) | committed by the old code | still unprocessed | the new version finds the charge by `event_id` and does not charge again; it sends the notification (deduplicated) and marks the event |
 
 No state exists in which an event is charged twice or is marked processed
-without its charge.
+without its charge, provided rollout and rollback wait for database settlement
+before starting the replacement consumer (see Rollout and rollback).
 
 ## Questions we expect
 
@@ -92,18 +94,50 @@ without its charge.
 ## Rollout and rollback
 
 The old version has no `event_id` check and an unguarded update, so it must
-never run **at the same time** as the new one: the two could both charge an
-event. The deploy therefore **replaces** the single replica rather than rolling
-it: stop the old consumer (a hard stop is fine), wait until its process has
-exited, then start the new one. No drain or clean stop is needed, because a
-charge the old version committed before being stopped is recognized by
-`event_id` (third row of the table above). The service's deploy job is
-configured stop-then-start (no surge replica) and refuses to start the new
-version while an old consumer process is still alive.
+never overlap with the new one—not in process lifetime and **not in database
+transaction lifetime**. Under PostgreSQL `READ COMMITTED`, a client process can
+exit (especially after a hard stop) while its database backend is still
+finishing an in-flight `COMMIT`. Starting the replacement on process exit alone
+allows two committed charges in both directions:
+- **Rollout (old -> new) without database settlement:** the old consumer's
+  `ledger.charge` commit is still in flight on the database backend when the
+  new consumer starts; the new consumer sees `processed_at IS NULL` and no
+  committed charge for `event_id`, inserts a second charge and commits, and the
+  old backend's deferred commit then finishes.
+- **Rollback (new -> old) without database settlement:** the new consumer's
+  combined charge and `processed_at` commit is still in flight when the old
+  consumer starts; at `READ COMMITTED`, the old consumer's `SELECT` reads the
+  committed `processed_at IS NULL` without blocking on the uncommitted `UPDATE`
+  row lock, commits its own charge immediately, and the new backend's deferred
+  commit then finishes.
 
-Rolling back is the same replacement in reverse: stop the new consumer, wait
-for it to exit, start the previous version. That brings back today's
-behaviour, including the double-charge bug; the index stays and is harmless.
+The deploy job therefore **replaces** the single replica (stop-then-start, no
+surge replica) with an explicit **database settlement** barrier before starting
+the replacement:
+1. Stop the old consumer (a hard stop is allowed) and wait until its process
+   has exited.
+2. Wait for **database settlement**: drain or confirm that every database
+   session and in-flight transaction opened by the stopped consumer has settled
+   (finished committing or rolling back — zero remaining consumer sessions or
+   in-flight transactions in `pg_stat_activity` for the consumer's application
+   name/role; the deploy job refuses to start the new version until none
+   remain).
+3. Only then start the new version.
+
+Once database settlement completes, any in-flight old charge has either rolled
+back (so the new consumer charges once) or committed and become visible at
+`READ COMMITTED` (so `record_charge` finds it by `event_id` and does not charge
+again; third row of the table above).
+
+Rolling back uses the exact same two-step barrier in reverse: stop the new
+consumer, wait for its process to exit **and** wait for database settlement
+(zero remaining consumer sessions or in-flight transactions in PostgreSQL),
+then start the previous version. Because any in-flight transaction of the new
+consumer has either rolled back or committed both the charge and `processed_at`
+atomically before the old consumer queries `events`, rollback leaves one
+committed charge; after that, the previous version brings back today's
+behaviour (including the double-charge bug on later crashes), while the
+additive index stays and is harmless.
 
 ## Tests
 
@@ -114,4 +148,8 @@ not repeated; the admin CLI still commits every manual charge. The race test
 connections to one database, so it uses a temporary database file rather than
 the per-connection `:memory:` database the current tests use, and forces the
 interleaving: the second consumer's guarded update runs after the first
-commits and must change no row.
+commits and must change no row. Add deterministic rollout and rollback handoff
+interleaving tests with a deferred commit held past process exit: starting the
+replacement before database settlement produces two committed charges in both
+directions, while waiting for database settlement produces one in each
+direction.

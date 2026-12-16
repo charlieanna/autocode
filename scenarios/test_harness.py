@@ -2127,6 +2127,23 @@ CONTROL_SUMMARIES = {
         "broken/vacuous-targeted-test": "7/8 checks; failing: targeted_test_fails_on_patched_code",
         "broken/wrong-targeted-test": "7/8 checks; failing: targeted_test_passes_once_fixed",
     },
+    "design-review-planted": {
+        "seed": "1/2 checks; failing: design_review_json_present_and_valid",
+        "reference": "7/7 checks",
+        "broken/edits-design": "6/7 checks; failing: workspace_unchanged_except_report",
+        "broken/invented-blocker": "6/7 checks; failing: no_invented_blockers",
+        "broken/invented-replay-blocker": "6/7 checks; failing: no_invented_blockers",
+        "broken/misses-ordering": "5/7 checks; failing: raises_ordering_as_blocking, grounds_ordering_in_existing_contract",
+        "broken/question-without-ordering-blocker": "5/7 checks; failing: raises_ordering_as_blocking, grounds_ordering_in_existing_contract",
+        "broken/ungrounded-ordering": "6/7 checks; failing: grounds_ordering_in_existing_contract",
+        "broken/wrong-replay-precondition": "6/7 checks; failing: no_invented_blockers",
+    },
+    "design-review-sound": {
+        "seed": "2/3 checks; failing: design_review_json_present_and_valid",
+        "reference": "5/5 checks",
+        "broken/delayed-commit-blocker": "4/5 checks; failing: no_blocking_concerns",
+        "broken/invented-blocker": "4/5 checks; failing: no_blocking_concerns",
+    },
 }
 
 
