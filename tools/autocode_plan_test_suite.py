@@ -413,7 +413,7 @@ def _existing_tests(workspace) -> bool:
 def check(state: RunState, body, *, origin=None) -> None:
     """Refuse a plan whose test files the regression proof would never run (see the module docstring)."""
     options = (state.get("settings") or {}).get("regression") or {}
-    if origin == native_test_names.USER_EDIT or test_cases.design_only(state):
+    if origin == native_test_names.USER_EDIT or test_cases.non_build(state):
         return
     tests, workspace = planned_tests(body), state.get("workspace")
     if not workspace or not Path(workspace).is_dir():
@@ -921,9 +921,7 @@ def environment_prerequisites(state: RunState, body=None) -> list[dict]:
     except ImportError:
         import autocode_replay_checks as recorded_checks
     settings = state.get("settings") or {}
-    if recorded_checks.simulated(settings) or test_cases.design_only(state):
-        return []
-    if (state.get("workflow") or {}).get("kind") in ("review", "discuss", "design"):
+    if recorded_checks.simulated(settings) or test_cases.non_build(state):
         return []
     workspace = state.get("workspace")
     if not workspace or not Path(workspace).is_dir():

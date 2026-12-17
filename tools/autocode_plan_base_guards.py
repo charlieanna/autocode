@@ -143,7 +143,7 @@ def observe(state: RunState, body) -> list[dict]:
     failing (or ``skipped``) test ids and detail."""
     cases = guards(body)
     where = state.get("workspace")
-    if not cases or not where or not Path(where).is_dir() or test_cases.design_only(state):
+    if not cases or not where or not Path(where).is_dir() or test_cases.non_build(state):
         return []
     workspace = Path(where)
     base = run_base.base_commit(state, workspace)

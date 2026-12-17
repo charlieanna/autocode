@@ -283,7 +283,7 @@ def validate_body(state: RunState, body, *, ready=False, allow_legacy=False, ori
         ids = [r["id"] for r in rows]
         if len(set(ids)) != len(ids) or any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", x) for x in ids):
             raise ValueError("Question, criterion and milestone IDs must be nonempty and unique")
-    if not test_cases.design_only(state):
+    if not test_cases.non_build(state):
         proof_declarations.validate(criteria)
     superseded_tests.validate(state, criteria)
     criterion_ids = {row["id"] for row in criteria}
@@ -1221,14 +1221,14 @@ def render(state: RunState, run_dir=None, *, details=True):
             "test fails on the original code and passes with the fix, and that no test that",
             "passed before now fails.",
         ]
-    elif "task_kind" in body and test_cases.design_only(state):
-        lines += ["", f"Job type: design (not a bug fix): {approval_view.DESIGN}."]
-    elif "task_kind" in body:
+    elif "task_kind" in body and test_cases.non_build(state):
         workflow_kind = "review" if review_only.enabled(state) else (state.get("workflow") or {}).get("kind")
-        job_label = workflow_kind if workflow_kind in ("review", "discuss") else "build"
+        job_label = workflow_kind if workflow_kind in ("design", "review", "discuss") else "design"
+        lines += ["", f"Job type: {job_label} (not a bug fix): {approval_view.DESIGN}."]
+    elif "task_kind" in body:
         lines += [
             "",
-            f'Job type: {job_label} (not a bug fix). Criteria verified by "test: ..." are proven by the runner at their milestone and at completion: each named test '
+            'Job type: build (not a bug fix). Criteria verified by "test: ..." are proven by the runner at their milestone and at completion: each named test '
             + approval_view.RESTORE["build"]
             + ".",
         ]
@@ -1434,11 +1434,17 @@ def render(state: RunState, run_dir=None, *, details=True):
 
 def approval_summary(state: RunState, *, above=True) -> list[str]:
     contract = cast(dict, state["goal_contract"])
+    non_build_kind = (
+        ("review" if review_only.enabled(state) else (state.get("workflow") or {}).get("kind") or "design")
+        if test_cases.non_build(state)
+        else None
+    )
     lines = approval_view.summary(
         contract["body"],
         contract["revision"],
         test_cases.proof_cases(state, all_due=True),
         design_only=test_cases.design_only(state),
+        non_build_kind=non_build_kind,
         proxied=trace_coverage.proxied_rows(plan_retention.validated_trace(state)),
         above=above,
     )

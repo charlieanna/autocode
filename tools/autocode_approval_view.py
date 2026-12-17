@@ -40,6 +40,7 @@ RESTORE = {
 }
 PRESERVE = "must pass with the change and on the original code"
 DESIGN = "no test named in a criterion is run as proof, so nothing shows that a check would fail without the change"
+NON_BUILD_LABELS = {"design": "Design job", "review": "Review job", "discuss": "Discussion job"}
 
 
 def intro(revision: int) -> str:
@@ -126,7 +127,14 @@ def duration(seconds) -> str:
 
 
 def summary(
-    body: dict, revision, cases: list[dict], *, design_only: bool = False, proxied=(), above: bool = True
+    body: dict,
+    revision,
+    cases: list[dict],
+    *,
+    design_only: bool = False,
+    non_build_kind: str | None = None,
+    proxied=(),
+    above: bool = True,
 ) -> list[str]:
     """The decision in brief, shown between the full brief and the limits, or first and alone when
     ``above`` is false (the short approval stop, #2535).
@@ -180,7 +188,9 @@ def summary(
                 lines.append(f"    Checked by: {row['verification_method']}")
             if row.get("human_review") is True:
                 lines.append("    Also needs your review of the result before the run can complete.")
-        lines += ["What passing proves:"] + ["  - " + line for line in proof(body, criteria, cases, design_only)]
+        lines += ["What passing proves:"] + [
+            "  - " + line for line in proof(body, criteria, cases, design_only, non_build_kind=non_build_kind)
+        ]
     rows = [row for row in proxied or () if isinstance(row, dict)]
     if rows:
         lines.append("Proven only on a stand-in (what you see is rendered outside this checkout):")
@@ -190,7 +200,9 @@ def summary(
     return lines
 
 
-def proof(body: dict, criteria: list[dict], cases: list[dict], design_only: bool = False) -> list[str]:
+def proof(
+    body: dict, criteria: list[dict], cases: list[dict], design_only: bool = False, *, non_build_kind: str | None = None
+) -> list[str]:
     """What the completion gate enforces for these criteria, and what it cannot show.
 
     True of the runner, not of a model's report: completion needs an independent validation of the
@@ -204,7 +216,8 @@ def proof(body: dict, criteria: list[dict], cases: list[dict], design_only: bool
         + (" (it may leave those marked for your review to you)" if human else "")
         + ", and the runner itself re-runs that check's commands in a clean copy: each must exit 0."
     ]
-    bugfix = body.get("task_kind") == "bugfix"
+    non_build = design_only or bool(non_build_kind)
+    bugfix = body.get("task_kind") == "bugfix" and not non_build
     # proof_cases never mixes its two sources: a diagnosis case is (id, given, when, then), a plan
     # case carries its criterion as "text" (autocode_test_cases.diagnosis_cases, plan_cases).
     from_diagnosis = bool(cases) and "text" not in cases[0]
@@ -233,8 +246,9 @@ def proof(body: dict, criteria: list[dict], cases: list[dict], design_only: bool
             "passes with the fix, and that no test that passed before now fails."
         )
         lines += [runs] if cases else []
-    elif design_only:
-        lines.append(f"Design job: {DESIGN}.")
+    elif non_build:
+        label = NON_BUILD_LABELS.get(non_build_kind or "design", "Design job")
+        lines.append(f"{label}: {DESIGN}.")
     elif cases:
         lines.append(runs + " No test that passed before may fail now.")
     else:

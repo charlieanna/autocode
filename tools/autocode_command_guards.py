@@ -67,7 +67,7 @@ def plan_guards(body, *, include_suite: bool = True) -> list[dict]:
 
 def due(state: RunState, *, all_due: bool = False) -> list[dict]:
     """The approved plan's command guards that are due now, as ``test_cases.contract_cases`` scopes cases."""
-    if test_cases.design_only(state):
+    if test_cases.non_build(state):
         return []
     scope = None if all_due else test_cases.in_scope(state)
     return [
