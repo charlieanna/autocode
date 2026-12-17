@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 import autocode_go_tests as go_tests
+import autocode_mutation_results as mutation_results
 import autocode_verification_schedule as schedule
 import autocode_verify as verify
 
@@ -241,6 +242,51 @@ class GoBuildTagTests(unittest.TestCase):
 
 
 class GoResultConsumerTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("go"), "Go is required for native subtest results")
+    def test_a_prior_siblings_goroutine_cannot_kill_a_mutant_for_the_selected_subtest(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "go.mod").write_text("module example.test/demo\n\ngo 1.21\n")
+            (root / "demo_test.go").write_text(
+                """package demo
+import "testing"
+
+func TestCache(t *testing.T) {
+    t.Run("nested", func(t *testing.T) {
+        var trigger chan struct{}
+        t.Run("producer", func(t *testing.T) {
+            trigger = make(chan struct{})
+            go func() { <-trigger; panic("producer") }()
+        })
+        t.Run("read[1]|hit", func(t *testing.T) {
+            if trigger != nil {
+                close(trigger)
+                select {}
+            }
+        })
+    })
+}
+"""
+            )
+            selected = ["example.test/demo::TestCache/nested/read[1]|hit"]
+            suite = "go test -json -count=1 ."
+            exact = verify.proof_stability.narrow("go", suite, selected)
+            for command, expected in ((suite, ("not_run", [])), (exact, ("survived", selected))):
+                with self.subTest(command=command):
+                    proc = subprocess.run(shlex.split(command), cwd=root, capture_output=True, text=True, timeout=60)
+                    results = go_tests.results(proc.stdout)
+                    if command == suite:
+                        self.assertIn("panic: producer", proc.stdout)
+                        self.assertEqual(["example.test/demo::[package failed]"], results["failed"])
+                        self.assertFalse(results["complete"])
+                    else:
+                        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+                        self.assertIn(selected[0], results["passed"])
+                    receipt = {"command": command, "results": results, "exit_code": proc.returncode}
+                    self.assertEqual(
+                        expected, mutation_results.outcome(mutation_results.for_command(receipt, selected), selected)
+                    )
+
     def test_an_interrupted_repeat_does_not_reuse_the_previous_completion(self):
         events = [{"Action": action, "Package": "repeat", "Test": "TestRepeat"} for action in ("run", "pass", "run")]
         result = go_tests.results("\n".join(json.dumps(event) for event in events))

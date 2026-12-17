@@ -279,6 +279,11 @@ def results(text):
                 stopped_crash_packages.add(package)
         elif pkg_running and not any(key in paused for key in pkg_running):
             deepest = max(pkg_running, key=len)
+            # A finished subtest can leave a goroutine behind. Go labels its panic with
+            # the currently running test, so retain the package failure without guessing.
+            top = deepest[len(prefix) :].partition("/")[0]
+            if any(key.startswith(f"{prefix}{top}/") and key not in running for key in outcome):
+                continue
             if all(key == deepest or deepest.startswith(key + "/") for key in pkg_running):
                 for key in pkg_running:
                     outcome[key] = "fail"

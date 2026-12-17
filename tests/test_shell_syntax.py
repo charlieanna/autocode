@@ -86,12 +86,12 @@ class NarrowedCommandsAreRead(unittest.TestCase):
 
     def test_a_go_selection_is_wrapped_by_the_coverage_tool(self):
         command = proof_stability.narrow("go", "go test ./...", ["example.com/m::TestA", "example.com/m::TestB/sub"])
-        self.assertEqual("go test -run '^(TestA|TestB)$' ./...", command)
+        self.assertEqual("go test -run '^TestA$|^TestB$/^sub$' ./...", command)
         with tempfile.TemporaryDirectory() as folder:
             spec = diff_coverage.prepare(Framework("go", "go test ./..."), command, folder, Path(folder) / "e")
         self.assertEqual("go coverprofile", spec["tool"])
         self.assertTrue(spec["command"].startswith("go test -coverprofile="))
-        self.assertTrue(spec["command"].endswith(" -run '^(TestA|TestB)$' ./..."))
+        self.assertTrue(spec["command"].endswith(" -run '^TestA$|^TestB$/^sub$' ./..."))
 
     def test_an_rspec_example_with_parentheses_is_read(self):
         command = proof_stability.narrow("rspec", "bundle exec rspec", ["spec/a_spec.rb::Pager adds (two) pages"])

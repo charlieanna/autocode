@@ -61,7 +61,7 @@ def stops_after_failure(command):
 def selected(receipt, tests):
     """The receipt as if only ``tests`` had run, for a runner that selects tests by a name pattern (#3817).
 
-    ``go test -run`` also runs a selected subtest's parent and siblings, and an unanchored
+    ``go test -run`` also runs a selected subtest's parent and matches across packages, and an unanchored
     ``--test-name-pattern`` can match a test beside the selected one. Those results are dropped, so
     ``outcome`` judges exactly the selected tests. A test beside them that failed while every selected
     test passed leaves the receipt as it was: its failure, not theirs, set the exit code, so the run
@@ -91,6 +91,14 @@ def selected(receipt, tests):
             for pkg in crashed_packages
             if isinstance(pkg, str) and any(test.startswith(f"{pkg}::") for test in kept["failed"])
         ]
+        # A name selected in a different package may launch an extra test here.
+        # Its goroutines can outlive it, so keep the conflicting evidence on a crash.
+        for pkg in filtered["crashed_packages"]:
+            for test in set().union(*(results[key] for key in kept)) - chosen:
+                if test.startswith(f"{pkg}::") and not any(
+                    name.startswith(test + "/") or test.startswith(name + "/") for name in chosen
+                ):
+                    return receipt
     return {**receipt, "results": filtered}
 
 
