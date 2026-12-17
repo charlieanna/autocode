@@ -1137,6 +1137,22 @@ class SourceBindingTests(unittest.TestCase):
                 self.assertEqual("unobserved", result["status"], result)
                 self.assertIn("test_other.py", result["reason"])
 
+    def test_pytest_setup_applies_overrides_when_runner_returns_only_file_settings(self):
+        # pytest 8.4 returns three values and applies overrides separately in Config.
+        def determine_setup(*, inifile, args, rootdir_cmd_arg, invocation_dir):
+            self.assertEqual(["tests"], args)
+            return invocation_dir, None, {"python_files": "test_*.py", "pythonpath": "src"}
+
+        with mock.patch("_pytest.config.findpaths.determine_setup", determine_setup):
+            root, configured, errors = source_probe._pytest_setup(
+                ["-o", "python_files=other.py", "--override-ini=python_files=check_*.py", "tests"], self.tree
+            )
+            self.assertEqual([], errors)
+            self.assertEqual(self.tree, root)
+            self.assertEqual("check_*.py", configured("python_files"))
+            self.assertEqual("src", configured("pythonpath"))
+            self.assertTrue(source_probe._pytest_setup(["-o", "invalid", "tests"], self.tree)[2])
+
     def test_pytest_file_patterns_keep_quoted_names_and_explicit_empty_selection(self):
         self.write(self.tree, {"my test.py": "def test_one(): pass\n", "test_other.py": "def test_two(): pass\n"})
         for config, expected in (

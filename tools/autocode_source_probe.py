@@ -9,6 +9,7 @@ import glob
 import hashlib
 import importlib.metadata
 import importlib.util
+import inspect
 import json
 import os
 import re
@@ -1148,13 +1149,18 @@ def _pytest_setup(arguments, root):
             rootdir = word.split("=", 1)[1]
         index += 1
     try:
-        found, _inifile, inicfg, _invocation_dir = determine_setup(
+        # Older supported pytest releases apply -o after reading the file.
+        accepts_overrides = "override_ini" in inspect.signature(determine_setup).parameters
+        found, _inifile, inicfg, *_ = determine_setup(
             inifile=inifile,
-            override_ini=overrides,
+            **({"override_ini": overrides} if accepts_overrides else {}),
             args=_selectors(arguments, PYTHON_VALUE_OPTIONS, stop=("--",)),
             rootdir_cmd_arg=rootdir,
             invocation_dir=root,
         )
+
+        if not accepts_overrides:
+            inicfg.update(item.split("=", 1) for item in overrides)
 
         def configured(name):
             value = inicfg.get(name) if inicfg is not None else None
