@@ -577,7 +577,7 @@ def _collect(
         tests = sorted(((reference.get("results") or {}).get("passed")) or [])
         if not tests:
             return record("the proof's command reported no passing test unmutated, so no mutant ran", rows)
-    observed_reference = reference if python else mutation_results.selected(reference, tests)
+    observed_reference = mutation_results.for_command(reference, tests)
     outcome, passed = (proved_outcome if enforcement else judge)(observed_reference, tests)
     if outcome != "survived" or (strict and set(passed) != set(tests)):
         failed = record(
@@ -763,7 +763,7 @@ def _collect(
                 )
                 break
             expected_tests = (mutant_tests if confirming is None else confirming[0]) if enforcement else passed
-            judged = receipt if python else mutation_results.selected(receipt, expected_tests)
+            judged = mutation_results.for_command(receipt, expected_tests)
             outcome, observed = (
                 mutation_results.outcome(
                     judged,

@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import autocode_changed_code_measurement as measurement
 import autocode_changed_code_rework as rework
 import autocode_mutants as mutants
 import autocode_mutation_check as mutation_check
@@ -19,6 +20,7 @@ import autocode_recovery_history as history
 import autocode_text_mutants as text_mutants
 import autocode_toolchain_suite as toolchain_suite
 import autocode_verify as verify
+import autocode_verify_judgment as verify_judgment
 
 GO = b"""package x
 
@@ -335,6 +337,149 @@ class SelectedResultsTests(unittest.TestCase):
         broken = mutation_results.selected(self.receipt([], build, exit_code=1, uncollected=build), selected)
         self.assertEqual(("not_run", []), mutation_results.outcome(broken, selected))
 
+    def test_crashed_packages_kills_only_in_crashed_package_without_leaking_across_packages_or_survivors(self):
+        selected = ["p::TestA", "p::TestB", "p::TestC"]
+        crash_kill = self.receipt(["p::TestA"], ["p::TestB"], exit_code=1)
+        crash_kill["results"]["crashed_packages"] = ["p"]
+        self.assertEqual(("killed", ["p::TestB"]), mutation_results.outcome(crash_kill, selected))
+
+        # A survivor (exit 0, no failure) never skips missing selected tests even if crashed_packages is set.
+        fake_survivor = self.receipt(["p::TestA"], [], exit_code=0)
+        fake_survivor["results"]["crashed_packages"] = ["p"]
+        self.assertEqual(("not_run", []), mutation_results.outcome(fake_survivor, selected))
+
+        # Incomplete results or an unselected/package-level crash never count as a kill.
+        incomplete = self.receipt(["p::TestA"], ["p::TestB"], exit_code=1)
+        incomplete["results"].update(complete=False, crashed_packages=["p"])
+        self.assertEqual(("not_run", []), mutation_results.outcome(incomplete, selected))
+
+        pkg_crash = mutation_results.selected(
+            self.receipt(["p::TestA"], ["p::[package failed]"], exit_code=1), selected
+        )
+        pkg_crash["results"]["crashed_packages"] = ["p"]
+        self.assertEqual(("not_run", []), mutation_results.outcome(pkg_crash, selected))
+
+        foreign_crash = mutation_results.selected(self.receipt(["p::TestA"], ["p::TestOther"], exit_code=1), selected)
+        foreign_crash["results"]["crashed_packages"] = ["p"]
+        self.assertEqual(("not_run", []), mutation_results.outcome(foreign_crash, selected))
+
+        # Multi-package isolation: a crash in unselected mod/b must NOT authorize missing tests in non-crashing mod/a.
+        multi_selected = ["mod/a::Test1", "mod/a::Test2"]
+        leaked = self.receipt([], ["mod/a::Test1", "mod/b::TestCrash"], exit_code=1)
+        leaked["results"]["crashed_packages"] = ["mod/b"]
+        filtered = mutation_results.selected(leaked, multi_selected)
+        self.assertEqual([], filtered["results"]["crashed_packages"])
+        self.assertEqual(("not_run", []), mutation_results.outcome(filtered, multi_selected))
+
+        # Multi-package: crash in mod/b allows missing tests only in mod/b, never in non-crashing mod/a.
+        both_pkgs = ["mod/a::TestA1", "mod/a::TestA2", "mod/b::TestB1", "mod/b::TestB2"]
+        missing_other_pkg = self.receipt(["mod/a::TestA1"], ["mod/b::TestB1"], exit_code=1)
+        missing_other_pkg["results"]["crashed_packages"] = ["mod/b"]
+        self.assertEqual(("not_run", []), mutation_results.outcome(missing_other_pkg, both_pkgs))
+
+        same_pkg_missing = self.receipt(["mod/a::TestA1", "mod/a::TestA2"], ["mod/b::TestB1"], exit_code=1)
+        same_pkg_missing["results"]["crashed_packages"] = ["mod/b"]
+        self.assertEqual(("killed", ["mod/b::TestB1"]), mutation_results.outcome(same_pkg_missing, both_pkgs))
+
+    def test_for_command_filters_all_instrumented_non_python_runners_and_keeps_python_exact(self):
+        selected = ["pkg::TestOne"]
+        extra_passed = ["pkg::TestOne", "pkg::TestSibling"]
+        instrumented_non_python = (
+            {"command": "go test -json -count=1 -run '^TestOne$' ./pkg"},
+            {"command": "cd svc && go test -json -count=1 -run '^TestOne$' ./pkg"},
+            {"command": "cargo test --message-format=json -- --exact TestOne"},
+            {"command": "ruby -Ilib -Itest test/a_test.rb -n TestOne"},
+            {"command": "mvn -B -q test"},
+            {
+                "command": "npm exec --silent --call 'npm run build && node --test --test-reporter=spec --test-reporter-destination=/tmp/a.node.jsonl'",
+                "results_capture": {"path": "/tmp/a.node.jsonl", "sha256": "0" * 64},
+            },
+            {
+                "command": "npx jest --json --outputFile=/tmp/a.jest.json -t TestOne",
+                "results_capture": {"path": "/tmp/a.jest.json", "sha256": "0" * 64},
+            },
+            {
+                "command": "npx mocha --reporter json --reporter-option output=/tmp/a.mocha.json -g TestOne",
+                "results_capture": {"path": "/tmp/a.mocha.json", "sha256": "0" * 64},
+            },
+            {
+                "command": "npx vitest run --reporter=json --outputFile=/tmp/a.vitest.json -t TestOne",
+                "results_capture": {"path": "/tmp/a.vitest.json", "sha256": "0" * 64},
+            },
+            {
+                "command": "bundle exec rspec --format json --out /tmp/a.rspec.json -e TestOne",
+                "results_capture": {"path": "/tmp/a.rspec.json", "sha256": "0" * 64},
+            },
+        )
+        for fields in instrumented_non_python:
+            with self.subTest(command=fields["command"]):
+                rec = {**self.receipt(extra_passed, []), **fields}
+                filtered = mutation_results.for_command(rec, selected)
+                self.assertEqual(("survived", selected), mutation_results.outcome(filtered, selected))
+
+        for py_fields in (
+            {"command": "python -m unittest tests.test_value"},
+            {"command": "python3 -m unittest -v tests.test_value"},
+            {
+                "command": "python3 -m pytest -q --junitxml=/tmp/a.junit.xml tests/test_value.py",
+                "results_capture": {"path": "/tmp/a.junit.xml", "sha256": "0" * 64},
+            },
+        ):
+            with self.subTest(command=py_fields["command"]):
+                rec = {**self.receipt(extra_passed, []), **py_fields}
+                kept = mutation_results.for_command(rec, selected)
+                self.assertEqual(extra_passed, kept["results"]["passed"])
+                self.assertEqual(("not_run", []), mutation_results.outcome(kept, selected))
+
+    def test_crash_stopped_go_suite_never_silently_passes_preservation_in_judge_suite(self):
+        from tests.test_command_receipt import guarded_command_receipt
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+
+            def suite_receipt(name, passed, failed, crashed):
+                out = root / f"{name}.log"
+                out.write_text(name)
+                res = {
+                    "passed": list(passed),
+                    "failed": list(failed),
+                    "skipped": [],
+                    "collection_errors": [],
+                    "uncollected": [],
+                    "total": len(passed) + len(failed),
+                    "complete": True,
+                }
+                if crashed:
+                    res["crashed_packages"] = list(crashed)
+                return guarded_command_receipt(
+                    {
+                        "command": "go test -json ./...",
+                        "output": str(out),
+                        "exit_code": 1 if failed else 0,
+                        "timed_out": False,
+                        "results": res,
+                        "results_expected": True,
+                    }
+                )
+
+            # Same pre-existing crash on base and candidate: preservation must remain UNVERIFIED (unrun tests).
+            base_rec = suite_receipt("base", ["m::Test1"], ["m::Test2"], ["m"])
+            base_suite = {"base": "base-sha", "receipt": base_rec}
+            cand_rec = suite_receipt("cand", ["m::Test1"], ["m::Test2"], ["m"])
+            self.assertEqual(set(), verify_judgment.pristine_base_failures(base_suite, "base-sha"))
+            fail, unverified, notes, proof = [], [], [], {}
+            verify_judgment.judge_suite(cand_rec, base_suite, fail, unverified, notes, found=[], proof=proof)
+            self.assertEqual([], fail)
+            self.assertTrue(any("stopped early after a runtime crash" in msg for msg in unverified), unverified)
+            self.assertFalse(any("already failed on base; none newly fail" in n for n in notes), notes)
+
+            # Candidate regresses a test that passed on base while crashing: FAIL still wins alongside unverified.
+            regressed_cand = suite_receipt("cand2", [], ["m::Test1"], ["m"])
+            fail, unverified, notes, proof = [], [], [], {}
+            verify_judgment.judge_suite(regressed_cand, base_suite, fail, unverified, notes, found=[], proof=proof)
+            self.assertTrue(fail, "regression of a base-passing test must remain FAIL")
+            self.assertTrue(unverified)
+
 
 class UnclosableGapRouteTests(unittest.TestCase):
     def state(self, mutation):
@@ -538,6 +683,106 @@ class RealRunnerMutationTests(unittest.TestCase):
             [(9, "negate_condition", "killed"), (9, "swap_bound", "killed"), (10, "drop_call", "killed")],
             self.outcomes(result),
         )
+
+    @unittest.skipUnless(shutil.which("go"), "go is not installed")
+    def test_go_panicking_and_fatal_mutants_are_killed_in_collector_and_mutation_envelope(self):
+        # Mutating lock/ticker/guard lines in Go crashes the test binary via main-goroutine panic,
+        # spawned-goroutine panic, or fatal sync.Mutex error before later selected tests run.
+        base = {"cache.go": "package cache\n\nfunc Value() int {\n\treturn 0\n}\n"}
+        change = {
+            "cache.go": (
+                "package cache\n\n"
+                'import (\n\t"sync"\n\t"time"\n)\n\n'
+                "func Start(ttl time.Duration) int {\n"
+                "\tvar mu sync.Mutex\n"
+                "\tmu.Lock()\n"
+                "\tdefer mu.Unlock()\n"
+                "\tif ttl > 0 {\n"
+                "\t\tdone := make(chan int, 1)\n"
+                "\t\tgo func() {\n"
+                "\t\t\tt := time.NewTicker(ttl)\n"
+                "\t\t\tt.Stop()\n"
+                "\t\t\tdone <- 1\n"
+                "\t\t}()\n"
+                "\t\t<-done\n"
+                "\t}\n"
+                "\treturn 1\n"
+                "}\n"
+            )
+        }
+        files = {
+            "go.mod": "module example.com/cache\n\ngo 1.21\n",
+            "cache_test.go": (
+                'package cache\n\nimport (\n\t"testing"\n\t"time"\n)\n\n'
+                "func TestAFirst(t *testing.T) {\n\tif Start(time.Millisecond) != 1 {\n\t\tt.Fatal()\n\t}\n}\n"
+                "func TestBZeroTTL(t *testing.T) {\n"
+                '\tt.Run("zero", func(t *testing.T) {\n'
+                "\t\tif Start(0) != 1 {\n\t\t\tt.Fatal()\n\t\t}\n\t})\n"
+                "}\n"
+                "func TestCLater(t *testing.T) {\n\tif Start(2*time.Millisecond) != 1 {\n\t\tt.Fatal()\n\t}\n}\n"
+            ),
+        }
+        selected = [
+            "example.com/cache::TestAFirst",
+            "example.com/cache::TestBZeroTTL/zero",
+            "example.com/cache::TestCLater",
+        ]
+        receipts = []
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for rel, text in {**files, **base}.items():
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=root, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=root, check=True)
+            subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=root, check=True)
+            base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+            for rel, text in change.items():
+                (root / rel).write_text(text)
+
+            evidence = root / "evidence"
+            evidence.mkdir()
+            framework = verify.Framework("go", "go test ./...")
+
+            def run(command, label, limit):
+                receipt = verify.run_suite(framework, command, root, evidence, label, timeout=limit)
+                receipts.append(receipt)
+                return receipt
+
+            report = mutation_check.collect_selected_tests(
+                "go",
+                "go test ./...",
+                selected,
+                root,
+                evidence,
+                [("cache.go", "modified")],
+                lambda chosen: verify.product_diff(root, base_sha, chosen),
+                run,
+                enforcement=True,
+            )
+            self.assertTrue(report["collected"], report)
+            by_site = {(m["line"], m["operator"]): m["outcome"] for m in report["files"][0]["mutants"]}
+            # Dropping mu.Lock() hits fatal error: sync: unlock of unlocked mutex.
+            self.assertEqual("killed", by_site[(10, "drop_call")], by_site)
+            # Negating `ttl > 0` hits panic: non-positive interval for NewTicker in spawned goroutine inside TestBZeroTTL/zero.
+            self.assertEqual("killed", by_site[(12, "negate_condition")], by_site)
+            self.assertEqual("killed", by_site[(12, "swap_bound")], by_site)
+
+            envelope = measurement.mutation_envelope(
+                report,
+                source_revision="rev-1",
+                proof_context="ctx-1",
+                receipts=receipts,
+                root=evidence,
+            )
+            env_by_site = {(m["line"], m["operator"]): m["outcome"] for m in envelope["files"][0]["mutants"]}
+            self.assertEqual("killed", env_by_site[(10, "drop_call")], env_by_site)
+            self.assertEqual("killed", env_by_site[(12, "negate_condition")], env_by_site)
+            self.assertEqual("killed", env_by_site[(12, "swap_bound")], env_by_site)
 
     def test_a_mutant_that_breaks_one_packages_build_is_not_a_site_whatever_other_packages_did(self):
         broken = "example.com/app/cmd::[build failed]"

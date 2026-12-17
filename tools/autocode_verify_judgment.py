@@ -101,6 +101,7 @@ def pristine_base_failures(base_suite, base) -> set[str]:
         or not isinstance(results, dict)
         or not results.get("complete")
         or results.get("aborted")
+        or results.get("crashed_packages")
     ):
         return set()
     uncollected = set(results.get("uncollected") or results.get("collection_errors") or ())
@@ -728,6 +729,10 @@ def judge_suite(
         base_receipt.get("timed_out") or (base_results is not None and not base_results.get("complete"))
     ):
         unverified.append("The base suite was incomplete; preservation of its passing tests is unproven")
+    elif not absent_go and base_results is not None and base_results.get("crashed_packages"):
+        unverified.append(
+            "The base suite stopped early after a runtime crash; preservation of its unrun tests is unproven"
+        )
     base_outcome = check_outcome.classify(base_receipt) if base_results is not None else None
     if base_outcome and base_outcome["reason"] == check_outcome.SESSION_ABORTED:
         # A pytest session that aborted (#3895) names no complete set of base failures to compare with.
@@ -749,6 +754,10 @@ def judge_suite(
         return
     if candidate is not None and not candidate.get("complete"):
         unverified.append("The project suite's per-test results were incomplete; only its observed failures are judged")
+    elif candidate is not None and candidate.get("crashed_packages"):
+        unverified.append(
+            "The project suite stopped early after a runtime crash; only its observed failures are judged"
+        )
     if on_candidate.get("results_expected") and candidate is None:
         if on_candidate["exit_code"] == 0:
             unverified.append(
@@ -803,7 +812,11 @@ def judge_suite(
             )
     if candidate is not None and base_results is not None:
         flaky = set(quarantined)
-        if base_results.get("complete") and not base_receipt.get("timed_out"):
+        if (
+            base_results.get("complete")
+            and not base_receipt.get("timed_out")
+            and not base_results.get("crashed_packages")
+        ):
             new = sorted(set(candidate["failed"]) - python_test_aliases(base_results["failed"]) - flaky)
             if new and _missing_omitted_generated(proof, on_candidate, base_receipt):
                 cand_uncollected = set(candidate.get("uncollected") or candidate.get("collection_errors") or ())
@@ -815,7 +828,12 @@ def judge_suite(
             new = sorted(set(candidate["failed"]) & python_test_aliases(base_results["passed"]) - flaky)
         if new:
             _regressed(fail, found, new)
-        if candidate["complete"] and base_results["complete"]:
+        if (
+            candidate["complete"]
+            and base_results["complete"]
+            and not candidate.get("crashed_packages")
+            and not base_results.get("crashed_packages")
+        ):
             lost = sorted(set(base_results["passed"]) - python_test_aliases(candidate["passed"]) - set(new) - flaky)
             gone = [test for test in lost if replaced and test not in candidate["skipped"] and replaced(test)]
             if gone:
@@ -826,11 +844,21 @@ def judge_suite(
                     "Tests that pass on base did not pass on the candidate (skipped, deselected, renamed or missing): "
                 )
                 fail.append(_named(found, LOST, said + ", ".join(lost[:20]), lost))
-        elif candidate.get("complete") and candidate["total"] < base_results["total"]:
+        elif (
+            candidate.get("complete")
+            and not candidate.get("crashed_packages")
+            and candidate["total"] < base_results["total"]
+        ):
             fail.append(
                 f"Fewer tests ran on the candidate ({candidate['total']}) than on base ({base_results['total']})"
             )
-        if base_results["failed"] and not new and base_results.get("complete") and not base_results.get("aborted"):
+        if (
+            base_results["failed"]
+            and not new
+            and base_results.get("complete")
+            and not base_results.get("aborted")
+            and not base_results.get("crashed_packages")
+        ):
             uncollected = set(base_results.get("uncollected") or base_results.get("collection_errors") or ())
             shared = set(candidate["failed"]) & python_test_aliases(set(base_results["failed"]) - uncollected)
             _record_pre_existing(proof, shared)

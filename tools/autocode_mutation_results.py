@@ -1,11 +1,15 @@
 """Selected-test mutation outcomes, including an explicit stop after failure."""
 
 try:
+    from . import autocode_go_tests as go_tests
+    from . import autocode_named_reporters as named_reporters
     from . import autocode_package_scope as package_scope
     from . import autocode_python_tests as python_tests
     from . import autocode_runner_reports as runner_reports
     from . import autocode_verification_schedule as schedule
 except ImportError:
+    import autocode_go_tests as go_tests
+    import autocode_named_reporters as named_reporters
     import autocode_package_scope as package_scope
     import autocode_python_tests as python_tests
     import autocode_runner_reports as runner_reports
@@ -64,7 +68,11 @@ def selected(receipt, tests):
     proves nothing either way. Uncollected and collection-error entries are left as they were.
     """
     results = (receipt or {}).get("results")
-    if not isinstance(results, dict) or not all(isinstance(results.get(key), list) for key in ("passed", "failed")):
+    if (
+        not isinstance(results, dict)
+        or not all(isinstance(results.get(key), list) for key in ("passed", "failed"))
+        or not schedule.complete_results(receipt)
+    ):
         return receipt
     chosen = set(tests)
     if set(results["failed"]) - chosen and not set(results["failed"]) & chosen:
@@ -75,15 +83,65 @@ def selected(receipt, tests):
         if isinstance(results.get(key), list)
     }
     total = sum(len(group) for group in kept.values())
-    return {**receipt, "results": {**results, **kept, "total": total}}
+    filtered = {**results, **kept, "total": total}
+    crashed_packages = results.get("crashed_packages")
+    if isinstance(crashed_packages, list):
+        filtered["crashed_packages"] = [
+            pkg
+            for pkg in crashed_packages
+            if isinstance(pkg, str) and any(test.startswith(f"{pkg}::") for test in kept["failed"])
+        ]
+    return {**receipt, "results": filtered}
+
+
+_PATTERN_CAPTURE_EXTENSIONS = tuple(
+    "." + ext
+    for ext in (
+        *(ext for ext, _ in named_reporters.REPORTERS),
+        named_reporters.JEST,
+        named_reporters.MOCHA,
+        named_reporters.VITEST,
+    )
+)
+
+
+def _pattern_selected(receipt) -> bool:
+    """True for receipts from non-Python pattern-selected or whole-suite runners whose runs may
+    report parent/sibling tests beside the selected IDs (#3817)."""
+    capture = (receipt or {}).get("results_capture")
+    if (
+        isinstance(capture, dict)
+        and isinstance(capture.get("path"), str)
+        and capture["path"].endswith(_PATTERN_CAPTURE_EXTENSIONS)
+    ):
+        return True
+    inner = package_scope.within((receipt or {}).get("command") or "")
+    if not inner:
+        return False
+    return bool(
+        go_tests.parse(inner) is not None
+        or named_reporters.cargo_tests.command_words(inner, include_owned=True) is not None
+        or named_reporters.minitest_tests.command_words(inner) is not None
+        or runner_reports.runner(inner) is not None
+        or named_reporters.reports(inner)
+        or named_reporters.vitest_tests.command_words(inner) is not None
+    )
+
+
+def for_command(receipt, tests):
+    """Filter sibling/parent tests for pattern-selected non-Python runners while keeping Python exact."""
+    return selected(receipt, tests) if _pattern_selected(receipt) else receipt
 
 
 def outcome(receipt, selected, *, stopped=False):
     """Require a complete reference/survivor; a selected failure can end a mutant.
 
     ``stopped`` is granted only to the collector's explicit early-stop command.
-    Its completed observed results must be a subset of the reference's exact
-    passing selection. Missing results alone never prove a kill or a survivor.
+    ``crashed_packages`` is recorded by a parser when a package test binary aborted on a runtime
+    panic/fatal error after attributing the failing test, preventing later tests in that package
+    from running. Its completed observed results must be a subset of the reference's exact
+    passing selection, and every unrun selected test must belong to a crashed package.
+    Missing results alone never prove a kill or a survivor.
     The caller separately authenticates capture ownership when enforcing proof.
     """
     if not receipt or receipt.get("error") or receipt.get("interrupted"):
@@ -97,7 +155,16 @@ def outcome(receipt, selected, *, stopped=False):
         return "not_run", []
     passed, failed = set(results["passed"]), set(results["failed"])
     seen, expected = passed | failed, set(selected)
-    if seen != expected and not (stopped and failed and seen <= expected):
+    missing = expected - seen
+    crashed = results.get("crashed_packages")
+    crash_stopped = (
+        isinstance(crashed, list)
+        and bool(crashed)
+        and all(isinstance(pkg, str) for pkg in crashed)
+        and any(test.startswith(f"{pkg}::") for pkg in crashed for test in failed)
+        and all(any(test.startswith(f"{pkg}::") for pkg in crashed) for test in missing)
+    )
+    if seen != expected and not ((stopped or crash_stopped) and failed and seen <= expected):
         return "not_run", []
     if failed and type(receipt.get("exit_code")) is int and receipt["exit_code"] != 0:
         return "killed", sorted(failed)

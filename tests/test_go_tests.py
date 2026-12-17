@@ -285,3 +285,188 @@ class GoResultConsumerTests(unittest.TestCase):
                 result = verify.per_test_results(framework, {"output": str(output)}, "unused.xml")
             parser.assert_called_once_with(text)
         self.assertEqual(["pager::TestProbe"], result["passed"])
+
+    @unittest.skipUnless(shutil.which("go"), "Go is required for native panic and fatal crash tests")
+    def test_runtime_panics_and_fatal_errors_attribute_the_active_test_chain_and_mark_crashed_packages(self):
+        cases = {
+            "main_panic": (
+                'package demo\nimport "testing"\n'
+                "func TestA(t *testing.T) {}\n"
+                'func TestB(t *testing.T) { panic("boom main") }\n'
+                "func TestC(t *testing.T) {}\n",
+                ["example.com/demo::TestA"],
+                ["example.com/demo::TestB"],
+            ),
+            "subtest_main_panic": (
+                'package demo\nimport "testing"\n'
+                "func TestParent(t *testing.T) {\n"
+                '\tt.Run("sub", func(t *testing.T) { panic("boom sub main") })\n}\n'
+                "func TestAfter(t *testing.T) {}\n",
+                [],
+                ["example.com/demo::TestParent", "example.com/demo::TestParent/sub"],
+            ),
+            "goroutine_panic": (
+                'package demo\nimport ("testing"; "time")\n'
+                "func TestA(t *testing.T) {}\n"
+                'func TestB(t *testing.T) { go func() { panic("boom goroutine") }(); time.Sleep(50 * time.Millisecond) }\n'
+                "func TestC(t *testing.T) {}\n",
+                ["example.com/demo::TestA"],
+                ["example.com/demo::TestB"],
+            ),
+            "fatal_mutex_unlock": (
+                'package demo\nimport ("sync"; "testing")\n'
+                "func TestA(t *testing.T) {}\n"
+                "func TestB(t *testing.T) { var mu sync.Mutex; mu.Unlock() }\n"
+                "func TestC(t *testing.T) {}\n",
+                ["example.com/demo::TestA"],
+                ["example.com/demo::TestB"],
+            ),
+            "subtest_goroutine_panic": (
+                'package demo\nimport ("testing"; "time")\n'
+                "func TestParent(t *testing.T) {\n"
+                '\tt.Run("sub", func(t *testing.T) {\n'
+                '\t\tgo func() { panic("boom sub") }()\n'
+                "\t\ttime.Sleep(50 * time.Millisecond)\n"
+                "\t})\n}\n"
+                "func TestAfter(t *testing.T) {}\n",
+                [],
+                ["example.com/demo::TestParent", "example.com/demo::TestParent/sub"],
+            ),
+        }
+        for name, (source, want_passed, want_failed) in cases.items():
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                (root / "go.mod").write_text("module example.com/demo\n\ngo 1.21\n")
+                (root / "demo_test.go").write_text(source)
+                process = subprocess.run(
+                    ["go", "test", "-json", "-count=1", "."], cwd=root, capture_output=True, text=True, timeout=60
+                )
+                self.assertNotEqual(0, process.returncode, process.stdout + process.stderr)
+                result = go_tests.results(process.stdout)
+                self.assertTrue(result["complete"], result)
+                self.assertEqual(["example.com/demo"], result.get("crashed_packages"), result)
+                self.assertEqual(want_passed, result["passed"])
+                self.assertEqual(want_failed, result["failed"])
+                self.assertEqual([], result["collection_errors"])
+
+    @unittest.skipUnless(shutil.which("go"), "Go is required for native timeout and parallel crash tests")
+    def test_timeout_and_parallel_or_paused_peer_crashes_stay_incomplete_without_false_attribution(self):
+        cases = {
+            "test_timeout": (
+                'package demo\nimport ("testing"; "time")\n'
+                "func TestHangs(t *testing.T) { time.Sleep(5 * time.Second) }\n",
+                ["go", "test", "-json", "-count=1", "-timeout=50ms", "."],
+                "example.com/demo::TestHangs",
+            ),
+            "parallel_goroutine_panic": (
+                'package demo\nimport ("testing"; "time")\n'
+                "func TestP1(t *testing.T) {\n\tt.Parallel()\n"
+                '\tgo func() { time.Sleep(10 * time.Millisecond); panic("boom parallel") }()\n'
+                "\ttime.Sleep(100 * time.Millisecond)\n}\n"
+                "func TestP2(t *testing.T) {\n\tt.Parallel()\n\ttime.Sleep(100 * time.Millisecond)\n}\n",
+                ["go", "test", "-json", "-count=1", "."],
+                "example.com/demo::TestP2",
+            ),
+            "parallel_peer_direct_panic": (
+                'package demo\nimport ("testing"; "time")\n'
+                "func TestP1(t *testing.T) { t.Parallel(); time.Sleep(100 * time.Millisecond) }\n"
+                'func TestP2(t *testing.T) { t.Parallel(); time.Sleep(10 * time.Millisecond); panic("boom p2") }\n',
+                ["go", "test", "-json", "-count=1", "."],
+                "example.com/demo::TestP1",
+            ),
+            "paused_subtest_sibling_direct_panic": (
+                'package demo\nimport ("testing"; "time")\n'
+                "func TestCache(t *testing.T) {\n"
+                '\tt.Run("sub1", func(t *testing.T) { t.Parallel(); time.Sleep(50 * time.Millisecond) })\n'
+                '\tt.Run("sub2", func(t *testing.T) { panic("boom sub2") })\n}\n',
+                ["go", "test", "-json", "-count=1", "."],
+                "example.com/demo::TestCache/sub1",
+            ),
+            "paused_subtest_parent_goroutine_panic": (
+                'package demo\nimport ("testing"; "time")\n'
+                "func TestParent(t *testing.T) {\n"
+                '\tt.Run("sub", func(t *testing.T) { t.Parallel(); time.Sleep(50 * time.Millisecond) })\n'
+                '\tgo func() { panic("boom parent") }()\n'
+                "\ttime.Sleep(50 * time.Millisecond)\n}\n",
+                ["go", "test", "-json", "-count=1", "."],
+                "example.com/demo::TestParent/sub",
+            ),
+        }
+        for name, (source, cmd, innocent_test) in cases.items():
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                (root / "go.mod").write_text("module example.com/demo\n\ngo 1.21\n")
+                (root / "demo_test.go").write_text(source)
+                process = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=60)
+                self.assertNotEqual(0, process.returncode, process.stdout + process.stderr)
+                result = go_tests.results(process.stdout)
+                self.assertFalse(result["complete"], result)
+                self.assertNotIn("crashed_packages", result)
+                self.assertNotIn(innocent_test, result["failed"])
+
+    @unittest.skipUnless(shutil.which("go"), "Go is required for recovered-panic log isolation test")
+    def test_earlier_recovered_panic_log_does_not_poison_later_normal_failure(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "go.mod").write_text("module example.com/demo\n\ngo 1.21\n")
+            (root / "demo_test.go").write_text(
+                'package demo\nimport ("fmt"; "runtime/debug"; "testing")\n'
+                "func TestRecovery(t *testing.T) {\n"
+                '\tfmt.Println("panic: recovered")\n'
+                "\tfmt.Print(string(debug.Stack()))\n}\n"
+                'func TestNormalFail(t *testing.T) { t.Fatal("nope") }\n'
+            )
+            process = subprocess.run(
+                ["go", "test", "-json", "-count=1", "."], cwd=root, capture_output=True, text=True, timeout=60
+            )
+            self.assertNotEqual(0, process.returncode, process.stdout + process.stderr)
+            result = go_tests.results(process.stdout)
+            self.assertTrue(result["complete"], result)
+            self.assertEqual(["example.com/demo::TestRecovery"], result["passed"])
+            self.assertEqual(["example.com/demo::TestNormalFail"], result["failed"])
+            self.assertNotIn("crashed_packages", result)
+
+    def test_synthetic_panic_text_killed_timeout_and_package_level_crash_do_not_set_crashed_packages(self):
+        # Printed panic without goroutine stack.
+        no_stack = [
+            {"Action": "run", "Package": "demo", "Test": "TestA"},
+            {"Action": "output", "Package": "demo", "Test": "TestA", "Output": "panic: printed by test\n"},
+            {"Action": "fail", "Package": "demo", "Test": "TestA"},
+            {"Action": "fail", "Package": "demo"},
+        ]
+        res = go_tests.results("\n".join(json.dumps(e) for e in no_stack))
+        self.assertTrue(res["complete"])
+        self.assertNotIn("crashed_packages", res)
+
+        # Earlier logged panic + stack in a passing test, followed by outer "*** Test killed: ran too long".
+        outer_killed = [
+            {"Action": "run", "Package": "demo", "Test": "TestRecovery"},
+            {"Action": "output", "Package": "demo", "Test": "TestRecovery", "Output": "panic: logged\n"},
+            {"Action": "output", "Package": "demo", "Test": "TestRecovery", "Output": "goroutine 6 [running]:\n"},
+            {"Action": "pass", "Package": "demo", "Test": "TestRecovery"},
+            {"Action": "run", "Package": "demo", "Test": "TestSlow"},
+            {
+                "Action": "output",
+                "Package": "demo",
+                "Test": "TestSlow",
+                "Output": "*** Test killed: ran too long (10m0s).\n",
+            },
+            {"Action": "fail", "Package": "demo"},
+        ]
+        res = go_tests.results("\n".join(json.dumps(e) for e in outer_killed))
+        self.assertFalse(res["complete"])
+        self.assertNotIn("crashed_packages", res)
+        self.assertNotIn("demo::TestSlow", res["failed"])
+
+        # Panic outside any running test produces only [package failed], never crashed_packages.
+        pkg_only = [
+            {"Action": "run", "Package": "demo", "Test": "TestOk"},
+            {"Action": "pass", "Package": "demo", "Test": "TestOk"},
+            {"Action": "output", "Package": "demo", "Output": "panic: post-test leak\n"},
+            {"Action": "output", "Package": "demo", "Output": "goroutine 9 [running]:\n"},
+            {"Action": "fail", "Package": "demo"},
+        ]
+        res = go_tests.results("\n".join(json.dumps(e) for e in pkg_only))
+        self.assertTrue(res["complete"])
+        self.assertEqual(["demo::[package failed]"], res["failed"])
+        self.assertNotIn("crashed_packages", res)

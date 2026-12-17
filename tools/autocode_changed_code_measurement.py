@@ -368,8 +368,9 @@ def _names(value):
 def _outcome(receipt, selected, root, *, stopped=False):
     if not _owned(receipt, root):
         return "not_run", []
+    judged = mutation_results.for_command(receipt, selected)
     return mutation_results.outcome(
-        receipt, selected, stopped=stopped and mutation_results.stops_after_failure(receipt.get("command", ""))
+        judged, selected, stopped=stopped and mutation_results.stops_after_failure(receipt.get("command", ""))
     )
 
 
