@@ -239,10 +239,19 @@ def narrow(
         cargo_names = set()
         for tid in test_ids:
             target, separator, name = tid.partition("::")
-            cargo_names.add(name if separator and (target.endswith(".rs") or target.startswith("Doc-tests ")) else tid)
+            selected = name if separator and (target.endswith(".rs") or target.startswith("Doc-tests ")) else tid
+            if target.startswith("Doc-tests ") or ".rs - " in selected or selected.endswith(".rs -"):
+                selected = re.sub(r" #\d+$", "", selected)
+                for suffix in (" - compile fail", " - compile", " - should panic"):
+                    if selected.endswith(suffix):
+                        prefix = selected[: -len(suffix)]
+                        if " - " in prefix or prefix.endswith(" -"):
+                            selected = prefix
+                            break
+            cargo_names.add(selected)
         if not cargo_names or any(not n or n.startswith("[") for n in cargo_names):
             return None
-        has_docs = any(tid.startswith("Doc-tests ") or re.search(r"\.rs - .*\(line \d+\)$", tid) for tid in test_ids)
+        has_docs = any(tid.startswith("Doc-tests ") or ".rs - " in tid or tid.endswith(".rs -") for tid in test_ids)
         exact = [] if has_docs else ["--exact"]
         return _bounded_narrow(shlex.join([*words, "--", *exact, *sorted(cargo_names)]))
 

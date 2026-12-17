@@ -398,13 +398,27 @@ def _narrow_cargo(command: str, test_ids: list[str]) -> str | None:
     cargo, harness = words[start:split], words[split + 1 :]
     if _positional(cargo, _CARGO_VALUES) or "--exact" in harness or _positional(harness, _HARNESS_VALUES):
         return None
-    names = sorted({test.partition("::")[2] for test in test_ids if "::" in test})
-    if not names or any(not name or name.startswith("[") for name in names):
+    names = set()
+    for test in test_ids:
+        if "::" not in test:
+            continue
+        target, _, name = test.partition("::")
+        if target.startswith("Doc-tests "):
+            name = re.sub(r" #\d+$", "", name)
+            for suffix in (" - compile fail", " - compile", " - should panic"):
+                if name.endswith(suffix):
+                    prefix = name[: -len(suffix)]
+                    if " - " in prefix or prefix.endswith(" -"):
+                        name = prefix
+                        break
+        names.add(name)
+    ordered = sorted(names)
+    if not ordered or any(not name or name.startswith("[") for name in ordered):
         return None
-    # rustdoc never matches a documentation test's name (``src/lib.rs - (line 20)``) under --exact, so a
+    # rustdoc never matches a documentation test's name (``src/lib.rs -``) under --exact, so a
     # selection holding one filters by substring: a test whose name contains it may run too, not judged.
     exact = [] if any(test.startswith("Doc-tests ") for test in test_ids) else ["--exact"]
-    return shlex.join([*words[:split], "--", *harness, *exact, *names])
+    return shlex.join([*words[:split], "--", *harness, *exact, *ordered])
 
 
 def _narrow_rspec(command: str, test_ids: list[str]) -> str | None:

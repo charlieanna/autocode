@@ -18,7 +18,9 @@ test harness itself prints for every test binary::
 Each test is ``FILE::NAME``: FILE as Cargo printed it after ``Running`` (``unittests src/lib.rs`` is
 ``src/lib.rs``), NAME the harness's own path (``tests::adds`` for a test in ``mod tests``), so a plan's
 ``test: test_partial_last_page`` names ``fn test_partial_last_page``. A documentation test is
-``Doc-tests CRATE::NAME``. An ignored test is skipped.
+``Doc-tests CRATE::NAME`` with rustdoc's volatile ``(line N)`` suffix stripped and duplicate examples on
+the same item numbered in ascending source-line order (``#2``, ``#3``, ...), so edits above a doc comment
+do not look like missing base tests. An ignored test is skipped.
 
 Only the lines between ``running N tests`` and the first blank line are read, where the harness prints
 nothing but results: a test's captured output is shown later, under ``failures:``. A binary's results
@@ -75,6 +77,30 @@ _BUILD_ERROR = re.compile(r"^error: could not compile `([^`]+)`(?: \(([^)]*)\))?
 _STATUS = {"ok": "passed", "FAILED": "failed", "ignored": "skipped"}
 # `#[should_panic]` is shown after the name; it is not part of it. A documentation test keeps its own text.
 _SHOULD_PANIC = " - should panic"
+# Rustdoc appends the 1-based source line number to every documentation test (`src/lib.rs - add (line 3)`),
+# optionally followed by a mode suffix (` - compile`, ` - compile fail`, ` - should panic`).
+_DOC_TEST_LINE = re.compile(r" \(line (\d+)\)(?=$| - )")
+
+
+def _normalize_doc_tests(tests: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Strip volatile rustdoc ``(line N)`` offsets and number duplicates in ascending source-line order."""
+    grouped: dict[str, list[tuple[int | None, int, str]]] = {}
+    for index, (raw, status) in enumerate(tests):
+        matches = list(_DOC_TEST_LINE.finditer(raw))
+        if matches:
+            match = matches[-1]
+            line: int | None = int(match.group(1))
+            base = raw[: match.start()] + raw[match.end() :]
+        else:
+            line = None
+            base = raw
+        grouped.setdefault(base, []).append((line, index, status))
+    normalized: list[tuple[str, str]] = []
+    for base, items in grouped.items():
+        items.sort(key=lambda item: (item[0] is None, item[0] or 0, item[1]))
+        for ordinal, (_, _, status) in enumerate(items, 1):
+            normalized.append((base if ordinal == 1 else f"{base} #{ordinal}", status))
+    return normalized
 
 
 def command_words(command, *, include_owned=False):
@@ -150,7 +176,8 @@ def results(text, *, build=None):
             (counted["passed"], counted["failed"], counted["skipped"]) == summary[:3]
             and len(block["tests"]) + summary[3] == block["expected"]
         )
-        for name, status in block["tests"]:
+        entries = _normalize_doc_tests(block["tests"]) if (container or "").startswith("Doc-tests ") else block["tests"]
+        for name, status in entries:
             record(name, status)
         if not agrees:
             complete = False

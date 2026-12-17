@@ -102,7 +102,9 @@ test binary, and the proof reads those lines from a plain `cargo test` command's
 running (`tests/pages.rs`, or `src/lib.rs` for unit tests) and the harness's name, so
 `test: test_partial_last_page` names `fn test_partial_last_page`, also inside a module
 (`src/lib.rs::tests::test_partial_last_page`). A documentation test is
-`Doc-tests CRATE::FILE - item (line N)`, and an ignored test is skipped.
+`Doc-tests CRATE::FILE - item` (with rustdoc's volatile `(line N)` suffix stripped and multiple
+examples on one item numbered `#2`, `#3`, ... in ascending line order), and an ignored test is
+skipped.
 
 - The command gets `--no-fail-fast`, so one failing test binary does not hide the results of the
   binaries after it. A command that changes what the harness prints (`-q`, `--format`,

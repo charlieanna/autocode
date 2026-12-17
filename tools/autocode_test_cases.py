@@ -524,10 +524,13 @@ def _go_words(name: str) -> list[str]:
     return [part for word in _words(name) for part in re.findall(r"[a-z]+|[0-9]+", word)]
 
 
-# FILE.rs::module::name, or a documentation test's "Doc-tests CRATE::FILE - item (line N)"
-# (autocode_cargo_tests): a Rust test need not be named test_*, while its tests/ directory is.
+# FILE.rs::module::name, or a documentation test's "Doc-tests CRATE::FILE - item"
+# (with optional "(line N)", "#N", or rustdoc suffix; autocode_cargo_tests):
+# a Rust test need not be named test_*, while its tests/ directory is.
 _RUST_ID = re.compile(
-    r"^(?:[^:]*\.rs::(?:.*::)?([A-Za-z_][A-Za-z0-9_]*)|Doc-tests \S+::\S+ - (?:\S*::)?([A-Za-z_][A-Za-z0-9_]*) \(line \d+\).*)$"
+    r"^(?:[^:]*\.rs::(?:.*::)?([A-Za-z_][A-Za-z0-9_]*)|"
+    r"Doc-tests \S+::.+?\.rs - (?:.*::)?([A-Za-z_][A-Za-z0-9_]*)"
+    r"(?: \(line \d+\)| - (?:compile fail|compile|should panic)| #\d+)*)$"
 )
 
 
@@ -548,6 +551,8 @@ def _test_function(test_id: str) -> str:
     """
     if found := _RUST_ID.match(test_id):
         return found.group(1) or found.group(2)
+    if test_id.startswith("Doc-tests "):
+        return ""
     if (script := _JS_ID.match(test_id)) or _RUBY_ID.match(test_id):
         title = _titles(test_id)[1 if script else 0]
         if re.fullmatch(_NAME, title):
