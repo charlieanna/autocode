@@ -169,9 +169,11 @@ def _python_executable(tool):
 
 
 _RUSTUP_WRAPPER_SHEBANGS = ("#!/bin/bash", "#!/bin/sh")
+_RUSTUP_WRAPPER_WORD = r'(?:"[^"$`\\\x00-\x1f]+"|\'[^\'\x00-\x1f]+\'|[A-Za-z0-9_./:@+-]+)'
 _RUSTUP_WRAPPER_LINE = re.compile(
-    r'^(?:RUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS=(?P<settings>"[^"$`\\\r\n]+"|\'[^\'\r\n]+\'|[^\s"$`\\;\'|&<>()]+)\s+)?'
-    r'exec\s+(?P<target>"[^"$`\\\r\n]+"|\'[^\'\r\n]+\'|[^\s"$`\\;\'|&<>()]+)\s+"\$@"$'
+    rf"^(?:RUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS=(?P<settings>{_RUSTUP_WRAPPER_WORD})[ \t]+)?"
+    rf'exec[ \t]+(?P<target>{_RUSTUP_WRAPPER_WORD})[ \t]+"\$@"$',
+    re.ASCII,
 )
 
 
@@ -181,7 +183,42 @@ def _unquote_wrapper_word(word: str) -> str:
     return word
 
 
-def _rustup_exec_wrapper(tool: Path, root: Path) -> tuple[Path, Path, Path | None] | None:
+def _path_touches_root(path: Path, root: Path) -> bool:
+    """True when ``path``, any of its symlink hops, or its nearest existing ancestor touches ``root``."""
+    if not path.is_absolute() or any(part in (".", "..") for part in path.parts):
+        return True
+    if path.is_relative_to(root):
+        return True
+    try:
+        hops = _symlink_hops(path)
+    except (OSError, RuntimeError):
+        return True
+    for link, target in hops:
+        link_path = Path(link)
+        if link_path.is_relative_to(root):
+            return True
+        step = (link_path.parent / target) if not Path(target).is_absolute() else Path(target)
+        norm_step = Path(os.path.normpath(str(step)))
+        if norm_step.is_relative_to(root):
+            return True
+        anc = norm_step
+        while not anc.exists() and anc != anc.parent:
+            anc = anc.parent
+        try:
+            if anc.resolve(strict=True).is_relative_to(root):
+                return True
+        except OSError:
+            return True
+    cur = path
+    while not cur.exists() and cur != cur.parent:
+        cur = cur.parent
+    try:
+        return cur.resolve(strict=True).is_relative_to(root)
+    except OSError:
+        return True
+
+
+def _rustup_exec_wrapper(tool: Path, root: Path) -> tuple[Path, Path, tuple[Path, Path] | None] | None:
     """Statically resolve a Homebrew-style rustup exec wrapper without running it.
 
     Homebrew's rustup package installs 2-line ``#!/bin/bash`` wrappers in ``bin/`` that set
@@ -190,27 +227,30 @@ def _rustup_exec_wrapper(tool: Path, root: Path) -> tuple[Path, Path, Path | Non
     """
     if tool.is_relative_to(root):
         return None
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
     try:
-        info = tool.stat()
-        if not stat.S_ISREG(info.st_mode) or info.st_size == 0 or info.st_size > 4096:
-            return None
-        with tool.open("rb") as stream:
+        fd = os.open(tool, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size == 0 or info.st_size > 4096:
+                return None
             raw = stream.read(4097)
     except OSError:
         return None
-    if len(raw) > 4096 or not raw.startswith(b"#!") or b"\x00" in raw:
+    if len(raw) > 4096 or not raw.startswith(b"#!") or any(b < 0x20 and b not in (0x09, 0x0A) for b in raw):
         return None
     try:
-        lines = [line.strip() for line in raw.decode("utf-8").splitlines() if line.strip()]
+        text = raw.decode("utf-8")
     except UnicodeDecodeError:
         return None
+    lines = [line for line in text.split("\n") if line != ""]
     if len(lines) != 2 or lines[0] not in _RUSTUP_WRAPPER_SHEBANGS:
         return None
     match = _RUSTUP_WRAPPER_LINE.fullmatch(lines[1])
     if match is None:
         return None
     target_path = Path(_unquote_wrapper_word(match.group("target")))
-    if not target_path.is_absolute() or target_path.is_relative_to(root) or target_path.name != tool.name:
+    if target_path.name != tool.name or _path_touches_root(target_path, root):
         return None
     try:
         proxy = target_path.resolve(strict=True)
@@ -218,28 +258,21 @@ def _rustup_exec_wrapper(tool: Path, root: Path) -> tuple[Path, Path, Path | Non
         return None
     if proxy.is_relative_to(root) or not proxy.is_file() or not _rustup_proxy(proxy):
         return None
-    fallback: Path | None = None
+    fallback: tuple[Path, Path] | None = None
     raw_settings = match.group("settings")
     if raw_settings:
         settings_path = Path(_unquote_wrapper_word(raw_settings))
-        if not settings_path.is_absolute() or settings_path.is_relative_to(root):
+        if settings_path.name != "settings.toml" or _path_touches_root(settings_path, root):
             return None
         if settings_path.exists() or settings_path.is_symlink():
-            if settings_path.is_symlink():
-                return None
             try:
-                settings_info = settings_path.lstat()
+                tool_shell.read_rustup_settings_file(settings_path, allow_missing=False)
                 resolved_settings = settings_path.resolve(strict=True)
-            except OSError:
+            except (OSError, ValueError):
                 return None
-            if (
-                not stat.S_ISREG(settings_info.st_mode)
-                or settings_info.st_nlink != 1
-                or settings_info.st_size > 1024 * 1024
-                or resolved_settings.is_relative_to(root)
-            ):
+            if resolved_settings.is_relative_to(root):
                 return None
-            fallback = settings_path
+            fallback = (settings_path, resolved_settings)
     return target_path, proxy, fallback
 
 
@@ -356,14 +389,15 @@ def discover(workspace, commands, environment):
             if family == "cargo":
                 wrapped = _rustup_exec_wrapper(tool, root)
                 if wrapped is not None:
-                    target_link, proxy, fallback_settings = wrapped
+                    target_link, proxy, fallback_pair = wrapped
                     paths.update(_binary_dependencies(proxy))
                     paths.add(tool)
                     links.extend(hop for hop in _symlink_hops(target_link) if hop not in links)
-                    if fallback_settings is not None:
-                        paths.add(fallback_settings.resolve(strict=True))
-                        links.extend(hop for hop in _symlink_hops(fallback_settings) if hop not in links)
-                        tool_environment["RUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS"] = str(fallback_settings)
+                    if fallback_pair is not None:
+                        fallback_path, resolved_fallback = fallback_pair
+                        paths.add(resolved_fallback)
+                        links.extend(hop for hop in _symlink_hops(fallback_path) if hop not in links)
+                        tool_environment["RUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS"] = str(resolved_fallback)
                 else:
                     proxy = tool
                     paths.update(_binary_dependencies(tool))

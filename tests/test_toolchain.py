@@ -326,7 +326,7 @@ class SelectedToolchainTests(unittest.TestCase):
             opt_rustup.symlink_to(prefix / "Cellar/rustup/1.29.1")
 
             resolved = toolchain._rustup_exec_wrapper(bin_dir / "cargo", root)
-            self.assertEqual((libexec / "cargo", proxy, settings), resolved)
+            self.assertEqual((libexec / "cargo", proxy, (settings, settings)), resolved)
             opt_bin = opt_rustup / "bin"
             search = str(opt_bin)
             aliases = toolchain._rustup_aliases(opt_bin / "cargo", proxy, search, search, root=root)
@@ -335,13 +335,21 @@ class SelectedToolchainTests(unittest.TestCase):
                 aliases,
             )
 
-            # Plain wrapper without fallback settings also resolves cleanly.
+            # Plain wrapper without fallback settings and wrapper with nonexistent fallback settings both resolve cleanly.
             plain = base / "plain/cargo"
             plain.parent.mkdir()
             plain.write_text(f'#!/bin/sh\nexec "{libexec / "cargo"}" "$@"\n')
             self.assertEqual((libexec / "cargo", proxy, None), toolchain._rustup_exec_wrapper(plain, root))
 
-            # Workspace-local wrapper and shell-injection / mismatched / non-regular fallback forms are refused.
+            absent_fallback = base / "absent-etc/settings.toml"
+            missing_fb = base / "missing-fb/cargo"
+            missing_fb.parent.mkdir()
+            missing_fb.write_text(
+                f'#!/bin/bash\nRUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS="{absent_fallback}" exec "{libexec / "cargo"}" "$@"\n'
+            )
+            self.assertEqual((libexec / "cargo", proxy, None), toolchain._rustup_exec_wrapper(missing_fb, root))
+
+            # Workspace-local wrapper and shell-injection / mismatched / traversal / non-regular fallback forms are refused.
             ws_wrapper = root / "cargo"
             ws_wrapper.write_text(f'#!/bin/bash\nexec "{libexec / "cargo"}" "$@"\n')
             self.assertIsNone(toolchain._rustup_exec_wrapper(ws_wrapper, root))
@@ -351,20 +359,46 @@ class SelectedToolchainTests(unittest.TestCase):
             other_bin.write_bytes(b"not-rustup")
             secret = base / "secret.toml"
             secret.write_text("secret\n")
-            sym_settings = etc_dir / "symlink.toml"
+            sym_dir = base / "sym-etc"
+            sym_dir.mkdir()
+            sym_settings = sym_dir / "settings.toml"
             sym_settings.symlink_to(secret)
-            hard_settings = etc_dir / "hardlink.toml"
+            hard_dir = base / "hard-etc"
+            hard_dir.mkdir()
+            hard_settings = hard_dir / "settings.toml"
             os.link(secret, hard_settings)
-            huge_settings = etc_dir / "huge.toml"
+            huge_dir = base / "huge-etc"
+            huge_dir.mkdir()
+            huge_settings = huge_dir / "settings.toml"
             huge_settings.write_bytes(b"x" * (1024 * 1024 + 1))
             ws_settings = root / "settings.toml"
             ws_settings.write_text('default_toolchain = "stable"\n')
+            ws_hop = root / "cargo-hop"
+            ws_hop.symlink_to(libexec / "cargo")
+            outside_hop_dir = base / "hop-bin"
+            outside_hop_dir.mkdir()
+            outside_hop = outside_hop_dir / "cargo"
+            outside_hop.symlink_to(ws_hop)
+            outside_dangling_ws = base / "dangling-ws-etc"
+            outside_dangling_ws.symlink_to(root / "future-dir")
 
             bad_scripts = {
                 "injected_cmd": f'#!/bin/bash\necho pwn; exec "{libexec / "cargo"}" "$@"\n',
                 "extra_line": f'#!/bin/bash\necho pwn\nexec "{libexec / "cargo"}" "$@"\n',
+                "brace_expansion": f'#!/bin/bash\nexec {base}/{{workspace,other}}/cargo "$@"\n',
+                "glob_expansion": f'#!/bin/bash\nexec {base}/[a-z]*/cargo "$@"\n',
+                "tilde_expansion": f'#!/bin/bash\nRUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS=/a:~root/settings.toml exec "{libexec / "cargo"}" "$@"\n',
+                "crlf_shebang": f'#!/bin/bash\r\nexec "{libexec / "cargo"}" "$@"\n',
+                "trailing_space_shebang": f'#!/bin/bash   \nexec "{libexec / "cargo"}" "$@"\n',
+                "unicode_space": f'#!/bin/bash\nexec\u00a0"{libexec / "cargo"}"\u00a0"$@"\n',
+                "control_char_in_path": f'#!/bin/bash\nexec "{libexec / "cargo"}\x01" "$@"\n',
+                "dotdot_target": f'#!/bin/bash\nexec "{base}/outside/../Cellar/rustup/1.29.1/libexec/bin/cargo" "$@"\n',
+                "workspace_symlink_hop": f'#!/bin/bash\nexec "{outside_hop}" "$@"\n',
+                "dotdot_settings": f'#!/bin/bash\nRUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS="{base}/outside/../workspace/settings.toml" exec "{libexec / "cargo"}" "$@"\n',
+                "dangling_workspace_settings_hop": f'#!/bin/bash\nRUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS="{outside_dangling_ws}/settings.toml" exec "{libexec / "cargo"}" "$@"\n',
                 "wrong_name": f'#!/bin/bash\nexec "{libexec / "rustc"}" "$@"\n',
                 "not_rustup": f'#!/bin/bash\nexec "{other_bin}" "$@"\n',
+                "wrong_settings_filename": f'#!/bin/bash\nRUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS="{secret}" exec "{libexec / "cargo"}" "$@"\n',
                 "symlink_settings": f'#!/bin/bash\nRUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS="{sym_settings}" exec "{libexec / "cargo"}" "$@"\n',
                 "hardlink_settings": f'#!/bin/bash\nRUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS="{hard_settings}" exec "{libexec / "cargo"}" "$@"\n',
                 "huge_settings": f'#!/bin/bash\nRUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS="{huge_settings}" exec "{libexec / "cargo"}" "$@"\n',
@@ -388,6 +422,8 @@ class SelectedToolchainTests(unittest.TestCase):
             self.skipTest("requires an installed native rustup proxy")
         original_home = Path(os.environ.get("RUSTUP_HOME") or Path.home() / ".rustup").resolve()
         original_toolchains = original_home / "toolchains"
+        if not original_toolchains.is_dir():
+            self.skipTest("requires an installed rustup toolchains directory")
         installed = sorted(
             entry.name for entry in original_toolchains.iterdir() if entry.is_dir() and not entry.name.startswith(".")
         )
@@ -426,16 +462,25 @@ class SelectedToolchainTests(unittest.TestCase):
             fallback = owned / "etc/rustup/settings.toml"
             fallback.parent.mkdir(parents=True)
             fallback.write_text(f'version = "12"\ndefault_toolchain = "{installed[0]}"\n')
-            wrapper_bin = owned / "brew-bin"
-            wrapper_bin.mkdir()
+            etc_secret = fallback.parent / "secret.txt"
+            etc_secret.write_text("top-secret-etc\n")
+            cellar_bin = owned / "Cellar/rustup/1.29.1/bin"
+            cellar_bin.mkdir(parents=True)
+            bin_secret = cellar_bin / "secret.txt"
+            bin_secret.write_text("top-secret-bin\n")
             for tool_name in ("cargo", "rustc", "rustdoc", "rustup"):
                 target = native_cargo.parent / tool_name
                 if target.is_file():
-                    script = wrapper_bin / tool_name
+                    script = cellar_bin / tool_name
                     script.write_text(
                         f'#!/bin/bash\nRUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS="{fallback}" exec "{target}"  "$@"\n'
                     )
                     script.chmod(0o755)
+            # Symlinked opt/rustup/bin mirrors real Homebrew layout and verifies link hops for bubblewrap.
+            opt_rustup = owned / "opt/rustup"
+            opt_rustup.parent.mkdir(parents=True)
+            opt_rustup.symlink_to(owned / "Cellar/rustup/1.29.1")
+            wrapper_bin = opt_rustup / "bin"
             env = {
                 **os.environ,
                 "PATH": f"{wrapper_bin}:{os.environ.get('PATH', '')}",
@@ -444,6 +489,7 @@ class SelectedToolchainTests(unittest.TestCase):
             env.pop("RUSTUP_TOOLCHAIN", None)
             selected = toolchain.discover(root, ["cargo test --offline"], env)
             self.assertEqual(str(fallback), selected["environment"].get("RUSTUP_OVERRIDE_UNIX_FALLBACK_SETTINGS"))
+            self.assertIn([str(opt_rustup), str(owned / "Cellar/rustup/1.29.1")], selected["links"])
             developer = [str(p) for p in (Path("/Library/Developer/CommandLineTools"),) if p.is_dir()]
             for allow_write in (False, True):
                 with self.subTest(allow_write=allow_write):
@@ -456,11 +502,36 @@ class SelectedToolchainTests(unittest.TestCase):
                         tool_setup=selected,
                         verification_copy=not allow_write,
                     )
+                    cwd = root
+                    if not allow_write:
+                        import autocode_verification_copy as copies
+
+                        cwd, _ = copies.execution(
+                            boundary["verification_copy"], boundary["verification_copy_sha256"], root
+                        )
                     for probe in selected["probes"]:
                         checked = subprocess.run(
-                            [boundary["shell"], "-c", probe], cwd=root, capture_output=True, text=True, timeout=30
+                            [boundary["shell"], "-c", probe], cwd=cwd, capture_output=True, text=True, timeout=30
                         )
                         self.assertEqual(0, checked.returncode, f"{probe}: {checked.stderr}")
+                    aliased = subprocess.run(
+                        [boundary["shell"], "-c", "cargo --version"],
+                        cwd=cwd,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(0, aliased.returncode, aliased.stderr)
+                    for secret_file in (etc_secret, bin_secret):
+                        denied = subprocess.run(
+                            [boundary["shell"], "-c", f"cat {shlex.quote(str(secret_file))}"],
+                            cwd=cwd,
+                            capture_output=True,
+                            text=True,
+                            timeout=30,
+                        )
+                        self.assertNotEqual(0, denied.returncode, f"must not read sibling secret {secret_file}")
+                        self.assertNotIn("top-secret", denied.stdout)
                     if allow_write:
                         tested = subprocess.run(
                             [boundary["shell"], "-c", "cargo test --offline"],
