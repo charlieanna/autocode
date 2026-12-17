@@ -396,6 +396,44 @@ class PlanningScopeDisciplineTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "dropped requirement R2"):
             goals.check_requirement_handoff(anchored_state, shrunk_handoff)
 
+    def test_decimal_limit_question_requires_a_matching_operation_and_unit(self):
+        import autocode_plan_defects as plan_defects
+
+        question = {
+            "id": "q",
+            "question": "Should we exceed the default decimal conversion limit?",
+            "options": ["Yes", "No"],
+            "proposed_default": "No",
+        }
+        body = {"open_blocking_questions": [question]}
+        for brief in (
+            "Import 4200 CSV rows.",
+            "Add CSV support for 4300 rows.",
+            "Format 4,300 CSV rows.",
+            "Format integers in issue #4300.",
+            "Count 5000 digits in a text file.",
+            "Format the report. Count 5000 digits in a text file.",
+            "Raise the video conversion limit.",
+            "Raise the string limit to 5000 bytes.",
+            "Raise the integer limit to 10000.",
+            "Format integers up to four thousand digits.",
+            "Format integers up to 4299 digits.",
+        ):
+            with self.subTest(unrelated=brief):
+                self.assertIn("decimal/integer", plan_defects.question_refusal(body, source_texts=[brief]) or "")
+        for brief in (
+            "Format integers up to five thousand digits.",
+            "Parse a seven-thousand-digit integer.",
+            "Support integers with 5 thousand digits.",
+            "Format integers up to 5,000 digits.",
+            "Format 4,300-digit integers.",
+            "Convert numbers with 5_000 decimal digits to strings.",
+            "Format 10**5000.",
+            "Raise Python's decimal conversion limit.",
+        ):
+            with self.subTest(requested=brief):
+                self.assertIsNone(plan_defects.question_refusal(body, source_texts=[brief]))
+
     def test_scope_question_refusal_edge_cases_for_controls_bypasses_product_choices_and_go_test_ids(self):
         import autocode_plan_defects as plan_defects
 

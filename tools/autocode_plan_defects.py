@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import copy
 import re
+import sys
+from decimal import Decimal
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -126,7 +128,14 @@ _CONTRACT_RECONCILIATION_RE = re.compile(
     re.IGNORECASE,
 )
 
-_DIGIT_COUNT_RE = re.compile(r"\b(\d[\d,]*)\+?(?:[- ]|\s+)digits?\b", re.IGNORECASE)
+_DECIMAL_BEHAVIOR_RE = re.compile(
+    r"\b(?:int(?:eger)?s?|numbers?|format(?:s|ted|ting)?|pars(?:e[sd]?|ing)|convert(?:s|ed|ing)?|conversion)\b"
+)
+_DIGIT_COUNT_RE = re.compile(r"\b(\d[\d,_]*|[a-z]+)([-\s]+thousand)?\+?[-\s]+(?:decimal[-\s]+)?digits?\b")
+_DIGIT_WORDS = {
+    word: n
+    for n, word in enumerate(["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"])
+}
 _DECIMAL_LIMIT_LABEL = "decimal/integer string conversion limit"
 
 # Named interpreter/runtime safety limits that must stay out of blocking questions unless explicitly
@@ -145,9 +154,9 @@ _RUNTIME_LIMIT_FAMILIES: tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...
         ),
         re.compile(
             r"int_max_str_digits\b"
-            r"|\b4,?300\b"
             r"|\b10\*\*(?:4[3-9]\d{2}|[5-9]\d{3}|[1-9]\d{4,})\b"
-            r"|\b(?:conversion|digit|decimal(?:\s+(?:str|string))?)\s+limit\b"
+            r"|\b(?:digit|decimal(?:\s+(?:str|string))?)(?:\s+conversion)?\s+limit\b"
+            r"|\b(?:int(?:eger)?|str(?:ing)?)\s+conversion\s+limit\b"
             r"|\bexceed(?:ing|s)?\s+(?:the\s+|python['’]?s\s+)?(?:interpreter|decimal|digit|(?:sys\.)?(?:get_|set_)?int_max_str_digits)",
             re.IGNORECASE,
         ),
@@ -223,7 +232,15 @@ def unanchored_runtime_limit_refusal(question: dict, source_texts) -> str | None
             continue
         anchored = bool(anchor_re.search(joined))
         if not anchored and label == _DECIMAL_LIMIT_LABEL:
-            anchored = any(int(match.group(1).replace(",", "")) >= 4300 for match in _DIGIT_COUNT_RE.finditer(joined))
+            # A size is evidence only for the numeric operation it qualifies, never another sentence or answer.
+            anchored = any(
+                (Decimal(count.replace(",", "")) if count[0].isdigit() else _DIGIT_WORDS.get(count, 0))
+                * (1000 if thousands else 1)
+                >= sys.int_info.default_max_str_digits
+                for clause in re.split(r"[.!?;\n]", joined.lower())
+                if _DECIMAL_BEHAVIOR_RE.search(clause)
+                for count, thousands in _DIGIT_COUNT_RE.findall(clause)
+            )
         if not anchored:
             return (
                 f"Question {qid} asks about behavior beyond an interpreter or runtime safety limit ({label}) "
